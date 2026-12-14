@@ -247,9 +247,9 @@ impl Config {
             (None, model) => (Api::Chat, model),
         };
         if model.is_empty() {
-            return Err(ModelError(format!("{named} names no model")));
+            return Err(ModelError::new(format!("{named} names no model")));
         }
-        let missing = |needs: &str| ModelError(format!("set {needs} to reach {model}"));
+        let missing = |needs: &str| ModelError::new(format!("set {needs} to reach {model}"));
         let mut config = match api {
             Api::Messages => Self::messages(
                 claude.ok_or_else(|| missing("ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN"))?,
@@ -402,7 +402,7 @@ impl<'a> Exchange<'a> {
                     Api::Responses => responses::reply(&body),
                 };
                 return Next::Done(read.map_err(|error| {
-                    ModelError(format!("the model's reply could not be read: {error}"))
+                    ModelError::new(format!("the model's reply could not be read: {error}"))
                 }));
             }
             Answer::Response {
@@ -562,7 +562,14 @@ impl From<Failure> for ModelError {
         if let Some(request_id) = failure.request_id {
             let _ = write!(error, " (request {request_id})");
         }
-        Self(error)
+        // 408, 409 and 429 say when, not what, was wrong.
+        let refused = failure.status.is_some_and(|status| {
+            (400..500).contains(&status) && !matches!(status, 408 | 409 | 429)
+        });
+        ModelError {
+            message: error,
+            refused,
+        }
     }
 }
 
@@ -769,7 +776,7 @@ mod tests {
         let claude_only = [("ANTHROPIC_API_KEY", "sk-claude")];
         for named in ["chat:gpt", "responses:gpt"] {
             let error = Config::from_vars(named, vars(&claude_only)).unwrap_err();
-            assert!(error.0.contains("OPENAI_API_KEY"), "{error}");
+            assert!(error.message.contains("OPENAI_API_KEY"), "{error}");
         }
         let openai_only = [("OPENAI_API_KEY", "sk-openai")];
         assert!(Config::from_vars("messages:claude-opus-5-5", vars(&openai_only)).is_err());
@@ -814,7 +821,7 @@ mod tests {
             exchange.answered(busy),
             Next::Again {
                 wait: Duration::from_secs(7),
-                why: ModelError("the model answered 529: overloaded_error: busy".into()),
+                why: ModelError::new("the model answered 529: overloaded_error: busy"),
             }
         );
         let Next::Done(Ok(reply)) = exchange.answered(answer(200, &hello())) else {
@@ -846,8 +853,8 @@ mod tests {
         assert_eq!(waits, [Duration::from_secs(1), Duration::from_secs(2)]);
         assert_eq!(
             exchange.answered(lost()),
-            Next::Done(Err(ModelError(
-                "the model could not be reached: connection reset".into()
+            Next::Done(Err(ModelError::new(
+                "the model could not be reached: connection reset"
             )))
         );
     }
@@ -926,10 +933,31 @@ mod tests {
         };
         assert_eq!(
             exchange.answered(rejected),
-            Next::Done(Err(ModelError(
-                "the model answered 401: authentication_error: bad key (request req_1)".into()
+            Next::Done(Err(ModelError::refused(
+                "the model answered 401: authentication_error: bad key (request req_1)"
             )))
         );
+    }
+
+    #[test]
+    fn only_a_request_refused_as_written_is_refused() {
+        let request = request();
+        let mut config = config();
+        config.max_retries = 0;
+        let refused = |answer: Answer| {
+            let mut exchange = Exchange::new(&config, &request);
+            match exchange.answered(answer) {
+                Next::Done(Err(error)) => error.refused,
+                next => panic!("not a failure: {next:?}"),
+            }
+        };
+        for status in [400, 401, 403, 404, 413, 422] {
+            assert!(refused(answer(status, &json!({}))), "{status}");
+        }
+        for status in [408, 409, 429, 500, 529] {
+            assert!(!refused(answer(status, &json!({}))), "{status}");
+        }
+        assert!(!refused(Answer::Unreachable("reset".into())));
     }
 
     #[test]
@@ -943,8 +971,8 @@ mod tests {
         );
         assert_eq!(
             exchange.answered(rejected),
-            Next::Done(Err(ModelError(
-                "the model answered 400: no such model".into()
+            Next::Done(Err(ModelError::refused(
+                "the model answered 400: no such model"
             )))
         );
     }

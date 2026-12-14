@@ -89,7 +89,7 @@ pub struct Hosting {
     no_images: bool,
     /// How many images, the newest, one request shows: older ones are told
     /// in a line each. New results can exceed this count within the
-    /// 64 MiB limit on image data.
+    /// 24 MiB limit on image data.
     #[arg(long, default_value_t = 3)]
     max_images: usize,
 }

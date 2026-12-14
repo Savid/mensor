@@ -320,7 +320,7 @@ impl Task {
                     Ok(reply) => self.mind.replied(seen, reply),
                     Err(error) => {
                         tracing::warn!(mind = %self.name, %error, "the model could not be asked");
-                        self.mind.failed(seen, error.to_string())
+                        self.mind.failed(seen, &error)
                     }
                 };
                 self.perform(outputs).await?;

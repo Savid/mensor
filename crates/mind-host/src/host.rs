@@ -1008,7 +1008,7 @@ mod tests {
 
     impl Model for Claude {
         fn call(&self, _: mensor_mind::ModelRequest, _: crate::Wrote) -> crate::ModelFuture<'_> {
-            Box::pin(async { Err(crate::ModelError("never asked".into())) })
+            Box::pin(async { Err(crate::ModelError::new("never asked")) })
         }
 
         fn name(&self) -> &'static str {

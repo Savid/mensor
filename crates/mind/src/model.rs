@@ -64,8 +64,34 @@ pub struct ModelReply {
 
 /// Why a model could not answer.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct ModelError(pub String);
+#[error("{message}")]
+pub struct ModelError {
+    /// What went wrong, for a person.
+    pub message: String,
+    /// The API refused the request as it was written: sent again as it
+    /// is, it would be refused again. A request with images refused so may
+    /// be refused for them, and is not one the API was too busy for, could
+    /// not be reached for, or failed to answer.
+    pub refused: bool,
+}
+
+impl ModelError {
+    /// An error that says nothing of the request as written.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            refused: false,
+        }
+    }
+
+    /// The API refused the request as it was written.
+    pub fn refused(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            refused: true,
+        }
+    }
+}
 
 /// One message of a conversation.
 #[derive(Clone, Debug, PartialEq)]

@@ -12,8 +12,8 @@ use crate::window::{
     after_images, image_bytes, image_trim, images_trimmed, sent, to_summarise, trimmed, window,
 };
 use crate::{
-    Block, Content, HandRecord, Item, Latest, MadeFrom, Message, MindSettings, ModelReply,
-    ModelRequest, Outcome, Stop, Switch,
+    Block, Content, HandRecord, Item, Latest, MadeFrom, Message, MindSettings, ModelError,
+    ModelReply, ModelRequest, Outcome, Stop, Switch,
 };
 
 /// Something the host of a mind must do. A host performs a mind's outputs in
@@ -309,7 +309,7 @@ pub struct Settings {
 impl Default for Settings {
     /// The host's model, no system prompt, a summary once a request would
     /// pass 150,000 tokens, 96 KB of results a step (40,000 tokens at the
-    /// most), images, the newest three of them and 64 MiB of them at the
+    /// most), images, the newest three of them and 24 MiB of them at the
     /// most, four clones, 64 forks, and
     /// every tool of the mind's own. The
     /// summary is asked for with the last step's results, so a model that
@@ -321,7 +321,13 @@ impl Default for Settings {
             max_results: 96 * 1024,
             images: true,
             max_images: 3,
-            max_image_bytes: 64 * 1024 * 1024,
+            // Below the 32 MB a request may be on most platforms that serve
+            // Claude (128 MB on Anthropic's own API, 20 MB on Bedrock, 30 MB
+            // on Google-managed Vertex), with room for the text: see
+            // https://platform.claude.com/docs/en/api/overview. OpenAI
+            // takes up to 512 MiB of inline images a request:
+            // https://developers.openai.com/api/docs/guides/images-vision.
+            max_image_bytes: 24 * 1024 * 1024,
             max_clones: 4,
             max_forks: Some(64),
             tools: MindTool::ALL.to_vec(),
@@ -947,20 +953,28 @@ impl Mind {
     /// The model could not answer the request that carried `seen`. The mind
     /// stops until it is prompted.
     ///
-    /// A request that showed images may have failed for one of them: a
+    /// A request that showed images and that the API refused as written
+    /// ([`ModelError::refused`]) may have been refused for one of them: a
     /// model refuses an image it cannot read, and every request after would
     /// show it again. So every image it showed is left out from then on,
     /// those no step has seen included, before the failure is recorded. A
-    /// long run of base64 in the error, which a server may echo, is left
-    /// out of it.
-    pub fn failed(&mut self, seen: u64, error: impl Into<String>) -> Vec<Output> {
+    /// request the API was busy for, or never got, keeps its images. A long
+    /// run of base64 in the error, which a server may echo, is left out of
+    /// it.
+    pub fn failed(&mut self, seen: u64, error: &ModelError) -> Vec<Output> {
         let Some(asking) = self.asking.take_if(|asking| asking.seen == seen) else {
             return Vec::new();
         };
         let mut outputs = Vec::new();
-        let mut error = error.into();
+        let refused = error.refused;
+        let mut error = error.message.clone();
         if asking.images {
-            self.leave_out_images(&mut outputs);
+            // Only a request the API refused as written may have been
+            // refused for an image; one it was busy for, or never got,
+            // keeps its images for the next.
+            if refused {
+                self.leave_out_images(&mut outputs);
+            }
             error = elide_base64(&error);
         }
         self.append(Item::Failed { error }, &mut outputs);

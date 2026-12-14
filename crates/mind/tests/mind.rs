@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use mensor_mind::{
     Block, CLONE, Conflict, Content, Fork, HandRecord, Image, Item, MadeFrom, Media, MemoryStore,
-    Message, Mind, MindRecord, MindSettings, MindTool, ModelReply, ModelRequest, Outcome, Output,
-    Report, Role, Settings, State, Status, Stop, Store, Switch, Trim, Unbranched, Untold, Usage,
-    tail_from,
+    Message, Mind, MindRecord, MindSettings, MindTool, ModelError, ModelReply, ModelRequest,
+    Outcome, Output, Report, Role, Settings, State, Status, Stop, Store, Switch, Trim, Unbranched,
+    Untold, Usage, tail_from,
 };
 use mensor_protocol::{
     Call, CallId, CallResult, CapabilityDecl, FromHand, FromMind, Hello, Name, OperationDecl,
@@ -641,7 +641,9 @@ fn a_model_that_fails_stops_the_turn_until_the_next_prompt() {
     host.attach(&hello("boot-1"));
     host.prompt("hello");
     let seen = host.asked.last().unwrap().seen;
-    let outputs = host.mind.failed(seen, "the model is down");
+    let outputs = host
+        .mind
+        .failed(seen, &ModelError::new("the model is down"));
     host.perform(outputs);
     assert_eq!(
         host.stored.last(),
@@ -674,7 +676,7 @@ fn a_reply_nobody_asked_for_is_dropped() {
         usage: Usage::default(),
     };
     assert!(host.mind.replied(0, reply).is_empty());
-    assert!(host.mind.failed(0, "?").is_empty());
+    assert!(host.mind.failed(0, &ModelError::new("?")).is_empty());
 }
 
 #[test]
@@ -1132,7 +1134,7 @@ fn a_bad_image_is_stored_as_an_error_and_acked_even_on_reconnect() {
 }
 
 #[test]
-fn a_request_with_images_that_fails_leaves_them_out_from_then_on() {
+fn a_request_with_images_that_is_refused_leaves_them_out_from_then_on() {
     let mut host = Host::new();
     host.attach(&hello("boot-1"));
     host.prompt("what colour is the card?");
@@ -1143,7 +1145,7 @@ fn a_request_with_images_that_fails_leaves_them_out_from_then_on() {
     // The model refuses the image, and says so with all of it.
     let seen = host.asked.last().unwrap().seen;
     let echoed = format!("400: could not read {}", "QUJD".repeat(100));
-    let outputs = host.mind.failed(seen, echoed);
+    let outputs = host.mind.failed(seen, &ModelError::refused(echoed));
     host.perform(outputs);
     assert!(matches!(
         host.stored.iter().rev().nth(1),
@@ -1172,6 +1174,32 @@ fn a_request_with_images_that_fails_leaves_them_out_from_then_on() {
         })
         .collect();
     assert_eq!(texts, ["seen\n[image left out: 30×60 png]"]);
+}
+
+#[test]
+fn a_request_with_images_that_fails_for_no_fault_of_its_own_keeps_them() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("what colour is the card?");
+    host.reply(vec![bash("tu_1", "draw")]);
+    host.result_from("a1", 1, Reply::shown(json!("seen"), vec![picture(30, 60)]));
+    assert_eq!(shown_images(&host), vec![vec![30]]);
+
+    // The API was busy after every retry: the image is not why.
+    let seen = host.asked.last().unwrap().seen;
+    let outputs = host
+        .mind
+        .failed(seen, &ModelError::new("the model answered 529: busy"));
+    host.perform(outputs);
+    assert!(
+        !host
+            .stored
+            .iter()
+            .any(|item| matches!(item, Item::ImagesTrimmed { .. }))
+    );
+
+    host.prompt("try again");
+    assert_eq!(shown_images(&host), vec![vec![30]]);
 }
 
 #[test]

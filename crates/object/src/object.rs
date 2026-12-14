@@ -188,7 +188,7 @@ impl<S: Storage> Object<S> {
     ) -> Result<(), StorageError> {
         let outputs = match answer {
             Ok(reply) => self.mind.replied(seen, reply),
-            Err(error) => self.mind.failed(seen, error.0),
+            Err(error) => self.mind.failed(seen, &error),
         };
         self.perform(outputs)
     }
