@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use clap::Args;
 use mensor_hand::{Capabilities, Core, Limits};
-use mensor_hand_host::capabilities::screen::{self, Android, Guard, Screen};
+use mensor_hand_host::capabilities::screen::{self, Android, Guard, Policy, Screen};
 use mensor_hand_host::capabilities::{
     Allow, Browser, BrowserSettings, Cloning, Commands, Disk, Files, Spawn, Started, copies,
     remove_tree,
@@ -49,11 +49,16 @@ pub struct Does {
     /// and on Android `screen`.
     #[arg(long, value_delimiter = ',', default_value = "commands,files,clone")]
     capabilities: Vec<String>,
-    /// The apps `screen` will not read or work: while one is on the screen,
-    /// it answers with only its name, and lets only back, home and wake through.
-    /// An empty list denies none.
+    /// The apps `screen` will not read or work, and the packages under
+    /// each: while one is on the screen, it answers with only its name, and
+    /// lets only back, home and wake through. An empty list denies none.
     #[arg(long, value_delimiter = ',', default_value = SCREEN_DENY)]
     screen_deny: Vec<String>,
+    /// The only apps `screen` reads and works, when set: while anything else
+    /// is in front or on the screen, it does as for a denied app, and it
+    /// launches only these. The deny list still holds.
+    #[arg(long, value_delimiter = ',')]
+    screen_allow: Vec<String>,
     #[command(flatten)]
     browser: BrowserFlags,
 }
@@ -107,7 +112,9 @@ impl BrowserFlags {
 }
 
 /// [`screen::DEFAULT_DENY`], as the flag's default.
-const SCREEN_DENY: &str = "org.telegram.messenger,com.discord,org.thoughtcrime.securesms";
+const SCREEN_DENY: &str = "org.telegram.messenger,com.discord,org.thoughtcrime.securesms,\
+org.thunderdog.challegram,im.molly.app,org.telegram.plus,tw.nekomimi.nekogram,\
+com.exteragram.messenger,app.nicegram,com.aliucord";
 
 impl Does {
     /// A hand that works in `dir`, can do `capabilities`, and makes its
@@ -121,6 +128,7 @@ impl Does {
                 .iter()
                 .map(|&name| name.to_owned())
                 .collect(),
+            screen_allow: Vec::new(),
             browser: BrowserFlags::default(),
         }
     }
@@ -162,7 +170,8 @@ impl Does {
                     let phone = Android::here().ok_or(
                         "the screen capability needs Android: there is no /system/bin/screencap",
                     )?;
-                    capabilities.with(Screen::new(Guard::new(phone, &self.screen_deny)))
+                    let policy = Policy::deny(&self.screen_deny).allow(&self.screen_allow);
+                    capabilities.with(Screen::new(Guard::new(phone, policy)))
                 }
                 "browser" => capabilities.with(Browser::new(self.browser.settings(&dir)?)),
                 other => return Err(format!("this hand has no capability named {other}")),
@@ -179,6 +188,7 @@ impl Does {
             clones: Some(self.clones()?),
             capabilities: self.capabilities.clone(),
             screen_deny: self.screen_deny.clone(),
+            screen_allow: self.screen_allow.clone(),
             browser: self.browser.clone(),
         })
     }

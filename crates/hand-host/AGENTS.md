@@ -13,9 +13,16 @@ the machine.
   hand.
 - `screen` (`src/capabilities/screen/`) is three layers: a `Device` reads
   and works a screen (`Android`, through `/system/bin`, behind a `Run` that
-  tests fake), a `Guard` around a `Device` is the deny list, and `Screen`
-  is what the model is offered. A policy belongs in the `Guard`, never in
-  an operation. Every action answers with the view it led to.
+  tests fake), a `Guard` around a `Device` is the policy (allow and deny
+  lists, and what may show their messages), and `Screen` is what the
+  model is offered, one operation at a time. A policy belongs in the
+  `Guard`, never in an operation. Every action answers with the view it
+  led to.
+- The `Guard` fails closed: a window list it cannot read is refused, a
+  window that does not say it is hidden counts as shown, and what is in
+  front is checked again after every read of the screen. Window titles
+  are an app's to choose, newlines and all: `window.rs` trusts no line a
+  title could forge without a check that catches it.
 - `browser` (`src/capabilities/browser/`) speaks CDP through its own small
   client (`cdp.rs`): each method it uses is a struct in `methods.rs` with
   its answer, and no other. The full generated protocol of chromiumoxide

@@ -6,13 +6,18 @@
 //!   elements and the pixels, and taps, swipes, types and presses keys.
 //!   [`Android`] is the phone the hand runs on, through `/system/bin`. A
 //!   phone app that serves the screen to the hand would be one more.
-//! - A [`Guard`] is the policy: a [`Device`] around another that refuses to
-//!   read or work the screen while an app it is denied is on it, and to
-//!   read it while the notification shade or lock screen, which can show
-//!   those apps' messages, has focus.
-//! - [`Screen`] is what the model is offered. Every action answers with the
-//!   view it led to, as a look does, so the model sees the effect of what
-//!   it did without asking.
+//! - A [`Guard`] is the policy, a [`Device`] around another. With an allow
+//!   list, it reads and works the screen only while nothing but those apps
+//!   (and the system's bars, the keyboard and the home app's taskbar) is on
+//!   it. Without one, it refuses only while a denied app is on it, and
+//!   reading while what is in front can show those apps' messages: the
+//!   notification shade or lock screen, the recent apps, the home app's
+//!   menus, Settings' notification history and conversations, or pop-up
+//!   notifications and Do Not Disturb turned back from how they were. It
+//!   fails closed: windows it cannot read are refused.
+//! - [`Screen`] is what the model is offered, one operation at a time.
+//!   Every action answers with the view it led to, as a look does, so the
+//!   model sees the effect of what it did without asking.
 //!
 //! Everything the model is told or tells in coordinates is in screen
 //! units: the pixels of a screenshot of the whole screen, whose longer edge
@@ -38,7 +43,7 @@ use tokio::time::{Instant, sleep};
 pub use android::{Android, Run, System};
 pub use image::Frame;
 pub use tree::{Flags, Node};
-pub use window::Window;
+pub use window::{Surface, Window};
 
 use crate::BoxFuture;
 
@@ -48,11 +53,19 @@ use crate::BoxFuture;
 pub const MAX_EDGE: u32 = 1568;
 
 /// The packages a [`Guard`] denies unless told otherwise: apps that hold
-/// someone's messages.
+/// someone's messages, and the forks of them that are common. Each also
+/// denies the packages under it, as `org.telegram.messenger.web`.
 pub const DEFAULT_DENY: &[&str] = &[
     "org.telegram.messenger",
     "com.discord",
     "org.thoughtcrime.securesms",
+    "org.thunderdog.challegram",
+    "im.molly.app",
+    "org.telegram.plus",
+    "tw.nekomimi.nekogram",
+    "com.exteragram.messenger",
+    "app.nicegram",
+    "com.aliucord",
 ];
 
 /// Why the screen could not be read or worked.
@@ -80,6 +93,31 @@ pub trait Device: Send + Sync {
 
     /// Does one thing on the screen. Coordinates are in screen pixels.
     fn act<'a>(&'a self, act: &'a Act) -> BoxFuture<'a, Result<(), ScreenError>>;
+
+    /// A system setting, such as `global` `zen_mode`; `None` when it is not
+    /// set, or the device has no settings.
+    fn setting<'a>(
+        &'a self,
+        _namespace: &'a str,
+        _key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, ScreenError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// The packages of the home app, the launcher.
+    fn home(&self) -> BoxFuture<'_, Result<Vec<String>, ScreenError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// The fragments shown in `activity`, `package/.Activity`, in `task`,
+    /// by class name, such as `ConversationListSettings`.
+    fn fragments<'a>(
+        &'a self,
+        _activity: &'a str,
+        _task: Option<u32>,
+    ) -> BoxFuture<'a, Result<Vec<String>, ScreenError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// One thing done on the screen.
@@ -269,49 +307,302 @@ impl Units {
     }
 }
 
-/// A [`Device`] that is denied some apps: it will not read the screen, or
-/// work it, while one of them is on it, and will not read it while the
-/// notification shade or lock screen has focus. Back, home and wake always
-/// go through, so whoever drives it can leave. With no apps denied, it
-/// lets everything through.
-pub struct Guard<D> {
-    device: D,
-    deny: Vec<String>,
+/// What a [`Guard`] lets through.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Policy {
+    /// Apps never read or worked, and the packages under each.
+    pub deny: Vec<String>,
+    /// When set, the only apps read or worked: anything else on the screen
+    /// is refused, as a denied app is.
+    pub allow: Option<Vec<String>>,
 }
 
-impl<D: Device> Guard<D> {
-    /// `device`, denied `packages`.
-    pub fn new(device: D, packages: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        let deny = packages
-            .into_iter()
-            .map(Into::into)
-            .filter(|p: &String| !p.is_empty())
-            .collect();
-        Self { device, deny }
-    }
-
-    fn denied<'a>(&self, packages: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
-        packages
-            .into_iter()
-            .find(|package| self.deny.iter().any(|denied| denied == package))
-    }
-
-    fn may_act(&self, window: &Window) -> Result<(), ScreenError> {
-        match self.denied(window.visible.iter().map(String::as_str)) {
-            Some(package) => Err(ScreenError::Refused(format!(
-                "{package} is on the screen, and this hand may not read or work it: press back or home to leave it"
-            ))),
-            None => Ok(()),
+impl Policy {
+    /// A policy that denies `packages`, trimmed, and allows the rest.
+    pub fn deny(packages: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        Self {
+            deny: names(packages),
+            allow: None,
         }
     }
 
-    fn may_see(&self, window: &Window) -> Result<(), ScreenError> {
-        self.may_act(window)?;
-        if !self.deny.is_empty() && window.shade() {
-            return Err(ScreenError::Refused(
+    /// The same, allowing only `packages`, trimmed; an empty list leaves
+    /// the policy as it was.
+    #[must_use]
+    pub fn allow(mut self, packages: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        let allow = names(packages);
+        if !allow.is_empty() {
+            self.allow = Some(allow);
+        }
+        self
+    }
+
+    fn open(&self) -> bool {
+        self.deny.is_empty() && self.allow.is_none()
+    }
+
+    /// The first of `packages` that is denied: named, or under one that is.
+    fn denied<'a>(&self, packages: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+        packages
+            .into_iter()
+            .find(|package| self.deny.iter().any(|denied| under(package, denied)))
+    }
+
+    /// Whether `package` may be on the screen while it is read or worked.
+    fn allows(&self, package: &str) -> bool {
+        self.allow
+            .as_ref()
+            .is_none_or(|allow| allow.iter().any(|allowed| allowed == package))
+    }
+}
+
+fn names(packages: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<String> {
+    packages
+        .into_iter()
+        .map(|p| p.as_ref().trim().to_owned())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// Whether `package` is `name`, or under it.
+fn under(package: &str, name: &str) -> bool {
+    package == name
+        || package
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// Windows that are on the screen around any app: the system's own, the
+/// status and navigation bars, the wallpaper, the keyboard, and the home
+/// app's taskbar. The shade is not one, nor is any app's activity.
+fn around(surface: &window::Surface, home: &[String]) -> bool {
+    if surface.title.contains('/') {
+        return false;
+    }
+    match surface.package.as_str() {
+        "android" => true,
+        "com.android.systemui" => surface.title != window::SHADE,
+        package => {
+            surface.title == "InputMethod"
+                || (surface.title == "Taskbar" && home.iter().any(|home| home == package))
+        }
+    }
+}
+
+/// Element ids of the home app's that mean it shows the recent apps, a
+/// menu of an app's shortcuts, or an app's notifications.
+const HOME_MARKS: &[&str] = &[
+    ":id/overview_panel",
+    ":id/task_thumbnail",
+    ":id/snapshot",
+    ":id/popup_container",
+    ":id/deep_shortcuts_container",
+    ":id/notification_container",
+    ":id/notification_view",
+];
+
+/// Pages of Settings that show other apps' notifications or conversations:
+/// in the activity's name, or a fragment's.
+const SETTINGS_PAGES: &[&str] = &[
+    "NotificationHistory",
+    "ConversationListSettings",
+    "NotificationStation",
+];
+
+/// Settings that keep messages off the screen, and the value each holds
+/// while it does: pop-up notifications off, and Do Not Disturb on.
+const QUIET: &[(&str, &str, Quiet)] = &[
+    ("global", "heads_up_notifications_enabled", Quiet::Is("0")),
+    ("global", "zen_mode", Quiet::IsNot("0")),
+];
+
+#[derive(Clone, Copy, Debug)]
+enum Quiet {
+    Is(&'static str),
+    IsNot(&'static str),
+}
+
+impl Quiet {
+    fn holds(self, value: Option<&str>) -> bool {
+        match self {
+            Self::Is(want) => value == Some(want),
+            Self::IsNot(not) => value.is_some_and(|value| value != not),
+        }
+    }
+}
+
+/// A [`Device`] that keeps some apps off what it reads and works. It will
+/// not read the screen, or work it, while an app it denies, or one it does
+/// not allow, is on it; and will not read it while what is in front can
+/// show such apps' messages: the notification shade or lock screen, the
+/// recent apps, the home app's menus, Settings' notification history, or
+/// pop-up notifications turned back on. While the shade or lock screen has
+/// focus, it lets only leaving through. Back, home and wake always go
+/// through, so whoever drives it can leave. With nothing denied and no
+/// allow list, it lets everything through.
+pub struct Guard<D> {
+    device: D,
+    policy: Policy,
+    /// The home app's packages, once asked.
+    home: tokio::sync::OnceCell<Vec<String>>,
+    /// Which of [`QUIET`] held when first checked: those must go on holding.
+    quiet: tokio::sync::OnceCell<Vec<bool>>,
+}
+
+impl<D: Device> Guard<D> {
+    /// `device`, kept to `policy`.
+    pub fn new(device: D, policy: Policy) -> Self {
+        Self {
+            device,
+            policy,
+            home: tokio::sync::OnceCell::new(),
+            quiet: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    fn refused(why: impl Into<String>) -> ScreenError {
+        ScreenError::Refused(why.into())
+    }
+
+    /// Why `window` may not be worked, if it may not.
+    async fn may_act(&self, window: &Window) -> Result<(), ScreenError> {
+        if let Some(why) = &window.unreadable {
+            return Err(Self::refused(format!("{why}: press back or home")));
+        }
+        if let Some(package) = self.policy.denied(window.packages()) {
+            return Err(Self::refused(format!(
+                "{package} is on the screen, and this hand may not read or work it: press back or home to leave it"
+            )));
+        }
+        if self.policy.allow.is_some() {
+            let home = self.home().await?;
+            let front = window
+                .package()
+                .into_iter()
+                .chain(window.focus_package.as_deref());
+            let shown = window
+                .surfaces
+                .iter()
+                .filter(|surface| !around(surface, home))
+                .map(|surface| surface.package.as_str());
+            if let Some(package) = front
+                .chain(shown)
+                .find(|package| !self.policy.allows(package))
+            {
+                return Err(Self::refused(format!(
+                    "{package} is on the screen, and this hand reads and works only {}: press back or home, or launch one of them",
+                    self.policy.allow.as_deref().unwrap_or_default().join(", ")
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Why `window` may not be read, if it may not.
+    async fn may_see(&self, window: &Window) -> Result<(), ScreenError> {
+        if window.shade() && window.unreadable.is_none() {
+            return Err(Self::refused(
                 "the notification shade or lock screen is in front, and it can show messages from apps this \
-                 hand may not read: press back or home, or unlock the phone, first"
-                    .into(),
+                 hand may not read: press back or home, or unlock the phone, first",
+            ));
+        }
+        self.may_act(window).await?;
+        let titles = [window.focus.as_deref(), window.activity.as_deref()];
+        if titles
+            .iter()
+            .flatten()
+            .any(|title| title.contains("RecentsActivity"))
+        {
+            return Err(Self::refused(
+                "the recent apps are on the screen, and they can show apps this hand may not read: press home",
+            ));
+        }
+        if let Some(page) = titles
+            .iter()
+            .flatten()
+            .find_map(|title| SETTINGS_PAGES.iter().find(|page| title.contains(**page)))
+        {
+            return Err(Self::refused(format!(
+                "Settings is showing {page}, which shows other apps' messages: press back"
+            )));
+        }
+        if window.package() == Some("com.android.settings")
+            && let Some(activity) = window.activity.as_deref()
+        {
+            let fragments = self.device.fragments(activity, window.task).await?;
+            if let Some(page) = fragments
+                .iter()
+                .find_map(|fragment| SETTINGS_PAGES.iter().find(|page| fragment.contains(**page)))
+            {
+                return Err(Self::refused(format!(
+                    "Settings is showing {page}, which shows other apps' messages: press back"
+                )));
+            }
+        }
+        self.still_quiet().await
+    }
+
+    /// Whether the settings that keep messages off the screen hold as they
+    /// did when first checked.
+    async fn still_quiet(&self) -> Result<(), ScreenError> {
+        let mut now = Vec::with_capacity(QUIET.len());
+        for (namespace, key, quiet) in QUIET {
+            let value = self.device.setting(namespace, key).await?;
+            now.push(quiet.holds(value.as_deref()));
+        }
+        let first = self.quiet.get_or_init(|| async { now.clone() }).await;
+        for ((held, holds), (namespace, key, quiet)) in first.iter().zip(&now).zip(QUIET) {
+            if *held && !holds {
+                let want = match quiet {
+                    Quiet::Is(value) => format!("back to {value}"),
+                    Quiet::IsNot(value) => format!("to anything but {value}"),
+                };
+                return Err(Self::refused(format!(
+                    "{namespace} setting {key} has changed since this hand started, so messages can show on the \
+                     screen: the screen is not read until it is set {want}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    async fn home(&self) -> Result<&[String], ScreenError> {
+        self.home
+            .get_or_try_init(|| self.device.home())
+            .await
+            .map(Vec::as_slice)
+    }
+
+    /// Why the elements read may not be shown, if they may not.
+    fn may_show(&self, nodes: &[Node]) -> Result<(), ScreenError> {
+        if let Some(package) = self
+            .policy
+            .denied(nodes.iter().map(|node| node.package.as_str()))
+        {
+            return Err(Self::refused(format!(
+                "{package} came on the screen, and this hand may not read it: press back or home to leave it"
+            )));
+        }
+        if self.policy.allow.is_some()
+            && let Some(node) = nodes.iter().find(|node| {
+                !node.package.is_empty()
+                    && !self.policy.allows(&node.package)
+                    && !matches!(node.package.as_str(), "android" | "com.android.systemui")
+            })
+        {
+            return Err(Self::refused(format!(
+                "{} came on the screen, and this hand reads only {}",
+                node.package,
+                self.policy.allow.as_deref().unwrap_or_default().join(", ")
+            )));
+        }
+        if nodes
+            .iter()
+            .any(|node| HOME_MARKS.iter().any(|mark| node.id.ends_with(mark)))
+        {
+            return Err(Self::refused(
+                "the home app is showing the recent apps, or a menu or notifications of an app, which can show \
+                 apps this hand may not read: press back or home",
             ));
         }
         Ok(())
@@ -325,49 +616,117 @@ impl<D: Device> Device for Guard<D> {
 
     fn tree(&self, all: bool) -> BoxFuture<'_, Result<Vec<Node>, ScreenError>> {
         Box::pin(async move {
-            if self.deny.is_empty() {
+            if self.policy.open() {
                 return self.device.tree(all).await;
             }
-            self.may_see(&self.device.window().await?)?;
+            self.may_see(&self.device.window().await?).await?;
             let nodes = self.device.tree(all).await?;
-            // The screen may have changed since: the elements say whose they are.
-            if let Some(package) = self.denied(nodes.iter().map(|node| node.package.as_str())) {
-                return Err(ScreenError::Refused(format!(
-                    "{package} came on the screen, and this hand may not read it: press back or home to leave it"
-                )));
-            }
+            // The screen may have changed in the seconds the dump took: the
+            // elements say whose they are, and what is in front now must be
+            // as allowed as what was before.
+            self.may_show(&nodes)?;
+            self.may_see(&self.device.window().await?).await?;
             Ok(nodes)
         })
     }
 
     fn capture(&self) -> BoxFuture<'_, Result<Frame, ScreenError>> {
         Box::pin(async move {
-            if self.deny.is_empty() {
+            if self.policy.open() {
                 return self.device.capture().await;
             }
-            self.may_see(&self.device.window().await?)?;
+            let before = self.device.window().await?;
+            self.may_see(&before).await?;
+            // The home app can show other apps' content that no element
+            // names: widgets, menus, the recent apps. Its elements can be
+            // read and checked; its pixels cannot.
+            let home = self.home().await?;
+            if let Some(package) = before
+                .package()
+                .filter(|package| home.iter().any(|home| home == package))
+                .filter(|package| {
+                    !self
+                        .policy
+                        .allow
+                        .as_ref()
+                        .is_some_and(|allow| allow.iter().any(|a| a == package))
+                })
+            {
+                return Err(Self::refused(format!(
+                    "{package}, the home screen, is in front, and its widgets and menus can show apps this hand \
+                     may not read: use look there, or open an app first"
+                )));
+            }
             let frame = self.device.capture().await?;
             // Nothing tells whose pixels they are: what is in front after
             // the capture must be as allowed as what was before it.
-            self.may_see(&self.device.window().await?)?;
+            let after = self.device.window().await?;
+            if after.package() != before.package() || after.focus != before.focus {
+                return Err(Self::refused(
+                    "what is in front changed while the screenshot was taken: take it again",
+                ));
+            }
+            self.may_see(&after).await?;
             Ok(frame)
         })
     }
 
     fn act<'a>(&'a self, act: &'a Act) -> BoxFuture<'a, Result<(), ScreenError>> {
         Box::pin(async move {
+            if self.policy.open() {
+                return self.device.act(act).await;
+            }
             match act {
                 Act::Key(key) if key.leaves() => {}
-                Act::Launch(package) if self.denied([package.as_str()]).is_some() => {
-                    return Err(ScreenError::Refused(format!(
-                        "this hand may not open {package}"
-                    )));
+                Act::Launch(package) => {
+                    if self.policy.denied([package.as_str()]).is_some() {
+                        return Err(Self::refused(format!("this hand may not open {package}")));
+                    }
+                    if !self.policy.allows(package) {
+                        return Err(Self::refused(format!(
+                            "this hand opens only {}",
+                            self.policy.allow.as_deref().unwrap_or_default().join(", ")
+                        )));
+                    }
                 }
-                _ if !self.deny.is_empty() => self.may_act(&self.device.window().await?)?,
-                _ => {}
+                act => {
+                    let window = self.device.window().await?;
+                    if window.shade() {
+                        // Only closing it: a swipe up, as on the lock screen.
+                        let up = matches!(act, Act::Swipe { from, to, .. } if to.1 < from.1);
+                        if !up {
+                            return Err(Self::refused(
+                                "the notification shade or lock screen is in front: only back, home, wake and a \
+                                 swipe up go through",
+                            ));
+                        }
+                    } else {
+                        self.may_act(&window).await?;
+                    }
+                }
             }
             self.device.act(act).await
         })
+    }
+
+    fn setting<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, ScreenError>> {
+        self.device.setting(namespace, key)
+    }
+
+    fn home(&self) -> BoxFuture<'_, Result<Vec<String>, ScreenError>> {
+        self.device.home()
+    }
+
+    fn fragments<'a>(
+        &'a self,
+        activity: &'a str,
+        task: Option<u32>,
+    ) -> BoxFuture<'a, Result<Vec<String>, ScreenError>> {
+        self.device.fragments(activity, task)
     }
 }
 

@@ -21,15 +21,37 @@ struct FakeState {
     captures: usize,
     /// Brought to the front by the next capture, to show a race.
     after_capture: Option<Window>,
+    /// Brought to the front by the next read of the elements.
+    after_tree: Option<Window>,
+    /// System settings by key.
+    settings: Vec<(&'static str, String)>,
+    /// The fragments the app in front shows.
+    fragments: Vec<String>,
+}
+
+const LAUNCHER: &str = "com.android.launcher3";
+
+fn surface(package: &str, title: &str) -> Surface {
+    Surface {
+        package: package.into(),
+        title: title.into(),
+    }
 }
 
 fn window(package: &str) -> Window {
+    let title = format!("{package}/{package}.Main");
     Window {
-        focus: Some(format!("{package}/{package}.Main")),
+        focus: Some(title.clone()),
+        focus_package: Some(package.to_owned()),
         activity: Some(format!("{package}/.Main")),
         visible: vec![package.to_owned(), "com.android.systemui".to_owned()],
-        locked: false,
+        surfaces: vec![
+            surface("com.android.systemui", "StatusBar"),
+            surface(LAUNCHER, "Taskbar"),
+            surface(package, &title),
+        ],
         size: (1440, 3040),
+        ..Window::default()
     }
 }
 
@@ -59,6 +81,12 @@ impl Fake {
                 acts: Vec::new(),
                 captures: 0,
                 after_capture: None,
+                after_tree: None,
+                settings: vec![
+                    ("heads_up_notifications_enabled", "0".into()),
+                    ("zen_mode", "2".into()),
+                ],
+                fragments: Vec::new(),
             }),
         }
     }
@@ -71,8 +99,39 @@ impl Device for Arc<Fake> {
     }
 
     fn tree(&self, _all: bool) -> BoxFuture<'_, Result<Vec<Node>, ScreenError>> {
-        let nodes = self.state.lock().unwrap().nodes.clone();
+        let mut state = self.state.lock().unwrap();
+        let nodes = state.nodes.clone();
+        if let Some(next) = state.after_tree.take() {
+            state.window = next;
+        }
         Box::pin(async move { Ok(nodes) })
+    }
+
+    fn setting<'a>(
+        &'a self,
+        _namespace: &'a str,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, ScreenError>> {
+        let state = self.state.lock().unwrap();
+        let value = state
+            .settings
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.clone());
+        Box::pin(async move { Ok(value) })
+    }
+
+    fn home(&self) -> BoxFuture<'_, Result<Vec<String>, ScreenError>> {
+        Box::pin(async { Ok(vec![LAUNCHER.to_owned()]) })
+    }
+
+    fn fragments<'a>(
+        &'a self,
+        _activity: &'a str,
+        _task: Option<u32>,
+    ) -> BoxFuture<'a, Result<Vec<String>, ScreenError>> {
+        let fragments = self.state.lock().unwrap().fragments.clone();
+        Box::pin(async move { Ok(fragments) })
     }
 
     fn capture(&self) -> BoxFuture<'_, Result<Frame, ScreenError>> {
@@ -103,8 +162,19 @@ impl Device for Arc<Fake> {
 
 fn guarded(package: &str) -> (Arc<Fake>, Screen) {
     let fake = Arc::new(Fake::new(package));
-    let screen = Screen::new(Guard::new(Arc::clone(&fake), DEFAULT_DENY.iter().copied()));
+    let screen = Screen::new(Guard::new(Arc::clone(&fake), Policy::deny(DEFAULT_DENY)));
     (fake, screen)
+}
+
+/// A screen showing `package` that reads and works only `allow`.
+fn allowing(package: &str, allow: &[&str]) -> (Arc<Fake>, Screen) {
+    let fake = Arc::new(Fake::new(package));
+    let policy = Policy::deny(DEFAULT_DENY).allow(allow);
+    (Arc::clone(&fake), Screen::new(Guard::new(fake, policy)))
+}
+
+fn set(fake: &Fake, change: impl FnOnce(&mut FakeState)) {
+    change(&mut fake.state.lock().unwrap());
 }
 
 async fn output(screen: &Screen, operation: &str, input: Value) -> Value {
@@ -300,16 +370,44 @@ async fn the_shade_is_not_read_but_can_be_worked() {
             .await
             .starts_with("refused: ")
     );
-    // Swiping up to unlock is allowed.
+    // Only leaving, waking and swiping up, to close it or unlock, go
+    // through: nothing that could open a message, or answer one.
+    for (operation, input) in [
+        ("tap", json!({"x": 10, "y": 10})),
+        ("swipe", json!({"from": [370, 400], "to": [370, 1400]})),
+        ("type", json!({"text": "hi"})),
+        ("key", json!({"key": "enter"})),
+        ("key", json!({"key": "recents"})),
+    ] {
+        assert!(
+            error(&screen, operation, input.clone())
+                .await
+                .starts_with("refused: "),
+            "{operation} {input}"
+        );
+    }
+    assert!(fake.state.lock().unwrap().acts.is_empty());
     output(
         &screen,
         "swipe",
         json!({"from": [370, 1400], "to": [370, 400], "settleMs": 0, "look": false}),
     )
     .await;
+    for key in ["back", "home", "wake"] {
+        output(
+            &screen,
+            "key",
+            json!({"key": key, "settleMs": 0, "look": false}),
+        )
+        .await;
+    }
+    assert_eq!(fake.state.lock().unwrap().acts.len(), 4);
 
     // With nothing denied, nothing is refused.
-    let open = Screen::new(Guard::new(Arc::clone(&fake), Vec::<String>::new()));
+    let open = Screen::new(Guard::new(
+        Arc::clone(&fake),
+        Policy::deny(Vec::<String>::new()),
+    ));
     assert!(
         output(&open, "look", json!({}))
             .await
@@ -476,7 +574,7 @@ async fn an_action_whose_view_fails_is_still_done() {
     let fake = Arc::new(Fake::new("com.android.settings"));
     let screen = Screen::new(Guard::new(
         Unsettled(Arc::clone(&fake)),
-        DEFAULT_DENY.iter().copied(),
+        Policy::deny(DEFAULT_DENY),
     ));
     let tapped = output(&screen, "tap", json!({"x": 10, "y": 10, "settleMs": 0})).await;
     assert_eq!(fake.state.lock().unwrap().acts.len(), 1);
@@ -499,8 +597,8 @@ async fn a_step_refused_after_others_ran_says_so() {
     // The tap on e1 brings a denied app to the front, so the typing after it is refused.
     let fake = Arc::new(Fake::new("com.android.settings"));
     let screen = Screen::new(Guard::new(
-        OpensOnTap(Arc::clone(&fake)),
-        DEFAULT_DENY.iter().copied(),
+        OpensOnTap(Arc::clone(&fake), window(TELEGRAM)),
+        Policy::deny(DEFAULT_DENY),
     ));
     output(&screen, "look", json!({})).await;
     let refused = error(
@@ -519,8 +617,8 @@ async fn a_step_refused_after_others_ran_says_so() {
     );
 }
 
-/// A [`Device`] where a tap brings a denied app to the front.
-struct OpensOnTap(Arc<Fake>);
+/// A [`Device`] where a tap brings a window to the front.
+struct OpensOnTap(Arc<Fake>, Window);
 
 impl Device for OpensOnTap {
     fn window(&self) -> BoxFuture<'_, Result<Window, ScreenError>> {
@@ -537,8 +635,408 @@ impl Device for OpensOnTap {
 
     fn act<'a>(&'a self, act: &'a Act) -> BoxFuture<'a, Result<(), ScreenError>> {
         if matches!(act, Act::Tap { .. }) {
-            self.0.state.lock().unwrap().window = window(TELEGRAM);
+            self.0.state.lock().unwrap().window = self.1.clone();
         }
         self.0.act(act)
     }
+
+    fn home(&self) -> BoxFuture<'_, Result<Vec<String>, ScreenError>> {
+        self.0.home()
+    }
+}
+
+#[tokio::test]
+async fn a_deny_list_is_trimmed_and_denies_the_packages_under_each() {
+    let fake = Arc::new(Fake::new("org.telegram.messenger.web"));
+    let screen = Screen::new(Guard::new(
+        Arc::clone(&fake),
+        Policy::deny([" com.discord ", "org.telegram.messenger", ""]),
+    ));
+    let look = output(&screen, "look", json!({})).await;
+    assert!(
+        look["refused"]
+            .as_str()
+            .unwrap()
+            .contains("org.telegram.messenger.web")
+    );
+    // A package that only starts the same is not under it.
+    set(&fake, |state| {
+        *state = Fake::new("org.telegram.messengerx")
+            .state
+            .into_inner()
+            .unwrap();
+    });
+    assert!(
+        output(&screen, "look", json!({}))
+            .await
+            .get("elements")
+            .is_some()
+    );
+    set(&fake, |state| {
+        *state = Fake::new("com.discord").state.into_inner().unwrap();
+    });
+    assert!(
+        output(&screen, "look", json!({}))
+            .await
+            .get("refused")
+            .is_some()
+    );
+    for fork in ["org.thunderdog.challegram", "im.molly.app"] {
+        let (_, screen) = guarded(fork);
+        let look = output(&screen, "look", json!({})).await;
+        assert!(look.get("refused").is_some(), "{fork}");
+    }
+}
+
+#[tokio::test]
+async fn an_allow_list_reads_and_works_only_its_apps() {
+    let (fake, screen) = allowing("com.android.settings", &["com.android.settings"]);
+    // The app, the status bar and the taskbar around it are fine.
+    let look = output(&screen, "look", json!({})).await;
+    assert!(look.get("elements").is_some(), "{look}");
+    output(
+        &screen,
+        "tap",
+        json!({"element": "e1", "settleMs": 0, "look": false}),
+    )
+    .await;
+    assert!(matches!(
+        screen.call("screenshot", json!({})).await,
+        Reply::Shown { .. }
+    ));
+    // The keyboard is too.
+    set(&fake, |state| {
+        state
+            .window
+            .surfaces
+            .push(surface("com.android.inputmethod.latin", "InputMethod"));
+    });
+    assert!(
+        output(&screen, "look", json!({}))
+            .await
+            .get("elements")
+            .is_some()
+    );
+
+    // Only its apps are launched.
+    let refused = error(&screen, "launch", json!({"package": "com.android.chrome"})).await;
+    assert!(
+        refused.contains("opens only com.android.settings"),
+        "{refused}"
+    );
+    output(
+        &screen,
+        "launch",
+        json!({"package": "com.android.settings", "settleMs": 0}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_allow_list_refuses_every_other_app_on_the_screen() {
+    let (fake, screen) = allowing("com.android.settings", &["com.android.settings"]);
+    // Another app's window on the screen, even one not in focus, stops all
+    // but leaving.
+    set(&fake, |state| {
+        *state = Fake::new("com.android.settings")
+            .state
+            .into_inner()
+            .unwrap();
+        state
+            .window
+            .surfaces
+            .push(surface("org.example.chat", "PopupWindow:1"));
+    });
+    let look = output(&screen, "look", json!({})).await;
+    assert!(
+        look["refused"]
+            .as_str()
+            .unwrap()
+            .contains("org.example.chat"),
+        "{look}"
+    );
+    assert!(
+        error(&screen, "tap", json!({"x": 1, "y": 1}))
+            .await
+            .starts_with("refused: ")
+    );
+    assert!(
+        error(&screen, "screenshot", json!({}))
+            .await
+            .starts_with("refused: ")
+    );
+    output(
+        &screen,
+        "key",
+        json!({"key": "back", "settleMs": 0, "look": false}),
+    )
+    .await;
+
+    // So does another app in front, or the home screen.
+    for front in ["com.android.chrome", LAUNCHER] {
+        set(&fake, |state| {
+            *state = Fake::new(front).state.into_inner().unwrap();
+        });
+        assert!(
+            output(&screen, "look", json!({}))
+                .await
+                .get("refused")
+                .is_some(),
+            "{front}"
+        );
+        assert!(
+            error(&screen, "swipe", json!({"from": [1, 9], "to": [1, 2]}))
+                .await
+                .starts_with("refused: ")
+        );
+    }
+    // An element of another app is refused even when the windows were not.
+    set(&fake, |state| {
+        *state = Fake::new("com.android.settings")
+            .state
+            .into_inner()
+            .unwrap();
+        state.nodes.push(button("org.example.chat", "Hi", 0, 0));
+    });
+    assert!(
+        output(&screen, "look", json!({}))
+            .await
+            .get("refused")
+            .is_some()
+    );
+
+    // A denied app is denied even when allowed.
+    let (_, both) = allowing(TELEGRAM, &[TELEGRAM]);
+    assert!(
+        output(&both, "look", json!({}))
+            .await
+            .get("refused")
+            .is_some()
+    );
+    assert!(
+        error(&both, "launch", json!({"package": TELEGRAM}))
+            .await
+            .contains("may not open")
+    );
+}
+
+#[tokio::test]
+async fn windows_that_cannot_be_trusted_are_refused() {
+    let (fake, screen) = guarded("com.android.settings");
+    set(&fake, |state| {
+        state.window.unreadable = Some("a window's title runs over lines".into());
+    });
+    let look = output(&screen, "look", json!({})).await;
+    assert!(
+        look["refused"]
+            .as_str()
+            .unwrap()
+            .contains("runs over lines")
+    );
+    assert!(
+        error(&screen, "tap", json!({"x": 1, "y": 1}))
+            .await
+            .starts_with("refused: ")
+    );
+    assert!(
+        error(&screen, "screenshot", json!({}))
+            .await
+            .starts_with("refused: ")
+    );
+    output(
+        &screen,
+        "key",
+        json!({"key": "home", "settleMs": 0, "look": false}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_recent_apps_and_the_home_apps_menus_are_not_read() {
+    let (fake, screen) = guarded(LAUNCHER);
+    // The home screen itself is read, but its pixels are not taken.
+    assert!(
+        output(&screen, "look", json!({}))
+            .await
+            .get("elements")
+            .is_some()
+    );
+    assert!(
+        error(&screen, "screenshot", json!({}))
+            .await
+            .contains("home screen")
+    );
+    assert_eq!(fake.state.lock().unwrap().captures, 0);
+    for mark in [
+        "overview_panel",
+        "popup_container",
+        "deep_shortcuts_container",
+        "snapshot",
+    ] {
+        set(&fake, |state| {
+            let mut node = button(LAUNCHER, "", 0, 0);
+            node.id = format!("{LAUNCHER}:id/{mark}");
+            state.nodes = vec![node];
+        });
+        let look = output(&screen, "look", json!({})).await;
+        assert!(
+            look["refused"].as_str().unwrap().contains("recent apps"),
+            "{mark}"
+        );
+    }
+    // A recents activity of its own, as some launchers have.
+    set(&fake, |state| {
+        *state = Fake::new(LAUNCHER).state.into_inner().unwrap();
+        state.window.activity = Some(format!("{LAUNCHER}/com.android.quickstep.RecentsActivity"));
+    });
+    assert!(
+        output(&screen, "look", json!({})).await["refused"]
+            .as_str()
+            .unwrap()
+            .contains("recent apps")
+    );
+}
+
+#[tokio::test]
+async fn settings_pages_of_other_apps_notifications_are_not_read() {
+    let (fake, screen) = guarded("com.android.settings");
+    set(&fake, |state| {
+        state.window.activity =
+            Some("com.android.settings/.notification.history.NotificationHistoryActivity".into());
+    });
+    let look = output(&screen, "look", json!({})).await;
+    assert!(
+        look["refused"]
+            .as_str()
+            .unwrap()
+            .contains("NotificationHistory")
+    );
+    set(&fake, |state| {
+        state.window.activity = Some("com.android.settings/.SubSettings".into());
+        state.fragments = vec!["ReportFragment".into(), "ConversationListSettings".into()];
+    });
+    let look = output(&screen, "look", json!({})).await;
+    assert!(
+        look["refused"]
+            .as_str()
+            .unwrap()
+            .contains("ConversationListSettings")
+    );
+    assert!(
+        error(&screen, "screenshot", json!({}))
+            .await
+            .starts_with("refused: ")
+    );
+    // Other pages are read.
+    set(&fake, |state| {
+        state.fragments = vec!["TopLevelSettings".into()];
+    });
+    assert!(
+        output(&screen, "look", json!({}))
+            .await
+            .get("elements")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn settings_that_keep_messages_off_the_screen_must_go_on_holding() {
+    let (fake, screen) = guarded("com.android.settings");
+    assert!(
+        output(&screen, "look", json!({}))
+            .await
+            .get("elements")
+            .is_some()
+    );
+    for (key, value) in [("heads_up_notifications_enabled", "1"), ("zen_mode", "0")] {
+        set(&fake, |state| {
+            state
+                .settings
+                .iter_mut()
+                .find(|(name, _)| *name == key)
+                .unwrap()
+                .1 = value.into();
+        });
+        let look = output(&screen, "look", json!({})).await;
+        assert!(look["refused"].as_str().unwrap().contains(key), "{look}");
+        assert!(error(&screen, "screenshot", json!({})).await.contains(key));
+        set(&fake, |state| {
+            *state = Fake::new("com.android.settings")
+                .state
+                .into_inner()
+                .unwrap();
+        });
+        assert!(
+            output(&screen, "look", json!({}))
+                .await
+                .get("elements")
+                .is_some()
+        );
+    }
+    // Settings that did not hold at the start are not asked to.
+    let fake = Arc::new(Fake::new("com.android.settings"));
+    set(&fake, |state| state.settings.clear());
+    let screen = Screen::new(Guard::new(Arc::clone(&fake), Policy::deny(DEFAULT_DENY)));
+    assert!(
+        output(&screen, "look", json!({}))
+            .await
+            .get("elements")
+            .is_some()
+    );
+    set(&fake, |state| {
+        state.settings = vec![("zen_mode", "0".into())];
+    });
+    assert!(
+        output(&screen, "look", json!({}))
+            .await
+            .get("elements")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn what_comes_in_front_while_the_elements_are_read_is_checked() {
+    let (fake, screen) = guarded("com.android.settings");
+    let mut shade = window("com.android.settings");
+    shade.focus = Some(window::SHADE.into());
+    set(&fake, |state| state.after_tree = Some(shade));
+    let look = output(&screen, "look", json!({})).await;
+    assert!(look.get("elements").is_none(), "{look}");
+    assert!(look["refused"].as_str().unwrap().contains("shade"));
+}
+
+#[tokio::test]
+async fn each_step_of_a_type_checks_what_is_in_front() {
+    // Under an allow list, a tap that opens another app stops the typing.
+    let fake = Arc::new(Fake::new("com.android.settings"));
+    let screen = Screen::new(Guard::new(
+        OpensOnTap(Arc::clone(&fake), window("com.android.chrome")),
+        Policy::deny(DEFAULT_DENY).allow(["com.android.settings"]),
+    ));
+    output(&screen, "look", json!({})).await;
+    let refused = error(
+        &screen,
+        "type",
+        json!({"text": "hi", "element": "e1", "submit": true}),
+    )
+    .await;
+    assert!(
+        refused.starts_with("refused: after 1 of 3 steps ran"),
+        "{refused}"
+    );
+    // And so does the shade coming down.
+    let mut shade = window("com.android.settings");
+    shade.focus = Some(window::SHADE.into());
+    let fake = Arc::new(Fake::new("com.android.settings"));
+    let screen = Screen::new(Guard::new(
+        OpensOnTap(Arc::clone(&fake), shade),
+        Policy::deny(DEFAULT_DENY),
+    ));
+    output(&screen, "look", json!({})).await;
+    let refused = error(&screen, "type", json!({"text": "hi", "element": "e1"})).await;
+    assert!(
+        refused.starts_with("refused: after 1 of 2 steps ran"),
+        "{refused}"
+    );
+    assert_eq!(fake.state.lock().unwrap().acts.len(), 1);
 }
