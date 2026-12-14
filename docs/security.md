@@ -75,7 +75,14 @@ can prompt them. A token for `m`:
 The host trusts every process on its machine. It listens only on loopback
 and answers 403 to a `Host` that is not `localhost` or a loopback address,
 or an `Origin` that is sent and is not, so a web page can't reach it by DNS
-rebinding.
+rebinding. It answers 403 too to a request a browser marks
+`Sec-Fetch-Site: cross-site`, which a page makes with no `Origin` when it
+loads an image.
+
+An image a hand returned is served with `X-Content-Type-Options: nosniff`,
+`Content-Security-Policy: sandbox` and `Cross-Origin-Resource-Policy:
+same-origin`, so a browser shows it as the image it is and never as a page,
+and no other site's page shows it.
 
 Off loopback, set `MENSOR_TOKEN`, put TLS in front, and have hands dial
 `wss://`. A Postgres store is reached over TLS unless its URL says

@@ -41,10 +41,24 @@ forks, and the `Store` trait (`src/store.rs`).
   (`Item::Trimmed`) shows older results as a note, and the last image trim
   (`Item::ImagesTrimmed`) older images, so a request still depends only on
   the items before it, and changes once per summary or trim.
-- Images are counted, and shown, from their width and height alone
-  (`image_tokens`): the mind never decodes one. A summary is written from
-  text, every image a note. An image trim never leaves out the images of
-  results no step has been shown.
+- An image is checked once, when its result arrives (`Image::of`): its
+  header must say the type and size it claims. Its decoded size and SHA-256
+  are kept beside it, so nothing reads it again. From then on it is
+  counted, and shown, from its width and height alone (`image_tokens`).
+- A summary is written from text, every image a note: an image the model
+  had not been shown before a summary is lost to it. This is accepted.
+- An image trim never leaves out the images of results no step has been
+  shown, but for two that leave out every image: a failed request that
+  showed images (`failed`, so an image the model refuses cannot wedge the
+  mind) and `trim`. Each is an item, appended before `Failed` or after
+  `Trimmed`, so a request still depends only on the items before it.
+- `Settings::max_image_bytes` bounds the image data a mind holds: past it,
+  an image trim leaves the older out, shown or not. The mind lets go of the
+  data of every image before its last image trim (`shed_images`); its store
+  keeps it whole, so `items()` differs from the store there alone.
+- A step's count stands for the next request unless a summary or trim came
+  since; after an image trim, the next request is counted from its
+  messages.
 - A step's `under` is the fingerprint of the request that brought it
   (`ModelRequest::fingerprint`, taken from the request as sent). Its
   reasoning (`Block::Other`) goes back only to a request with the same.

@@ -25,7 +25,7 @@ results it holds.
 | From | Message | Means |
 | --- | --- | --- |
 | hand | `hello` | First on every connection: who it is, and where it stands. |
-| hand | `result` `{"id", "output"}`, `{"id", "output", "media"}` or `{"id", "error"}` | A call finished. `output` is any JSON; `media`, images it returned, below; `error` a string. |
+| hand | `result` `{"id", "output"}`, `{"id", "output", "media"}` or `{"id", "error"}` | A call finished. `output` is any JSON; `media`, images it returned, below; `error` a string. `"media": null` is no media, and `"output": null` beside an `error` is that error. |
 | hand | `refused` `{"id", "reason"}` | A call not above `lastId`, not started. The mind never sends such a call, so the host closes with 4000. |
 | mind | `call` `{"id", "capability", "operation", "input"}` | Do one thing. A hand gets one call at a time. |
 | mind | `cancel` `{"id"}` | Stop a running call. Its result follows, as an error. |
@@ -63,17 +63,23 @@ the model is shown with its `output`:
 
 | `media` item field | |
 | --- | --- |
-| `mediaType` | `image/png`, `image/jpeg` or `image/webp`. |
-| `width`, `height` | Its size in pixels, neither 0: the mind counts what it costs from them, as `width × height / 750` tokens. |
-| `data` | The image in standard base64, at most 4 MiB of it. |
+| `mediaType` | `image/png`, `image/jpeg` or `image/webp`, and what its bytes are. |
+| `width`, `height` | Its size in pixels, as its own header says, neither 0 nor more than 8000: the mind counts what it costs from them, as `width × height / 750` tokens of the image scaled to at most 1568 pixels on its longer side. |
+| `data` | The image in standard base64, padded as base64 is written, at most 4 MiB of it. |
 
-A result carries at most 4 images, never with `error`. mensor's hands send
-an error in place of a result whose images are not valid. A hand resizes what
+A result carries at most 4 images, never with `error`. The mind reads each
+image's header, PNG's `IHDR`, JPEG's start of frame or WebP's `VP8`, `VP8L`
+or `VP8X`, and takes it only if it is the type and size it says. A result
+whose images are not valid is stored as an error, and mensor's hands send
+that error in place of such a result. A hand resizes what
 it sends: an API refuses an image too large rather than shrinking it, and
 1568 pixels on the longer side is as much as any reads. A mind that is not
 to show images, or that has shown its newest few, tells the model each
 older one in a line, such as `[image left out: 743×1568 png]`; its history
-keeps them whole. The
+keeps them whole. A request with images that the model fails leaves every
+image out from then on, so an image a model will not read cannot fail
+every request after it. A summary is written from text alone, so an image
+the model had not been shown before a summary is never shown. The
 least a hand can do is the above: a fresh `boot`, `lastId` 0, empty lists,
 and a result for each call. Run again, it has a new boot, so the mind
 records the calls it left unfinished as unknown.
