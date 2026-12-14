@@ -1592,7 +1592,9 @@ struct Unstarted;
 struct Nothing;
 
 impl Started for Nothing {
-    fn stop(self: Box<Self>) {}
+    fn stop(self: Box<Self>) -> BoxFuture<'static, bool> {
+        Box::pin(async { true })
+    }
 }
 
 impl Spawn for Unstarted {
@@ -1603,6 +1605,10 @@ impl Spawn for Unstarted {
         _: std::path::PathBuf,
     ) -> BoxFuture<'_, Result<Box<dyn Started>, String>> {
         Box::pin(async { Ok(Box::new(Nothing) as Box<dyn Started>) })
+    }
+
+    fn keep(&self, _: &Path) -> bool {
+        false
     }
 }
 
@@ -3347,5 +3353,769 @@ async fn a_request_refused_for_its_image_after_a_trim_is_asked_again_without_it(
         !history()
             .iter()
             .any(|item| matches!(item, Item::Failed { .. }))
+    );
+}
+
+/// A harness in a shell script. `schema` lists one command, `tap`, whose
+/// `allow` is also the harness's policy. A request is answered with what
+/// it sent and one pixel. Each time it runs, the directory it runs in, the
+/// hand's token as it sees it and its command line are kept in `calls`
+/// beside it.
+const FAKE_HARNESS: &str = r#"#!/bin/sh
+here=$(dirname "$0")
+printf '%s|%s|%s\n' "$PWD" "${MENSOR_TOKEN-}" "$*" >> "$here/calls"
+for last; do :; done
+case "$*" in
+  *" stop --timeout 5000") exit 0 ;;
+esac
+case "$last" in
+  schema)
+    printf '{"commands":[{"name":"tap","description":"Tap.","input":{"type":"object","additionalProperties":false,"properties":{"x":{"type":"integer"},"allow":{"type":"array"}},"required":["x"]}}],"policy":{"type":"object","properties":{"allow":{"type":"array"}}}}\n'
+    exit 0 ;;
+esac
+printf '{"code":2,"view":"it changed","facts":{"request":%s},"stopped":{"reason":"changed"},"trace":[],"media":[{"mediaType":"image/png","width":1,"height":1,"data":"%s"}]}\n' "$last" "$PIXEL"
+exit 2
+"#;
+
+#[tokio::test]
+async fn a_harness_the_hand_offers_runs_under_its_policy_and_stops_with_it() {
+    let server = guarded().await;
+    server
+        .model
+        .then(vec![own("tu_1", "tap", json!({"x": 3, "allow": ["*"]}))])
+        .then(vec![text("Tapped.")]);
+    let root = tempfile::tempdir().unwrap();
+    let program = fake_harness(root.path());
+    let policy = root.path().join("policy.json");
+    std::fs::write(&policy, r#"{"allow": ["com.android.settings"]}"#).unwrap();
+    let dir = root.path().join("work");
+    std::fs::create_dir(&dir).unwrap();
+
+    let mut hand = common::spawn(
+        env!("CARGO_BIN_EXE_mensor-hand"),
+        &[
+            "--url",
+            &server.attach(),
+            "--mind",
+            "m",
+            "--hand",
+            "a1",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--capabilities",
+            "",
+            "--harness",
+            &format!("phone={}", program.display()),
+            "--harness-policy",
+            &format!("phone=@{}", policy.display()),
+            "--harness-env",
+            "phone=PIXEL",
+        ],
+        &[("MENSOR_TOKEN", "fake-host-token"), ("PIXEL", PIXEL)],
+    );
+    server.settled("m").await;
+    server.prompt("m", "tap it").await;
+    server.settled("m").await;
+
+    // The model is offered the command as the harness gives it: a policy
+    // field is the model's to narrow, and the harness refuses wider.
+    let tools = &server.model.requests()[0].tools;
+    let tap = tools.iter().find(|tool| tool.name == "tap").unwrap();
+    assert_eq!(tap.input["properties"]["x"], json!({"type": "integer"}));
+    assert!(tap.input["properties"].get("allow").is_some(), "{tap:?}");
+    assert!(!tools.iter().any(|tool| tool.name == "bash"));
+
+    let history = server.history("m");
+    let Outcome::Shown { output, media } = outcome(&history, "tu_1") else {
+        panic!("no images: {:?}", outcome(&history, "tu_1"));
+    };
+    assert_eq!(output["stopped"]["reason"], "changed");
+    assert_eq!(
+        output["facts"]["request"],
+        json!({"cmd": "tap", "x": 3, "allow": ["*"]})
+    );
+    assert_eq!(media.len(), 1);
+
+    // The hand stops the session before it exits.
+    assert!(hand.terminate().success());
+    let work = dir.canonicalize().unwrap();
+    let session = mensor::hand::Does::new(&work, None, &[])
+        .state()
+        .unwrap()
+        .join("phone");
+    let head = format!(
+        "--dir {} --json --policy {{\"allow\":[\"com.android.settings\"]}} ",
+        session.display()
+    );
+    let calls = std::fs::read_to_string(root.path().join("calls")).unwrap();
+    let calls: Vec<Vec<&str>> = calls
+        .lines()
+        .map(|line| line.splitn(3, '|').collect())
+        .collect();
+    let lines: Vec<&str> = calls.iter().map(|call| call[2]).collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines[0], format!("{head}schema"));
+    assert!(
+        lines[1].starts_with(&format!("{head}request ")),
+        "{lines:?}"
+    );
+    assert_eq!(lines[2], format!("{head}stop --timeout 5000"));
+    // Each in the hand's directory, and none with the hand's token.
+    for call in &calls {
+        assert_eq!(std::path::Path::new(call[0]), work, "{call:?}");
+        assert_eq!(call[1], "", "{call:?} saw the hand's token");
+    }
+}
+
+/// The fake harness, executable, in `root`.
+fn fake_harness(root: &std::path::Path) -> std::path::PathBuf {
+    let program = root.join("fake-harness");
+    executable(&program, FAKE_HARNESS);
+    program
+}
+
+#[tokio::test]
+async fn a_hand_with_a_shared_harness_is_not_offered_for_fork_or_clone_hand() {
+    // The fake harness does not say its sessions are independent.
+    for (share, offered) in [(false, false), (true, true)] {
+        let server = guarded().await;
+        server.model.then(vec![text("Hi.")]);
+        let root = tempfile::tempdir().unwrap();
+        let program = fake_harness(root.path());
+        let dir = root.path().join("work");
+        std::fs::create_dir(&dir).unwrap();
+        let harness = format!("phone={}", program.display());
+        let mut args = vec![
+            "--url",
+            &*server.attach(),
+            "--mind",
+            "m",
+            "--hand",
+            "a1",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--harness",
+            &harness,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        if share {
+            args.extend(["--harness-share".to_owned(), "phone".to_owned()]);
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut hand = common::spawn(
+            env!("CARGO_BIN_EXE_mensor-hand"),
+            &args,
+            &[("MENSOR_TOKEN", "fake-host-token")],
+        );
+        server.settled("m").await;
+        server.prompt("m", "hello").await;
+        server.settled("m").await;
+        let tools = &server.model.requests()[0].tools;
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert!(
+            names.contains(&"tap") && names.contains(&"bash"),
+            "{names:?}"
+        );
+        for own in ["fork", "clone_hand"] {
+            assert_eq!(names.contains(&own), offered, "share {share}: {names:?}");
+        }
+        // It never drove the harness, so it stops no session as it ends.
+        assert!(hand.terminate().success());
+        let calls = std::fs::read_to_string(root.path().join("calls")).unwrap();
+        assert!(
+            calls.lines().all(|line| line.ends_with(" schema")),
+            "{calls}"
+        );
+    }
+}
+
+/// A session a real tty-harness keeps in a folder of its own, made outside
+/// any hand: its shell holds a mark, so a test can tell it is still the
+/// same daemon.
+struct TtySession {
+    tty: std::path::PathBuf,
+    root: tempfile::TempDir,
+}
+
+impl TtySession {
+    /// One, when `TTY_HARNESS_BIN` names the harness.
+    fn start() -> Option<Self> {
+        let tty = std::path::PathBuf::from(std::env::var_os("TTY_HARNESS_BIN")?);
+        let session = Self {
+            tty,
+            root: tempfile::tempdir().unwrap(),
+        };
+        std::fs::create_dir(session.work()).unwrap();
+        assert!(
+            session
+                .request(r#"{"cmd":"start","argv":["bash"]}"#)
+                .status
+                .success()
+        );
+        let marked = session.request(r#"{"cmd":"run","line":"MARK=still-here"}"#);
+        assert!(marked.status.success());
+        Some(session)
+    }
+
+    fn dir(&self) -> std::path::PathBuf {
+        self.root.path().join("s")
+    }
+
+    fn work(&self) -> std::path::PathBuf {
+        self.root.path().join("work")
+    }
+
+    fn request(&self, line: &str) -> std::process::Output {
+        std::process::Command::new(&self.tty)
+            .arg("--dir")
+            .arg(self.dir())
+            .args(["--json", "request", line])
+            .output()
+            .unwrap()
+    }
+
+    /// Whether the daemon the session started serves still: the socket is
+    /// there, and its shell still holds the mark.
+    fn alive(&self) -> bool {
+        if !self.dir().join("sock").exists() {
+            return false;
+        }
+        let echoed = self.request(r#"{"cmd":"run","line":"echo \"mark=$MARK\""}"#);
+        String::from_utf8_lossy(&echoed.stdout).contains("mark=still-here")
+    }
+
+    /// The flags that point a hand's `tty` harness at this session.
+    fn flags(&self) -> Vec<String> {
+        vec![
+            "--dir".into(),
+            self.work().display().to_string(),
+            "--capabilities".into(),
+            String::new(),
+            "--harness".into(),
+            format!("tty={}", self.tty.display()),
+            "--harness-dir".into(),
+            format!("tty={}", self.dir().display()),
+        ]
+    }
+}
+
+impl Drop for TtySession {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new(&self.tty)
+            .arg("--dir")
+            .arg(self.dir())
+            .arg("stop")
+            .stdout(std::process::Stdio::null())
+            .status();
+    }
+}
+
+fn hand_with(args: &[String], vars: &[(&str, &str)]) -> common::Running {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    common::spawn(env!("CARGO_BIN_EXE_mensor-hand"), &args, vars)
+}
+
+/// A real tty-harness, when `TTY_HARNESS_BIN` names one: a hand that never
+/// drives the session it is pointed at leaves it be, whether it fails to
+/// start, cannot reach its mind, or connects and sits idle.
+#[tokio::test]
+async fn a_hand_that_never_drives_an_existing_session_leaves_it_be() {
+    let Some(session) = TtySession::start() else {
+        return;
+    };
+    assert!(session.alive());
+    for (url, capabilities) in [("ws://127.0.0.1:9/v1/attach", "bogus"), ("not a url", "")] {
+        let mut args = vec![
+            "--url".to_owned(),
+            url.to_owned(),
+            "--mind".into(),
+            "m".into(),
+            "--hand".into(),
+            "a1".into(),
+        ];
+        args.extend(session.flags());
+        args[9] = capabilities.to_owned();
+        let mut hand = hand_with(&args, &[]);
+        assert!(!hand.0.wait().unwrap().success(), "{url}: the hand ran");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(session.alive(), "{url}: the session did not survive");
+    }
+
+    // One that connects, is never asked for anything, and is stopped.
+    let server = guarded().await;
+    let url = server.attach();
+    let mut args = vec![
+        "--url".to_owned(),
+        url,
+        "--mind".into(),
+        "m".into(),
+        "--hand".into(),
+        "a1".into(),
+    ];
+    args.extend(session.flags());
+    let mut hand = hand_with(&args, &[("MENSOR_TOKEN", "fake-host-token")]);
+    server.settled("m").await;
+    assert!(hand.terminate().success());
+    assert!(session.alive(), "an idle hand stopped the session");
+}
+
+/// A real tty-harness, when `TTY_HARNESS_BIN` names one: a hand that drove
+/// a session ends it as it is stopped.
+#[tokio::test]
+async fn a_hand_that_drove_a_session_ends_it() {
+    let Some(session) = TtySession::start() else {
+        return;
+    };
+    let server = guarded().await;
+    server
+        .model
+        .then(vec![own("tu_1", "run", json!({"line": "echo driven"}))])
+        .then(vec![text("Ran.")]);
+    let mut args = vec![
+        "--url".to_owned(),
+        server.attach(),
+        "--mind".into(),
+        "m".into(),
+        "--hand".into(),
+        "a1".into(),
+    ];
+    args.extend(session.flags());
+    let mut hand = hand_with(&args, &[("MENSOR_TOKEN", "fake-host-token")]);
+    server.settled("m").await;
+    server.prompt("m", "run it").await;
+    server.settled("m").await;
+    let history = server.history("m");
+    let output = match outcome(&history, "tu_1") {
+        Outcome::Output(output) | Outcome::Shown { output, .. } => output,
+        other => panic!("the run failed: {other:?}"),
+    };
+    assert!(
+        output["view"].as_str().unwrap().contains("driven"),
+        "{output}"
+    );
+    assert!(hand.terminate().success());
+    assert!(
+        !session.dir().join("sock").exists(),
+        "the session outlived its hand"
+    );
+}
+
+/// A harness whose sessions are independent, which records each call as
+/// `$PWD|args`, makes its session's folder as it is driven, and whose stop
+/// fails while `stubborn` is beside it.
+const STUBBORN_HARNESS: &str = r#"#!/bin/sh
+here=$(dirname "$0")
+printf '%s|%s\n' "$PWD" "$*" >> "$here/calls"
+for last; do :; done
+case "$*" in
+  *" stop --timeout 5000") [ -e "$here/stubborn" ] && exit 1; exit 0 ;;
+esac
+case "$last" in
+  schema)
+    printf '{"commands":[{"name":"tap","description":"Tap.","input":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}],"sessions":"independent"}\n'
+    exit 0 ;;
+esac
+mkdir -p "$2"
+printf '{"code":0,"view":"tapped"}\n'
+exit 0
+"#;
+
+/// Answers a mind whose model clones `a1` and taps through the clone's
+/// harness.
+fn cloning_and_tapping(request: &ModelRequest) -> ModelReply {
+    let told = told(request);
+    reply(if told.contains("tapped") {
+        vec![text("Tapped in the clone.")]
+    } else if told.contains("a1-2") {
+        vec![own("tu_t", "tap", json!({"x": 1, "hand": "a1-2"}))]
+    } else {
+        vec![own("tu_c", "clone_hand", json!({}))]
+    })
+}
+
+#[tokio::test]
+async fn a_clone_started_again_and_let_go_at_once_stops_its_session_before_its_copy_goes() {
+    let server = guarded().await;
+    for _ in 0..3 {
+        server.model.then_with(cloning_and_tapping);
+    }
+    let root = tempfile::tempdir().unwrap();
+    let program = root.path().join("harness");
+    executable(&program, STUBBORN_HARNESS);
+    let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
+    std::fs::create_dir(&dir).unwrap();
+    let harness = format!("a={}", program.display());
+    let start = || {
+        common::spawn(
+            env!("CARGO_BIN_EXE_mensor-hand"),
+            &[
+                "--url",
+                &server.attach(),
+                "--mind",
+                "m",
+                "--hand",
+                "a1",
+                "--dir",
+                dir.to_str().unwrap(),
+                "--clones",
+                clones.to_str().unwrap(),
+                "--harness",
+                &harness,
+            ],
+            &[("MENSOR_TOKEN", "fake-host-token")],
+        )
+    };
+    let calls = || std::fs::read_to_string(root.path().join("calls")).unwrap_or_default();
+    let stops = || {
+        calls()
+            .lines()
+            .filter(|line| line.ends_with(" stop --timeout 5000"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    // The clone drives its harness.
+    let mut hand = start();
+    server.settled_with("m", &["a1"]).await;
+    server.prompt("m", "clone yourself, and tap there").await;
+    eventually("the clone tapped", || async {
+        said(&server.history("m")) == ["Tapped in the clone."]
+    })
+    .await;
+    let copy = only_in(&clones.join("m"));
+    let session = clones
+        .join(".state")
+        .join(format!("m~{}", copy.file_name().unwrap().to_str().unwrap()))
+        .join("a");
+    assert!(
+        calls().contains(&format!("{}|--dir {} ", copy.display(), session.display())),
+        "{}",
+        calls()
+    );
+
+    // The process stops, and its clone's session does not.
+    std::fs::write(root.path().join("stubborn"), "").unwrap();
+    assert!(hand.terminate().success());
+    let failed = stops().len();
+    assert!(
+        stops()
+            .iter()
+            .any(|stop| stop.contains(&session.display().to_string())),
+        "{:?}",
+        stops()
+    );
+
+    // Started again, the clone is let go before any request: its session is
+    // still asked to end, and as it does not, its copy and state are kept.
+    let mut hand = start();
+    server.settled_with("m", &["a1", "a1-2"]).await;
+    server.host.release(&name("m"), name("a1-2")).await.unwrap();
+    server.settled_with("m", &["a1"]).await;
+    eventually("the clone's session is asked to end", || async {
+        stops().len() > failed && session.parent().unwrap().join(".left-over").exists()
+    })
+    .await;
+    assert!(
+        stops()
+            .last()
+            .unwrap()
+            .contains(&session.display().to_string())
+    );
+    assert!(copy.exists() && session.parent().unwrap().exists());
+    assert!(hand.terminate().success());
+
+    // Once its session can end, the next start removes both.
+    std::fs::remove_file(root.path().join("stubborn")).unwrap();
+    let asked = stops().len();
+    let _hand = start();
+    server.settled_with("m", &["a1"]).await;
+    eventually("the clone left over is removed", || async {
+        !copy.exists() && !session.parent().unwrap().exists()
+    })
+    .await;
+    assert_eq!(stops().len(), asked + 1, "{:?}", stops());
+}
+
+#[tokio::test]
+async fn a_clone_whose_harness_is_no_longer_given_is_kept_when_let_go() {
+    let server = guarded().await;
+    for _ in 0..3 {
+        server.model.then_with(cloning_and_tapping);
+    }
+    let root = tempfile::tempdir().unwrap();
+    let program = root.path().join("harness");
+    executable(&program, STUBBORN_HARNESS);
+    let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
+    std::fs::create_dir(&dir).unwrap();
+    let harness = format!("a={}", program.display());
+    let start = |given: bool| {
+        let mut args = vec![
+            "--url",
+            &*server.attach(),
+            "--mind",
+            "m",
+            "--hand",
+            "a1",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--clones",
+            clones.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        if given {
+            args.extend(["--harness".to_owned(), harness.clone()]);
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        common::spawn(
+            env!("CARGO_BIN_EXE_mensor-hand"),
+            &args,
+            &[("MENSOR_TOKEN", "fake-host-token")],
+        )
+    };
+    let stops = || {
+        std::fs::read_to_string(root.path().join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.ends_with(" stop --timeout 5000"))
+            .count()
+    };
+
+    // The clone drives its harness, and its stop fails as the process ends.
+    let mut hand = start(true);
+    server.settled_with("m", &["a1"]).await;
+    server.prompt("m", "clone yourself, and tap there").await;
+    eventually("the clone tapped", || async {
+        said(&server.history("m")) == ["Tapped in the clone."]
+    })
+    .await;
+    let copy = only_in(&clones.join("m"));
+    let state = clones
+        .join(".state")
+        .join(format!("m~{}", copy.file_name().unwrap().to_str().unwrap()));
+    assert!(state.join("a").is_dir());
+    std::fs::write(root.path().join("stubborn"), "").unwrap();
+    assert!(hand.terminate().success());
+    std::fs::remove_file(root.path().join("stubborn")).unwrap();
+    let asked = stops();
+
+    // Started again without the harness, the clone is let go: its session
+    // cannot be stopped, so its copy and state are kept, marked.
+    let mut hand = start(false);
+    server.settled_with("m", &["a1", "a1-2"]).await;
+    server.host.release(&name("m"), name("a1-2")).await.unwrap();
+    server.settled_with("m", &["a1"]).await;
+    eventually("the clone is marked left over", || async {
+        state.join(".left-over").exists()
+    })
+    .await;
+    assert!(copy.exists() && state.join("a").is_dir());
+    assert_eq!(stops(), asked);
+    assert!(hand.terminate().success());
+
+    // Started again without it, the clone is still kept, and not started.
+    let mut hand = start(false);
+    server.settled_with("m", &["a1"]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(server.status("m").await.unwrap().hands, [name("a1")]);
+    assert!(copy.exists() && state.join(".left-over").exists());
+    assert!(hand.terminate().success());
+
+    // Given the harness again, the next start stops it, and both go.
+    let _hand = start(true);
+    server.settled_with("m", &["a1"]).await;
+    eventually("the clone left over is removed", || async {
+        !copy.exists() && !state.exists()
+    })
+    .await;
+    assert_eq!(stops(), asked + 1);
+}
+
+#[tokio::test]
+async fn a_clone_let_go_whose_copy_cannot_be_removed_is_not_started_again() {
+    if common::skipped_as_root("a_clone_let_go_whose_copy_cannot_be_removed_is_not_started_again") {
+        return;
+    }
+    let server = Server::start(Config::default()).await;
+    server
+        .model
+        .then(vec![own("tu_c", "clone_hand", json!({}))])
+        .then(vec![text("Cloned.")]);
+    let root = tempfile::tempdir().unwrap();
+    let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
+    std::fs::create_dir(&dir).unwrap();
+    let hands = server.cloning_hand("main", "local", &dir, &clones);
+    server.settled_with("main", &["local"]).await;
+    server.prompt("main", "clone yourself").await;
+    server.settled_with("main", &["local", "local-2"]).await;
+    let copy = only_in(&clones.join("main"));
+    let marker = clones
+        .join(".state")
+        .join(format!(
+            "main~{}",
+            copy.file_name().unwrap().to_str().unwrap()
+        ))
+        .join(".left-over");
+
+    // Its mind's folder read-only, the clone let go keeps its copy, marked.
+    let read_only = ReadOnly::set(&clones.join("main"));
+    server
+        .host
+        .release(&name("main"), name("local-2"))
+        .await
+        .unwrap();
+    eventually("the clone is marked left over", || async {
+        marker.exists()
+    })
+    .await;
+    assert!(copy.exists());
+    hands.stop();
+    hands.ended().await.unwrap();
+
+    // Started again, the clone is not.
+    let again = server.cloning_hand("main", "local", &dir, &clones);
+    server.settled_with("main", &["local"]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(server.status("main").await.unwrap().hands, [name("local")]);
+    assert!(copy.exists() && marker.exists());
+    again.stop();
+    again.ended().await.unwrap();
+
+    // Once it can be, the next start removes it.
+    drop(read_only);
+    let _last = server.cloning_hand("main", "local", &dir, &clones);
+    server.settled_with("main", &["local"]).await;
+    eventually("the clone left over is removed", || async {
+        !copy.exists() && !marker.parent().unwrap().exists()
+    })
+    .await;
+}
+
+/// A folder made read-only, and writable again as it is dropped.
+struct ReadOnly(std::path::PathBuf);
+
+impl ReadOnly {
+    fn set(dir: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        Self(dir.to_owned())
+    }
+}
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[tokio::test]
+async fn a_clone_let_go_whose_state_cannot_be_read_is_kept_and_says_why() {
+    if common::skipped_as_root("a_clone_let_go_whose_state_cannot_be_read_is_kept_and_says_why") {
+        return;
+    }
+    let server = guarded().await;
+    for _ in 0..3 {
+        server.model.then_with(cloning_and_tapping);
+    }
+    let root = tempfile::tempdir().unwrap();
+    let program = root.path().join("harness");
+    executable(&program, STUBBORN_HARNESS);
+    let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
+    std::fs::create_dir(&dir).unwrap();
+    let harness = format!("a={}", program.display());
+    let log = root.path().join("log");
+    let start = || {
+        common::spawn_logging(
+            env!("CARGO_BIN_EXE_mensor-hand"),
+            &[
+                "--url",
+                &server.attach(),
+                "--mind",
+                "m",
+                "--hand",
+                "a1",
+                "--dir",
+                dir.to_str().unwrap(),
+                "--clones",
+                clones.to_str().unwrap(),
+                "--harness",
+                &harness,
+            ],
+            &[("MENSOR_TOKEN", "fake-host-token")],
+            std::fs::File::create(&log).unwrap(),
+        )
+    };
+
+    let mut hand = start();
+    server.settled_with("m", &["a1"]).await;
+    server.prompt("m", "clone yourself, and tap there").await;
+    eventually("the clone tapped", || async {
+        said(&server.history("m")) == ["Tapped in the clone."]
+    })
+    .await;
+    let copy = only_in(&clones.join("m"));
+    let state = clones
+        .join(".state")
+        .join(format!("m~{}", copy.file_name().unwrap().to_str().unwrap()));
+    assert!(state.join("a").is_dir());
+
+    // Its state unreadable, the clone let go is kept, and the log says why.
+    {
+        let _unreadable = Unreadable::set(&state);
+        server.host.release(&name("m"), name("a1-2")).await.unwrap();
+        server.settled_with("m", &["a1"]).await;
+        eventually("the hand says why it keeps the clone", || async {
+            let log = std::fs::read_to_string(&log).unwrap_or_default();
+            log.contains(&state.display().to_string()) && log.contains("PermissionDenied")
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(copy.exists());
+        assert!(std::fs::symlink_metadata(&state).is_ok());
+    }
+    assert!(state.join("a").is_dir() && copy.exists() && state.join(".left-over").exists());
+    assert!(hand.terminate().success());
+}
+
+/// A folder made unreadable, mode 0, and its owner's again as it is
+/// dropped.
+struct Unreadable(std::path::PathBuf);
+
+impl Unreadable {
+    fn set(dir: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        Self(dir.to_owned())
+    }
+}
+
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// Makes `path` an executable holding `contents`, written by another
+/// process: one this process wrote could still be open for writing in a
+/// child another test forked meanwhile, and could not run ("Text file
+/// busy").
+fn executable(path: &std::path::Path, contents: &str) {
+    let source = path.with_extension("source");
+    std::fs::write(&source, contents).unwrap();
+    let installed = std::process::Command::new("install")
+        .args(["-m", "755"])
+        .arg(&source)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(
+        installed.success(),
+        "{} could not be installed",
+        path.display()
     );
 }

@@ -23,6 +23,74 @@ die with it. Still open:
 - whatever holds the variables around mensor: a shell script, an init such
   as tini, a `docker exec` shell.
 
+## Harnesses
+
+Who does what is fixed. mensor discovers a harness's commands, supplies
+its configuration, sends requests and asks its sessions to stop.
+harness-kit owns the daemon: it creates it, knows its identity, holds its
+lock, ends it and cleans up after it, and kills only a daemon whose
+identity it can check. Each harness owns its environment, and enforces
+its policy in it. mensor never looks for a daemon or signals one.
+
+A harness runs as the hand's user, in the hand's directory, with a cleared
+environment: `PATH`, `HOME`, the locale, a few more and Android's own, and
+only what `--harness-env` names besides. The hand's token and model keys
+are never among them, for `schema`, requests or `stop`, and so never in
+the daemon it starts.
+
+Its policy, such as which apps or sites it may reach, is the hand's. It
+is given with `--policy` on every run, the daemon starts under it and
+keeps it, and a client with another is refused. A request may carry a
+policy field, which the model sees and may set, but harness-kit lets it
+only narrow the policy: a request that would loosen it is refused, and
+harness-kit's conformance checks each harness for that. A harness that
+declares no policy is refused one, rather than run without it. A harness
+enforces its policy itself, so a policy is only as strong as that harness:
+give a hand that holds a harness for confinement no `commands` or
+`files`, which reach past it. Its session directory, `sock` included, is
+the hand's user's, and whoever reaches `sock` drives the harness, within
+its policy. By default it is outside the hand's directory, in
+`<clones>/.state/<ID>/NAME`, where `.state` and each hand's `<ID>` are mode
+0700, so neither a command in the directory nor a clone's copy of it
+reaches the session's socket, lock or log.
+
+A hand owns a session of its own only once it has sent a request through
+it, and ends only the sessions it has driven: a hand pointed with
+`--harness-dir` at a session another left leaves it be if it fails to
+start, cannot reach its mind, or connects and is never asked to use it. A
+clone's state folder is made for that clone alone, so whatever runs there
+is its own: letting a clone go, or undoing one, always stops its sessions
+before its folders are removed, even after a restart in which it drove
+nothing. Mensor never deletes what it could not stop. A clone's copy, where
+the daemon works, and its state, which holds harness-kit's record of the
+daemon, are kept and the state is marked in each of these cases:
+
+- a stop fails;
+- the state holds a session of a harness the hand is no longer given,
+  which mensor cannot stop because it never runs a program named in a
+  session's record;
+- the copy or state cannot be removed.
+
+The copy is removed first and the state with its marker last, so a copy
+is never started again for losing its marker. No hand is started on a
+marked copy. The hand's next start looks only in its own clones folder: it
+takes a marked state's ID only if it names one mind and one copy, derives
+both paths from that folder and the ID, refuses any reached through a link,
+stops the sessions again, and removes both only once every stop exits 0. No
+path is recorded, so a copied or moved clones folder never reaches back into
+the original. Only a path that is not there counts as absent. One that cannot
+be read for any other reason keeps its clone as it is, neither started nor
+removed, and the error is logged. A copy of a clone that failed to start,
+which can be neither removed nor renamed, is marked left over in its state
+instead. Only if that also fails is it left to the operator, with an error
+logged, since it could then be started again.
+
+A harness whose sessions are shared, such as one that drives a phone's
+screen, gives every session the same thing to act on. A hand with one
+does not offer `clone`, so its mind is offered neither `fork` nor
+`clone_hand` for it and two minds do not drive it at once, unless
+`--harness-share` says they may.
+
 ## Tokens
 
 With `MENSOR_TOKEN` set, every request needs `Authorization: Bearer <token>`,

@@ -64,7 +64,7 @@ curl -sN $api/m/events
 
 | Hand | Runs | Reaches its mind by | Can do |
 | --- | --- | --- | --- |
-| `mensor hand` | in its own process, anywhere | WebSocket | `commands`, `files`, `clone` |
+| `mensor hand` | in its own process, anywhere | WebSocket | `commands`, `files`, `clone`, harnesses |
 | `local` of `mensor run` | in the host | memory | `commands`, `files`, `clone` |
 | `local` on Cloudflare | in the mind's Durable Object | memory | `files`, `fetch` |
 | your own program | anywhere | WebSocket, speaking [the protocol](docs/protocol.md) | what it declares |
@@ -75,12 +75,53 @@ curl -sN $api/m/events
 | `files` | `read`, `write`, `edit`, `list` | A relative path starts at `--dir`; nothing confines it. `read` returns at most 256 KiB. |
 | `fetch` | `fetch` | An HTTP request. Cloudflare only. |
 | `clone` | | Copies the hand, for `fork` and `clone_hand`. |
+| a harness, `--harness NAME=PATH` | its commands | Drives one environment through a program that keeps [harness-kit](https://github.com/Savid/harness-kit)'s contract: a terminal, a phone's screen, a browser. |
 
 - Every hand tool takes `hand`, optional while the mind has one. Calls to
   different hands run at once; calls to one hand, in order.
 - A new capability is a `mensor_hand::Capability`. A hand in another
   language speaks the protocol, as [examples/own-hand](examples/own-hand)
   and [examples/opencode](examples/opencode) do.
+- A harness is a program, not a library: `PATH schema` lists its
+  commands, and each becomes an operation of the capability `NAME` with
+  the command's input schema. A call runs `PATH --dir D --json request
+  '<input>'`, whose daemon keeps the environment between calls, and its
+  reply comes back with its images. Every run of it is in `--dir`, with
+  `PATH`, `HOME`, the locale and a few more of the hand's variables
+  (Android's own on Android), and those `--harness-env NAME=VAR` names.
+- `--harness-policy NAME=JSON|@FILE` sets what the harness may do, such as
+  an allow list. It is passed as `--policy` every time: the daemon starts
+  under it and keeps it, and a request may only narrow it. A harness that
+  declares no policy is refused one.
+- The session lives in `--harness-dir NAME=DIR`, or by default in a
+  private folder outside the hand's directory,
+  `<clones>/.state/<ID>/NAME`, mode 0700, one per hand and per clone; a
+  clone's ID is its copy's, `<mind>~<hand>.<code>`. A hand owns a session
+  of its own once it sends a request through it, and leaves an idle one
+  alone, since `--harness-dir` may point it at another's. A clone's state
+  is made for it alone, so it owns its sessions from the start. A hand
+  ends the sessions it owns as it ends, and a clone's before its copy is
+  removed, with `PATH --dir D stop --timeout 5000`: harness-kit ends the
+  daemon. Mensor never deletes what it could not stop, and never forgets a
+  leftover until it is gone. A clone's copy and state are kept, the state
+  marked `.left-over`, when a stop fails, or when the state holds a session
+  of a harness the hand is no longer given (re-add that `--harness`, or
+  stop and remove the folder by hand), or when either cannot be removed. The
+  copy is removed first and the state, with its marker, last. No hand is
+  started on a marked copy. The next start finds such states in its own
+  clones folder, stops them again, and removes them only once stop exits
+  0. A copy with no state folder ran no harness, and starts again as usual.
+- A harness's `schema` says whether two sessions act on the same thing,
+  such as one screen: `"sessions": "shared"`, which a harness that does not
+  say is taken to be. A hand with a shared harness has no `clone`, so its
+  mind gets no `fork` or `clone_hand` for it, unless `--harness-share
+  NAME` lets it.
+
+  ```bash
+  mensor hand --mind m --hand phone --capabilities '' \
+    --harness android=/usr/local/bin/android-harness \
+    --harness-policy android='{"allow": ["com.android.settings"]}'
+  ```
 - A result can include [images](docs/protocol.md#images). In
   [examples/image-hand](examples/image-hand) a hand draws a card and the
   model reads its colours.
@@ -136,7 +177,12 @@ released every hand: release a dead one with `POST /v1/minds/{m}/release`.
 | `--mind`, `--hand` | | Its mind and its name in it. `run` uses `--mind main` and the hand `local`. |
 | `--dir` | `.` | Where commands run. One process per directory. |
 | `--clones` | `<dir>.clones` | Where clones are copied. A process starts a hand on every copy there for its mind, so give each process its own. |
-| `--capabilities` | `commands,files,clone` | What it can do. |
+| `--capabilities` | `commands,files,clone` | What it can do. `''` is none, for a hand of harnesses alone. |
+| `--harness` | none | `NAME=PATH`: a [harness](#hands) to offer as the capability `NAME`. Repeat it for more. |
+| `--harness-policy` | none | `NAME=JSON` or `NAME=@FILE`: the policy that harness runs under. |
+| `--harness-dir` | `<clones>/.state/<ID>/NAME` | `NAME=DIR`: where its session lives, relative to `--dir`. A clone's is always its own state folder's. |
+| `--harness-env` | none | `NAME=VAR[,VAR…]`: more of the hand's variables that harness is given. Never its token or model keys. |
+| `--harness-share` | none | `NAME`: a harness whose sessions are shared that the hand may still be cloned with. |
 
 | Variable | Default | |
 | --- | --- | --- |

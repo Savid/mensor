@@ -10,7 +10,8 @@
 //! [`capabilities::Commands`] runs shell commands, [`capabilities::Files`]
 //! reads and writes files, and [`capabilities::Cloning`] copies the hand's
 //! directory and starts a hand on each copy, for the mind's `fork` and
-//! `clone_hand`.
+//! `clone_hand`. [`capabilities::Harness`] offers the commands of a
+//! harness, a program that keeps harness-kit's contract.
 
 pub mod capabilities;
 mod driver;

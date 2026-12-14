@@ -48,6 +48,16 @@ impl Drop for Running {
 /// The binary `bin` with no environment but `PATH` and `vars`, its output
 /// thrown away.
 pub(crate) fn spawn(bin: &str, args: &[&str], vars: &[(&str, &str)]) -> Running {
+    spawn_logging(bin, args, vars, Stdio::null())
+}
+
+/// Starts `bin` as [`spawn`] does, its log, on standard error, to `log`.
+pub(crate) fn spawn_logging(
+    bin: &str,
+    args: &[&str],
+    vars: &[(&str, &str)],
+    log: impl Into<Stdio>,
+) -> Running {
     let child = Command::new(bin)
         .args(args)
         .env_clear()
@@ -55,7 +65,7 @@ pub(crate) fn spawn(bin: &str, args: &[&str], vars: &[(&str, &str)]) -> Running 
         .envs(vars.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(log)
         .spawn()
         .unwrap();
     Running(child)
