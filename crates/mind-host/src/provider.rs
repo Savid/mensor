@@ -29,7 +29,9 @@ impl Provider {
         let http = Client::builder()
             .timeout(config.timeout)
             .build()
-            .map_err(|error| ModelError(format!("the HTTP client could not be made: {error}")))?;
+            .map_err(|error| {
+                ModelError::new(format!("the HTTP client could not be made: {error}"))
+            })?;
         Ok(Self { http, config })
     }
 
@@ -75,7 +77,7 @@ impl Provider {
             .body(post.body);
         for (name, value) in &post.headers {
             let mut value = HeaderValue::from_str(value)
-                .map_err(|_| ModelError(format!("{name} is not a valid header")))?;
+                .map_err(|_| ModelError::new(format!("{name} is not a valid header")))?;
             value.set_sensitive(true);
             sending = sending.header(*name, value);
         }
@@ -341,7 +343,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(
-            error.0,
+            error.message,
             "the model answered 401: authentication_error: bad key (request req_1)"
         );
     }

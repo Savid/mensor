@@ -148,10 +148,14 @@ released every hand: release a dead one with `POST /v1/minds/{m}/release`.
 
 The Messages API needs Claude 4.6 or later. The model sees at most 96 KiB
 of result text per step, a long result losing its middle. The mind keeps
-up to 64 MiB of base64 image data in its active window, leaving out older
-images first, even those the model has yet to see. The history keeps the
-full results. Summaries use text alone. If a request with images fails,
-the mind leaves those images out of future requests.
+up to 24 MiB of base64 image data in its active window, leaving out older
+images first, even those the model has yet to see: a request then stays
+under the 32 MB most platforms serving Claude accept (Anthropic's own API
+takes 128 MB, Amazon Bedrock 20 MB). The history keeps the full results.
+Summaries use text alone. If the API refuses a request with images as
+written (a 4xx other than 408, 409 or 429), the mind leaves those images
+out of future requests. A request that failed because the API was busy or
+could not be reached keeps them.
 
 ## API
 

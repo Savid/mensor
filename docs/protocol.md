@@ -86,7 +86,8 @@ edge down to at most 1568 pixels. It sends the original bytes.
 
 The history keeps each image. The model sees a note such as
 `[image left out: 96×64 png]` for images outside its window. A summary
-uses text alone. If a request with images fails, later requests omit those
+uses text alone. If the model's API refuses a request with images as
+written (a 4xx other than 408, 409 or 429), later requests omit those
 images so a rejected image cannot keep the mind from continuing.
 
 ## Delivery

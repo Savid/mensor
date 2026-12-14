@@ -94,7 +94,7 @@ impl Model for Scripted {
         let script = lock(&self.replies).pop_front();
         let reply = match script {
             Some(script) => Ok(script(&request)),
-            None => Err(ModelError("the script has no reply left".into())),
+            None => Err(ModelError::new("the script has no reply left")),
         };
         let mut at = 0;
         for block in reply.iter().flat_map(|reply| &reply.content) {
