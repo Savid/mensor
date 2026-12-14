@@ -255,13 +255,14 @@ impl Config {
                 claude.ok_or_else(|| missing("ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN"))?,
                 model,
             ),
-            Api::Chat | Api::Responses => {
-                let key = set("OPENAI_API_KEY").ok_or_else(|| missing("OPENAI_API_KEY"))?;
-                Self {
-                    api,
-                    ..Self::chat(key, model)
-                }
-            }
+            Api::Chat => Self::chat(
+                set("OPENAI_API_KEY").ok_or_else(|| missing("OPENAI_API_KEY"))?,
+                model,
+            ),
+            Api::Responses => Self::responses(
+                set("OPENAI_API_KEY").ok_or_else(|| missing("OPENAI_API_KEY"))?,
+                model,
+            ),
         };
         let address = match api {
             Api::Messages => "ANTHROPIC_BASE_URL",
@@ -772,6 +773,30 @@ mod tests {
         }
         let openai_only = [("OPENAI_API_KEY", "sk-openai")];
         assert!(Config::from_vars("messages:claude-opus-5-5", vars(&openai_only)).is_err());
+    }
+
+    #[test]
+    fn variables_give_each_api_its_own_defaults() {
+        let both = [
+            ("ANTHROPIC_API_KEY", "sk-claude"),
+            ("OPENAI_API_KEY", "sk-openai"),
+        ];
+        for (named, api) in [
+            ("messages:claude-opus-5-5", Api::Messages),
+            ("chat:gpt", Api::Chat),
+            ("responses:gpt", Api::Responses),
+        ] {
+            let config = Config::from_vars(named, vars(&both)).unwrap();
+            let defaults = match api {
+                Api::Messages => Config::messages(Credential::ApiKey("sk-claude".into()), "m"),
+                Api::Chat => Config::chat("sk-openai", "m"),
+                Api::Responses => Config::responses("sk-openai", "m"),
+            };
+            assert_eq!(config.api, api, "{named}");
+            assert_eq!(config.tool_images, api.tool_images(), "{named}");
+            assert_eq!(config.tool_images, defaults.tool_images, "{named}");
+            assert_eq!(config.base_url, defaults.base_url, "{named}");
+        }
     }
 
     #[test]
