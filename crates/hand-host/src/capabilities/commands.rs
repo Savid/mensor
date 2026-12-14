@@ -322,6 +322,7 @@ mod tests {
         match commands.call("bash", input).await {
             Reply::Output(output) => output,
             Reply::Error(error) => panic!("bash failed: {error}"),
+            Reply::Shown { .. } => panic!("bash gave images"),
         }
     }
 

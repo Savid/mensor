@@ -210,6 +210,15 @@ pub trait Store: Send + Sync {
     /// items of it at the most.
     fn read(&self, name: &Name, from: u64, limit: usize) -> Result<Vec<Item>, StoreError>;
 
+    /// As [`read`](Store::read), with the data of every image left out
+    /// ([`Item::without_image_data`]): what a history page or an event
+    /// needs. A store that can, leaves the data out as it reads.
+    fn listed(&self, name: &Name, from: u64, limit: usize) -> Result<Vec<Item>, StoreError> {
+        let mut items = self.read(name, from, limit)?;
+        items.iter_mut().for_each(Item::shed_image_data);
+        Ok(items)
+    }
+
     /// The last item of one [kind](Item::kind) among the first `before`
     /// items of a mind's history: `u64::MAX` for all of it.
     fn last(&self, name: &Name, kind: &str, before: u64) -> Result<Option<Item>, StoreError>;
@@ -225,13 +234,28 @@ pub trait Store: Send + Sync {
     /// index its last summary before then names, and the items from there
     /// up to `at`. A mind made from those `at` items is loaded with this,
     /// and its own after it.
+    ///
+    /// Only the images its window may still show keep their data, which
+    /// [`Settings::max_image_bytes`](crate::Settings::max_image_bytes)
+    /// bounds: those of the rest, which a mind would let go of once
+    /// loaded, are never read whole.
     fn tail_at(&self, name: &Name, at: u64) -> Result<(u64, Vec<Item>), StoreError> {
         let from = match self.last(name, "summary", at)? {
             Some(Item::Summary { from, .. }) => from,
             _ => 0,
         };
         let limit = usize::try_from(at.saturating_sub(from)).unwrap_or(usize::MAX);
-        Ok((from, self.read(name, from, limit)?))
+        let mut items = self.listed(name, from, limit)?;
+        let shown_from = crate::images_shown_from(from, &items);
+        for (at, item) in (from..).zip(items.iter_mut()) {
+            if at >= shown_from
+                && item.has_images()
+                && let Some(whole) = self.read(name, at, 1)?.pop()
+            {
+                *item = whole;
+            }
+        }
+        Ok((from, items))
     }
 
     /// The latest of a mind's history, which is what [`Mind::status`] is
@@ -239,7 +263,8 @@ pub trait Store: Send + Sync {
     /// of it from 0 when it holds no step, and what is [`known`](Store::known)
     /// from before them. That is the round in progress, the prompts no step
     /// has answered, and the mind's hands and kin, however much the mind
-    /// would hold.
+    /// would hold. Images come without their data, which a status needs
+    /// none of.
     ///
     /// [`Mind::status`]: crate::Mind::status
     fn recent(&self, name: &Name) -> Result<Latest, StoreError> {
@@ -252,7 +277,7 @@ pub trait Store: Send + Sync {
         Ok(Latest {
             known,
             from,
-            items: self.read(name, from, usize::MAX)?,
+            items: self.listed(name, from, usize::MAX)?,
         })
     }
 
@@ -301,7 +326,9 @@ pub fn prompt_under<'a>(items: &'a [Item], key: &str) -> Option<&'a str> {
 }
 
 /// A store that keeps everything in memory, for tests and for hosts that
-/// need nothing to survive them.
+/// need nothing to survive them. It keeps every image whole for as long as
+/// it lives, so a host that keeps a mind for long, and takes images, wants
+/// a store on disk.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     minds: Mutex<Minds>,
@@ -333,19 +360,46 @@ impl MemoryStore {
 }
 
 impl Minds {
-    /// The first `limit` items of a mind's history.
-    fn history(&self, name: &Name, limit: u64) -> Result<Vec<Item>, StoreError> {
+    /// The runs of items that make up the first `limit` items of a mind's
+    /// history, its root's first: each is a slice of one mind's own items,
+    /// with the index in the history its first item has. Nothing is copied.
+    fn lineage(&self, name: &Name, limit: u64) -> Result<Vec<(u64, &[Item])>, StoreError> {
         let entry = self
             .by_name
             .get(name)
             .ok_or_else(|| StoreError::Missing(name.clone()))?;
-        let (mut items, base) = match entry.record.origin.shares() {
+        let (mut runs, base) = match entry.record.origin.shares() {
             None => (Vec::new(), 0),
-            Some((parent, inherited)) => (self.history(parent, limit.min(inherited))?, inherited),
+            Some((parent, inherited)) => (self.lineage(parent, limit.min(inherited))?, inherited),
         };
         let own = usize::try_from(limit.saturating_sub(base)).unwrap_or(usize::MAX);
-        items.extend(entry.own.iter().take(own).cloned());
-        Ok(items)
+        runs.push((base, &entry.own[..own.min(entry.own.len())]));
+        Ok(runs)
+    }
+
+    /// The items of a mind's history from `from`, `limit` of them at the
+    /// most, each as `copy` makes it: only those are copied.
+    fn read(
+        &self,
+        name: &Name,
+        from: u64,
+        limit: usize,
+        copy: impl Fn(&Item) -> Item,
+    ) -> Result<Vec<Item>, StoreError> {
+        let runs = self.lineage(name, u64::MAX)?;
+        let items = runs.into_iter().flat_map(|(base, run)| {
+            let skip = usize::try_from(from.saturating_sub(base)).unwrap_or(usize::MAX);
+            run.iter().skip(skip)
+        });
+        Ok(items.take(limit).map(copy).collect())
+    }
+
+    /// How many items a mind's history holds.
+    fn len(&self, name: &Name) -> Result<u64, StoreError> {
+        let runs = self.lineage(name, u64::MAX)?;
+        Ok(runs.last().map_or(0, |(base, run)| {
+            base + u64::try_from(run.len()).unwrap_or(u64::MAX)
+        }))
     }
 }
 
@@ -359,14 +413,13 @@ impl Store for MemoryStore {
                 Err(StoreError::Exists(mind.name.clone()))
             };
         }
-        if let Some((parent, inherited)) = mind.origin.shares() {
-            let have = minds.history(parent, u64::MAX)?.len();
-            if u64::try_from(have).unwrap_or(u64::MAX) < inherited {
-                return Err(StoreError::Short {
-                    parent: parent.clone(),
-                    inherited,
-                });
-            }
+        if let Some((parent, inherited)) = mind.origin.shares()
+            && minds.len(parent)? < inherited
+        {
+            return Err(StoreError::Short {
+                parent: parent.clone(),
+                inherited,
+            });
         }
         minds.by_name.insert(
             mind.name.clone(),
@@ -390,21 +443,28 @@ impl Store for MemoryStore {
     }
 
     fn read(&self, name: &Name, from: u64, limit: usize) -> Result<Vec<Item>, StoreError> {
-        let mut items = self.lock().history(name, u64::MAX)?;
-        let from = usize::try_from(from).unwrap_or(usize::MAX).min(items.len());
-        let mut items = items.split_off(from);
-        items.truncate(limit);
-        Ok(items)
+        self.lock().read(name, from, limit, Item::clone)
+    }
+
+    fn listed(&self, name: &Name, from: u64, limit: usize) -> Result<Vec<Item>, StoreError> {
+        self.lock()
+            .read(name, from, limit, Item::without_image_data)
     }
 
     fn last(&self, name: &Name, kind: &str, before: u64) -> Result<Option<Item>, StoreError> {
-        let items = self.lock().history(name, before)?;
-        Ok(items.into_iter().rev().find(|item| item.kind() == kind))
+        let minds = self.lock();
+        let runs = minds.lineage(name, before)?;
+        let mut items = runs.iter().rev().flat_map(|(_, run)| run.iter().rev());
+        Ok(items.find(|item| item.kind() == kind).cloned())
     }
 
     fn prompt(&self, name: &Name, key: &str) -> Result<Option<String>, StoreError> {
-        let items = self.lock().history(name, u64::MAX)?;
-        Ok(prompt_under(&items, key).map(str::to_owned))
+        let minds = self.lock();
+        let runs = minds.lineage(name, u64::MAX)?;
+        Ok(runs
+            .iter()
+            .find_map(|(_, run)| prompt_under(run, key))
+            .map(str::to_owned))
     }
 
     fn live(&self) -> Result<Vec<Name>, StoreError> {

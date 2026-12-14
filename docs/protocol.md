@@ -25,7 +25,7 @@ results it holds.
 | From | Message | Means |
 | --- | --- | --- |
 | hand | `hello` | First on every connection: who it is, and where it stands. |
-| hand | `result` `{"id", "output"}` or `{"id", "error"}` | A call finished. `output` is any JSON; `error` a string. |
+| hand | `result` `{"id", "output"}`, `{"id", "output", "media"}` or `{"id", "error"}` | A call finished. `output` is any JSON; `media`, images it returned, below; `error` a string. `"media": null` is no media, and `"output": null` beside an `error` is that error. |
 | hand | `refused` `{"id", "reason"}` | A call not above `lastId`, not started. The mind never sends such a call, so the host closes with 4000. |
 | mind | `call` `{"id", "capability", "operation", "input"}` | Do one thing. A hand gets one call at a time. |
 | mind | `cancel` `{"id"}` | Stop a running call. Its result follows, as an error. |
@@ -49,10 +49,47 @@ results it holds.
 ```
 
 Each operation becomes a tool the model can call, its `input` a JSON
-Schema, which must not have a `hand` property: the mind adds its own. The
-least a hand can do is the above: a fresh `boot`, `lastId` 0, empty lists,
-and a result for each call. Run again, it has a new boot, so the mind
-records the calls it left unfinished as unknown.
+Schema, which must not have a `hand` property: the mind adds its own.
+
+The least a hand can do is the above: a fresh `boot`, `lastId` 0, empty
+lists, and a result for each call. Run again, it has a new boot, so the
+mind records the calls it left unfinished as unknown.
+
+## Images
+
+A hand can return images alongside `output`. For example,
+[the card hand](../examples/image-hand) sends a picture with each draw.
+
+```json
+{"type":"result","id":44,"output":{"drawn":true},
+ "media":[{"mediaType":"image/png","width":96,"height":64,"data":"iVBORw0KGgo…"}]}
+```
+
+| `media` item field | |
+| --- | --- |
+| `mediaType` | `image/png`, `image/jpeg` or `image/webp`. |
+| `width`, `height` | Actual dimensions in pixels, each from 1 through 8000. |
+| `data` | Standard padded base64, at most 4 MiB encoded per image. |
+
+A result may carry up to four images. The whole message must still fit
+the [frame limit](#delivery), including when sent again in `hello.held`.
+The mind checks the type and dimensions against the image header. If the
+count, shape, encoding or header is invalid, it stores an error for that
+call and acknowledges it as usual: `media` that is not a list, or an item
+missing a field, with a `width` of `96.0` or `-2`, or a `data` of `null`,
+fails only its own call. The same applies on reconnect, to a result held in
+a hello. Media beside an `error` is dropped, and the error stored.
+
+The hand should resize images for its model. For context accounting the
+mind estimates `width × height / 750` tokens after scaling the longer
+edge down to at most 1568 pixels. It sends the original bytes.
+
+The history keeps each image. The model sees a note such as
+`[image left out: 96×64 png]` for images outside its window. A summary
+uses text alone. If the model's API refuses what a request with images
+holds (400, 413, 415 or 422), later requests omit those images so a
+rejected image cannot keep the mind from continuing: the mind asks again
+at once without them. Other failures keep them.
 
 ## Delivery
 
@@ -67,8 +104,9 @@ records the calls it left unfinished as unknown.
 - **Calls outlive connections.** A dropped connection stops nothing: the
   hand dials again. mensor's hands wait 100 ms, doubling to 5 s, jittered.
 - **Retention.** One message is at most 16 MiB. mensor's hands hold 16 MiB
-  less 64 KiB of results, and drop the oldest past that, which then settle
-  as unknown.
+  less 64 KiB of results, images included, and drop the oldest past that,
+  which then settle as unknown. A result with images is held and sent
+  again like any other, `media` and all.
 
 ## Settling a hello
 
@@ -115,7 +153,7 @@ as new.
 
 | Code | Why | The hand |
 | --- | --- | --- |
-| 4000 | It broke the protocol: no hello in 10 s, a second hello, a `refused`, an `input` with `hand`, an unknown message | ends |
+| 4000 | It broke the protocol: no hello in 10 s, a second hello, a `refused`, an `input` with `hand`, an unknown message, or a message that is not the JSON shown here. That includes a result with neither `output` nor `error` (`{"id"}` alone), and one with `output` beside an `error` that is not `null`, which earlier hosts read as the output | ends |
 | 4002 | Its mind is a fork's child not made yet | dials again, for up to 2 minutes |
 | 4003 | A newer connection has this mind and hand | ends |
 | 4004 | Its mind released it, or ended | ends |

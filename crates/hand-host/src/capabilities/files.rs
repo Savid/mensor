@@ -86,7 +86,9 @@ mod tests {
     async fn error(files: &Files<Disk>, operation: &str, input: Value) -> String {
         match files.call(operation, input).await {
             Reply::Error(error) => error,
-            other @ Reply::Output(_) => panic!("{operation} did not fail: {other:?}"),
+            other @ (Reply::Output(_) | Reply::Shown { .. }) => {
+                panic!("{operation} did not fail: {other:?}")
+            }
         }
     }
 

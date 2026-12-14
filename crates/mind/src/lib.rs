@@ -43,12 +43,16 @@ mod tools;
 mod window;
 
 pub use fork::Fork;
-pub use item::{Block, HandRecord, Item, Outcome, Stop, Switch, Usage};
+pub use item::{Block, HandRecord, Image, Item, Outcome, Stop, Switch, Usage};
+pub use mensor_protocol::Media;
 pub use mind::{
     Conflict, Mind, NoHand, Output, Prompted, Report, Settings, State, Status, Unbranched, Untold,
-    in_force,
+    images_shown_from, in_force,
 };
-pub use model::{Content, Message, ModelError, ModelReply, ModelRequest, Role, Tool};
+pub use model::{
+    Content, LONGEST_ERROR, Message, ModelError, ModelReply, ModelRequest, Role, Tool,
+    image_tokens, tidy_error,
+};
 pub use store::{
     KNOWING, Latest, MadeFrom, MemoryStore, MindRecord, MindSettings, Origin, Store, StoreError,
     Trim, prompt_under, tail_from,
