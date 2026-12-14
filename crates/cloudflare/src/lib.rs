@@ -44,12 +44,14 @@ async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response
         .and_then(|token| Token::new(token.to_string()));
     let authorization = request.headers().get("authorization")?;
     let origin = request.headers().get("origin")?;
+    let fetch_site = request.headers().get("sec-fetch-site")?;
     let host = url.host_str().unwrap_or_default();
     let permitted = api::permitted(
         token.as_ref(),
         authorization.as_deref(),
         host,
         origin.as_deref(),
+        fetch_site.as_deref(),
     );
     if let Err(refused) = permitted {
         return problem(&refused);

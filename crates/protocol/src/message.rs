@@ -1,3 +1,4 @@
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -80,23 +81,194 @@ pub struct Call {
 }
 
 /// How a call ended on the hand.
+///
+/// On the wire: `{"id", "output"}`, `{"id", "output", "media"}` or
+/// `{"id", "error"}`. `media` with `error` is not valid.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(into = "WireResult", try_from = "WireResult")]
 pub struct CallResult {
     /// The call this answers.
     pub id: CallId,
     /// What the capability returned.
-    #[serde(flatten)]
     pub reply: Reply,
 }
 
 /// What a capability returned for one call.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Reply {
     /// The operation ran and gave this.
     Output(Value),
+    /// The operation ran and gave this, and these images with it.
+    Shown {
+        /// What it gave, as with [`Reply::Output`].
+        output: Value,
+        /// The images, at most [`MAX_MEDIA`].
+        media: Vec<Media>,
+    },
     /// The operation failed, or the hand could not run it.
     Error(String),
+}
+
+impl Reply {
+    /// `output`, with `media` if there is any.
+    pub fn shown(output: Value, media: Vec<Media>) -> Self {
+        if media.is_empty() {
+            Self::Output(output)
+        } else {
+            Self::Shown { output, media }
+        }
+    }
+}
+
+/// The most images one result carries.
+pub const MAX_MEDIA: usize = 4;
+
+/// The most base64 bytes of one image.
+pub const MAX_MEDIA_BYTES: usize = 4 * 1024 * 1024;
+
+/// The most pixels an image may have on either side.
+pub const MAX_MEDIA_SIDE: u32 = 8000;
+
+/// One image a result carries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Media {
+    /// `image/png`, `image/jpeg` or `image/webp`.
+    pub media_type: String,
+    /// Its width in pixels.
+    pub width: u32,
+    /// Its height in pixels.
+    pub height: u32,
+    /// The image, in standard base64 with padding.
+    pub data: String,
+}
+
+impl Media {
+    /// Why this image is not valid, if it is not.
+    pub fn problem(&self) -> Option<String> {
+        self.bytes().err()
+    }
+
+    /// The image's bytes, if it is valid: of one of the three media types,
+    /// no larger than [`MAX_MEDIA_BYTES`] of canonical base64, and an image
+    /// of that type whose header gives the size it says, of at most
+    /// [`MAX_MEDIA_SIDE`] pixels a side and none of 0. A model refuses an
+    /// image it cannot read, so an image is checked before it is kept.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with it, for the hand that sent it.
+    pub fn bytes(&self) -> Result<Vec<u8>, String> {
+        if !matches!(
+            self.media_type.as_str(),
+            "image/png" | "image/jpeg" | "image/webp"
+        ) {
+            return Err(format!(
+                "media type {} is not image/png, image/jpeg or image/webp",
+                self.media_type
+            ));
+        }
+        if self.data.len() > MAX_MEDIA_BYTES {
+            return Err(format!(
+                "an image is more than {MAX_MEDIA_BYTES} bytes of base64"
+            ));
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&self.data)
+            .ok()
+            .filter(|bytes| !bytes.is_empty())
+            .ok_or("an image's data is not canonical standard base64 with padding")?;
+        let header = crate::image::header(&bytes)
+            .ok_or("an image's data is not a PNG, JPEG or WebP image")?;
+        if header.media_type != self.media_type {
+            return Err(format!(
+                "an image says it is {} but its data is {}",
+                self.media_type, header.media_type
+            ));
+        }
+        if header.width == 0 || header.height == 0 {
+            return Err("an image has no width or no height".into());
+        }
+        if header.width.max(header.height) > MAX_MEDIA_SIDE {
+            return Err(format!(
+                "an image is more than {MAX_MEDIA_SIDE} pixels on a side"
+            ));
+        }
+        if (header.width, header.height) != (self.width, self.height) {
+            return Err(format!(
+                "an image says it is {}x{} but is {}x{}",
+                self.width, self.height, header.width, header.height
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireResult {
+    id: CallId,
+    /// `None` when there is no `output`; `"output": null` is `Some(Null)`.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    output: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    /// `"media": null` is no media.
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    media: Vec<Media>,
+}
+
+/// A list that may be `null`, which is an empty one.
+fn nullable<'de, D: serde::Deserializer<'de>>(field: D) -> Result<Vec<Media>, D::Error> {
+    Option::<Vec<Media>>::deserialize(field).map(Option::unwrap_or_default)
+}
+
+/// A field that is there, even as `null`.
+fn present<'de, D: serde::Deserializer<'de>>(field: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(field).map(Some)
+}
+
+impl From<CallResult> for WireResult {
+    fn from(result: CallResult) -> Self {
+        let (output, error, media) = match result.reply {
+            Reply::Output(output) => (Some(output), None, Vec::new()),
+            Reply::Shown { output, media } => (Some(output), None, media),
+            Reply::Error(error) => (None, Some(error), Vec::new()),
+        };
+        Self {
+            id: result.id,
+            output,
+            error,
+            media,
+        }
+    }
+}
+
+impl TryFrom<WireResult> for CallResult {
+    type Error = String;
+
+    fn try_from(wire: WireResult) -> Result<Self, String> {
+        let reply = match (wire.output, wire.error) {
+            // A hand that writes every field writes `"output": null` with
+            // an error, which is the error.
+            (Some(Value::Null), Some(error)) if wire.media.is_empty() => Reply::Error(error),
+            (Some(_), Some(_)) => return Err("a result has both output and error".into()),
+            (None, Some(error)) if wire.media.is_empty() => Reply::Error(error),
+            (None, Some(_)) => return Err("a result has error and media".into()),
+            (None, None) => return Err("a result has neither output nor error".into()),
+            // Keep the call id even for a bad image. The mind validates the
+            // bytes when it stores the result, including one held in a hello.
+            (Some(output), None) => Reply::shown(output, wire.media),
+        };
+        Ok(Self { id: wire.id, reply })
+    }
 }
 
 /// A call a hand would not start.
@@ -250,5 +422,121 @@ mod tests {
             FromMind::decode(text).unwrap(),
             FromMind::Ack { ids: vec![1] }
         );
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    use base64::engine::general_purpose::STANDARD;
+    use serde_json::json;
+
+    use super::*;
+    use crate::image::png_stub;
+
+    fn png_of(width: u32, height: u32) -> Media {
+        Media {
+            media_type: "image/png".into(),
+            width,
+            height,
+            data: STANDARD.encode(png_stub(width, height)),
+        }
+    }
+
+    fn png() -> Media {
+        png_of(2, 1)
+    }
+
+    #[test]
+    fn a_result_keeps_its_wire_shapes() {
+        let data = png().data;
+        for (reply, wire) in [
+            (
+                Reply::Output(json!({"a": 1})),
+                json!({"id": 7, "output": {"a": 1}}),
+            ),
+            (Reply::Error("no".into()), json!({"id": 7, "error": "no"})),
+            (
+                Reply::shown(json!("seen"), vec![png()]),
+                json!({"id": 7, "output": "seen", "media": [
+                    {"mediaType": "image/png", "width": 2, "height": 1, "data": data}]}),
+            ),
+        ] {
+            let result = CallResult { id: 7, reply };
+            assert_eq!(serde_json::to_value(&result).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<CallResult>(wire).unwrap(), result);
+        }
+        assert_eq!(Reply::shown(json!(1), vec![]), Reply::Output(json!(1)));
+    }
+
+    #[test]
+    fn a_hand_that_writes_every_field_is_read_as_before() {
+        let read = |wire| serde_json::from_value::<CallResult>(wire).unwrap().reply;
+        assert_eq!(
+            read(json!({"id": 1, "output": null, "error": "boom"})),
+            Reply::Error("boom".into())
+        );
+        assert_eq!(
+            read(json!({"id": 1, "output": 5, "media": null})),
+            Reply::Output(json!(5))
+        );
+        assert_eq!(
+            read(json!({"id": 1, "error": "x", "media": null})),
+            Reply::Error("x".into())
+        );
+        assert_eq!(
+            read(json!({"id": 1, "output": null, "error": "x", "media": null})),
+            Reply::Error("x".into())
+        );
+    }
+
+    #[test]
+    fn media_needs_output_and_never_comes_with_an_error() {
+        let bad = |wire| serde_json::from_value::<CallResult>(wire).is_err();
+        assert!(bad(json!({"id": 1, "error": "x", "media": [png()]})));
+        assert!(bad(
+            json!({"id": 1, "output": null, "error": "x", "media": [png()]})
+        ));
+        assert!(bad(json!({"id": 1, "output": 1, "error": "x"})));
+        assert!(bad(json!({"id": 1})));
+        assert!(bad(json!({"id": 1, "media": null})));
+        assert!(bad(json!({"id": 1, "media": [png()]})));
+        let null = serde_json::from_value::<CallResult>(json!({"id": 1, "output": null}));
+        assert_eq!(null.unwrap().reply, Reply::Output(Value::Null));
+        assert!(!bad(json!({"id": 1, "output": 1, "media": [png()]})));
+    }
+
+    #[test]
+    fn an_image_is_what_its_header_says() {
+        let problem = |media: Media| media.problem();
+        assert_eq!(problem(png()), None);
+        assert_eq!(problem(png_of(MAX_MEDIA_SIDE, 1)), None);
+        let mut gif = png();
+        gif.media_type = "image/gif".into();
+        assert!(problem(gif).unwrap().contains("image/gif"));
+        let mut jpeg = png();
+        jpeg.media_type = "image/jpeg".into();
+        assert!(problem(jpeg).unwrap().contains("its data is image/png"));
+        let mut lying = png();
+        lying.width = u32::MAX;
+        lying.height = u32::MAX;
+        assert!(problem(lying).unwrap().contains("but is 2x1"));
+        assert!(
+            problem(png_of(MAX_MEDIA_SIDE + 1, 1))
+                .unwrap()
+                .contains("pixels")
+        );
+        assert!(problem(png_of(0, 5)).unwrap().contains("no width"));
+        // Not base64, base64 that is not canonical, or bytes that are no
+        // image: `YR==` decodes leniently to `a`, but not canonically.
+        for data in [
+            "", "abc", "ab=c", "a===", "ab c", "YWJj\n", "YW-_", "YR==", "YWJj",
+        ] {
+            let mut broken = png();
+            broken.data = data.into();
+            assert!(problem(broken).is_some(), "{data:?}");
+        }
+        let mut huge = png();
+        huge.data = "A".repeat(MAX_MEDIA_BYTES + 4);
+        assert!(problem(huge).unwrap().contains("bytes of base64"));
     }
 }

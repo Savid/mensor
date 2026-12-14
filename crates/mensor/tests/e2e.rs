@@ -1012,6 +1012,7 @@ async fn a_minds_token_reaches_only_it_and_its_children() {
         (reqwest::Method::POST, "/minds/n/release"),
         (reqwest::Method::GET, "/minds/n/history"),
         (reqwest::Method::GET, "/minds/n/events"),
+        (reqwest::Method::GET, "/minds/n/media/0/0"),
         (reqwest::Method::GET, "/minds/n.d3342iuj"),
     ] {
         let status = asked(method.clone(), path).send().await.unwrap().status();
@@ -2749,4 +2750,210 @@ async fn a_message_to_a_parent_that_has_ended_does_not_run() {
         outcome(&server.history(child.as_str()), "tu_t"),
         &Outcome::NotRun("m has ended".into())
     );
+}
+
+/// A one-pixel PNG, as a hand would send it.
+const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+/// A capability that takes a picture: one pixel.
+struct Camera;
+
+impl mensor_hand::Capability for Camera {
+    fn declare(&self) -> mensor_protocol::CapabilityDecl {
+        mensor_protocol::CapabilityDecl {
+            name: "camera".into(),
+            operations: vec![mensor_protocol::OperationDecl {
+                name: "snap".into(),
+                description: "Take a picture.".into(),
+                input: json!({"type": "object"}),
+            }],
+        }
+    }
+
+    fn call(&self, _operation: &str, _input: Value) -> mensor_hand::CallFuture<'_> {
+        Box::pin(async {
+            mensor_protocol::Reply::shown(
+                json!({"taken": true}),
+                vec![mensor_protocol::Media {
+                    media_type: "image/png".into(),
+                    width: 1,
+                    height: 1,
+                    data: PIXEL.into(),
+                }],
+            )
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_image_a_hand_returns_reaches_the_model_and_is_served_but_never_listed() {
+    let server = Server::start(Config::default()).await;
+    server
+        .model
+        .then(vec![own("tu_1", "snap", json!({}))])
+        .then(vec![text("One pixel.")]);
+    let dial = WebSocket::new(server.attach());
+    let (_hand, _task) = hand_doing(dial, fresh("m", "cam"), Capabilities::new().with(Camera));
+    server.settled_with("m", &["cam"]).await;
+    server.prompt("m", "take a picture").await;
+    server.settled_with("m", &["cam"]).await;
+
+    // Across a real socket, the image is stored and the model is shown it.
+    let requests = server.model.requests();
+    let images: Vec<_> = requests[1]
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|content| match content {
+            Content::ToolResult { images, .. } => Some(images.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].data, PIXEL);
+
+    sent_by_each_api(&requests[1]);
+
+    listed_but_never_carried(&server).await;
+}
+
+/// Each API sends the image of `request`'s result, in the result by
+/// default and after the results if asked.
+fn sent_by_each_api(request: &ModelRequest) {
+    use mensor_model::{Api, Config as ModelConfig, Credential, Exchange, ToolImages};
+
+    for placed in [ToolImages::InResult, ToolImages::AfterResults] {
+        for mut config in [
+            ModelConfig::messages(Credential::ApiKey("sk".into()), "claude-opus-5-5"),
+            ModelConfig::chat("sk", "gpt-6.1"),
+            ModelConfig::responses("sk", "gpt-6.2"),
+        ] {
+            config.tool_images = placed;
+            let body = Exchange::new(&config, request).post().body;
+            assert_eq!(
+                body.matches(PIXEL).count(),
+                1,
+                "{:?} {placed:?}",
+                config.api
+            );
+            let shape = match config.api {
+                Api::Messages => {
+                    r#""type":"image","source":{"type":"base64","media_type":"image/png""#
+                }
+                Api::Chat => r#""type":"image_url","image_url":{"url":"data:image/png;base64,"#,
+                Api::Responses => r#""type":"input_image","image_url":"data:image/png;base64,"#,
+            };
+            assert!(body.contains(shape), "{:?} {placed:?}: {body}", config.api);
+        }
+    }
+}
+
+/// The history and its events describe the image of mind `m`'s one
+/// outcome, and never carry it: its bytes come from the media endpoint.
+async fn listed_but_never_carried(server: &Server) {
+    let http = client();
+    let at = server
+        .history("m")
+        .iter()
+        .position(|item| matches!(item, Item::Outcome { .. }))
+        .unwrap();
+    let history = http
+        .get(server.api("/minds/m/history"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!history.contains(PIXEL), "{history}");
+    assert!(!history.contains(r#""data""#), "{history}");
+    let history: Value = serde_json::from_str(&history).unwrap();
+    assert_eq!(
+        history["items"][at]["outcome"]["shown"]["media"][0],
+        json!({"mediaType": "image/png", "width": 1, "height": 1, "bytes": 70,
+               "sha256": sha256_hex(&base64_decode(PIXEL))})
+    );
+    let mut events = http
+        .get(server.api("/minds/m/events"))
+        .send()
+        .await
+        .unwrap();
+    let mut stream = String::new();
+    let last = server.history("m").len() - 1;
+    while !stream.contains(&format!("id: {last}\n")) {
+        let chunk = timeout(Duration::from_secs(5), events.chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        stream.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    assert!(stream.contains(r#""mediaType":"image/png""#), "{stream}");
+    assert!(
+        !stream.contains(PIXEL) && !stream.contains(r#""data""#),
+        "{stream}"
+    );
+
+    // The bytes come from the media endpoint alone.
+    let image = http
+        .get(server.api(&format!("/minds/m/media/{at}/0")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(image.status(), 200);
+    let headers = image.headers();
+    assert_eq!(headers["content-type"], "image/png");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(headers["content-security-policy"], "sandbox");
+    assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
+    assert!(
+        headers["cache-control"]
+            .to_str()
+            .unwrap()
+            .starts_with("private, max-age=")
+    );
+    assert_eq!(image.bytes().await.unwrap().to_vec(), base64_decode(PIXEL));
+    for missing in [
+        format!("/minds/m/media/{at}/1"),
+        "/minds/m/media/0/0".into(),
+    ] {
+        let refused = http.get(server.api(&missing)).send().await.unwrap();
+        assert_eq!(refused.status(), 404, "{missing}");
+    }
+    for malformed in [
+        format!("/minds/m/media/0{at}/0"),
+        format!("/minds/m/media/{at}/x"),
+    ] {
+        let refused = http.get(server.api(&malformed)).send().await.unwrap();
+        assert_eq!(refused.status(), 400, "{malformed}");
+        let problem: Value = refused.json().await.unwrap();
+        assert_eq!(problem["status"], 400, "{malformed}");
+    }
+    // A page of another site may not load it from a host with no token.
+    let refused = http
+        .get(server.api(&format!("/minds/m/media/{at}/0")))
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
+}
+
+fn base64_decode(data: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .unwrap()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
 }

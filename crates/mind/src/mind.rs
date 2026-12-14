@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 
 use crate::fork::{Fork, child_name, shares};
 use crate::tools::{CLONE, Does, HAND, MAX_CHILDREN, MindTool, Table, split, wait_time};
-use crate::window::{sent, to_summarise, trimmed, window};
+use crate::window::{
+    after_images, image_bytes, image_trim, images_trimmed, sent, to_summarise, trimmed, window,
+};
 use crate::{
     Block, Content, HandRecord, Item, Latest, MadeFrom, Message, MindSettings, ModelReply,
     ModelRequest, Outcome, Stop, Switch,
@@ -279,6 +281,18 @@ pub struct Settings {
     /// equally between the tools that step used. A result longer than its
     /// share is shown with its middle left out. The history keeps it whole.
     pub max_results: usize,
+    /// Whether the model is shown the images results carry. Without, each
+    /// is a one-line note in its result, as one left out is.
+    pub images: bool,
+    /// How many images a request shows, the newest: before one would show
+    /// more, an [`Item::ImagesTrimmed`] leaves the older out. Those of
+    /// results no step has seen may exceed this count within the byte limit.
+    pub max_images: usize,
+    /// How many bytes of image data, as base64, the mind holds of the
+    /// images its window shows, the newest: before it would hold more, an
+    /// [`Item::ImagesTrimmed`] leaves the older out, shown or not, and the
+    /// mind lets go of their data. Its store keeps it.
+    pub max_image_bytes: usize,
     /// How many clones the mind may have made with `clone_hand` and not
     /// released. Hands that join by themselves are not counted.
     pub max_clones: usize,
@@ -295,7 +309,9 @@ pub struct Settings {
 impl Default for Settings {
     /// The host's model, no system prompt, a summary once a request would
     /// pass 150,000 tokens, 96 KB of results a step (40,000 tokens at the
-    /// most), four clones, 64 forks, and every tool of the mind's own. The
+    /// most), images, the newest three of them and 64 MiB of them at the
+    /// most, four clones, 64 forks, and
+    /// every tool of the mind's own. The
     /// summary is asked for with the last step's results, so a model that
     /// reads 200,000 has room for it.
     fn default() -> Self {
@@ -303,6 +319,9 @@ impl Default for Settings {
             own: MindSettings::default(),
             compact_at: Some(150_000),
             max_results: 96 * 1024,
+            images: true,
+            max_images: 3,
+            max_image_bytes: 64 * 1024 * 1024,
             max_clones: 4,
             max_forks: Some(64),
             tools: MindTool::ALL.to_vec(),
@@ -377,6 +396,8 @@ struct Asking {
     seen: u64,
     /// Whether the model was asked for a summary, not a step.
     summary: bool,
+    /// Whether this request included image bytes.
+    images: bool,
     /// The request's fingerprint, which the step it brings is stored with.
     under: String,
 }
@@ -448,6 +469,7 @@ impl Mind {
     pub fn load(name: Name, from: u64, items: Vec<Item>, settings: Settings) -> Self {
         let mut mind = Self::whole(name, &[], from, items, settings);
         mind.shed();
+        mind.shed_images();
         mind
     }
 
@@ -487,7 +509,8 @@ impl Mind {
         &self.name
     }
 
-    /// The items this mind holds: the end of its history.
+    /// The items this mind holds: the end of its history, but for the data
+    /// of the images its window no longer shows, which it lets go of.
     pub fn items(&self) -> &[Item] {
         &self.items
     }
@@ -923,18 +946,61 @@ impl Mind {
 
     /// The model could not answer the request that carried `seen`. The mind
     /// stops until it is prompted.
+    ///
+    /// A request that showed images may have failed for one of them: a
+    /// model refuses an image it cannot read, and every request after would
+    /// show it again. So every image it showed is left out from then on,
+    /// those no step has seen included, before the failure is recorded. A
+    /// long run of base64 in the error, which a server may echo, is left
+    /// out of it.
     pub fn failed(&mut self, seen: u64, error: impl Into<String>) -> Vec<Output> {
-        if self.asking.take_if(|asking| asking.seen == seen).is_none() {
+        let Some(asking) = self.asking.take_if(|asking| asking.seen == seen) else {
             return Vec::new();
-        }
+        };
         let mut outputs = Vec::new();
-        self.append(
-            Item::Failed {
-                error: error.into(),
-            },
-            &mut outputs,
-        );
+        let mut error = error.into();
+        if asking.images {
+            self.leave_out_images(&mut outputs);
+            error = elide_base64(&error);
+        }
+        self.append(Item::Failed { error }, &mut outputs);
         outputs
+    }
+
+    /// Leaves out of every request from now on each image the window shows,
+    /// those no step has seen included, and lets go of their data.
+    fn leave_out_images(&mut self, outputs: &mut Vec<Output>) {
+        if let Some(before) = after_images(&self.items, self.before) {
+            self.append(Item::ImagesTrimmed { before }, outputs);
+        }
+    }
+
+    /// Lets go of the data of every image the window no longer shows: those
+    /// of results left out by a summary, a result trim or an image trim.
+    /// The store keeps the original bytes.
+    fn shed_images(&mut self) {
+        let base = self.before;
+        let summary = self
+            .items
+            .iter()
+            .rposition(|item| matches!(item, Item::Summary { .. }));
+        let shown_from = images_trimmed(&self.items)
+            .max(trimmed(&self.items))
+            .max(base + index(summary.unwrap_or(0)));
+        for (at, item) in (base..).zip(self.items.iter_mut()) {
+            if at >= shown_from {
+                break;
+            }
+            if let Item::Outcome {
+                outcome: Outcome::Shown { media, .. },
+                ..
+            } = item
+            {
+                for image in media {
+                    image.media.data = String::new();
+                }
+            }
+        }
     }
 
     /// Stops the turn.
@@ -1306,8 +1372,15 @@ impl Mind {
         if let Item::Switched(to) = &item {
             self.ask_with(to.clone());
         }
+        let hides_images = matches!(
+            item,
+            Item::Trimmed { .. } | Item::ImagesTrimmed { .. } | Item::Summary { .. }
+        );
         self.items.push(item.clone());
         outputs.push(Output::Append(item));
+        if hides_images {
+            self.shed_images();
+        }
     }
 
     /// Does everything the history allows, up to the next thing to wait for.
@@ -1394,13 +1467,14 @@ impl Mind {
                     self.append(item, outputs);
                 }
                 Next::Ask if self.asking.is_none() && self.may_ask() => {
-                    if let Some(before) = self.due_trim() {
-                        self.append(Item::Trimmed { before }, outputs);
-                    }
+                    self.trim_due(outputs);
                     let (request, under) = self.request();
                     self.asking = Some(Asking {
                         seen: request.seen,
                         summary: request.text_only,
+                        images: request.messages.iter().flat_map(|m| &m.content).any(|part|
+                            matches!(part, Content::ToolResult { images, .. } if !images.is_empty())
+                        ),
                         under,
                     });
                     outputs.push(Output::Ask(request));
@@ -1456,7 +1530,7 @@ impl Mind {
             _ => None,
         });
         let outcome = match (clone, reply) {
-            (Some((hand, input)), Reply::Output(_)) => {
+            (Some((hand, input)), Reply::Output(_) | Reply::Shown { .. }) => {
                 let into: Vec<(Name, Name)> = input["into"]
                     .as_array()
                     .into_iter()
@@ -1494,12 +1568,16 @@ impl Mind {
             }
             (_, reply) => Outcome::from(reply),
         };
+        let has_images = matches!(outcome, Outcome::Shown { .. });
         let item = Item::Outcome {
             tool_use,
             call: Some(id),
             outcome,
         };
         self.append(item, outputs);
+        if has_images {
+            self.trim_images(usize::MAX, outputs);
+        }
     }
 
     /// A fork's clones exist: its children are made, then the fork stored.
@@ -2210,7 +2288,8 @@ impl Mind {
         };
         let under = request.fingerprint();
         let max = self.settings.max_results;
-        request.messages = window(&self.items, self.before, max, &under);
+        let images = self.settings.images;
+        request.messages = window(&self.items, self.before, max, images, &under);
         if self.is_full(&request.messages) {
             request.messages = to_summarise(&self.items, self.before, SUMMARISE, max, &under);
             request.text_only = true;
@@ -2229,6 +2308,28 @@ impl Mind {
             .is_some_and(|counted| counted >= limit)
     }
 
+    /// Leaves out of the next request what the mind's settings say it
+    /// should: older results, and older images.
+    fn trim_due(&mut self, outputs: &mut Vec<Output>) {
+        if let Some(before) = self.due_trim() {
+            self.append(Item::Trimmed { before }, outputs);
+        }
+        // Without images, none is shown, but their data is still held.
+        let max_images = if self.settings.images {
+            self.settings.max_images
+        } else {
+            usize::MAX
+        };
+        self.trim_images(max_images, outputs);
+    }
+
+    fn trim_images(&mut self, max_images: usize, outputs: &mut Vec<Output>) {
+        let max_bytes = self.settings.max_image_bytes;
+        if let Some(before) = image_trim(&self.items, self.before, max_images, max_bytes) {
+            self.append(Item::ImagesTrimmed { before }, outputs);
+        }
+    }
+
     /// Where the mind's settings have it trim before its next request, if
     /// they do: once the request would hold their `at` tokens, or
     /// `compact_at` if that comes sooner, every result but the newest
@@ -2240,12 +2341,12 @@ impl Mind {
         let trim = self.settings.own.trim?;
         let at = trim.at.or(self.settings.compact_at)?;
         let at = self.settings.compact_at.map_or(at, |limit| limit.min(at));
-        let max = self.settings.max_results;
-        if self.counted(&window(&self.items, self.before, max, ""))? < at {
+        let (max, images) = (self.settings.max_results, self.settings.images);
+        if self.counted(&window(&self.items, self.before, max, images, ""))? < at {
             return None;
         }
         let before = self.trim_point(trim.keep)?;
-        let sent = |trimmed| sent(&self.items, self.before, max, trimmed);
+        let sent = |trimmed| sent(&self.items, self.before, max, images, trimmed);
         (sent(before) * 2 <= sent(trimmed(&self.items))).then_some(before)
     }
 
@@ -2274,8 +2375,10 @@ impl Mind {
     /// Leaves out of every request from now on each result but the newest
     /// `keep`, as a trim the mind's settings call for does, however long
     /// its requests are: the `keep` of those settings, or none, when it is
-    /// not given. A result the model has not been shown yet stays. A mind
-    /// that has ended, or has nothing to leave out, does nothing.
+    /// not given. A result the model has not been shown yet stays. Every
+    /// image is left out too, those the model has not been shown included:
+    /// an image a model refuses is gone with a trim. A mind that has ended,
+    /// or has nothing to leave out, does nothing.
     pub fn trim(&mut self, keep: Option<u64>) -> Vec<Output> {
         let mut outputs = Vec::new();
         if self.ended {
@@ -2283,13 +2386,14 @@ impl Mind {
         }
         let own = self.settings.own.trim.map_or(0, |trim| trim.keep);
         let keep = keep.unwrap_or(own);
-        let max = self.settings.max_results;
-        let sent = |trimmed| sent(&self.items, self.before, max, trimmed);
+        let (max, images) = (self.settings.max_results, self.settings.images);
+        let sent = |trimmed| sent(&self.items, self.before, max, images, trimmed);
         if let Some(before) = self.trim_point(keep)
             && sent(before) < sent(trimmed(&self.items))
         {
             self.append(Item::Trimmed { before }, &mut outputs);
         }
+        self.leave_out_images(&mut outputs);
         outputs
     }
 
@@ -2337,22 +2441,33 @@ impl Mind {
         {
             return None;
         }
+        // What the step read held images an image trim has left out since:
+        // its count no longer describes the request, which is counted here.
+        let recount = since
+            .iter()
+            .any(|item| matches!(item, Item::ImagesTrimmed { .. }));
         let results = |content: &Content| match content {
-            Content::ToolResult { text, .. } => text.len(),
+            Content::ToolResult { text, images, .. } => {
+                text.len().saturating_add(image_bytes(images))
+            }
             Content::Text(_) | Content::ToolUse { .. } | Content::Other(_) => 0,
         };
         let everything = |content: &Content| match content {
-            Content::Text(text) | Content::ToolResult { text, .. } => text.len(),
+            Content::Text(text) => text.len(),
+            Content::ToolResult { text, images, .. } => {
+                text.len().saturating_add(image_bytes(images))
+            }
             Content::ToolUse { input, .. } => input.to_string().len(),
             Content::Other(value) => value.to_string().len(),
         };
-        Some(if usage.read() == 0 {
+        Some(if usage.read() == 0 || recount {
             let said = messages.iter().flat_map(|message| &message.content);
-            index(said.map(everything).sum::<usize>() / 2)
+            index(said.map(everything).fold(0, usize::saturating_add) / 2)
         } else {
             let last = messages.last().into_iter();
-            let added: usize = last.flat_map(|message| &message.content).map(results).sum();
-            usage.read() + usage.output + index(added / 2)
+            let added = (last.flat_map(|message| &message.content).map(results))
+                .fold(0, usize::saturating_add);
+            (usage.read() + usage.output).saturating_add(index(added / 2))
         })
     }
 
@@ -2624,6 +2739,34 @@ fn not_meant(table: &Table, name: &str) -> String {
 fn join(names: &[Name]) -> String {
     let names: Vec<&str> = names.iter().map(Name::as_str).collect();
     names.join(", ")
+}
+
+/// `error` with each run of 200 or more characters that base64 may hold
+/// replaced by a note: a server may echo the request it refused, images
+/// and all, and a history keeps no image in an error.
+fn elide_base64(error: &str) -> String {
+    const LONGEST: usize = 200;
+    let base64 = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=');
+    let mut out = String::with_capacity(error.len().min(4096));
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        if run.len() >= LONGEST {
+            out.push_str("[base64 elided]");
+        } else {
+            out.push_str(run);
+        }
+        run.clear();
+    };
+    for c in error.chars() {
+        if base64(c) {
+            run.push(c);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
 }
 
 fn index(len: usize) -> u64 {

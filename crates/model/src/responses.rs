@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::chat::{arguments, told};
-use crate::{CUT_OFF, Config, Credential, Failure, Post};
+use crate::{CUT_OFF, Config, Credential, Failure, Post, ToolImages, data_url, images_of};
 
 /// The request to send. With `drop_items` the step's items are left out,
 /// and each step is written from its text and tool uses.
@@ -102,7 +102,7 @@ enum Item<'a> {
     },
     FunctionCallOutput {
         call_id: &'a str,
-        output: Cow<'a, str>,
+        output: Output<'a>,
     },
     /// An output item of the model's own, written as it came.
     #[serde(untagged)]
@@ -112,15 +112,30 @@ enum Item<'a> {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Part<'a> {
-    InputText { text: &'a str },
+    InputText { text: Cow<'a, str> },
     OutputText { text: &'a str },
+    InputImage { image_url: String },
+}
+
+/// A call's output: text, as it always was, or text and images.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Output<'a> {
+    Text(Cow<'a, str>),
+    Parts(Vec<Part<'a>>),
+}
+
+fn images(shown: &[mensor_mind::Media]) -> impl Iterator<Item = Part<'_>> {
+    shown.iter().map(|image| Part::InputImage {
+        image_url: data_url(image),
+    })
 }
 
 fn body<'a>(config: &'a Config, request: &'a ModelRequest, drop_items: bool) -> Body<'a> {
     let mut input = Vec::new();
     for message in &request.messages {
         match message.role {
-            Role::User => user(&mut input, message),
+            Role::User => user(&mut input, message, config.tool_images),
             Role::Assistant => assistant(&mut input, message, drop_items),
         }
     }
@@ -159,8 +174,9 @@ fn body<'a>(config: &'a Config, request: &'a ModelRequest, drop_items: bool) -> 
     }
 }
 
-/// Each result answers the call it names; the text follows as one message.
-fn user<'a>(input: &mut Vec<Item<'a>>, message: &'a Message) {
+/// Each result answers the call it names; the text follows as one message,
+/// after the images the results carried when they go `AfterResults`.
+fn user<'a>(input: &mut Vec<Item<'a>>, message: &'a Message, placed: ToolImages) {
     let mut said = Vec::new();
     for content in &message.content {
         match content {
@@ -168,11 +184,29 @@ fn user<'a>(input: &mut Vec<Item<'a>>, message: &'a Message) {
                 tool_use,
                 text,
                 error,
-            } => input.push(Item::FunctionCallOutput {
-                call_id: tool_use,
-                output: told(text, *error),
+                images: shown,
+            } => {
+                let told = told(text, *error);
+                let output = if shown.is_empty() {
+                    Output::Text(told)
+                } else if placed == ToolImages::AfterResults {
+                    said.push(Part::InputText {
+                        text: Cow::Owned(images_of(tool_use)),
+                    });
+                    said.extend(images(shown));
+                    Output::Text(told)
+                } else {
+                    let told = Part::InputText { text: told };
+                    Output::Parts(std::iter::once(told).chain(images(shown)).collect())
+                };
+                input.push(Item::FunctionCallOutput {
+                    call_id: tool_use,
+                    output,
+                });
+            }
+            Content::Text(text) if !text.is_empty() => said.push(Part::InputText {
+                text: Cow::Borrowed(text),
             }),
-            Content::Text(text) if !text.is_empty() => said.push(Part::InputText { text }),
             Content::Text(_) | Content::ToolUse { .. } | Content::Other(_) => {}
         }
     }
@@ -592,6 +626,7 @@ mod tests {
                 tool_use: (*call).into(),
                 text: (*text).into(),
                 error: false,
+                images: Vec::new(),
             })
             .collect();
         content.push(Content::Text(then.into()));

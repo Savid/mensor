@@ -10,10 +10,11 @@
 
 pub mod access;
 
-pub use access::{Access, NotRoot, Token, authorized, local, mind_token};
-use mensor_mind::{Item, MadeFrom, MindRecord, MindSettings, State, Switch, Trim};
-use mensor_protocol::Name;
-use serde::{Deserialize, Serialize};
+pub use access::{Access, NotRoot, Token, authorized, cross_site, local, mind_token};
+
+use mensor_mind::{Image, Item, MadeFrom, MindRecord, MindSettings, Outcome, State, Switch, Trim};
+use mensor_protocol::{CallId, Name};
+use serde::{Deserialize, Serialize, Serializer};
 
 /// A refusal, as RFC 9457 problem details.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -193,7 +194,8 @@ pub const PAGE: usize = 512;
 /// Some of a history: the answer to `GET /v1/minds/{name}/history`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct History<'a> {
-    /// The items from the cursor asked for.
+    /// The items from the cursor asked for, each [`Listed`].
+    #[serde(serialize_with = "listed")]
     pub items: &'a [Item],
     /// The cursor to read on from.
     pub next: u64,
@@ -208,6 +210,155 @@ impl<'a> History<'a> {
             next: after.saturating_add(read),
         }
     }
+}
+
+fn listed<S: Serializer>(items: &&[Item], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(items.iter().map(Listed))
+}
+
+/// An item as the API writes it, in a history and as an event: as it is
+/// stored, but for the images of an outcome, each of which is written as
+/// [`MediaInfo`], never its data. `GET /v1/minds/{name}/media/{at}/{index}`
+/// serves an image's bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Listed<'a>(pub &'a Item);
+
+impl Serialize for Listed<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Item::Outcome {
+            tool_use,
+            call,
+            outcome: Outcome::Shown { output, media },
+        } = self.0
+        else {
+            return self.0.serialize(serializer);
+        };
+        ListedOutcome {
+            kind: "outcome",
+            tool_use,
+            call: *call,
+            outcome: ListedShown {
+                shown: ShownInfo {
+                    output,
+                    media: media.iter().map(MediaInfo::of).collect(),
+                },
+            },
+        }
+        .serialize(serializer)
+    }
+}
+
+/// An outcome with images as an item is written, its images described.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ListedOutcome<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    tool_use: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call: Option<CallId>,
+    outcome: ListedShown<'a>,
+}
+
+#[derive(Serialize)]
+struct ListedShown<'a> {
+    shown: ShownInfo<'a>,
+}
+
+#[derive(Serialize)]
+struct ShownInfo<'a> {
+    output: &'a serde_json::Value,
+    media: Vec<MediaInfo<'a>>,
+}
+
+/// What a history says of an image: what it is, not its data.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaInfo<'a> {
+    /// `image/png`, `image/jpeg` or `image/webp`.
+    pub media_type: &'a str,
+    /// Its width in pixels.
+    pub width: u32,
+    /// Its height in pixels.
+    pub height: u32,
+    /// How many bytes it is, decoded.
+    pub bytes: u64,
+    /// The SHA-256 of those bytes, in lowercase hex.
+    pub sha256: &'a str,
+}
+
+impl<'a> MediaInfo<'a> {
+    /// What a history says of `image`: what the mind worked out when it
+    /// arrived, so no image is read again to list it.
+    pub fn of(image: &'a Image) -> Self {
+        Self {
+            media_type: &image.media.media_type,
+            width: image.media.width,
+            height: image.media.height,
+            bytes: image.bytes,
+            sha256: &image.sha256,
+        }
+    }
+}
+
+/// The headers every host serves an image with, besides its type. Only
+/// same-origin pages may embed it. Private caching is brief because an
+/// in-memory store can reuse the same index after a restart.
+pub const MEDIA_HEADERS: [(&str, &str); 4] = [
+    ("x-content-type-options", "nosniff"),
+    ("content-security-policy", "sandbox"),
+    ("cross-origin-resource-policy", "same-origin"),
+    ("cache-control", "private, max-age=300"),
+];
+
+/// Where `GET /v1/minds/{name}/media/{at}/{index}` points, read from its
+/// last two parts: an item's index and an image's place in it, each a
+/// number written as a number is written, with no sign and no leading
+/// zero.
+///
+/// # Errors
+///
+/// A 400 problem when either part is not such a number.
+pub fn media_place(at: &str, index: &str) -> Result<(u64, usize), Problem> {
+    fn number<T: std::str::FromStr>(text: &str) -> Option<T> {
+        let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+        let canonical = digits && (text == "0" || !text.starts_with('0'));
+        canonical.then(|| text.parse().ok()).flatten()
+    }
+    match (number(at), number(index)) {
+        (Some(at), Some(index)) => Ok((at, index)),
+        _ => Err(Problem::new(
+            400,
+            format!("media/{at}/{index} is not an item's index and an image's place in it"),
+        )),
+    }
+}
+
+/// The image `GET /v1/minds/{name}/media/{at}/{index}` serves: the
+/// `index`th of the outcome `item`, the history's item at `at`, as its
+/// media type and bytes.
+///
+/// # Errors
+///
+/// A 404 when `item` is no outcome with that image, and a 500 when what
+/// the store holds of it is not an image, which a mind never stores.
+pub fn image(item: Option<&Item>, at: u64, index: usize) -> Result<(String, Vec<u8>), Problem> {
+    let missing = || Problem::new(404, format!("item {at} has no image {index}"));
+    let Some(Item::Outcome {
+        outcome: Outcome::Shown { media, .. },
+        ..
+    }) = item
+    else {
+        return Err(missing());
+    };
+    let image = media.get(index).ok_or_else(missing)?;
+    let bytes = image.media.bytes().map_err(|problem| {
+        Problem::new(
+            500,
+            format!("item {at}'s image {index} is stored broken: {problem}"),
+        )
+    })?;
+    Ok((image.media.media_type.clone(), bytes))
 }
 
 /// Text a model has written of a reply that is not stored yet: the data of
@@ -276,6 +427,101 @@ mod tests {
             serde_json::to_value(writing).unwrap(),
             json!({"at": 5, "text": " there"})
         );
+    }
+
+    /// As much of a PNG of 2 by 1 pixels as says its size.
+    fn png() -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend_from_slice(&[0, 0, 0, 2, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        png
+    }
+
+    fn picture() -> Item {
+        use base64::Engine as _;
+        let media = mensor_mind::Media {
+            media_type: "image/png".into(),
+            width: 2,
+            height: 1,
+            data: base64::engine::general_purpose::STANDARD.encode(png()),
+        };
+        Item::Outcome {
+            tool_use: "tu_1".into(),
+            call: Some(4),
+            outcome: Outcome::Shown {
+                output: json!({"app": "settings"}),
+                media: vec![Image::of(media).unwrap()],
+            },
+        }
+    }
+
+    #[test]
+    fn a_history_describes_each_image_and_never_carries_its_data() {
+        let items = [Item::Paused { reason: "x".into() }, picture()];
+        let written = serde_json::to_value(History::from(3, &items)).unwrap();
+        let mut stored = serde_json::to_value(&items[1]).unwrap();
+        let Item::Outcome {
+            outcome: Outcome::Shown { media, .. },
+            ..
+        } = &items[1]
+        else {
+            unreachable!()
+        };
+        let data = media[0].media.data.clone();
+        stored["outcome"]["shown"]["media"] = json!([{
+            "mediaType": "image/png",
+            "width": 2,
+            "height": 1,
+            "bytes": 33,
+            "sha256": media[0].sha256,
+        }]);
+        assert_eq!(written["items"][1], stored);
+        assert_eq!(media[0].sha256.len(), 64);
+        assert_eq!(
+            written["items"][0],
+            serde_json::to_value(&items[0]).unwrap()
+        );
+        assert!(!serde_json::to_string(&written).unwrap().contains(&data));
+        // An event is written the same way.
+        assert_eq!(serde_json::to_value(Listed(&items[1])).unwrap(), stored);
+    }
+
+    #[test]
+    fn an_image_is_served_by_where_its_outcome_is_and_its_place_in_it() {
+        let item = picture();
+        assert_eq!(image(Some(&item), 7, 0), Ok(("image/png".into(), png())));
+        // What a store holds broken is a fault of the host's, never an
+        // empty image.
+        let mut broken = item.clone();
+        if let Item::Outcome {
+            outcome: Outcome::Shown { media, .. },
+            ..
+        } = &mut broken
+        {
+            media[0].media.data = "YR==".into();
+        }
+        assert_eq!(image(Some(&broken), 7, 0).unwrap_err().status, 500);
+        assert_eq!(image(Some(&item), 7, 1).unwrap_err().status, 404);
+        let paused = Item::Paused { reason: "x".into() };
+        assert_eq!(image(Some(&paused), 7, 0).unwrap_err().status, 404);
+        assert_eq!(image(None, 7, 0).unwrap_err().status, 404);
+    }
+
+    #[test]
+    fn an_images_place_is_written_one_way() {
+        assert_eq!(media_place("12", "0"), Ok((12, 0)));
+        assert_eq!(media_place("0", "3"), Ok((0, 3)));
+        for (at, index) in [
+            ("012", "0"),
+            ("+12", "0"),
+            ("12", "00"),
+            ("", "0"),
+            ("12", "x"),
+            ("1 2", "0"),
+            ("18446744073709551616", "0"),
+        ] {
+            let refused = media_place(at, index).unwrap_err();
+            assert_eq!(refused.status, 400, "{at}/{index}");
+        }
     }
 
     #[test]

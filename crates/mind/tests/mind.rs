@@ -4,12 +4,14 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use mensor_mind::{
-    Block, CLONE, Conflict, Content, Fork, HandRecord, Item, MadeFrom, MemoryStore, Message, Mind,
-    MindRecord, MindSettings, MindTool, ModelReply, ModelRequest, Outcome, Output, Report, Role,
-    Settings, State, Status, Stop, Store, Switch, Trim, Unbranched, Untold, Usage, tail_from,
+    Block, CLONE, Conflict, Content, Fork, HandRecord, Image, Item, MadeFrom, Media, MemoryStore,
+    Message, Mind, MindRecord, MindSettings, MindTool, ModelReply, ModelRequest, Outcome, Output,
+    Report, Role, Settings, State, Status, Stop, Store, Switch, Trim, Unbranched, Untold, Usage,
+    tail_from,
 };
 use mensor_protocol::{
-    Call, CallId, CallResult, CapabilityDecl, FromMind, Hello, Name, OperationDecl, Refusal, Reply,
+    Call, CallId, CallResult, CapabilityDecl, FromHand, FromMind, Hello, Name, OperationDecl,
+    Refusal, Reply,
 };
 use serde_json::{Value, json};
 
@@ -88,13 +90,14 @@ impl Host {
                 Output::Unwatch { key } => self.unwatched.push(key),
             }
         }
-        // The mind holds the end of what is stored.
+        // The mind holds the end of what is stored, but for the data of
+        // the images its window no longer shows, which it lets go of.
         let from = usize::try_from(self.mind.starts_at()).unwrap();
-        assert_eq!(
-            &self.stored[from..],
-            self.mind.items(),
-            "the store and the mind disagree"
-        );
+        let held: Vec<Item> = (self.stored[from..].iter())
+            .zip(self.mind.items())
+            .map(|(stored, held)| as_held(stored, held))
+            .collect();
+        assert_eq!(held, self.mind.items(), "the store and the mind disagree");
     }
 
     fn attach(&mut self, hello: &Hello) {
@@ -286,6 +289,7 @@ fn told(tool_use: &str, text: &str) -> Content {
         tool_use: tool_use.into(),
         text: text.into(),
         error: false,
+        images: Vec::new(),
     }
 }
 
@@ -768,7 +772,8 @@ fn an_interrupt_cancels_the_running_call_and_asks_no_model_after_it() {
             Content::ToolResult {
                 tool_use: "tu_1".into(),
                 text: "cancelled".into(),
-                error: true
+                error: true,
+                images: Vec::new(),
             },
             stopped("interrupted"),
             Content::Text("try something else".into())
@@ -968,6 +973,395 @@ fn results_too_long_for_the_next_request_are_summed_up_before_it() {
     host.reply_costing(vec![bash("tu_1", "cat log")], costing(40, 10));
     host.result(1, json!("x".repeat(30)));
     assert!(!host.asked.last().unwrap().text_only);
+}
+
+/// Match the images the mind has shed before comparing with the store.
+fn as_held(stored: &Item, held: &Item) -> Item {
+    let mut stored = stored.clone();
+    if let (
+        Item::Outcome {
+            outcome: Outcome::Shown { media, .. },
+            ..
+        },
+        Item::Outcome {
+            outcome: Outcome::Shown { media: kept, .. },
+            ..
+        },
+    ) = (&mut stored, held)
+    {
+        for (image, kept) in media.iter_mut().zip(kept) {
+            if kept.media.data.is_empty() {
+                image.media.data = String::new();
+            }
+        }
+    }
+    stored
+}
+
+/// A PNG of `width` by `height` pixels, which the mind counts as
+/// `width * height / 750` tokens: as much of a PNG as says its size.
+fn picture(width: u32, height: u32) -> Media {
+    use base64::Engine as _;
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    png.extend_from_slice(&width.to_be_bytes());
+    png.extend_from_slice(&height.to_be_bytes());
+    png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    Media {
+        media_type: "image/png".into(),
+        width,
+        height,
+        data: base64::engine::general_purpose::STANDARD.encode(png),
+    }
+}
+
+/// The images of the results of the last request's last message.
+fn shown_images(host: &Host) -> Vec<Vec<u32>> {
+    host.asked
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|content| match content {
+            Content::ToolResult { images, .. } if !images.is_empty() => {
+                Some(images.iter().map(|image| image.width).collect())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The text of every result the last request shows.
+fn result_texts(host: &Host) -> Vec<String> {
+    host.asked
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|content| match content {
+            Content::ToolResult { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_result_with_images_is_shown_with_them_and_kept_whole() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("what colour is the card?");
+    host.reply(vec![bash("tu_1", "draw")]);
+    let shown = Reply::shown(json!({"drawn": true}), vec![picture(30, 60)]);
+    host.result_from("a1", 1, shown);
+    assert_eq!(
+        host.last_message().content,
+        vec![Content::ToolResult {
+            tool_use: "tu_1".into(),
+            text: r#"{"drawn":true}"#.into(),
+            error: false,
+            images: vec![picture(30, 60)],
+        }]
+    );
+    let stored = host.stored.iter().find_map(|item| match item {
+        Item::Outcome { outcome, .. } => Some(outcome.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        stored,
+        Some(Outcome::Shown {
+            output: json!({"drawn": true}),
+            media: vec![Image::of(picture(30, 60)).unwrap()],
+        })
+    );
+}
+
+#[test]
+fn an_image_that_is_not_what_it_says_is_an_error_and_never_shown() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("what colour is the card?");
+    host.reply(vec![bash("tu_1", "draw")]);
+    let mut lying = picture(30, 60);
+    lying.width = u32::MAX;
+    host.result_from("a1", 1, Reply::shown(json!("seen"), vec![lying]));
+    let Outcome::Error(error) = outcome(&host.stored, "tu_1") else {
+        panic!("the image was kept");
+    };
+    assert!(error.contains("but is 30x60"), "{error}");
+    assert_eq!(shown_images(&host), Vec::<Vec<u32>>::new());
+}
+
+#[test]
+fn a_bad_image_is_stored_as_an_error_and_acked_even_on_reconnect() {
+    let mut broken = picture(2, 1);
+    broken.data = "bad".into();
+    for media in [vec![broken], vec![picture(2, 1); 5]] {
+        let result = CallResult {
+            id: 1,
+            reply: Reply::shown(json!("seen"), media),
+        };
+        let mut host = waiting_on_a_call();
+        let frame = FromHand::Result(result.clone()).encode();
+        let FromHand::Result(decoded) = FromHand::decode(&frame).unwrap() else {
+            panic!()
+        };
+        host.result_from("a1", decoded.id, decoded.reply);
+        assert!(matches!(outcome(&host.stored, "tu_1"), Outcome::Error(_)));
+        assert_eq!(host.sent(), vec![ack(&[1])]);
+
+        let mut host = waiting_on_a_call();
+        host.mind.detach(&name("a1"));
+        let frame = FromHand::Hello(Box::new(Hello {
+            last_id: 1,
+            held: vec![result],
+            ..hello("boot-1")
+        }))
+        .encode();
+        let FromHand::Hello(hand) = FromHand::decode(&frame).unwrap() else {
+            panic!()
+        };
+        host.attach(&hand);
+        assert!(matches!(outcome(&host.stored, "tu_1"), Outcome::Error(_)));
+        assert_eq!(host.sent(), vec![ack(&[1])]);
+        let stored = host.stored.clone();
+        host.attach(&hand);
+        assert_eq!(host.sent(), vec![ack(&[1])]);
+        assert_eq!(host.stored, stored);
+    }
+}
+
+#[test]
+fn a_request_with_images_that_fails_leaves_them_out_from_then_on() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("what colour is the card?");
+    host.reply(vec![bash("tu_1", "draw")]);
+    host.result_from("a1", 1, Reply::shown(json!("seen"), vec![picture(30, 60)]));
+    assert_eq!(shown_images(&host), vec![vec![30]]);
+
+    // The model refuses the image, and says so with all of it.
+    let seen = host.asked.last().unwrap().seen;
+    let echoed = format!("400: could not read {}", "QUJD".repeat(100));
+    let outputs = host.mind.failed(seen, echoed);
+    host.perform(outputs);
+    assert!(matches!(
+        host.stored.iter().rev().nth(1),
+        Some(Item::ImagesTrimmed { .. })
+    ));
+    assert_eq!(
+        host.stored.last(),
+        Some(&Item::Failed {
+            error: "400: could not read [base64 elided]".into()
+        })
+    );
+
+    // The next prompt is asked without it, and its note says what it was.
+    host.prompt("try again");
+    assert_eq!(shown_images(&host), Vec::<Vec<u32>>::new());
+    let texts: Vec<String> = host
+        .asked
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|content| match content {
+            Content::ToolResult { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, ["seen\n[image left out: 30×60 png]"]);
+}
+
+#[test]
+fn a_trim_leaves_out_every_image_even_one_no_step_has_seen() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("what colour is the card?");
+    host.reply(vec![bash("tu_1", "draw")]);
+    host.result_from("a1", 1, Reply::shown(json!("seen"), vec![picture(30, 60)]));
+    let outputs = host.mind.trim(None);
+    host.perform(outputs);
+    assert!(matches!(
+        host.stored.last(),
+        Some(Item::ImagesTrimmed { .. })
+    ));
+    assert!(host.mind.trim(None).is_empty(), "nothing more to leave out");
+}
+
+#[test]
+fn a_mind_holds_so_many_bytes_of_images_at_the_most() {
+    let image = picture(30, 60);
+    let settings = Settings {
+        max_image_bytes: image.data.len() * 2,
+        ..Settings::default()
+    };
+    let mut host = Host::with(settings);
+    host.attach(&hello("boot-1"));
+    host.prompt("look three times");
+    for id in 1..=3 {
+        host.reply(vec![bash(&format!("tu_{id}"), "draw")]);
+        host.result_from("a1", id, Reply::shown(json!(id), vec![image.clone()]));
+    }
+    assert_eq!(shown_images(&host), vec![vec![30], vec![30]]);
+    assert_eq!(result_texts(&host)[0], "1\n[image left out: 30×60 png]");
+}
+
+fn image_data(items: &[Item]) -> usize {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Outcome {
+                outcome: Outcome::Shown { media, .. },
+                ..
+            } => Some(media),
+            _ => None,
+        })
+        .flatten()
+        .map(|image| image.media.data.len())
+        .sum()
+}
+
+#[test]
+fn the_byte_limit_applies_even_before_a_step_has_all_its_results() {
+    let limit = picture(1, 1).data.len();
+    let mut host = Host::with(Settings {
+        max_image_bytes: limit,
+        ..Settings::default()
+    });
+    host.attach(&hello("boot-1"));
+    host.prompt("draw three cards");
+    host.reply(vec![
+        bash("a", "draw"),
+        bash("b", "draw"),
+        bash("c", "draw"),
+    ]);
+    for id in 1..=3 {
+        let image = picture(u32::try_from(id).unwrap(), 1);
+        host.result_from("a1", id, Reply::shown(json!(id), vec![image]));
+        assert_eq!(image_data(host.mind.items()), limit);
+    }
+    assert_eq!(image_data(&host.stored), 3 * limit);
+    assert_eq!(shown_images(&host), vec![vec![3]]);
+}
+
+#[test]
+fn trimming_a_completed_result_frees_its_images_even_after_a_reload() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("draw a card");
+    host.reply(vec![bash("a", "draw")]);
+    host.result_from(
+        "a1",
+        1,
+        Reply::shown(json!("seen"), vec![picture(1000, 1000)]),
+    );
+    host.reply(vec![text("red")]);
+    let outputs = host.mind.trim(Some(0));
+    host.perform(outputs);
+    assert!(matches!(host.stored.last(), Some(Item::Trimmed { .. })));
+    assert_eq!(image_data(host.mind.items()), 0);
+    assert!(image_data(&host.stored) > 0);
+    let loaded = Mind::load(name("m"), 0, host.stored, Settings::default());
+    assert_eq!(image_data(loaded.items()), 0);
+}
+
+#[test]
+fn only_the_newest_images_are_shown_and_the_older_are_noted() {
+    let settings = Settings {
+        max_images: 2,
+        ..Settings::default()
+    };
+    let mut host = Host::with(settings);
+    host.attach(&hello("boot-1"));
+    host.prompt("look four times");
+    for id in 1..=4 {
+        host.reply(vec![bash(&format!("tu_{id}"), "draw")]);
+        let width = u32::try_from(id).unwrap() * 10;
+        host.result_from("a1", id, Reply::shown(json!(id), vec![picture(width, 10)]));
+    }
+    // Four results with an image each: the two newest are shown.
+    assert_eq!(shown_images(&host), vec![vec![30], vec![40]]);
+    assert_eq!(
+        result_texts(&host),
+        [
+            "1\n[image left out: 10×10 png]",
+            "2\n[image left out: 20×10 png]",
+            "3",
+            "4"
+        ]
+    );
+    let trims: Vec<&Item> = host
+        .stored
+        .iter()
+        .filter(|item| matches!(item, Item::ImagesTrimmed { .. }))
+        .collect();
+    assert_eq!(trims.len(), 2, "one trim for each image past the second");
+
+    // Images no step has been shown stay, however many.
+    host.reply(vec![
+        bash("tu_5", "a"),
+        bash("tu_6", "b"),
+        bash("tu_7", "c"),
+    ]);
+    for id in 5..=7 {
+        host.result_from("a1", id, Reply::shown(json!(id), vec![picture(50, 10)]));
+    }
+    assert_eq!(shown_images(&host), vec![vec![50], vec![50], vec![50]]);
+}
+
+#[test]
+fn a_mind_that_shows_no_images_notes_each() {
+    let settings = Settings {
+        images: false,
+        ..Settings::default()
+    };
+    let mut host = Host::with(settings);
+    host.attach(&hello("boot-1"));
+    host.prompt("what colour is the card?");
+    host.reply(vec![bash("tu_1", "draw")]);
+    host.result_from(
+        "a1",
+        1,
+        Reply::shown(json!("seen"), vec![picture(743, 1568)]),
+    );
+    assert_eq!(shown_images(&host), Vec::<Vec<u32>>::new());
+    assert_eq!(
+        result_texts(&host),
+        ["seen\n[image left out: 743×1568 png]"]
+    );
+    assert!(
+        !host
+            .stored
+            .iter()
+            .any(|item| matches!(item, Item::ImagesTrimmed { .. }))
+    );
+}
+
+#[test]
+fn images_count_toward_a_summary_and_are_not_in_it() {
+    // 300 by 250 pixels is a hundred tokens: past what this mind lets one
+    // request hold.
+    let mut host = compacting();
+    host.prompt("look");
+    host.reply_costing(vec![bash("tu_1", "draw")], costing(40, 10));
+    host.result_from(
+        "a1",
+        1,
+        Reply::shown(json!("seen"), vec![picture(300, 250)]),
+    );
+    let summary = host.asked.last().unwrap();
+    assert!(summary.text_only);
+    assert_eq!(shown_images(&host), Vec::<Vec<u32>>::new());
+    assert!(result_texts(&host)[0].contains("[image left out: 300×250 png]"));
+
+    let mut host = compacting();
+    host.prompt("look");
+    host.reply_costing(vec![bash("tu_1", "draw")], costing(40, 10));
+    host.result_from("a1", 1, Reply::shown(json!("seen"), vec![picture(30, 25)]));
+    assert!(!host.asked.last().unwrap().text_only);
+    assert_eq!(shown_images(&host), vec![vec![30]]);
 }
 
 #[test]

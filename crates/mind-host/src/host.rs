@@ -581,6 +581,18 @@ impl Host {
         })
     }
 
+    /// The item of a mind's history at index `at`, if it has one. This
+    /// reads the store on the calling thread, as [`history`](Self::history)
+    /// does.
+    pub fn item(&self, name: &Name, at: u64) -> Result<Option<Item>, HostError> {
+        let read = self.inner.store.read(name, at, 1);
+        let mut items = read.map_err(|error| match error {
+            StoreError::Missing(name) => HostError::Missing(name),
+            other => HostError::Store(other),
+        })?;
+        Ok(items.pop())
+    }
+
     /// What a mind tells from now on: that its history grew, and what its
     /// model writes. The mind stays awake for as long as it is followed.
     pub(crate) async fn follow(&self, name: &Name) -> Result<broadcast::Receiver<Told>, HostError> {

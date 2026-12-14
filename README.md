@@ -81,6 +81,9 @@ curl -sN $api/m/events
 - A new capability is a `mensor_hand::Capability`. A hand in another
   language speaks the protocol, as [examples/own-hand](examples/own-hand)
   and [examples/opencode](examples/opencode) do.
+- A result can include [images](docs/protocol.md#images). In
+  [examples/image-hand](examples/image-hand) a hand draws a card and the
+  model reads its colours.
 
 ![When something fails. A connection drops: the hand holds the result, and the mind gets it when the hand reconnects. A hand restarts mid-call: the call's outcome is unknown, and the model is told to check. A hand is away: the call waits, and is sent when the hand is back. A hand dies: release it, its call is unknown, and the turn goes on. An interrupt: a running call is cancelled, and one not yet sent does not run. The host stops mid-fork: the children are made first, so the fork completes once.](docs/images/failures.svg)
 
@@ -123,6 +126,9 @@ released every hand: release a dead one with `POST /v1/minds/{m}/release`.
 | `--mind-tools` | all five | A comma list of the mind's own tools to offer. `''` offers none. |
 | `--max-forks` | `64` | Total forks under one root; each fork splits what's left between parent and children. `0` none; `unlimited` leaves it to the hand's `clone`. |
 | `--max-clones` | `4` | A mind's `clone_hand` clones not yet released. |
+| `--tool-images` | the API's | Where the model is shown the images a tool returned: `tool`, in its result, or `user`, in the user's turn after the step's results. By default `tool` for the Messages and Responses APIs, and `user` for Chat Completions, which refuses an image in a tool message. |
+| `--max-images` | `3` | Keep the newest images in model requests, counting whole results. New results can exceed this count within the byte limit. |
+| `--no-images` | off | Every image a one-line note, for a model that reads none. |
 
 | `hand` and `run` | Default | |
 | --- | --- | --- |
@@ -141,8 +147,11 @@ released every hand: release a dead one with `POST /v1/minds/{m}/release`.
 | `MENSOR_LOG` | `info` | The log level, on standard error. |
 
 The Messages API needs Claude 4.6 or later. The model sees at most 96 KiB
-of a step's results, a long one losing its middle; the history keeps them
-whole.
+of result text per step, a long result losing its middle. The mind keeps
+up to 64 MiB of base64 image data in its active window, leaving out older
+images first, even those the model has yet to see. The history keeps the
+full results. Summaries use text alone. If a request with images fails,
+the mind leaves those images out of future requests.
 
 ## API
 
@@ -155,10 +164,11 @@ whole.
 | `POST /v1/minds/{m}/interrupt` | Stops the turn. |
 | `POST /v1/minds/{m}/release` | `{"hand"}`: releases that hand. |
 | `PUT /v1/minds/{m}/model` | `{"model", "effort"?}`: from its next request on, `m` asks another model the host offers, at that effort or the host's. Its history, hands and turn carry on; a `switched` item records it, so a restart keeps it and a fork's children made after it ask it too. `GET` says it as `switched`. 400 a model or effort not offered, 409 if `m` ended. |
-| `POST /v1/minds/{m}/trim` | `{"keep"?}`: from now on, shows every result but the newest `keep` (its own `trim`'s, or none) as a one-line note. One the model has not seen stays whole. |
+| `POST /v1/minds/{m}/trim` | `{"keep"?}`: from now on, shows every result but the newest `keep` (its own `trim`'s, or none) as a one-line note. One the model has not seen stays whole, but every image is a note. |
 | `POST /v1/minds/{m}/end` | Stops the turn, releases every hand and takes no new prompt. Ending a fork's child deletes its copy of the directory. The history stays. |
 | `GET /v1/minds/{m}/history?after=` | Up to 512 items from index `after`, and the next cursor. |
 | `GET /v1/minds/{m}/events?after=` | The same as server-sent events, live, plus `writing` events that stream each reply. Resume with `after` as the last id plus one. |
+| `GET /v1/minds/{m}/media/{at}/{i}` | The bytes of image `i` of the outcome at index `at`, which may be kept privately for five minutes. A history and its events describe each image (`mediaType`, `width`, `height`, `bytes`, `sha256`) and never carry it. |
 | `GET /v1/attach` | The WebSocket hands dial. |
 
 - `state` is `idle`, `thinking`, `working`, `waiting` (for a hand named in

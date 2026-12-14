@@ -1,10 +1,10 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, FromRequest, FromRequestParts, Path, Query, Request, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName, ORIGIN};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -15,8 +15,8 @@ use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use futures_util::{SinkExt, StreamExt};
 use mensor_api::{
-    Access, History, MakeBody, MindStatus, PAGE, Problem, PromptBody, PromptReply, ReleaseBody,
-    SwitchBody, Token, TrimBody, Writing, local,
+    Access, History, Listed, MEDIA_HEADERS, MakeBody, MindStatus, PAGE, Problem, PromptBody,
+    PromptReply, ReleaseBody, SwitchBody, Token, TrimBody, Writing, cross_site, local, media_place,
 };
 use mensor_mind::{Item, MindSettings, StoreError};
 use mensor_protocol::{FromHand, Hello, MAX_FRAME_BYTES, NOT_LOCAL, Name, Refusal};
@@ -43,10 +43,14 @@ impl Host {
             .route("/v1/minds/{name}/end", post(end))
             .route("/v1/minds/{name}/history", get(history))
             .route("/v1/minds/{name}/events", get(events))
+            .route("/v1/minds/{name}/media/{at}/{index}", get(media))
             .layer(middleware::from_fn_with_state(self.clone(), guard))
             .with_state(self.clone())
     }
 }
+
+/// The relationship between the requesting site and this host.
+const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 
 fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
     let body = Problem::new(status.as_u16(), detail);
@@ -103,7 +107,9 @@ fn access(
             StatusCode::UNAUTHORIZED,
             "this host requires its bearer token",
         )),
-        None if local(header(HOST), header(ORIGIN)) => Ok(Access::Host),
+        None if local(header(HOST), header(ORIGIN)) && !cross_site(header(SEC_FETCH_SITE)) => {
+            Ok(Access::Host)
+        }
         None => Err((StatusCode::FORBIDDEN, NOT_LOCAL)),
     }
 }
@@ -131,9 +137,10 @@ impl<S: Send + Sync> FromRequestParts<S> for Reached {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Response> {
-        let Path(name) = Path::<String>::from_request_parts(parts, state)
+        let Path(mut path) = Path::<BTreeMap<String, String>>::from_request_parts(parts, state)
             .await
             .map_err(IntoResponse::into_response)?;
+        let name = path.remove("name").unwrap_or_default();
         let name = Name::new(name).map_err(|error| HostError::from(error).into_response())?;
         let access = parts.extensions.get::<Access>();
         if !access.is_some_and(|access| access.reaches(&name)) {
@@ -256,6 +263,47 @@ async fn history(
     Ok(Json(History::from(cursor.after, &items)).into_response())
 }
 
+/// One image of an outcome, by the outcome's index in the history and the
+/// image's place in it: the bytes a history describes, with
+/// [`MEDIA_HEADERS`].
+async fn media(
+    State(host): State<Host>,
+    Reached(name): Reached,
+    Path((_, at, index)): Path<(String, String, String)>,
+) -> Result<Response, HostError> {
+    let (at, index) = match media_place(&at, &index) {
+        Ok(place) => place,
+        Err(refused) => return Ok(refused_with(&refused)),
+    };
+    let (reader, named) = (host.clone(), name.clone());
+    let read = tokio::task::spawn_blocking(move || reader.item(&named, at)).await;
+    let item =
+        read.unwrap_or_else(|error| Err(HostError::Store(StoreError::Backend(error.to_string()))))?;
+    Ok(match mensor_api::image(item.as_ref(), at, index) {
+        Ok((media_type, bytes)) => {
+            let mut response = bytes.into_response();
+            let headers = response.headers_mut();
+            if let Ok(media_type) = HeaderValue::from_str(&media_type) {
+                headers.insert(CONTENT_TYPE, media_type);
+            }
+            for (name, value) in MEDIA_HEADERS {
+                headers.insert(name, HeaderValue::from_static(value));
+            }
+            response
+        }
+        Err(refused) => refused_with(&refused),
+    })
+}
+
+/// A problem as the response that says it.
+fn refused_with(refused: &Problem) -> Response {
+    let status = StatusCode::from_u16(refused.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if status.is_server_error() {
+        tracing::error!(error = %refused.detail, "a request failed");
+    }
+    problem(status, refused.detail.clone())
+}
+
 /// Reads a mind's history off the runtime's own threads, because a store
 /// may wait on a disk.
 async fn read(host: &Host, name: &Name, from: u64) -> Result<Vec<Item>, HostError> {
@@ -287,7 +335,7 @@ async fn events(
                 if let Some((index, item)) = ready.pop_front() {
                     let event = Event::default()
                         .id(u64::to_string(&index))
-                        .json_data(&item)
+                        .json_data(Listed(&item))
                         .ok()?;
                     return Some((Ok(event), (host, name, next, ready, told, grew)));
                 }
