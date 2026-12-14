@@ -49,7 +49,7 @@ pub struct Does {
     #[arg(long, value_delimiter = ',', default_value = "commands,files,clone")]
     capabilities: Vec<String>,
     /// The apps `screen` will not read or work: while one is on the screen,
-    /// it answers with only its name, and lets only back and home through.
+    /// it answers with only its name, and lets only back, home and wake through.
     /// An empty list denies none.
     #[arg(long, value_delimiter = ',', default_value = SCREEN_DENY)]
     screen_deny: Vec<String>,

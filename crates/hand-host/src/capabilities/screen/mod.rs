@@ -561,10 +561,35 @@ impl Screen {
             if index > 0 {
                 sleep(Duration::from_millis(300)).await;
             }
-            self.device.act(act).await?;
+            if let Err(error) = self.device.act(act).await {
+                // What was done is done: say so, or it may be done twice.
+                return Err(match (index, error) {
+                    (0, error) => error,
+                    (done, ScreenError::Refused(why)) => ScreenError::Refused(format!(
+                        "after {done} of {} steps ran: {why}",
+                        acts.len()
+                    )),
+                    (done, ScreenError::Failed(why)) => ScreenError::Failed(format!(
+                        "after {done} of {} steps ran: {why}",
+                        acts.len()
+                    )),
+                });
+            }
         }
         sleep(settle.min(MAX_SETTLE)).await;
-        Ok(Value::Object(self.view(look, false).await?.output))
+        // The action is done whatever the view after it: a view that fails
+        // is said in the answer, never as the action's failure, or the
+        // action may be done again.
+        let failed = match self.view(look, false).await {
+            Ok(view) => return Ok(Value::Object(view.output)),
+            Err(error) => error.to_string(),
+        };
+        if look && let Ok(view) = self.view(false, false).await {
+            let mut output = view.output;
+            output.insert("lookFailed".into(), json!(failed));
+            return Ok(Value::Object(output));
+        }
+        Ok(json!({"done": true, "viewFailed": failed}))
     }
 
     async fn look(&self, input: Look) -> Result<Value, ScreenError> {

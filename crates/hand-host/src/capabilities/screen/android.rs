@@ -77,6 +77,15 @@ impl Run for System {
                     &said[..said.floor_char_boundary(500)]
                 ));
             }
+            // uiautomator says it failed only on stderr, and exits 0.
+            if output.stdout.is_empty() && !output.stderr.is_empty() {
+                let said = String::from_utf8_lossy(&output.stderr);
+                let said = said.trim();
+                return Err(format!(
+                    "{program} failed: {}",
+                    &said[..said.floor_char_boundary(500)]
+                ));
+            }
             if output.stdout.len() > self.max_output {
                 return Err(format!(
                     "{program} wrote more than {} bytes",
@@ -121,6 +130,41 @@ impl<R: Run> Android<R> {
         Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
+    /// Starts `package`'s launcher activity as the launcher does: its task
+    /// comes to the front as it was left, or starts.
+    async fn launch(&self, package: &str) -> Result<(), ScreenError> {
+        const MAIN: [&str; 4] = [
+            "-a",
+            "android.intent.action.MAIN",
+            "-c",
+            "android.intent.category.LAUNCHER",
+        ];
+        let mut resolve = vec!["package", "resolve-activity", "--brief"];
+        resolve.extend(MAIN);
+        resolve.push(package);
+        let said = self.text("cmd", &resolve).await?;
+        let Some(component) = said
+            .lines()
+            .map(str::trim)
+            .rfind(|line| line.contains('/') && !line.contains(' '))
+        else {
+            return Err(ScreenError::Failed(format!(
+                "{package} has no app to launch"
+            )));
+        };
+        // NEW_TASK and RESET_TASK_IF_NEEDED, as a launcher sends them.
+        let mut start = vec!["activity", "start-activity"];
+        start.extend(MAIN);
+        start.extend(["-f", "0x10200000", "-n", component]);
+        let said = self.text("cmd", &start).await?;
+        match said.lines().find(|line| line.starts_with("Error")) {
+            Some(error) => Err(ScreenError::Failed(format!(
+                "{package} did not start: {error}"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     async fn input(&self, args: &[&str]) -> Result<(), ScreenError> {
         let mut all = vec!["input"];
         all.extend_from_slice(args);
@@ -143,7 +187,16 @@ impl<R: Run> Device for Android<R> {
             } else {
                 &["dump", "--compressed", "/dev/stdout"]
             };
-            let text = self.text("uiautomator", args).await?;
+            let text = self.text("uiautomator", args).await.map_err(|error| match error {
+                ScreenError::Failed(said) if said.contains("could not get idle state") => {
+                    ScreenError::Failed(
+                        "the screen's elements cannot be read now: something on it keeps moving, and \
+                         uiautomator waits for it to stop. A screenshot still works."
+                            .into(),
+                    )
+                }
+                other => other,
+            })?;
             tree::parse(&text).map_err(ScreenError::Failed)
         })
     }
@@ -171,21 +224,7 @@ impl<R: Run> Device for Android<R> {
                 }
                 Act::Text(text) => self.input(&["text", &input_text(text)]).await,
                 Act::Key(key) => self.input(&["keyevent", key.code()]).await,
-                Act::Launch(package) => {
-                    let said = self
-                        .text(
-                            "monkey",
-                            &["-p", package, "-c", "android.intent.category.LAUNCHER", "1"],
-                        )
-                        .await?;
-                    if said.contains("Events injected: 1") {
-                        Ok(())
-                    } else {
-                        Err(ScreenError::Failed(format!(
-                            "{package} has no app to launch"
-                        )))
-                    }
-                }
+                Act::Launch(package) => self.launch(package).await,
             }
         })
     }
@@ -225,7 +264,7 @@ mod tests {
             let answer = self
                 .answers
                 .iter()
-                .find(|(name, _)| *name == program)
+                .find(|(prefix, _)| format!("{program} {}", args.join(" ")).starts_with(prefix))
                 .map_or_else(|| Ok(Vec::new()), |(_, answer)| answer.clone());
             Box::pin(async move { answer })
         }
@@ -240,7 +279,10 @@ mod tests {
 
     #[tokio::test]
     async fn each_act_runs_the_tool_that_does_it() {
-        let phone = phone(vec![("monkey", Ok(b"Events injected: 1\n".to_vec()))]);
+        let phone = phone(vec![(
+            "cmd package resolve-activity",
+            Ok(b"priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\ncom.android.settings/.Settings\n".to_vec()),
+        )]);
         for act in [
             Act::Tap { x: 10, y: 20 },
             Act::Swipe {
@@ -261,22 +303,48 @@ mod tests {
                 "cmd input swipe 1 2 3 4 300",
                 "cmd input text hi%sthere",
                 "cmd input keyevent KEYCODE_BACK",
-                "monkey -p com.android.settings -c android.intent.category.LAUNCHER 1",
+                "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.android.settings",
+                "cmd activity start-activity -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n com.android.settings/.Settings",
             ]
         );
     }
 
     #[tokio::test]
-    async fn a_launch_monkey_could_not_do_fails() {
-        let phone = phone(vec![(
-            "monkey",
-            Ok(b"** No activities found to run, monkey aborted.\n".to_vec()),
+    async fn a_launch_of_an_app_that_is_not_there_or_does_not_start_fails() {
+        let missing = phone(vec![(
+            "cmd package resolve-activity",
+            Ok(b"No activity found\n".to_vec()),
         )]);
-        let error = phone
+        let error = missing
             .act(&Act::Launch("org.example".into()))
             .await
             .unwrap_err();
         assert!(matches!(error, ScreenError::Failed(e) if e.contains("no app to launch")));
+        let broken = phone(vec![
+            (
+                "cmd package resolve-activity",
+                Ok(b"org.example/.Main\n".to_vec()),
+            ),
+            (
+                "cmd activity start-activity",
+                Ok(b"Starting: Intent { cmp=org.example/.Main }\nError type 3\n".to_vec()),
+            ),
+        ]);
+        let error = broken
+            .act(&Act::Launch("org.example".into()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ScreenError::Failed(e) if e.contains("did not start")));
+    }
+
+    #[tokio::test]
+    async fn uiautomator_that_cannot_settle_says_a_screenshot_still_works() {
+        let phone = phone(vec![(
+            "uiautomator",
+            Err("uiautomator failed: ERROR: could not get idle state.".into()),
+        )]);
+        let error = phone.tree(false).await.unwrap_err();
+        assert!(matches!(error, ScreenError::Failed(e) if e.contains("A screenshot still works")));
     }
 
     #[tokio::test]

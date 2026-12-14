@@ -444,3 +444,101 @@ fn every_operation_is_declared_with_an_object_schema() {
             .is_some()
     );
 }
+
+/// A [`Device`] whose elements cannot be read, as when uiautomator cannot
+/// get the screen idle.
+struct Unsettled(Arc<Fake>);
+
+impl Device for Unsettled {
+    fn window(&self) -> BoxFuture<'_, Result<Window, ScreenError>> {
+        self.0.window()
+    }
+
+    fn tree(&self, _all: bool) -> BoxFuture<'_, Result<Vec<Node>, ScreenError>> {
+        Box::pin(async {
+            Err(ScreenError::Failed(
+                "the screen's elements cannot be read now".into(),
+            ))
+        })
+    }
+
+    fn capture(&self) -> BoxFuture<'_, Result<Frame, ScreenError>> {
+        self.0.capture()
+    }
+
+    fn act<'a>(&'a self, act: &'a Act) -> BoxFuture<'a, Result<(), ScreenError>> {
+        self.0.act(act)
+    }
+}
+
+#[tokio::test]
+async fn an_action_whose_view_fails_is_still_done() {
+    let fake = Arc::new(Fake::new("com.android.settings"));
+    let screen = Screen::new(Guard::new(
+        Unsettled(Arc::clone(&fake)),
+        DEFAULT_DENY.iter().copied(),
+    ));
+    let tapped = output(&screen, "tap", json!({"x": 10, "y": 10, "settleMs": 0})).await;
+    assert_eq!(fake.state.lock().unwrap().acts.len(), 1);
+    assert_eq!(tapped["foreground"], "com.android.settings/.Main");
+    assert!(
+        tapped["lookFailed"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be read")
+    );
+    assert!(
+        error(&screen, "look", json!({}))
+            .await
+            .contains("cannot be read")
+    );
+}
+
+#[tokio::test]
+async fn a_step_refused_after_others_ran_says_so() {
+    // The tap on e1 brings a denied app to the front, so the typing after it is refused.
+    let fake = Arc::new(Fake::new("com.android.settings"));
+    let screen = Screen::new(Guard::new(
+        OpensOnTap(Arc::clone(&fake)),
+        DEFAULT_DENY.iter().copied(),
+    ));
+    output(&screen, "look", json!({})).await;
+    let refused = error(
+        &screen,
+        "type",
+        json!({"text": "hi", "element": "e1", "settleMs": 0}),
+    )
+    .await;
+    assert!(
+        refused.starts_with("refused: after 1 of 2 steps ran"),
+        "{refused}"
+    );
+    assert_eq!(
+        fake.state.lock().unwrap().acts,
+        [Act::Tap { x: 200, y: 150 }]
+    );
+}
+
+/// A [`Device`] where a tap brings a denied app to the front.
+struct OpensOnTap(Arc<Fake>);
+
+impl Device for OpensOnTap {
+    fn window(&self) -> BoxFuture<'_, Result<Window, ScreenError>> {
+        self.0.window()
+    }
+
+    fn tree(&self, all: bool) -> BoxFuture<'_, Result<Vec<Node>, ScreenError>> {
+        self.0.tree(all)
+    }
+
+    fn capture(&self) -> BoxFuture<'_, Result<Frame, ScreenError>> {
+        self.0.capture()
+    }
+
+    fn act<'a>(&'a self, act: &'a Act) -> BoxFuture<'a, Result<(), ScreenError>> {
+        if matches!(act, Act::Tap { .. }) {
+            self.0.state.lock().unwrap().window = window(TELEGRAM);
+        }
+        self.0.act(act)
+    }
+}
