@@ -62,8 +62,13 @@ the machine.
     clone as it is, neither started nor removed, and is logged with its
     path and error kind. `Path::exists`, `is_dir` and `is_file`, and
     `.ok()` or `flatten()` over filesystem results, are not used for
-    these decisions. A copy undone that cannot be removed is renamed
-    `.part`, so it is never started and the next start removes it.
+    these decisions.
+  - A copy undone that cannot be removed is renamed `.part`, so it is
+    never started and the next start removes it. If that fails too, as
+    under a read-only parent, `Spawn::keep` has the host mark it left
+    over in its state, outside that parent. `clone.rs` knows nothing of
+    the state's layout. If even that fails, it is logged at `error`: the
+    one case left to the operator, who removes the copy by hand.
 - A clone undone part-way is undone in order, on a task of its own that
   the call waits for, so cancelling the call cannot cut it short: each
   hand it started is stopped and awaited, its sessions with it, and only
