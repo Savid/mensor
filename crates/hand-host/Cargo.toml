@@ -9,9 +9,11 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+base64.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 log.workspace = true
+miniz_oxide.workspace = true
 mensor-hand.workspace = true
 mensor-protocol.workspace = true
 nix.workspace = true

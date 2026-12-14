@@ -64,7 +64,7 @@ curl -sN $api/m/events
 
 | Hand | Runs | Reaches its mind by | Can do |
 | --- | --- | --- | --- |
-| `mensor hand` | in its own process, anywhere | WebSocket | `commands`, `files`, `clone` |
+| `mensor hand` | in its own process, anywhere | WebSocket | `commands`, `files`, `clone`; on Android, `screen` |
 | `local` of `mensor run` | in the host | memory | `commands`, `files`, `clone` |
 | `local` on Cloudflare | in the mind's Durable Object | memory | `files`, `fetch` |
 | your own program | anywhere | WebSocket, speaking [the protocol](docs/protocol.md) | what it declares |
@@ -75,6 +75,7 @@ curl -sN $api/m/events
 | `files` | `read`, `write`, `edit`, `list` | A relative path starts at `--dir`; nothing confines it. `read` returns at most 256 KiB. |
 | `fetch` | `fetch` | An HTTP request. Cloudflare only. |
 | `clone` | | Copies the hand, for `fork` and `clone_hand`. |
+| `screen` | `look`, `screenshot`, `tap`, `swipe`, `type`, `key`, `launch`, `wait` | An Android phone's screen, through `/system/bin`, with the hand as root. `look` lists the elements as text, at most 300 and 16 KiB; `screenshot` is a PNG, its longer edge at most 1568 pixels, and coordinates are its pixels. Each action answers with the view after it. Refuses to read or work the apps in `--screen-deny`, and to read the notification shade or lock screen, which can show them. |
 
 - Every hand tool takes `hand`, optional while the mind has one. Calls to
   different hands run at once; calls to one hand, in order.
@@ -134,6 +135,7 @@ released every hand: release a dead one with `POST /v1/minds/{m}/release`.
 | `--dir` | `.` | Where commands run. One process per directory. |
 | `--clones` | `<dir>.clones` | Where clones are copied. A process starts a hand on every copy there for its mind, so give each process its own. |
 | `--capabilities` | `commands,files,clone` | What it can do. |
+| `--screen-deny` | `org.telegram.messenger,com.discord,org.thoughtcrime.securesms` | The apps `screen` will not read or work; empty for none. While one is on the screen, a view names it and nothing more, and only `back`, `home` and `wake` go through. A guard against accidents: `commands` on the same hand can still run `screencap`. |
 
 | Variable | Default | |
 | --- | --- | --- |

@@ -22,6 +22,8 @@ mensor-protocol = { path = "crates/protocol" }
 mensor-store-postgres = { path = "crates/store-postgres" }
 mensor-store-sqlite = { path = "crates/store-sqlite" }
 
+# A screenshot in a result: reqwest and hyper-util are on 0.23 already.
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 # The images of results: decoded only where the API serves them. axum is on
 # 0.22 already, so this adds nothing to a host.
@@ -40,6 +42,9 @@ hmac = "0.12"
 # The crates that carry tungstenite depend on this, so any build of them has
 # it.
 log = { version = "0.4", features = ["max_level_off", "release_max_level_off"] }
+# The screen capability's PNGs: pure Rust deflate, and nothing else of the
+# png crate's.
+miniz_oxide = "0.9"
 nix = { version = "0.31", default-features = false, features = ["signal"] }
 percent-encoding = "2"
 postgres = "0.19"
