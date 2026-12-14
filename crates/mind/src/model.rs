@@ -68,10 +68,11 @@ pub struct ModelReply {
 pub struct ModelError {
     /// What went wrong, for a person.
     pub message: String,
-    /// The API refused the request as it was written: sent again as it
-    /// is, it would be refused again. A request with images refused so may
-    /// be refused for them, and is not one the API was too busy for, could
-    /// not be reached for, or failed to answer.
+    /// The API refused what the request holds (400, 413, 415 or 422):
+    /// sent again as it is, it would be refused again, and a request with
+    /// images refused so may be refused for one of them. A request refused
+    /// for its credential, model or route, or that the API was too busy
+    /// for, could not be reached for, or failed to answer, is not.
     pub refused: bool,
 }
 
@@ -84,7 +85,7 @@ impl ModelError {
         }
     }
 
-    /// The API refused the request as it was written.
+    /// The API refused what the request holds.
     pub fn refused(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
