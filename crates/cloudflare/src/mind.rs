@@ -358,7 +358,9 @@ impl Mind {
         let mut response = Response::from_bytes(bytes)?;
         let headers = response.headers_mut();
         headers.set("content-type", &media_type)?;
-        headers.set("cache-control", "private, max-age=31536000, immutable")?;
+        for (name, value) in mensor_api::MEDIA_HEADERS {
+            headers.set(name, value)?;
+        }
         Ok(response)
     }
 

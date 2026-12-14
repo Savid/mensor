@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, FromRequest, FromRequestParts, Path, Query, Request, State};
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName, ORIGIN};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -15,8 +15,8 @@ use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use futures_util::{SinkExt, StreamExt};
 use mensor_api::{
-    Access, History, Listed, MakeBody, MindStatus, PAGE, Problem, PromptBody, PromptReply,
-    ReleaseBody, SwitchBody, Token, TrimBody, Writing, local,
+    Access, History, Listed, MEDIA_HEADERS, MakeBody, MindStatus, PAGE, Problem, PromptBody,
+    PromptReply, ReleaseBody, SwitchBody, Token, TrimBody, Writing, cross_site, local, media_place,
 };
 use mensor_mind::{Item, MindSettings, StoreError};
 use mensor_protocol::{FromHand, Hello, MAX_FRAME_BYTES, NOT_LOCAL, Name, Refusal};
@@ -48,6 +48,9 @@ impl Host {
             .with_state(self.clone())
     }
 }
+
+/// What a browser says of the page a request comes from.
+const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 
 fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
     let body = Problem::new(status.as_u16(), detail);
@@ -104,7 +107,9 @@ fn access(
             StatusCode::UNAUTHORIZED,
             "this host requires its bearer token",
         )),
-        None if local(header(HOST), header(ORIGIN)) => Ok(Access::Host),
+        None if local(header(HOST), header(ORIGIN)) && !cross_site(header(SEC_FETCH_SITE)) => {
+            Ok(Access::Host)
+        }
         None => Err((StatusCode::FORBIDDEN, NOT_LOCAL)),
     }
 }
@@ -259,13 +264,17 @@ async fn history(
 }
 
 /// One image of an outcome, by the outcome's index in the history and the
-/// image's place in it: the bytes a history describes. They never change,
-/// so a client may keep them.
+/// image's place in it: the bytes a history describes, with
+/// [`MEDIA_HEADERS`].
 async fn media(
     State(host): State<Host>,
     Reached(name): Reached,
-    Path((_, at, index)): Path<(String, u64, usize)>,
+    Path((_, at, index)): Path<(String, String, String)>,
 ) -> Result<Response, HostError> {
+    let (at, index) = match media_place(&at, &index) {
+        Ok(place) => place,
+        Err(refused) => return Ok(refused_with(&refused)),
+    };
     let (reader, named) = (host.clone(), name.clone());
     let read = tokio::task::spawn_blocking(move || reader.item(&named, at)).await;
     let item =
@@ -277,14 +286,22 @@ async fn media(
             if let Ok(media_type) = HeaderValue::from_str(&media_type) {
                 headers.insert(CONTENT_TYPE, media_type);
             }
-            headers.insert(
-                CACHE_CONTROL,
-                HeaderValue::from_static("private, max-age=31536000, immutable"),
-            );
+            for (name, value) in MEDIA_HEADERS {
+                headers.insert(name, HeaderValue::from_static(value));
+            }
             response
         }
-        Err(refused) => problem(StatusCode::NOT_FOUND, refused.detail),
+        Err(refused) => refused_with(&refused),
     })
+}
+
+/// A problem as the response that says it.
+fn refused_with(refused: &Problem) -> Response {
+    let status = StatusCode::from_u16(refused.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if status.is_server_error() {
+        tracing::error!(error = %refused.detail, "a request failed");
+    }
+    problem(status, refused.detail.clone())
 }
 
 /// Reads a mind's history off the runtime's own threads, because a store

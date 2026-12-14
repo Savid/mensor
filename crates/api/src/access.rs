@@ -149,6 +149,15 @@ pub fn local(host: Option<&str>, origin: Option<&str>) -> bool {
     host.is_some_and(loopback) && origin.is_none_or(from_here)
 }
 
+/// Whether a browser says a request comes from a page of another site:
+/// its `Sec-Fetch-Site`, given as `fetch_site`. A page may load an image,
+/// a script or a stylesheet from this machine with no `Origin`, so a host
+/// with no token turns such a request away too. A client outside a browser
+/// sends none.
+pub fn cross_site(fetch_site: Option<&str>) -> bool {
+    fetch_site.is_some_and(|site| site.eq_ignore_ascii_case("cross-site"))
+}
+
 /// Whether `authority`, a host and perhaps a port, names this machine.
 fn loopback(authority: &str) -> bool {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -306,6 +315,15 @@ mod tests {
             assert!(!local(Some(host), None), "{host}");
         }
         assert!(!local(None, None));
+    }
+
+    #[test]
+    fn a_browser_says_when_a_page_of_another_site_asks() {
+        assert!(cross_site(Some("cross-site")));
+        assert!(cross_site(Some("Cross-Site")));
+        for site in [None, Some("same-origin"), Some("same-site"), Some("none")] {
+            assert!(!cross_site(site), "{site:?}");
+        }
     }
 
     #[test]

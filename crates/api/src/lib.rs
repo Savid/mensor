@@ -10,7 +10,7 @@
 
 pub mod access;
 
-pub use access::{Access, NotRoot, Token, authorized, local, mind_token};
+pub use access::{Access, NotRoot, Token, authorized, cross_site, local, mind_token};
 
 use mensor_mind::{Image, Item, MadeFrom, MindRecord, MindSettings, Outcome, State, Switch, Trim};
 use mensor_protocol::{CallId, Name};
@@ -301,6 +301,41 @@ impl<'a> MediaInfo<'a> {
     }
 }
 
+/// The headers every host serves an image with, besides its type. A
+/// browser is kept from reading it as anything else, from running it as a
+/// page, and from showing it in another site's page. It may be kept a
+/// while, privately, and no longer: a host whose store is in memory gives
+/// the same index to another item once it starts again.
+pub const MEDIA_HEADERS: [(&str, &str); 4] = [
+    ("x-content-type-options", "nosniff"),
+    ("content-security-policy", "sandbox"),
+    ("cross-origin-resource-policy", "same-origin"),
+    ("cache-control", "private, max-age=300"),
+];
+
+/// Where `GET /v1/minds/{name}/media/{at}/{index}` points, read from its
+/// last two parts: an item's index and an image's place in it, each a
+/// number written as a number is written, with no sign and no leading
+/// zero.
+///
+/// # Errors
+///
+/// A 400 problem when either part is not such a number.
+pub fn media_place(at: &str, index: &str) -> Result<(u64, usize), Problem> {
+    fn number<T: std::str::FromStr>(text: &str) -> Option<T> {
+        let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+        let canonical = digits && (text == "0" || !text.starts_with('0'));
+        canonical.then(|| text.parse().ok()).flatten()
+    }
+    match (number(at), number(index)) {
+        (Some(at), Some(index)) => Ok((at, index)),
+        _ => Err(Problem::new(
+            400,
+            format!("media/{at}/{index} is not an item's index and an image's place in it"),
+        )),
+    }
+}
+
 /// The image `GET /v1/minds/{name}/media/{at}/{index}` serves: the
 /// `index`th of the outcome `item`, the history's item at `at`, as its
 /// media type and bytes.
@@ -471,6 +506,24 @@ mod tests {
         let paused = Item::Paused { reason: "x".into() };
         assert_eq!(image(Some(&paused), 7, 0).unwrap_err().status, 404);
         assert_eq!(image(None, 7, 0).unwrap_err().status, 404);
+    }
+
+    #[test]
+    fn an_images_place_is_written_one_way() {
+        assert_eq!(media_place("12", "0"), Ok((12, 0)));
+        assert_eq!(media_place("0", "3"), Ok((0, 3)));
+        for (at, index) in [
+            ("012", "0"),
+            ("+12", "0"),
+            ("12", "00"),
+            ("", "0"),
+            ("12", "x"),
+            ("1 2", "0"),
+            ("18446744073709551616", "0"),
+        ] {
+            let refused = media_place(at, index).unwrap_err();
+            assert_eq!(refused.status, 400, "{at}/{index}");
+        }
     }
 
     #[test]

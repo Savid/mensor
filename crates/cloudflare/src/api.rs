@@ -2,7 +2,7 @@
 //! what, and who may ask. The bodies of its requests and answers are
 //! [`mensor_api`]'s, the ones `mensor serve` uses.
 
-use mensor_api::{Listed, Problem, Token, Writing, authorized, local};
+use mensor_api::{Listed, Problem, Token, Writing, authorized, cross_site, local, media_place};
 use mensor_mind::Item;
 use mensor_protocol::{NOT_LOCAL, Name};
 
@@ -58,10 +58,10 @@ pub(crate) fn route(method: &str, path: &str) -> Result<Route, Problem> {
         ["interrupt"] => ("POST", Route::Interrupt(name)),
         ["history"] => ("GET", Route::History(name)),
         ["events"] => ("GET", Route::Events(name)),
-        ["media", at, index] => match (at.parse(), index.parse()) {
-            (Ok(at), Ok(index)) => ("GET", Route::Media(name, at, index)),
-            _ => return Err(Problem::new(404, format!("nothing is served at {path}"))),
-        },
+        ["media", at, index] => {
+            let (at, index) = media_place(at, index)?;
+            ("GET", Route::Media(name, at, index))
+        }
         _ => return Err(Problem::new(404, format!("nothing is served at {path}"))),
     };
     if method == allowed {
@@ -74,19 +74,20 @@ pub(crate) fn route(method: &str, path: &str) -> Result<Route, Problem> {
 /// Whether a request may be served, or the problem it is refused with.
 ///
 /// With a token, the request must carry it as a bearer token. Without one,
-/// only a request from this machine is served ([`local`]), which is how a
-/// worker runs under local development and never how it is reached once
-/// deployed.
+/// only a request from this machine is served ([`local`]), and none a page
+/// of another site makes ([`cross_site`]), which is how a worker runs under
+/// local development and never how it is reached once deployed.
 pub(crate) fn permitted(
     token: Option<&Token>,
     authorization: Option<&str>,
     host: &str,
     origin: Option<&str>,
+    fetch_site: Option<&str>,
 ) -> Result<(), Problem> {
     match token {
         Some(token) if authorized(token, authorization) => Ok(()),
         Some(_) => Err(Problem::new(401, "this host requires its bearer token")),
-        None if local(Some(host), origin) => Ok(()),
+        None if local(Some(host), origin) && !cross_site(fetch_site) => Ok(()),
         None => Err(Problem::new(403, NOT_LOCAL)),
     }
 }
@@ -151,7 +152,11 @@ mod tests {
         );
         assert_eq!(
             route("GET", "/v1/minds/a1/media/12/x").unwrap_err().status,
-            404
+            400
+        );
+        assert_eq!(
+            route("GET", "/v1/minds/a1/media/012/0").unwrap_err().status,
+            400
         );
         assert_eq!(route("GET", "/v1/minds/a1").unwrap().name(), &name("a1"));
     }
@@ -175,8 +180,24 @@ mod tests {
         origin: Option<&str>,
     ) -> u16 {
         let token = token.and_then(Token::new);
-        permitted(token.as_ref(), authorization, host, origin)
+        permitted(token.as_ref(), authorization, host, origin, None)
             .map_or_else(|problem| problem.status, |()| 200)
+    }
+
+    #[test]
+    fn without_a_token_no_page_of_another_site_is_served() {
+        let asked = |site| permitted(None, None, "localhost", None, site).map_err(|p| p.status);
+        assert_eq!(asked(Some("cross-site")), Err(403));
+        assert_eq!(asked(Some("same-origin")), Ok(()));
+        let token = Token::new("s3cret");
+        let with = permitted(
+            token.as_ref(),
+            Some("Bearer s3cret"),
+            "a",
+            None,
+            Some("cross-site"),
+        );
+        assert_eq!(with, Ok(()), "a token says who asks, whatever the page");
     }
 
     #[test]

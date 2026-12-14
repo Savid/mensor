@@ -2901,7 +2901,17 @@ async fn listed_but_never_carried(server: &Server) {
         .await
         .unwrap();
     assert_eq!(image.status(), 200);
-    assert_eq!(image.headers()["content-type"], "image/png");
+    let headers = image.headers();
+    assert_eq!(headers["content-type"], "image/png");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(headers["content-security-policy"], "sandbox");
+    assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
+    assert!(
+        headers["cache-control"]
+            .to_str()
+            .unwrap()
+            .starts_with("private, max-age=")
+    );
     assert_eq!(image.bytes().await.unwrap().to_vec(), base64_decode(PIXEL));
     for missing in [
         format!("/minds/m/media/{at}/1"),
@@ -2910,6 +2920,23 @@ async fn listed_but_never_carried(server: &Server) {
         let refused = http.get(server.api(&missing)).send().await.unwrap();
         assert_eq!(refused.status(), 404, "{missing}");
     }
+    for malformed in [
+        format!("/minds/m/media/0{at}/0"),
+        format!("/minds/m/media/{at}/x"),
+    ] {
+        let refused = http.get(server.api(&malformed)).send().await.unwrap();
+        assert_eq!(refused.status(), 400, "{malformed}");
+        let problem: Value = refused.json().await.unwrap();
+        assert_eq!(problem["status"], 400, "{malformed}");
+    }
+    // A page of another site may not load it from a host with no token.
+    let refused = http
+        .get(server.api(&format!("/minds/m/media/{at}/0")))
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
 }
 
 fn base64_decode(data: &str) -> Vec<u8> {
