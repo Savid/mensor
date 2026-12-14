@@ -123,6 +123,9 @@ released every hand: release a dead one with `POST /v1/minds/{m}/release`.
 | `--mind-tools` | all five | A comma list of the mind's own tools to offer. `''` offers none. |
 | `--max-forks` | `64` | Total forks under one root; each fork splits what's left between parent and children. `0` none; `unlimited` leaves it to the hand's `clone`. |
 | `--max-clones` | `4` | A mind's `clone_hand` clones not yet released. |
+| `--tool-images` | `tool` | Where the model is shown the images a tool returned: `tool`, in its result, or `user`, in the user's turn after the step's results. |
+| `--max-images` | `3` | The newest images one request shows; each older one is a one-line note. Images the model has not seen yet are all shown. |
+| `--no-images` | off | Every image a one-line note, for a model that reads none. |
 
 | `hand` and `run` | Default | |
 | --- | --- | --- |
@@ -141,8 +144,8 @@ released every hand: release a dead one with `POST /v1/minds/{m}/release`.
 | `MENSOR_LOG` | `info` | The log level, on standard error. |
 
 The Messages API needs Claude 4.6 or later. The model sees at most 96 KiB
-of a step's results, a long one losing its middle; the history keeps them
-whole.
+of a step's results, a long one losing its middle, and the newest three
+images results carried; the history keeps them whole.
 
 ## API
 
@@ -159,6 +162,7 @@ whole.
 | `POST /v1/minds/{m}/end` | Stops the turn, releases every hand and takes no new prompt. Ending a fork's child deletes its copy of the directory. The history stays. |
 | `GET /v1/minds/{m}/history?after=` | Up to 512 items from index `after`, and the next cursor. |
 | `GET /v1/minds/{m}/events?after=` | The same as server-sent events, live, plus `writing` events that stream each reply. Resume with `after` as the last id plus one. |
+| `GET /v1/minds/{m}/media/{at}/{i}` | The bytes of image `i` of the outcome at index `at`. A history and its events describe each image (`mediaType`, `width`, `height`, `bytes`, `sha256`) and never carry it. |
 | `GET /v1/attach` | The WebSocket hands dial. |
 
 - `state` is `idle`, `thinking`, `working`, `waiting` (for a hand named in

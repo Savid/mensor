@@ -9,6 +9,7 @@ use std::time::Duration;
 use clap::Args;
 use mensor_mind::{MemoryStore, MindSettings, MindTool, NoMindTool, Settings, Store};
 use mensor_mind_host::{Config, Host, Model, Provider, Token};
+use mensor_model::ToolImages;
 use mensor_store_sqlite::SqliteStore;
 use tokio::net::TcpListener;
 
@@ -75,6 +76,30 @@ pub struct Hosting {
     /// conversation up and carries on from the summary. Zero never does.
     #[arg(long, default_value_t = 150_000)]
     compact_at: u64,
+    /// Where a model is shown the images a tool returned: `tool`, in the
+    /// tool's result, or `user`, in the user's turn after the step's
+    /// results, for a model that heeds what a user shows more, or a server
+    /// that drops images in a tool's result.
+    #[arg(long, default_value = "tool", value_parser = tool_images)]
+    tool_images: ToolImages,
+    /// Show the model no image a result carries, but a one-line note of
+    /// each: for a model that reads no images.
+    #[arg(long)]
+    no_images: bool,
+    /// How many images, the newest, one request shows: older ones are told
+    /// in a line each. Those of results the model has not seen yet are all
+    /// shown.
+    #[arg(long, default_value_t = 3)]
+    max_images: usize,
+}
+
+/// `tool` or `user`.
+fn tool_images(said: &str) -> Result<ToolImages, String> {
+    match said {
+        "tool" => Ok(ToolImages::InResult),
+        "user" => Ok(ToolImages::AfterResults),
+        _ => Err(format!("{said} is neither tool nor user")),
+    }
 }
 
 /// A limit to forks, or none.
@@ -148,6 +173,8 @@ pub async fn open(hosting: Hosting) -> Result<(Host, TcpListener), String> {
                 ..MindSettings::default()
             },
             compact_at: (hosting.compact_at > 0).then_some(hosting.compact_at),
+            images: !hosting.no_images,
+            max_images: hosting.max_images,
             max_clones: hosting.max_clones,
             max_forks: hosting.max_forks.0,
             tools: hosting.mind_tools.0,
@@ -201,6 +228,7 @@ fn models(
         config.effort = effort;
         config.fallbacks = !hosting.no_fallbacks;
         config.max_tokens = hosting.max_tokens;
+        config.tool_images = hosting.tool_images;
         let api = config.api;
         let model: Arc<dyn Model> =
             Arc::new(Provider::new(config).map_err(|error| error.to_string())?);
@@ -342,6 +370,16 @@ mod tests {
                 .is_empty()
         );
         assert!(tools("fork,bash").unwrap_err().contains("bash"));
+        let images = parsed(&[]).unwrap();
+        assert_eq!(images.tool_images, ToolImages::InResult);
+        assert!(!images.no_images);
+        assert_eq!(images.max_images, 3);
+        let images = parsed(&["--tool-images", "user", "--no-images", "--max-images", "1"]);
+        let images = images.unwrap();
+        assert_eq!(images.tool_images, ToolImages::AfterResults);
+        assert!(images.no_images);
+        assert_eq!(images.max_images, 1);
+        assert!(parsed(&["--tool-images", "assistant"]).is_err());
     }
 
     #[test]

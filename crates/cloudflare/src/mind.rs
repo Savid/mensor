@@ -101,6 +101,7 @@ impl DurableObject for Mind {
             Route::Status(name) => self.status(&name).await,
             Route::History(name) => self.history(&name, url.query()).await,
             Route::Events(name) => self.events(&name, url.query()).await,
+            Route::Media(name, at, index) => self.media(&name, at, index).await,
         };
         match served {
             Ok(response) => Ok(response),
@@ -341,6 +342,24 @@ impl Mind {
         self.wake(&object).await?;
         let items = object.borrow().read(after, PAGE)?;
         Ok(json(200, &History::from(after, &items))?)
+    }
+
+    /// One image of the history's item at `at`, as its bytes.
+    async fn media(
+        &self,
+        name: &Name,
+        at: u64,
+        index: usize,
+    ) -> std::result::Result<Response, Unserved> {
+        let object = self.known(name)?;
+        self.wake(&object).await?;
+        let item = object.borrow().read(at, 1)?.pop();
+        let (media_type, bytes) = mensor_api::image(item.as_ref(), at, index)?;
+        let mut response = Response::from_bytes(bytes)?;
+        let headers = response.headers_mut();
+        headers.set("content-type", &media_type)?;
+        headers.set("cache-control", "private, max-age=31536000, immutable")?;
+        Ok(response)
     }
 
     /// The history as server-sent events: every item from the cursor, then

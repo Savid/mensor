@@ -2,7 +2,7 @@
 //! what, and who may ask. The bodies of its requests and answers are
 //! [`mensor_api`]'s, the ones `mensor serve` uses.
 
-use mensor_api::{Problem, Token, Writing, authorized, local};
+use mensor_api::{Listed, Problem, Token, Writing, authorized, local};
 use mensor_mind::Item;
 use mensor_protocol::{NOT_LOCAL, Name};
 
@@ -19,6 +19,9 @@ pub(crate) enum Route {
     History(Name),
     /// `GET /v1/minds/{name}/events`
     Events(Name),
+    /// `GET /v1/minds/{name}/media/{at}/{index}`: the `index`th image of
+    /// the history's item at `at`.
+    Media(Name, u64, usize),
 }
 
 impl Route {
@@ -29,7 +32,8 @@ impl Route {
             | Self::Interrupt(name)
             | Self::Status(name)
             | Self::History(name)
-            | Self::Events(name) => name,
+            | Self::Events(name)
+            | Self::Media(name, ..) => name,
         }
     }
 }
@@ -54,6 +58,10 @@ pub(crate) fn route(method: &str, path: &str) -> Result<Route, Problem> {
         ["interrupt"] => ("POST", Route::Interrupt(name)),
         ["history"] => ("GET", Route::History(name)),
         ["events"] => ("GET", Route::Events(name)),
+        ["media", at, index] => match (at.parse(), index.parse()) {
+            (Ok(at), Ok(index)) => ("GET", Route::Media(name, at, index)),
+            _ => return Err(Problem::new(404, format!("nothing is served at {path}"))),
+        },
         _ => return Err(Problem::new(404, format!("nothing is served at {path}"))),
     };
     if method == allowed {
@@ -97,9 +105,10 @@ pub(crate) fn after(query: Option<&str>) -> Result<u64, Problem> {
         .map_err(|_| Problem::new(400, "after is the index of an item"))
 }
 
-/// One item as a server-sent event whose id is the item's index.
+/// One item as a server-sent event whose id is the item's index, its
+/// images described and not carried: [`Listed`].
 pub(crate) fn event(index: u64, item: &Item) -> Vec<u8> {
-    let data = serde_json::to_string(item).unwrap_or_else(|_| "null".into());
+    let data = serde_json::to_string(&Listed(item)).unwrap_or_else(|_| "null".into());
     format!("id: {index}\ndata: {data}\n\n").into_bytes()
 }
 
@@ -135,6 +144,14 @@ mod tests {
         assert_eq!(
             route("GET", "/v1/minds/a1/events/"),
             Ok(Route::Events(name("a1")))
+        );
+        assert_eq!(
+            route("GET", "/v1/minds/a1/media/12/0"),
+            Ok(Route::Media(name("a1"), 12, 0))
+        );
+        assert_eq!(
+            route("GET", "/v1/minds/a1/media/12/x").unwrap_err().status,
+            404
         );
         assert_eq!(route("GET", "/v1/minds/a1").unwrap().name(), &name("a1"));
     }

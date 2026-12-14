@@ -1009,6 +1009,7 @@ dependencies = [
 name = "mensor-api"
 version = "0.1.7"
 dependencies = [
+ "base64 0.22.1",
  "hmac 0.12.1",
  "mensor-mind",
  "mensor-protocol",
