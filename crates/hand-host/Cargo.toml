@@ -14,7 +14,7 @@ getrandom.workspace = true
 log.workspace = true
 mensor-hand.workspace = true
 mensor-protocol.workspace = true
-nix.workspace = true
+nix = { workspace = true, features = ["fs"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -25,6 +25,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true

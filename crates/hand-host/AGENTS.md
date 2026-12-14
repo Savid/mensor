@@ -11,3 +11,14 @@ the machine.
   every group it started when its last copy is dropped, which is when its
   hand ends. What a command leaves running outlives its call, never its
   hand.
+- `browser` (`src/capabilities/browser/`) speaks CDP through its own small
+  client (`cdp.rs`): each method it uses is a struct in `methods.rs` with
+  its answer, and no other. The full generated protocol of chromiumoxide
+  and its forks is far larger than what is used. It starts Chromium with
+  `--remote-debugging-pipe` through FIFOs and `sh`, since giving a child
+  fds 3 and 4 directly would take `unsafe`.
+- The browser's allow list is enforced by the browser (`Fetch` on every
+  page target, set up before the target runs), never only by checking what
+  the model asks for. A target that cannot be set up is closed.
+- The browser's tests against a real Chromium run only with `CHROMIUM_BIN`
+  set.
