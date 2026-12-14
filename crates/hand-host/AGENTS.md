@@ -32,19 +32,31 @@ the machine.
     `--harness-dir` may point it at another's. A clone's state folder is
     made for it alone, so its harnesses own their sessions from the start
     (`Harness::claim`): letting a clone go, or undoing one, always runs
-    `stop` first, even one started again that has not driven them since. Whoever runs the hand awaits
+    `stop` first, even one started again that has not driven them since.
+    Whoever runs the hand awaits
     `Harness::stop` as the hand ends, before removing its folders: `stop
     --timeout 5000`, killed past eight seconds, whose exit says whether
     harness-kit made sure the daemon is gone. Dropping the last copy of an
     owned, unstopped one only asks.
-  - A failed stop removes nothing: the daemon works in the hand's folder
-    and harness-kit's record of it is in the session's. A clone's copy
-    and state are then kept and logged, the state marked `.stop-failed`.
-    The next start of the hand lists its own clones folder's `.state`,
+  - Never delete what could not be stopped, and never forget a leftover
+    until it is gone. The daemon works in the clone's copy and
+    harness-kit's record of it is in the clone's state. Every session
+    folder in a clone's state is checked on release, rollback and
+    recovery, not only the harnesses given now. Mensor runs no program
+    but one it is given, never one a session's record names. So a
+    session of a harness no longer given cannot be stopped: the clone is
+    kept, and the log names the harnesses to give again or the folders to
+    remove by hand. The copy is kept and the state marked `.left-over`
+    (made if need be) when a stop fails, when such a session is there, or
+    when a removal fails. Every removal's result is checked, and the copy
+    goes first, the state with its marker last. No hand is started on a
+    marked copy. A copy with no state ran no harness (the state is made
+    before any harness runs), so it starts again as usual.
+  - The next start of the hand lists its own clones folder's `.state`,
     takes each marked ID only if it is `<mind>~<hand>.<code>`, derives
     the state and copy from that folder and the ID, refuses any reached
-    through a link, runs `stop` on them, removes them once it exits 0, and
-    starts no hand on such a copy. No absolute path is ever recorded.
+    through a link, runs `stop` on them, and removes them once every
+    session's stop exits 0. No absolute path is ever recorded.
 - A clone undone part-way is undone in order, on a task of its own that
   the call waits for, so cancelling the call cannot cut it short: each
   hand it started is stopped and awaited, its sessions with it, and only

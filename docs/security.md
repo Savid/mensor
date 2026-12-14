@@ -61,14 +61,24 @@ start, cannot reach its mind, or connects and is never asked to use it. A
 clone's state folder is made for that clone alone, so whatever runs there
 is its own: letting a clone go, or undoing one, always stops its sessions
 before its folders are removed, even after a restart in which it drove
-nothing. If a stop fails, nothing is removed: a clone's copy, where the
-daemon works, and its state, which holds harness-kit's record of the
-daemon, are kept and the state is marked. The hand's next start looks only
-in its own clones folder: it takes a marked state's ID only if it names one
-mind and one copy, derives both paths from that folder and the ID, refuses
-any reached through a link, stops the sessions again, and removes both
-only once stop exits 0. No path is recorded, so a copied or moved clones
-folder never reaches back into the original.
+nothing. Mensor never deletes what it could not stop. A clone's copy, where
+the daemon works, and its state, which holds harness-kit's record of the
+daemon, are kept and the state is marked in each of these cases:
+
+- a stop fails;
+- the state holds a session of a harness the hand is no longer given,
+  which mensor cannot stop because it never runs a program named in a
+  session's record;
+- the copy or state cannot be removed.
+
+The copy is removed first and the state with its marker last, so a copy
+is never started again for losing its marker. No hand is started on a
+marked copy. The hand's next start looks only in its own clones folder: it
+takes a marked state's ID only if it names one mind and one copy, derives
+both paths from that folder and the ID, refuses any reached through a link,
+stops the sessions again, and removes both only once every stop exits 0. No
+path is recorded, so a copied or moved clones folder never reaches back into
+the original.
 
 A harness whose sessions are shared, such as one that drives a phone's
 screen, gives every session the same thing to act on. A hand with one
