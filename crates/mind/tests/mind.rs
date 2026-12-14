@@ -1178,28 +1178,38 @@ fn a_request_with_images_that_is_refused_leaves_them_out_from_then_on() {
 
 #[test]
 fn a_request_with_images_that_fails_for_no_fault_of_its_own_keeps_them() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    host.prompt("what colour is the card?");
-    host.reply(vec![bash("tu_1", "draw")]);
-    host.result_from("a1", 1, Reply::shown(json!("seen"), vec![picture(30, 60)]));
-    assert_eq!(shown_images(&host), vec![vec![30]]);
+    // Busy after every retry, a bad key, a model that is not there: none
+    // of them is the image's doing (`ModelError::new` is not refused).
+    for error in [
+        "the model answered 529: busy",
+        "the model answered 401: authentication_error: bad key",
+        "the model answered 404: not_found_error: no such model",
+    ] {
+        let mut host = Host::new();
+        host.attach(&hello("boot-1"));
+        host.prompt("what colour is the card?");
+        host.reply(vec![bash("tu_1", "draw")]);
+        host.result_from("a1", 1, Reply::shown(json!("seen"), vec![picture(30, 60)]));
+        assert_eq!(shown_images(&host), vec![vec![30]]);
 
-    // The API was busy after every retry: the image is not why.
-    let seen = host.asked.last().unwrap().seen;
-    let outputs = host
-        .mind
-        .failed(seen, &ModelError::new("the model answered 529: busy"));
-    host.perform(outputs);
-    assert!(
-        !host
-            .stored
-            .iter()
-            .any(|item| matches!(item, Item::ImagesTrimmed { .. }))
-    );
+        let seen = host.asked.last().unwrap().seen;
+        let outputs = host.mind.failed(seen, &ModelError::new(error));
+        host.perform(outputs);
+        assert!(
+            matches!(host.stored.last(), Some(Item::Failed { .. })),
+            "{error}: the turn stops"
+        );
+        assert!(
+            !host
+                .stored
+                .iter()
+                .any(|item| matches!(item, Item::ImagesTrimmed { .. })),
+            "{error}"
+        );
 
-    host.prompt("try again");
-    assert_eq!(shown_images(&host), vec![vec![30]]);
+        host.prompt("try again");
+        assert_eq!(shown_images(&host), vec![vec![30]], "{error}");
+    }
 }
 
 #[test]

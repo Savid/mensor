@@ -562,10 +562,11 @@ impl From<Failure> for ModelError {
         if let Some(request_id) = failure.request_id {
             let _ = write!(error, " (request {request_id})");
         }
-        // 408, 409 and 429 say when, not what, was wrong.
-        let refused = failure.status.is_some_and(|status| {
-            (400..500).contains(&status) && !matches!(status, 408 | 409 | 429)
-        });
+        // Only these say the request's own content was wrong, as an image
+        // the model cannot read: 401, 403, 404 and the rest are about the
+        // credential, the model or the route, and 408, 409 and 429 about
+        // when.
+        let refused = matches!(failure.status, Some(400 | 413 | 415 | 422));
         ModelError {
             message: error,
             refused,
@@ -933,14 +934,14 @@ mod tests {
         };
         assert_eq!(
             exchange.answered(rejected),
-            Next::Done(Err(ModelError::refused(
+            Next::Done(Err(ModelError::new(
                 "the model answered 401: authentication_error: bad key (request req_1)"
             )))
         );
     }
 
     #[test]
-    fn only_a_request_refused_as_written_is_refused() {
+    fn only_a_request_whose_content_is_refused_is_refused() {
         let request = request();
         let mut config = config();
         config.max_retries = 0;
@@ -951,10 +952,10 @@ mod tests {
                 next => panic!("not a failure: {next:?}"),
             }
         };
-        for status in [400, 401, 403, 404, 413, 422] {
+        for status in [400, 413, 415, 422] {
             assert!(refused(answer(status, &json!({}))), "{status}");
         }
-        for status in [408, 409, 429, 500, 529] {
+        for status in [401, 402, 403, 404, 405, 408, 409, 429, 500, 529] {
             assert!(!refused(answer(status, &json!({}))), "{status}");
         }
         assert!(!refused(Answer::Unreachable("reset".into())));
