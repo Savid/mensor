@@ -202,6 +202,10 @@ fn units_shrink_the_long_edge_to_the_limit_and_back() {
     let small = Units::new((720, 1280));
     assert_eq!(small.size(), (720, 1280));
     assert_eq!(small.to_native((10, 20)), (10, 20));
+    // An edge may lie on the screen's edge, past the last pixel.
+    assert_eq!(units.to_edge((743, 1568)), (1440, 3040));
+    assert_eq!(small.to_edge((720, 1280)), (720, 1280));
+    assert_eq!(small.to_native((720, 1280)), (719, 1279));
 }
 
 #[tokio::test]
@@ -1039,4 +1043,113 @@ async fn each_step_of_a_type_checks_what_is_in_front() {
         "{refused}"
     );
     assert_eq!(fake.state.lock().unwrap().acts.len(), 1);
+}
+
+#[tokio::test]
+async fn a_wait_after_an_action_not_looked_at_sees_the_elements_change() {
+    let (fake, screen) = guarded("com.android.settings");
+    output(&screen, "look", json!({})).await;
+    output(
+        &screen,
+        "tap",
+        json!({"x": 1, "y": 1, "settleMs": 0, "look": false}),
+    )
+    .await;
+    set(&fake, |state| {
+        state.nodes.pop();
+    });
+    let waited = output(&screen, "wait", json!({"ms": 2000})).await;
+    assert_eq!(waited["met"], "changed");
+}
+
+/// A [`Device`] whose elements take a while to read, and that counts how
+/// many calls run at once.
+struct Slow {
+    fake: Arc<Fake>,
+    took: Duration,
+    running: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+}
+
+impl Device for Arc<Slow> {
+    fn window(&self) -> BoxFuture<'_, Result<Window, ScreenError>> {
+        self.fake.window()
+    }
+
+    fn tree(&self, all: bool) -> BoxFuture<'_, Result<Vec<Node>, ScreenError>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        Box::pin(async move {
+            let now = self.running.fetch_add(1, SeqCst) + 1;
+            self.most.fetch_max(now, SeqCst);
+            sleep(self.took).await;
+            self.running.fetch_sub(1, SeqCst);
+            self.fake.tree(all).await
+        })
+    }
+
+    fn capture(&self) -> BoxFuture<'_, Result<Frame, ScreenError>> {
+        self.fake.capture()
+    }
+
+    fn act<'a>(&'a self, act: &'a Act) -> BoxFuture<'a, Result<(), ScreenError>> {
+        self.fake.act(act)
+    }
+}
+
+fn slow(took: Duration) -> (Arc<Slow>, Screen) {
+    let slow = Arc::new(Slow {
+        fake: Arc::new(Fake::new("com.android.settings")),
+        took,
+        running: 0.into(),
+        most: 0.into(),
+    });
+    (
+        Arc::clone(&slow),
+        Screen::new(Guard::new(slow, Policy::deny(DEFAULT_DENY))),
+    )
+}
+
+#[tokio::test]
+async fn a_wait_does_not_start_a_look_it_cannot_finish() {
+    let (_, screen) = slow(Duration::from_millis(400));
+    output(&screen, "look", json!({})).await;
+    let started = Instant::now();
+    let waited = output(&screen, "wait", json!({"ms": 600})).await;
+    assert_eq!(waited["met"], "timeout");
+    // One look of 400ms, then not another that would end at 800ms or more.
+    assert!(
+        started.elapsed() < Duration::from_millis(750),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn operations_run_one_at_a_time() {
+    let (slow, screen) = slow(Duration::from_millis(50));
+    let screen = Arc::new(screen);
+    let calls: Vec<_> = (0..4)
+        .map(|_| {
+            let screen = Arc::clone(&screen);
+            tokio::spawn(async move { screen.call("look", json!({})).await })
+        })
+        .collect();
+    for call in calls {
+        call.await.unwrap();
+    }
+    assert_eq!(slow.most.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_region_at_the_edge_keeps_the_last_pixel() {
+    let fake = Arc::new(Fake::new("com.android.settings"));
+    set(&fake, |state| state.window.size = (720, 1280));
+    let screen = Screen::new(Guard::new(Arc::clone(&fake), Policy::deny(DEFAULT_DENY)));
+    let Reply::Shown { media, .. } = screen
+        .call("screenshot", json!({"region": [700, 1260, 20, 20]}))
+        .await
+    else {
+        panic!("no image")
+    };
+    assert_eq!((media[0].width, media[0].height), (20, 20));
 }

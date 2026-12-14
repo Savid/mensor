@@ -208,7 +208,14 @@ impl<R: Run> Device for Android<R> {
                 .run("screencap", &[])
                 .await
                 .map_err(ScreenError::Failed)?;
-            image::decode(&raw).map_err(ScreenError::Failed)
+            // Decoding a frame of millions of pixels takes a while: off the
+            // runtime, which the hand's connection shares.
+            tokio::task::spawn_blocking(move || image::decode(&raw))
+                .await
+                .map_err(|error| {
+                    ScreenError::Failed(format!("decoding the capture failed: {error}"))
+                })?
+                .map_err(ScreenError::Failed)
         })
     }
 

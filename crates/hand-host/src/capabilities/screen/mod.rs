@@ -290,7 +290,17 @@ impl Units {
     }
 
     /// A point in units, in pixels, kept on the screen.
-    pub fn to_native(self, (x, y): (u32, u32)) -> (u32, u32) {
+    pub fn to_native(self, point: (u32, u32)) -> (u32, u32) {
+        let (x, y) = self.to_edge(point);
+        (
+            x.min(self.native.0.saturating_sub(1)),
+            y.min(self.native.1.saturating_sub(1)),
+        )
+    }
+
+    /// An edge in units, such as a region's right or bottom, in pixels: it
+    /// may lie past the last pixel, as far as the screen's edge.
+    pub fn to_edge(self, (x, y): (u32, u32)) -> (u32, u32) {
         let long = self.long();
         let (x, y) = if long <= u64::from(MAX_EDGE) {
             (x, y)
@@ -300,10 +310,7 @@ impl Units {
                 Self::scaled(y, long, MAX_EDGE.into()),
             )
         };
-        (
-            x.min(self.native.0.saturating_sub(1)),
-            y.min(self.native.1.saturating_sub(1)),
-        )
+        (x.min(self.native.0), y.min(self.native.1))
     }
 }
 
@@ -736,6 +743,9 @@ impl<D: Device> Device for Guard<D> {
 pub struct Screen {
     device: Arc<dyn Device>,
     seen: Mutex<Seen>,
+    /// Held through each operation: one at a time, so no two interleave
+    /// their checks and actions.
+    one: tokio::sync::Mutex<()>,
     /// The most elements one view lists.
     pub max_elements: usize,
     /// About the most bytes of elements one view lists.
@@ -791,6 +801,7 @@ impl Screen {
         Self {
             device: Arc::new(device),
             seen: Mutex::default(),
+            one: tokio::sync::Mutex::new(()),
             max_elements: 300,
             max_bytes: 16 * 1024,
         }
@@ -862,6 +873,11 @@ impl Screen {
             }
         }
         let mut seen = self.seen();
+        if !look {
+            // Not looked at: the elements are as last seen, so the next look
+            // is told whether they changed since.
+            signature.elements = seen.signature.as_ref().and_then(|before| before.elements);
+        }
         let changed = seen
             .signature
             .as_ref()
@@ -969,8 +985,13 @@ impl Screen {
                 }
                 let (left, top) = units.to_native((x, y));
                 let (right, bottom) =
-                    units.to_native((x.saturating_add(width), y.saturating_add(height)));
-                let crop = Rect::of(left, top, (right - left).max(1), (bottom - top).max(1));
+                    units.to_edge((x.saturating_add(width), y.saturating_add(height)));
+                let crop = Rect::of(
+                    left,
+                    top,
+                    right.saturating_sub(left).max(1),
+                    bottom.saturating_sub(top).max(1),
+                );
                 (
                     crop.within(frame.width, frame.height),
                     Some([x, y, width, height]),
@@ -979,18 +1000,24 @@ impl Screen {
         };
         let fit = Units::new((crop.width, crop.height));
         let (width, height) = fit.from_native((crop.width, crop.height));
-        let shrunk = image::shrink(&frame, crop, width, height);
-        let png = image::png(&shrunk);
-        let media = Media {
-            media_type: "image/png".into(),
-            width: shrunk.width,
-            height: shrunk.height,
-            data: base64::engine::general_purpose::STANDARD.encode(png),
-        };
+        // Millions of pixels: off the runtime, which the hand's connection
+        // shares.
+        let media = tokio::task::spawn_blocking(move || {
+            let shrunk = image::shrink(&frame, crop, width, height);
+            let png = image::png(&shrunk);
+            Media {
+                media_type: "image/png".into(),
+                width: shrunk.width,
+                height: shrunk.height,
+                data: base64::engine::general_purpose::STANDARD.encode(png),
+            }
+        })
+        .await
+        .map_err(|error| ScreenError::Failed(format!("encoding the screenshot failed: {error}")))?;
         if let Some(problem) = media.problem() {
             return Err(ScreenError::Failed(problem));
         }
-        let mut output = json!({"screen": units.size(), "image": [shrunk.width, shrunk.height]});
+        let mut output = json!({"screen": units.size(), "image": [media.width, media.height]});
         if let Some(region) = region {
             output["region"] = json!(region);
         }
@@ -1016,7 +1043,9 @@ impl Screen {
                 .any(|label| label.to_lowercase().contains(&text))
         };
         loop {
+            let started = Instant::now();
             let view = self.view(look, false).await?;
+            let took = started.elapsed();
             let met = if view.output.contains_key("refused") {
                 Some("refused")
             } else if let Some(text) = &input.text {
@@ -1026,13 +1055,15 @@ impl Screen {
             } else {
                 view.signature.changed_from(&baseline).then_some("changed")
             };
-            let timed_out = Instant::now() >= deadline;
-            if met.is_some() || timed_out {
+            // Another view would end past the deadline if it took as long as
+            // this one: the wait ends with this one.
+            let left = deadline.saturating_duration_since(Instant::now());
+            if met.is_some() || left <= took {
                 let mut output = view.output;
                 output.insert("met".into(), json!(met.unwrap_or("timeout")));
                 return Ok(Value::Object(output));
             }
-            sleep(Duration::from_millis(250).min(deadline - Instant::now())).await;
+            sleep(Duration::from_millis(250).min(left.checked_sub(took).unwrap())).await;
         }
     }
 
@@ -1361,6 +1392,7 @@ impl Capability for Screen {
     fn call(&self, operation: &str, input: Value) -> CallFuture<'_> {
         let operation = operation.to_owned();
         Box::pin(async move {
+            let _one = self.one.lock().await;
             match self.call_inner(&operation, input).await {
                 Ok(reply) => reply,
                 Err(ScreenError::Refused(why)) => Reply::Error(format!("refused: {why}")),
