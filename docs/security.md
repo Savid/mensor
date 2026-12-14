@@ -78,7 +78,9 @@ takes a marked state's ID only if it names one mind and one copy, derives
 both paths from that folder and the ID, refuses any reached through a link,
 stops the sessions again, and removes both only once every stop exits 0. No
 path is recorded, so a copied or moved clones folder never reaches back into
-the original.
+the original. Only a path that is not there counts as absent. One that cannot
+be read for any other reason keeps its clone as it is, neither started nor
+removed, and the error is logged.
 
 A harness whose sessions are shared, such as one that drives a phone's
 screen, gives every session the same thing to act on. A hand with one
