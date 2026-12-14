@@ -4,11 +4,12 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use clap::Args;
 use mensor_hand::{Capabilities, Core, Limits};
 use mensor_hand_host::capabilities::{
-    Cloning, Commands, Disk, Files, Harness, Launch, Spawn, Started, copies, remove_tree,
+    Cloning, Commands, Disk, Files, Harness, Launch, Spawn, Started, copies, remove_tree, stop_all,
 };
 use mensor_hand_host::{BoxFuture, Config, Dial, Ended, Error, Handle, WebSocket, boot};
 use mensor_protocol::Name;
@@ -59,7 +60,9 @@ pub struct Does {
     #[arg(long = "harness-policy", value_name = "NAME=JSON|@FILE")]
     harness_policies: Vec<String>,
     /// Where a harness keeps its session, as `NAME=DIR`, relative to
-    /// `--dir`. `<dir>/.harness/NAME` unless set, and always for a clone.
+    /// `--dir`. Unless set, and always for a clone, a folder of the
+    /// hand's own: `<clones>/.state/<ID>/NAME`, where ID names its
+    /// directory.
     #[arg(long = "harness-dir", value_name = "NAME=DIR")]
     harness_dirs: Vec<String>,
     /// Variables of this process a harness is given besides the few every
@@ -133,10 +136,33 @@ impl Does {
         })
     }
 
-    /// The capabilities asked for, and the harnesses among them, whose
-    /// sessions whoever runs the hand stops as it ends. `clone` starts each
-    /// clone through `spawn`, and refuses while a harness's sessions are
-    /// shared and not let be.
+    /// The private folder the sessions of this hand's harnesses live in,
+    /// unless `--harness-dir` says otherwise: `<clones>/.state/<ID>`, where
+    /// ID names the hand's directory, so each clone has its own. It is out
+    /// of the directory, so never copied into a clone, and short, for the
+    /// sockets in it.
+    pub fn state(&self) -> Result<PathBuf, String> {
+        let dir = self.dir()?;
+        // FNV-1a: the same folder for the same directory, run after run.
+        let id = dir
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+        Ok(self
+            .clones()?
+            .join(".state")
+            .join(format!("{:012x}", id >> 16)))
+    }
+
+    /// The capabilities asked for, and the harnesses among them, which the
+    /// hand claims once it has started and stops as it ends. A harness
+    /// built here owns no session yet: if the hand fails to start, dropping
+    /// it touches none. `clone` starts each clone through `spawn`, and is
+    /// left out while a harness's sessions are shared and not let be, so
+    /// the mind offers neither `fork` nor `clone_hand` with this hand.
     ///
     /// # Errors
     ///
@@ -149,11 +175,21 @@ impl Does {
         let dir = self.dir()?;
         let mut harnesses = Vec::new();
         let mut shared = Vec::new();
-        for flag in self.harness_flags()? {
-            let session = match &flag.dir {
-                Some(session) => dir.join(session),
-                None => dir.join(".harness").join(&flag.name),
-            };
+        let flags = self.harness_flags()?;
+        // Made only for a hand with a session to keep in it.
+        let state = if flags.iter().any(|flag| flag.dir.is_none()) {
+            let state = self.state()?;
+            private(&state)
+                .map_err(|error| format!("{} cannot be used: {error}", state.display()))?;
+            state
+        } else {
+            PathBuf::new()
+        };
+        for flag in flags {
+            let session = flag
+                .dir
+                .as_ref()
+                .map_or_else(|| state.join(&flag.name), |session| dir.join(session));
             let launch = Launch::new(&flag.program, &session, &dir, &flag.passed)
                 .policy(flag.policy.clone())
                 .map_err(|error| format!("--harness-policy {}: {error}", flag.name))?;
@@ -164,27 +200,25 @@ impl Does {
             }
             harnesses.push(harness);
         }
-        let refusal = (!shared.is_empty()).then(|| {
-            format!(
-                "this hand cannot be cloned: the sessions of harness {} are shared, so a \
-                 clone would drive the same thing; --harness-share {} allows it",
-                shared.join(", "),
-                shared.join(" --harness-share ")
-            )
-        });
-        if self.clone
-            && let Some(refusal) = refusal
-        {
-            return Err(refusal);
+        let unshared = format!(
+            "the sessions of harness {} are shared, so a clone would drive the same thing; \
+             --harness-share {} lets it",
+            shared.join(", "),
+            shared.join(" --harness-share ")
+        );
+        if self.clone && !shared.is_empty() {
+            return Err(format!("a clone cannot start: {unshared}"));
         }
         let mut capabilities = Capabilities::new();
         for capability in self.capabilities.iter().filter(|name| !name.is_empty()) {
             capabilities = match capability.as_str() {
                 "commands" => capabilities.with(Commands::new(&dir).hide(CREDENTIALS)),
                 "files" => capabilities.with(Files::new(Disk::new(&dir))),
-                "clone" => capabilities.with(
-                    Cloning::new(&dir, self.clones()?, Arc::clone(spawn)).refusing(refusal.clone()),
-                ),
+                "clone" if !shared.is_empty() => {
+                    tracing::info!("the hand cannot be cloned: {unshared}");
+                    capabilities
+                }
+                "clone" => capabilities.with(Cloning::new(&dir, self.clones()?, Arc::clone(spawn))),
                 other => return Err(format!("this hand has no capability named {other}")),
             };
         }
@@ -317,7 +351,7 @@ impl Does {
             capabilities: self.capabilities.clone(),
             harnesses: self.harnesses.clone(),
             harness_policies: self.harness_policies.clone(),
-            // A clone's sessions are its own, in its copy.
+            // A clone's sessions are its own, in its state folder.
             harness_dirs: Vec::new(),
             harness_envs: self.harness_envs.clone(),
             harness_shares: self.harness_shares.clone(),
@@ -445,16 +479,23 @@ impl Hands {
     }
 
     /// Starts one hand doing what `does` says. `copy` is the copy a clone
-    /// works in, removed once its mind lets it go.
+    /// works in, removed, with the clone's state, once its mind lets it go.
+    /// What it returns says when the hand has ended, its sessions stopped.
     fn run(
         &self,
         mind: Name,
         hand: Name,
         does: &Does,
         copy: Option<PathBuf>,
-    ) -> Result<Handle, String> {
+    ) -> Result<(Handle, watch::Receiver<bool>), String> {
         let spawn: Arc<dyn Spawn> = Arc::new(self.clone());
         let (capabilities, sessions) = does.capabilities(&spawn)?;
+        // The hand has started: its harnesses' sessions are its own.
+        for session in &sessions {
+            session.claim();
+        }
+        let state = copy.as_ref().and_then(|_| does.state().ok());
+        let (done, ended_rx) = watch::channel(false);
         let core = Core::new(mind.clone(), hand.clone(), boot(), Limits::default());
         let config = Config::over(Arc::clone(&self.inner.dial), capabilities);
         let (handle, task) = mensor_hand_host::start(core, config);
@@ -476,16 +517,19 @@ impl Hands {
                 Ok(how) => tracing::info!(%mind, %hand, ?how, "a hand ended"),
                 Err(error) => tracing::warn!(%mind, %hand, %error, "a hand ended"),
             }
-            // Each harness's session ends, its daemon gone, before the copy
-            // that holds its socket can go, and before the process may exit.
-            for session in &sessions {
-                session.stop().await;
-            }
-            // A clone its mind let go is done with its copy. Any other keeps
-            // it: a clone that gave up on its mind may have dialled the wrong
-            // host, and its child's work is in it.
+            // Each harness's session ends before the copy it works in, and
+            // the state its socket is in, can go, and before the process may
+            // exit.
+            stop_all(&sessions).await;
+            // A clone its mind let go is done with its copy and its state.
+            // Any other keeps them: a clone that gave up on its mind may have
+            // dialled the wrong host, and its child's work is in it.
             if let Some(copy) = copy.filter(|_| matches!(ended, Ok(Ended::Released))) {
-                let removed = tokio::task::spawn_blocking(move || remove_tree(&copy)).await;
+                let removed = tokio::task::spawn_blocking(move || {
+                    remove_tree(&copy)?;
+                    state.map_or(Ok(()), |state| remove_tree(&state))
+                })
+                .await;
                 if let Ok(Err(error)) = removed {
                     tracing::warn!(%mind, %hand, %error, "a clone's copy could not be removed");
                 }
@@ -495,9 +539,10 @@ impl Hands {
                 *inner.first.lock().unwrap_or_else(PoisonError::into_inner) =
                     Some(ended.map(|_| ()).map_err(|error| error.to_string()));
             }
+            let _ = done.send(true);
             inner.count.send_modify(|count| *count -= 1);
         });
-        Ok(handle)
+        Ok((handle, ended_rx))
     }
 }
 
@@ -516,20 +561,77 @@ impl Spawn for Hands {
     ) -> BoxFuture<'_, Result<Box<dyn Started>, String>> {
         Box::pin(async move {
             let does = self.inner.does.of_clone(dir.clone())?;
-            let handle = self.run(mind.clone(), hand.clone(), &does, Some(dir))?;
+            let state = does.state().ok();
+            let (handle, ended) = self.run(mind.clone(), hand.clone(), &does, Some(dir))?;
             tracing::info!(%mind, %hand, "a clone was started");
-            Ok(Box::new(Spawned(handle)) as Box<dyn Started>)
+            Ok(Box::new(Spawned {
+                handle,
+                ended,
+                state,
+            }) as Box<dyn Started>)
         })
     }
 }
 
+/// How long a clone being undone may take to end, its harnesses' sessions
+/// stopped: their stop, and room.
+const UNDONE: Duration = Duration::from_secs(12);
+
 /// A clone a [`Hands`] started.
-struct Spawned(Handle);
+struct Spawned {
+    handle: Handle,
+    /// True once the hand has ended, its sessions stopped.
+    ended: watch::Receiver<bool>,
+    /// The clone's state, its sessions' folders.
+    state: Option<PathBuf>,
+}
 
 impl Started for Spawned {
-    fn stop(self: Box<Self>) {
-        self.0.stop();
+    /// Stops the clone, waits for it to end, then removes its state. Its
+    /// copy is removed by whoever undoes the clone.
+    fn stop(self: Box<Self>) -> BoxFuture<'static, ()> {
+        let Self {
+            handle,
+            mut ended,
+            state,
+        } = *self;
+        Box::pin(async move {
+            handle.stop();
+            if tokio::time::timeout(UNDONE, ended.wait_for(|ended| *ended))
+                .await
+                .is_err()
+            {
+                tracing::warn!("a clone being undone did not end in time");
+            }
+            if let Some(state) = state {
+                let _ = tokio::task::spawn_blocking(move || remove_tree(&state)).await;
+            }
+        })
     }
+}
+
+/// Makes `path` a folder only its owner reaches, mode 0700, its parent
+/// `.state` too.
+fn private(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let mut folders = Vec::from_iter(path.parent());
+    folders.push(path);
+    for folder in folders {
+        if let Some(parent) = folder.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(folder) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !std::fs::symlink_metadata(folder)?.is_dir() {
+                    return Err(std::io::Error::other("it is not a folder"));
+                }
+                std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -649,7 +751,13 @@ mod tests {
             "commands": [{"name": "look"}],
             "sessions": sessions,
         });
-        std::fs::write(&program, format!("#!/bin/sh\nprintf '%s' '{schema}'\n")).unwrap();
+        let fake = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$(dirname "$0")/calls"
+case "$*" in *schema) printf '%s' '{schema}' ;; esac
+"#
+        );
+        std::fs::write(&program, fake).unwrap();
         std::fs::set_permissions(
             &program,
             std::os::unix::fs::PermissionsExt::from_mode(0o755),
@@ -660,53 +768,89 @@ mod tests {
         let mut does = Does::new(&work, None, &["clone"]);
         does.harnesses.push(format!("a={}", program.display()));
         for (flag, value) in flags {
-            if *flag == "harness-share" {
-                does.harness_shares.push((*value).to_owned());
+            match *flag {
+                "harness-share" => does.harness_shares.push((*value).to_owned()),
+                "capabilities" => does.capabilities.push((*value).to_owned()),
+                _ => does.harness_dirs.push((*value).to_owned()),
             }
         }
         (root, does)
     }
 
-    async fn clone_reply(does: &Does) -> mensor_protocol::Reply {
-        let spawn: Arc<dyn Spawn> = Arc::new(NoSpawn);
-        let (capabilities, sessions) = does.capabilities(&spawn).unwrap();
-        assert_eq!(sessions.len(), 1);
-        let clone = capabilities.get("clone").unwrap();
-        let into = serde_json::json!({"into": [{"mind": "m.a", "hand": "a1"}]});
-        clone.call("clone", into).await
+    fn calls(root: &tempfile::TempDir) -> Vec<String> {
+        std::fs::read_to_string(root.path().join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 
-    #[tokio::test]
-    async fn a_hand_whose_harness_shares_its_sessions_is_not_cloned() {
+    fn capabilities(does: &Does) -> (Capabilities, Vec<Harness>) {
+        let spawn: Arc<dyn Spawn> = Arc::new(NoSpawn);
+        does.capabilities(&spawn).unwrap()
+    }
+
+    #[test]
+    fn a_hand_whose_harness_shares_its_sessions_cannot_clone() {
         let (root, does) = with_harness("shared", &[]);
-        let mensor_protocol::Reply::Error(error) = clone_reply(&does).await else {
-            panic!("the hand was cloned");
-        };
-        assert!(error.contains("harness a are shared"), "{error}");
-        assert!(error.contains("--harness-share a"), "{error}");
+        let (capabilities, sessions) = capabilities(&does);
+        assert_eq!(sessions.len(), 1);
+        assert!(capabilities.get("clone").is_none());
+        assert!(capabilities.get("a").is_some());
         // A copy left from before is not started with it.
         let copy = root.path().join("copy");
         std::fs::create_dir(&copy).unwrap();
         let spawn: Arc<dyn Spawn> = Arc::new(NoSpawn);
         let refused = does.of_clone(copy).unwrap().capabilities(&spawn);
-        assert!(refused.unwrap_err().contains("cannot be cloned"));
+        assert!(refused.unwrap_err().contains("--harness-share a"));
     }
 
-    #[tokio::test]
-    async fn a_hand_whose_harness_may_share_or_is_independent_is_cloned() {
+    #[test]
+    fn a_hand_whose_harness_may_share_or_is_independent_can_clone() {
         for (sessions, flags) in [
             ("shared", &[("harness-share", "a")][..]),
             ("independent", &[][..]),
         ] {
             let (_root, does) = with_harness(sessions, flags);
-            // It gets as far as starting the clone, which NoSpawn refuses.
-            let mensor_protocol::Reply::Error(error) = clone_reply(&does).await else {
-                panic!("NoSpawn started a clone");
-            };
-            assert!(
-                error.contains("could not be started"),
-                "{sessions}: {error}"
-            );
+            assert!(capabilities(&does).0.get("clone").is_some(), "{sessions}");
         }
+    }
+
+    #[test]
+    fn sessions_live_in_a_private_folder_of_each_hand_s_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, does) = with_harness("independent", &[]);
+        let state = does.state().unwrap();
+        drop(capabilities(&does));
+        let mode = std::fs::metadata(&state).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert_eq!(
+            state.parent().unwrap(),
+            does.clones().unwrap().join(".state")
+        );
+        assert!(!state.starts_with(does.dir().unwrap()));
+        assert!(
+            calls(&root)[0].starts_with(&format!("--dir {} ", state.join("a").display())),
+            "{:?}",
+            calls(&root)
+        );
+        // The same folder for the same directory; another for a copy.
+        assert_eq!(does.state().unwrap(), state);
+        let copy = root.path().join("copy");
+        std::fs::create_dir(&copy).unwrap();
+        assert_ne!(does.of_clone(copy).unwrap().state().unwrap(), state);
+    }
+
+    #[test]
+    fn a_hand_that_fails_to_start_leaves_a_session_be() {
+        let (root, does) = with_harness("independent", &[("capabilities", "bogus")]);
+        let spawn: Arc<dyn Spawn> = Arc::new(NoSpawn);
+        let Err(error) = does.capabilities(&spawn) else {
+            panic!("a hand with no such capability started");
+        };
+        assert!(error.contains("bogus"), "{error}");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(calls(&root).len(), 1, "{:?}", calls(&root));
+        assert!(calls(&root)[0].ends_with(" schema"));
     }
 }

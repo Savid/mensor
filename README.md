@@ -93,13 +93,17 @@ curl -sN $api/m/events
   an allow list. It is passed as `--policy` every time: the daemon starts
   under it and keeps it, and a request may only narrow it. A harness that
   declares no policy is refused one.
-- The session lives in `--harness-dir NAME=DIR`, `<dir>/.harness/NAME` by
-  default. As the hand ends it is stopped, and its daemon killed if it has
-  not gone within seconds, before a clone's copy is removed.
+- The session lives in `--harness-dir NAME=DIR`, or by default in a
+  private folder outside the hand's directory,
+  `<clones>/.state/<ID>/NAME`, mode 0700, one per hand and per clone. The
+  hand ends only sessions it started, as it ends and before a clone's copy
+  is removed, with `PATH --dir D stop --timeout 5000`: harness-kit ends
+  the daemon.
 - A harness's `schema` says whether two sessions act on the same thing,
   such as one screen: `"sessions": "shared"`, which a harness that does not
-  say is taken to be. A hand with a shared harness refuses `clone` unless
-  `--harness-share NAME` lets it.
+  say is taken to be. A hand with a shared harness has no `clone`, so its
+  mind gets no `fork` or `clone_hand` for it, unless `--harness-share
+  NAME` lets it.
 
   ```bash
   mensor hand --mind m --hand phone --capabilities '' \
@@ -164,7 +168,7 @@ released every hand: release a dead one with `POST /v1/minds/{m}/release`.
 | `--capabilities` | `commands,files,clone` | What it can do. `''` is none, for a hand of harnesses alone. |
 | `--harness` | none | `NAME=PATH`: a [harness](#hands) to offer as the capability `NAME`. Repeat it for more. |
 | `--harness-policy` | none | `NAME=JSON` or `NAME=@FILE`: the policy that harness runs under. |
-| `--harness-dir` | `<dir>/.harness/NAME` | `NAME=DIR`: where its session lives, relative to `--dir`. A clone's is always in its copy. |
+| `--harness-dir` | `<clones>/.state/<ID>/NAME` | `NAME=DIR`: where its session lives, relative to `--dir`. A clone's is always its own state folder's. |
 | `--harness-env` | none | `NAME=VAR[,VAR…]`: more of the hand's variables that harness is given. Never its token or model keys. |
 | `--harness-share` | none | `NAME`: a harness whose sessions are shared that the hand may still be cloned with. |
 

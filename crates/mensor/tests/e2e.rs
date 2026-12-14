@@ -1592,7 +1592,9 @@ struct Unstarted;
 struct Nothing;
 
 impl Started for Nothing {
-    fn stop(self: Box<Self>) {}
+    fn stop(self: Box<Self>) -> BoxFuture<'static, ()> {
+        Box::pin(async {})
+    }
 }
 
 impl Spawn for Unstarted {
@@ -3359,11 +3361,13 @@ const FAKE_HARNESS: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 printf '%s|%s|%s\n' "$PWD" "${MENSOR_TOKEN-}" "$*" >> "$here/calls"
 for last; do :; done
+case "$*" in
+  *" stop --timeout 5000") exit 0 ;;
+esac
 case "$last" in
   schema)
     printf '{"commands":[{"name":"tap","description":"Tap.","input":{"type":"object","additionalProperties":false,"properties":{"x":{"type":"integer"},"allow":{"type":"array"}},"required":["x"]}}],"policy":{"type":"object","properties":{"allow":{"type":"array"}}}}\n'
     exit 0 ;;
-  stop) exit 0 ;;
 esac
 printf '{"code":2,"view":"it changed","facts":{"request":%s},"stopped":{"reason":"changed"},"trace":[],"media":[{"mediaType":"image/png","width":1,"height":1,"data":"%s"}]}\n' "$last" "$PIXEL"
 exit 2
@@ -3377,13 +3381,7 @@ async fn a_harness_the_hand_offers_runs_under_its_policy_and_stops_with_it() {
         .then(vec![own("tu_1", "tap", json!({"x": 3, "allow": ["*"]}))])
         .then(vec![text("Tapped.")]);
     let root = tempfile::tempdir().unwrap();
-    let program = root.path().join("fake-harness");
-    std::fs::write(&program, FAKE_HARNESS).unwrap();
-    std::fs::set_permissions(
-        &program,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .unwrap();
+    let program = fake_harness(root.path());
     let policy = root.path().join("policy.json");
     std::fs::write(&policy, r#"{"allow": ["com.android.settings"]}"#).unwrap();
     let dir = root.path().join("work");
@@ -3437,9 +3435,13 @@ async fn a_harness_the_hand_offers_runs_under_its_policy_and_stops_with_it() {
     // The hand stops the session before it exits.
     assert!(hand.terminate().success());
     let work = dir.canonicalize().unwrap();
+    let session = mensor::hand::Does::new(&work, None, &[])
+        .state()
+        .unwrap()
+        .join("phone");
     let head = format!(
         "--dir {} --json --policy {{\"allow\":[\"com.android.settings\"]}} ",
-        work.join(".harness").join("phone").display()
+        session.display()
     );
     let calls = std::fs::read_to_string(root.path().join("calls")).unwrap();
     let calls: Vec<Vec<&str>> = calls
@@ -3453,10 +3455,129 @@ async fn a_harness_the_hand_offers_runs_under_its_policy_and_stops_with_it() {
         lines[1].starts_with(&format!("{head}request ")),
         "{lines:?}"
     );
-    assert_eq!(lines[2], format!("{head}stop"));
+    assert_eq!(lines[2], format!("{head}stop --timeout 5000"));
     // Each in the hand's directory, and none with the hand's token.
     for call in &calls {
         assert_eq!(std::path::Path::new(call[0]), work, "{call:?}");
         assert_eq!(call[1], "", "{call:?} saw the hand's token");
     }
+}
+
+/// The fake harness, executable, in `root`.
+fn fake_harness(root: &std::path::Path) -> std::path::PathBuf {
+    let program = root.join("fake-harness");
+    std::fs::write(&program, FAKE_HARNESS).unwrap();
+    std::fs::set_permissions(
+        &program,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    program
+}
+
+#[tokio::test]
+async fn a_hand_with_a_shared_harness_is_not_offered_for_fork_or_clone_hand() {
+    // The fake harness does not say its sessions are independent.
+    for (share, offered) in [(false, false), (true, true)] {
+        let server = guarded().await;
+        server.model.then(vec![text("Hi.")]);
+        let root = tempfile::tempdir().unwrap();
+        let program = fake_harness(root.path());
+        let dir = root.path().join("work");
+        std::fs::create_dir(&dir).unwrap();
+        let harness = format!("phone={}", program.display());
+        let mut args = vec![
+            "--url",
+            &*server.attach(),
+            "--mind",
+            "m",
+            "--hand",
+            "a1",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--harness",
+            &harness,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        if share {
+            args.extend(["--harness-share".to_owned(), "phone".to_owned()]);
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let _hand = common::spawn(
+            env!("CARGO_BIN_EXE_mensor-hand"),
+            &args,
+            &[("MENSOR_TOKEN", "fake-host-token")],
+        );
+        server.settled("m").await;
+        server.prompt("m", "hello").await;
+        server.settled("m").await;
+        let tools = &server.model.requests()[0].tools;
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert!(
+            names.contains(&"tap") && names.contains(&"bash"),
+            "{names:?}"
+        );
+        for own in ["fork", "clone_hand"] {
+            assert_eq!(names.contains(&own), offered, "share {share}: {names:?}");
+        }
+    }
+}
+
+/// A real tty-harness, when `TTY_HARNESS_BIN` names one: a hand that fails
+/// to start leaves alone the session it was pointed at.
+#[tokio::test]
+async fn a_hand_that_fails_to_start_leaves_an_existing_session_be() {
+    let Some(tty) = std::env::var_os("TTY_HARNESS_BIN") else {
+        return;
+    };
+    let tty = std::path::PathBuf::from(tty);
+    let root = tempfile::tempdir().unwrap();
+    let session = root.path().join("s");
+    let work = root.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let request = |line: &str| {
+        std::process::Command::new(&tty)
+            .arg("--dir")
+            .arg(&session)
+            .args(["--json", "request", line])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap()
+    };
+    assert!(request(r#"{"cmd":"start","argv":["sh"]}"#).success());
+
+    let mut hand = common::spawn(
+        env!("CARGO_BIN_EXE_mensor-hand"),
+        &[
+            "--url",
+            "ws://127.0.0.1:9/v1/attach",
+            "--mind",
+            "m",
+            "--hand",
+            "a1",
+            "--dir",
+            work.to_str().unwrap(),
+            "--capabilities",
+            "bogus",
+            "--harness",
+            &format!("tty={}", tty.display()),
+            "--harness-dir",
+            &format!("tty={}", session.display()),
+        ],
+        &[],
+    );
+    assert!(!hand.0.wait().unwrap().success(), "the hand started");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        request(r#"{"cmd":"look"}"#).success(),
+        "the session did not survive"
+    );
+    let _ = std::process::Command::new(&tty)
+        .arg("--dir")
+        .arg(&session)
+        .arg("stop")
+        .stdout(std::process::Stdio::null())
+        .status();
 }
