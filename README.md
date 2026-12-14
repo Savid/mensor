@@ -211,7 +211,7 @@ stops the turn with the images kept.
 | `GET /v1/minds` | Every mind you may reach that has not ended. |
 | `GET /v1/minds/{m}` | `state`, `hands`, `waiting`, `watching`, `length`, `origin` and its settings. |
 | `PUT /v1/minds/{m}` | Makes `m` with settings of its own: [below](#making-a-mind). |
-| `POST /v1/minds/{m}/prompt` | `{"text", "key"?}`: 202 stored, 409 if `m` ended. A `key` makes retries safe: 200 if stored already, 409 if with other text. |
+| `POST /v1/minds/{m}/prompt` | `{"text", "key"?}`: 202 stored, 409 if `m` ended. A `key` makes retries safe: 200 if stored already, 409 if with other text. Mid-turn, a prompt steers: the model's answer in progress is dropped and it is asked again with the prompt, and a call already running finishes but the step's calls not yet started do not run. |
 | `POST /v1/minds/{m}/interrupt` | Stops the turn. |
 | `POST /v1/minds/{m}/release` | `{"hand"}`: releases that hand. |
 | `PUT /v1/minds/{m}/model` | `{"model", "effort"?}`: from its next request on, `m` asks another model the host offers, at that effort or the host's. Its history, hands and turn carry on; a `switched` item records it, so a restart keeps it and a fork's children made after it ask it too. `GET` says it as `switched`. 400 a model or effort not offered, 409 if `m` ended. |

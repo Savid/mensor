@@ -425,28 +425,152 @@ fn a_prompt_mid_turn_joins_the_next_model_call() {
 }
 
 #[test]
-fn a_prompt_that_arrives_while_the_model_is_asked_gets_a_step_of_its_own() {
+fn a_prompt_that_arrives_while_the_model_is_asked_is_asked_about_at_once() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("first");
+    let first = host.asked[0].seen;
+    host.prompt("second");
+    assert_eq!(host.asked(), 2, "the model is asked again at once");
+    let second = host.asked[1].seen;
+    assert!(second > first, "with the prompt in view");
+    assert_eq!(
+        host.last_message().content,
+        vec![
+            joined("a1"),
+            Content::Text("first".into()),
+            Content::Text("second".into())
+        ]
+    );
+    assert_eq!(host.mind.state(), State::Thinking);
+
+    // The request given up answers anyway: nothing is stored or run.
+    let stored = host.stored.len();
+    let late = ModelReply {
+        model: None,
+        content: vec![bash("tu_1", "rm -rf build")],
+        stop: Stop::ToolUse,
+        usage: Usage::default(),
+    };
+    assert!(host.mind.replied(first, late).is_empty());
+    assert!(host.mind.failed(first, &ModelError::new("cut")).is_empty());
+    assert_eq!(host.stored.len(), stored);
+    assert!(host.sent().is_empty());
+
+    host.reply(vec![text("answer to both")]);
+    assert!(matches!(&host.stored[stored], Item::Step { seen, .. } if *seen == second));
+    assert_eq!(host.mind.state(), State::Idle);
+    assert_eq!(host.asked(), 2);
+}
+
+#[test]
+fn prompts_in_quick_succession_each_ask_once_with_all_of_them_in_view() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("one");
+    host.prompt("two");
+    host.prompt("three");
+    assert_eq!(host.asked(), 3, "one request for each prompt, no more");
+    let seen: Vec<u64> = host.asked.iter().map(|request| request.seen).collect();
+    assert!(seen.is_sorted() && seen[0] < seen[2]);
+    assert_eq!(host.last_message().content.len(), 4);
+
+    host.reply(vec![text("all three")]);
+    assert_eq!(host.mind.state(), State::Idle);
+    assert_eq!(host.asked(), 3);
+}
+
+#[test]
+fn a_prompt_mid_summary_waits_for_the_summary() {
+    let mut host = compacting();
+    host.prompt("list the files");
+    host.reply_costing(vec![bash("tu_1", "ls")], costing(90, 20));
+    host.result(1, json!("a.txt"));
+    assert!(host.asked.last().unwrap().text_only);
+    let asked = host.asked();
+
+    host.prompt("and count them");
+    assert_eq!(host.asked(), asked, "a summary is not given up");
+
+    host.reply_costing(vec![text("Listed the files: a.txt.")], costing(120, 10));
+    assert_eq!(host.asked(), asked + 1);
+    assert!(!host.asked.last().unwrap().text_only);
+    assert_eq!(
+        host.last_message().content.last(),
+        Some(&Content::Text("and count them".into()))
+    );
+}
+
+#[test]
+fn a_prompt_while_a_call_runs_lets_it_finish_and_drops_the_calls_not_started() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("build, test and lint");
+    host.reply(vec![
+        bash("tu_1", "cargo build"),
+        bash("tu_2", "cargo test"),
+        bash("tu_3", "cargo clippy"),
+    ]);
+    assert_eq!(host.sent(), vec![call(1, "cargo build")]);
+
+    host.prompt("skip the tests");
+    assert_eq!(host.asked(), 1, "no model is asked while a call runs");
+    assert!(host.sent().is_empty(), "the running call is not cancelled");
+    for tool_use in ["tu_2", "tu_3"] {
+        assert!(
+            matches!(outcome(&host.stored, tool_use), Outcome::NotRun(why) if why.contains("newer prompt"))
+        );
+    }
+    assert_eq!(host.mind.state(), State::Working);
+
+    host.result(1, json!("built"));
+    assert_eq!(host.sent(), vec![ack(&[1])], "nothing more runs");
+    assert_eq!(host.asked(), 2);
+    let content = &host.last_message().content;
+    assert_eq!(content[0], told("tu_1", "built"));
+    assert!(matches!(&content[1], Content::ToolResult { tool_use, .. } if tool_use == "tu_2"));
+    assert!(matches!(&content[2], Content::ToolResult { tool_use, .. } if tool_use == "tu_3"));
+    assert_eq!(content[3], Content::Text("skip the tests".into()));
+}
+
+#[test]
+fn a_prompt_while_the_hand_is_away_changes_nothing_until_it_is_back() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("list the files");
+    host.mind.detach(&name("a1"));
+    host.reply(vec![bash("tu_1", "ls")]);
+    // No call has started: the use waits for its hand, and still runs.
+    host.prompt("and count them");
+    assert_eq!(host.asked(), 1);
+    host.attach(&hello("boot-1"));
+    assert_eq!(host.sent(), vec![call(1, "ls")]);
+}
+
+#[test]
+fn an_interrupt_after_a_prompt_gives_up_the_newer_request() {
     let mut host = Host::new();
     host.attach(&hello("boot-1"));
     host.prompt("first");
     host.prompt("second");
-    assert_eq!(host.asked(), 1, "one request at a time");
-
-    host.reply(vec![text("answer to first")]);
-    assert_eq!(host.asked(), 2, "the late prompt is still owed an answer");
-    let roles: Vec<_> = host.asked[1]
-        .messages
-        .iter()
-        .map(|message| message.role)
-        .collect();
-    assert_eq!(roles, [Role::User, Role::Assistant, Role::User]);
-    assert_eq!(
-        host.last_message().content,
-        vec![Content::Text("second".into())]
-    );
-
-    host.reply(vec![text("answer to second")]);
+    let (first, second) = (host.asked[0].seen, host.asked[1].seen);
+    host.interrupt();
     assert_eq!(host.mind.state(), State::Idle);
+    for seen in [first, second] {
+        let reply = ModelReply {
+            model: None,
+            content: vec![text("late")],
+            stop: Stop::EndTurn,
+            usage: Usage::default(),
+        };
+        assert!(host.mind.replied(seen, reply).is_empty());
+    }
+    assert_eq!(
+        host.stored.last(),
+        Some(&Item::Paused {
+            reason: "interrupted".into()
+        })
+    );
 }
 
 #[test]
