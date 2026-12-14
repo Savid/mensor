@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use mensor_protocol::{
-    Call, CallId, CallResult, FromMind, Hello, Name, Refusal, Reply, Settled, settle,
+    Call, CallId, CallResult, CapabilityDecl, FromMind, Hello, Name, Refusal, Reply, Settled,
+    settle,
 };
 use serde_json::{Value, json};
 
@@ -395,6 +396,10 @@ struct Hand {
     joined: u64,
     /// Where it was released.
     released: Option<u64>,
+    /// What it could do from where in the history: where its record
+    /// first came from, then each change a hello made, oldest first. A tool
+    /// use is routed by what its hands could do when its step was stored.
+    declared: Vec<(u64, Vec<CapabilityDecl>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -570,7 +575,7 @@ impl Mind {
         let Some((at, content)) = self.last_step() else {
             return Vec::new();
         };
-        let table = self.table();
+        let table = self.table_at(at);
         for block in content {
             let Block::ToolUse { id, name, input } = block else {
                 continue;
@@ -632,7 +637,7 @@ impl Mind {
             }
         }
         if let Some((at, content)) = self.last_step() {
-            let table = self.table();
+            let table = self.table_at(at);
             for block in content {
                 let Block::ToolUse { id, name, input } = block else {
                     continue;
@@ -1380,6 +1385,13 @@ impl Mind {
         // The room the shed items took is given up with them.
         self.items.shrink_to_fit();
         self.before += index(shed);
+        // What a hand could do before the items kept, but for the last of
+        // it, no step the mind still holds was stored under.
+        let before = self.before;
+        for hand in self.hands.values_mut() {
+            let old = hand.declared.iter().filter(|(at, _)| *at < before).count();
+            hand.declared.drain(..old.saturating_sub(1));
+        }
     }
 
     /// Where in the items this mind holds the item at `at` in the history
@@ -1808,7 +1820,7 @@ impl Mind {
     /// What the tool uses of the step at `at` call for next, or nothing
     /// once every one of them has ended.
     fn next_in(&self, at: usize, content: &[Block], stop: Stop) -> Option<Next> {
-        let table = self.table();
+        let table = self.table_at(at);
         // Hands an earlier tool use of this step still waits on.
         let mut busy = BTreeSet::new();
         let mut waiting = false;
@@ -1875,6 +1887,14 @@ impl Mind {
                         busy.insert(hand);
                         waiting = true;
                         continue;
+                    }
+                    // A hand that came back unable to do what this use was
+                    // routed to it for is not given it, and no other is.
+                    if !self.can_now(&hand, capability, operation) {
+                        return skip(format!(
+                            "{hand} can no longer do {name}: it came back without it after this was asked. \
+                             Ask again if it is still needed."
+                        ));
                     }
                     return Some(Next::Issue {
                         tool_use: id.clone(),
@@ -2229,6 +2249,43 @@ impl Mind {
         let step = self.before + index(step_at);
         self.hands.get(hand).is_some_and(|hand| {
             hand.joined < step && hand.released.is_none_or(|released| released > step)
+        })
+    }
+
+    /// The tools the mind's hands offered when the step at `step_at` was
+    /// stored: each hand it had then, with what that hand could do then. A
+    /// tool use is routed by this table, so hands that come, go or change
+    /// what they can do after its step never change where it runs.
+    fn table_at(&self, step_at: usize) -> Table {
+        let step = self.before + index(step_at);
+        Table::new(
+            self.hands
+                .iter()
+                .filter(|(name, _)| self.had(name, step_at))
+                .map(|(name, hand)| {
+                    let then = hand
+                        .declared
+                        .iter()
+                        .rev()
+                        .find(|(at, _)| *at < step)
+                        .map_or(&[][..], |(_, capabilities)| capabilities.as_slice());
+                    (name, then)
+                }),
+            self.kin.parent.is_some() || !self.kin.children.is_empty(),
+            &self.settings.tools,
+        )
+    }
+
+    /// Whether `hand` can do `operation` of `capability` now.
+    fn can_now(&self, hand: &Name, capability: &str, operation: &str) -> bool {
+        self.hands.get(hand).is_some_and(|hand| {
+            hand.record.capabilities.iter().any(|declared| {
+                declared.name == capability
+                    && declared
+                        .operations
+                        .iter()
+                        .any(|declared| declared.name == operation)
+            })
         })
     }
 
@@ -2642,6 +2699,38 @@ pub fn in_force(items: &[Item]) -> Option<&Switch> {
         .flatten()
 }
 
+/// Notes a hello the history recorded: a new hand, or what a known one is
+/// and can do from `at` on.
+fn note_attached(
+    hands: &mut BTreeMap<Name, Hand>,
+    hand: &Name,
+    boot: &str,
+    capabilities: &[CapabilityDecl],
+    at: u64,
+) {
+    let known = hands.entry(hand.clone()).or_insert_with(|| Hand {
+        record: HandRecord {
+            boot: String::new(),
+            capabilities: Vec::new(),
+            released: false,
+            cloned: false,
+        },
+        attached: false,
+        joined: at,
+        released: None,
+        declared: Vec::new(),
+    });
+    boot.clone_into(&mut known.record.boot);
+    known.record.capabilities = capabilities.to_vec();
+    if known
+        .declared
+        .last()
+        .is_none_or(|(_, then)| then != capabilities)
+    {
+        known.declared.push((at, capabilities.to_vec()));
+    }
+}
+
 fn note(hands: &mut BTreeMap<Name, Hand>, kin: &mut Kin, ended: &mut bool, item: &Item, at: u64) {
     match item {
         // What a summary carries is what the mind knew when it was written.
@@ -2658,6 +2747,7 @@ fn note(hands: &mut BTreeMap<Name, Hand>, kin: &mut Kin, ended: &mut bool, item:
                     attached: false,
                     joined: 0,
                     released: record.released.then_some(0),
+                    declared: vec![(0, record.capabilities.clone())],
                 });
             }
             *kin = Kin {
@@ -2670,21 +2760,7 @@ fn note(hands: &mut BTreeMap<Name, Hand>, kin: &mut Kin, ended: &mut bool, item:
             hand,
             boot,
             capabilities,
-        } => {
-            let known = hands.entry(hand.clone()).or_insert_with(|| Hand {
-                record: HandRecord {
-                    boot: String::new(),
-                    capabilities: Vec::new(),
-                    released: false,
-                    cloned: false,
-                },
-                attached: false,
-                joined: at,
-                released: None,
-            });
-            known.record.boot.clone_from(boot);
-            known.record.capabilities.clone_from(capabilities);
-        }
+        } => note_attached(hands, hand, boot, capabilities, at),
         Item::Cloned { hand, from } => {
             let capabilities = hands
                 .get(from)
@@ -2694,13 +2770,14 @@ fn note(hands: &mut BTreeMap<Name, Hand>, kin: &mut Kin, ended: &mut bool, item:
                 // No process of it has said hello: its first will be new.
                 record: HandRecord {
                     boot: String::new(),
-                    capabilities,
+                    capabilities: capabilities.clone(),
                     released: false,
                     cloned: true,
                 },
                 attached: false,
                 joined: at,
                 released: None,
+                declared: vec![(at, capabilities)],
             });
             // It may have said hello before its original's result was stored.
             known.record.cloned = true;
