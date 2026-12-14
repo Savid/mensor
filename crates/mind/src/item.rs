@@ -242,6 +242,54 @@ pub struct HandRecord {
 }
 
 impl Item {
+    /// This item without the data of any image it carries, each image's
+    /// type, size and digest kept: what a history page or an event needs,
+    /// copied without copying the images.
+    #[must_use]
+    pub fn without_image_data(&self) -> Self {
+        let Self::Outcome {
+            tool_use,
+            call,
+            outcome: Outcome::Shown { output, media },
+        } = self
+        else {
+            return self.clone();
+        };
+        Self::Outcome {
+            tool_use: tool_use.clone(),
+            call: *call,
+            outcome: Outcome::Shown {
+                output: output.clone(),
+                media: media.iter().map(Image::without_data).collect(),
+            },
+        }
+    }
+
+    /// Lets go of the data of any image this item carries, as
+    /// [`without_image_data`](Self::without_image_data) leaves it out.
+    pub fn shed_image_data(&mut self) {
+        if let Self::Outcome {
+            outcome: Outcome::Shown { media, .. },
+            ..
+        } = self
+        {
+            for image in media {
+                image.media.data = String::new();
+            }
+        }
+    }
+
+    /// Whether this item is an outcome with images.
+    pub fn has_images(&self) -> bool {
+        matches!(
+            self,
+            Self::Outcome {
+                outcome: Outcome::Shown { .. },
+                ..
+            }
+        )
+    }
+
     /// The item's type, as it is written: `prompt`, `step` and so on.
     pub fn kind(&self) -> &'static str {
         match self {
@@ -374,6 +422,21 @@ pub struct Image {
 }
 
 impl Image {
+    /// This image without its data.
+    #[must_use]
+    pub fn without_data(&self) -> Self {
+        Self {
+            media: Media {
+                media_type: self.media.media_type.clone(),
+                width: self.media.width,
+                height: self.media.height,
+                data: String::new(),
+            },
+            bytes: self.bytes,
+            sha256: self.sha256.clone(),
+        }
+    }
+
     /// `media`, with what its bytes are.
     ///
     /// # Errors

@@ -571,10 +571,11 @@ impl Host {
     }
 
     /// A mind's history from index `from`, [`PAGE`] items of it at the
-    /// most. This reads the store on the calling thread, so an async
+    /// most, its images without their data, which [`item`](Self::item)
+    /// gives. This reads the store on the calling thread, so an async
     /// caller runs it where blocking is allowed.
     pub fn history(&self, name: &Name, from: u64) -> Result<Vec<Item>, HostError> {
-        let read = self.inner.store.read(name, from, PAGE);
+        let read = self.inner.store.listed(name, from, PAGE);
         read.map_err(|error| match error {
             StoreError::Missing(name) => HostError::Missing(name),
             other => HostError::Store(other),
