@@ -341,7 +341,7 @@ mod tests {
 
         start(&mut core, 2);
         let gif = core.finished(2, Reply::shown(json!(1), vec![png("image/gif")]));
-        assert!(matches!(gif.unwrap().reply, Reply::Error(e) if e.contains("image/gif")));
+        assert!(matches!(gif.unwrap().reply, Reply::Error(e) if e.contains("must be image/png")));
         start(&mut core, 3);
         let many = core.finished(3, Reply::shown(json!(1), vec![png("image/png"); 5]));
         assert!(matches!(many.unwrap().reply, Reply::Error(e) if e.contains("more than the 4")));
@@ -349,7 +349,7 @@ mod tests {
         let mut lying = png("image/png");
         lying.width = 9;
         let lying = core.finished(4, Reply::shown(json!(1), vec![lying]));
-        assert!(matches!(lying.unwrap().reply, Reply::Error(e) if e.contains("but is 2x1")));
+        assert!(matches!(lying.unwrap().reply, Reply::Error(e) if e.contains("those of its data")));
     }
 
     #[test]
