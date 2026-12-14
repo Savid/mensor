@@ -166,12 +166,22 @@ impl Media {
 #[derive(Serialize, Deserialize)]
 struct WireResult {
     id: CallId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `None` when there is no `output`; `"output": null` is `Some(Null)`.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     output: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     media: Vec<Media>,
+}
+
+/// A field that is there, even as `null`.
+fn present<'de, D: serde::Deserializer<'de>>(field: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(field).map(Some)
 }
 
 impl From<CallResult> for WireResult {
@@ -198,15 +208,15 @@ impl TryFrom<WireResult> for CallResult {
             (Some(_), Some(_)) => return Err("a result has both output and error".into()),
             (None, Some(error)) if wire.media.is_empty() => Reply::Error(error),
             (None, Some(_)) => return Err("a result has error and media".into()),
-            (output, None) => {
+            (None, None) => return Err("a result has neither output nor error".into()),
+            (Some(output), None) => {
                 if wire.media.len() > MAX_MEDIA {
                     return Err(format!("a result has more than {MAX_MEDIA} images"));
                 }
                 if let Some(problem) = wire.media.iter().find_map(Media::problem) {
                     return Err(problem);
                 }
-                // `"output": null` reads as no field at all.
-                Reply::shown(output.unwrap_or(Value::Null), wire.media)
+                Reply::shown(output, wire.media)
             }
         };
         Ok(Self { id: wire.id, reply })
@@ -408,6 +418,10 @@ mod media_tests {
         let bad = |wire| serde_json::from_value::<CallResult>(wire).is_err();
         assert!(bad(json!({"id": 1, "error": "x", "media": [png()]})));
         assert!(bad(json!({"id": 1, "output": 1, "error": "x"})));
+        assert!(bad(json!({"id": 1})));
+        assert!(bad(json!({"id": 1, "media": [png()]})));
+        let null = serde_json::from_value::<CallResult>(json!({"id": 1, "output": null}));
+        assert_eq!(null.unwrap().reply, Reply::Output(Value::Null));
         assert!(bad(
             json!({"id": 1, "output": 1, "media": [png(), png(), png(), png(), png()]})
         ));
