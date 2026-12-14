@@ -4,8 +4,10 @@ mod capture;
 mod clone;
 mod commands;
 mod files;
+mod harness;
 
 pub use clone::{Cloning, Copied, Spawn, Started, copies, remove_tree};
 pub use commands::Commands;
 pub use files::Disk;
+pub use harness::Harness;
 pub use mensor_hand::Files;

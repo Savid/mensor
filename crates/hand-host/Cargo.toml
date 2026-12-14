@@ -1,6 +1,6 @@
 [package]
 name = "mensor-hand-host"
-description = "A hand on a real machine: it dials its mind, and runs commands and reads files"
+description = "A hand on a real machine: it dials its mind, runs commands, reads files and drives harnesses"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
