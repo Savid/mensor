@@ -986,6 +986,7 @@ name = "mensor"
 version = "0.1.7"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "clap",
  "mensor-hand",
  "mensor-hand-host",
@@ -999,6 +1000,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",
