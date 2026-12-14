@@ -1,15 +1,24 @@
-//! Which hosts the browser may load a page from.
+//! Which hosts the browser may load anything from.
 
-/// Hosts the browser may load a document from. Empty, it may load any.
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+/// Hosts the browser may load from. Empty, it may load any public host.
 ///
 /// A pattern is a host, such as `example.org`, which allows that host
 /// alone, or `*.` and a host, such as `*.github.com`, which allows that host
-/// and every host under it. Only `http` and `https` pages are allowed, and
+/// and every host under it. Only `http` and `https` are allowed, and
 /// `about:blank`. Hosts are compared as the browser writes them: lower case,
 /// with no port and no trailing dot.
+///
+/// Apart from the list, private hosts are refused unless `private` is set or
+/// a pattern names them: loopback, private, link-local and shared (CGNAT,
+/// Tailscale) addresses, `localhost`, single-label names, and the suffixes
+/// local networks use (`.local`, `.lan`, `.internal`, `.home.arpa`,
+/// `.ts.net`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Allow {
     patterns: Vec<Pattern>,
+    private: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,8 +27,19 @@ enum Pattern {
     Under(String),
 }
 
+/// What the browser may do with one request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// It may go.
+    Pass,
+    /// Its host is not on the allow list.
+    NotAllowed,
+    /// Its host is on a private network.
+    Private,
+}
+
 impl Allow {
-    /// The hosts in `patterns`.
+    /// The hosts in `patterns`, with private hosts refused.
     pub fn new(patterns: &[String]) -> Result<Self, String> {
         let mut parsed = Vec::new();
         for pattern in patterns {
@@ -46,26 +66,110 @@ impl Allow {
                 Pattern::Host(host)
             });
         }
-        Ok(Self { patterns: parsed })
+        Ok(Self {
+            patterns: parsed,
+            private: false,
+        })
     }
 
-    /// Whether any host is left out.
+    /// The same list, with private hosts allowed too when `private`.
+    #[must_use]
+    pub fn private(mut self, private: bool) -> Self {
+        self.private = private;
+        self
+    }
+
+    /// Whether any host is left out by name.
     pub fn limits(&self) -> bool {
         !self.patterns.is_empty()
     }
 
+    /// Whether the browser must hold its requests to check them: true unless
+    /// it may load anything.
+    pub fn checks(&self) -> bool {
+        self.limits() || !self.private
+    }
+
     /// Whether the browser may load `url`.
     pub fn allows(&self, url: &str) -> bool {
-        if !self.limits() || url == "about:blank" {
-            return true;
+        self.verdict(url) == Verdict::Pass
+    }
+
+    /// What the browser may do with a request for `url`.
+    pub(crate) fn verdict(&self, url: &str) -> Verdict {
+        if url == "about:blank" {
+            return Verdict::Pass;
         }
         let Some(host) = host(url) else {
-            return false;
+            // Not the web: only an unlimited browser loads it, and then the
+            // browser decides.
+            return if self.checks() {
+                Verdict::NotAllowed
+            } else {
+                Verdict::Pass
+            };
         };
+        if self.named(&host) {
+            return Verdict::Pass;
+        }
+        if self.limits() {
+            return Verdict::NotAllowed;
+        }
+        if !self.private && private(&host) {
+            return Verdict::Private;
+        }
+        Verdict::Pass
+    }
+
+    /// Arguments for a browser the hand starts, so the browser holds every
+    /// connection itself as well, web sockets and speculative ones included,
+    /// which `Fetch` never sees. What it refuses goes to a proxy that cannot
+    /// be reached, and fails.
+    ///
+    /// With a list, every host but those named goes to that proxy. Without
+    /// one, a proxy auto-config script sends private hosts there; the
+    /// browser never asks such a script about loopback and link-local
+    /// hosts, so for those `Fetch` is the only check.
+    pub(crate) fn browser_args(&self) -> Vec<String> {
+        use base64::Engine as _;
+        const NOWHERE: &str = "255.255.255.255:9";
+        if !self.checks() {
+            return Vec::new();
+        }
+        if self.limits() {
+            let mut bypass = vec!["<-loopback>".to_owned()];
+            for pattern in &self.patterns {
+                match pattern {
+                    Pattern::Host(host) => bypass.push(host.clone()),
+                    Pattern::Under(host) => {
+                        bypass.push(host.clone());
+                        bypass.push(format!("*.{host}"));
+                    }
+                }
+            }
+            return vec![
+                format!("--proxy-server=http://{NOWHERE}"),
+                format!("--proxy-bypass-list={}", bypass.join(";")),
+            ];
+        }
+        let pac = format!(
+            "function FindProxyForURL(url, host) {{\n  \
+             host = host.toLowerCase().replace(/^\\[|\\]$/g, '').replace(/\\.$/, '');\n  \
+             if (/^(?:{PRIVATE_HOSTS})$/.test(host)) return 'PROXY {NOWHERE}';\n  \
+             return 'DIRECT';\n}}\n"
+        );
+        vec![format!(
+            "--proxy-pac-url=data:application/x-ns-proxy-autoconfig;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(pac)
+        )]
+    }
+
+    /// Whether a pattern names `host`.
+    fn named(&self, host: &str) -> bool {
         self.patterns.iter().any(|pattern| match pattern {
-            Pattern::Host(allowed) => host == *allowed,
+            Pattern::Host(allowed) => host == allowed,
             Pattern::Under(allowed) => {
-                host == *allowed
+                host == allowed
                     || host
                         .strip_suffix(allowed.as_str())
                         .is_some_and(|rest| rest.ends_with('.'))
@@ -74,11 +178,95 @@ impl Allow {
     }
 }
 
-/// The host of an `http` or `https` URL: lower case, with no user, port or
+/// About what [`private`] refuses, as one regular expression for a host as
+/// a proxy auto-config script is given it: IPv6 addresses without brackets.
+const PRIVATE_HOSTS: &str = concat!(
+    r"[^.:]+|localhost|.*\.localhost",
+    r"|.*\.(?:local|lan|internal|intranet|home\.arpa|ts\.net)",
+    r"|0\..*|10\..*|127\..*|169\.254\..*|192\.168\..*|255\..*",
+    r"|172\.(?:1[6-9]|2[0-9]|3[01])\..*",
+    r"|100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\..*",
+    r"|198\.1[89]\..*|(?:22[4-9]|2[3-5][0-9])\..*",
+    r"|::1?|::ffff:.*|64:ff9b:.*|f[cd].*:.*|fe[89a-f].*:.*|ff.*:.*",
+);
+
+/// Whether `host`, as [`host`] gives it, is on a private network, or a name
+/// only a private network resolves.
+pub(crate) fn private(host: &str) -> bool {
+    if let Some(inside) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return inside.parse::<Ipv6Addr>().map_or(true, private_v6);
+    }
+    if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        return private_v4(v4);
+    }
+    // A host of digits and dots that is not an address as written is one
+    // the browser would read some other way: never a public name.
+    if host.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return true;
+    }
+    !host.contains('.')
+        || [
+            "localhost",
+            "local",
+            "lan",
+            "internal",
+            "intranet",
+            "home.arpa",
+            "ts.net",
+        ]
+        .iter()
+        .any(|suffix| {
+            host == *suffix
+                || host
+                    .strip_suffix(suffix)
+                    .is_some_and(|rest| rest.ends_with('.'))
+        })
+}
+
+fn private_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || a == 0
+        // Shared address space: carrier NAT and Tailscale.
+        || (a == 100 && (64..128).contains(&b))
+        // Benchmarking.
+        || (a == 198 && (18..20).contains(&b))
+}
+
+fn private_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return private_v4(v4);
+    }
+    let first = ip.segments()[0];
+    ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        // Unique local, fc00::/7.
+        || (first & 0xfe00) == 0xfc00
+        // Link-local, fe80::/10.
+        || (first & 0xffc0) == 0xfe80
+        // Site-local, fec0::/10, deprecated but still routed by some.
+        || (first & 0xffc0) == 0xfec0
+        // NAT64 of an IPv4 address, 64:ff9b::/96.
+        || (ip.segments()[..6] == [0x64, 0xff9b, 0, 0, 0, 0] && {
+            let octets = ip.octets();
+            private_v4(Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]))
+        })
+}
+
+/// The host of an `http`, `https`, `ws` or `wss` URL: lower case, with no user, port or
 /// trailing dot. `None` for any other URL.
 pub(crate) fn host(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+    if !["http", "https", "ws", "wss"]
+        .iter()
+        .any(|web| scheme.eq_ignore_ascii_case(web))
+    {
         return None;
     }
     // A browser ends the authority at any of these; `\` included, as it
@@ -100,7 +288,12 @@ pub(crate) fn host(url: &str) -> Option<String> {
 
 /// Whether the model may ask for `url` at all, whatever the allow list.
 pub(crate) fn openable(url: &str) -> bool {
-    url == "about:blank" || host(url).is_some()
+    url == "about:blank"
+        || url.split_once("://").is_some_and(|(scheme, _)| {
+            ["http", "https"]
+                .iter()
+                .any(|web| scheme.eq_ignore_ascii_case(web))
+        }) && host(url).is_some()
 }
 
 #[cfg(test)]
@@ -146,10 +339,16 @@ mod tests {
     }
 
     #[test]
-    fn with_no_patterns_everything_is_allowed_but_only_the_web_can_be_opened() {
+    fn with_no_patterns_every_public_host_is_allowed_but_only_the_web_can_be_opened() {
         let allow = Allow::new(&[" ".to_owned()]).unwrap();
         assert!(!allow.limits());
-        assert!(allow.allows("file:///etc/passwd"));
+        assert!(allow.checks());
+        assert!(allow.allows("https://example.org/"));
+        assert!(!allow.allows("file:///etc/passwd"));
+        let open = allow.private(true);
+        assert!(!open.checks());
+        assert!(open.allows("file:///etc/passwd"));
+        assert!(!openable("ws://example.org/"));
         assert!(openable("https://example.org/"));
         assert!(openable("about:blank"));
         assert!(!openable("file:///etc/passwd"));
@@ -162,5 +361,67 @@ mod tests {
             assert!(Allow::new(&[bad.to_owned()]).is_err(), "{bad}");
         }
         assert_eq!(host("http://[::1]:80/"), Some("[::1]".into()));
+    }
+
+    #[test]
+    fn private_hosts_are_refused_unless_named_or_allowed() {
+        let allow = allow(&[]);
+        for private in [
+            "http://127.0.0.1:7878/",
+            "http://127.0.0.2/",
+            "http://10.1.2.3/",
+            "http://172.17.0.1/",
+            "http://192.168.1.86:5555/",
+            "http://169.254.169.254/latest/meta-data",
+            "http://100.100.1.101:7878/v1/minds",
+            "http://100.64.0.1/",
+            "http://0.0.0.0/",
+            "http://[::1]/",
+            "http://[fd7a:115c:a1e0::1]/",
+            "http://[fe80::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[64:ff9b::a00:1]/",
+            "http://localhost:8080/",
+            "http://app.localhost/",
+            "http://desktop/",
+            "http://desktop.tail1234.ts.net/",
+            "http://printer.local/",
+            "http://nas.lan/",
+            "http://router.home.arpa/",
+            "ws://127.0.0.1:9222/devtools",
+            "http://127.1/",
+        ] {
+            assert_eq!(allow.verdict(private), Verdict::Private, "{private}");
+        }
+        for public in [
+            "https://example.org/",
+            "http://100.128.0.1/",
+            "http://8.8.8.8/",
+            "http://[2606:4700::1111]/",
+            "wss://example.org/socket",
+        ] {
+            assert_eq!(allow.verdict(public), Verdict::Pass, "{public}");
+        }
+        // Named, a private host is allowed; the rest of the list still holds.
+        let named = super::Allow::new(&["127.0.0.1".to_owned()]).unwrap();
+        assert!(named.allows("http://127.0.0.1:1234/"));
+        assert_eq!(named.verdict("http://127.0.0.2/"), Verdict::NotAllowed);
+        assert!(allow.clone().private(true).allows("http://127.0.0.1/"));
+    }
+
+    #[test]
+    fn the_browser_is_told_what_to_refuse_too() {
+        assert!(allow(&[]).private(true).browser_args().is_empty());
+        let listed = allow(&["example.org", "*.github.com"]).browser_args();
+        assert_eq!(
+            listed,
+            [
+                "--proxy-server=http://255.255.255.255:9",
+                "--proxy-bypass-list=<-loopback>;example.org;github.com;*.github.com"
+            ]
+        );
+        let open = allow(&[]).browser_args();
+        assert_eq!(open.len(), 1);
+        assert!(open[0].starts_with("--proxy-pac-url=data:"));
     }
 }
