@@ -42,6 +42,7 @@ pub struct Cloning {
     directory: PathBuf,
     clones: PathBuf,
     spawn: Arc<dyn Spawn>,
+    refusal: Option<String>,
 }
 
 impl Cloning {
@@ -56,7 +57,17 @@ impl Cloning {
             directory: directory.into(),
             clones: clones.into(),
             spawn,
+            refusal: None,
         }
+    }
+
+    /// The same, refusing every clone, before it copies anything, for the
+    /// reason given: a clone of this hand would act on what the hand acts
+    /// on, such as a harness that drives one screen.
+    #[must_use]
+    pub fn refusing(mut self, refusal: Option<String>) -> Self {
+        self.refusal = refusal;
+        self
     }
 }
 
@@ -118,6 +129,9 @@ impl Cloning {
     /// copy. Starting is quick once every copy is made, so a clone does not
     /// wait on the copies after it for the mind it joins.
     async fn clone_into(&self, into: Vec<Target>) -> Reply {
+        if let Some(refusal) = &self.refusal {
+            return Reply::Error(format!("refused: {refusal}"));
+        }
         // Undone if this future is dropped or fails before the end.
         let mut made = Made::default();
         let mut copies = Vec::new();
@@ -503,6 +517,19 @@ mod tests {
             Path::new("notes.txt")
         );
         assert_eq!(*spawner.started.lock().unwrap(), ["m.a/a1", "m.b/a1"]);
+    }
+
+    #[tokio::test]
+    async fn a_refusing_hand_copies_and_starts_nothing() {
+        let (root, cloning, spawner) = hand(Spawner::default());
+        let cloning = cloning.refusing(Some("it drives one screen".into()));
+        let reply = cloning.call("clone", into(&[("m.a", "a1")])).await;
+        let Reply::Error(error) = reply else {
+            panic!("{reply:?}");
+        };
+        assert_eq!(error, "refused: it drives one screen");
+        assert!(!root.path().join("clones").exists());
+        assert!(spawner.started.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
