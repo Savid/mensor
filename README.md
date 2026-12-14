@@ -173,7 +173,7 @@ kept.
 | `POST /v1/minds/{m}/end` | Stops the turn, releases every hand and takes no new prompt. Ending a fork's child deletes its copy of the directory. The history stays. |
 | `GET /v1/minds/{m}/history?after=` | Up to 512 items from index `after`, and the next cursor. |
 | `GET /v1/minds/{m}/events?after=` | The same as server-sent events, live, plus `writing` events that stream each reply. Resume with `after` as the last id plus one. |
-| `GET /v1/minds/{m}/media/{at}/{i}` | The bytes of image `i` of the outcome at index `at`, which may be kept privately for five minutes. A history and its events describe each image (`mediaType`, `width`, `height`, `bytes`, `sha256`) and never carry it. |
+| `GET /v1/minds/{m}/media/{at}/{i}` | The bytes of image `i` of the outcome at index `at`. Its `ETag` is its `sha256`: a private cache may keep it, and asks with `If-None-Match` each time, which a 304 answers. A history and its events describe each image (`mediaType`, `width`, `height`, `bytes`, `sha256`) and never carry it. |
 | `GET /v1/attach` | The WebSocket hands dial. |
 
 - `state` is `idle`, `thinking`, `working`, `waiting` (for a hand named in

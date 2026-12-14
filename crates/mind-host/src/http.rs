@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, FromRequest, FromRequestParts, Path, Query, Request, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName, ORIGIN};
+use axum::http::header::{
+    AUTHORIZATION, CONTENT_TYPE, ETAG, HOST, HeaderName, IF_NONE_MATCH, ORIGIN,
+};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -270,6 +272,7 @@ async fn media(
     State(host): State<Host>,
     Reached(name): Reached,
     Path((_, at, index)): Path<(String, String, String)>,
+    headers: HeaderMap,
 ) -> Result<Response, HostError> {
     let (at, index) = match media_place(&at, &index) {
         Ok(place) => place,
@@ -279,20 +282,31 @@ async fn media(
     let read = tokio::task::spawn_blocking(move || reader.item(&named, at)).await;
     let item =
         read.unwrap_or_else(|error| Err(HostError::Store(StoreError::Backend(error.to_string()))))?;
-    Ok(match mensor_api::image(item.as_ref(), at, index) {
-        Ok((media_type, bytes)) => {
-            let mut response = bytes.into_response();
-            let headers = response.headers_mut();
-            if let Ok(media_type) = HeaderValue::from_str(&media_type) {
-                headers.insert(CONTENT_TYPE, media_type);
+    let if_none_match = headers
+        .get(IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok());
+    Ok(
+        match mensor_api::image(item.as_ref(), (at, index), if_none_match) {
+            Ok(served) => {
+                let mut response = match served.bytes {
+                    Some(bytes) => bytes.into_response(),
+                    None => StatusCode::NOT_MODIFIED.into_response(),
+                };
+                let headers = response.headers_mut();
+                if let Ok(media_type) = HeaderValue::from_str(&served.media_type) {
+                    headers.insert(CONTENT_TYPE, media_type);
+                }
+                if let Ok(etag) = HeaderValue::from_str(&served.etag) {
+                    headers.insert(ETAG, etag);
+                }
+                for (name, value) in MEDIA_HEADERS {
+                    headers.insert(name, HeaderValue::from_static(value));
+                }
+                response
             }
-            for (name, value) in MEDIA_HEADERS {
-                headers.insert(name, HeaderValue::from_static(value));
-            }
-            response
-        }
-        Err(refused) => refused_with(&refused),
-    })
+            Err(refused) => refused_with(&refused),
+        },
+    )
 }
 
 /// A problem as the response that says it.

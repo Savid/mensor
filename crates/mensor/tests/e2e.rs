@@ -2907,13 +2907,20 @@ async fn listed_but_never_carried(server: &Server) {
     assert_eq!(headers["x-content-type-options"], "nosniff");
     assert_eq!(headers["content-security-policy"], "sandbox");
     assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
-    assert!(
-        headers["cache-control"]
-            .to_str()
-            .unwrap()
-            .starts_with("private, max-age=")
-    );
+    assert_eq!(headers["cache-control"], "private, no-cache");
+    let etag = format!("\"{}\"", sha256_hex(&base64_decode(PIXEL)));
+    assert_eq!(headers["etag"], etag.as_str());
     assert_eq!(image.bytes().await.unwrap().to_vec(), base64_decode(PIXEL));
+    // A cache that holds it is told it may keep it, and sent nothing.
+    let unchanged = http
+        .get(server.api(&format!("/minds/m/media/{at}/0")))
+        .header("if-none-match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unchanged.status(), 304);
+    assert_eq!(unchanged.headers()["etag"], etag.as_str());
+    assert!(unchanged.bytes().await.unwrap().is_empty());
     for missing in [
         format!("/minds/m/media/{at}/1"),
         "/minds/m/media/0/0".into(),
