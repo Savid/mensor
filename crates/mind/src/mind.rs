@@ -1946,28 +1946,10 @@ impl Mind {
         let cloners = table
             .find(tool.name())
             .map_or(&[][..], |(_, cloners)| cloners);
-        let listed = join(cloners);
-        let hand = match named {
-            Some(Ok(hand)) => hand,
-            Some(Err(bad)) => {
-                return skip(format!(
-                    "{bad} is not the name of a hand. {}",
-                    self.hands_line()
-                ));
-            }
-            None => {
-                let mut then = cloners.iter().filter(|hand| self.had(hand, step_at));
-                match (then.next(), then.next()) {
-                    (Some(only), None) => only.clone(),
-                    _ => return skip(format!("say which hand to clone: {listed}")),
-                }
-            }
+        let hand = match self.clone_source(named, step_at, cloners) {
+            Ok(hand) => hand,
+            Err(why) => return skip(why),
         };
-        if !cloners.contains(&hand) {
-            return skip(format!(
-                "{hand} cannot be cloned. These hands can: {listed}."
-            ));
-        }
         let into = if tool == MindTool::Fork {
             let prompts = rest["prompts"].as_array();
             let prompts = prompts.filter(|prompts| prompts.iter().all(Value::is_string));
@@ -2008,11 +1990,59 @@ impl Mind {
         if !self.is_attached(&hand) {
             return Next::Away;
         }
+        // A hand that came back unable to be cloned is not sent a clone call.
+        if !self.can_clone_now(&hand) {
+            return skip(format!(
+                "{hand} can no longer be cloned: it came back without it after this was asked. \
+                 Ask again if it is still needed."
+            ));
+        }
         Next::Clone {
             tool_use: id.to_owned(),
             hand,
             into,
         }
+    }
+
+    /// The hand a `fork` or `clone_hand` use in the step at `step_at`
+    /// clones: the one it names, or the only one of `cloners` the mind had
+    /// then. It is routed by what the hands could do when the step was
+    /// stored, but runs only on a hand the mind still has.
+    fn clone_source(
+        &self,
+        named: Option<Result<Name, String>>,
+        step_at: usize,
+        cloners: &[Name],
+    ) -> Result<Name, String> {
+        let listed = join(cloners);
+        let hand = match named {
+            Some(Ok(hand)) => hand,
+            Some(Err(bad)) => {
+                return Err(format!(
+                    "{bad} is not the name of a hand. {}",
+                    self.hands_line()
+                ));
+            }
+            None => {
+                let mut then = cloners.iter().filter(|hand| self.had(hand, step_at));
+                match (then.next(), then.next()) {
+                    (Some(only), None) => only.clone(),
+                    _ => return Err(format!("say which hand to clone: {listed}")),
+                }
+            }
+        };
+        if !cloners.contains(&hand) {
+            return Err(format!(
+                "{hand} cannot be cloned. These hands can: {listed}."
+            ));
+        }
+        if !self.is_known(&hand) {
+            return Err(format!(
+                "there is no hand named {hand}: it was let go after this was asked. {}",
+                self.hands_line()
+            ));
+        }
+        Ok(hand)
     }
 
     /// What `tell`, used as `id` with `input` in the step at `step_at`,
@@ -2286,6 +2316,16 @@ impl Mind {
                         .iter()
                         .any(|declared| declared.name == operation)
             })
+        })
+    }
+
+    /// Whether `hand` can be cloned now.
+    fn can_clone_now(&self, hand: &Name) -> bool {
+        self.hands.get(hand).is_some_and(|hand| {
+            hand.record
+                .capabilities
+                .iter()
+                .any(|declared| declared.name == CLONE)
         })
     }
 
