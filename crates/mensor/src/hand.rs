@@ -1,14 +1,14 @@
 //! Running hands: the flags, and the hands they describe.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use clap::Args;
 use mensor_hand::{Capabilities, Core, Limits};
 use mensor_hand_host::capabilities::{
-    Cloning, Commands, Disk, Files, Harness, Spawn, Started, copies, remove_tree,
+    Cloning, Commands, Disk, Files, Harness, Launch, Spawn, Started, copies, remove_tree,
 };
 use mensor_hand_host::{BoxFuture, Config, Dial, Ended, Error, Handle, WebSocket, boot};
 use mensor_protocol::Name;
@@ -54,25 +54,42 @@ pub struct Does {
     #[arg(long = "harness", value_name = "NAME=PATH")]
     harnesses: Vec<String>,
     /// The policy a harness's session runs under, as `NAME=JSON` or
-    /// `NAME=@FILE`: a JSON object, such as an allow list. The model never
-    /// sets its fields.
+    /// `NAME=@FILE`: a JSON object, such as an allow list. Its daemon is
+    /// started under it and keeps it, and a request can only narrow it.
     #[arg(long = "harness-policy", value_name = "NAME=JSON|@FILE")]
     harness_policies: Vec<String>,
     /// Where a harness keeps its session, as `NAME=DIR`, relative to
     /// `--dir`. `<dir>/.harness/NAME` unless set, and always for a clone.
     #[arg(long = "harness-dir", value_name = "NAME=DIR")]
     harness_dirs: Vec<String>,
-    /// Each harness's schema, read once for the hand and its clones.
+    /// Variables of this process a harness is given besides the few every
+    /// harness is, as `NAME=VAR[,VAR…]`. The hand's token and model keys
+    /// are never given.
+    #[arg(long = "harness-env", value_name = "NAME=VAR[,VAR…]")]
+    harness_envs: Vec<String>,
+    /// A harness whose sessions are shared, such as one screen, that the
+    /// hand may still be cloned with: each clone then drives the same
+    /// thing. Without it such a hand refuses to be cloned.
+    #[arg(long = "harness-share", value_name = "NAME")]
+    harness_shares: Vec<String>,
+    /// Whether this is a clone's, working in a copy.
     #[arg(skip)]
-    schemas: Arc<Mutex<BTreeMap<PathBuf, Value>>>,
+    clone: bool,
+    /// Each harness's schema, by program and policy, read once for the
+    /// hand and its clones.
+    #[arg(skip)]
+    schemas: Arc<Mutex<BTreeMap<(PathBuf, String), Value>>>,
 }
 
-/// One `--harness`, with its policy and session directory.
+/// One `--harness`, with its policy, session directory and variables, and
+/// whether it may be shared.
 struct HarnessFlag {
     name: String,
     program: PathBuf,
     policy: Option<Value>,
     dir: Option<PathBuf>,
+    passed: Vec<String>,
+    share: bool,
 }
 
 impl Does {
@@ -86,20 +103,11 @@ impl Does {
             harnesses: Vec::new(),
             harness_policies: Vec::new(),
             harness_dirs: Vec::new(),
+            harness_envs: Vec::new(),
+            harness_shares: Vec::new(),
+            clone: false,
             schemas: Arc::default(),
         }
-    }
-
-    /// The same, offering the harness at `program` as the capability
-    /// `name`, with `policy` if there is one, as `--harness` and
-    /// `--harness-policy` do.
-    #[must_use]
-    pub fn with_harness(mut self, name: &str, program: &Path, policy: Option<&Value>) -> Self {
-        self.harnesses.push(format!("{name}={}", program.display()));
-        if let Some(policy) = policy {
-            self.harness_policies.push(format!("{name}={policy}"));
-        }
-        self
     }
 
     /// The directory the hand works in, made absolute.
@@ -125,29 +133,65 @@ impl Does {
         })
     }
 
-    /// The capabilities asked for. `clone` starts each clone through
-    /// `spawn`.
-    pub fn capabilities(&self, spawn: &Arc<dyn Spawn>) -> Result<Capabilities, String> {
+    /// The capabilities asked for, and the harnesses among them, whose
+    /// sessions whoever runs the hand stops as it ends. `clone` starts each
+    /// clone through `spawn`, and refuses while a harness's sessions are
+    /// shared and not let be.
+    ///
+    /// # Errors
+    ///
+    /// Why the hand cannot start, as a clone's when a harness it would
+    /// share is not let be shared.
+    pub fn capabilities(
+        &self,
+        spawn: &Arc<dyn Spawn>,
+    ) -> Result<(Capabilities, Vec<Harness>), String> {
         let dir = self.dir()?;
+        let mut harnesses = Vec::new();
+        let mut shared = Vec::new();
+        for flag in self.harness_flags()? {
+            let session = match &flag.dir {
+                Some(session) => dir.join(session),
+                None => dir.join(".harness").join(&flag.name),
+            };
+            let launch = Launch::new(&flag.program, &session, &dir, &flag.passed)
+                .policy(flag.policy.clone())
+                .map_err(|error| format!("--harness-policy {}: {error}", flag.name))?;
+            let schema = self.schema(&flag, &launch)?;
+            let harness = Harness::new(&flag.name, launch, &schema)?;
+            if harness.shared() && !flag.share {
+                shared.push(flag.name.clone());
+            }
+            harnesses.push(harness);
+        }
+        let refusal = (!shared.is_empty()).then(|| {
+            format!(
+                "this hand cannot be cloned: the sessions of harness {} are shared, so a \
+                 clone would drive the same thing; --harness-share {} allows it",
+                shared.join(", "),
+                shared.join(" --harness-share ")
+            )
+        });
+        if self.clone
+            && let Some(refusal) = refusal
+        {
+            return Err(refusal);
+        }
         let mut capabilities = Capabilities::new();
         for capability in self.capabilities.iter().filter(|name| !name.is_empty()) {
             capabilities = match capability.as_str() {
                 "commands" => capabilities.with(Commands::new(&dir).hide(CREDENTIALS)),
                 "files" => capabilities.with(Files::new(Disk::new(&dir))),
-                "clone" => capabilities.with(Cloning::new(&dir, self.clones()?, Arc::clone(spawn))),
+                "clone" => capabilities.with(
+                    Cloning::new(&dir, self.clones()?, Arc::clone(spawn)).refusing(refusal.clone()),
+                ),
                 other => return Err(format!("this hand has no capability named {other}")),
             };
         }
-        for flag in self.harness_flags()? {
-            let session = match flag.dir {
-                Some(session) => dir.join(session),
-                None => dir.join(".harness").join(&flag.name),
-            };
-            let schema = self.schema(&flag.program)?;
-            let harness = Harness::new(&flag.name, &flag.program, &session, flag.policy, &schema)?;
-            capabilities = capabilities.with(harness.hide(CREDENTIALS));
+        for harness in &harnesses {
+            capabilities = capabilities.with(harness.clone());
         }
-        Ok(capabilities)
+        Ok((capabilities, harnesses))
     }
 
     /// The `--harness` flags, each with its policy and directory.
@@ -174,6 +218,8 @@ impl Does {
                 program,
                 policy: None,
                 dir: None,
+                passed: Vec::new(),
+                share: false,
             });
         }
         let find = |flag: &str, name: &str| {
@@ -194,10 +240,30 @@ impl Does {
                 .map_err(|error| format!("--harness-policy {name} is not JSON: {error}"))?;
             policies.push((find("harness-policy", &name)?, policy));
         }
+        let mut envs = Vec::new();
         let mut dirs = Vec::new();
         for value in &self.harness_dirs {
             let (name, dir) = split("harness-dir", value)?;
             dirs.push((find("harness-dir", &name)?, PathBuf::from(dir)));
+        }
+        for value in &self.harness_envs {
+            let (name, vars) = split("harness-env", value)?;
+            let at = find("harness-env", &name)?;
+            for var in vars.split(',') {
+                if var.is_empty() || var.contains('=') {
+                    return Err(format!("--harness-env {name}: {var:?} names no variable"));
+                }
+                if CREDENTIALS.contains(&var) {
+                    return Err(format!(
+                        "--harness-env {name}: {var} is the hand's own, and no harness is given it"
+                    ));
+                }
+                envs.push((at, var.to_owned()));
+            }
+        }
+        let mut shares = Vec::new();
+        for name in &self.harness_shares {
+            shares.push(find("harness-share", name)?);
         }
         for (at, policy) in policies {
             if flags[at].policy.replace(policy).is_some() {
@@ -212,18 +278,33 @@ impl Does {
                 return Err(format!("--harness-dir {} is given twice", flags[at].name));
             }
         }
+        for (at, var) in envs {
+            flags[at].passed.push(var);
+        }
+        for at in shares {
+            flags[at].share = true;
+        }
         Ok(flags)
     }
 
-    /// The schema of the harness at `program`, read the first time it is
-    /// asked for.
-    fn schema(&self, program: &Path) -> Result<Value, String> {
+    /// The schema `launch` reads of the harness `flag` names, read the
+    /// first time it is asked for under its policy.
+    fn schema(&self, flag: &HarnessFlag, launch: &Launch) -> Result<Value, String> {
+        let key = (
+            flag.program.clone(),
+            flag.policy
+                .as_ref()
+                .map(Value::to_string)
+                .unwrap_or_default(),
+        );
         let mut schemas = self.schemas.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(schema) = schemas.get(program) {
+        if let Some(schema) = schemas.get(&key) {
             return Ok(schema.clone());
         }
-        let schema = Harness::schema(program)?;
-        schemas.insert(program.to_owned(), schema.clone());
+        let schema = launch
+            .schema()
+            .map_err(|error| format!("harness {}: {error}", flag.name))?;
+        schemas.insert(key, schema.clone());
         Ok(schema)
     }
 
@@ -238,6 +319,9 @@ impl Does {
             harness_policies: self.harness_policies.clone(),
             // A clone's sessions are its own, in its copy.
             harness_dirs: Vec::new(),
+            harness_envs: self.harness_envs.clone(),
+            harness_shares: self.harness_shares.clone(),
+            clone: true,
             schemas: Arc::clone(&self.schemas),
         })
     }
@@ -320,8 +404,19 @@ impl Hands {
         self.run(mind, hand, does, None)?;
         for copy in found {
             tracing::info!(mind = %copy.mind, hand = %copy.hand, dir = %copy.dir.display(), "a clone starts again");
-            let of_clone = does.of_clone(copy.dir.clone())?;
-            self.run(copy.mind, copy.hand, &of_clone, Some(copy.dir))?;
+            // The hand runs whatever a copy cannot, such as one whose
+            // harness is no longer let be shared; the copy is kept.
+            let started = does.of_clone(copy.dir.clone()).and_then(|of_clone| {
+                self.run(
+                    copy.mind.clone(),
+                    copy.hand.clone(),
+                    &of_clone,
+                    Some(copy.dir),
+                )
+            });
+            if let Err(error) = started {
+                tracing::warn!(mind = %copy.mind, hand = %copy.hand, %error, "a clone could not start again");
+            }
         }
         Ok(())
     }
@@ -359,7 +454,7 @@ impl Hands {
         copy: Option<PathBuf>,
     ) -> Result<Handle, String> {
         let spawn: Arc<dyn Spawn> = Arc::new(self.clone());
-        let capabilities = does.capabilities(&spawn)?;
+        let (capabilities, sessions) = does.capabilities(&spawn)?;
         let core = Core::new(mind.clone(), hand.clone(), boot(), Limits::default());
         let config = Config::over(Arc::clone(&self.inner.dial), capabilities);
         let (handle, task) = mensor_hand_host::start(core, config);
@@ -380,6 +475,11 @@ impl Hands {
             match &ended {
                 Ok(how) => tracing::info!(%mind, %hand, ?how, "a hand ended"),
                 Err(error) => tracing::warn!(%mind, %hand, %error, "a hand ended"),
+            }
+            // Each harness's session ends, its daemon gone, before the copy
+            // that holds its socket can go, and before the process may exit.
+            for session in &sessions {
+                session.stop().await;
             }
             // A clone its mind let go is done with its copy. Any other keeps
             // it: a clone that gave up on its mind may have dialled the wrong
@@ -442,6 +542,8 @@ mod tests {
             let list = match *flag {
                 "harness" => &mut does.harnesses,
                 "harness-policy" => &mut does.harness_policies,
+                "harness-env" => &mut does.harness_envs,
+                "harness-share" => &mut does.harness_shares,
                 _ => &mut does.harness_dirs,
             };
             list.push((*value).to_owned());
@@ -467,13 +569,18 @@ mod tests {
             ("harness-policy", r#"a={"allow": []}"#),
             ("harness-policy", &format!("b=@{}", policy.display())),
             ("harness-dir", "b=/run/b"),
+            ("harness-env", "b=CHROMIUM_BIN,LD_LIBRARY_PATH"),
+            ("harness-share", "a"),
         ])
         .harness_flags()
         .unwrap();
         assert_eq!(flags[0].policy, Some(serde_json::json!({"allow": []})));
         assert_eq!(flags[0].dir, None);
+        assert!(flags[0].passed.is_empty() && flags[0].share);
         assert_eq!(flags[1].policy, Some(serde_json::json!({"deny": ["x"]})));
         assert_eq!(flags[1].dir, Some(PathBuf::from("/run/b")));
+        assert_eq!(flags[1].passed, ["CHROMIUM_BIN", "LD_LIBRARY_PATH"]);
+        assert!(!flags[1].share);
     }
 
     #[test]
@@ -495,6 +602,18 @@ mod tests {
             ])
             .contains("twice")
         );
+        assert!(refused(&[("harness-share", "a")]).contains("no --harness"));
+        assert!(refused(&[("harness-env", "a=X")]).contains("no --harness"));
+        let env = |vars: &str| {
+            refused(&[
+                ("harness", "a=/bin/sh"),
+                ("harness-env", &format!("a={vars}")),
+            ])
+        };
+        assert!(env("MENSOR_TOKEN").contains("the hand's own"));
+        assert!(env("PATH,OPENAI_API_KEY").contains("the hand's own"));
+        assert!(env("A=1").contains("names no variable"));
+        assert!(env("").contains("names no variable"));
     }
 
     #[test]
@@ -503,6 +622,91 @@ mod tests {
         let clone = original.of_clone(PathBuf::from("/tmp")).unwrap();
         assert_eq!(clone.harnesses, original.harnesses);
         assert!(clone.harness_dirs.is_empty());
+        assert!(clone.clone && !original.clone);
         assert!(Arc::ptr_eq(&clone.schemas, &original.schemas));
+    }
+
+    /// Starts nothing.
+    struct NoSpawn;
+
+    impl Spawn for NoSpawn {
+        fn spawn(
+            &self,
+            _: Name,
+            _: Name,
+            _: PathBuf,
+        ) -> mensor_hand_host::BoxFuture<'_, Result<Box<dyn Started>, String>> {
+            Box::pin(async { Err("no".to_owned()) })
+        }
+    }
+
+    /// A hand in a fresh directory with the harness `a`, whose schema
+    /// says `sessions`, and `flags` besides.
+    fn with_harness(sessions: &str, flags: &[(&str, &str)]) -> (tempfile::TempDir, Does) {
+        let root = tempfile::tempdir().unwrap();
+        let program = root.path().join("harness");
+        let schema = serde_json::json!({
+            "commands": [{"name": "look"}],
+            "sessions": sessions,
+        });
+        std::fs::write(&program, format!("#!/bin/sh\nprintf '%s' '{schema}'\n")).unwrap();
+        std::fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let work = root.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let mut does = Does::new(&work, None, &["clone"]);
+        does.harnesses.push(format!("a={}", program.display()));
+        for (flag, value) in flags {
+            if *flag == "harness-share" {
+                does.harness_shares.push((*value).to_owned());
+            }
+        }
+        (root, does)
+    }
+
+    async fn clone_reply(does: &Does) -> mensor_protocol::Reply {
+        let spawn: Arc<dyn Spawn> = Arc::new(NoSpawn);
+        let (capabilities, sessions) = does.capabilities(&spawn).unwrap();
+        assert_eq!(sessions.len(), 1);
+        let clone = capabilities.get("clone").unwrap();
+        let into = serde_json::json!({"into": [{"mind": "m.a", "hand": "a1"}]});
+        clone.call("clone", into).await
+    }
+
+    #[tokio::test]
+    async fn a_hand_whose_harness_shares_its_sessions_is_not_cloned() {
+        let (root, does) = with_harness("shared", &[]);
+        let mensor_protocol::Reply::Error(error) = clone_reply(&does).await else {
+            panic!("the hand was cloned");
+        };
+        assert!(error.contains("harness a are shared"), "{error}");
+        assert!(error.contains("--harness-share a"), "{error}");
+        // A copy left from before is not started with it.
+        let copy = root.path().join("copy");
+        std::fs::create_dir(&copy).unwrap();
+        let spawn: Arc<dyn Spawn> = Arc::new(NoSpawn);
+        let refused = does.of_clone(copy).unwrap().capabilities(&spawn);
+        assert!(refused.unwrap_err().contains("cannot be cloned"));
+    }
+
+    #[tokio::test]
+    async fn a_hand_whose_harness_may_share_or_is_independent_is_cloned() {
+        for (sessions, flags) in [
+            ("shared", &[("harness-share", "a")][..]),
+            ("independent", &[][..]),
+        ] {
+            let (_root, does) = with_harness(sessions, flags);
+            // It gets as far as starting the clone, which NoSpawn refuses.
+            let mensor_protocol::Reply::Error(error) = clone_reply(&does).await else {
+                panic!("NoSpawn started a clone");
+            };
+            assert!(
+                error.contains("could not be started"),
+                "{sessions}: {error}"
+            );
+        }
     }
 }

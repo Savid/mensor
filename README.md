@@ -86,11 +86,20 @@ curl -sN $api/m/events
   commands, and each becomes an operation of the capability `NAME` with
   the command's input schema. A call runs `PATH --dir D --json request
   '<input>'`, whose daemon keeps the environment between calls, and its
-  reply comes back with its images. `--harness-policy NAME=JSON|@FILE`
-  sets what the harness may do, such as an allow list: its fields are
-  kept from the model, and the policy's values sent instead. The session
-  lives in `--harness-dir NAME=DIR`, `<dir>/.harness/NAME` by default,
-  and is stopped when the hand ends.
+  reply comes back with its images. Every run of it is in `--dir`, with
+  `PATH`, `HOME`, the locale and a few more of the hand's variables
+  (Android's own on Android), and those `--harness-env NAME=VAR` names.
+- `--harness-policy NAME=JSON|@FILE` sets what the harness may do, such as
+  an allow list. It is passed as `--policy` every time: the daemon starts
+  under it and keeps it, and a request may only narrow it. A harness that
+  declares no policy is refused one.
+- The session lives in `--harness-dir NAME=DIR`, `<dir>/.harness/NAME` by
+  default. As the hand ends it is stopped, and its daemon killed if it has
+  not gone within seconds, before a clone's copy is removed.
+- A harness's `schema` says whether two sessions act on the same thing,
+  such as one screen: `"sessions": "shared"`, which a harness that does not
+  say is taken to be. A hand with a shared harness refuses `clone` unless
+  `--harness-share NAME` lets it.
 
   ```bash
   mensor hand --mind m --hand phone --capabilities '' \
@@ -156,6 +165,8 @@ released every hand: release a dead one with `POST /v1/minds/{m}/release`.
 | `--harness` | none | `NAME=PATH`: a [harness](#hands) to offer as the capability `NAME`. Repeat it for more. |
 | `--harness-policy` | none | `NAME=JSON` or `NAME=@FILE`: the policy that harness runs under. |
 | `--harness-dir` | `<dir>/.harness/NAME` | `NAME=DIR`: where its session lives, relative to `--dir`. A clone's is always in its copy. |
+| `--harness-env` | none | `NAME=VAR[,VAR…]`: more of the hand's variables that harness is given. Never its token or model keys. |
+| `--harness-share` | none | `NAME`: a harness whose sessions are shared that the hand may still be cloned with. |
 
 | Variable | Default | |
 | --- | --- | --- |

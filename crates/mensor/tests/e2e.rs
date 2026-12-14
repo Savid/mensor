@@ -3351,20 +3351,21 @@ async fn a_request_refused_for_its_image_after_a_trim_is_asked_again_without_it(
 }
 
 /// A harness in a shell script. `schema` lists one command, `tap`, whose
-/// `allow` is the harness's policy. A request is answered with what it
-/// sent, the hand's token as the harness sees it, and one pixel. Each
-/// command line it ran with is kept in `calls` beside it.
+/// `allow` is also the harness's policy. A request is answered with what
+/// it sent and one pixel. Each time it runs, the directory it runs in, the
+/// hand's token as it sees it and its command line are kept in `calls`
+/// beside it.
 const FAKE_HARNESS: &str = r#"#!/bin/sh
 here=$(dirname "$0")
-printf '%s\n' "$*" >> "$here/calls"
+printf '%s|%s|%s\n' "$PWD" "${MENSOR_TOKEN-}" "$*" >> "$here/calls"
 for last; do :; done
-case "$*" in
+case "$last" in
   schema)
     printf '{"commands":[{"name":"tap","description":"Tap.","input":{"type":"object","additionalProperties":false,"properties":{"x":{"type":"integer"},"allow":{"type":"array"}},"required":["x"]}}],"policy":{"type":"object","properties":{"allow":{"type":"array"}}}}\n'
     exit 0 ;;
-  *" stop") exit 0 ;;
+  stop) exit 0 ;;
 esac
-printf '{"code":2,"view":"it changed","facts":{"request":%s,"token":"%s"},"stopped":{"reason":"changed"},"trace":[],"media":[{"mediaType":"image/png","width":1,"height":1,"data":"%s"}]}\n' "$last" "$MENSOR_TOKEN" "$PIXEL"
+printf '{"code":2,"view":"it changed","facts":{"request":%s},"stopped":{"reason":"changed"},"trace":[],"media":[{"mediaType":"image/png","width":1,"height":1,"data":"%s"}]}\n' "$last" "$PIXEL"
 exit 2
 "#;
 
@@ -3405,6 +3406,8 @@ async fn a_harness_the_hand_offers_runs_under_its_policy_and_stops_with_it() {
             &format!("phone={}", program.display()),
             "--harness-policy",
             &format!("phone=@{}", policy.display()),
+            "--harness-env",
+            "phone=PIXEL",
         ],
         &[("MENSOR_TOKEN", "fake-host-token"), ("PIXEL", PIXEL)],
     );
@@ -3412,11 +3415,12 @@ async fn a_harness_the_hand_offers_runs_under_its_policy_and_stops_with_it() {
     server.prompt("m", "tap it").await;
     server.settled("m").await;
 
-    // The model is offered the command, without the policy's field.
+    // The model is offered the command as the harness gives it: a policy
+    // field is the model's to narrow, and the harness refuses wider.
     let tools = &server.model.requests()[0].tools;
     let tap = tools.iter().find(|tool| tool.name == "tap").unwrap();
     assert_eq!(tap.input["properties"]["x"], json!({"type": "integer"}));
-    assert!(tap.input["properties"].get("allow").is_none(), "{tap:?}");
+    assert!(tap.input["properties"].get("allow").is_some(), "{tap:?}");
     assert!(!tools.iter().any(|tool| tool.name == "bash"));
 
     let history = server.history("m");
@@ -3426,28 +3430,33 @@ async fn a_harness_the_hand_offers_runs_under_its_policy_and_stops_with_it() {
     assert_eq!(output["stopped"]["reason"], "changed");
     assert_eq!(
         output["facts"]["request"],
-        json!({"cmd": "tap", "x": 3, "allow": ["com.android.settings"]})
-    );
-    assert_eq!(
-        output["facts"]["token"], "",
-        "the harness saw the hand's token"
+        json!({"cmd": "tap", "x": 3, "allow": ["*"]})
     );
     assert_eq!(media.len(), 1);
 
-    let session = dir.canonicalize().unwrap().join(".harness").join("phone");
-    let calls = || std::fs::read_to_string(root.path().join("calls")).unwrap_or_default();
-    assert!(
-        calls().contains(&format!(
-            "--dir {} --json --policy {{\"allow\":[\"com.android.settings\"]}} request ",
-            session.display()
-        )),
-        "{}",
-        calls()
-    );
+    // The hand stops the session before it exits.
     assert!(hand.terminate().success());
-    let stop = format!("--dir {} stop", session.display());
-    eventually("the harness's session is stopped", || async {
-        calls().lines().any(|line| line == stop)
-    })
-    .await;
+    let work = dir.canonicalize().unwrap();
+    let head = format!(
+        "--dir {} --json --policy {{\"allow\":[\"com.android.settings\"]}} ",
+        work.join(".harness").join("phone").display()
+    );
+    let calls = std::fs::read_to_string(root.path().join("calls")).unwrap();
+    let calls: Vec<Vec<&str>> = calls
+        .lines()
+        .map(|line| line.splitn(3, '|').collect())
+        .collect();
+    let lines: Vec<&str> = calls.iter().map(|call| call[2]).collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines[0], format!("{head}schema"));
+    assert!(
+        lines[1].starts_with(&format!("{head}request ")),
+        "{lines:?}"
+    );
+    assert_eq!(lines[2], format!("{head}stop"));
+    // Each in the hand's directory, and none with the hand's token.
+    for call in &calls {
+        assert_eq!(std::path::Path::new(call[0]), work, "{call:?}");
+        assert_eq!(call[1], "", "{call:?} saw the hand's token");
+    }
 }

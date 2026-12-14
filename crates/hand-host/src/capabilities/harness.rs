@@ -2,25 +2,35 @@
 //! in harness-kit's `HARNESS.md`. Its commands become the capability's
 //! operations, and each call runs its client once.
 
-use std::collections::BTreeSet;
-use std::io::Read;
+use std::ffi::OsString;
+use std::fs::File;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mensor_hand::{CallFuture, Capability};
 use mensor_protocol::{CapabilityDecl, Media, OperationDecl, Reply};
+use nix::sys::signal::{Signal, killpg};
+use nix::unistd::Pid;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::time::timeout;
 
-/// How long a harness may take to print its schema.
+/// How long a harness may take to print its schema and exit.
 const SCHEMA_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long `stop` may take to reach the daemon and exit.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a daemon told to stop, or killed, may take to let its lock go.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+
 /// The most bytes read of a harness's schema.
-const MAX_SCHEMA: u64 = 4 * 1024 * 1024;
+const MAX_SCHEMA: usize = 4 * 1024 * 1024;
 
 /// The most bytes of a request passed as one argument: Linux refuses an
 /// argument past 128 KiB.
@@ -39,6 +49,198 @@ const CHANGED: i32 = 2;
 const ENDED: i32 = 3;
 const REFUSED: i32 = 64;
 
+/// The variables a harness is given from the hand's environment. It gets
+/// no other, so no credential reaches it unless the hand passes it by name.
+const PASSED: [&str; 22] = [
+    // To find the programs it drives, and where it may keep files.
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    // Who it runs as, for the programs that ask.
+    "USER",
+    "LOGNAME",
+    // How text and time are read and shown, and the terminal's kind.
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TERM",
+    // Where a login session keeps its sockets, which a browser looks for.
+    "XDG_RUNTIME_DIR",
+    // What Android's init gives every process (`init.environ.rc`). Its
+    // runtime, which `uiautomator` and `am` start, fails without some:
+    // `EXTERNAL_STORAGE` and the class paths among them.
+    "ANDROID_ROOT",
+    "ANDROID_DATA",
+    "ANDROID_ART_ROOT",
+    "ANDROID_I18N_ROOT",
+    "ANDROID_TZDATA_ROOT",
+    "ANDROID_STORAGE",
+    "ANDROID_ASSETS",
+    "EXTERNAL_STORAGE",
+    "BOOTCLASSPATH",
+    "DEX2OATBOOTCLASSPATH",
+    "SYSTEMSERVERCLASSPATH",
+    "STANDALONE_SYSTEMSERVER_JARS",
+];
+
+/// Whether the variable `name` is given to a harness: one of [`PASSED`],
+/// a locale's `LC_*`, or one of `passed`, those the hand names.
+fn passes(name: &OsString, passed: &[String]) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    PASSED.contains(&name) || name.starts_with("LC_") || passed.iter().any(|passed| passed == name)
+}
+
+/// How a harness is run: every time, for `schema`, each request and
+/// `stop`, the same way.
+///
+/// The program runs in the hand's workspace, with `--dir` its session,
+/// `--json`, and `--policy` when the hand has one. Its environment holds
+/// `PATH`, `HOME`, the locale and a few more, Android's own among them,
+/// and those the hand passes by name, and nothing else.
+#[derive(Clone, Debug)]
+pub struct Launch {
+    program: PathBuf,
+    session: PathBuf,
+    workspace: PathBuf,
+    policy: Option<Map<String, Value>>,
+    env: Vec<(OsString, OsString)>,
+    /// How long `schema` may take.
+    schema_timeout: Duration,
+}
+
+impl Launch {
+    /// The harness `program`, whose session lives in `session`, run in
+    /// `workspace`, given these `passed` variables of this process's
+    /// environment besides the few every harness is given.
+    #[must_use]
+    pub fn new(program: &Path, session: &Path, workspace: &Path, passed: &[String]) -> Self {
+        Self::with_env(program, session, workspace, passed, std::env::vars_os())
+    }
+
+    /// The same, with its variables taken from `env`.
+    fn with_env(
+        program: &Path,
+        session: &Path,
+        workspace: &Path,
+        passed: &[String],
+        env: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Self {
+        Self {
+            program: program.to_owned(),
+            session: session.to_owned(),
+            workspace: workspace.to_owned(),
+            policy: None,
+            schema_timeout: SCHEMA_TIMEOUT,
+            env: env
+                .into_iter()
+                .filter(|(name, _)| passes(name, passed))
+                .collect(),
+        }
+    }
+
+    /// The same, under the hand's `policy`, a JSON object, given to the
+    /// harness with `--policy` every time it runs.
+    ///
+    /// # Errors
+    ///
+    /// When the policy is not an object.
+    pub fn policy(mut self, policy: Option<Value>) -> Result<Self, String> {
+        self.policy = match policy {
+            None => None,
+            Some(Value::Object(policy)) => Some(policy),
+            Some(_) => return Err("the policy is not a JSON object".into()),
+        };
+        Ok(self)
+    }
+
+    /// The program, ready for its command, killed if its handle is
+    /// dropped.
+    fn command(&self) -> Command {
+        let mut command = Command::from(self.std_command());
+        command.kill_on_drop(true);
+        command
+    }
+
+    /// The program, ready for its command.
+    fn std_command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(&self.program);
+        command
+            .env_clear()
+            .envs(self.env.iter().map(|(name, value)| (name, value)))
+            .current_dir(&self.workspace)
+            .arg("--dir")
+            .arg(&self.session)
+            .arg("--json");
+        if let Some(policy) = &self.policy {
+            command
+                .arg("--policy")
+                .arg(Value::Object(policy.clone()).to_string());
+        }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
+    /// What `PROGRAM schema` prints. It blocks for at most ten seconds,
+    /// its exit included: a harness still running then is killed.
+    ///
+    /// # Errors
+    ///
+    /// Why it gave none: it did not start, failed, took too long, or
+    /// printed no JSON.
+    pub fn schema(&self) -> Result<Value, String> {
+        let mut command = self.command();
+        command.arg("schema").stdout(Stdio::piped());
+        let within = self.schema_timeout;
+        let read = async move {
+            let mut child = command
+                .spawn()
+                .map_err(|error| format!("it could not start: {error}"))?;
+            let stdout = child.stdout.take().ok_or("its output could not be read")?;
+            // Dropping the child on the deadline kills it.
+            let ran = timeout(within, async move {
+                let read = bounded(stdout, MAX_SCHEMA).await;
+                (read, child.wait().await)
+            })
+            .await;
+            let Ok(((bytes, cut), status)) = ran else {
+                return Err(format!(
+                    "it did not print its schema and exit within {} s",
+                    within.as_secs()
+                ));
+            };
+            let status = status.map_err(|error| format!("it could not be waited on: {error}"))?;
+            if !status.success() {
+                return Err(format!("its schema command failed: {status}"));
+            }
+            if cut {
+                return Err(format!("its schema is more than {MAX_SCHEMA} bytes"));
+            }
+            serde_json::from_slice(&bytes)
+                .map_err(|error| format!("its schema is not JSON: {error}"))
+        };
+        // The hand reads schemas as it starts, which may be inside a runtime
+        // that cannot be blocked on: this one is the read's own.
+        let schema = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| format!("its schema could not be read: {error}"))?
+                        .block_on(read)
+                })
+                .join()
+                .unwrap_or_else(|_| Err("its schema could not be read".into()))
+        });
+        schema.map_err(|error| format!("{}: {error}", self.program.display()))
+    }
+}
+
 /// A harness, as a capability named for it.
 ///
 /// It is read once, as the hand starts: `PROGRAM schema` lists its
@@ -48,15 +250,14 @@ const REFUSED: i32 = 64;
 /// starting it if none answers, and the reply comes back as the result:
 /// its `media` as the result's images, the rest as its output.
 ///
-/// The policy is the hand's, never the model's. The fields it names, and
-/// those the harness's own `policy` schema names, are left out of every
-/// operation's input; a call that sends one has it removed, and the
-/// policy's value put in its place where the command takes that field.
-/// The policy goes to the daemon with `--policy` when the harness's schema
-/// says it takes one.
+/// The policy is the hand's: the daemon is started under it and keeps it,
+/// and a request can only narrow it, which harness-kit enforces. A field
+/// the model sends is passed on as it is, but for `cmd` and `policy`,
+/// which are the contract's.
 ///
-/// When the last copy of this capability is dropped, which is when its
-/// hand ends, it runs `PROGRAM --dir DIR stop`, and does not wait for it.
+/// [`Harness::stop`] ends the session and waits until its daemon has
+/// gone. Whoever runs the hand calls it as the hand ends, before its
+/// directory is removed; dropping the last copy unstopped only asks.
 #[derive(Clone, Debug)]
 pub struct Harness {
     inner: Arc<Inner>,
@@ -68,190 +269,147 @@ pub struct Harness {
 #[derive(Debug)]
 struct Inner {
     name: String,
-    program: PathBuf,
-    dir: PathBuf,
-    policy: Option<Map<String, Value>>,
-    /// Whether the harness takes `--policy`.
-    takes_policy: bool,
-    /// The fields the model may never set.
-    withheld: BTreeSet<String>,
+    launch: Launch,
     operations: Vec<OperationDecl>,
-    /// Each command's input fields, by operation, in the order of
-    /// `operations`.
-    fields: Vec<BTreeSet<String>>,
-    hidden: Vec<String>,
+    /// Whether two of its sessions act on the same thing.
+    shared: bool,
+    /// Whether its session was stopped.
+    stopped: AtomicBool,
 }
 
 impl Harness {
-    /// Reads the harness `program` by running its `schema`, for a
-    /// capability named `name` whose session lives in `dir`, with the
-    /// hand's `policy`. It blocks while the harness prints its schema.
+    /// Reads the harness `launch` runs, by running its `schema`, as a
+    /// capability named `name`. It blocks while the harness prints its
+    /// schema.
     ///
     /// # Errors
     ///
-    /// Why the harness cannot be used, as [`Harness::schema`] and
+    /// Why the harness cannot be used, as [`Launch::schema`] and
     /// [`Harness::new`] say.
-    pub fn load(
-        name: &str,
-        program: &Path,
-        dir: &Path,
-        policy: Option<Value>,
-    ) -> Result<Self, String> {
-        Self::new(name, program, dir, policy, &Self::schema(program)?)
+    pub fn load(name: &str, launch: Launch) -> Result<Self, String> {
+        let schema = launch.schema()?;
+        Self::new(name, launch, &schema)
     }
 
-    /// What `program schema` prints. It blocks for at most ten seconds.
+    /// The harness `launch` runs, which printed `schema`, as a capability
+    /// named `name`.
     ///
     /// # Errors
     ///
-    /// Why it gave none: it did not start, failed, took too long, or
-    /// printed no JSON.
-    pub fn schema(program: &Path) -> Result<Value, String> {
-        schema(program).map_err(|error| format!("{}: {error}", program.display()))
-    }
-
-    /// The harness `program`, which printed `schema`, as a capability
-    /// named `name` whose session lives in `dir`, with the hand's `policy`.
-    ///
-    /// # Errors
-    ///
-    /// Why it cannot be used: its schema is not the contract's, the policy
-    /// is not an object, or `dir` is too long a path for its socket.
-    pub fn new(
-        name: &str,
-        program: &Path,
-        dir: &Path,
-        policy: Option<Value>,
-        schema: &Value,
-    ) -> Result<Self, String> {
-        let policy = match policy {
-            None => None,
-            Some(Value::Object(policy)) => Some(policy),
-            Some(_) => return Err(format!("the policy of harness {name} is not a JSON object")),
-        };
+    /// Why it cannot be used: its schema is not the contract's, it declares
+    /// no policy for the policy it is given, or its session is too long a
+    /// path for its socket.
+    pub fn new(name: &str, mut launch: Launch, schema: &Value) -> Result<Self, String> {
+        let program = launch.program.display().to_string();
+        let fail = |error: String| format!("harness {name} ({program}): {error}");
         // A socket's path has at most 107 bytes on Linux.
-        let socket = dir.join("sock");
-        if socket.as_os_str().len() > 100 {
-            return Err(format!(
-                "harness {name}'s session directory {} is too long a path for a socket",
-                dir.display()
-            ));
+        if launch.session.join("sock").as_os_str().len() > 100 {
+            return Err(fail(format!(
+                "its session directory {} is too long a path for a socket",
+                launch.session.display()
+            )));
         }
-        Self::from_schema(name, program, dir, policy, schema)
-            .map_err(|error| format!("harness {name} ({}): {error}", program.display()))
-    }
-
-    fn from_schema(
-        name: &str,
-        program: &Path,
-        dir: &Path,
-        policy: Option<Map<String, Value>>,
-        schema: &Value,
-    ) -> Result<Self, String> {
-        let policy_schema = schema.get("policy");
-        let takes_policy = policy_schema.is_some_and(Value::is_object);
-        let mut withheld: BTreeSet<String> = policy_schema
-            .and_then(|policy| policy.get("properties"))
-            .and_then(Value::as_object)
-            .map(|properties| properties.keys().cloned().collect())
-            .unwrap_or_default();
-        if let Some(policy) = &policy {
-            withheld.extend(policy.keys().cloned());
+        let takes_policy = schema.get("policy").is_some_and(Value::is_object);
+        match (&launch.policy, takes_policy) {
+            (Some(_), false) => {
+                return Err(fail(
+                    "it declares no policy, so the one given for it would not be kept".into(),
+                ));
+            }
+            // An empty policy, not none: a daemon another run left under
+            // another policy is then refused, never used.
+            (None, true) => launch.policy = Some(Map::new()),
+            _ => {}
         }
         let commands = schema
             .get("commands")
             .and_then(Value::as_array)
-            .ok_or("its schema lists no commands")?;
-        let mut operations = Vec::new();
-        let mut fields = Vec::new();
+            .ok_or_else(|| fail("its schema lists no commands".into()))?;
+        let mut operations: Vec<OperationDecl> = Vec::new();
         for command in commands {
-            let (operation, its_fields) = operation(command, &withheld)?;
-            if operations
-                .iter()
-                .any(|known: &OperationDecl| known.name == operation.name)
-            {
-                return Err(format!("it lists the command {} twice", operation.name));
+            let operation = operation(command).map_err(fail)?;
+            if operations.iter().any(|known| known.name == operation.name) {
+                return Err(fail(format!(
+                    "it lists the command {} twice",
+                    operation.name
+                )));
             }
             operations.push(operation);
-            fields.push(its_fields);
         }
         if operations.is_empty() {
-            return Err("its schema lists no commands".into());
+            return Err(fail("its schema lists no commands".into()));
         }
+        // What it does not say is independent is shared.
+        let shared = schema.get("sessions").and_then(Value::as_str) != Some("independent");
         Ok(Self {
             inner: Arc::new(Inner {
                 name: name.to_owned(),
-                program: program.to_owned(),
-                dir: dir.to_owned(),
-                policy,
-                takes_policy,
-                withheld,
+                launch,
                 operations,
-                fields,
-                hidden: Vec::new(),
+                shared,
+                stopped: AtomicBool::new(false),
             }),
             timeout: Duration::from_mins(11),
         })
     }
 
-    /// Keeps these environment variables out of the harness, and so out of
-    /// the daemon it starts and the environment it drives.
+    /// The capability's name.
     #[must_use]
-    pub fn hide(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.hidden.extend(names.into_iter().map(Into::into));
-        }
-        self
+    pub fn name(&self) -> &str {
+        &self.inner.name
     }
 
-    /// The request a call sends: the model's input with the policy's
-    /// fields taken out, and the policy's values put in where the command
-    /// takes them.
-    fn request(&self, index: usize, input: Value) -> Result<Value, String> {
-        let inner = &self.inner;
-        let operation = &inner.operations[index];
-        let mut request = match input {
-            Value::Object(input) => input,
-            Value::Null => Map::new(),
-            _ => return Err(format!("{}'s input is not an object", operation.name)),
-        };
-        request.retain(|field, _| !inner.withheld.contains(field) && field != "cmd");
-        if let Some(policy) = &inner.policy {
-            for (field, value) in policy {
-                if inner.fields[index].contains(field) {
-                    request.insert(field.clone(), value.clone());
+    /// Whether two sessions of the harness act on the same thing, such as
+    /// one screen, as its schema's `sessions` says. A harness that does
+    /// not say is taken to share.
+    #[must_use]
+    pub fn shared(&self) -> bool {
+        self.inner.shared
+    }
+
+    /// Ends the session, once, and waits until its daemon has gone.
+    ///
+    /// It runs `PROGRAM stop` for at most five seconds, then waits for the
+    /// daemon to let go of its lock. A daemon that still holds it two
+    /// seconds on, such as one busy with an action whose call was
+    /// cancelled, is killed with its process group. It returns within
+    /// about ten seconds, whatever the harness does.
+    pub async fn stop(&self) {
+        if self.inner.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let name = &self.inner.name;
+        let mut command = self.inner.launch.command();
+        command.arg("stop");
+        match command.spawn() {
+            // Dropping the child on the deadline kills it.
+            Ok(mut child) => {
+                if timeout(STOP_TIMEOUT, child.wait()).await.is_err() {
+                    tracing::warn!(harness = %name, "the harness did not stop its session in time");
                 }
             }
+            Err(error) => {
+                tracing::warn!(harness = %name, %error, "the harness's session could not be stopped");
+            }
         }
-        request.insert("cmd".into(), Value::String(operation.name.clone()));
-        Ok(Value::Object(request))
+        let lock = self.inner.launch.session.join("sock.lock");
+        if released(&lock, EXIT_GRACE).await {
+            return;
+        }
+        let Some(daemon) = holder(&lock) else {
+            tracing::warn!(harness = %name, "the harness's daemon did not exit and was not found");
+            return;
+        };
+        tracing::warn!(harness = %name, %daemon, "the harness's daemon did not exit, and is killed");
+        let _ = killpg(Pid::from_raw(daemon), Signal::SIGKILL);
+        if !released(&lock, EXIT_GRACE).await {
+            tracing::warn!(harness = %name, %daemon, "the harness's daemon still holds its session");
+        }
     }
 
-    fn client(&self) -> Command {
-        let inner = &self.inner;
-        let mut command = Command::new(&inner.program);
-        command.arg("--dir").arg(&inner.dir).arg("--json");
-        if inner.takes_policy
-            && let Some(policy) = &inner.policy
-        {
-            command
-                .arg("--policy")
-                .arg(Value::Object(policy.clone()).to_string());
-        }
-        for name in &inner.hidden {
-            command.env_remove(name);
-        }
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        command
-    }
-
-    async fn run(&self, index: usize, input: Value) -> Reply {
-        let request = match self.request(index, input) {
-            Ok(request) => request.to_string(),
+    async fn run(&self, operation: &str, input: Value) -> Reply {
+        let request = match request(operation, input) {
+            Ok(request) => request,
             Err(error) => return Reply::Error(error),
         };
         if request.len() > MAX_REQUEST {
@@ -259,8 +417,12 @@ impl Harness {
                 "the request is more than {MAX_REQUEST} bytes of JSON"
             ));
         }
-        let mut command = self.client();
-        command.arg("request").arg(request);
+        let mut command = self.inner.launch.command();
+        command
+            .arg("request")
+            .arg(request)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => return Reply::Error(format!("the harness could not start: {error}")),
@@ -298,6 +460,61 @@ impl Harness {
         let reply = serde_json::from_slice::<Value>(&stdout).ok();
         answer(status.code(), reply, &stderr)
     }
+}
+
+/// The request line a call sends for `operation`: the model's input, with
+/// `cmd` the operation and no `policy`, which is the hand's.
+fn request(operation: &str, input: Value) -> Result<String, String> {
+    let mut request = match input {
+        Value::Object(input) => input,
+        Value::Null => Map::new(),
+        _ => return Err(format!("{operation}'s input is not an object")),
+    };
+    request.remove("policy");
+    request.insert("cmd".into(), Value::String(operation.to_owned()));
+    Ok(Value::Object(request).to_string())
+}
+
+/// Waits up to `within` for nobody to hold the lock at `path`, which a
+/// daemon holds while it serves. True once nobody does, or there is none.
+///
+/// The wait blocks a thread of its own on the lock, so it is woken when
+/// the daemon exits; a thread left waiting past `within` ends when the
+/// daemon does.
+async fn released(path: &Path, within: Duration) -> bool {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
+    };
+    let (sent, got) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = sent.send(file.lock().is_ok());
+    });
+    matches!(timeout(within, got).await, Ok(Ok(true)))
+}
+
+/// The process that holds the lock at `path`, as `/proc/locks` lists it.
+fn holder(path: &Path) -> Option<i32> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let dev = metadata.dev();
+    let (major, minor) = (
+        ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff),
+        (dev & 0xff) | ((dev >> 12) & !0xff),
+    );
+    let locks = std::fs::read_to_string("/proc/locks").ok()?;
+    locks.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // `N: FLOCK ADVISORY WRITE PID MAJ:MIN:INODE START END`; a waiter's
+        // line has `->` after `N:`.
+        let [_, "FLOCK", _, _, pid, file, ..] = fields.as_slice() else {
+            return None;
+        };
+        let mut parts = file.split(':');
+        let held = u64::from_str_radix(parts.next()?, 16).ok() == Some(major)
+            && u64::from_str_radix(parts.next()?, 16).ok() == Some(minor)
+            && parts.next()?.parse::<u64>().ok() == Some(metadata.ino());
+        held.then(|| pid.parse().ok()).flatten()
+    })
 }
 
 /// The result a reply gives, after the code its client exited with.
@@ -346,12 +563,8 @@ fn answer(code: Option<i32>, reply: Option<Value>, stderr: &str) -> Reply {
     }
 }
 
-/// The operation a command of the harness's schema becomes, and its input
-/// fields, with the `withheld` ones left out of its schema.
-fn operation(
-    command: &Value,
-    withheld: &BTreeSet<String>,
-) -> Result<(OperationDecl, BTreeSet<String>), String> {
+/// The operation a command of the harness's schema becomes.
+fn operation(command: &Value) -> Result<OperationDecl, String> {
     let name = command
         .get("name")
         .and_then(Value::as_str)
@@ -369,84 +582,25 @@ fn operation(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let mut input = command
+    let input = command
         .get("input")
         .cloned()
         .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
     if !input.is_object() {
         return Err(format!("the command {name}'s input is not a schema"));
     }
-    let fields: BTreeSet<String> = input
-        .get("properties")
-        .and_then(Value::as_object)
-        .map(|properties| properties.keys().cloned().collect())
-        .unwrap_or_default();
     // The mind gives every tool a `hand` of its own, and refuses a hand
     // with an operation that takes one.
-    if fields.contains("hand") && !withheld.contains("hand") {
+    if input.pointer("/properties/hand").is_some() {
         return Err(format!(
             "the command {name} takes a field named hand, which the mind uses"
         ));
     }
-    if let Some(properties) = input.get_mut("properties").and_then(Value::as_object_mut) {
-        properties.retain(|field, _| !withheld.contains(field));
-    }
-    if let Some(required) = input.get_mut("required").and_then(Value::as_array_mut) {
-        required.retain(|field| field.as_str().is_none_or(|field| !withheld.contains(field)));
-    }
-    let operation = OperationDecl {
+    Ok(OperationDecl {
         name: name.to_owned(),
         description,
         input,
-    };
-    Ok((operation, fields))
-}
-
-/// The harness's schema: what `PROGRAM schema` prints.
-fn schema(program: &Path) -> Result<Value, String> {
-    let mut child = std::process::Command::new(program)
-        .arg("schema")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("it could not start: {error}"))?;
-    let mut stdout = child.stdout.take().ok_or("its output could not be read")?;
-    let (sent, read) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = (&mut stdout)
-            .take(MAX_SCHEMA + 1)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes);
-        let _ = sent.send(result);
-    });
-    let bytes = match read.recv_timeout(SCHEMA_TIMEOUT) {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(error)) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("its schema could not be read: {error}"));
-        }
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!(
-                "it printed no schema within {} s",
-                SCHEMA_TIMEOUT.as_secs()
-            ));
-        }
-    };
-    let status = child
-        .wait()
-        .map_err(|error| format!("it could not be waited on: {error}"))?;
-    if !status.success() {
-        return Err(format!("its schema command failed: {status}"));
-    }
-    if bytes.len() as u64 > MAX_SCHEMA {
-        return Err(format!("its schema is more than {MAX_SCHEMA} bytes"));
-    }
-    serde_json::from_slice(&bytes).map_err(|error| format!("its schema is not JSON: {error}"))
+    })
 }
 
 /// Reads `pipe` to its end, keeping at most `max` bytes, and says whether
@@ -475,38 +629,34 @@ impl Capability for Harness {
     }
 
     fn call(&self, operation: &str, input: Value) -> CallFuture<'_> {
-        let index = self
+        let known = self
             .inner
             .operations
             .iter()
-            .position(|known| known.name == operation);
+            .any(|known| known.name == operation);
         let operation = operation.to_owned();
         Box::pin(async move {
-            match index {
-                Some(index) => self.run(index, input).await,
-                None => Reply::Error(format!(
+            if known {
+                self.run(&operation, input).await
+            } else {
+                Reply::Error(format!(
                     "{} has no operation named {operation}",
                     self.inner.name
-                )),
+                ))
             }
         })
     }
 }
 
 impl Drop for Inner {
-    /// Ends the session, without waiting: the client carries on if this
-    /// process exits first.
+    /// Asks a session nobody stopped to end, without waiting: the client
+    /// carries on if this process exits first.
     fn drop(&mut self) {
-        let mut stop = std::process::Command::new(&self.program);
-        stop.arg("--dir")
-            .arg(&self.dir)
-            .arg("stop")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        for name in &self.hidden {
-            stop.env_remove(name);
+        if *self.stopped.get_mut() {
+            return;
         }
+        let mut stop = self.launch.std_command();
+        stop.arg("stop");
         match stop.spawn() {
             Ok(mut child) => {
                 std::thread::spawn(move || child.wait());
@@ -524,18 +674,30 @@ mod tests {
 
     use super::*;
 
-    /// A harness in a shell script. It answers `schema` with two commands,
-    /// and `request` by printing back what it was given, and records each
-    /// command line it ran with.
+    /// A harness in a shell script. It answers `schema` from `schema.json`
+    /// beside it, and `request` by printing back what it was given. Each
+    /// time it runs it records, in `calls` beside it, the directory it ran
+    /// in, the `SECRET` it was given and its command line. `hold` starts a
+    /// stand-in daemon that holds the session's lock; `stop` ends it unless
+    /// `stubborn` is beside it.
     const FAKE: &str = r#"#!/bin/sh
 here=$(dirname "$0")
-printf '%s\n' "$*" >> "$here/calls"
+printf '%s|%s|%s\n' "$PWD" "${SECRET-}" "$*" >> "$here/calls"
+dir=$2
 for last; do :; done
-case "$*" in
-  schema) cat "$here/schema.json"; exit 0 ;;
-  *" stop") exit 0 ;;
-esac
 case "$last" in
+  schema)
+    cat "$here/schema.json"
+    [ -e "$here/linger" ] && exec sleep 30
+    exit 0 ;;
+  stop)
+    [ -e "$here/stubborn" ] || { [ -e "$dir/pid" ] && kill -- "-$(cat "$dir/pid")"; }
+    exit 0 ;;
+  *'"cmd":"hold"'*)
+    setsid sh -c 'echo $$ > "$1/pid"; exec flock "$1/sock.lock" sleep 300' _ "$dir" </dev/null >/dev/null 2>&1 &
+    while [ ! -s "$dir/pid" ]; do sleep 0.05; done
+    printf '{"code":0,"view":"","facts":{},"stopped":{"reason":"done"},"trace":[]}\n'
+    exit 0 ;;
   *'"cmd":"look"'*)
     printf '{"code":0,"view":"a screen","facts":{"request":%s},"stopped":{"reason":"done"},"trace":[],"media":[{"mediaType":"image/png","width":1,"height":1,"data":"%s"}]}\n' "$last" "$PNG"
     exit 0 ;;
@@ -551,7 +713,10 @@ esac
 exit 1
 "#;
 
-    fn schema_with(policy: bool) -> Value {
+    /// A one-pixel PNG, as base64.
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    fn schema(policy: bool, sessions: Option<&str>) -> Value {
         let mut schema = json!({
             "harness": "fake",
             "commands": [
@@ -560,40 +725,85 @@ exit 1
                     "properties": {"deny": {"type": "array"}}}},
                 {"name": "tap", "description": "Tap.", "input": {
                     "type": "object", "additionalProperties": false,
-                    "properties": {
-                        "x": {"type": "integer"},
-                        "allow": {"type": "array"},
-                        "deny": {"type": "array"},
-                    },
-                    "required": ["x", "allow"]}},
+                    "properties": {"x": {"type": "integer"}, "allow": {"type": "array"}},
+                    "required": ["x"]}},
+                {"name": "hold", "input": {"type": "object"}},
             ],
         });
         if policy {
             schema["policy"] = json!({"type": "object", "properties": {
                 "allow": {"type": "array"}, "deny": {"type": "array"}}});
         }
+        if let Some(sessions) = sessions {
+            schema["sessions"] = json!(sessions);
+        }
         schema
     }
 
-    fn fake(policy: bool) -> (tempfile::TempDir, PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
-        let program = dir.path().join("fake-harness");
-        std::fs::write(&program, FAKE).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(
-            dir.path().join("schema.json"),
-            schema_with(policy).to_string(),
-        )
-        .unwrap();
-        (dir, program)
+    /// A fake harness, its folder, a workspace and the session's directory.
+    struct Fake {
+        dir: tempfile::TempDir,
+        program: PathBuf,
+        workspace: PathBuf,
+        session: PathBuf,
     }
 
-    fn calls(dir: &tempfile::TempDir) -> Vec<String> {
-        std::fs::read_to_string(dir.path().join("calls"))
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect()
+    impl Fake {
+        fn new(schema: &Value) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let program = dir.path().join("fake-harness");
+            std::fs::write(&program, FAKE).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(dir.path().join("schema.json"), schema.to_string()).unwrap();
+            let workspace = dir.path().join("work");
+            let session = workspace.join(".harness").join("phone");
+            std::fs::create_dir_all(&session).unwrap();
+            Self {
+                dir,
+                program,
+                workspace,
+                session,
+            }
+        }
+
+        /// How the hand runs it: with a credential in its environment the
+        /// harness must not see, and `PNG`, which it passes by name.
+        fn launch(&self) -> Launch {
+            let env = [
+                ("PATH", std::env::var("PATH").unwrap()),
+                ("SECRET", "the hand's token".into()),
+                ("PNG", PNG.into()),
+                ("LC_ALL", "C".into()),
+            ]
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+            Launch::with_env(
+                &self.program,
+                &self.session,
+                &self.workspace,
+                &["PNG".to_owned()],
+                env,
+            )
+        }
+
+        fn load(&self, policy: Option<Value>) -> Result<Harness, String> {
+            Harness::load("phone", self.launch().policy(policy)?)
+        }
+
+        /// Each run: the directory it ran in, its `SECRET` and its line.
+        fn calls(&self) -> Vec<(String, String, String)> {
+            std::fs::read_to_string(self.dir.path().join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .map(|line| {
+                    let mut parts = line.splitn(3, '|').map(str::to_owned);
+                    (
+                        parts.next().unwrap(),
+                        parts.next().unwrap(),
+                        parts.next().unwrap(),
+                    )
+                })
+                .collect()
+        }
     }
 
     fn output(reply: Reply) -> (Value, Vec<Media>) {
@@ -604,55 +814,48 @@ exit 1
         }
     }
 
+    fn error(reply: Reply) -> String {
+        match reply {
+            Reply::Error(error) => error,
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
     fn policy() -> Value {
         json!({"allow": ["com.android.settings"], "deny": ["com.android.vending"]})
     }
 
     #[test]
-    fn declares_each_command_with_the_policy_left_out() {
-        let (dir, program) = fake(true);
-        let harness = Harness::load("phone", &program, &dir.path().join("s"), None).unwrap();
+    fn declares_each_command_as_the_harness_does() {
+        let fake = Fake::new(&schema(true, None));
+        let harness = fake.load(Some(policy())).unwrap();
         let declared = harness.declare();
         assert_eq!(declared.name, "phone");
-        let names: Vec<_> = declared
-            .operations
-            .iter()
-            .map(|o| o.name.as_str())
-            .collect();
-        assert_eq!(names, ["look", "tap"]);
+        let names: Vec<_> = declared.operations.iter().map(|o| &*o.name).collect();
+        assert_eq!(names, ["look", "tap", "hold"]);
         let tap = &declared.operations[1];
         assert_eq!(tap.description, "Tap.");
-        assert_eq!(tap.input["properties"], json!({"x": {"type": "integer"}}));
-        assert_eq!(tap.input["required"], json!(["x"]));
-        assert_eq!(calls(&dir), ["schema"]);
-    }
-
-    #[test]
-    fn without_a_policy_schema_withholds_what_the_hand_sets() {
-        let (dir, program) = fake(false);
-        let harness = Harness::load(
-            "phone",
-            &program,
-            &dir.path().join("s"),
-            Some(json!({"allow": []})),
-        )
-        .unwrap();
-        let tap = &harness.declare().operations[1];
-        assert_eq!(
-            tap.input["properties"],
-            json!({"x": {"type": "integer"}, "deny": {"type": "array"}})
-        );
-        assert!(!harness.inner.takes_policy);
+        // A policy field stays the model's to narrow: harness-kit refuses
+        // a request that would loosen the policy.
+        assert_eq!(tap.input, schema(true, None)["commands"][1]["input"]);
     }
 
     #[test]
     fn refuses_a_harness_that_breaks_the_contract() {
-        let (dir, program) = fake(true);
-        let session = dir.path().join("s");
-        assert!(Harness::load("phone", &program, &session, Some(json!([1]))).is_err());
+        let fake = Fake::new(&schema(false, None));
+        assert!(
+            fake.load(Some(policy()))
+                .unwrap_err()
+                .contains("declares no policy")
+        );
+        assert!(
+            fake.load(Some(json!([1])))
+                .unwrap_err()
+                .contains("not a JSON object")
+        );
         let refused = |schema: Value| {
-            std::fs::write(dir.path().join("schema.json"), schema.to_string()).unwrap();
-            Harness::load("phone", &program, &session, None).unwrap_err()
+            std::fs::write(fake.dir.path().join("schema.json"), schema.to_string()).unwrap();
+            fake.load(None).unwrap_err()
         };
         assert!(refused(json!({})).contains("no commands"));
         assert!(refused(json!({"commands": []})).contains("no commands"));
@@ -660,62 +863,99 @@ exit 1
         assert!(refused(json!({"commands": [{"name": "a"}, {"name": "a"}]})).contains("twice"));
         let hand = json!({"commands": [{"name": "a", "input": {"properties": {"hand": {}}}}]});
         assert!(refused(hand).contains("named hand"));
-        let missing = Harness::load("phone", &dir.path().join("none"), &session, None);
-        assert!(missing.unwrap_err().contains("could not start"));
+        let missing = Launch::new(
+            &fake.dir.path().join("none"),
+            &fake.session,
+            &fake.workspace,
+            &[],
+        );
+        assert!(
+            Harness::load("phone", missing)
+                .unwrap_err()
+                .contains("could not start")
+        );
+    }
+
+    #[test]
+    fn says_whether_its_sessions_are_shared() {
+        for (sessions, shared) in [
+            (Some("independent"), false),
+            (Some("shared"), true),
+            (None, true),
+        ] {
+            let fake = Fake::new(&schema(false, sessions));
+            assert_eq!(fake.load(None).unwrap().shared(), shared, "{sessions:?}");
+        }
+    }
+
+    #[test]
+    fn a_schema_is_read_within_its_time_its_exit_included() {
+        let fake = Fake::new(&schema(false, None));
+        std::fs::write(fake.dir.path().join("linger"), "").unwrap();
+        let mut launch = fake.launch();
+        launch.schema_timeout = Duration::from_millis(500);
+        let started = std::time::Instant::now();
+        let error = Harness::load("phone", launch).unwrap_err();
+        assert!(error.contains("within"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[tokio::test]
-    async fn a_call_runs_the_client_with_the_policy_and_returns_the_reply() {
-        let (dir, program) = fake(true);
-        let session = dir.path().join("s");
-        let harness = Harness::load("phone", &program, &session, Some(policy())).unwrap();
-        let (output, _) = output(
+    async fn every_run_is_in_the_workspace_under_the_policy_without_credentials() {
+        let fake = Fake::new(&schema(true, None));
+        let harness = fake.load(Some(policy())).unwrap();
+        let (tapped, media) = output(
             harness
                 .call(
                     "tap",
-                    json!({"x": 3, "allow": ["everything"], "cmd": "look"}),
+                    json!({"x": 3, "allow": ["x"], "cmd": "look", "policy": {}}),
                 )
                 .await,
         );
-        assert_eq!(output["code"], 2);
-        assert_eq!(output["stopped"]["reason"], "changed");
-        let sent = &output["facts"]["request"];
-        assert_eq!(sent["cmd"], "tap");
-        assert_eq!(sent["x"], 3);
-        assert_eq!(sent["allow"], json!(["com.android.settings"]));
-        assert_eq!(sent["deny"], json!(["com.android.vending"]));
-        let call = calls(&dir).pop().unwrap();
-        let expected = format!(
-            "--dir {} --json --policy {} request ",
-            session.display(),
+        assert_eq!(tapped["code"], 2);
+        assert_eq!(tapped["stopped"]["reason"], "changed");
+        assert_eq!(
+            tapped["facts"]["request"],
+            json!({"cmd": "tap", "x": 3, "allow": ["x"]})
+        );
+        assert!(media.is_empty());
+        let (_, media) = output(harness.call("look", json!(null)).await);
+        assert_eq!(media.len(), 1, "PNG, passed by name, reached the harness");
+        harness.stop().await;
+
+        let calls = fake.calls();
+        let lines: Vec<_> = calls.iter().map(|(_, _, line)| line.as_str()).collect();
+        let head = format!(
+            "--dir {} --json --policy {} ",
+            fake.session.display(),
             policy()
         );
-        assert!(call.starts_with(&expected), "{call}");
+        assert_eq!(lines[0], format!("{head}schema"));
+        assert!(
+            lines[1].starts_with(&format!("{head}request ")),
+            "{}",
+            lines[1]
+        );
+        assert_eq!(lines.last().unwrap(), &format!("{head}stop"));
+        for (pwd, secret, line) in &calls {
+            assert_eq!(Path::new(pwd), fake.workspace, "{line}");
+            assert_eq!(secret, "", "{line} saw the credential");
+        }
     }
 
     #[tokio::test]
-    async fn a_command_without_the_policy_field_gets_none_of_it() {
-        let (_dir, program) = fake(true);
-        let harness =
-            Harness::load("phone", &program, Path::new("/nonexistent"), Some(policy())).unwrap();
-        let (output, media) = output(harness.call("look", json!({})).await);
-        assert_eq!(
-            output["facts"]["request"],
-            json!({"cmd": "look", "deny": ["com.android.vending"]})
-        );
-        assert!(output.get("media").is_none());
-        assert_eq!(media.len(), 1);
-        assert_eq!(media[0].media_type, "image/png");
+    async fn a_harness_that_takes_a_policy_gets_one_always() {
+        let fake = Fake::new(&schema(true, None));
+        let harness = fake.load(None).unwrap();
+        let _ = harness.call("tap", json!({"x": 1})).await;
+        let (_, _, line) = fake.calls().pop().unwrap();
+        assert!(line.contains(" --json --policy {} request "), "{line}");
     }
 
     #[tokio::test]
     async fn refusals_failures_and_slow_harnesses_are_errors() {
-        let (_dir, program) = fake(true);
-        let mut harness = Harness::load("phone", &program, Path::new("/x"), None).unwrap();
-        let error = |reply: Reply| match reply {
-            Reply::Error(error) => error,
-            other => panic!("expected an error, got {other:?}"),
-        };
+        let fake = Fake::new(&schema(true, None));
+        let mut harness = fake.load(None).unwrap();
         assert_eq!(
             error(harness.call("tap", json!({"x": 64})).await),
             "refused: x is past 63"
@@ -734,45 +974,132 @@ exit 1
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
-    #[test]
-    fn hidden_variables_never_reach_the_harness() {
-        let (_dir, program) = fake(true);
-        let harness = Harness::load("phone", &program, Path::new("/x"), None)
-            .unwrap()
-            .hide(["SECRET"]);
-        let client = harness.client();
-        let envs: Vec<_> = client.as_std().get_envs().collect();
-        assert_eq!(envs, [(std::ffi::OsStr::new("SECRET"), None)]);
+    fn has(program: &str) -> bool {
+        std::process::Command::new(program)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// Whether a process holds the session's lock.
+    fn held(session: &Path) -> bool {
+        let file = File::open(session.join("sock.lock")).unwrap();
+        let free = file.try_lock().is_ok();
+        !free
+    }
+
+    #[tokio::test]
+    async fn stop_waits_for_the_daemon_to_go() {
+        if !has("flock") || !has("setsid") {
+            return;
+        }
+        let fake = Fake::new(&schema(false, None));
+        let harness = fake.load(None).unwrap();
+        output(harness.call("hold", json!({})).await);
+        assert!(held(&fake.session));
+        assert!(holder(&fake.session.join("sock.lock")).is_some());
+        harness.stop().await;
+        assert!(!held(&fake.session));
+        // Once only: neither another stop nor the drop runs it again.
+        harness.stop().await;
+        drop(harness);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let stops = fake
+            .calls()
+            .iter()
+            .filter(|(_, _, line)| line.ends_with(" stop"))
+            .count();
+        assert_eq!(stops, 1);
+    }
+
+    #[tokio::test]
+    async fn stop_kills_a_daemon_that_stays() {
+        if !has("flock") || !has("setsid") {
+            return;
+        }
+        let fake = Fake::new(&schema(false, None));
+        std::fs::write(fake.dir.path().join("stubborn"), "").unwrap();
+        let harness = fake.load(None).unwrap();
+        output(harness.call("hold", json!({})).await);
+        let started = std::time::Instant::now();
+        harness.stop().await;
+        assert!(!held(&fake.session), "the daemon outlived stop");
+        assert!(started.elapsed() < Duration::from_secs(8));
+        // Its workspace can go now: nothing serves from it.
+        remove_dir_all(&fake.workspace);
+    }
+
+    fn remove_dir_all(path: &Path) {
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
-    fn dropping_the_last_copy_stops_the_session() {
-        let (dir, program) = fake(true);
-        let session = dir.path().join("s");
-        let harness = Harness::load("phone", &program, &session, None).unwrap();
+    fn finds_who_holds_a_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sock.lock");
+        let file = File::create(&path).unwrap();
+        assert_eq!(holder(&path), None);
+        file.lock().unwrap();
+        assert_eq!(
+            holder(&path),
+            Some(i32::try_from(std::process::id()).unwrap())
+        );
+    }
+
+    #[test]
+    fn dropping_an_unstopped_harness_asks_its_session_to_end() {
+        let fake = Fake::new(&schema(false, None));
+        let harness = fake.load(None).unwrap();
         let copy = harness.clone();
         drop(harness);
-        assert_eq!(calls(&dir), ["schema"]);
+        assert_eq!(fake.calls().len(), 1);
         drop(copy);
-        let stop = format!("--dir {} stop", session.display());
         for _ in 0..100 {
-            if calls(&dir).contains(&stop) {
+            if fake
+                .calls()
+                .iter()
+                .any(|(_, _, line)| line.ends_with(" stop"))
+            {
                 return;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        panic!("the session was not stopped: {:?}", calls(&dir));
+        panic!("the session was not stopped: {:?}", fake.calls());
     }
 
-    /// A real harness, when `TTY_HARNESS_BIN` names one.
+    #[test]
+    fn passes_only_what_it_should() {
+        let passed = ["CHROMIUM_BIN".to_owned()];
+        for name in ["PATH", "HOME", "LC_TIME", "BOOTCLASSPATH", "CHROMIUM_BIN"] {
+            assert!(passes(&name.into(), &passed), "{name}");
+        }
+        for name in [
+            "MENSOR_TOKEN",
+            "OPENAI_API_KEY",
+            "SSH_AUTH_SOCK",
+            "LD_PRELOAD",
+            "PNG",
+        ] {
+            assert!(!passes(&name.into(), &passed), "{name}");
+        }
+    }
+
+    /// A real harness, when `TTY_HARNESS_BIN` names one: it runs in the
+    /// workspace, and stopping it leaves nothing serving.
     #[tokio::test]
     async fn drives_tty_harness() {
         let Some(program) = std::env::var_os("TTY_HARNESS_BIN") else {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
-        let session = dir.path().join("tty");
-        let harness = Harness::load("tty", Path::new(&program), &session, None).unwrap();
+        let workspace = dir.path().join("work");
+        std::fs::create_dir(&workspace).unwrap();
+        let session = workspace.join(".harness").join("tty");
+        let launch = Launch::new(Path::new(&program), &session, &workspace, &[]);
+        let harness = Harness::load("tty", launch).unwrap();
+        assert!(!harness.shared());
         let names: Vec<_> = harness
             .declare()
             .operations
@@ -782,15 +1109,12 @@ exit 1
         assert!(names.contains(&"start".to_owned()) && names.contains(&"run".to_owned()));
         let (started, _) = output(harness.call("start", json!({"argv": ["bash"]})).await);
         assert_eq!(started["code"], 0, "{started}");
-        let (ran, _) = output(harness.call("run", json!({"line": "echo $((6*7))"})).await);
-        assert!(ran["view"].as_str().unwrap().contains("42"), "{ran}");
-        drop(harness);
-        for _ in 0..100 {
-            if !session.join("sock").exists() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("the session's daemon was not stopped");
+        let (ran, _) = output(harness.call("run", json!({"line": "pwd"})).await);
+        let view = ran["view"].as_str().unwrap();
+        assert!(view.contains(workspace.to_str().unwrap()), "{view}");
+        harness.stop().await;
+        assert!(!session.join("sock").exists());
+        assert!(!held(&session));
+        remove_dir_all(&workspace);
     }
 }
