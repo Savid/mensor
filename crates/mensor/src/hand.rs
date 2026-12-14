@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use clap::Args;
 use mensor_hand::{Capabilities, Core, Limits};
 use mensor_hand_host::capabilities::{
-    Cloning, Commands, Disk, Files, Spawn, Started, copies, remove_tree,
+    Allow, Browser, BrowserSettings, Cloning, Commands, Disk, Files, Spawn, Started, copies,
+    remove_tree,
 };
 use mensor_hand_host::{BoxFuture, Config, Dial, Ended, Error, Handle, WebSocket, boot};
 use mensor_protocol::Name;
@@ -43,9 +44,59 @@ pub struct Does {
     /// process, and starting it again starts one on each copy.
     #[arg(long)]
     clones: Option<PathBuf>,
-    /// What the hand can do: `commands`, `files` and `clone`.
+    /// What the hand can do: `commands`, `files`, `clone` and `browser`.
     #[arg(long, value_delimiter = ',', default_value = "commands,files,clone")]
     capabilities: Vec<String>,
+    #[command(flatten)]
+    browser: BrowserFlags,
+}
+
+/// How the `browser` capability reaches its browser, and what it may do.
+#[derive(Args, Clone, Default)]
+pub struct BrowserFlags {
+    /// The Chromium to start. The first of chromium, chromium-browser,
+    /// google-chrome-stable, google-chrome and chrome on PATH unless set.
+    #[arg(long = "browser-bin", value_name = "PATH")]
+    bin: Option<PathBuf>,
+    /// Attach to a running browser at this `webSocketDebuggerUrl`, in place
+    /// of starting one.
+    #[arg(long = "browser-connect", value_name = "WS-URL")]
+    connect: Option<String>,
+    /// A profile directory that is kept, so sign-ins last. A new one each
+    /// time the browser starts unless set. Relative to --dir.
+    #[arg(long = "browser-profile", value_name = "DIR")]
+    profile: Option<PathBuf>,
+    /// The only hosts pages may be loaded from, in any tab, redirects and
+    /// navigations a page starts included: `example.org` or `*.example.org`.
+    /// Any host unless set.
+    #[arg(long = "browser-allow", value_name = "HOSTS", value_delimiter = ',')]
+    allow: Vec<String>,
+    /// Where downloads go, relative to --dir. Downloads are refused unless
+    /// set.
+    #[arg(long = "browser-downloads", value_name = "DIR")]
+    downloads: Option<PathBuf>,
+    /// Let the model run JavaScript in pages, with `eval`.
+    #[arg(long = "browser-eval")]
+    eval: bool,
+    /// One more argument for the browser the hand starts. Repeat it for
+    /// more.
+    #[arg(long = "browser-arg", value_name = "ARG", allow_hyphen_values = true)]
+    arg: Vec<String>,
+}
+
+impl BrowserFlags {
+    fn settings(&self, dir: &std::path::Path) -> Result<BrowserSettings, String> {
+        Ok(BrowserSettings {
+            bin: self.bin.clone(),
+            connect: self.connect.clone(),
+            profile: self.profile.as_ref().map(|profile| dir.join(profile)),
+            allow: Allow::new(&self.allow)?,
+            downloads: self.downloads.as_ref().map(|downloads| dir.join(downloads)),
+            eval: self.eval,
+            args: self.arg.clone(),
+            hidden: CREDENTIALS.iter().map(|&name| name.to_owned()).collect(),
+        })
+    }
 }
 
 impl Does {
@@ -56,6 +107,7 @@ impl Does {
             dir: dir.into(),
             clones,
             capabilities: capabilities.iter().map(|&name| name.to_owned()).collect(),
+            browser: BrowserFlags::default(),
         }
     }
 
@@ -92,6 +144,7 @@ impl Does {
                 "commands" => capabilities.with(Commands::new(&dir).hide(CREDENTIALS)),
                 "files" => capabilities.with(Files::new(Disk::new(&dir))),
                 "clone" => capabilities.with(Cloning::new(&dir, self.clones()?, Arc::clone(spawn))),
+                "browser" => capabilities.with(Browser::new(self.browser.settings(&dir)?)),
                 other => return Err(format!("this hand has no capability named {other}")),
             };
         }
@@ -105,6 +158,7 @@ impl Does {
             dir,
             clones: Some(self.clones()?),
             capabilities: self.capabilities.clone(),
+            browser: self.browser.clone(),
         })
     }
 }

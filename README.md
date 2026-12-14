@@ -74,6 +74,7 @@ curl -sN $api/m/events
 | `commands` | `bash` | A command: 10 minutes unless `timeoutMs` says, 64 KiB of output a stream. |
 | `files` | `read`, `write`, `edit`, `list` | A relative path starts at `--dir`; nothing confines it. `read` returns at most 256 KiB. |
 | `fetch` | `fetch` | An HTTP request. Cloudflare only. |
+| `browser` | `open`, `snapshot`, `click`, `type`, `key`, `scroll`, `screenshot`, `tabs`, `tab`, `close`, `back`, `forward`, `wait`, and `eval` with `--browser-eval` | A Chromium it starts on the first call, CDP on a pipe and no port, or one it attaches to. A page reads as its accessibility tree, each element it can act on a ref such as `r15`, at most 400 refs and 24 KiB a call; a screenshot is a PNG of at most 1568 px a side. Not in `--capabilities` unless named. |
 | `clone` | | Copies the hand, for `fork` and `clone_hand`. |
 
 - Every hand tool takes `hand`, optional while the mind has one. Calls to
@@ -130,7 +131,14 @@ released every hand: release a dead one with `POST /v1/minds/{m}/release`.
 | `--mind`, `--hand` | | Its mind and its name in it. `run` uses `--mind main` and the hand `local`. |
 | `--dir` | `.` | Where commands run. One process per directory. |
 | `--clones` | `<dir>.clones` | Where clones are copied. A process starts a hand on every copy there for its mind, so give each process its own. |
-| `--capabilities` | `commands,files,clone` | What it can do. |
+| `--capabilities` | `commands,files,clone` | What it can do: `browser` too, if named. |
+| `--browser-bin` | Chromium on `PATH` | The browser `browser` starts: the first of `chromium`, `chromium-browser`, `google-chrome-stable`, `google-chrome`, `chrome`. |
+| `--browser-connect` | none | A running browser's `webSocketDebuggerUrl` to attach to, in place of starting one. |
+| `--browser-profile` | new each start | A profile directory under `--dir` that is kept, so sign-ins last. One browser at a time can use it: clones share it. |
+| `--browser-allow` | any host | The only hosts a page may come from, `example.org` or `*.example.org`, in any tab and frame, redirects and links included. Documents only: a page's own requests are not checked. |
+| `--browser-downloads` | refused | Where downloads go, under `--dir`. |
+| `--browser-eval` | off | Offers `eval`, which runs the model's JavaScript in the page. |
+| `--browser-arg` | none | One more argument for the browser it starts; repeat for more. |
 
 | Variable | Default | |
 | --- | --- | --- |
