@@ -2957,3 +2957,118 @@ fn sha256_hex(bytes: &[u8]) -> String {
             hex
         })
 }
+
+/// The next text message on a socket a test speaks the protocol over
+/// itself, as JSON.
+async fn next_message<S>(socket: &mut S) -> Value
+where
+    S: futures_util::Stream<
+            Item = Result<
+                tokio_tungstenite::tungstenite::Message,
+                tokio_tungstenite::tungstenite::Error,
+            >,
+        > + Unpin,
+{
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    loop {
+        let message = timeout(Duration::from_secs(10), socket.next())
+            .await
+            .expect("the mind said nothing")
+            .expect("the connection ended")
+            .expect("the connection failed");
+        match message {
+            Message::Text(text) => return serde_json::from_str(&text).unwrap(),
+            Message::Close(close) => panic!("the mind closed the connection: {close:?}"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn media_of_the_wrong_shape_settles_its_call_as_an_error_live_and_held() {
+    use futures_util::SinkExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let server = Server::start(Config::default()).await;
+    server
+        .model
+        .then(vec![own("tu_1", "snap", json!({}))])
+        .then(vec![own("tu_2", "snap", json!({}))])
+        .then(vec![text("Two failed.")]);
+    let hello = |last: u64, held: Value| {
+        json!({"type": "hello", "mind": "m", "hand": "cam", "boot": "raw",
+            "lastId": last, "held": held,
+            "capabilities": [{"name": "camera", "operations": [
+                {"name": "snap", "description": "Take a picture.",
+                 "input": {"type": "object"}}]}]})
+        .to_string()
+    };
+    // A width of 96.0, as a hand that reckons sizes in floats writes it.
+    let bad = |id: u64| {
+        json!({"id": id, "output": "seen", "media": [
+            {"mediaType": "image/png", "width": 96.0, "height": 1, "data": PIXEL}]})
+    };
+    let connect = || async {
+        tokio_tungstenite::connect_async(server.attach())
+            .await
+            .unwrap()
+            .0
+    };
+    let call_after = async |socket: &mut _| loop {
+        let message = next_message(socket).await;
+        if message["type"] == "call" {
+            return message["id"].as_u64().unwrap();
+        }
+    };
+
+    let mut socket = connect().await;
+    socket
+        .send(Message::text(hello(0, json!([]))))
+        .await
+        .unwrap();
+    server.settled_with("m", &["cam"]).await;
+    server.prompt("m", "take two pictures").await;
+    let first = call_after(&mut socket).await;
+    drop(socket);
+
+    // Dialled again, the hand holds the result: the hello is read, the
+    // call settled and acked, and the next call follows.
+    let mut socket = connect().await;
+    socket
+        .send(Message::text(hello(first, json!([bad(first)]))))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_message(&mut socket).await,
+        json!({"type": "ack", "ids": [first]})
+    );
+    let second = call_after(&mut socket).await;
+
+    // Sent live, the same.
+    let mut result = bad(second);
+    result["type"] = json!("result");
+    socket
+        .send(Message::text(result.to_string()))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_message(&mut socket).await,
+        json!({"type": "ack", "ids": [second]})
+    );
+    server.settled_with("m", &["cam"]).await;
+
+    let errors: Vec<_> = server
+        .history("m")
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Outcome {
+                outcome: Outcome::Error(error),
+                call,
+                ..
+            } => Some((call, error.contains("media"))),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors, [(Some(first), true), (Some(second), true)]);
+}

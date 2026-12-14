@@ -74,8 +74,11 @@ A hand can return images alongside `output`. For example,
 A result may carry up to four images. The whole message must still fit
 the [frame limit](#delivery), including when sent again in `hello.held`.
 The mind checks the type and dimensions against the image header. If the
-count, encoding or header is invalid, it stores an error and acknowledges
-the call as usual. The same applies on reconnect.
+count, shape, encoding or header is invalid, it stores an error for that
+call and acknowledges it as usual: `media` that is not a list, or an item
+missing a field, with a `width` of `96.0` or `-2`, or a `data` of `null`,
+fails only its own call. The same applies on reconnect, to a result held in
+a hello. Media beside an `error` is dropped, and the error stored.
 
 The hand should resize images for its model. For context accounting the
 mind estimates `width × height / 750` tokens after scaling the longer
@@ -148,7 +151,7 @@ as new.
 
 | Code | Why | The hand |
 | --- | --- | --- |
-| 4000 | It broke the protocol: no hello in 10 s, a second hello, a `refused`, an `input` with `hand`, an unknown message, a result with both `error` and images | ends |
+| 4000 | It broke the protocol: no hello in 10 s, a second hello, a `refused`, an `input` with `hand`, an unknown message, or a message that is not the JSON shown here. That includes a result with neither `output` nor `error` (`{"id"}` alone), and one with `output` beside an `error` that is not `null`, which earlier hosts read as the output | ends |
 | 4002 | Its mind is a fork's child not made yet | dials again, for up to 2 minutes |
 | 4003 | A newer connection has this mind and hand | ends |
 | 4004 | Its mind released it, or ended | ends |

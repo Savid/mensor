@@ -83,9 +83,11 @@ pub struct Call {
 /// How a call ended on the hand.
 ///
 /// On the wire: `{"id", "output"}`, `{"id", "output", "media"}` or
-/// `{"id", "error"}`. `media` with `error` is not valid.
+/// `{"id", "error"}`. Media of the wrong shape reads as an error for the
+/// call, and media with an error is dropped. A result with neither output
+/// nor error, or with output and an error, cannot be read.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(into = "WireResult", try_from = "WireResult")]
+#[serde(into = "WireOut", try_from = "WireIn")]
 pub struct CallResult {
     /// The call this answers.
     pub id: CallId,
@@ -204,30 +206,33 @@ impl Media {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct WireResult {
+/// A result as a hand writes it.
+#[derive(Serialize)]
+struct WireOut {
     id: CallId,
-    /// `None` when there is no `output`; `"output": null` is `Some(Null)`.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     output: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-    /// `"media": null` is no media.
-    #[serde(
-        default,
-        deserialize_with = "nullable",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     media: Vec<Media>,
 }
 
-/// A list that may be `null`, which is an empty one.
-fn nullable<'de, D: serde::Deserializer<'de>>(field: D) -> Result<Vec<Media>, D::Error> {
-    Option::<Vec<Media>>::deserialize(field).map(Option::unwrap_or_default)
+/// A result as a mind reads it. `media` is read as any JSON, so that media
+/// of the wrong shape fails only its own call, and not the message that
+/// carries it: a hello holding it would otherwise be refused on every
+/// reconnect, and the call never settle.
+#[derive(Deserialize)]
+struct WireIn {
+    id: CallId,
+    /// `None` when there is no `output`; `"output": null` is `Some(Null)`.
+    #[serde(default, deserialize_with = "present")]
+    output: Option<Value>,
+    #[serde(default)]
+    error: Option<String>,
+    /// `None` when there is no `media`; `"media": null` is `Some(Null)`.
+    #[serde(default, deserialize_with = "present")]
+    media: Option<Value>,
 }
 
 /// A field that is there, even as `null`.
@@ -235,7 +240,29 @@ fn present<'de, D: serde::Deserializer<'de>>(field: D) -> Result<Option<Value>, 
     Value::deserialize(field).map(Some)
 }
 
-impl From<CallResult> for WireResult {
+/// The images `media` holds: none for no field or `null`, else a list of
+/// [`Media`]. What is wrong is worded without the values, which may be
+/// base64.
+fn media(media: Option<Value>) -> Result<Vec<Media>, String> {
+    let list = match media {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(list)) => list,
+        Some(_) => return Err("a result's media is not a list".into()),
+    };
+    list.into_iter()
+        .enumerate()
+        .map(|(at, image)| {
+            Media::deserialize(image).map_err(|_| {
+                format!(
+                    "image {at} of a result is not an object with a mediaType, \
+                     a width and a height in whole pixels, and its data as a string"
+                )
+            })
+        })
+        .collect()
+}
+
+impl From<CallResult> for WireOut {
     fn from(result: CallResult) -> Self {
         let (output, error, media) = match result.reply {
             Reply::Output(output) => (Some(output), None, Vec::new()),
@@ -251,21 +278,24 @@ impl From<CallResult> for WireResult {
     }
 }
 
-impl TryFrom<WireResult> for CallResult {
+impl TryFrom<WireIn> for CallResult {
     type Error = String;
 
-    fn try_from(wire: WireResult) -> Result<Self, String> {
+    fn try_from(wire: WireIn) -> Result<Self, String> {
         let reply = match (wire.output, wire.error) {
             // A hand that writes every field writes `"output": null` with
-            // an error, which is the error.
-            (Some(Value::Null), Some(error)) if wire.media.is_empty() => Reply::Error(error),
+            // an error, which is the error. Media with an error is dropped:
+            // the call failed either way.
+            (Some(Value::Null) | None, Some(error)) => Reply::Error(error),
             (Some(_), Some(_)) => return Err("a result has both output and error".into()),
-            (None, Some(error)) if wire.media.is_empty() => Reply::Error(error),
-            (None, Some(_)) => return Err("a result has error and media".into()),
             (None, None) => return Err("a result has neither output nor error".into()),
-            // Keep the call id even for a bad image. The mind validates the
-            // bytes when it stores the result, including one held in a hello.
-            (Some(output), None) => Reply::shown(output, wire.media),
+            // Keep the call id even for a bad image: media of the wrong
+            // shape is that call's error, and the mind checks the bytes of
+            // the rest when it stores the result, held in a hello or not.
+            (Some(output), None) => match media(wire.media) {
+                Ok(media) => Reply::shown(output, media),
+                Err(error) => Reply::Error(error),
+            },
         };
         Ok(Self { id: wire.id, reply })
     }
@@ -490,12 +520,65 @@ mod media_tests {
     }
 
     #[test]
-    fn media_needs_output_and_never_comes_with_an_error() {
+    fn media_with_an_error_is_the_error() {
+        let read = |wire| serde_json::from_value::<CallResult>(wire).unwrap().reply;
+        assert_eq!(
+            read(json!({"id": 1, "error": "x", "media": [png()]})),
+            Reply::Error("x".into())
+        );
+        assert_eq!(
+            read(json!({"id": 1, "output": null, "error": "x", "media": [png()]})),
+            Reply::Error("x".into())
+        );
+    }
+
+    #[test]
+    fn media_of_the_wrong_shape_is_its_calls_error() {
+        let image = serde_json::to_value(png()).unwrap();
+        let with = |change: &dyn Fn(&mut Value)| {
+            let mut image = image.clone();
+            change(&mut image);
+            json!({"id": 9, "output": "seen", "media": [image]})
+        };
+        for wire in [
+            with(&|image| image["width"] = json!(96.0)),
+            with(&|image| image["width"] = json!(-2)),
+            with(&|image| image["height"] = json!(u64::from(u32::MAX) + 1)),
+            with(&|image| image["height"] = json!("1")),
+            with(&|image| image["data"] = Value::Null),
+            with(&|image| _ = image.as_object_mut().unwrap().remove("data")),
+            with(&|image| *image = json!("an image")),
+            json!({"id": 9, "output": "seen", "media": {}}),
+            json!({"id": 9, "output": "seen", "media": "AAAA"}),
+        ] {
+            let text = json!({"type": "result"});
+            let mut text = text.as_object().unwrap().clone();
+            text.extend(wire.as_object().unwrap().clone());
+            let read = FromHand::decode(&Value::Object(text).to_string()).unwrap();
+            let FromHand::Result(CallResult {
+                id: 9,
+                reply: Reply::Error(error),
+            }) = read
+            else {
+                panic!("{wire} should be call 9's error, not {read:?}");
+            };
+            assert!(
+                !error.contains("AAAA") && error.contains("media"),
+                "{error}"
+            );
+        }
+        // The same, held in a hello: the hello is read, and the call settles.
+        let hello = json!({"type": "hello", "mind": "m", "hand": "h", "boot": "b",
+            "lastId": 9, "held": [with(&|image| image["width"] = json!(96.0))]});
+        let FromHand::Hello(hello) = FromHand::decode(&hello.to_string()).unwrap() else {
+            panic!("not a hello");
+        };
+        assert!(matches!(hello.held[0].reply, Reply::Error(_)));
+    }
+
+    #[test]
+    fn media_needs_output() {
         let bad = |wire| serde_json::from_value::<CallResult>(wire).is_err();
-        assert!(bad(json!({"id": 1, "error": "x", "media": [png()]})));
-        assert!(bad(
-            json!({"id": 1, "output": null, "error": "x", "media": [png()]})
-        ));
         assert!(bad(json!({"id": 1, "output": 1, "error": "x"})));
         assert!(bad(json!({"id": 1})));
         assert!(bad(json!({"id": 1, "media": null})));
