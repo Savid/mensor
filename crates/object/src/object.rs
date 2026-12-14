@@ -227,6 +227,9 @@ impl<S: Storage> Object<S> {
                 }
                 Output::Ask(request) => {
                     self.store(&mut items)?;
+                    // A newer request replaces one the host has not taken:
+                    // the mind gave that one up for a prompt.
+                    self.work.retain(|work| !matches!(work, Work::Ask(_)));
                     self.work.push_back(Work::Ask(request));
                 }
                 // The hand cannot clone, so its mind forks nothing, lets no

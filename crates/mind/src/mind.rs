@@ -98,6 +98,10 @@ Keep every identifier and value exact and stay under 2000 words. Reply with the 
 /// Why an interrupted mind is paused, as its history says it.
 const INTERRUPTED: &str = "interrupted";
 
+/// Why a tool use a mid-turn prompt overtook does not run.
+const STEERED: &str =
+    "a newer prompt arrived before this call started; plan the rest with it in view";
+
 /// What a tool of the mind's own is told when its step forks.
 const ALONE: &str = "a step that forks runs none of the mind's other tools; ask for this again \
                      after the fork";
@@ -676,9 +680,20 @@ impl Mind {
 
     /// Says something to the mind.
     ///
-    /// A prompt that arrives mid-turn is stored at once and joins the turn at
-    /// the next model call. A prompt under a key the history already holds
-    /// adds nothing; if its text differs, it is a [`Conflict`].
+    /// A prompt that arrives mid-turn is stored at once and joins the turn
+    /// as soon as it can, without stopping anything already running:
+    ///
+    /// - While the model answers a request for a step, that request is given
+    ///   up and the model is asked again at once with the prompt in view. The
+    ///   reply to the request given up is dropped when it comes, so no step
+    ///   the prompt did not inform is stored or run. A request for a summary
+    ///   is not given up: the prompt follows it.
+    /// - While calls of the step run on hands, they run to the end, but the
+    ///   step's tool uses that have not started do not run: the model, asked
+    ///   once the running calls end, plans the rest with the prompt in view.
+    ///
+    /// A prompt under a key the history already holds adds nothing; if its
+    /// text differs, it is a [`Conflict`].
     ///
     /// A mind knows the keys of the items it holds. For a mind that
     /// [starts](Mind::starts_at) past the beginning of its history, its
@@ -720,12 +735,37 @@ impl Mind {
             return Err(Conflict::Ended(self.name.clone()));
         }
         let mut outputs = Vec::new();
+        self.steer(&mut outputs);
         self.append(Item::Prompt { key, text, from }, &mut outputs);
         self.drive(&mut outputs);
         Ok(Prompted {
             existing: false,
             outputs,
         })
+    }
+
+    /// Makes way for a prompt that arrives mid-turn: gives up a request for
+    /// a step, and while calls run on hands, keeps the step's tool uses that
+    /// have not started from running. Its host gives up the request when
+    /// the next [`Output::Ask`] comes.
+    fn steer(&mut self, outputs: &mut Vec<Output>) {
+        self.asking.take_if(|asking| !asking.summary);
+        // The mind's own tools start only once every hand call of their step
+        // has ended, so while one runs, none of them has started either.
+        if self.pending().is_empty() {
+            return;
+        }
+        for tool_use in self.unissued() {
+            let outcome = Outcome::NotRun(STEERED.into());
+            self.append(
+                Item::Outcome {
+                    tool_use,
+                    call: None,
+                    outcome,
+                },
+                outputs,
+            );
+        }
     }
 
     /// Takes a hand's `hello` and settles every call the mind waits on from
@@ -885,7 +925,8 @@ impl Mind {
     }
 
     /// Takes the model's reply to the request that carried `seen`. A reply
-    /// to any other request, such as one an interrupt gave up on, is dropped.
+    /// to any other request, such as one an interrupt or a prompt gave up on,
+    /// is dropped.
     pub fn replied(&mut self, seen: u64, reply: ModelReply) -> Vec<Output> {
         let Some(asking) = self.asking.take_if(|asking| asking.seen == seen) else {
             return Vec::new();

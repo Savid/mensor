@@ -6,6 +6,11 @@ forks, and the `Store` trait (`src/store.rs`).
 - `src/tools.rs` is what the model is shown and what each tool does. A tool
   use for a hand that is away waits unissued. The mind's own tools run after
   their step's hand tools, one at a time, and a fork runs alone among them.
+- A prompt mid-turn makes way at once (`Mind::steer`): it gives up a
+  request for a step, so the next `Output::Ask` carries a larger `seen` and
+  a host drops the request it replaces; and while hand calls run, the
+  step's unstarted tool uses do not run. A summary is never given up, and a
+  running call is never cancelled: only an interrupt does that.
 - Child names and fork budgets are decided here (`src/fork.rs`), never in a
   host.
 - Minds talk only to their parent and children. `Output::Tell` is a prompt

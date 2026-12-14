@@ -625,6 +625,10 @@ impl Task {
                 let _ = commands.send(Command::Model { seen, result });
             }
         });
-        self.asking = Some((seen, asking.abort_handle()));
+        // A prompt that arrives mid-turn makes the mind ask again before the
+        // model answers: the request it gave up answers nobody.
+        if let Some((_, superseded)) = self.asking.replace((seen, asking.abort_handle())) {
+            superseded.abort();
+        }
     }
 }
