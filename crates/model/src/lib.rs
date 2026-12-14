@@ -114,7 +114,7 @@ pub enum ToolImages {
     InResult,
     /// In the user's turn after the step's results, each image after a line
     /// that names the tool use it came from: as Chat Completions takes
-    /// them, since OpenAI's refuses a request with an image in a `tool`
+    /// them, since the server refuses a request with an image in a `tool`
     /// message, and for a model that acts on what a user shows more than on
     /// what a tool returns.
     AfterResults,
