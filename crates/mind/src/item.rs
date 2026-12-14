@@ -325,9 +325,8 @@ pub enum Outcome {
 impl From<Reply> for Outcome {
     fn from(reply: Reply) -> Self {
         match reply {
-            Reply::Output(output) => Self::Output(output),
             // TODO(images): keep the media (Phase 1).
-            Reply::Shown { output, .. } => Self::Output(output),
+            Reply::Output(output) | Reply::Shown { output, .. } => Self::Output(output),
             Reply::Error(error) => Self::Error(error),
         }
     }
