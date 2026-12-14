@@ -328,7 +328,8 @@ mod tests {
             media_type: media_type.into(),
             width: 2,
             height: 1,
-            data: "iVBORw0KGgo=".into(),
+            // As much of a PNG of 2 by 1 pixels as says its size.
+            data: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAAAAAAA".into(),
         };
         let mut core = core();
         start(&mut core, 1);
@@ -343,6 +344,11 @@ mod tests {
         start(&mut core, 3);
         let many = core.finished(3, Reply::shown(json!(1), vec![png("image/png"); 5]));
         assert!(matches!(many.unwrap().reply, Reply::Error(e) if e.contains("more than the 4")));
+        start(&mut core, 4);
+        let mut lying = png("image/png");
+        lying.width = 9;
+        let lying = core.finished(4, Reply::shown(json!(1), vec![lying]));
+        assert!(matches!(lying.unwrap().reply, Reply::Error(e) if e.contains("but is 2x1")));
     }
 
     #[test]
