@@ -56,11 +56,15 @@ macro_rules! store_suite {
     reason = "a test: panicking is how it fails"
 )]
 pub fn an_outcome_with_images_reads_back_whole(store: &dyn Store) {
-    let image = |width, data: String| crate::Media {
-        media_type: "image/png".into(),
-        width,
-        height: 1568,
-        data,
+    let image = |width, data: String| crate::Image {
+        bytes: u64::try_from(data.len() / 4 * 3).unwrap(),
+        sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+        media: crate::Media {
+            media_type: "image/png".into(),
+            width,
+            height: 1568,
+            data,
+        },
     };
     let shown = Item::Outcome {
         tool_use: "tu_1".into(),

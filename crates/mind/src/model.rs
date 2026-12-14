@@ -115,9 +115,19 @@ pub enum Content {
 }
 
 /// How many tokens the mind counts an image as: its pixels over 750, as
-/// Claude counts one no larger than it reads. Other models count fewer.
+/// Claude counts one no larger than it reads, of the image scaled down to
+/// 1568 pixels on its longer side if it is larger, as models scale what
+/// they read. Other models count fewer.
 pub fn image_tokens(image: &Media) -> u64 {
-    u64::from(image.width) * u64::from(image.height) / 750
+    const LONGEST: u64 = 1568;
+    let (width, height) = (u64::from(image.width), u64::from(image.height));
+    let long = width.max(height);
+    let (width, height) = if long > LONGEST {
+        (width * LONGEST / long, height * LONGEST / long)
+    } else {
+        (width, height)
+    };
+    width * height / 750
 }
 
 /// A tool the model is shown.

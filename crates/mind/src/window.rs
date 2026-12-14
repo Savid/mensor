@@ -5,7 +5,7 @@ use mensor_protocol::{CapabilityDecl, Name};
 use serde_json::Value;
 
 use crate::tools::abilities;
-use crate::{Block, Content, HandRecord, Item, Media, Message, Outcome, Role, image_tokens};
+use crate::{Block, Content, HandRecord, Image, Item, Media, Message, Outcome, Role, image_tokens};
 
 /// What stands before a summary when the model is shown one.
 const SUMMARISED: &str =
@@ -75,47 +75,87 @@ fn last_since_summary(items: &[Item], named: impl Fn(&Item) -> Option<u64>) -> u
 }
 
 /// Where an image trim leaves the window of `items` showing at most
-/// `max_images` images, if it shows more: the index of the outcome after
-/// the newest whose images it leaves out. The images of the newest results
+/// `max_images` images, and holding at most `max_bytes` bytes of image
+/// data, if it shows or holds more: the index of the outcome after the
+/// newest whose images it leaves out. The images of the newest results
 /// stay, and so do all of those no step has been shown yet, however many.
-pub(crate) fn image_trim(items: &[Item], before: u64, max_images: usize) -> Option<u64> {
-    let from = images_trimmed(items).max(trimmed(items));
-    let start = items
-        .iter()
-        .rposition(|item| matches!(item, Item::Summary { .. }))
-        .unwrap_or(0);
+pub(crate) fn image_trim(
+    items: &[Item],
+    before: u64,
+    max_images: usize,
+    max_bytes: usize,
+) -> Option<u64> {
     let last_step = items
         .iter()
         .rposition(|item| matches!(item, Item::Step { .. }))?;
-    // The results the window shows images of, newest first.
-    let index = |at: usize| before + u64::try_from(at).unwrap_or(u64::MAX);
-    let shown: Vec<(u64, usize, bool)> = items
-        .iter()
-        .enumerate()
-        .skip(start)
-        .rev()
-        .take_while(|(at, _)| index(*at) >= from)
-        .filter_map(|(at, item)| match item {
-            Item::Outcome {
-                outcome: Outcome::Shown { media, .. },
-                ..
-            } => Some((index(at), media.len(), at > last_step)),
-            _ => None,
+    // The results the window shows images of, newest first: their index,
+    // how many images, how many bytes of data, and whether no step has
+    // been shown them.
+    let shown: Vec<(u64, usize, usize, bool)> = with_images(items, before)
+        .map(|(at, media)| {
+            let index = before + u64::try_from(at).unwrap_or(u64::MAX);
+            (index, media.len(), held(media), at > last_step)
         })
         .collect();
-    if shown.iter().map(|(_, count, _)| count).sum::<usize>() <= max_images {
+    let images: usize = shown.iter().map(|(_, count, _, _)| count).sum();
+    let bytes = shown
+        .iter()
+        .fold(0_usize, |sum, (_, _, bytes, _)| sum.saturating_add(*bytes));
+    if images <= max_images && bytes <= max_bytes {
         return None;
     }
-    let mut kept = 0;
-    let dropped = shown.iter().find(|(_, count, unseen)| {
-        if *unseen || kept + count <= max_images {
+    let (mut kept, mut kept_bytes) = (0, 0_usize);
+    let dropped = shown.iter().find(|(_, count, bytes, unseen)| {
+        let fits = kept + count <= max_images && kept_bytes.saturating_add(*bytes) <= max_bytes;
+        if *unseen || fits {
             kept += count;
+            kept_bytes = kept_bytes.saturating_add(*bytes);
             false
         } else {
             true
         }
     })?;
     Some(dropped.0 + 1)
+}
+
+/// The index after the newest result with images in the window of
+/// `items`: where an image trim that leaves out every image it shows,
+/// those no step has seen included, points.
+pub(crate) fn after_images(items: &[Item], before: u64) -> Option<u64> {
+    with_images(items, before)
+        .next()
+        .map(|(at, _)| before + u64::try_from(at).unwrap_or(u64::MAX) + 1)
+}
+
+/// The results with images the window of `items` still shows, newest
+/// first, each with where it is among `items`.
+fn with_images(items: &[Item], before: u64) -> impl Iterator<Item = (usize, &[Image])> {
+    let from = images_trimmed(items).max(trimmed(items));
+    let start = items
+        .iter()
+        .rposition(|item| matches!(item, Item::Summary { .. }))
+        .unwrap_or(0);
+    let index = move |at: usize| before + u64::try_from(at).unwrap_or(u64::MAX);
+    items
+        .iter()
+        .enumerate()
+        .skip(start)
+        .rev()
+        .take_while(move |(at, _)| index(*at) >= from)
+        .filter_map(|(at, item)| match item {
+            Item::Outcome {
+                outcome: Outcome::Shown { media, .. },
+                ..
+            } if !media.is_empty() => Some((at, media.as_slice())),
+            _ => None,
+        })
+}
+
+/// How many bytes of image data `media` hold in memory.
+fn held(media: &[Image]) -> usize {
+    media.iter().fold(0_usize, |sum, image| {
+        sum.saturating_add(image.media.data.len())
+    })
 }
 
 /// How many bytes of the conversation of `items` a request would send if
@@ -133,11 +173,11 @@ pub(crate) fn sent(
     let said = window.iter().flat_map(|message| &message.content);
     said.map(|content| match content {
         Content::Text(text) => text.len(),
-        Content::ToolResult { text, images, .. } => text.len() + image_bytes(images),
+        Content::ToolResult { text, images, .. } => text.len().saturating_add(image_bytes(images)),
         Content::ToolUse { name, input, .. } => name.len() + input.to_string().len(),
         Content::Other(_) => 0,
     })
-    .sum()
+    .fold(0, usize::saturating_add)
 }
 
 /// The request for a summary: everything the steps have seen, then `ask`.
@@ -156,7 +196,7 @@ pub(crate) fn to_summarise(
 /// What the images of a result count as among bytes of text: two for each
 /// token, as the mind counts text.
 pub(crate) fn image_bytes(images: &[Media]) -> usize {
-    let tokens: u64 = images.iter().map(image_tokens).sum();
+    let tokens = images.iter().map(image_tokens).fold(0, u64::saturating_add);
     usize::try_from(tokens.saturating_mul(2)).unwrap_or(usize::MAX)
 }
 
@@ -429,7 +469,7 @@ fn said(block: &Block) -> Content {
 /// if it is left out and longer than the note or has images. Its images
 /// follow its text, or a line for each says it was left out.
 fn result(tool_use: &str, outcome: &Outcome, max: usize, shows: Shows) -> Content {
-    let media: &[Media] = match outcome {
+    let media: &[Image] = match outcome {
         Outcome::Shown { media, .. } => media,
         _ => &[],
     };
@@ -460,10 +500,10 @@ fn result(tool_use: &str, outcome: &Outcome, max: usize, shows: Shows) -> Conten
     }
     let mut text = fitted(text, max);
     let images = if shows.images {
-        media.to_vec()
+        media.iter().map(|image| image.media.clone()).collect()
     } else {
         for image in media {
-            text.push_str(&unshown(image));
+            text.push_str(&unshown(&image.media));
         }
         Vec::new()
     };
@@ -704,11 +744,15 @@ mod tests {
             tool_use,
             Outcome::Shown {
                 output: json!(tool_use),
-                media: vec![Media {
-                    media_type: "image/jpeg".into(),
-                    width,
-                    height: 10,
-                    data: "AAAA".into(),
+                media: vec![Image {
+                    media: Media {
+                        media_type: "image/jpeg".into(),
+                        width,
+                        height: 10,
+                        data: "AAAA".into(),
+                    },
+                    bytes: 3,
+                    sha256: String::new(),
                 }],
             },
         )
@@ -737,12 +781,12 @@ mod tests {
             shown("c", 3),
             shown("d", 4),
         ];
-        assert_eq!(image_trim(&items, 0, 4), None);
+        assert_eq!(image_trim(&items, 0, 4, usize::MAX), None);
         // c and d have not been shown: they stay, even past the limit.
-        assert_eq!(image_trim(&items, 0, 1), Some(5));
-        assert_eq!(image_trim(&items, 0, 3), Some(3));
+        assert_eq!(image_trim(&items, 0, 1, usize::MAX), Some(5));
+        assert_eq!(image_trim(&items, 0, 3, usize::MAX), Some(3));
         // Counted from where the history starts.
-        assert_eq!(image_trim(&items, 100, 3), Some(103));
+        assert_eq!(image_trim(&items, 100, 3, usize::MAX), Some(103));
 
         let mut trimmed = items.to_vec();
         trimmed.push(Item::ImagesTrimmed { before: 5 });
@@ -750,9 +794,44 @@ mod tests {
             images_in(&window(&trimmed, 0, usize::MAX, true, "")),
             [3, 4]
         );
-        assert_eq!(image_trim(&trimmed, 0, 2), None);
+        assert_eq!(image_trim(&trimmed, 0, 2, usize::MAX), None);
         assert!(images_in(&window(&trimmed, 0, usize::MAX, false, "")).is_empty());
         assert!(images_in(&to_summarise(&trimmed, 0, "sum up", usize::MAX, "")).is_empty());
+    }
+
+    #[test]
+    fn an_image_trim_holds_at_most_so_many_bytes_of_data() {
+        // Each image holds four bytes of data.
+        let items = [
+            prompt("look"),
+            step(1, vec![tool_use("a")]),
+            shown("a", 1),
+            step(3, vec![tool_use("b")]),
+            shown("b", 2),
+            step(5, vec![tool_use("c")]),
+            shown("c", 3),
+        ];
+        assert_eq!(image_trim(&items, 0, usize::MAX, 12), None);
+        assert_eq!(image_trim(&items, 0, usize::MAX, 11), Some(3));
+        assert_eq!(image_trim(&items, 0, usize::MAX, 4), Some(5));
+        // What no step has seen stays, however much it holds.
+        assert_eq!(image_trim(&items, 0, usize::MAX, 0), Some(5));
+    }
+
+    #[test]
+    fn leaving_out_every_image_points_past_the_newest() {
+        let items = [
+            prompt("look"),
+            step(1, vec![tool_use("a"), tool_use("b")]),
+            shown("a", 1),
+            outcome("b", Outcome::Output(json!("text"))),
+        ];
+        assert_eq!(after_images(&items, 10), Some(13));
+        let mut trimmed = items.to_vec();
+        trimmed.push(Item::ImagesTrimmed { before: 13 });
+        assert_eq!(after_images(&trimmed, 10), None);
+        assert!(images_in(&window(&trimmed, 10, usize::MAX, true, "")).is_empty());
+        assert_eq!(after_images(&items[..2], 0), None);
     }
 
     #[test]
@@ -766,7 +845,7 @@ mod tests {
         let messages = window(&items, 0, usize::MAX, true, "");
         assert_eq!(messages[2].content, [told("a", LEFT_OUT, false)]);
         assert_eq!(
-            image_trim(&items, 0, 0),
+            image_trim(&items, 0, 0, usize::MAX),
             None,
             "nothing a trim left out is counted"
         );
