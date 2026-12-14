@@ -953,32 +953,48 @@ impl Mind {
     /// The model could not answer the request that carried `seen`. The mind
     /// stops until it is prompted.
     ///
-    /// A request that showed images and that the API refused as written
+    /// A request that showed images and whose content the API refused
     /// ([`ModelError::refused`]) may have been refused for one of them: a
     /// model refuses an image it cannot read, and every request after would
     /// show it again. So every image it showed is left out from then on,
-    /// those no step has seen included, before the failure is recorded. A
-    /// request the API was busy for, or never got, keeps its images. A long
-    /// run of base64 in the error, which a server may echo, is left out of
-    /// it.
+    /// those no step has seen included, before the failure is recorded. Any
+    /// other failure keeps its images. The error is kept as
+    /// [`tidy_error`](crate::tidy_error) leaves it, told the images the
+    /// mind holds, which include those the request showed.
     pub fn failed(&mut self, seen: u64, error: &ModelError) -> Vec<Output> {
         let Some(asking) = self.asking.take_if(|asking| asking.seen == seen) else {
             return Vec::new();
         };
         let mut outputs = Vec::new();
-        let refused = error.refused;
-        let mut error = error.message.clone();
-        if asking.images {
-            // Only a request the API refused as written may have been
-            // refused for an image; one it was busy for, or never got,
-            // keeps its images for the next.
-            if refused {
-                self.leave_out_images(&mut outputs);
-            }
-            error = elide_base64(&error);
+        let error_text = self.tidy_error(&error.message);
+        if asking.images && error.refused {
+            self.leave_out_images(&mut outputs);
         }
-        self.append(Item::Failed { error }, &mut outputs);
+        self.append(Item::Failed { error: error_text }, &mut outputs);
         outputs
+    }
+
+    /// `error` as [`tidy_error`](crate::tidy_error) leaves it, told the
+    /// images the mind holds: as a host may log a model's error.
+    pub fn tidy_error(&self, error: &str) -> String {
+        crate::tidy_error(error, &self.held_images())
+    }
+
+    /// The base64 data of every image the mind holds.
+    fn held_images(&self) -> Vec<&str> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Outcome {
+                    outcome: Outcome::Shown { media, .. },
+                    ..
+                } => Some(media),
+                _ => None,
+            })
+            .flatten()
+            .map(|image| image.media.data.as_str())
+            .filter(|data| !data.is_empty())
+            .collect()
     }
 
     /// Leaves out of every request from now on each image the window shows,
@@ -2753,34 +2769,6 @@ fn not_meant(table: &Table, name: &str) -> String {
 fn join(names: &[Name]) -> String {
     let names: Vec<&str> = names.iter().map(Name::as_str).collect();
     names.join(", ")
-}
-
-/// `error` with each run of 200 or more characters that base64 may hold
-/// replaced by a note: a server may echo the request it refused, images
-/// and all, and a history keeps no image in an error.
-fn elide_base64(error: &str) -> String {
-    const LONGEST: usize = 200;
-    let base64 = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=');
-    let mut out = String::with_capacity(error.len().min(4096));
-    let mut run = String::new();
-    let flush = |run: &mut String, out: &mut String| {
-        if run.len() >= LONGEST {
-            out.push_str("[base64 elided]");
-        } else {
-            out.push_str(run);
-        }
-        run.clear();
-    };
-    for c in error.chars() {
-        if base64(c) {
-            run.push(c);
-        } else {
-            flush(&mut run, &mut out);
-            out.push(c);
-        }
-    }
-    flush(&mut run, &mut out);
-    out
 }
 
 fn index(len: usize) -> u64 {

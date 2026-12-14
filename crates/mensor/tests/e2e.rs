@@ -3072,3 +3072,73 @@ async fn media_of_the_wrong_shape_settles_its_call_as_an_error_live_and_held() {
         .collect();
     assert_eq!(errors, [(Some(first), true), (Some(second), true)]);
 }
+
+#[tokio::test]
+async fn an_image_a_model_error_echoes_is_never_kept_or_told() {
+    let server = Server::start(Config::default()).await;
+    // The provider echoes the request: the image, a piece of it, its slashes
+    // escaped, and as a data URL.
+    let echoed = format!(
+        "the model answered 400: invalid_request_error: could not read {PIXEL} \
+         (from '{}…'), data:image/png;base64,{PIXEL}",
+        &PIXEL[..20]
+    );
+    let told = echoed.clone();
+    server
+        .model
+        .then(vec![own("tu_1", "snap", json!({}))])
+        .failing_with(move |_| mensor_mind::ModelError::new(told));
+    let dial = WebSocket::new(server.attach());
+    let (_hand, _task) = hand_doing(dial, fresh("m", "cam"), Capabilities::new().with(Camera));
+    server.settled_with("m", &["cam"]).await;
+    server.prompt("m", "take a picture").await;
+    eventually("the failure is stored", || async {
+        server
+            .history("m")
+            .iter()
+            .any(|item| matches!(item, Item::Failed { .. }))
+    })
+    .await;
+
+    let start = &PIXEL[..8];
+    let failed = server
+        .history("m")
+        .into_iter()
+        .find_map(|item| match item {
+            Item::Failed { error } => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!failed.contains(start), "{failed}");
+    assert!(
+        failed.contains("could not read [base64 elided]"),
+        "{failed}"
+    );
+
+    let http = client();
+    let history = http
+        .get(server.api("/minds/m/history"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(history.contains("\"failed\""), "{history}");
+    assert!(!history.contains(start), "{history}");
+    let mut events = http
+        .get(server.api("/minds/m/events"))
+        .send()
+        .await
+        .unwrap();
+    let mut stream = String::new();
+    while !stream.contains("\"failed\"") {
+        let chunk = timeout(Duration::from_secs(5), events.chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        stream.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    assert!(!stream.contains(start), "{stream}");
+}

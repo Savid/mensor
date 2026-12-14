@@ -49,7 +49,10 @@ pub use mind::{
     Conflict, Mind, NoHand, Output, Prompted, Report, Settings, State, Status, Unbranched, Untold,
     in_force,
 };
-pub use model::{Content, Message, ModelError, ModelReply, ModelRequest, Role, Tool, image_tokens};
+pub use model::{
+    Content, LONGEST_ERROR, Message, ModelError, ModelReply, ModelRequest, Role, Tool,
+    image_tokens, tidy_error,
+};
 pub use store::{
     KNOWING, Latest, MadeFrom, MemoryStore, MindRecord, MindSettings, Origin, Store, StoreError,
     Trim, prompt_under, tail_from,

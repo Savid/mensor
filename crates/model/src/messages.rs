@@ -524,7 +524,7 @@ impl Parts {
             }
             Event::MessageStop => self.ended = true,
             Event::Error { error } => {
-                self.error = Some(crate::said(&json!({"error": error}).to_string()));
+                self.error = Some(crate::said(&json!({"error": error}).to_string(), &[]));
             }
             Event::Other => {}
         }
