@@ -88,8 +88,8 @@ The history keeps each image. The model sees a note such as
 `[image left out: 96×64 png]` for images outside its window. A summary
 uses text alone. If the model's API refuses what a request with images
 holds (400, 413, 415 or 422), later requests omit those images so a
-rejected image cannot keep the mind from continuing. Other failures keep
-them.
+rejected image cannot keep the mind from continuing: the mind asks again
+at once without them. Other failures keep them.
 
 ## Delivery
 

@@ -1134,32 +1134,28 @@ fn a_bad_image_is_stored_as_an_error_and_acked_even_on_reconnect() {
 }
 
 #[test]
-fn a_request_with_images_that_is_refused_leaves_them_out_from_then_on() {
+fn a_request_with_images_that_is_refused_is_asked_again_once_without_them() {
     let mut host = Host::new();
     host.attach(&hello("boot-1"));
     host.prompt("what colour is the card?");
     host.reply(vec![bash("tu_1", "draw")]);
     host.result_from("a1", 1, Reply::shown(json!("seen"), vec![picture(30, 60)]));
     assert_eq!(shown_images(&host), vec![vec![30]]);
+    let asked = host.asked.len();
 
     // The model refuses the image, and says so with all of it.
     let seen = host.asked.last().unwrap().seen;
     let echoed = format!("400: could not read {}", "QUJD".repeat(100));
-    let outputs = host.mind.failed(seen, &ModelError::refused(echoed));
+    let outputs = host.mind.failed(seen, &ModelError::refused(echoed.clone()));
     host.perform(outputs);
     assert!(matches!(
-        host.stored.iter().rev().nth(1),
+        host.stored.last(),
         Some(Item::ImagesTrimmed { .. })
     ));
-    assert_eq!(
-        host.stored.last(),
-        Some(&Item::Failed {
-            error: "400: could not read [base64 elided]".into()
-        })
-    );
 
-    // The next prompt is asked without it, and its note says what it was.
-    host.prompt("try again");
+    // It is asked again at once, without the image, whose note says what
+    // it was.
+    assert_eq!(host.asked.len(), asked + 1);
     assert_eq!(shown_images(&host), Vec::<Vec<u32>>::new());
     let texts: Vec<String> = host
         .asked
@@ -1174,6 +1170,23 @@ fn a_request_with_images_that_is_refused_leaves_them_out_from_then_on() {
         })
         .collect();
     assert_eq!(texts, ["seen\n[image left out: 30×60 png]"]);
+
+    // Refused again, with no image to blame, the mind stops.
+    let seen = host.asked.last().unwrap().seen;
+    let outputs = host.mind.failed(seen, &ModelError::refused(echoed));
+    host.perform(outputs);
+    assert_eq!(
+        host.stored.last(),
+        Some(&Item::Failed {
+            error: "400: could not read [base64 elided]".into()
+        })
+    );
+    assert_eq!(host.asked.len(), asked + 1);
+
+    // The next prompt is asked without the image too.
+    host.prompt("try again");
+    assert_eq!(host.asked.len(), asked + 2);
+    assert_eq!(shown_images(&host), Vec::<Vec<u32>>::new());
 }
 
 #[test]

@@ -49,8 +49,10 @@ forks, and the `Store` trait (`src/store.rs`).
   had not been shown before a summary is lost to it. This is accepted.
 - The image count limit spares results no step has seen. A request with
   images whose content the API refused (`ModelError::refused`: 400, 413,
-  415 or 422), and an explicit `trim`, leave out all current images. Any
-  other failure (401, 403, 404, busy, unreachable, 5xx) keeps them. Each
+  415 or 422), and an explicit `trim`, leave out all current images; after
+  the refusal the model is asked again at once, which shows no image, so
+  once at most. Any other failure (401, 403, 404, busy, unreachable, 5xx)
+  keeps them. Each
   change to the window is recorded in the history.
 - `Settings::max_image_bytes` bounds the image data a mind holds: past it,
   an image trim leaves the older out, shown or not. The mind lets go of the
