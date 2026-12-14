@@ -2786,8 +2786,6 @@ impl mensor_hand::Capability for Camera {
 
 #[tokio::test]
 async fn an_image_a_hand_returns_reaches_the_model_and_is_served_but_never_listed() {
-    use mensor_model::{Config as ModelConfig, Credential, Exchange, ToolImages};
-
     let server = Server::start(Config::default()).await;
     server
         .model
@@ -2814,8 +2812,16 @@ async fn an_image_a_hand_returns_reaches_the_model_and_is_served_but_never_liste
     assert_eq!(images.len(), 1);
     assert_eq!(images[0].data, PIXEL);
 
-    // Each API sends it, in the result by default and after the results
-    // if asked.
+    sent_by_each_api(&requests[1]);
+
+    listed_but_never_carried(&server).await;
+}
+
+/// Each API sends the image of `request`'s result, in the result by
+/// default and after the results if asked.
+fn sent_by_each_api(request: &ModelRequest) {
+    use mensor_model::{Api, Config as ModelConfig, Credential, Exchange, ToolImages};
+
     for placed in [ToolImages::InResult, ToolImages::AfterResults] {
         for mut config in [
             ModelConfig::messages(Credential::ApiKey("sk".into()), "claude-opus-5-5"),
@@ -2823,7 +2829,7 @@ async fn an_image_a_hand_returns_reaches_the_model_and_is_served_but_never_liste
             ModelConfig::responses("sk", "gpt-6.2"),
         ] {
             config.tool_images = placed;
-            let body = Exchange::new(&config, &requests[1]).post().body;
+            let body = Exchange::new(&config, request).post().body;
             assert_eq!(
                 body.matches(PIXEL).count(),
                 1,
@@ -2831,21 +2837,20 @@ async fn an_image_a_hand_returns_reaches_the_model_and_is_served_but_never_liste
                 config.api
             );
             let shape = match config.api {
-                mensor_model::Api::Messages => {
+                Api::Messages => {
                     r#""type":"image","source":{"type":"base64","media_type":"image/png""#
                 }
-                mensor_model::Api::Chat => {
-                    r#""type":"image_url","image_url":{"url":"data:image/png;base64,"#
-                }
-                mensor_model::Api::Responses => {
-                    r#""type":"input_image","image_url":"data:image/png;base64,"#
-                }
+                Api::Chat => r#""type":"image_url","image_url":{"url":"data:image/png;base64,"#,
+                Api::Responses => r#""type":"input_image","image_url":"data:image/png;base64,"#,
             };
             assert!(body.contains(shape), "{:?} {placed:?}: {body}", config.api);
         }
     }
+}
 
-    // The history and its events describe the image, and never carry it.
+/// The history and its events describe the image of mind `m`'s one
+/// outcome, and never carry it: its bytes come from the media endpoint.
+async fn listed_but_never_carried(server: &Server) {
     let http = client();
     let at = server
         .history("m")
@@ -2916,8 +2921,11 @@ fn base64_decode(data: &str) -> Vec<u8> {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest as _;
+    use std::fmt::Write as _;
     sha2::Sha256::digest(bytes)
         .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
 }

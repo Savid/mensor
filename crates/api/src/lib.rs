@@ -11,6 +11,8 @@
 pub mod access;
 
 pub use access::{Access, NotRoot, Token, authorized, local, mind_token};
+use std::fmt::Write as _;
+
 use base64::Engine as _;
 use mensor_mind::{Item, MadeFrom, Media, MindRecord, MindSettings, Outcome, State, Switch, Trim};
 use mensor_protocol::{CallId, Name};
@@ -297,10 +299,13 @@ impl<'a> MediaInfo<'a> {
             width: image.width,
             height: image.height,
             bytes: decoded.len(),
-            sha256: Sha256::digest(&decoded)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
+            sha256: Sha256::digest(&decoded).iter().fold(
+                String::with_capacity(64),
+                |mut hex, byte| {
+                    let _ = write!(hex, "{byte:02x}");
+                    hex
+                },
+            ),
         }
     }
 }

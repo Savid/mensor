@@ -1404,15 +1404,7 @@ impl Mind {
                     self.append(item, outputs);
                 }
                 Next::Ask if self.asking.is_none() && self.may_ask() => {
-                    if let Some(before) = self.due_trim() {
-                        self.append(Item::Trimmed { before }, outputs);
-                    }
-                    if self.settings.images
-                        && let Some(before) =
-                            image_trim(&self.items, self.before, self.settings.max_images)
-                    {
-                        self.append(Item::ImagesTrimmed { before }, outputs);
-                    }
+                    self.trim_due(outputs);
                     let (request, under) = self.request();
                     self.asking = Some(Asking {
                         seen: request.seen,
@@ -2244,6 +2236,19 @@ impl Mind {
         };
         self.counted(messages)
             .is_some_and(|counted| counted >= limit)
+    }
+
+    /// Leaves out of the next request what the mind's settings say it
+    /// should: older results, and older images.
+    fn trim_due(&mut self, outputs: &mut Vec<Output>) {
+        if let Some(before) = self.due_trim() {
+            self.append(Item::Trimmed { before }, outputs);
+        }
+        if self.settings.images
+            && let Some(before) = image_trim(&self.items, self.before, self.settings.max_images)
+        {
+            self.append(Item::ImagesTrimmed { before }, outputs);
+        }
     }
 
     /// Where the mind's settings have it trim before its next request, if
