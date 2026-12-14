@@ -175,7 +175,7 @@ impl<R: Run> Android<R> {
 impl<R: Run> Device for Android<R> {
     fn window(&self) -> BoxFuture<'_, Result<Window, ScreenError>> {
         Box::pin(async move {
-            let text = self.text("dumpsys", &["window"]).await?;
+            let text = self.text("dumpsys", &["window", "-a"]).await?;
             window::parse(&text).map_err(ScreenError::Failed)
         })
     }
@@ -208,7 +208,59 @@ impl<R: Run> Device for Android<R> {
                 .run("screencap", &[])
                 .await
                 .map_err(ScreenError::Failed)?;
-            image::decode(&raw).map_err(ScreenError::Failed)
+            // Decoding a frame of millions of pixels takes a while: off the
+            // runtime, which the hand's connection shares.
+            tokio::task::spawn_blocking(move || image::decode(&raw))
+                .await
+                .map_err(|error| {
+                    ScreenError::Failed(format!("decoding the capture failed: {error}"))
+                })?
+                .map_err(ScreenError::Failed)
+        })
+    }
+
+    fn setting<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, ScreenError>> {
+        Box::pin(async move {
+            let said = self
+                .text("cmd", &["settings", "get", namespace, key])
+                .await?;
+            let value = said.trim();
+            Ok((value != "null").then(|| value.to_owned()))
+        })
+    }
+
+    fn home(&self) -> BoxFuture<'_, Result<Vec<String>, ScreenError>> {
+        Box::pin(async move {
+            let said = self
+                .text(
+                    "cmd",
+                    &[
+                        "package",
+                        "resolve-activity",
+                        "--brief",
+                        "-a",
+                        "android.intent.action.MAIN",
+                        "-c",
+                        "android.intent.category.HOME",
+                    ],
+                )
+                .await?;
+            Ok(components(&said))
+        })
+    }
+
+    fn fragments<'a>(
+        &'a self,
+        activity: &'a str,
+        task: Option<u32>,
+    ) -> BoxFuture<'a, Result<Vec<String>, ScreenError>> {
+        Box::pin(async move {
+            let said = self.text("dumpsys", &["activity", "top"]).await?;
+            Ok(fragments(&said, activity, task))
         })
     }
 
@@ -228,6 +280,68 @@ impl<R: Run> Device for Android<R> {
             }
         })
     }
+}
+
+/// The packages of the components `resolve-activity --brief` names.
+fn components(said: &str) -> Vec<String> {
+    let mut packages = Vec::new();
+    for line in said.lines().map(str::trim) {
+        if let Some((package, _)) = line.split_once('/')
+            && !line.contains(' ')
+            && !packages.iter().any(|known| known == package)
+        {
+            packages.push(package.to_owned());
+        }
+    }
+    packages
+}
+
+/// The fragments added to `activity` (`package/.Activity`) in `task`, from
+/// `dumpsys activity top`: the names in its `#0: Name{` lines. When the
+/// activity is not found in that task, those of every one of its kind.
+fn fragments(said: &str, activity: &str, task: Option<u32>) -> Vec<String> {
+    let header = format!("ACTIVITY {activity} ");
+    let id = task.map(|task| format!("id={task}"));
+    let mut names = Vec::new();
+    let mut found = false;
+    let mut in_task = id.is_none();
+    let mut inside = false;
+    for line in said.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("TASK ") {
+            in_task = id
+                .as_deref()
+                .is_none_or(|id| trimmed.split(' ').any(|word| word == id));
+            inside = false;
+            continue;
+        }
+        if trimmed.starts_with("ACTIVITY ") {
+            inside = in_task && trimmed.starts_with(&header);
+            found |= inside;
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        let Some((number, rest)) = trimmed.split_once(": ") else {
+            continue;
+        };
+        if number.starts_with('#')
+            && number[1..].chars().all(|c| c.is_ascii_digit())
+            && let Some((name, _)) = rest.split_once('{')
+            && !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$')
+            && !names.iter().any(|known| known == name)
+        {
+            names.push(name.to_owned());
+        }
+    }
+    if !found && task.is_some() {
+        return fragments(said, activity, None);
+    }
+    names
 }
 
 /// `text` as `input text` takes it: `%s` for each space. [`Act::Text`]
@@ -368,10 +482,71 @@ mod tests {
         assert!(
             matches!(phone.window().await, Err(ScreenError::Failed(e)) if e.contains("no service"))
         );
+        assert!(
+            phone
+                .run
+                .ran
+                .lock()
+                .unwrap()
+                .contains(&"dumpsys window -a".to_owned())
+        );
         phone.tree(true).await.unwrap();
         let ran = phone.run.ran.lock().unwrap();
         assert!(ran.contains(&"uiautomator dump --compressed /dev/stdout".to_owned()));
         assert!(ran.contains(&"uiautomator dump /dev/stdout".to_owned()));
+    }
+
+    #[test]
+    fn the_home_app_and_the_fragments_in_front_are_read() {
+        assert_eq!(
+            components(
+                "priority=0 preferredOrder=0 match=0x108000\ncom.android.launcher3/.uioverrides.QuickstepLauncher\n"
+            ),
+            ["com.android.launcher3"]
+        );
+        let top = "\
+TASK 1000:com.android.settings.root id=40 userId=0 displayId=0(type=INTERNAL)
+  ACTIVITY com.android.settings/.Settings 1fccf44 pid=7316 userId=0
+    Added Fragments:
+      #0: TopLevelSettings{8fa2e72} (80589226 id=0x7f0a0442)
+TASK 1000:com.android.settings id=41 userId=0 displayId=0(type=INTERNAL)
+  ACTIVITY com.android.settings/.SubSettings bc1cde6 pid=7316 userId=0
+      Added Fragments:
+        #0: ReportFragment{c42058d #0 androidx.lifecycle.LifecycleDispatcher.report_fragment_tag}
+    #0: AutofillManager
+    Added Fragments:
+      #0: ConversationListSettings{11f0828} (705431da id=0x7f0a0442)
+";
+        assert_eq!(
+            fragments(top, "com.android.settings/.SubSettings", Some(41)),
+            ["ReportFragment", "ConversationListSettings"]
+        );
+        // Not in the task named: every page of its kind, to be safe.
+        assert_eq!(
+            fragments(top, "com.android.settings/.SubSettings", Some(40)),
+            ["ReportFragment", "ConversationListSettings"]
+        );
+        // In another task, a page of the same kind is not this one's.
+        let two = format!(
+            "{top}TASK 1000:com.android.settings id=42 userId=0\n  ACTIVITY com.android.settings/.SubSettings 9a pid=1\n    Added Fragments:\n      #0: DisplaySettings{{1}} (x)\n"
+        );
+        assert_eq!(
+            fragments(&two, "com.android.settings/.SubSettings", Some(42)),
+            ["DisplaySettings"]
+        );
+        assert_eq!(
+            fragments(&two, "com.android.settings/.SubSettings", None),
+            [
+                "ReportFragment",
+                "ConversationListSettings",
+                "DisplaySettings"
+            ]
+        );
+        assert_eq!(
+            fragments(top, "com.android.settings/.Settings", Some(40)),
+            ["TopLevelSettings"]
+        );
+        assert!(fragments(top, "org.example/.Main", None).is_empty());
     }
 
     #[tokio::test]

@@ -234,16 +234,14 @@ pub(super) fn shown(nodes: &[Node], all: bool, screen: (u32, u32)) -> Vec<Shown<
             node.text.clone()
         }
     };
-    let inside = |inner: usize, outer: usize| {
-        let mut at = nodes[inner].parent;
-        while let Some(parent) = at {
-            if parent == outer {
-                return true;
-            }
-            at = nodes[parent].parent;
+    // Where each element's subtree ends: the elements come parent first, so
+    // an element's own are those after it up to there.
+    let mut end: Vec<usize> = (1..=nodes.len()).collect();
+    for index in (0..nodes.len()).rev() {
+        if let Some(parent) = nodes[index].parent.filter(|&parent| parent < index) {
+            end[parent] = end[parent].max(end[index]);
         }
-        false
-    };
+    }
     let mut labels: Vec<String> = nodes.iter().map(own).collect();
     let mut absorbed = vec![false; nodes.len()];
     for (index, node) in nodes.iter().enumerate() {
@@ -251,18 +249,21 @@ pub(super) fn shown(nodes: &[Node], all: bool, screen: (u32, u32)) -> Vec<Shown<
             continue;
         }
         let mut borrowed = Vec::new();
-        for inner in index + 1..nodes.len() {
-            if !inside(inner, index) {
-                break;
-            }
-            let label = own(&nodes[inner]);
-            if label.is_empty() || actionable(&nodes[inner]) {
+        let mut inner = index + 1;
+        while inner < end[index] {
+            if actionable(&nodes[inner]) {
+                // What is inside another such element names that one.
+                inner = end[inner];
                 continue;
             }
-            absorbed[inner] = true;
-            if borrowed.len() < BORROWED {
-                borrowed.push(label);
+            let label = own(&nodes[inner]);
+            if !label.is_empty() {
+                absorbed[inner] = true;
+                if borrowed.len() < BORROWED {
+                    borrowed.push(label);
+                }
             }
+            inner += 1;
         }
         labels[index] = borrowed.join(" · ");
     }
@@ -432,6 +433,42 @@ mod tests {
         assert!(!written.lines.contains(" text \""));
         // With all, the absorbed texts are listed too.
         assert!(super::shown(&nodes, true, (1440, 3040)).len() > 30);
+    }
+
+    #[test]
+    fn a_deep_chain_of_unnamed_buttons_is_shown_in_linear_time() {
+        // Each button is inside the one before, and only the last has text:
+        // each names itself by what is inside it, so all are walked, and
+        // walking each one's subtree again would be quadratic at least.
+        let depth: usize = 50_000;
+        let nodes: Vec<Node> = (0..depth)
+            .map(|index| Node {
+                class: "android.widget.Button".into(),
+                text: if index + 1 == depth {
+                    "Deep".into()
+                } else {
+                    String::new()
+                },
+                bounds: Rect::of(0, 0, 10, 10),
+                flags: Flags {
+                    clickable: index % 2 == 0,
+                    ..Flags::default()
+                },
+                parent: index.checked_sub(1),
+                ..Node::default()
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let shown = shown(&nodes, false, (100, 100));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // The text names the button it is in, and only that one.
+        let named: Vec<&str> = shown
+            .iter()
+            .filter(|shown| !shown.label.is_empty())
+            .map(|shown| shown.label.as_str())
+            .collect();
+        assert_eq!(named, ["Deep"]);
+        assert_eq!(shown.len(), depth / 2);
     }
 
     #[test]
