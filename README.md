@@ -64,7 +64,7 @@ curl -sN $api/m/events
 
 | Hand | Runs | Reaches its mind by | Can do |
 | --- | --- | --- | --- |
-| `mensor hand` | in its own process, anywhere | WebSocket | `commands`, `files`, `clone` |
+| `mensor hand` | in its own process, anywhere | WebSocket | `commands`, `files`, `clone`, harnesses |
 | `local` of `mensor run` | in the host | memory | `commands`, `files`, `clone` |
 | `local` on Cloudflare | in the mind's Durable Object | memory | `files`, `fetch` |
 | your own program | anywhere | WebSocket, speaking [the protocol](docs/protocol.md) | what it declares |
@@ -75,12 +75,28 @@ curl -sN $api/m/events
 | `files` | `read`, `write`, `edit`, `list` | A relative path starts at `--dir`; nothing confines it. `read` returns at most 256 KiB. |
 | `fetch` | `fetch` | An HTTP request. Cloudflare only. |
 | `clone` | | Copies the hand, for `fork` and `clone_hand`. |
+| a harness, `--harness NAME=PATH` | its commands | Drives one environment through a program that keeps [harness-kit](https://github.com/Savid/harness-kit)'s contract: a terminal, a phone's screen, a browser. |
 
 - Every hand tool takes `hand`, optional while the mind has one. Calls to
   different hands run at once; calls to one hand, in order.
 - A new capability is a `mensor_hand::Capability`. A hand in another
   language speaks the protocol, as [examples/own-hand](examples/own-hand)
   and [examples/opencode](examples/opencode) do.
+- A harness is a program, not a library: `PATH schema` lists its
+  commands, and each becomes an operation of the capability `NAME` with
+  the command's input schema. A call runs `PATH --dir D --json request
+  '<input>'`, whose daemon keeps the environment between calls, and its
+  reply comes back with its images. `--harness-policy NAME=JSON|@FILE`
+  sets what the harness may do, such as an allow list: its fields are
+  kept from the model, and the policy's values sent instead. The session
+  lives in `--harness-dir NAME=DIR`, `<dir>/.harness/NAME` by default,
+  and is stopped when the hand ends.
+
+  ```bash
+  mensor hand --mind m --hand phone --capabilities '' \
+    --harness android=/usr/local/bin/android-harness \
+    --harness-policy android='{"allow": ["com.android.settings"]}'
+  ```
 - A result can include [images](docs/protocol.md#images). In
   [examples/image-hand](examples/image-hand) a hand draws a card and the
   model reads its colours.
@@ -136,7 +152,10 @@ released every hand: release a dead one with `POST /v1/minds/{m}/release`.
 | `--mind`, `--hand` | | Its mind and its name in it. `run` uses `--mind main` and the hand `local`. |
 | `--dir` | `.` | Where commands run. One process per directory. |
 | `--clones` | `<dir>.clones` | Where clones are copied. A process starts a hand on every copy there for its mind, so give each process its own. |
-| `--capabilities` | `commands,files,clone` | What it can do. |
+| `--capabilities` | `commands,files,clone` | What it can do. `''` is none, for a hand of harnesses alone. |
+| `--harness` | none | `NAME=PATH`: a [harness](#hands) to offer as the capability `NAME`. Repeat it for more. |
+| `--harness-policy` | none | `NAME=JSON` or `NAME=@FILE`: the policy that harness runs under. |
+| `--harness-dir` | `<dir>/.harness/NAME` | `NAME=DIR`: where its session lives, relative to `--dir`. A clone's is always in its copy. |
 
 | Variable | Default | |
 | --- | --- | --- |

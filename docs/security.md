@@ -23,6 +23,18 @@ die with it. Still open:
 - whatever holds the variables around mensor: a shell script, an init such
   as tini, a `docker exec` shell.
 
+## Harnesses
+
+A harness runs as the hand's user, without the hand's token or model
+keys, and so does the daemon it starts. Its policy, such as which apps or
+sites it may reach, is the hand's: the model never sees or sets a policy
+field. A harness enforces its policy itself, so a policy is only as strong
+as that harness: give a hand that holds a harness for confinement no
+`commands` or `files`, which reach past it. Its session directory, `sock`
+included, is the hand's user's, and whoever reaches `sock` drives the
+harness: within its policy when the harness takes it as it starts, and
+past it when the harness takes its policy with each request.
+
 ## Tokens
 
 With `MENSOR_TOKEN` set, every request needs `Authorization: Bearer <token>`,
