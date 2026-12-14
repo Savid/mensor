@@ -26,18 +26,25 @@ the machine.
     request that loosens it; the hand never edits requests for it.
   - A cancelled call kills the client, never the daemon, which finishes
     its action.
-  - A hand owns a session only once it has sent a request through it: a
-    hand that fails to start, cannot reach its mind, or connects and sits
-    idle leaves a daemon it finds alone. Whoever runs the hand awaits
+  - A hand owns a session of its own only once it has sent a request
+    through it: a hand that fails to start, cannot reach its mind, or
+    connects and sits idle leaves a daemon it finds alone, since
+    `--harness-dir` may point it at another's. A clone's state folder is
+    made for it alone, so its harnesses own their sessions from the start
+    (`Harness::claim`): letting a clone go, or undoing one, always runs
+    `stop` first, even one started again that has not driven them since. Whoever runs the hand awaits
     `Harness::stop` as the hand ends, before removing its folders: `stop
     --timeout 5000`, killed past eight seconds, whose exit says whether
     harness-kit made sure the daemon is gone. Dropping the last copy of an
     owned, unstopped one only asks.
   - A failed stop removes nothing: the daemon works in the hand's folder
     and harness-kit's record of it is in the session's. A clone's copy
-    and state are then kept, logged and recorded as left over, and the
-    next start of the hand runs `stop` on them first, removing them once
-    it exits 0 and starting no hand on such a copy.
+    and state are then kept and logged, the state marked `.stop-failed`.
+    The next start of the hand lists its own clones folder's `.state`,
+    takes each marked ID only if it is `<mind>~<hand>.<code>`, derives
+    the state and copy from that folder and the ID, refuses any reached
+    through a link, runs `stop` on them, removes them once it exits 0, and
+    starts no hand on such a copy. No absolute path is ever recorded.
 - A clone undone part-way is undone in order, on a task of its own that
   the call waits for, so cancelling the call cannot cut it short: each
   hand it started is stopped and awaited, its sessions with it, and only

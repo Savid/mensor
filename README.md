@@ -95,13 +95,16 @@ curl -sN $api/m/events
   declares no policy is refused one.
 - The session lives in `--harness-dir NAME=DIR`, or by default in a
   private folder outside the hand's directory,
-  `<clones>/.state/<ID>/NAME`, mode 0700, one per hand and per clone. A
-  hand owns a session once it sends a request through it, and leaves an
-  idle one alone. It ends the sessions it drove as it ends, before a
-  clone's copy is removed, with `PATH --dir D stop --timeout 5000`:
-  harness-kit ends the daemon. If that fails, the clone's copy and state
-  are kept and recorded in `<clones>/.state/leftovers.json`, and the next
-  start stops them again first.
+  `<clones>/.state/<ID>/NAME`, mode 0700, one per hand and per clone; a
+  clone's ID is its copy's, `<mind>~<hand>.<code>`. A hand owns a session
+  of its own once it sends a request through it, and leaves an idle one
+  alone, since `--harness-dir` may point it at another's. A clone's state
+  is made for it alone, so it owns its sessions from the start. A hand
+  ends the sessions it owns as it ends, and a clone's before its copy is
+  removed, with `PATH --dir D stop --timeout 5000`: harness-kit ends the
+  daemon. If that fails, the clone's copy and state are kept, its state
+  marked `.stop-failed`, and the next start finds such states in its own
+  clones folder, stops them again, and removes them only once stop exits 0.
 - A harness's `schema` says whether two sessions act on the same thing,
   such as one screen: `"sessions": "shared"`, which a harness that does not
   say is taken to be. A hand with a shared harness has no `clone`, so its

@@ -3702,3 +3702,144 @@ async fn a_hand_that_drove_a_session_ends_it() {
         "the session outlived its hand"
     );
 }
+
+/// A harness whose sessions are independent, which records each call as
+/// `$PWD|args`, makes its session's folder as it is driven, and whose stop
+/// fails while `stubborn` is beside it.
+const STUBBORN_HARNESS: &str = r#"#!/bin/sh
+here=$(dirname "$0")
+printf '%s|%s\n' "$PWD" "$*" >> "$here/calls"
+for last; do :; done
+case "$*" in
+  *" stop --timeout 5000") [ -e "$here/stubborn" ] && exit 1; exit 0 ;;
+esac
+case "$last" in
+  schema)
+    printf '{"commands":[{"name":"tap","description":"Tap.","input":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}],"sessions":"independent"}\n'
+    exit 0 ;;
+esac
+mkdir -p "$2"
+printf '{"code":0,"view":"tapped"}\n'
+exit 0
+"#;
+
+/// Answers a mind whose model clones `a1` and taps through the clone's
+/// harness.
+fn cloning_and_tapping(request: &ModelRequest) -> ModelReply {
+    let told = told(request);
+    reply(if told.contains("tapped") {
+        vec![text("Tapped in the clone.")]
+    } else if told.contains("a1-2") {
+        vec![own("tu_t", "tap", json!({"x": 1, "hand": "a1-2"}))]
+    } else {
+        vec![own("tu_c", "clone_hand", json!({}))]
+    })
+}
+
+#[tokio::test]
+async fn a_clone_started_again_and_let_go_at_once_stops_its_session_before_its_copy_goes() {
+    let server = guarded().await;
+    for _ in 0..3 {
+        server.model.then_with(cloning_and_tapping);
+    }
+    let root = tempfile::tempdir().unwrap();
+    let program = root.path().join("harness");
+    std::fs::write(&program, STUBBORN_HARNESS).unwrap();
+    std::fs::set_permissions(
+        &program,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
+    std::fs::create_dir(&dir).unwrap();
+    let harness = format!("a={}", program.display());
+    let start = || {
+        common::spawn(
+            env!("CARGO_BIN_EXE_mensor-hand"),
+            &[
+                "--url",
+                &server.attach(),
+                "--mind",
+                "m",
+                "--hand",
+                "a1",
+                "--dir",
+                dir.to_str().unwrap(),
+                "--clones",
+                clones.to_str().unwrap(),
+                "--harness",
+                &harness,
+            ],
+            &[("MENSOR_TOKEN", "fake-host-token")],
+        )
+    };
+    let calls = || std::fs::read_to_string(root.path().join("calls")).unwrap_or_default();
+    let stops = || {
+        calls()
+            .lines()
+            .filter(|line| line.ends_with(" stop --timeout 5000"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    // The clone drives its harness.
+    let mut hand = start();
+    server.settled_with("m", &["a1"]).await;
+    server.prompt("m", "clone yourself, and tap there").await;
+    eventually("the clone tapped", || async {
+        said(&server.history("m")) == ["Tapped in the clone."]
+    })
+    .await;
+    let copy = only_in(&clones.join("m"));
+    let session = clones
+        .join(".state")
+        .join(format!("m~{}", copy.file_name().unwrap().to_str().unwrap()))
+        .join("a");
+    assert!(
+        calls().contains(&format!("{}|--dir {} ", copy.display(), session.display())),
+        "{}",
+        calls()
+    );
+
+    // The process stops, and its clone's session does not.
+    std::fs::write(root.path().join("stubborn"), "").unwrap();
+    assert!(hand.terminate().success());
+    let failed = stops().len();
+    assert!(
+        stops()
+            .iter()
+            .any(|stop| stop.contains(&session.display().to_string())),
+        "{:?}",
+        stops()
+    );
+
+    // Started again, the clone is let go before any request: its session is
+    // still asked to end, and as it does not, its copy and state are kept.
+    let mut hand = start();
+    server.settled_with("m", &["a1", "a1-2"]).await;
+    server.host.release(&name("m"), name("a1-2")).await.unwrap();
+    server.settled_with("m", &["a1"]).await;
+    eventually("the clone's session is asked to end", || async {
+        stops().len() > failed && session.parent().unwrap().join(".stop-failed").exists()
+    })
+    .await;
+    assert!(
+        stops()
+            .last()
+            .unwrap()
+            .contains(&session.display().to_string())
+    );
+    assert!(copy.exists() && session.parent().unwrap().exists());
+    assert!(hand.terminate().success());
+
+    // Once its session can end, the next start removes both.
+    std::fs::remove_file(root.path().join("stubborn")).unwrap();
+    let asked = stops().len();
+    let _hand = start();
+    server.settled_with("m", &["a1"]).await;
+    eventually("the clone left over is removed", || async {
+        !copy.exists() && !session.parent().unwrap().exists()
+    })
+    .await;
+    assert_eq!(stops().len(), asked + 1, "{:?}", stops());
+}
