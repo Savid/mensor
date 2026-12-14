@@ -393,7 +393,29 @@ impl<'a> Exchange<'a> {
     /// request sent again. The Responses API refuses items it cannot read,
     /// such as another organization's encrypted reasoning: the request is
     /// sent again once without them.
+    ///
+    /// Every error this gives, of any kind and from any path, is first
+    /// told the request's own images ([`tidy_error`]): an API may echo
+    /// what it was sent in an error status, a reply that says it failed,
+    /// or a stream, and only this request knows which images it held.
     pub fn answered(&mut self, answer: Answer) -> Next {
+        let images = self.request.image_data();
+        let tidy = |error: ModelError| ModelError {
+            message: tidy_error(&error.message, &images),
+            ..error
+        };
+        match self.answered_as_told(answer) {
+            Next::Done(Err(error)) => Next::Done(Err(tidy(error))),
+            Next::Again { wait, why } => Next::Again {
+                wait,
+                why: tidy(why),
+            },
+            done @ Next::Done(Ok(_)) => done,
+        }
+    }
+
+    /// [`answered`](Self::answered), the errors as they were told.
+    fn answered_as_told(&mut self, answer: Answer) -> Next {
         let failure = match answer {
             Answer::Response { status, body, .. } if (200..300).contains(&status) => {
                 let read = match self.config.api {
@@ -419,7 +441,7 @@ impl<'a> Exchange<'a> {
             Answer::Unreachable(detail) => Failure {
                 status: None,
                 wait: None,
-                detail: tidy_error(&detail, &self.request.image_data()),
+                detail,
                 request_id: None,
             },
         };
@@ -963,9 +985,10 @@ mod tests {
         assert!(!refused(Answer::Unreachable("reset".into())));
     }
 
-    #[test]
-    fn an_error_that_echoes_the_requests_image_is_told_without_it() {
-        let pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    /// The test request, with the pixel in its first result.
+    fn request_with_pixel() -> ModelRequest {
         let mut request = request();
         let Content::ToolResult { images, .. } = &mut request.messages[2].content[0] else {
             unreachable!()
@@ -974,12 +997,18 @@ mod tests {
             media_type: "image/png".into(),
             width: 1,
             height: 1,
-            data: pixel.into(),
+            data: PIXEL.into(),
         });
+        request
+    }
+
+    #[test]
+    fn an_error_that_echoes_the_requests_image_is_told_without_it() {
+        let request = request_with_pixel();
         let mut config = config();
         config.max_retries = 0;
         let mut exchange = Exchange::new(&config, &request);
-        let echoed = format!("image source {pixel} is not valid, data:image/png;base64,{pixel}");
+        let echoed = format!("image source {PIXEL} is not valid, data:image/png;base64,{PIXEL}");
         let rejected = answer(400, &error("invalid_request_error", &echoed));
         let Next::Done(Err(error)) = exchange.answered(rejected) else {
             panic!("the call should be over");
@@ -990,6 +1019,51 @@ mod tests {
              is not valid, data:image/png;base64,[base64 elided]"
         );
         assert!(error.refused);
+    }
+
+    #[test]
+    fn no_error_of_any_kind_carries_the_requests_image() {
+        let request = request_with_pixel();
+        let echo = format!("could not read {PIXEL}");
+        let failed_reply = json!({"id": "resp_1", "status": "failed", "output": [],
+            "error": {"code": "invalid_image", "message": echo}});
+        let cases = [
+            // A Responses reply that says it failed, with 200.
+            (Config::responses("sk", "gpt"), answer(200, &failed_reply)),
+            // A reply that is not what the API writes, read back in part.
+            (
+                config(),
+                Answer::Response {
+                    status: 200,
+                    retry_after: None,
+                    request_id: None,
+                    body: format!("{{\"content\": \"{PIXEL}\""),
+                },
+            ),
+            // A stream that broke off saying why, and a server that is busy.
+            (config(), Answer::Unreachable(echo.clone())),
+            (config(), answer(529, &error("overloaded_error", &echo))),
+            (
+                Config::chat("sk", "gpt"),
+                answer(500, &json!({"error": {"message": echo}})),
+            ),
+        ];
+        for (mut config, answer) in cases {
+            config.max_retries = 0;
+            let mut exchange = Exchange::new(&config, &request);
+            let told = match exchange.answered(answer.clone()) {
+                Next::Done(Err(error)) | Next::Again { why: error, .. } => error.message,
+                Next::Done(Ok(_)) => panic!("{answer:?} is no reply"),
+            };
+            assert!(!told.contains(&PIXEL[..8]), "{answer:?}: {told}");
+        }
+        // Asked again, the error it says why with is told so too.
+        let config = config();
+        let mut exchange = Exchange::new(&config, &request);
+        let Next::Again { why, .. } = exchange.answered(Answer::Unreachable(echo)) else {
+            panic!("a lost request is sent again");
+        };
+        assert!(!why.message.contains(&PIXEL[..8]), "{}", why.message);
     }
 
     #[test]
