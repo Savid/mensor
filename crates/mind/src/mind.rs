@@ -2141,7 +2141,8 @@ impl Mind {
     }
 
     /// The hand a hand tool's use runs on. A use that names none means the
-    /// only hand the mind had when the step was stored.
+    /// only hand, of those the mind had when the step was stored, that can
+    /// do the tool; or, when none of them could, the only hand it had.
     fn hand_for(
         &self,
         named: Option<Result<Name, String>>,
@@ -2158,16 +2159,26 @@ impl Mind {
                 ));
             }
             None => {
+                let mut able = holders.iter().filter(|hand| self.had(hand, step_at));
                 let mut then = self.hands.keys().filter(|hand| self.had(hand, step_at));
-                match (then.next(), then.next()) {
+                match (able.next(), able.next()) {
                     (Some(only), None) => only.clone(),
-                    (None, _) => return Err("there was no hand to run this".into()),
                     (Some(_), Some(_)) => {
                         return Err(format!(
                             "say which hand runs this. These hands can do {tool}: {}.",
                             join(holders)
                         ));
                     }
+                    (None, _) => match (then.next(), then.next()) {
+                        (Some(only), None) => only.clone(),
+                        (None, _) => return Err("there was no hand to run this".into()),
+                        (Some(_), Some(_)) => {
+                            return Err(format!(
+                                "say which hand runs this. These hands can do {tool}: {}.",
+                                join(holders)
+                            ));
+                        }
+                    },
                 }
             }
         };

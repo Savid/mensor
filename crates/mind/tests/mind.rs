@@ -2021,6 +2021,57 @@ fn a_tool_use_says_which_hand_when_there_are_several() {
 }
 
 #[test]
+fn a_tool_use_that_names_no_hand_runs_on_the_only_hand_that_can_do_it() {
+    let mut host = Host::new();
+    host.attach(&hand("a1", "boot-a"));
+    let mut fetching = hand("w1", "boot-w");
+    fetching.capabilities = vec![capability("fetch", "fetch")];
+    host.attach(&fetching);
+    host.prompt("go");
+    host.reply(vec![
+        bash("tu_1", "ls"),
+        Block::ToolUse {
+            id: "tu_2".into(),
+            name: "fetch".into(),
+            input: json!({"url": "https://example.org"}),
+        },
+    ]);
+    assert_eq!(
+        host.sent_to(),
+        vec![
+            ("a1".into(), call(1, "ls")),
+            (
+                "w1".into(),
+                FromMind::Call(Call {
+                    id: 2,
+                    capability: "fetch".into(),
+                    operation: "fetch".into(),
+                    input: json!({"url": "https://example.org"}),
+                })
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_hand_that_joins_after_the_step_does_not_make_its_tool_use_ambiguous() {
+    let mut host = Host::new();
+    host.attach(&hand("a1", "boot-a"));
+    let mut fetching = hand("w1", "boot-w");
+    fetching.capabilities = vec![capability("fetch", "fetch")];
+    host.attach(&fetching);
+    host.prompt("list");
+    host.mind.detach(&name("a1"));
+    host.reply(vec![bash("tu_1", "ls")]);
+    // Another hand that runs commands joins before a1 is back: the step
+    // still meant a1, the only hand that could run bash when it was stored.
+    host.attach(&hand("b2", "boot-b"));
+    assert!(host.sent().is_empty());
+    host.attach(&hand("a1", "boot-a"));
+    assert_eq!(host.sent_to(), vec![("a1".into(), call(1, "ls"))]);
+}
+
+#[test]
 fn a_tool_a_hand_lacks_is_not_run_there() {
     let mut host = Host::new();
     host.attach(&hand("a1", "boot-a"));
