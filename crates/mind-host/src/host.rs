@@ -571,14 +571,27 @@ impl Host {
     }
 
     /// A mind's history from index `from`, [`PAGE`] items of it at the
-    /// most. This reads the store on the calling thread, so an async
+    /// most, its images without their data, which [`item`](Self::item)
+    /// gives. This reads the store on the calling thread, so an async
     /// caller runs it where blocking is allowed.
     pub fn history(&self, name: &Name, from: u64) -> Result<Vec<Item>, HostError> {
-        let read = self.inner.store.read(name, from, PAGE);
+        let read = self.inner.store.listed(name, from, PAGE);
         read.map_err(|error| match error {
             StoreError::Missing(name) => HostError::Missing(name),
             other => HostError::Store(other),
         })
+    }
+
+    /// The item of a mind's history at index `at`, if it has one. This
+    /// reads the store on the calling thread, as [`history`](Self::history)
+    /// does.
+    pub fn item(&self, name: &Name, at: u64) -> Result<Option<Item>, HostError> {
+        let read = self.inner.store.read(name, at, 1);
+        let mut items = read.map_err(|error| match error {
+            StoreError::Missing(name) => HostError::Missing(name),
+            other => HostError::Store(other),
+        })?;
+        Ok(items.pop())
     }
 
     /// What a mind tells from now on: that its history grew, and what its
@@ -996,7 +1009,7 @@ mod tests {
 
     impl Model for Claude {
         fn call(&self, _: mensor_mind::ModelRequest, _: crate::Wrote) -> crate::ModelFuture<'_> {
-            Box::pin(async { Err(crate::ModelError("never asked".into())) })
+            Box::pin(async { Err(crate::ModelError::new("never asked")) })
         }
 
         fn name(&self) -> &'static str {

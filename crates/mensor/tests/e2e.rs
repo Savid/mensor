@@ -1012,6 +1012,7 @@ async fn a_minds_token_reaches_only_it_and_its_children() {
         (reqwest::Method::POST, "/minds/n/release"),
         (reqwest::Method::GET, "/minds/n/history"),
         (reqwest::Method::GET, "/minds/n/events"),
+        (reqwest::Method::GET, "/minds/n/media/0/0"),
         (reqwest::Method::GET, "/minds/n.d3342iuj"),
     ] {
         let status = asked(method.clone(), path).send().await.unwrap().status();
@@ -2748,5 +2749,603 @@ async fn a_message_to_a_parent_that_has_ended_does_not_run() {
     assert_eq!(
         outcome(&server.history(child.as_str()), "tu_t"),
         &Outcome::NotRun("m has ended".into())
+    );
+}
+
+/// A one-pixel PNG, as a hand would send it.
+const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+/// A capability that takes a picture: one pixel.
+struct Camera;
+
+impl mensor_hand::Capability for Camera {
+    fn declare(&self) -> mensor_protocol::CapabilityDecl {
+        mensor_protocol::CapabilityDecl {
+            name: "camera".into(),
+            operations: vec![mensor_protocol::OperationDecl {
+                name: "snap".into(),
+                description: "Take a picture.".into(),
+                input: json!({"type": "object"}),
+            }],
+        }
+    }
+
+    fn call(&self, _operation: &str, _input: Value) -> mensor_hand::CallFuture<'_> {
+        Box::pin(async {
+            mensor_protocol::Reply::shown(
+                json!({"taken": true}),
+                vec![mensor_protocol::Media {
+                    media_type: "image/png".into(),
+                    width: 1,
+                    height: 1,
+                    data: PIXEL.into(),
+                }],
+            )
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_image_a_hand_returns_reaches_the_model_and_is_served_but_never_listed() {
+    let server = Server::start(Config::default()).await;
+    server
+        .model
+        .then(vec![own("tu_1", "snap", json!({}))])
+        .then(vec![text("One pixel.")]);
+    let dial = WebSocket::new(server.attach());
+    let (_hand, _task) = hand_doing(dial, fresh("m", "cam"), Capabilities::new().with(Camera));
+    server.settled_with("m", &["cam"]).await;
+    server.prompt("m", "take a picture").await;
+    server.settled_with("m", &["cam"]).await;
+
+    // Across a real socket, the image is stored and the model is shown it.
+    let requests = server.model.requests();
+    let images: Vec<_> = requests[1]
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|content| match content {
+            Content::ToolResult { images, .. } => Some(images.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].data, PIXEL);
+
+    sent_by_each_api(&requests[1]);
+
+    listed_but_never_carried(&server).await;
+}
+
+/// Each API sends the image of `request`'s result, in the result by
+/// default and after the results if asked.
+fn sent_by_each_api(request: &ModelRequest) {
+    use mensor_model::{Api, Config as ModelConfig, Credential, Exchange, ToolImages};
+
+    for placed in [ToolImages::InResult, ToolImages::AfterResults] {
+        for mut config in [
+            ModelConfig::messages(Credential::ApiKey("sk".into()), "claude-opus-5-5"),
+            ModelConfig::chat("sk", "gpt-6.1"),
+            ModelConfig::responses("sk", "gpt-6.2"),
+        ] {
+            config.tool_images = placed;
+            let body = Exchange::new(&config, request).post().body;
+            assert_eq!(
+                body.matches(PIXEL).count(),
+                1,
+                "{:?} {placed:?}",
+                config.api
+            );
+            let shape = match config.api {
+                Api::Messages => {
+                    r#""type":"image","source":{"type":"base64","media_type":"image/png""#
+                }
+                Api::Chat => r#""type":"image_url","image_url":{"url":"data:image/png;base64,"#,
+                Api::Responses => r#""type":"input_image","image_url":"data:image/png;base64,"#,
+            };
+            assert!(body.contains(shape), "{:?} {placed:?}: {body}", config.api);
+        }
+    }
+}
+
+/// The history and its events describe the image of mind `m`'s one
+/// outcome, and never carry it: its bytes come from the media endpoint.
+async fn listed_but_never_carried(server: &Server) {
+    let http = client();
+    let at = server
+        .history("m")
+        .iter()
+        .position(|item| matches!(item, Item::Outcome { .. }))
+        .unwrap();
+    let history = http
+        .get(server.api("/minds/m/history"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!history.contains(PIXEL), "{history}");
+    assert!(!history.contains(r#""data""#), "{history}");
+    let history: Value = serde_json::from_str(&history).unwrap();
+    assert_eq!(
+        history["items"][at]["outcome"]["shown"]["media"][0],
+        json!({"mediaType": "image/png", "width": 1, "height": 1, "bytes": 70,
+               "sha256": sha256_hex(&base64_decode(PIXEL))})
+    );
+    let mut events = http
+        .get(server.api("/minds/m/events"))
+        .send()
+        .await
+        .unwrap();
+    let mut stream = String::new();
+    let last = server.history("m").len() - 1;
+    while !stream.contains(&format!("id: {last}\n")) {
+        let chunk = timeout(Duration::from_secs(5), events.chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        stream.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    assert!(stream.contains(r#""mediaType":"image/png""#), "{stream}");
+    assert!(
+        !stream.contains(PIXEL) && !stream.contains(r#""data""#),
+        "{stream}"
+    );
+
+    // The bytes come from the media endpoint alone.
+    let image = http
+        .get(server.api(&format!("/minds/m/media/{at}/0")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(image.status(), 200);
+    let headers = image.headers();
+    assert_eq!(headers["content-type"], "image/png");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(headers["content-security-policy"], "sandbox");
+    assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
+    assert_eq!(headers["cache-control"], "private, no-cache");
+    let etag = format!("\"{}\"", sha256_hex(&base64_decode(PIXEL)));
+    assert_eq!(headers["etag"], etag.as_str());
+    assert_eq!(image.bytes().await.unwrap().to_vec(), base64_decode(PIXEL));
+    // A cache that holds it is told it may keep it, and sent nothing.
+    let unchanged = http
+        .get(server.api(&format!("/minds/m/media/{at}/0")))
+        .header("if-none-match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unchanged.status(), 304);
+    assert_eq!(unchanged.headers()["etag"], etag.as_str());
+    assert!(unchanged.bytes().await.unwrap().is_empty());
+    for missing in [
+        format!("/minds/m/media/{at}/1"),
+        "/minds/m/media/0/0".into(),
+    ] {
+        let refused = http.get(server.api(&missing)).send().await.unwrap();
+        assert_eq!(refused.status(), 404, "{missing}");
+    }
+    for malformed in [
+        format!("/minds/m/media/0{at}/0"),
+        format!("/minds/m/media/{at}/x"),
+    ] {
+        let refused = http.get(server.api(&malformed)).send().await.unwrap();
+        assert_eq!(refused.status(), 400, "{malformed}");
+        let problem: Value = refused.json().await.unwrap();
+        assert_eq!(problem["status"], 400, "{malformed}");
+    }
+    // A page of another site may not load it from a host with no token.
+    let refused = http
+        .get(server.api(&format!("/minds/m/media/{at}/0")))
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
+}
+
+fn base64_decode(data: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .unwrap()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// The next text message on a socket a test speaks the protocol over
+/// itself, as JSON.
+async fn next_message<S>(socket: &mut S) -> Value
+where
+    S: futures_util::Stream<
+            Item = Result<
+                tokio_tungstenite::tungstenite::Message,
+                tokio_tungstenite::tungstenite::Error,
+            >,
+        > + Unpin,
+{
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    loop {
+        let message = timeout(Duration::from_secs(10), socket.next())
+            .await
+            .expect("the mind said nothing")
+            .expect("the connection ended")
+            .expect("the connection failed");
+        match message {
+            Message::Text(text) => return serde_json::from_str(&text).unwrap(),
+            Message::Close(close) => panic!("the mind closed the connection: {close:?}"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn media_of_the_wrong_shape_settles_its_call_as_an_error_live_and_held() {
+    use futures_util::SinkExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let server = Server::start(Config::default()).await;
+    server
+        .model
+        .then(vec![own("tu_1", "snap", json!({}))])
+        .then(vec![own("tu_2", "snap", json!({}))])
+        .then(vec![text("Two failed.")]);
+    let hello = |last: u64, held: Value| {
+        json!({"type": "hello", "mind": "m", "hand": "cam", "boot": "raw",
+            "lastId": last, "held": held,
+            "capabilities": [{"name": "camera", "operations": [
+                {"name": "snap", "description": "Take a picture.",
+                 "input": {"type": "object"}}]}]})
+        .to_string()
+    };
+    // A width of 96.0, as a hand that reckons sizes in floats writes it.
+    let bad = |id: u64| {
+        json!({"id": id, "output": "seen", "media": [
+            {"mediaType": "image/png", "width": 96.0, "height": 1, "data": PIXEL}]})
+    };
+    let connect = || async {
+        tokio_tungstenite::connect_async(server.attach())
+            .await
+            .unwrap()
+            .0
+    };
+    let call_after = async |socket: &mut _| loop {
+        let message = next_message(socket).await;
+        if message["type"] == "call" {
+            return message["id"].as_u64().unwrap();
+        }
+    };
+
+    let mut socket = connect().await;
+    socket
+        .send(Message::text(hello(0, json!([]))))
+        .await
+        .unwrap();
+    server.settled_with("m", &["cam"]).await;
+    server.prompt("m", "take two pictures").await;
+    let first = call_after(&mut socket).await;
+    drop(socket);
+
+    // Dialled again, the hand holds the result: the hello is read, the
+    // call settled and acked, and the next call follows.
+    let mut socket = connect().await;
+    socket
+        .send(Message::text(hello(first, json!([bad(first)]))))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_message(&mut socket).await,
+        json!({"type": "ack", "ids": [first]})
+    );
+    let second = call_after(&mut socket).await;
+
+    // Sent live, the same.
+    let mut result = bad(second);
+    result["type"] = json!("result");
+    socket
+        .send(Message::text(result.to_string()))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_message(&mut socket).await,
+        json!({"type": "ack", "ids": [second]})
+    );
+    server.settled_with("m", &["cam"]).await;
+
+    let errors: Vec<_> = server
+        .history("m")
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Outcome {
+                outcome: Outcome::Error(error),
+                call,
+                ..
+            } => Some((call, error.contains("media"))),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors, [(Some(first), true), (Some(second), true)]);
+}
+
+#[tokio::test]
+async fn an_image_a_model_error_echoes_is_never_kept_or_told() {
+    let server = Server::start(Config::default()).await;
+    // The provider echoes the request: the image, a piece of it, its slashes
+    // escaped, and as a data URL.
+    let echoed = format!(
+        "the model answered 400: invalid_request_error: could not read {PIXEL} \
+         (from '{}…'), data:image/png;base64,{PIXEL}",
+        &PIXEL[..20]
+    );
+    let told = echoed.clone();
+    server
+        .model
+        .then(vec![own("tu_1", "snap", json!({}))])
+        .failing_with(move |_| mensor_mind::ModelError::new(told));
+    let dial = WebSocket::new(server.attach());
+    let (_hand, _task) = hand_doing(dial, fresh("m", "cam"), Capabilities::new().with(Camera));
+    server.settled_with("m", &["cam"]).await;
+    server.prompt("m", "take a picture").await;
+    eventually("the failure is stored", || async {
+        server
+            .history("m")
+            .iter()
+            .any(|item| matches!(item, Item::Failed { .. }))
+    })
+    .await;
+
+    let start = &PIXEL[..8];
+    let failed = server
+        .history("m")
+        .into_iter()
+        .find_map(|item| match item {
+            Item::Failed { error } => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!failed.contains(start), "{failed}");
+    assert!(
+        failed.contains("could not read [base64 elided]"),
+        "{failed}"
+    );
+
+    let http = client();
+    let history = http
+        .get(server.api("/minds/m/history"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(history.contains("\"failed\""), "{history}");
+    assert!(!history.contains(start), "{history}");
+    let mut events = http
+        .get(server.api("/minds/m/events"))
+        .send()
+        .await
+        .unwrap();
+    let mut stream = String::new();
+    while !stream.contains("\"failed\"") {
+        let chunk = timeout(Duration::from_secs(5), events.chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        stream.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    assert!(!stream.contains(start), "{stream}");
+}
+
+/// A Responses API that asks for a picture, then holds its answer to the
+/// request that shows it until told to go, and answers it as `second`
+/// says; every request after, with "Done.".
+#[derive(Clone)]
+struct HeldApi {
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+    go: Arc<tokio::sync::Notify>,
+    bodies: Arc<std::sync::Mutex<Vec<String>>>,
+    second: (u16, Value),
+}
+
+async fn held_responses(
+    axum::extract::State(api): axum::extract::State<HeldApi>,
+    body: String,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    use std::sync::atomic::Ordering;
+    lock(&api.bodies).push(body);
+    let (status, reply) = match api.asked.fetch_add(1, Ordering::SeqCst) {
+        0 => (
+            200,
+            json!({"id": "resp_1", "status": "completed", "output": [
+            {"type": "function_call", "id": "fc_1", "status": "completed",
+             "call_id": "tu_1", "name": "snap", "arguments": "{}"}],
+            "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        ),
+        1 => {
+            api.go.notified().await;
+            api.second.clone()
+        }
+        _ => (
+            200,
+            json!({"id": "resp_3", "status": "completed", "output": [
+            {"type": "message", "role": "assistant",
+             "content": [{"type": "output_text", "text": "Done."}]}],
+            "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        ),
+    };
+    let status = axum::http::StatusCode::from_u16(status).unwrap();
+    (status, axum::Json(reply)).into_response()
+}
+
+/// A host whose model is a [`HeldApi`] answering its second request as
+/// `second` says, with a camera hand, prompted for a picture and trimmed
+/// while the request that shows it is out. Gives the host, its address and
+/// the API, once that request has been answered, and the hand.
+async fn trimmed_while_asked(
+    second: (u16, Value),
+) -> (
+    Host,
+    std::net::SocketAddr,
+    HeldApi,
+    (Handle, JoinHandle<Result<Ended, Error>>),
+) {
+    use std::sync::atomic::Ordering;
+    let api = HeldApi {
+        asked: Arc::default(),
+        go: Arc::default(),
+        bodies: Arc::default(),
+        second,
+    };
+    let router = axum::Router::new()
+        .route("/v1/responses", axum::routing::post(held_responses))
+        .with_state(api.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut config = mensor_model::Config::responses("sk-test", "gpt");
+    config.base_url = base_url;
+    config.max_retries = 0;
+    let model = mensor_mind_host::Provider::new(config).unwrap();
+
+    let host = Host::open(
+        Arc::new(MemoryStore::new()),
+        Arc::new(model),
+        Config::default(),
+    )
+    .await
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let serving = host.clone();
+    tokio::spawn(async move {
+        serving
+            .serve(listener, std::future::pending())
+            .await
+            .unwrap();
+    });
+    let dial = WebSocket::new(format!("ws://{address}/v1/attach"));
+    let hand = hand_doing(dial, fresh("m", "cam"), Capabilities::new().with(Camera));
+    eventually("the hand is there", || async {
+        host.mind(&name("m"))
+            .await
+            .is_ok_and(|status| status.hands == [name("cam")])
+    })
+    .await;
+    host.prompt(&name("m"), None, "take a picture".into())
+        .await
+        .unwrap();
+
+    // While the request that shows the picture is out, the mind is trimmed,
+    // which leaves the image out and lets go of its data.
+    eventually("the picture is asked about", || async {
+        api.asked.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    let trimmed = client()
+        .post(format!("http://{address}/v1/minds/m/trim"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(trimmed.status().is_success(), "{}", trimmed.status());
+    api.go.notify_one();
+    (host, address, api, hand)
+}
+
+#[tokio::test]
+async fn an_image_a_failed_reply_echoes_after_a_trim_is_never_kept_or_told() {
+    // With 200, a reply that says it failed, echoing the image.
+    let failed = json!({"id": "resp_2", "status": "failed", "output": [],
+        "error": {"code": "invalid_image", "message": format!("could not read {PIXEL}")}});
+    let (host, address, _api, _hand) = trimmed_while_asked((200, failed)).await;
+    let url = |path: &str| format!("http://{address}/v1{path}");
+    let history = || host.history(&name("m"), 0).unwrap();
+    eventually("the failure is stored", || async {
+        history()
+            .iter()
+            .any(|item| matches!(item, Item::Failed { .. }))
+    })
+    .await;
+
+    let start = &PIXEL[..8];
+    let failed = history()
+        .into_iter()
+        .find_map(|item| match item {
+            Item::Failed { error } => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        failed.contains("could not read [base64 elided]"),
+        "{failed}"
+    );
+    let http = client();
+    let listed = http
+        .get(url("/minds/m/history"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        listed.contains("\"failed\"") && !listed.contains(start),
+        "{listed}"
+    );
+    let mut events = http.get(url("/minds/m/events")).send().await.unwrap();
+    let mut stream = String::new();
+    while !stream.contains("\"failed\"") {
+        let chunk = timeout(Duration::from_secs(5), events.chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        stream.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    assert!(!stream.contains(start), "{stream}");
+}
+
+#[tokio::test]
+async fn a_request_refused_for_its_image_after_a_trim_is_asked_again_without_it() {
+    let refused = json!({"error": {"type": "invalid_request_error",
+        "message": format!("could not read {PIXEL}")}});
+    let (host, _address, api, _hand) = trimmed_while_asked((400, refused)).await;
+    let history = || host.history(&name("m"), 0).unwrap();
+    eventually("the turn ends", || async {
+        history().iter().any(|item| {
+            matches!(
+                item,
+                Item::Step {
+                    stop: Stop::EndTurn,
+                    ..
+                }
+            )
+        })
+    })
+    .await;
+    let bodies = lock(&api.bodies).clone();
+    assert_eq!(bodies.len(), 3, "asked again once");
+    assert!(bodies[1].contains(PIXEL));
+    assert!(!bodies[2].contains(&PIXEL[..8]));
+    assert!(
+        !history()
+            .iter()
+            .any(|item| matches!(item, Item::Failed { .. }))
     );
 }

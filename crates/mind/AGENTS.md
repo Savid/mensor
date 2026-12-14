@@ -36,11 +36,31 @@ forks, and the `Store` trait (`src/store.rs`).
 - What the window writes for an item depends on that item and those before
   it, never on later ones or on who reads it: names, not "your parent", and
   a summary's hands and kin as it stored them. A child sends its parent's
-  last request as the start of its own. The two exceptions are items too:
+  last request as the start of its own. The exceptions are items too:
   the last summary replaces what came before it, and the last trim after it
-  (`Item::Trimmed`) shows older results as a note, so a request still
-  depends only on the items before it, and changes once per summary or
-  trim.
+  (`Item::Trimmed`) shows older results as a note, and the last image trim
+  (`Item::ImagesTrimmed`) older images, so a request still depends only on
+  the items before it, and changes once per summary or trim.
+- An image is checked once, when its result arrives (`Image::of`): its
+  header must say the type and size it claims. Its decoded size and SHA-256
+  are kept beside it, so nothing reads it again. From then on it is
+  counted, and shown, from its width and height alone (`image_tokens`).
+- A summary is written from text, every image a note: an image the model
+  had not been shown before a summary is lost to it. This is accepted.
+- The image count limit spares results no step has seen. A request with
+  images whose content the API refused (`ModelError::refused`: 400, 413,
+  415 or 422), and an explicit `trim`, leave out all current images; after
+  the refusal the model is asked again at once, which shows no image, so
+  once at most. Any other failure (401, 403, 404, busy, unreachable, 5xx)
+  keeps them. Each
+  change to the window is recorded in the history.
+- `Settings::max_image_bytes` bounds the image data a mind holds: past it,
+  an image trim leaves the older out, shown or not. The mind lets go of the
+  data of images left out by either trim or a summary (`shed_images`).
+  The store keeps them whole, so `items()` differs from the store there alone.
+- A step's count stands for the next request unless a summary or trim came
+  since; after an image trim, the next request is counted from its
+  messages.
 - A step's `under` is the fingerprint of the request that brought it
   (`ModelRequest::fingerprint`, taken from the request as sent). Its
   reasoning (`Block::Other`) goes back only to a request with the same.

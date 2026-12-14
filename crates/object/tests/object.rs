@@ -62,7 +62,7 @@ impl Model for Script {
         self.replies
             .borrow_mut()
             .pop_front()
-            .ok_or_else(|| ModelError("the script has no reply left".into()))
+            .ok_or_else(|| ModelError::new("the script has no reply left"))
     }
 }
 

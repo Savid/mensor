@@ -53,7 +53,7 @@ mod responses;
 use std::fmt::{self, Write as _};
 use std::time::Duration;
 
-use mensor_mind::{ModelError, ModelReply, ModelRequest};
+use mensor_mind::{ModelError, ModelReply, ModelRequest, tidy_error};
 use serde::Deserialize;
 
 pub use messages::{BINDING_BETA, FALLBACK_BETA, VERSION};
@@ -84,6 +84,16 @@ impl Api {
         }
     }
 
+    /// Where it takes the images a tool returned, unless a host says: in
+    /// the result for the Messages and Responses APIs, after the results
+    /// for Chat Completions, whose `tool` messages carry text alone.
+    pub fn tool_images(self) -> ToolImages {
+        match self {
+            Self::Messages | Self::Responses => ToolImages::InResult,
+            Self::Chat => ToolImages::AfterResults,
+        }
+    }
+
     /// The efforts it takes: Claude's for the Messages API. Other servers
     /// and models differ in theirs, so any that is not empty is sent, and
     /// one a server does not take fails its request.
@@ -93,6 +103,33 @@ impl Api {
             Self::Chat | Self::Responses => None,
         }
     }
+}
+
+/// Where the images a tool returned are put in a request. Each API has its
+/// own default: [`Api::tool_images`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolImages {
+    /// In the tool's result, after its text: as the Messages and Responses
+    /// APIs take them.
+    InResult,
+    /// In the user's turn after the step's results, each image after a line
+    /// that names the tool use it came from: as Chat Completions takes
+    /// them, since the server refuses a request with an image in a `tool`
+    /// message, and for a model that acts on what a user shows more than on
+    /// what a tool returns.
+    AfterResults,
+}
+
+/// An image as a `data:` URL, as Chat Completions and the Responses API
+/// take one.
+pub(crate) fn data_url(image: &mensor_mind::Media) -> String {
+    format!("data:{};base64,{}", image.media_type, image.data)
+}
+
+/// The line before the images of one tool's result when they follow the
+/// results: [`ToolImages::AfterResults`].
+pub(crate) fn images_of(tool_use: &str) -> String {
+    format!("(Images from the result of tool use {tool_use}:)")
 }
 
 /// How to prove who is asking.
@@ -143,6 +180,9 @@ pub struct Config {
     pub max_retries: u32,
     /// How long a host lets one request take.
     pub timeout: Duration,
+    /// Where the images a tool returned go: [`Api::tool_images`] unless a
+    /// host says.
+    pub tool_images: ToolImages,
 }
 
 impl Config {
@@ -158,6 +198,7 @@ impl Config {
             fallbacks: true,
             max_retries: 4,
             timeout: Duration::from_mins(10),
+            tool_images: Api::Messages.tool_images(),
         }
     }
 
@@ -166,6 +207,7 @@ impl Config {
         Self {
             api: Api::Chat,
             base_url: "https://api.openai.com/v1".into(),
+            tool_images: Api::Chat.tool_images(),
             ..Self::messages(Credential::ApiKey(key.into()), model)
         }
     }
@@ -174,6 +216,7 @@ impl Config {
     pub fn responses(key: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             api: Api::Responses,
+            tool_images: Api::Responses.tool_images(),
             ..Self::chat(key, model)
         }
     }
@@ -204,21 +247,22 @@ impl Config {
             (None, model) => (Api::Chat, model),
         };
         if model.is_empty() {
-            return Err(ModelError(format!("{named} names no model")));
+            return Err(ModelError::new(format!("{named} names no model")));
         }
-        let missing = |needs: &str| ModelError(format!("set {needs} to reach {model}"));
+        let missing = |needs: &str| ModelError::new(format!("set {needs} to reach {model}"));
         let mut config = match api {
             Api::Messages => Self::messages(
                 claude.ok_or_else(|| missing("ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN"))?,
                 model,
             ),
-            Api::Chat | Api::Responses => {
-                let key = set("OPENAI_API_KEY").ok_or_else(|| missing("OPENAI_API_KEY"))?;
-                Self {
-                    api,
-                    ..Self::chat(key, model)
-                }
-            }
+            Api::Chat => Self::chat(
+                set("OPENAI_API_KEY").ok_or_else(|| missing("OPENAI_API_KEY"))?,
+                model,
+            ),
+            Api::Responses => Self::responses(
+                set("OPENAI_API_KEY").ok_or_else(|| missing("OPENAI_API_KEY"))?,
+                model,
+            ),
         };
         let address = match api {
             Api::Messages => "ANTHROPIC_BASE_URL",
@@ -349,7 +393,29 @@ impl<'a> Exchange<'a> {
     /// request sent again. The Responses API refuses items it cannot read,
     /// such as another organization's encrypted reasoning: the request is
     /// sent again once without them.
+    ///
+    /// Every error this gives, of any kind and from any path, is first
+    /// told the request's own images ([`tidy_error`]): an API may echo
+    /// what it was sent in an error status, a reply that says it failed,
+    /// or a stream, and only this request knows which images it held.
     pub fn answered(&mut self, answer: Answer) -> Next {
+        let images = self.request.image_data();
+        let tidy = |error: ModelError| ModelError {
+            message: tidy_error(&error.message, &images),
+            ..error
+        };
+        match self.answered_as_told(answer) {
+            Next::Done(Err(error)) => Next::Done(Err(tidy(error))),
+            Next::Again { wait, why } => Next::Again {
+                wait,
+                why: tidy(why),
+            },
+            done @ Next::Done(Ok(_)) => done,
+        }
+    }
+
+    /// [`answered`](Self::answered), the errors as they were told.
+    fn answered_as_told(&mut self, answer: Answer) -> Next {
         let failure = match answer {
             Answer::Response { status, body, .. } if (200..300).contains(&status) => {
                 let read = match self.config.api {
@@ -358,7 +424,7 @@ impl<'a> Exchange<'a> {
                     Api::Responses => responses::reply(&body),
                 };
                 return Next::Done(read.map_err(|error| {
-                    ModelError(format!("the model's reply could not be read: {error}"))
+                    ModelError::new(format!("the model's reply could not be read: {error}"))
                 }));
             }
             Answer::Response {
@@ -369,7 +435,7 @@ impl<'a> Exchange<'a> {
             } => Failure {
                 status: Some(status),
                 wait: retry_after.as_deref().and_then(asked_wait),
-                detail: said(&body),
+                detail: said(&body, &self.request.image_data()),
                 request_id,
             },
             Answer::Unreachable(detail) => Failure {
@@ -518,7 +584,15 @@ impl From<Failure> for ModelError {
         if let Some(request_id) = failure.request_id {
             let _ = write!(error, " (request {request_id})");
         }
-        Self(error)
+        // Only these say the request's own content was wrong, as an image
+        // the model cannot read: 401, 403, 404 and the rest are about the
+        // credential, the model or the route, and 408, 409 and 429 about
+        // when.
+        let refused = matches!(failure.status, Some(400 | 413 | 415 | 422));
+        ModelError {
+            message: error,
+            refused,
+        }
     }
 }
 
@@ -533,10 +607,11 @@ fn backoff(attempt: u32) -> Duration {
     Duration::from_secs(1 << attempt.min(5)).min(Duration::from_secs(30))
 }
 
-/// The message of an API error body, or the body itself when it is not one.
-/// Both APIs write `{"error": {"type", "message"}}`, the type sometimes
-/// left out.
-fn said(body: &str) -> String {
+/// The message of an API error body, or the body itself when it is not one,
+/// as [`tidy_error`] leaves it: a server may echo the request it refused,
+/// `images` and all, and this goes in logs and the history. Both APIs write
+/// `{"error": {"type", "message"}}`, the type sometimes left out.
+fn said(body: &str, images: &[&str]) -> String {
     #[derive(Deserialize)]
     struct Body {
         error: Error,
@@ -553,9 +628,10 @@ fn said(body: &str) -> String {
                     r#type: Some(kind),
                     message,
                 },
-        }) => format!("{kind}: {message}"),
-        Ok(Body { error }) => error.message,
-        Err(_) => body.chars().take(500).collect(),
+        }) => tidy_error(&format!("{kind}: {message}"), images),
+        Ok(Body { error }) => tidy_error(&error.message, images),
+        // A body that is no error of the API's, such as a proxy's page.
+        Err(_) => tidy_error(body, images).chars().take(500).collect(),
     }
 }
 
@@ -603,11 +679,13 @@ mod tests {
                             tool_use: "tu_1".into(),
                             text: String::new(),
                             error: false,
+                            images: Vec::new(),
                         },
                         Content::ToolResult {
                             tool_use: "tu_2".into(),
                             text: "no".into(),
                             error: true,
+                            images: Vec::new(),
                         },
                         Content::Text(String::new()),
                     ],
@@ -723,10 +801,34 @@ mod tests {
         let claude_only = [("ANTHROPIC_API_KEY", "sk-claude")];
         for named in ["chat:gpt", "responses:gpt"] {
             let error = Config::from_vars(named, vars(&claude_only)).unwrap_err();
-            assert!(error.0.contains("OPENAI_API_KEY"), "{error}");
+            assert!(error.message.contains("OPENAI_API_KEY"), "{error}");
         }
         let openai_only = [("OPENAI_API_KEY", "sk-openai")];
         assert!(Config::from_vars("messages:claude-opus-5-5", vars(&openai_only)).is_err());
+    }
+
+    #[test]
+    fn variables_give_each_api_its_own_defaults() {
+        let both = [
+            ("ANTHROPIC_API_KEY", "sk-claude"),
+            ("OPENAI_API_KEY", "sk-openai"),
+        ];
+        for (named, api) in [
+            ("messages:claude-opus-5-5", Api::Messages),
+            ("chat:gpt", Api::Chat),
+            ("responses:gpt", Api::Responses),
+        ] {
+            let config = Config::from_vars(named, vars(&both)).unwrap();
+            let defaults = match api {
+                Api::Messages => Config::messages(Credential::ApiKey("sk-claude".into()), "m"),
+                Api::Chat => Config::chat("sk-openai", "m"),
+                Api::Responses => Config::responses("sk-openai", "m"),
+            };
+            assert_eq!(config.api, api, "{named}");
+            assert_eq!(config.tool_images, api.tool_images(), "{named}");
+            assert_eq!(config.tool_images, defaults.tool_images, "{named}");
+            assert_eq!(config.base_url, defaults.base_url, "{named}");
+        }
     }
 
     #[test]
@@ -744,7 +846,7 @@ mod tests {
             exchange.answered(busy),
             Next::Again {
                 wait: Duration::from_secs(7),
-                why: ModelError("the model answered 529: overloaded_error: busy".into()),
+                why: ModelError::new("the model answered 529: overloaded_error: busy"),
             }
         );
         let Next::Done(Ok(reply)) = exchange.answered(answer(200, &hello())) else {
@@ -776,8 +878,8 @@ mod tests {
         assert_eq!(waits, [Duration::from_secs(1), Duration::from_secs(2)]);
         assert_eq!(
             exchange.answered(lost()),
-            Next::Done(Err(ModelError(
-                "the model could not be reached: connection reset".into()
+            Next::Done(Err(ModelError::new(
+                "the model could not be reached: connection reset"
             )))
         );
     }
@@ -856,10 +958,112 @@ mod tests {
         };
         assert_eq!(
             exchange.answered(rejected),
-            Next::Done(Err(ModelError(
-                "the model answered 401: authentication_error: bad key (request req_1)".into()
+            Next::Done(Err(ModelError::new(
+                "the model answered 401: authentication_error: bad key (request req_1)"
             )))
         );
+    }
+
+    #[test]
+    fn only_a_request_whose_content_is_refused_is_refused() {
+        let request = request();
+        let mut config = config();
+        config.max_retries = 0;
+        let refused = |answer: Answer| {
+            let mut exchange = Exchange::new(&config, &request);
+            match exchange.answered(answer) {
+                Next::Done(Err(error)) => error.refused,
+                next => panic!("not a failure: {next:?}"),
+            }
+        };
+        for status in [400, 413, 415, 422] {
+            assert!(refused(answer(status, &json!({}))), "{status}");
+        }
+        for status in [401, 402, 403, 404, 405, 408, 409, 429, 500, 529] {
+            assert!(!refused(answer(status, &json!({}))), "{status}");
+        }
+        assert!(!refused(Answer::Unreachable("reset".into())));
+    }
+
+    const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    /// The test request, with the pixel in its first result.
+    fn request_with_pixel() -> ModelRequest {
+        let mut request = request();
+        let Content::ToolResult { images, .. } = &mut request.messages[2].content[0] else {
+            unreachable!()
+        };
+        images.push(mensor_mind::Media {
+            media_type: "image/png".into(),
+            width: 1,
+            height: 1,
+            data: PIXEL.into(),
+        });
+        request
+    }
+
+    #[test]
+    fn an_error_that_echoes_the_requests_image_is_told_without_it() {
+        let request = request_with_pixel();
+        let mut config = config();
+        config.max_retries = 0;
+        let mut exchange = Exchange::new(&config, &request);
+        let echoed = format!("image source {PIXEL} is not valid, data:image/png;base64,{PIXEL}");
+        let rejected = answer(400, &error("invalid_request_error", &echoed));
+        let Next::Done(Err(error)) = exchange.answered(rejected) else {
+            panic!("the call should be over");
+        };
+        assert_eq!(
+            error.message,
+            "the model answered 400: invalid_request_error: image source [base64 elided] \
+             is not valid, data:image/png;base64,[base64 elided]"
+        );
+        assert!(error.refused);
+    }
+
+    #[test]
+    fn no_error_of_any_kind_carries_the_requests_image() {
+        let request = request_with_pixel();
+        let echo = format!("could not read {PIXEL}");
+        let failed_reply = json!({"id": "resp_1", "status": "failed", "output": [],
+            "error": {"code": "invalid_image", "message": echo}});
+        let cases = [
+            // A Responses reply that says it failed, with 200.
+            (Config::responses("sk", "gpt"), answer(200, &failed_reply)),
+            // A reply that is not what the API writes, read back in part.
+            (
+                config(),
+                Answer::Response {
+                    status: 200,
+                    retry_after: None,
+                    request_id: None,
+                    body: format!("{{\"content\": \"{PIXEL}\""),
+                },
+            ),
+            // A stream that broke off saying why, and a server that is busy.
+            (config(), Answer::Unreachable(echo.clone())),
+            (config(), answer(529, &error("overloaded_error", &echo))),
+            (
+                Config::chat("sk", "gpt"),
+                answer(500, &json!({"error": {"message": echo}})),
+            ),
+        ];
+        for (mut config, answer) in cases {
+            config.max_retries = 0;
+            let mut exchange = Exchange::new(&config, &request);
+            let told = match exchange.answered(answer.clone()) {
+                Next::Done(Err(error)) | Next::Again { why: error, .. } => error.message,
+                Next::Done(Ok(_)) => panic!("{answer:?} is no reply"),
+            };
+            assert!(!told.contains(&PIXEL[..8]), "{answer:?}: {told}");
+        }
+        // Asked again, the error it says why with is told so too.
+        let config = config();
+        let mut exchange = Exchange::new(&config, &request);
+        let Next::Again { why, .. } = exchange.answered(Answer::Unreachable(echo)) else {
+            panic!("a lost request is sent again");
+        };
+        assert!(!why.message.contains(&PIXEL[..8]), "{}", why.message);
     }
 
     #[test]
@@ -873,8 +1077,8 @@ mod tests {
         );
         assert_eq!(
             exchange.answered(rejected),
-            Next::Done(Err(ModelError(
-                "the model answered 400: no such model".into()
+            Next::Done(Err(ModelError::refused(
+                "the model answered 400: no such model"
             )))
         );
     }

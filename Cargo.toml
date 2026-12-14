@@ -23,6 +23,8 @@ mensor-store-postgres = { path = "crates/store-postgres" }
 mensor-store-sqlite = { path = "crates/store-sqlite" }
 
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
+# Tool images use the same base64 version as axum.
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-channel = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

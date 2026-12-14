@@ -7,7 +7,7 @@ use mensor_mind::{Block, Content, Message, ModelReply, ModelRequest, Role, Stop,
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::{CUT_OFF, Config, Credential, Post};
+use crate::{CUT_OFF, Config, Credential, Post, ToolImages, data_url, images_of};
 
 /// The type of the block a reply's reasoning details are kept in. A server
 /// that signs its reasoning wants it back with the step it came with.
@@ -68,13 +68,47 @@ struct Function<'a> {
 struct Said<'a> {
     role: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<String>,
+    content: Option<Text>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tool_calls: Vec<ToolCall<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_details: Option<&'a Value>,
+}
+
+/// What a message says: text, as it always was, or text and images.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Text {
+    Plain(String),
+    Parts(Vec<Piece>),
+}
+
+impl Default for Text {
+    fn default() -> Self {
+        Self::Plain(String::new())
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Piece {
+    Text { text: String },
+    ImageUrl { image_url: Url },
+}
+
+#[derive(Serialize)]
+struct Url {
+    url: String,
+}
+
+fn images(shown: &[mensor_mind::Media]) -> impl Iterator<Item = Piece> + '_ {
+    shown.iter().map(|image| Piece::ImageUrl {
+        image_url: Url {
+            url: data_url(image),
+        },
+    })
 }
 
 #[derive(Serialize)]
@@ -100,13 +134,13 @@ fn body<'a>(config: &'a Config, request: &'a ModelRequest) -> Body<'a> {
     {
         messages.push(Said {
             role: "system",
-            content: Some(system.to_owned()),
+            content: Some(Text::Plain(system.to_owned())),
             ..Said::default()
         });
     }
     for message in &request.messages {
         match message.role {
-            Role::User => user(&mut messages, message),
+            Role::User => user(&mut messages, message, config.tool_images),
             Role::Assistant => messages.extend(assistant(message)),
         }
     }
@@ -135,21 +169,39 @@ fn body<'a>(config: &'a Config, request: &'a ModelRequest) -> Body<'a> {
 }
 
 /// A user message becomes one `tool` message for each result, which must
-/// follow the step that asked, and then one `user` message of its text.
-fn user<'a>(messages: &mut Vec<Said<'a>>, message: &'a Message) {
+/// follow the step that asked, and then one `user` message of its text:
+/// first the images the results carried, when they go `AfterResults`.
+fn user<'a>(messages: &mut Vec<Said<'a>>, message: &'a Message, placed: ToolImages) {
     let mut text = String::new();
+    let mut after: Vec<Piece> = Vec::new();
     for content in &message.content {
         match content {
             Content::ToolResult {
                 tool_use,
                 text,
                 error,
-            } => messages.push(Said {
-                role: "tool",
-                content: Some(told(text, *error).into_owned()),
-                tool_call_id: Some(tool_use),
-                ..Said::default()
-            }),
+                images: shown,
+            } => {
+                let told = told(text, *error).into_owned();
+                let content = if shown.is_empty() {
+                    Text::Plain(told)
+                } else if placed == ToolImages::AfterResults {
+                    after.push(Piece::Text {
+                        text: images_of(tool_use),
+                    });
+                    after.extend(images(shown));
+                    Text::Plain(told)
+                } else {
+                    let told = Piece::Text { text: told };
+                    Text::Parts(std::iter::once(told).chain(images(shown)).collect())
+                };
+                messages.push(Said {
+                    role: "tool",
+                    content: Some(content),
+                    tool_call_id: Some(tool_use),
+                    ..Said::default()
+                });
+            }
             Content::Text(said) if !said.is_empty() => {
                 if !text.is_empty() {
                     text.push_str("\n\n");
@@ -159,6 +211,17 @@ fn user<'a>(messages: &mut Vec<Said<'a>>, message: &'a Message) {
             Content::Text(_) | Content::ToolUse { .. } | Content::Other(_) => {}
         }
     }
+    if !after.is_empty() {
+        if !text.is_empty() {
+            after.push(Piece::Text { text });
+        }
+        messages.push(Said {
+            role: "user",
+            content: Some(Text::Parts(after)),
+            ..Said::default()
+        });
+        return;
+    }
     if text.is_empty() {
         return;
     }
@@ -166,15 +229,20 @@ fn user<'a>(messages: &mut Vec<Said<'a>>, message: &'a Message) {
     match messages.last_mut() {
         Some(Said {
             role: "user",
-            content: Some(last),
+            content: Some(Text::Plain(last)),
             ..
         }) => {
             last.push_str("\n\n");
             last.push_str(&text);
         }
+        Some(Said {
+            role: "user",
+            content: Some(Text::Parts(last)),
+            ..
+        }) => last.push(Piece::Text { text }),
         _ => messages.push(Said {
             role: "user",
-            content: Some(text),
+            content: Some(Text::Plain(text)),
             ..Said::default()
         }),
     }
@@ -231,7 +299,7 @@ fn assistant(message: &Message) -> Option<Said<'_>> {
     if text.is_empty() && said.tool_calls.is_empty() {
         return None;
     }
-    said.content = (!text.is_empty()).then_some(text);
+    said.content = (!text.is_empty()).then_some(Text::Plain(text));
     Some(said)
 }
 
@@ -450,7 +518,7 @@ impl Parts {
             }
         };
         if let Some(error) = chunk.error {
-            self.error = Some(crate::said(&json!({"error": error}).to_string()));
+            self.error = Some(crate::said(&json!({"error": error}).to_string(), &[]));
             return;
         }
         if chunk.usage.is_some() {

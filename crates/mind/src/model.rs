@@ -1,3 +1,4 @@
+use mensor_protocol::Media;
 use serde_json::Value;
 
 use crate::{Block, Stop, Usage};
@@ -63,8 +64,143 @@ pub struct ModelReply {
 
 /// Why a model could not answer.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct ModelError(pub String);
+#[error("{message}")]
+pub struct ModelError {
+    /// What went wrong, for a person.
+    pub message: String,
+    /// The API refused what the request holds (400, 413, 415 or 422):
+    /// sent again as it is, it would be refused again, and a request with
+    /// images refused so may be refused for one of them. A request refused
+    /// for its credential, model or route, or that the API was too busy
+    /// for, could not be reached for, or failed to answer, is not.
+    pub refused: bool,
+}
+
+impl ModelError {
+    /// An error that says nothing of the request as written.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            refused: false,
+        }
+    }
+
+    /// The API refused what the request holds.
+    pub fn refused(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            refused: true,
+        }
+    }
+}
+
+/// The longest error, in characters, [`tidy_error`] leaves.
+pub const LONGEST_ERROR: usize = 2000;
+
+/// What replaces what [`tidy_error`] leaves out.
+const ELIDED: &str = "[base64 elided]";
+
+/// The shortest run [`tidy_error`] leaves out for being the start or end
+/// of an image: shorter, it could be a word.
+const SHORTEST_PIECE: usize = 8;
+
+/// The shortest run of base64 [`tidy_error`] leaves out whatever it is.
+const LONGEST_RUN: usize = 200;
+
+/// `error` as a log, a history or an event may keep it, when it may echo a
+/// request that carried `images`, their base64 data: a server may echo
+/// what it refused, images and all. Left out are:
+///
+/// - every whole echo of an image, however short, with its slashes JSON
+///   escaped (`\/`) or not;
+/// - a run of base64 that is the start or the end of an image, as a
+///   server that cuts what it echoes writes it, of eight characters or
+///   more;
+/// - the data of a `data:` URL, of any length;
+/// - any run of base64 of 200 characters or more, wrapped in lines or with
+///   escaped slashes, which are all one run.
+///
+/// No more than [`LONGEST_ERROR`] characters are kept.
+pub fn tidy_error(error: &str, images: &[&str]) -> String {
+    let images: Vec<&str> = images
+        .iter()
+        .copied()
+        .filter(|data| !data.is_empty())
+        .collect();
+    let mut error = error.to_owned();
+    for data in &images {
+        if error.contains(data) {
+            error = error.replace(data, ELIDED);
+        }
+        let escaped = data.replace('/', "\\/");
+        if escaped != *data && error.contains(&escaped) {
+            error = error.replace(&escaped, ELIDED);
+        }
+    }
+    let in_run =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '\\' | '\n' | '\r');
+    // Whether a run is one to leave out, after what `out` holds before it.
+    let elided = |run: &str, out: &str| {
+        if run.len() >= LONGEST_RUN || out.ends_with(";base64,") {
+            return true;
+        }
+        let bare: String = run
+            .chars()
+            .filter(|c| !matches!(c, '\\' | '\n' | '\r'))
+            .collect();
+        bare.len() >= SHORTEST_PIECE
+            && images
+                .iter()
+                .any(|data| data.starts_with(&bare) || data.ends_with(&bare))
+    };
+    let mut out = String::new();
+    let mut kept = 0;
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        let piece = if !run.is_empty() && elided(run, out) {
+            ELIDED
+        } else {
+            run.as_str()
+        };
+        out.push_str(piece);
+        let added = piece.len();
+        run.clear();
+        added
+    };
+    let mut chars = error.chars();
+    while kept <= LONGEST_ERROR {
+        match chars.next() {
+            Some(c) if in_run(c) => run.push(c),
+            Some(c) => {
+                kept += flush(&mut run, &mut out) + 1;
+                out.push(c);
+            }
+            None => {
+                flush(&mut run, &mut out);
+                return out;
+            }
+        }
+    }
+    let mut out: String = out.chars().take(LONGEST_ERROR).collect();
+    out.push('…');
+    out
+}
+
+impl ModelRequest {
+    /// The base64 data of every image the request shows.
+    pub fn image_data(&self) -> Vec<&str> {
+        self.messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|content| match content {
+                Content::ToolResult { images, .. } => Some(images),
+                _ => None,
+            })
+            .flatten()
+            .map(|image| image.data.as_str())
+            .collect()
+    }
+}
 
 /// One message of a conversation.
 #[derive(Clone, Debug, PartialEq)]
@@ -108,7 +244,25 @@ pub enum Content {
         text: String,
         /// Whether it is told as an error.
         error: bool,
+        /// The images it returned that the model is shown, after the text.
+        images: Vec<Media>,
     },
+}
+
+/// How many tokens the mind counts an image as: its pixels over 750, as
+/// Claude counts one no larger than it reads, of the image scaled down to
+/// 1568 pixels on its longer side if it is larger, as models scale what
+/// they read. Other models count fewer.
+pub fn image_tokens(image: &Media) -> u64 {
+    const LONGEST: u64 = 1568;
+    let (width, height) = (u64::from(image.width), u64::from(image.height));
+    let long = width.max(height);
+    let (width, height) = if long > LONGEST {
+        (width * LONGEST / long, height * LONGEST / long)
+    } else {
+        (width, height)
+    };
+    width * height / 750
 }
 
 /// A tool the model is shown.
@@ -120,4 +274,56 @@ pub struct Tool {
     pub description: String,
     /// The JSON Schema of the tool's input.
     pub input: Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn an_image_echoed_in_an_error_is_left_out_however_short() {
+        let slashed = "ab/cd+ef/gh==";
+        let tidy = |error: &str| tidy_error(error, &[PIXEL, slashed]);
+        for (error, kept) in [
+            (
+                format!("could not read {PIXEL}."),
+                "could not read [base64 elided].",
+            ),
+            // Glued to other text.
+            (format!("x{PIXEL}y"), "x[base64 elided]y"),
+            (
+                format!("bad {} at 3", r"ab\/cd+ef\/gh=="),
+                "bad [base64 elided] at 3",
+            ),
+            // Cut short, as a server that shortens what it echoes cuts it.
+            (format!("got '{}…'", &PIXEL[..12]), "got '[base64 elided]…'"),
+            (
+                format!("ends '…{}'", &PIXEL[60..]),
+                "ends '…[base64 elided]'",
+            ),
+            (
+                "url data:image/png;base64,QUJD then".into(),
+                "url data:image/png;base64,[base64 elided] then",
+            ),
+            (
+                format!("wrapped {}\n{}", "QUJD".repeat(40), "QUJD".repeat(40)),
+                "wrapped [base64 elided]",
+            ),
+        ] {
+            assert_eq!(tidy(&error), kept, "{error}");
+        }
+        // Words, and the base64 of no image, short, are kept.
+        let plain = "invalid_request_error: messages.1.content.0: Image does not match";
+        assert_eq!(tidy(plain), plain);
+        assert_eq!(tidy("token QUJDREVG"), "token QUJDREVG");
+    }
+
+    #[test]
+    fn an_error_is_cut_short() {
+        let told = tidy_error(&"no ".repeat(5000), &[]);
+        assert_eq!(told.chars().count(), LONGEST_ERROR + 1);
+        assert!(told.ends_with('…'));
+    }
 }

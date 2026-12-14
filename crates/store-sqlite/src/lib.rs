@@ -403,12 +403,24 @@ fn known(
     Ok(known)
 }
 
+/// How an item is read: whole, or with the data of its images left out.
+#[derive(Clone, Copy)]
+enum Reading {
+    Whole,
+    Listed,
+}
+
 /// The items of a lineage from index `from`, `limit` of them at the most.
+///
+/// Listed, each item lets go of its images' data as soon as it is read,
+/// so a page holds the data of one image at a time and never all of
+/// them. (The library is built without its JSON functions, which would
+/// leave the data in the file.)
 fn items(
     connection: &Connection,
     lineage: &[(Name, u64, u64)],
-    from: u64,
-    limit: usize,
+    (from, limit): (u64, usize),
+    reading: Reading,
 ) -> Result<Vec<Item>, StoreError> {
     let mut select = connection
         .prepare_cached(
@@ -423,13 +435,16 @@ fn items(
             continue;
         }
         let end = i64::try_from(*end).unwrap_or(i64::MAX);
-        let rows = select
-            .query_map(params![mind.as_str(), signed(start)?, end, left], |row| {
-                row.get::<_, String>(0)
-            })
+        let mut rows = select
+            .query(params![mind.as_str(), signed(start)?, end, left])
             .map_err(backend)?;
-        for row in rows {
-            items.push(serde_json::from_str(&row.map_err(backend)?).map_err(backend)?);
+        while let Some(row) = rows.next().map_err(backend)? {
+            let text = row.get_ref(0).map_err(backend)?.as_str().map_err(backend)?;
+            let mut item: Item = serde_json::from_str(text).map_err(backend)?;
+            if matches!(reading, Reading::Listed) {
+                item.shed_image_data();
+            }
+            items.push(item);
         }
     }
     Ok(items)
@@ -541,7 +556,22 @@ impl Store for SqliteStore {
 
     fn read(&self, name: &Name, from: u64, limit: usize) -> Result<Vec<Item>, StoreError> {
         let connection = self.reading();
-        items(&connection, &lineage(&connection, name)?, from, limit)
+        items(
+            &connection,
+            &lineage(&connection, name)?,
+            (from, limit),
+            Reading::Whole,
+        )
+    }
+
+    fn listed(&self, name: &Name, from: u64, limit: usize) -> Result<Vec<Item>, StoreError> {
+        let connection = self.reading();
+        items(
+            &connection,
+            &lineage(&connection, name)?,
+            (from, limit),
+            Reading::Listed,
+        )
     }
 
     fn last(&self, name: &Name, kind: &str, before: u64) -> Result<Option<Item>, StoreError> {

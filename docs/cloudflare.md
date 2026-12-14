@@ -78,5 +78,6 @@ it has no parent or children.
 | a `files` call ran | The call and its outcome were stored, or neither and the model is asked again. Unknown if a wake ended between the reply and the call. |
 | a `fetch` call ran | It may have run, so its outcome is unknown and it is not made again. |
 
-A row holds at most 2 MB, so one history item or file is smaller. Recovery
+A row holds at most 2 MB, so one history item or file is smaller. The
+worker's own hand returns no images, so no outcome here carries one. Recovery
 is tested on workerd, not on Cloudflare's network.

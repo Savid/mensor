@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use mensor_protocol::{CallId, CapabilityDecl, Name, Reply};
+use mensor_protocol::{CallId, CapabilityDecl, MAX_MEDIA, Media, Name, Reply};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -160,6 +160,13 @@ pub enum Item {
         /// The index of the first outcome whose result is still shown.
         before: u64,
     },
+    /// Older images were left out to keep requests short: from here on,
+    /// each image of an outcome before `before` is shown to the model as a
+    /// one-line note, and the rest of its result as it was.
+    ImagesTrimmed {
+        /// The index of the first outcome whose images are still shown.
+        before: u64,
+    },
     /// The mind asks another model from here on: every request after this
     /// item, a summary's included, goes to that model at that effort. A
     /// fork's children, and a mind made from this history after it, ask it
@@ -235,6 +242,54 @@ pub struct HandRecord {
 }
 
 impl Item {
+    /// This item without the data of any image it carries, each image's
+    /// type, size and digest kept: what a history page or an event needs,
+    /// copied without copying the images.
+    #[must_use]
+    pub fn without_image_data(&self) -> Self {
+        let Self::Outcome {
+            tool_use,
+            call,
+            outcome: Outcome::Shown { output, media },
+        } = self
+        else {
+            return self.clone();
+        };
+        Self::Outcome {
+            tool_use: tool_use.clone(),
+            call: *call,
+            outcome: Outcome::Shown {
+                output: output.clone(),
+                media: media.iter().map(Image::without_data).collect(),
+            },
+        }
+    }
+
+    /// Lets go of the data of any image this item carries, as
+    /// [`without_image_data`](Self::without_image_data) leaves it out.
+    pub fn shed_image_data(&mut self) {
+        if let Self::Outcome {
+            outcome: Outcome::Shown { media, .. },
+            ..
+        } = self
+        {
+            for image in media {
+                image.media.data = String::new();
+            }
+        }
+    }
+
+    /// Whether this item is an outcome with images.
+    pub fn has_images(&self) -> bool {
+        matches!(
+            self,
+            Self::Outcome {
+                outcome: Outcome::Shown { .. },
+                ..
+            }
+        )
+    }
+
     /// The item's type, as it is written: `prompt`, `step` and so on.
     pub fn kind(&self) -> &'static str {
         match self {
@@ -252,6 +307,7 @@ impl Item {
             Self::Paused { .. } => "paused",
             Self::Failed { .. } => "failed",
             Self::Trimmed { .. } => "trimmed",
+            Self::ImagesTrimmed { .. } => "images_trimmed",
             Self::Switched { .. } => "switched",
             Self::Summary { .. } => "summary",
         }
@@ -314,6 +370,13 @@ pub enum Stop {
 pub enum Outcome {
     /// The hand ran it and returned this.
     Output(Value),
+    /// The hand ran it and returned this, and these images with it.
+    Shown {
+        /// What it returned, as with [`Outcome::Output`].
+        output: Value,
+        /// The images.
+        media: Vec<Image>,
+    },
     /// The hand ran it, or tried to, and it failed.
     Error(String),
     /// Nothing ran it, for this reason.
@@ -323,11 +386,78 @@ pub enum Outcome {
 }
 
 impl From<Reply> for Outcome {
+    /// What a hand returned, as the history keeps it. A result with an
+    /// image that is not valid, which no hand of mensor's sends, is an
+    /// error that says what is wrong with it: a model refuses an image it
+    /// cannot read, and every request after would carry it.
     fn from(reply: Reply) -> Self {
         match reply {
             Reply::Output(output) => Self::Output(output),
+            Reply::Shown { media, .. } if media.len() > MAX_MEDIA => {
+                Self::Error(format!("a result has more than {MAX_MEDIA} images"))
+            }
+            Reply::Shown { output, media } => match media.into_iter().map(Image::of).collect() {
+                Ok(media) => Self::Shown { output, media },
+                Err(problem) => Self::Error(problem),
+            },
             Reply::Error(error) => Self::Error(error),
         }
+    }
+}
+
+/// An image a result carries, as the history keeps it: the image, and how
+/// many bytes it is and their SHA-256, worked out once as it arrives, so
+/// that a history can say what it is without reading it again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Image {
+    /// The image as the hand sent it. A mind leaves out of its own memory
+    /// the data of an image its window no longer shows: its store keeps it.
+    #[serde(flatten)]
+    pub media: Media,
+    /// How many bytes it is, decoded.
+    pub bytes: u64,
+    /// The SHA-256 of those bytes, in lowercase hex.
+    pub sha256: String,
+}
+
+impl Image {
+    /// This image without its data.
+    #[must_use]
+    pub fn without_data(&self) -> Self {
+        Self {
+            media: Media {
+                media_type: self.media.media_type.clone(),
+                width: self.media.width,
+                height: self.media.height,
+                data: String::new(),
+            },
+            bytes: self.bytes,
+            sha256: self.sha256.clone(),
+        }
+    }
+
+    /// `media`, with what its bytes are.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with `media`, if it is not a valid image.
+    pub fn of(media: Media) -> Result<Self, String> {
+        use sha2::Digest as _;
+        use std::fmt::Write as _;
+        let bytes = media.bytes()?;
+        let sha256 =
+            sha2::Sha256::digest(&bytes)
+                .iter()
+                .fold(String::with_capacity(64), |mut hex, byte| {
+                    let _ = write!(hex, "{byte:02x}");
+                    hex
+                });
+        Ok(Self {
+            media,
+            bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            sha256,
+        })
     }
 }
 
