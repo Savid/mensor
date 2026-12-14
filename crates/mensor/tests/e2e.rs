@@ -3149,3 +3149,174 @@ async fn an_image_a_model_error_echoes_is_never_kept_or_told() {
     }
     assert!(!stream.contains(start), "{stream}");
 }
+
+/// A Responses API that asks for a picture, then holds its answer to the
+/// request that shows it until told to go, and answers it as `second`
+/// says; every request after, with "Done.".
+#[derive(Clone)]
+struct HeldApi {
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+    go: Arc<tokio::sync::Notify>,
+    bodies: Arc<std::sync::Mutex<Vec<String>>>,
+    second: (u16, Value),
+}
+
+async fn held_responses(
+    axum::extract::State(api): axum::extract::State<HeldApi>,
+    body: String,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    use std::sync::atomic::Ordering;
+    lock(&api.bodies).push(body);
+    let (status, reply) = match api.asked.fetch_add(1, Ordering::SeqCst) {
+        0 => (
+            200,
+            json!({"id": "resp_1", "status": "completed", "output": [
+            {"type": "function_call", "id": "fc_1", "status": "completed",
+             "call_id": "tu_1", "name": "snap", "arguments": "{}"}],
+            "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        ),
+        1 => {
+            api.go.notified().await;
+            api.second.clone()
+        }
+        _ => (
+            200,
+            json!({"id": "resp_3", "status": "completed", "output": [
+            {"type": "message", "role": "assistant",
+             "content": [{"type": "output_text", "text": "Done."}]}],
+            "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        ),
+    };
+    let status = axum::http::StatusCode::from_u16(status).unwrap();
+    (status, axum::Json(reply)).into_response()
+}
+
+/// A host whose model is a [`HeldApi`] answering its second request as
+/// `second` says, with a camera hand, prompted for a picture and trimmed
+/// while the request that shows it is out. Gives the host, its address and
+/// the API, once that request has been answered, and the hand.
+async fn trimmed_while_asked(
+    second: (u16, Value),
+) -> (
+    Host,
+    std::net::SocketAddr,
+    HeldApi,
+    (Handle, JoinHandle<Result<Ended, Error>>),
+) {
+    use std::sync::atomic::Ordering;
+    let api = HeldApi {
+        asked: Arc::default(),
+        go: Arc::default(),
+        bodies: Arc::default(),
+        second,
+    };
+    let router = axum::Router::new()
+        .route("/v1/responses", axum::routing::post(held_responses))
+        .with_state(api.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut config = mensor_model::Config::responses("sk-test", "gpt");
+    config.base_url = base_url;
+    config.max_retries = 0;
+    let model = mensor_mind_host::Provider::new(config).unwrap();
+
+    let host = Host::open(
+        Arc::new(MemoryStore::new()),
+        Arc::new(model),
+        Config::default(),
+    )
+    .await
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let serving = host.clone();
+    tokio::spawn(async move {
+        serving
+            .serve(listener, std::future::pending())
+            .await
+            .unwrap();
+    });
+    let dial = WebSocket::new(format!("ws://{address}/v1/attach"));
+    let hand = hand_doing(dial, fresh("m", "cam"), Capabilities::new().with(Camera));
+    eventually("the hand is there", || async {
+        host.mind(&name("m"))
+            .await
+            .is_ok_and(|status| status.hands == [name("cam")])
+    })
+    .await;
+    host.prompt(&name("m"), None, "take a picture".into())
+        .await
+        .unwrap();
+
+    // While the request that shows the picture is out, the mind is trimmed,
+    // which leaves the image out and lets go of its data.
+    eventually("the picture is asked about", || async {
+        api.asked.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    let trimmed = client()
+        .post(format!("http://{address}/v1/minds/m/trim"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(trimmed.status().is_success(), "{}", trimmed.status());
+    api.go.notify_one();
+    (host, address, api, hand)
+}
+
+#[tokio::test]
+async fn an_image_a_failed_reply_echoes_after_a_trim_is_never_kept_or_told() {
+    // With 200, a reply that says it failed, echoing the image.
+    let failed = json!({"id": "resp_2", "status": "failed", "output": [],
+        "error": {"code": "invalid_image", "message": format!("could not read {PIXEL}")}});
+    let (host, address, _api, _hand) = trimmed_while_asked((200, failed)).await;
+    let url = |path: &str| format!("http://{address}/v1{path}");
+    let history = || host.history(&name("m"), 0).unwrap();
+    eventually("the failure is stored", || async {
+        history()
+            .iter()
+            .any(|item| matches!(item, Item::Failed { .. }))
+    })
+    .await;
+
+    let start = &PIXEL[..8];
+    let failed = history()
+        .into_iter()
+        .find_map(|item| match item {
+            Item::Failed { error } => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        failed.contains("could not read [base64 elided]"),
+        "{failed}"
+    );
+    let http = client();
+    let listed = http
+        .get(url("/minds/m/history"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        listed.contains("\"failed\"") && !listed.contains(start),
+        "{listed}"
+    );
+    let mut events = http.get(url("/minds/m/events")).send().await.unwrap();
+    let mut stream = String::new();
+    while !stream.contains("\"failed\"") {
+        let chunk = timeout(Duration::from_secs(5), events.chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        stream.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    assert!(!stream.contains(start), "{stream}");
+}

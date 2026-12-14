@@ -14,4 +14,6 @@ Responses API.
   breakpoint on the message before it, which the next request repeats.
 - Every error message goes through `mensor_mind::tidy_error`, told the
   request's images, so neither a log nor a history keeps an image a server
-  echoed, whole or in part, or an endless message.
+  echoed, whole or in part, or an endless message. `Exchange::answered` is
+  the one place: every error it gives, of every path (an error status, a
+  reply that says it failed, a stream that broke off), passes through it.
