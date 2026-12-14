@@ -159,8 +159,24 @@ impl Media {
                 "an image is more than {MAX_MEDIA_BYTES} bytes of base64"
             ));
         }
+        if !is_base64(&self.data) {
+            return Some("an image's data is not standard base64 with padding".into());
+        }
         None
     }
+}
+
+/// Whether `data` is standard base64 with padding, and not empty: read
+/// without decoding it.
+fn is_base64(data: &str) -> bool {
+    let bytes = data.as_bytes();
+    let padding = bytes.iter().rev().take_while(|byte| **byte == b'=').count();
+    !bytes.is_empty()
+        && bytes.len().is_multiple_of(4)
+        && padding <= 2
+        && bytes[..bytes.len() - padding]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -428,5 +444,21 @@ mod media_tests {
         let mut gif = png();
         gif.media_type = "image/gif".into();
         assert!(bad(json!({"id": 1, "output": 1, "media": [gif]})));
+        for data in ["", "abc", "ab=c", "a===", "ab c", "YWJj\n", "YW-_"] {
+            let mut broken = png();
+            broken.data = data.into();
+            assert!(
+                bad(json!({"id": 1, "output": 1, "media": [broken]})),
+                "{data:?}"
+            );
+        }
+        for data in ["YWJj", "YWI=", "YQ==", "+/+/"] {
+            let mut fine = png();
+            fine.data = data.into();
+            assert!(
+                !bad(json!({"id": 1, "output": 1, "media": [fine]})),
+                "{data:?}"
+            );
+        }
     }
 }
