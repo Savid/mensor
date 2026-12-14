@@ -35,6 +35,7 @@ macro_rules! store_suite {
             what_a_mind_knows_includes_how_it_began_and_that_it_ended,
             a_lineage_tens_of_generations_deep_reads_whole,
             an_outcome_with_images_reads_back_whole,
+            images_are_listed_and_loaded_without_the_data_no_window_shows,
         );
     };
     (@each $attributes:tt $make:expr; $($test:ident),* $(,)?) => {
@@ -87,6 +88,77 @@ pub fn an_outcome_with_images_reads_back_whole(store: &dyn Store) {
         store.last(&name("a1"), "outcome", u64::MAX).unwrap(),
         Some(shown)
     );
+}
+
+/// A history listed, its status and its tail, carry the data of no image
+/// but those the window may still show: through a fork's parent too.
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "a test: panicking is how it fails"
+)]
+pub fn images_are_listed_and_loaded_without_the_data_no_window_shows(store: &dyn Store) {
+    let image = |data: &str| crate::Image {
+        bytes: 3,
+        sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+        media: crate::Media {
+            media_type: "image/png".into(),
+            width: 2,
+            height: 1,
+            data: data.into(),
+        },
+    };
+    let shown = |call, output, media| Item::Outcome {
+        tool_use: "tu".into(),
+        call,
+        outcome: Outcome::Shown { output, media },
+    };
+    let items = [
+        prompt("draw"),
+        // A NUL, which some stores' JSON refuses, and every one keeps.
+        shown(Some(1), json!({"said": "a\u{0}b"}), vec![image("QUFB")]),
+        Item::Outcome {
+            tool_use: "tu".into(),
+            call: Some(2),
+            outcome: Outcome::Error("no".into()),
+        },
+        shown(
+            None,
+            json!(null),
+            vec![image("QkJC"), image("Q0ND"), image("RERE"), image("RUVF")],
+        ),
+        Item::ImagesTrimmed { before: 4 },
+        // Output that names data of its own keeps it.
+        shown(
+            Some(5),
+            json!({"data": "RkZG", "mediaType": "image/png"}),
+            vec![image("RkZG")],
+        ),
+    ];
+    root(store, "a1", &[]);
+    store.append(&name("a1"), &items).unwrap();
+    fork(store, "b7", "a1", 6);
+    let bare: Vec<Item> = items.iter().map(Item::without_image_data).collect();
+    assert_ne!(bare, items);
+    for mind in ["a1", "b7"] {
+        let listed = store.listed(&name(mind), 0, usize::MAX).unwrap();
+        assert_eq!(listed, bare, "{mind}");
+        assert_eq!(
+            store.listed(&name(mind), 3, 2).unwrap(),
+            bare[3..5],
+            "{mind}"
+        );
+        assert_eq!(read(store, mind, 0), items, "{mind}: read keeps it all");
+
+        // Loaded, the mind gets the data of the image after the trim alone.
+        let (from, tail) = store.tail(&name(mind)).unwrap();
+        assert_eq!(from, 0);
+        let mut loaded = bare.clone();
+        loaded[5] = items[5].clone();
+        assert_eq!(tail, loaded, "{mind}");
+
+        let recent = store.recent(&name(mind)).unwrap();
+        assert_eq!(recent.items, bare, "{mind}");
+    }
 }
 
 /// A history reads back whole, or from any index.

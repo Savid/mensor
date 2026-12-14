@@ -1009,27 +1009,12 @@ impl Mind {
     /// of results left out by a summary, a result trim or an image trim.
     /// The store keeps the original bytes.
     fn shed_images(&mut self) {
-        let base = self.before;
-        let summary = self
-            .items
-            .iter()
-            .rposition(|item| matches!(item, Item::Summary { .. }));
-        let shown_from = images_trimmed(&self.items)
-            .max(trimmed(&self.items))
-            .max(base + index(summary.unwrap_or(0)));
-        for (at, item) in (base..).zip(self.items.iter_mut()) {
+        let shown_from = images_shown_from(self.before, &self.items);
+        for (at, item) in (self.before..).zip(self.items.iter_mut()) {
             if at >= shown_from {
                 break;
             }
-            if let Item::Outcome {
-                outcome: Outcome::Shown { media, .. },
-                ..
-            } = item
-            {
-                for image in media {
-                    image.media.data = String::new();
-                }
-            }
+            item.shed_image_data();
         }
     }
 
@@ -2769,6 +2754,19 @@ fn not_meant(table: &Table, name: &str) -> String {
 fn join(names: &[Name]) -> String {
     let names: Vec<&str> = names.iter().map(Name::as_str).collect();
     names.join(", ")
+}
+
+/// The index from which the window of the history `items`, which starts at
+/// index `from`, may show an image: below it, every image is left out by a
+/// summary, a result trim or an image trim, and a mind holds none of their
+/// data. A store loads a mind with the data of those from here alone.
+pub fn images_shown_from(from: u64, items: &[Item]) -> u64 {
+    let summary = items
+        .iter()
+        .rposition(|item| matches!(item, Item::Summary { .. }));
+    images_trimmed(items)
+        .max(trimmed(items))
+        .max(from + index(summary.unwrap_or(0)))
 }
 
 fn index(len: usize) -> u64 {

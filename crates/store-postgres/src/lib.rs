@@ -28,7 +28,7 @@ mod worker;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use mensor_mind::{Item, Latest, MindRecord, MindSettings, Store, StoreError};
+use mensor_mind::{Item, Latest, MindRecord, MindSettings, Store, StoreError, images_shown_from};
 use mensor_protocol::Name;
 
 use crate::connect::Target;
@@ -101,6 +101,18 @@ macro_rules! lineage_rows {
 
 const READ: &str = lineage_rows!(
     "items.item::text",
+    "items.at >= $4 ORDER BY items.at LIMIT $5"
+);
+/// As [`READ`], with the data of each image left out on the server, so it
+/// is never sent. Serde writes an image's fields in one order, and its
+/// data as base64, which holds no quote: the text is edited as text, since
+/// Postgres's JSON functions refuse a NUL some items hold. The store
+/// suite's `listed` test holds this to what `Item::without_image_data`
+/// gives.
+const LISTED: &str = lineage_rows!(
+    "CASE WHEN items.kind = 'outcome' THEN regexp_replace(items.item::text, \
+     '(\"mediaType\":\"image/[a-z]+\",\"width\":[0-9]+,\"height\":[0-9]+,\"data\":\")[A-Za-z0-9+/=]*\"', \
+     '\\1\"', 'g') ELSE items.item::text END",
     "items.at >= $4 ORDER BY items.at LIMIT $5"
 );
 /// The last item of a lineage that `$filter` holds for. Each mind of the
@@ -447,15 +459,16 @@ impl Lineage {
         rows.first().map(|row| parse(row.get(0))).transpose()
     }
 
-    /// The items from `from`, `limit` of them at the most.
+    /// The items from `from`, `limit` of them at the most, as `sql` reads
+    /// each: [`READ`] or [`LISTED`].
     fn read(
         &self,
         session: &mut Session,
-        from: u64,
-        limit: usize,
+        (from, limit): (u64, usize),
+        sql: &'static str,
     ) -> Result<Vec<Item>, StoreError> {
         let (from, limit) = (saturated(from), i64::try_from(limit).unwrap_or(i64::MAX));
-        let rows = self.items(session, READ, &[&from, &limit])?;
+        let rows = self.items(session, sql, &[&from, &limit])?;
         rows.iter().map(|row| parse(row.get(0))).collect()
     }
 
@@ -490,7 +503,13 @@ impl Store for PostgresStore {
     fn read(&self, name: &Name, from: u64, limit: usize) -> Result<Vec<Item>, StoreError> {
         let name = name.clone();
         self.reader
-            .run(move |session| Lineage::of(session, &name)?.read(session, from, limit))
+            .run(move |session| Lineage::of(session, &name)?.read(session, (from, limit), READ))
+    }
+
+    fn listed(&self, name: &Name, from: u64, limit: usize) -> Result<Vec<Item>, StoreError> {
+        let name = name.clone();
+        self.reader
+            .run(move |session| Lineage::of(session, &name)?.read(session, (from, limit), LISTED))
     }
 
     fn last(&self, name: &Name, kind: &str, before: u64) -> Result<Option<Item>, StoreError> {
@@ -509,7 +528,19 @@ impl Store for PostgresStore {
         self.reader.run(move |session| {
             let lineage = Lineage::of(session, &name)?;
             let from = lineage.summary_from(session)?;
-            Ok((from, lineage.read(session, from, usize::MAX)?))
+            // Read without images, then again whole from where the window
+            // may show one: the data of the rest is never sent.
+            let mut items = lineage.read(session, (from, usize::MAX), LISTED)?;
+            let shown_from = images_shown_from(from, &items);
+            let local = usize::try_from(shown_from.saturating_sub(from)).unwrap_or(usize::MAX);
+            if let Some(shown) = items.get(local..)
+                && shown.iter().any(Item::has_images)
+            {
+                let count = shown.len();
+                items.truncate(local);
+                items.extend(lineage.read(session, (shown_from, count), READ)?);
+            }
+            Ok((from, items))
         })
     }
 
@@ -526,7 +557,7 @@ impl Store for PostgresStore {
             Ok(Latest {
                 known: known.into_iter().filter(|(at, _)| *at < from).collect(),
                 from,
-                items: lineage.read(session, from, usize::MAX)?,
+                items: lineage.read(session, (from, usize::MAX), LISTED)?,
             })
         })
     }
