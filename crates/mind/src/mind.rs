@@ -306,6 +306,14 @@ pub struct Settings {
     pub tools: Vec<MindTool>,
 }
 
+/// The default of [`Settings::max_image_bytes`]: 24 MiB of base64.
+pub const MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024;
+
+/// The least [`Settings::max_image_bytes`] a host should be given: 1 MiB of
+/// base64. A result whose images hold more than the limit is shown as notes
+/// from the start.
+pub const MIN_IMAGE_BYTES: usize = 1024 * 1024;
+
 impl Default for Settings {
     /// The host's model, no system prompt, a summary once a request would
     /// pass 150,000 tokens, 96 KB of results a step (40,000 tokens at the
@@ -327,7 +335,7 @@ impl Default for Settings {
             // https://platform.claude.com/docs/en/api/overview. OpenAI
             // takes up to 512 MiB of inline images a request:
             // https://developers.openai.com/api/docs/guides/images-vision.
-            max_image_bytes: 24 * 1024 * 1024,
+            max_image_bytes: MAX_IMAGE_BYTES,
             max_clones: 4,
             max_forks: Some(64),
             tools: MindTool::ALL.to_vec(),
