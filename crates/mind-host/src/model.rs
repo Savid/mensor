@@ -35,7 +35,7 @@ pub trait Model: Send + Sync + std::fmt::Debug {
     }
 }
 
-type Script = Box<dyn FnOnce(&ModelRequest) -> ModelReply + Send>;
+type Script = Box<dyn FnOnce(&ModelRequest) -> Result<ModelReply, ModelError> + Send>;
 
 /// A model that answers from a script, for tests and for trying a host
 /// without a real model. It tells each text of a reply whole.
@@ -75,7 +75,17 @@ impl Scripted {
         &self,
         reply: impl FnOnce(&ModelRequest) -> ModelReply + Send + 'static,
     ) -> &Self {
-        lock(&self.replies).push_back(Box::new(reply));
+        lock(&self.replies).push_back(Box::new(move |request| Ok(reply(request))));
+        self
+    }
+
+    /// Adds a failure worked out from the request it answers, as a model
+    /// that could not answer it gives.
+    pub fn failing_with(
+        &self,
+        error: impl FnOnce(&ModelRequest) -> ModelError + Send + 'static,
+    ) -> &Self {
+        lock(&self.replies).push_back(Box::new(move |request| Err(error(request))));
         self
     }
 
@@ -93,7 +103,7 @@ impl Model for Scripted {
     fn call(&self, request: ModelRequest, mut wrote: Wrote) -> ModelFuture<'_> {
         let script = lock(&self.replies).pop_front();
         let reply = match script {
-            Some(script) => Ok(script(&request)),
+            Some(script) => script(&request),
             None => Err(ModelError::new("the script has no reply left")),
         };
         let mut at = 0;

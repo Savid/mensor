@@ -319,7 +319,8 @@ impl Task {
                 let outputs = match result {
                     Ok(reply) => self.mind.replied(seen, reply),
                     Err(error) => {
-                        tracing::warn!(mind = %self.name, %error, "the model could not be asked");
+                        let told = self.mind.tidy_error(&error.message);
+                        tracing::warn!(mind = %self.name, error = %told, "the model could not be asked");
                         self.mind.failed(seen, &error)
                     }
                 };

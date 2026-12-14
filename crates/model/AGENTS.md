@@ -12,3 +12,6 @@ Responses API.
   answer.
 - Claude is sent only the newest assistant message's thinking, and a cache
   breakpoint on the message before it, which the next request repeats.
+- Every error message goes through `mensor_mind::tidy_error`, told the
+  request's images, so neither a log nor a history keeps an image a server
+  echoed, whole or in part, or an endless message.

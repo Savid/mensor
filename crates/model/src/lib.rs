@@ -53,7 +53,7 @@ mod responses;
 use std::fmt::{self, Write as _};
 use std::time::Duration;
 
-use mensor_mind::{ModelError, ModelReply, ModelRequest};
+use mensor_mind::{ModelError, ModelReply, ModelRequest, tidy_error};
 use serde::Deserialize;
 
 pub use messages::{BINDING_BETA, FALLBACK_BETA, VERSION};
@@ -413,13 +413,13 @@ impl<'a> Exchange<'a> {
             } => Failure {
                 status: Some(status),
                 wait: retry_after.as_deref().and_then(asked_wait),
-                detail: said(&body),
+                detail: said(&body, &self.request.image_data()),
                 request_id,
             },
             Answer::Unreachable(detail) => Failure {
                 status: None,
                 wait: None,
-                detail,
+                detail: tidy_error(&detail, &self.request.image_data()),
                 request_id: None,
             },
         };
@@ -585,10 +585,11 @@ fn backoff(attempt: u32) -> Duration {
     Duration::from_secs(1 << attempt.min(5)).min(Duration::from_secs(30))
 }
 
-/// The message of an API error body, or the body itself when it is not one.
-/// Both APIs write `{"error": {"type", "message"}}`, the type sometimes
-/// left out.
-fn said(body: &str) -> String {
+/// The message of an API error body, or the body itself when it is not one,
+/// as [`tidy_error`] leaves it: a server may echo the request it refused,
+/// `images` and all, and this goes in logs and the history. Both APIs write
+/// `{"error": {"type", "message"}}`, the type sometimes left out.
+fn said(body: &str, images: &[&str]) -> String {
     #[derive(Deserialize)]
     struct Body {
         error: Error,
@@ -605,9 +606,10 @@ fn said(body: &str) -> String {
                     r#type: Some(kind),
                     message,
                 },
-        }) => format!("{kind}: {message}"),
-        Ok(Body { error }) => error.message,
-        Err(_) => body.chars().take(500).collect(),
+        }) => tidy_error(&format!("{kind}: {message}"), images),
+        Ok(Body { error }) => tidy_error(&error.message, images),
+        // A body that is no error of the API's, such as a proxy's page.
+        Err(_) => tidy_error(body, images).chars().take(500).collect(),
     }
 }
 
@@ -959,6 +961,35 @@ mod tests {
             assert!(!refused(answer(status, &json!({}))), "{status}");
         }
         assert!(!refused(Answer::Unreachable("reset".into())));
+    }
+
+    #[test]
+    fn an_error_that_echoes_the_requests_image_is_told_without_it() {
+        let pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let mut request = request();
+        let Content::ToolResult { images, .. } = &mut request.messages[2].content[0] else {
+            unreachable!()
+        };
+        images.push(mensor_mind::Media {
+            media_type: "image/png".into(),
+            width: 1,
+            height: 1,
+            data: pixel.into(),
+        });
+        let mut config = config();
+        config.max_retries = 0;
+        let mut exchange = Exchange::new(&config, &request);
+        let echoed = format!("image source {pixel} is not valid, data:image/png;base64,{pixel}");
+        let rejected = answer(400, &error("invalid_request_error", &echoed));
+        let Next::Done(Err(error)) = exchange.answered(rejected) else {
+            panic!("the call should be over");
+        };
+        assert_eq!(
+            error.message,
+            "the model answered 400: invalid_request_error: image source [base64 elided] \
+             is not valid, data:image/png;base64,[base64 elided]"
+        );
+        assert!(error.refused);
     }
 
     #[test]
