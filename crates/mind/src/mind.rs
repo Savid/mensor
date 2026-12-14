@@ -958,8 +958,9 @@ impl Mind {
     /// as a model refuses an image it cannot read, and every request after
     /// would show it again. So every image it showed is left out from then
     /// on, those no step has seen included, and the model is asked once
-    /// more without them. That request shows no image, so if it fails too,
-    /// the mind stops. Any other failure keeps its images, and the mind
+    /// more without them, even when a trim since has left them out
+    /// already. That request shows no image, so if it fails too, the mind
+    /// stops. Any other failure keeps its images, and the mind
     /// stops. The error is kept as [`tidy_error`](crate::tidy_error) leaves
     /// it, told the images the mind holds, which include those the request
     /// showed; the host logs it either way.
@@ -968,7 +969,10 @@ impl Mind {
             return Vec::new();
         };
         let mut outputs = Vec::new();
-        if asking.images && error.refused && self.leave_out_images(&mut outputs) {
+        // What the failed request carried decides, not the window now: a
+        // trim since may have left its images out already.
+        if asking.images && error.refused {
+            self.leave_out_images(&mut outputs);
             self.drive(&mut outputs);
             return outputs;
         }
@@ -1001,14 +1005,11 @@ impl Mind {
     }
 
     /// Leaves out of every request from now on each image the window shows,
-    /// those no step has seen included, and lets go of their data. Says
-    /// whether there was one.
-    fn leave_out_images(&mut self, outputs: &mut Vec<Output>) -> bool {
-        let Some(before) = after_images(&self.items, self.before) else {
-            return false;
-        };
-        self.append(Item::ImagesTrimmed { before }, outputs);
-        true
+    /// those no step has seen included, and lets go of their data.
+    fn leave_out_images(&mut self, outputs: &mut Vec<Output>) {
+        if let Some(before) = after_images(&self.items, self.before) {
+            self.append(Item::ImagesTrimmed { before }, outputs);
+        }
     }
 
     /// Lets go of the data of every image the window no longer shows: those

@@ -1190,6 +1190,54 @@ fn a_request_with_images_that_is_refused_is_asked_again_once_without_them() {
 }
 
 #[test]
+fn a_request_with_images_refused_after_a_trim_is_still_asked_again_once() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("what colour is the card?");
+    host.reply(vec![bash("tu_1", "draw")]);
+    host.result_from("a1", 1, Reply::shown(json!("seen"), vec![picture(30, 60)]));
+    assert_eq!(shown_images(&host), vec![vec![30]]);
+    let asked = host.asked.len();
+    let seen = host.asked.last().unwrap().seen;
+
+    // While the request is out, a trim leaves the image out already.
+    let outputs = host.mind.trim(None);
+    host.perform(outputs);
+    let trims = |host: &Host| {
+        host.stored
+            .iter()
+            .filter(|item| matches!(item, Item::ImagesTrimmed { .. }))
+            .count()
+    };
+    assert_eq!(trims(&host), 1);
+
+    // The request carried the image, so a refusal of it is asked again,
+    // without it, though there is nothing left to leave out.
+    let outputs = host
+        .mind
+        .failed(seen, &ModelError::refused("400: bad image"));
+    host.perform(outputs);
+    assert_eq!(host.asked.len(), asked + 1);
+    assert_eq!(shown_images(&host), Vec::<Vec<u32>>::new());
+    assert_eq!(trims(&host), 1);
+    assert!(
+        !host
+            .stored
+            .iter()
+            .any(|item| matches!(item, Item::Failed { .. }))
+    );
+
+    // That one showed no image: refused too, the mind stops.
+    let seen = host.asked.last().unwrap().seen;
+    let outputs = host
+        .mind
+        .failed(seen, &ModelError::refused("400: bad image"));
+    host.perform(outputs);
+    assert!(matches!(host.stored.last(), Some(Item::Failed { .. })));
+    assert_eq!(host.asked.len(), asked + 1);
+}
+
+#[test]
 fn a_request_with_images_that_fails_for_no_fault_of_its_own_keeps_them() {
     // Busy after every retry, a bad key, a model that is not there: none
     // of them is the image's doing (`ModelError::new` is not refused).

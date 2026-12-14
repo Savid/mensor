@@ -3320,3 +3320,32 @@ async fn an_image_a_failed_reply_echoes_after_a_trim_is_never_kept_or_told() {
     }
     assert!(!stream.contains(start), "{stream}");
 }
+
+#[tokio::test]
+async fn a_request_refused_for_its_image_after_a_trim_is_asked_again_without_it() {
+    let refused = json!({"error": {"type": "invalid_request_error",
+        "message": format!("could not read {PIXEL}")}});
+    let (host, _address, api, _hand) = trimmed_while_asked((400, refused)).await;
+    let history = || host.history(&name("m"), 0).unwrap();
+    eventually("the turn ends", || async {
+        history().iter().any(|item| {
+            matches!(
+                item,
+                Item::Step {
+                    stop: Stop::EndTurn,
+                    ..
+                }
+            )
+        })
+    })
+    .await;
+    let bodies = lock(&api.bodies).clone();
+    assert_eq!(bodies.len(), 3, "asked again once");
+    assert!(bodies[1].contains(PIXEL));
+    assert!(!bodies[2].contains(&PIXEL[..8]));
+    assert!(
+        !history()
+            .iter()
+            .any(|item| matches!(item, Item::Failed { .. }))
+    );
+}
