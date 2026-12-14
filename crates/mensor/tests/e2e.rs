@@ -3820,7 +3820,7 @@ async fn a_clone_started_again_and_let_go_at_once_stops_its_session_before_its_c
     server.host.release(&name("m"), name("a1-2")).await.unwrap();
     server.settled_with("m", &["a1"]).await;
     eventually("the clone's session is asked to end", || async {
-        stops().len() > failed && session.parent().unwrap().join(".stop-failed").exists()
+        stops().len() > failed && session.parent().unwrap().join(".left-over").exists()
     })
     .await;
     assert!(
@@ -3842,4 +3842,183 @@ async fn a_clone_started_again_and_let_go_at_once_stops_its_session_before_its_c
     })
     .await;
     assert_eq!(stops().len(), asked + 1, "{:?}", stops());
+}
+
+#[tokio::test]
+async fn a_clone_whose_harness_is_no_longer_given_is_kept_when_let_go() {
+    let server = guarded().await;
+    for _ in 0..3 {
+        server.model.then_with(cloning_and_tapping);
+    }
+    let root = tempfile::tempdir().unwrap();
+    let program = root.path().join("harness");
+    std::fs::write(&program, STUBBORN_HARNESS).unwrap();
+    std::fs::set_permissions(
+        &program,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
+    std::fs::create_dir(&dir).unwrap();
+    let harness = format!("a={}", program.display());
+    let start = |given: bool| {
+        let mut args = vec![
+            "--url",
+            &*server.attach(),
+            "--mind",
+            "m",
+            "--hand",
+            "a1",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--clones",
+            clones.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        if given {
+            args.extend(["--harness".to_owned(), harness.clone()]);
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        common::spawn(
+            env!("CARGO_BIN_EXE_mensor-hand"),
+            &args,
+            &[("MENSOR_TOKEN", "fake-host-token")],
+        )
+    };
+    let stops = || {
+        std::fs::read_to_string(root.path().join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.ends_with(" stop --timeout 5000"))
+            .count()
+    };
+
+    // The clone drives its harness, and its stop fails as the process ends.
+    let mut hand = start(true);
+    server.settled_with("m", &["a1"]).await;
+    server.prompt("m", "clone yourself, and tap there").await;
+    eventually("the clone tapped", || async {
+        said(&server.history("m")) == ["Tapped in the clone."]
+    })
+    .await;
+    let copy = only_in(&clones.join("m"));
+    let state = clones
+        .join(".state")
+        .join(format!("m~{}", copy.file_name().unwrap().to_str().unwrap()));
+    assert!(state.join("a").is_dir());
+    std::fs::write(root.path().join("stubborn"), "").unwrap();
+    assert!(hand.terminate().success());
+    std::fs::remove_file(root.path().join("stubborn")).unwrap();
+    let asked = stops();
+
+    // Started again without the harness, the clone is let go: its session
+    // cannot be stopped, so its copy and state are kept, marked.
+    let mut hand = start(false);
+    server.settled_with("m", &["a1", "a1-2"]).await;
+    server.host.release(&name("m"), name("a1-2")).await.unwrap();
+    server.settled_with("m", &["a1"]).await;
+    eventually("the clone is marked left over", || async {
+        state.join(".left-over").exists()
+    })
+    .await;
+    assert!(copy.exists() && state.join("a").is_dir());
+    assert_eq!(stops(), asked);
+    assert!(hand.terminate().success());
+
+    // Started again without it, the clone is still kept, and not started.
+    let mut hand = start(false);
+    server.settled_with("m", &["a1"]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(server.status("m").await.unwrap().hands, [name("a1")]);
+    assert!(copy.exists() && state.join(".left-over").exists());
+    assert!(hand.terminate().success());
+
+    // Given the harness again, the next start stops it, and both go.
+    let _hand = start(true);
+    server.settled_with("m", &["a1"]).await;
+    eventually("the clone left over is removed", || async {
+        !copy.exists() && !state.exists()
+    })
+    .await;
+    assert_eq!(stops(), asked + 1);
+}
+
+#[tokio::test]
+async fn a_clone_let_go_whose_copy_cannot_be_removed_is_not_started_again() {
+    if common::skipped_as_root("a_clone_let_go_whose_copy_cannot_be_removed_is_not_started_again") {
+        return;
+    }
+    let server = Server::start(Config::default()).await;
+    server
+        .model
+        .then(vec![own("tu_c", "clone_hand", json!({}))])
+        .then(vec![text("Cloned.")]);
+    let root = tempfile::tempdir().unwrap();
+    let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
+    std::fs::create_dir(&dir).unwrap();
+    let hands = server.cloning_hand("main", "local", &dir, &clones);
+    server.settled_with("main", &["local"]).await;
+    server.prompt("main", "clone yourself").await;
+    server.settled_with("main", &["local", "local-2"]).await;
+    let copy = only_in(&clones.join("main"));
+    let marker = clones
+        .join(".state")
+        .join(format!(
+            "main~{}",
+            copy.file_name().unwrap().to_str().unwrap()
+        ))
+        .join(".left-over");
+
+    // Its mind's folder read-only, the clone let go keeps its copy, marked.
+    let read_only = ReadOnly::set(&clones.join("main"));
+    server
+        .host
+        .release(&name("main"), name("local-2"))
+        .await
+        .unwrap();
+    eventually("the clone is marked left over", || async {
+        marker.exists()
+    })
+    .await;
+    assert!(copy.exists());
+    hands.stop();
+    hands.ended().await.unwrap();
+
+    // Started again, the clone is not.
+    let again = server.cloning_hand("main", "local", &dir, &clones);
+    server.settled_with("main", &["local"]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(server.status("main").await.unwrap().hands, [name("local")]);
+    assert!(copy.exists() && marker.exists());
+    again.stop();
+    again.ended().await.unwrap();
+
+    // Once it can be, the next start removes it.
+    drop(read_only);
+    let _last = server.cloning_hand("main", "local", &dir, &clones);
+    server.settled_with("main", &["local"]).await;
+    eventually("the clone left over is removed", || async {
+        !copy.exists() && !marker.parent().unwrap().exists()
+    })
+    .await;
+}
+
+/// A folder made read-only, and writable again as it is dropped.
+struct ReadOnly(std::path::PathBuf);
+
+impl ReadOnly {
+    fn set(dir: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        Self(dir.to_owned())
+    }
+}
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
 }

@@ -102,9 +102,15 @@ curl -sN $api/m/events
   is made for it alone, so it owns its sessions from the start. A hand
   ends the sessions it owns as it ends, and a clone's before its copy is
   removed, with `PATH --dir D stop --timeout 5000`: harness-kit ends the
-  daemon. If that fails, the clone's copy and state are kept, its state
-  marked `.stop-failed`, and the next start finds such states in its own
-  clones folder, stops them again, and removes them only once stop exits 0.
+  daemon. Mensor never deletes what it could not stop, and never forgets a
+  leftover until it is gone. A clone's copy and state are kept, the state
+  marked `.left-over`, when a stop fails, or when the state holds a session
+  of a harness the hand is no longer given (re-add that `--harness`, or
+  stop and remove the folder by hand), or when either cannot be removed. The
+  copy is removed first and the state, with its marker, last. No hand is
+  started on a marked copy. The next start finds such states in its own
+  clones folder, stops them again, and removes them only once stop exits
+  0. A copy with no state folder ran no harness, and starts again as usual.
 - A harness's `schema` says whether two sessions act on the same thing,
   such as one screen: `"sessions": "shared"`, which a harness that does not
   say is taken to be. A hand with a shared harness has no `clone`, so its
