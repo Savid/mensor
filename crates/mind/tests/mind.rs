@@ -2054,6 +2054,66 @@ fn a_tool_use_that_names_no_hand_runs_on_the_only_hand_that_can_do_it() {
 }
 
 #[test]
+fn a_tool_name_two_hands_give_different_operations_is_not_routed_to_either() {
+    // a1's commands.bash and w1's remote.commands_bash both answer to
+    // commands_bash: an unnamed call cannot say which was meant.
+    let mut host = Host::new();
+    host.attach(&hand("a1", "boot-a"));
+    let mut remote = hand("w1", "boot-w");
+    remote.capabilities = vec![CapabilityDecl {
+        name: "remote".into(),
+        operations: ["bash", "commands_bash"]
+            .iter()
+            .map(|op| OperationDecl {
+                name: (*op).into(),
+                description: format!("remote {op}"),
+                input: json!({"type": "object"}),
+            })
+            .collect(),
+    }];
+    host.attach(&remote);
+    host.prompt("go");
+    host.reply(vec![Block::ToolUse {
+        id: "tu_1".into(),
+        name: "commands_bash".into(),
+        input: json!({"command": "ls"}),
+    }]);
+    assert!(host.sent().is_empty());
+    assert!(
+        matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(why) if why.contains("naming the hand") && why.contains("(a1)") && why.contains("(w1)")),
+        "{:?}",
+        outcome(&host.stored, "tu_1")
+    );
+}
+
+#[test]
+fn a_tool_name_two_hands_share_runs_on_the_hand_the_use_names() {
+    let mut host = Host::new();
+    host.attach(&hand("a1", "boot-a"));
+    let mut remote = hand("w1", "boot-w");
+    remote.capabilities = vec![capability("remote", "commands_bash")];
+    host.attach(&remote);
+    host.prompt("go");
+    host.reply(vec![Block::ToolUse {
+        id: "tu_1".into(),
+        name: "commands_bash".into(),
+        input: json!({"command": "ls", "hand": "w1"}),
+    }]);
+    assert_eq!(
+        host.sent_to(),
+        vec![(
+            "w1".into(),
+            FromMind::Call(Call {
+                id: 1,
+                capability: "remote".into(),
+                operation: "commands_bash".into(),
+                input: json!({"command": "ls"}),
+            })
+        )]
+    );
+}
+
+#[test]
 fn a_hand_that_joins_after_the_step_does_not_make_its_tool_use_ambiguous() {
     let mut host = Host::new();
     host.attach(&hand("a1", "boot-a"));
