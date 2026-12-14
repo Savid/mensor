@@ -9,7 +9,8 @@ use std::time::Duration;
 use clap::Args;
 use mensor_hand::{Capabilities, Core, Limits};
 use mensor_hand_host::capabilities::{
-    Cloning, Commands, Disk, Files, Harness, Launch, Spawn, Started, copies, remove_tree, stop_all,
+    Cloning, Commands, Disk, Files, Harness, Launch, Spawn, Started, copies, copy_of, remove_tree,
+    stop_all,
 };
 use mensor_hand_host::{BoxFuture, Config, Dial, Ended, Error, Handle, WebSocket, boot};
 use mensor_protocol::Name;
@@ -137,11 +138,21 @@ impl Does {
     }
 
     /// The private folder the sessions of this hand's harnesses live in,
-    /// unless `--harness-dir` says otherwise: `<clones>/.state/<ID>`, where
-    /// ID names the hand's directory, so each clone has its own. It is out
-    /// of the directory, so never copied into a clone, and short, for the
-    /// sockets in it.
+    /// unless `--harness-dir` says otherwise: `<clones>/.state/<ID>`. It is
+    /// out of the directory, so never copied into a clone, and short, for
+    /// the sockets in it. A clone's ID is its copy's, `<mind>~<hand>.<code>`
+    /// for `<clones>/<mind>/<hand>.<code>`, so each clone has its own and
+    /// either path gives the other; the hand's is a hash of its directory.
+    ///
+    /// # Errors
+    ///
+    /// When the directory cannot be read, or a clone's is no copy's.
     pub fn state(&self) -> Result<PathBuf, String> {
+        if self.clone {
+            let id = clone_id(&self.dir)
+                .ok_or_else(|| format!("{} is no clone's copy", self.dir.display()))?;
+            return Ok(self.clones()?.join(".state").join(id));
+        }
         let dir = self.dir()?;
         // FNV-1a: the same folder for the same directory, run after run.
         let id = dir
@@ -167,7 +178,7 @@ impl Does {
         let Ok(sessions) = std::fs::read_dir(state) else {
             return !state.exists();
         };
-        let workspace = if copy.is_dir() {
+        let workspace = if real_dir(copy) {
             copy.to_owned()
         } else {
             match self.dir() {
@@ -177,6 +188,10 @@ impl Does {
         };
         let mut ended = true;
         for session in sessions.flatten() {
+            // A session is a folder of its own, never a link to one.
+            if !session.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
             let name = session.file_name();
             let Some(flag) = flags.iter().find(|flag| *flag.name == *name) else {
                 tracing::warn!(session = %session.path().display(), "no harness of the hand runs this session");
@@ -191,9 +206,11 @@ impl Does {
     }
 
     /// The capabilities asked for, and the harnesses among them, which the
-    /// hand stops as it ends. A harness built here owns no session: only a
-    /// request sent through it makes one the hand's, so a hand that fails
-    /// to start, or never drives it, touches none. `clone` starts each clone through `spawn`, and is
+    /// hand stops as it ends. A harness of the hand's own owns no session
+    /// when built: its folder may be one `--harness-dir` points at, and only
+    /// a request sent through it makes the session the hand's, so a hand
+    /// that fails to start, or never drives it, touches none. A clone's
+    /// harnesses own theirs from the start, in its private state. `clone` starts each clone through `spawn`, and is
     /// left out while a harness's sessions are shared and not let be, so
     /// the mind offers neither `fork` nor `clone_hand` with this hand.
     ///
@@ -228,6 +245,11 @@ impl Does {
                 .map_err(|error| format!("--harness-policy {}: {error}", flag.name))?;
             let schema = self.schema(&flag, &launch)?;
             let harness = Harness::new(&flag.name, launch, &schema)?;
+            // A clone's state is made for it alone: whatever runs there is
+            // its own, from the start, so it is always stopped as it ends.
+            if self.clone {
+                harness.claim();
+            }
             if harness.shared() && !flag.share {
                 shared.push(flag.name.clone());
             }
@@ -433,8 +455,6 @@ struct Inner {
     count: watch::Sender<usize>,
     /// How the first hand started ended, once it has.
     first: Mutex<Option<Result<(), String>>>,
-    /// Held while the leftovers' record is read or written.
-    leftovers: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -459,7 +479,6 @@ impl Hands {
                 next: AtomicU64::new(0),
                 count: watch::Sender::new(0),
                 first: Mutex::default(),
-                leftovers: Mutex::default(),
             }),
         }
     }
@@ -575,7 +594,7 @@ impl Hands {
                         tracing::warn!(%mind, %hand, %error, "a clone's copy could not be removed");
                     }
                 } else if let Some(state) = state {
-                    inner.leave(state, copy);
+                    stop_failed(&state, &copy);
                 }
             }
             inner.running().hands.remove(&id);
@@ -613,7 +632,6 @@ impl Spawn for Hands {
                 ended,
                 state,
                 copy: dir,
-                inner: Arc::clone(&self.inner),
             }) as Box<dyn Started>)
         })
     }
@@ -632,7 +650,6 @@ struct Spawned {
     state: Option<PathBuf>,
     /// The copy it works in.
     copy: PathBuf,
-    inner: Arc<Inner>,
 }
 
 impl Started for Spawned {
@@ -645,7 +662,6 @@ impl Started for Spawned {
             mut ended,
             state,
             copy,
-            inner,
         } = *self;
         Box::pin(async move {
             handle.stop();
@@ -664,7 +680,7 @@ impl Started for Spawned {
                     true
                 }
                 Some(state) => {
-                    inner.leave(state, copy);
+                    stop_failed(&state, &copy);
                     false
                 }
                 None => ended_all,
@@ -673,112 +689,110 @@ impl Started for Spawned {
     }
 }
 
-/// The record of clones left over: `<clones>/.state/leftovers.json`.
-fn leftovers(clones: &std::path::Path) -> PathBuf {
-    clones.join(".state").join("leftovers.json")
+/// The file a clone's state holds while a session it ran may not have
+/// ended: then its state and copy are kept, and its hand's next start asks
+/// again. No harness can be named so.
+const STOP_FAILED: &str = ".stop-failed";
+
+/// The ID of the state of the clone working in `copy`,
+/// `<clones>/<mind>/<hand>.<code>`: `<mind>~<hand>.<code>`. No name holds a
+/// `~`, so it reads back as one mind and one copy.
+fn clone_id(copy: &std::path::Path) -> Option<String> {
+    let name = copy.file_name()?.to_str()?;
+    let mind = copy.parent()?.file_name()?.to_str()?;
+    Name::new(mind).ok()?;
+    copy_of(name)?;
+    Some(format!("{mind}~{name}"))
 }
 
-/// What the record at `file` lists: each clone's state and copy.
-fn read_leftovers(file: &std::path::Path) -> Vec<(PathBuf, PathBuf)> {
-    let Ok(text) = std::fs::read_to_string(file) else {
-        return Vec::new();
-    };
-    let listed: Vec<Value> = serde_json::from_str(&text).unwrap_or_default();
-    listed
-        .iter()
-        .filter_map(|left| {
-            let path = |key| left.get(key).and_then(Value::as_str).map(PathBuf::from);
-            Some((path("state")?, path("copy")?))
-        })
-        .collect()
+/// The mind and the copy's name a clone's state ID is, if it is one: a
+/// name, a `~` and a copy's name, so no `/`, `..` or other part.
+fn parse_clone_id(id: &str) -> Option<(Name, &str)> {
+    let (mind, copy) = id.split_once('~')?;
+    let mind = Name::new(mind).ok()?;
+    copy_of(copy)?;
+    Some((mind, copy))
 }
 
-/// Writes `left` as the record at `file`, or removes it when none is.
-fn write_leftovers(file: &std::path::Path, left: &[(PathBuf, PathBuf)]) -> std::io::Result<()> {
-    if left.is_empty() {
-        return match std::fs::remove_file(file) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        };
+/// Whether `path` is a folder itself, not a link to one.
+fn real_dir(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// Whether `path` is a link.
+fn linked(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+}
+
+/// Keeps a clone's `state` and `copy`, because a session it ran may not
+/// have ended: its daemon works in the copy, and harness-kit's record of it
+/// is in the state. A marker in the state tells the next start to ask again.
+fn stop_failed(state: &std::path::Path, copy: &std::path::Path) {
+    tracing::warn!(
+        state = %state.display(),
+        copy = %copy.display(),
+        "a clone's session may not have ended: its state and copy are kept, and the next start stops it again"
+    );
+    if let Err(error) = std::fs::write(state.join(STOP_FAILED), "") {
+        tracing::warn!(state = %state.display(), %error, "a clone left over could not be marked");
     }
-    let listed: Vec<Value> = left
-        .iter()
-        .map(|(state, copy)| {
-            serde_json::json!({
-                "state": state.to_string_lossy(),
-                "copy": copy.to_string_lossy(),
-            })
-        })
-        .collect();
-    if let Some(folder) = file.parent() {
-        private(folder)?;
-    }
-    let part = file.with_extension("json.part");
-    std::fs::write(&part, Value::Array(listed).to_string())?;
-    std::fs::rename(part, file)
 }
 
 impl Inner {
-    /// Leaves a clone's `state` and `copy` be, because a session it drove
-    /// may not have ended, and records them for the next start.
-    fn leave(&self, state: PathBuf, copy: PathBuf) {
-        tracing::warn!(
-            state = %state.display(),
-            copy = %copy.display(),
-            "a clone's session may not have ended: its state and copy are kept, and the next start stops it again"
-        );
-        let Ok(clones) = self.does.clones() else {
-            return;
-        };
-        let _held = self
-            .leftovers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let file = leftovers(&clones);
-        let mut left = read_leftovers(&file);
-        if !left.iter().any(|(known, _)| *known == state) {
-            left.push((state, copy));
-        }
-        if let Err(error) = write_leftovers(&file, &left) {
-            tracing::warn!(file = %file.display(), %error, "the leftovers could not be recorded");
-        }
-    }
-
-    /// Asks the sessions of each clone left over to end again, and removes
-    /// its state and copy once every one has. Returns the copies still left
-    /// over.
+    /// Asks again the sessions of each clone left over in this hand's
+    /// clones folder to end, and removes its state and copy once every one
+    /// has. A clone left over is one whose state, `<clones>/.state/<ID>`,
+    /// holds the marker; both paths come from this folder and the ID alone,
+    /// checked strictly, and none through a link. Returns the copies still
+    /// left over, which no hand is started on.
     fn retry_leftovers(&self) -> Vec<PathBuf> {
         let Ok(clones) = self.does.clones() else {
             return Vec::new();
         };
-        let _held = self
-            .leftovers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let file = leftovers(&clones);
-        let mut left = read_leftovers(&file);
-        if left.is_empty() {
+        let states = clones.join(".state");
+        let Ok(entries) = std::fs::read_dir(&states).map(Iterator::flatten) else {
+            return Vec::new();
+        };
+        if !real_dir(&states) {
+            tracing::warn!(states = %states.display(), "a link is not followed to clones left over");
             return Vec::new();
         }
-        left.retain(|(state, copy)| {
-            if self.does.stop_left(state, copy) {
-                let _ = remove_tree(copy);
-                let _ = remove_tree(state);
+        let mut left = Vec::new();
+        for entry in entries {
+            let name = entry.file_name();
+            let Some((mind, copy)) = name.to_str().and_then(parse_clone_id) else {
+                continue;
+            };
+            let state = states.join(&name);
+            let copy = clones.join(mind.as_str()).join(copy);
+            if !std::fs::symlink_metadata(state.join(STOP_FAILED))
+                .is_ok_and(|marker| marker.is_file())
+            {
+                continue;
+            }
+            if !real_dir(&state) || linked(&clones.join(mind.as_str())) || linked(&copy) {
+                tracing::warn!(
+                    state = %state.display(),
+                    copy = %copy.display(),
+                    "a clone left over is reached through a link, and is left be"
+                );
+                left.push(copy);
+                continue;
+            }
+            if self.does.stop_left(&state, &copy) {
+                let _ = remove_tree(&copy);
+                let _ = remove_tree(&state);
                 tracing::info!(copy = %copy.display(), "a clone left over was stopped and removed");
-                false
             } else {
                 tracing::warn!(
                     state = %state.display(),
                     copy = %copy.display(),
                     "a clone left over could still not be stopped, and is kept"
                 );
-                true
+                left.push(copy);
             }
-        });
-        if let Err(error) = write_leftovers(&file, &left) {
-            tracing::warn!(file = %file.display(), %error, "the leftovers could not be recorded");
         }
-        left.into_iter().map(|(_, copy)| copy).collect()
+        left
     }
 }
 
@@ -970,14 +984,14 @@ exit 0
 
     #[test]
     fn a_hand_whose_harness_shares_its_sessions_cannot_clone() {
-        let (root, does) = with_harness("shared", &[]);
+        let (_root, does) = with_harness("shared", &[]);
         let (capabilities, sessions) = capabilities(&does);
         assert_eq!(sessions.len(), 1);
         assert!(capabilities.get("clone").is_none());
         assert!(capabilities.get("a").is_some());
         // A copy left from before is not started with it.
-        let copy = root.path().join("copy");
-        std::fs::create_dir(&copy).unwrap();
+        let copy = does.clones().unwrap().join("m/a1-2.0123abcd");
+        std::fs::create_dir_all(&copy).unwrap();
         let spawn: Arc<dyn Spawn> = Arc::new(NoSpawn);
         let refused = does.of_clone(copy).unwrap().capabilities(&spawn);
         assert!(refused.unwrap_err().contains("--harness-share a"));
@@ -1012,11 +1026,13 @@ exit 0
             "{:?}",
             calls(&root)
         );
-        // The same folder for the same directory; another for a copy.
+        // The same folder for the same directory; another for a copy,
+        // which names it.
         assert_eq!(does.state().unwrap(), state);
-        let copy = root.path().join("copy");
-        std::fs::create_dir(&copy).unwrap();
-        assert_ne!(does.of_clone(copy).unwrap().state().unwrap(), state);
+        let copy = does.clones().unwrap().join("m/a1-2.0123abcd");
+        std::fs::create_dir_all(&copy).unwrap();
+        let theirs = does.of_clone(copy).unwrap().state().unwrap();
+        assert_eq!(theirs, state.with_file_name("m~a1-2.0123abcd"));
     }
 
     #[test]
@@ -1032,61 +1048,200 @@ exit 0
         assert!(calls(&root)[0].ends_with(" schema"));
     }
 
+    /// A clone of mind `m.a`, its copy and its state, with a session of
+    /// the harness `a`, left over as a failed stop leaves it, in `clones`.
+    fn left_over(clones: &std::path::Path) -> (PathBuf, PathBuf) {
+        let copy = clones.join("m.a").join("a1.0123abcd");
+        std::fs::create_dir_all(&copy).unwrap();
+        let state = clones.join(".state").join(clone_id(&copy).unwrap());
+        assert_eq!(state.file_name().unwrap(), "m.a~a1.0123abcd");
+        std::fs::create_dir_all(state.join("a")).unwrap();
+        stop_failed(&state, &copy);
+        (copy, state)
+    }
+
+    fn hands(does: Does) -> Hands {
+        Hands::new(WebSocket::new("ws://127.0.0.1:9/v1/attach"), does)
+    }
+
+    fn stops(root: &tempfile::TempDir) -> Vec<String> {
+        calls(root)
+            .into_iter()
+            .filter(|call| call.ends_with(" stop --timeout 5000"))
+            .collect()
+    }
+
     #[test]
     fn a_clone_left_over_is_stopped_again_and_removed_only_once_it_ends() {
         let (root, does) = with_harness("independent", &[]);
-        let hands = Hands::new(WebSocket::new("ws://127.0.0.1:9/v1/attach"), does);
+        let hands = hands(does);
         let clones = hands.inner.does.clones().unwrap();
-        let copy = clones.join("m.a").join("a1.0123abcd");
-        std::fs::create_dir_all(&copy).unwrap();
-        let state = clones.join(".state").join("0123456789ab");
-        std::fs::create_dir_all(state.join("a")).unwrap();
+        let (copy, state) = left_over(&clones);
         std::fs::write(root.path().join("stubborn"), "").unwrap();
-        hands.inner.leave(state.clone(), copy.clone());
 
-        // Its stop still fails: both are kept, and still recorded.
+        // Its stop still fails: both are kept, and still marked.
         assert_eq!(hands.inner.retry_leftovers(), std::slice::from_ref(&copy));
-        assert!(copy.exists() && state.exists());
-        let record = leftovers(&clones);
-        assert_eq!(read_leftovers(&record), [(state.clone(), copy.clone())]);
-        let calls = calls(&root);
-        assert!(
-            calls
-                .last()
-                .unwrap()
-                .starts_with(&format!("--dir {} ", state.join("a").display())),
-            "{calls:?}"
-        );
-        assert!(calls.last().unwrap().ends_with(" stop --timeout 5000"));
+        assert!(copy.exists() && state.join(STOP_FAILED).exists());
+        let stops = stops(&root);
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        assert!(stops[0].starts_with(&format!("--dir {} ", state.join("a").display())));
         // It ran where the session's daemon works: the copy.
         let places = std::fs::read_to_string(root.path().join("places")).unwrap();
         assert_eq!(places.lines().last(), copy.to_str());
 
-        // Once it ends, both go, and so does the record.
+        // Once it ends, both go.
         std::fs::remove_file(root.path().join("stubborn")).unwrap();
         assert!(hands.inner.retry_leftovers().is_empty());
         assert!(!copy.exists() && !state.exists());
-        assert!(!record.exists());
+        // A clone not left over is left be.
+        assert!(clones.join(".state").exists());
+    }
+
+    #[test]
+    fn recovery_reaches_only_the_clones_folder_it_was_given() {
+        let (root, does) = with_harness("independent", &[]);
+        let original = does.clones().unwrap();
+        let (copy, state) = left_over(&original);
+        // The clones folder copied whole, and a hand on the copy.
+        let copied = root.path().join("copied");
+        let status = std::process::Command::new("cp")
+            .arg("-a")
+            .arg(&original)
+            .arg(&copied)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut on_copy = does.clone();
+        on_copy.clones = Some(copied.clone());
+        assert!(hands(on_copy).inner.retry_leftovers().is_empty());
+
+        // The copy's leftover went; the original's is as it was.
+        assert!(!copied.join("m.a/a1.0123abcd").exists());
+        assert!(!copied.join(".state/m.a~a1.0123abcd").exists());
+        assert!(copy.exists() && state.join(STOP_FAILED).exists() && state.join("a").exists());
+        let stops = stops(&root);
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        let session = copied.join(".state/m.a~a1.0123abcd/a");
+        assert!(
+            stops[0].starts_with(&format!("--dir {} ", session.display())),
+            "{stops:?}"
+        );
+    }
+
+    #[test]
+    fn a_leftover_reached_through_a_link_is_refused() {
+        let (root, does) = with_harness("independent", &[]);
+        let clones = does.clones().unwrap();
+        let elsewhere = root.path().join("elsewhere");
+        let link = |to: &std::path::Path, at: &std::path::Path| {
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(to, at).unwrap();
+        };
+        let checks: [(&str, &dyn Fn()); 3] = [
+            // A state that links to another's: its marker is not followed.
+            ("state", &|| {
+                let (copy, theirs) = left_over(&elsewhere);
+                let ours = clones.join(".state").join(theirs.file_name().unwrap());
+                link(&theirs, &ours);
+                std::fs::create_dir_all(clones.join("m.a")).unwrap();
+                link(&copy, &clones.join("m.a/a1.0123abcd"));
+            }),
+            // The folder of the states: a link.
+            (".state", &|| {
+                left_over(&elsewhere);
+                link(&elsewhere.join(".state"), &clones.join(".state"));
+            }),
+            // A real state whose copy's mind is a link to another's.
+            ("mind", &|| {
+                left_over(&elsewhere);
+                let state = clones.join(".state/m.a~a1.0123abcd");
+                std::fs::create_dir_all(state.join("a")).unwrap();
+                std::fs::write(state.join(STOP_FAILED), "").unwrap();
+                link(&elsewhere.join("m.a"), &clones.join("m.a"));
+            }),
+        ];
+        for (what, arrange) in checks {
+            let _ = std::fs::remove_dir_all(&clones);
+            let _ = std::fs::remove_dir_all(&elsewhere);
+            arrange();
+            let left = hands(does.clone()).inner.retry_leftovers();
+            assert!(
+                elsewhere.join("m.a/a1.0123abcd").exists(),
+                "{what}: what it links to is removed"
+            );
+            assert!(
+                elsewhere.join(".state/m.a~a1.0123abcd/a").exists(),
+                "{what}: what it links to is removed"
+            );
+            assert!(stops(&root).is_empty(), "{what}: {:?}", stops(&root));
+            if what == "mind" {
+                assert_eq!(left, [clones.join("m.a/a1.0123abcd")], "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_clone_state_id_is_one_mind_and_one_copy() {
+        assert_eq!(
+            parse_clone_id("m.a~a1-2.0123abcd").map(|(mind, copy)| (mind.to_string(), copy)),
+            Some(("m.a".to_owned(), "a1-2.0123abcd"))
+        );
+        for bad in [
+            "0123456789ab",
+            "..~a1.0123abcd",
+            "m~..",
+            "m~a1.0123abcd/..",
+            "m/x~a1.0123abcd",
+            "m~a1.0123abcd~b",
+            "m~a1.0123abcd.part",
+            "m~a1.0123abcg",
+            "~a1.0123abcd",
+            "m~",
+        ] {
+            assert!(parse_clone_id(bad).is_none(), "{bad}");
+        }
+        let copy = PathBuf::from("/c/m.a/a1.0123abcd");
+        assert_eq!(clone_id(&copy).as_deref(), Some("m.a~a1.0123abcd"));
+        assert_eq!(clone_id(std::path::Path::new("/c/m.a/notes")), None);
+    }
+
+    #[tokio::test]
+    async fn a_clone_owns_its_sessions_from_the_start() {
+        let (root, does) = with_harness("independent", &[]);
+        let copy = does.clones().unwrap().join("m/a1-2.0123abcd");
+        std::fs::create_dir_all(&copy).unwrap();
+        // The hand's own harness owns no session until it drives one.
+        let (_, sessions) = capabilities(&does);
+        assert!(!sessions[0].claimed());
+        assert!(stop_all(&sessions).await);
+        assert!(stops(&root).is_empty());
+        // A clone's, started again after a stop that failed and let go
+        // before any request, still asks its session to end, and says when
+        // it could not.
+        let clone = does.of_clone(copy).unwrap();
+        let (_, sessions) = capabilities(&clone);
+        assert!(sessions[0].claimed());
+        std::fs::write(root.path().join("stubborn"), "").unwrap();
+        assert!(!stop_all(&sessions).await);
+        let session = clone.state().unwrap().join("a");
+        let stops = stops(&root);
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        assert!(stops[0].starts_with(&format!("--dir {} ", session.display())));
     }
 
     #[tokio::test]
     async fn a_copy_left_over_is_not_started_again() {
         let (root, does) = with_harness("independent", &[]);
-        let hands = Hands::new(WebSocket::new("ws://127.0.0.1:9/v1/attach"), does);
+        let hands = hands(does);
         let clones = hands.inner.does.clones().unwrap();
-        let (left, kept) = (
-            clones.join("m.a").join("a1.0123abcd"),
-            clones.join("m.b").join("a1.89abcdef"),
-        );
-        std::fs::create_dir_all(&left).unwrap();
+        let (left, _) = left_over(&clones);
+        let kept = clones.join("m.b").join("a1.89abcdef");
         std::fs::create_dir_all(&kept).unwrap();
-        let state = clones.join(".state").join("0123456789ab");
-        std::fs::create_dir_all(state.join("a")).unwrap();
         std::fs::write(root.path().join("stubborn"), "").unwrap();
-        hands.inner.leave(state, left);
         hands.start(name("m"), name("a1")).unwrap();
         // The hand itself, and the copy that was not left over.
         assert_eq!(hands.inner.running().hands.len(), 2);
+        assert!(left.exists());
         hands.stop();
         hands.ended().await.unwrap_or_default();
     }

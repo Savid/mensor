@@ -254,8 +254,10 @@ pub fn copies(clones: &Path, root: &str) -> std::io::Result<Vec<Copied>> {
     Ok(found)
 }
 
-/// The hand a copy named `name`, `<hand>.<code>`, is for.
-fn copy_of(name: &str) -> Option<Name> {
+/// The hand a copy named `name`, `<hand>.<code>`, is for: none if `name`
+/// is no copy's.
+#[must_use]
+pub fn copy_of(name: &str) -> Option<Name> {
     let (hand, code) = name.rsplit_once('.')?;
     if code.len() != 8 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;

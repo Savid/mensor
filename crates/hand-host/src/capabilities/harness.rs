@@ -434,8 +434,9 @@ impl Harness {
 
     /// Makes the hand its session's owner, as its first request does:
     /// [`Harness::stop`] and the last drop end the session from then on,
-    /// and before it they leave it be.
-    fn claim(&self) {
+    /// and before it they leave it be. A hand whose session folder was made
+    /// for it alone, such as a clone's, owns it from the start.
+    pub fn claim(&self) {
         self.inner.claimed.store(true, Ordering::SeqCst);
     }
 
@@ -698,8 +699,8 @@ mod tests {
     /// time it runs it records, in `calls` beside it, the directory it ran
     /// in, the `SECRET` it was given and its command line. `hold` starts a
     /// stand-in daemon that holds the session's lock; `stop` ends it, and
-    /// says so, unless `stubborn` is beside it, and never answers if `hang`
-    /// is.
+    /// exits 0 once its lock is free, unless `stubborn` is beside it, and
+    /// never answers if `hang` is.
     const FAKE: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 printf '%s|%s|%s\n' "$PWD" "${SECRET-}" "$*" >> "$here/calls"
@@ -708,7 +709,16 @@ case "$*" in
   *" stop --timeout 5000")
     [ -e "$here/hang" ] && exec sleep 30
     [ -e "$here/stubborn" ] && exit 1
-    [ -e "$dir/pid" ] && kill -- "-$(cat "$dir/pid")"
+    [ -e "$dir/pid" ] || exit 0
+    kill -- "-$(cat "$dir/pid")"
+    # As harness-kit's stop does: exit 0 only once the daemon has gone.
+    i=0
+    until flock -n "$dir/sock.lock" true; do
+      i=$((i + 1))
+      [ "$i" -gt 100 ] && exit 1
+      sleep 0.05
+    done
+    rm -f "$dir/pid"
     exit 0 ;;
 esac
 for last; do :; done
@@ -719,7 +729,13 @@ case "$last" in
     exit 0 ;;
   *'"cmd":"hold"'*)
     setsid sh -c 'echo $$ > "$1/pid"; exec flock "$1/sock.lock" sleep 300' _ "$dir" </dev/null >/dev/null 2>&1 &
-    while [ ! -s "$dir/pid" ]; do sleep 0.05; done
+    # Answer only once the daemon holds its lock, as a real one would.
+    i=0
+    while [ ! -s "$dir/pid" ] || flock -n "$dir/sock.lock" true; do
+      i=$((i + 1))
+      [ "$i" -gt 200 ] && exit 1
+      sleep 0.02
+    done
     printf '{"code":0,"view":"","facts":{},"stopped":{"reason":"done"},"trace":[]}\n'
     exit 0 ;;
   *'"cmd":"look"'*)
