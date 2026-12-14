@@ -80,23 +80,137 @@ pub struct Call {
 }
 
 /// How a call ended on the hand.
+///
+/// On the wire: `{"id", "output"}`, `{"id", "output", "media"}` or
+/// `{"id", "error"}`. `media` with `error` is not valid.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(into = "WireResult", try_from = "WireResult")]
 pub struct CallResult {
     /// The call this answers.
     pub id: CallId,
     /// What the capability returned.
-    #[serde(flatten)]
     pub reply: Reply,
 }
 
 /// What a capability returned for one call.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Reply {
     /// The operation ran and gave this.
     Output(Value),
+    /// The operation ran and gave this, and these images with it.
+    Shown {
+        /// What it gave, as with [`Reply::Output`].
+        output: Value,
+        /// The images, at most [`MAX_MEDIA`].
+        media: Vec<Media>,
+    },
     /// The operation failed, or the hand could not run it.
     Error(String),
+}
+
+impl Reply {
+    /// `output`, with `media` if there is any.
+    pub fn shown(output: Value, media: Vec<Media>) -> Self {
+        if media.is_empty() {
+            Self::Output(output)
+        } else {
+            Self::Shown { output, media }
+        }
+    }
+}
+
+/// The most images one result carries.
+pub const MAX_MEDIA: usize = 4;
+
+/// The most base64 bytes of one image.
+pub const MAX_MEDIA_BYTES: usize = 4 * 1024 * 1024;
+
+/// One image a result carries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Media {
+    /// `image/png`, `image/jpeg` or `image/webp`.
+    pub media_type: String,
+    /// Its width in pixels.
+    pub width: u32,
+    /// Its height in pixels.
+    pub height: u32,
+    /// The image, in standard base64 with padding.
+    pub data: String,
+}
+
+impl Media {
+    /// Why this image is not valid, if it is not.
+    pub fn problem(&self) -> Option<String> {
+        if !matches!(
+            self.media_type.as_str(),
+            "image/png" | "image/jpeg" | "image/webp"
+        ) {
+            return Some(format!(
+                "media type {} is not image/png, image/jpeg or image/webp",
+                self.media_type
+            ));
+        }
+        if self.width == 0 || self.height == 0 {
+            return Some("an image has no width or no height".into());
+        }
+        if self.data.len() > MAX_MEDIA_BYTES {
+            return Some(format!(
+                "an image is more than {MAX_MEDIA_BYTES} bytes of base64"
+            ));
+        }
+        None
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireResult {
+    id: CallId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    media: Vec<Media>,
+}
+
+impl From<CallResult> for WireResult {
+    fn from(result: CallResult) -> Self {
+        let (output, error, media) = match result.reply {
+            Reply::Output(output) => (Some(output), None, Vec::new()),
+            Reply::Shown { output, media } => (Some(output), None, media),
+            Reply::Error(error) => (None, Some(error), Vec::new()),
+        };
+        Self {
+            id: result.id,
+            output,
+            error,
+            media,
+        }
+    }
+}
+
+impl TryFrom<WireResult> for CallResult {
+    type Error = String;
+
+    fn try_from(wire: WireResult) -> Result<Self, String> {
+        let reply = match (wire.output, wire.error) {
+            (Some(_), Some(_)) => return Err("a result has both output and error".into()),
+            (None, Some(error)) if wire.media.is_empty() => Reply::Error(error),
+            (None, Some(_)) => return Err("a result has error and media".into()),
+            (output, None) => {
+                if wire.media.len() > MAX_MEDIA {
+                    return Err(format!("a result has more than {MAX_MEDIA} images"));
+                }
+                if let Some(problem) = wire.media.iter().find_map(Media::problem) {
+                    return Err(problem);
+                }
+                // `"output": null` reads as no field at all.
+                Reply::shown(output.unwrap_or(Value::Null), wire.media)
+            }
+        };
+        Ok(Self { id: wire.id, reply })
+    }
 }
 
 /// A call a hand would not start.
@@ -250,5 +364,55 @@ mod tests {
             FromMind::decode(text).unwrap(),
             FromMind::Ack { ids: vec![1] }
         );
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn png() -> Media {
+        Media {
+            media_type: "image/png".into(),
+            width: 2,
+            height: 1,
+            data: "iVBORw0KGgo=".into(),
+        }
+    }
+
+    #[test]
+    fn a_result_keeps_its_wire_shapes() {
+        for (reply, wire) in [
+            (
+                Reply::Output(json!({"a": 1})),
+                json!({"id": 7, "output": {"a": 1}}),
+            ),
+            (Reply::Error("no".into()), json!({"id": 7, "error": "no"})),
+            (
+                Reply::shown(json!("seen"), vec![png()]),
+                json!({"id": 7, "output": "seen", "media": [
+                    {"mediaType": "image/png", "width": 2, "height": 1, "data": "iVBORw0KGgo="}]}),
+            ),
+        ] {
+            let result = CallResult { id: 7, reply };
+            assert_eq!(serde_json::to_value(&result).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<CallResult>(wire).unwrap(), result);
+        }
+        assert_eq!(Reply::shown(json!(1), vec![]), Reply::Output(json!(1)));
+    }
+
+    #[test]
+    fn media_must_be_valid_and_never_comes_with_an_error() {
+        let bad = |wire| serde_json::from_value::<CallResult>(wire).is_err();
+        assert!(bad(json!({"id": 1, "error": "x", "media": [png()]})));
+        assert!(bad(json!({"id": 1, "output": 1, "error": "x"})));
+        assert!(bad(
+            json!({"id": 1, "output": 1, "media": [png(), png(), png(), png(), png()]})
+        ));
+        let mut gif = png();
+        gif.media_type = "image/gif".into();
+        assert!(bad(json!({"id": 1, "output": 1, "media": [gif]})));
     }
 }

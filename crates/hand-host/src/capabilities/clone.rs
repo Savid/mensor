@@ -542,6 +542,7 @@ mod tests {
         let dir = |reply: &Reply| match reply {
             Reply::Output(output) => output["clones"][0]["dir"].as_str().unwrap().to_owned(),
             Reply::Error(error) => panic!("{error}"),
+            Reply::Shown { .. } => panic!("clone gave images"),
         };
         assert_ne!(dir(&first), dir(&again));
         assert_eq!(
