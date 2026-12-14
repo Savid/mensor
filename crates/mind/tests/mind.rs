@@ -2446,6 +2446,53 @@ fn a_hand_is_cloned_into_the_mind_once_its_step_has_run() {
     );
 }
 
+/// A mind with `a1`, which can be cloned, and `b2`, whose model asked to
+/// clone `a1` while `a1` was away.
+fn clone_queued_for_a1() -> Host {
+    let mut host = Host::new();
+    host.attach(&cloning("a1", "boot-a"));
+    host.attach(&hand("b2", "boot-b"));
+    host.prompt("clone");
+    host.mind.detach(&name("a1"));
+    host.reply(vec![own("tu_1", "clone_hand", json!({"hand": "a1"}))]);
+    assert!(host.sent().is_empty());
+    assert_eq!(host.mind.waiting(), [name("a1")]);
+    host
+}
+
+#[test]
+fn a_queued_clone_of_a_hand_released_meanwhile_is_not_waited_for() {
+    let mut host = clone_queued_for_a1();
+    let outputs = host.mind.release(&name("a1")).unwrap();
+    host.perform(outputs);
+    assert!(
+        matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(_)),
+        "{:?}",
+        outcome(&host.stored, "tu_1")
+    );
+    assert!(host.mind.waiting().is_empty());
+    assert_eq!(host.asked(), 2, "the turn goes on with b2");
+}
+
+#[test]
+fn a_queued_clone_of_a_hand_that_comes_back_unable_to_clone_is_not_sent() {
+    let mut host = clone_queued_for_a1();
+    // a1 comes back, but can no longer be cloned.
+    host.attach(&hand("a1", "boot-a2"));
+    assert!(
+        !host
+            .sent()
+            .iter()
+            .any(|message| matches!(message, FromMind::Call(Call { capability, .. }) if capability == CLONE)),
+        "a clone call went to a hand that cannot clone"
+    );
+    assert!(
+        matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(_)),
+        "{:?}",
+        outcome(&host.stored, "tu_1")
+    );
+}
+
 #[test]
 fn a_clone_is_not_made_for_a_mind_with_all_its_clones() {
     let mut host = Host::with(Settings {
