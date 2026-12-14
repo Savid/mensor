@@ -22,7 +22,7 @@ use worker::{
 
 use crate::api::{self, Route};
 use crate::provider::{self, Provider};
-use crate::sql::{self, SqlFiles, SqlStore};
+use crate::sql::{self, ObjectSql, SqlFiles, SqlStore};
 use crate::web::Web;
 use crate::{json, problem};
 
@@ -41,7 +41,7 @@ const STEPS_PER_WAKE: usize = 32;
 /// ends in time. One that is stopped anyway carries on as after any stop.
 const WAKE: Duration = Duration::from_mins(8);
 
-type Shared = Rc<RefCell<Object<SqlStore>>>;
+type Shared = Rc<RefCell<Object<SqlStore<ObjectSql>>>>;
 
 /// One mind: its history, its one hand and the hand's files, in this
 /// object's database.
@@ -162,8 +162,8 @@ impl From<StorageError> for Unserved {
 }
 
 impl Mind {
-    fn store(&self) -> SqlStore {
-        SqlStore::new(self.state.storage().sql())
+    fn store(&self) -> SqlStore<ObjectSql> {
+        SqlStore::new(ObjectSql::new(&self.state))
     }
 
     /// What the mind is told: the model it asks, `MENSOR_SYSTEM`,
@@ -217,7 +217,7 @@ impl Mind {
         Ok(self.hold(object))
     }
 
-    fn hold(&self, object: Object<SqlStore>) -> Shared {
+    fn hold(&self, object: Object<SqlStore<ObjectSql>>) -> Shared {
         let object = Rc::new(RefCell::new(object));
         self.object.replace(Some(Rc::clone(&object)));
         object
