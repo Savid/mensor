@@ -1,8 +1,8 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use mensor_protocol::{
-    Call, CallId, CallResult, CapabilityDecl, FromHand, FromMind, Hello, MAX_FRAME_BYTES, MAX_MEDIA,
-    Media, Name, Refused, Reply,
+    Call, CallId, CallResult, CapabilityDecl, FromHand, FromMind, Hello, MAX_FRAME_BYTES,
+    MAX_MEDIA, Media, Name, Refused, Reply,
 };
 use serde::{Deserialize, Serialize};
 

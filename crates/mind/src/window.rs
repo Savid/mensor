@@ -698,4 +698,77 @@ mod tests {
             ])]
         );
     }
+
+    fn shown(tool_use: &str, width: u32) -> Item {
+        outcome(
+            tool_use,
+            Outcome::Shown {
+                output: json!(tool_use),
+                media: vec![Media {
+                    media_type: "image/jpeg".into(),
+                    width,
+                    height: 10,
+                    data: "AAAA".into(),
+                }],
+            },
+        )
+    }
+
+    fn images_in(messages: &[Message]) -> Vec<u32> {
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .flat_map(|content| match content {
+                Content::ToolResult { images, .. } => images.iter().map(|i| i.width).collect(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_image_trim_keeps_the_newest_and_never_what_no_step_has_seen() {
+        let items = [
+            prompt("look"),
+            step(1, vec![tool_use("a")]),
+            shown("a", 1),
+            step(3, vec![tool_use("b")]),
+            shown("b", 2),
+            step(5, vec![tool_use("c"), tool_use("d")]),
+            shown("c", 3),
+            shown("d", 4),
+        ];
+        assert_eq!(image_trim(&items, 0, 4), None);
+        // c and d have not been shown: they stay, even past the limit.
+        assert_eq!(image_trim(&items, 0, 1), Some(5));
+        assert_eq!(image_trim(&items, 0, 3), Some(3));
+        // Counted from where the history starts.
+        assert_eq!(image_trim(&items, 100, 3), Some(103));
+
+        let mut trimmed = items.to_vec();
+        trimmed.push(Item::ImagesTrimmed { before: 5 });
+        assert_eq!(
+            images_in(&window(&trimmed, 0, usize::MAX, true, "")),
+            [3, 4]
+        );
+        assert_eq!(image_trim(&trimmed, 0, 2), None);
+        assert!(images_in(&window(&trimmed, 0, usize::MAX, false, "")).is_empty());
+        assert!(images_in(&to_summarise(&trimmed, 0, "sum up", usize::MAX, "")).is_empty());
+    }
+
+    #[test]
+    fn a_trimmed_result_with_images_is_the_note_alone() {
+        let items = [
+            prompt("look"),
+            step(1, vec![tool_use("a")]),
+            shown("a", 1),
+            Item::Trimmed { before: 3 },
+        ];
+        let messages = window(&items, 0, usize::MAX, true, "");
+        assert_eq!(messages[2].content, [told("a", LEFT_OUT, false)]);
+        assert_eq!(
+            image_trim(&items, 0, 0),
+            None,
+            "nothing a trim left out is counted"
+        );
+    }
 }

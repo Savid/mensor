@@ -34,6 +34,7 @@ macro_rules! store_suite {
             a_history_as_it_was_starts_from_its_last_summary_before_then,
             what_a_mind_knows_includes_how_it_began_and_that_it_ended,
             a_lineage_tens_of_generations_deep_reads_whole,
+            an_outcome_with_images_reads_back_whole,
         );
     };
     (@each $attributes:tt $make:expr; $($test:ident),* $(,)?) => {
@@ -46,6 +47,42 @@ macro_rules! store_suite {
             $crate::suite::$test(&$make);
         }
     };
+}
+
+/// An outcome with images, and an image trim, read back as they were
+/// stored: a megabyte of base64 and all.
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "a test: panicking is how it fails"
+)]
+pub fn an_outcome_with_images_reads_back_whole(store: &dyn Store) {
+    let image = |width, data: String| crate::Media {
+        media_type: "image/png".into(),
+        width,
+        height: 1568,
+        data,
+    };
+    let shown = Item::Outcome {
+        tool_use: "tu_1".into(),
+        call: Some(3),
+        outcome: Outcome::Shown {
+            output: json!({"foreground": "com.android.settings"}),
+            media: vec![
+                image(743, "iVBORw0KGgo".repeat(100_000)),
+                image(1, "AAAA".into()),
+            ],
+        },
+    };
+    let trimmed = Item::ImagesTrimmed { before: 1 };
+    root(store, "a1", &[]);
+    store
+        .append(&name("a1"), &[shown.clone(), trimmed.clone()])
+        .unwrap();
+    assert_eq!(read(store, "a1", 0), [shown.clone(), trimmed]);
+    assert_eq!(
+        store.last(&name("a1"), "outcome", u64::MAX).unwrap(),
+        Some(shown)
+    );
 }
 
 /// A history reads back whole, or from any index.

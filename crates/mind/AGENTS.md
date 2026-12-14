@@ -38,9 +38,13 @@ forks, and the `Store` trait (`src/store.rs`).
   a summary's hands and kin as it stored them. A child sends its parent's
   last request as the start of its own. The two exceptions are items too:
   the last summary replaces what came before it, and the last trim after it
-  (`Item::Trimmed`) shows older results as a note, so a request still
-  depends only on the items before it, and changes once per summary or
-  trim.
+  (`Item::Trimmed`) shows older results as a note, and the last image trim
+  (`Item::ImagesTrimmed`) older images, so a request still depends only on
+  the items before it, and changes once per summary or trim.
+- Images are counted, and shown, from their width and height alone
+  (`image_tokens`): the mind never decodes one. A summary is written from
+  text, every image a note. An image trim never leaves out the images of
+  results no step has been shown.
 - A step's `under` is the fingerprint of the request that brought it
   (`ModelRequest::fingerprint`, taken from the request as sent). Its
   reasoning (`Block::Other`) goes back only to a request with the same.
