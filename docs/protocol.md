@@ -25,7 +25,7 @@ results it holds.
 | From | Message | Means |
 | --- | --- | --- |
 | hand | `hello` | First on every connection: who it is, and where it stands. |
-| hand | `result` `{"id", "output"}` or `{"id", "error"}` | A call finished. `output` is any JSON; `error` a string. |
+| hand | `result` `{"id", "output"}`, `{"id", "output", "media"}` or `{"id", "error"}` | A call finished. `output` is any JSON; `media`, images it returned, below; `error` a string. |
 | hand | `refused` `{"id", "reason"}` | A call not above `lastId`, not started. The mind never sends such a call, so the host closes with 4000. |
 | mind | `call` `{"id", "capability", "operation", "input"}` | Do one thing. A hand gets one call at a time. |
 | mind | `cancel` `{"id"}` | Stop a running call. Its result follows, as an error. |
@@ -49,7 +49,31 @@ results it holds.
 ```
 
 Each operation becomes a tool the model can call, its `input` a JSON
-Schema, which must not have a `hand` property: the mind adds its own. The
+Schema, which must not have a `hand` property: the mind adds its own.
+
+## Images
+
+A result may carry images the call returned, a screenshot for one, which
+the model is shown with its `output`:
+
+```json
+{"type":"result","id":44,"output":{"foreground":"com.android.settings"},
+ "media":[{"mediaType":"image/png","width":743,"height":1568,"data":"iVBORw0KGgo…"}]}
+```
+
+| `media` item field | |
+| --- | --- |
+| `mediaType` | `image/png`, `image/jpeg` or `image/webp`. |
+| `width`, `height` | Its size in pixels, neither 0: the mind counts what it costs from them, as `width × height / 750` tokens. |
+| `data` | The image in standard base64, at most 4 MiB of it. |
+
+A result carries at most 4 images, never with `error`. mensor's hands send
+an error in place of a result whose images are not valid. A hand resizes what
+it sends: an API refuses an image too large rather than shrinking it, and
+1568 pixels on the longer side is as much as any reads. A mind that is not
+to show images, or that has shown its newest few, tells the model each
+older one in a line, such as `[image left out: 743×1568 png]`; its history
+keeps them whole. The
 least a hand can do is the above: a fresh `boot`, `lastId` 0, empty lists,
 and a result for each call. Run again, it has a new boot, so the mind
 records the calls it left unfinished as unknown.
@@ -67,8 +91,9 @@ records the calls it left unfinished as unknown.
 - **Calls outlive connections.** A dropped connection stops nothing: the
   hand dials again. mensor's hands wait 100 ms, doubling to 5 s, jittered.
 - **Retention.** One message is at most 16 MiB. mensor's hands hold 16 MiB
-  less 64 KiB of results, and drop the oldest past that, which then settle
-  as unknown.
+  less 64 KiB of results, images included, and drop the oldest past that,
+  which then settle as unknown. A result with images is held and sent
+  again like any other, `media` and all.
 
 ## Settling a hello
 
@@ -115,7 +140,7 @@ as new.
 
 | Code | Why | The hand |
 | --- | --- | --- |
-| 4000 | It broke the protocol: no hello in 10 s, a second hello, a `refused`, an `input` with `hand`, an unknown message | ends |
+| 4000 | It broke the protocol: no hello in 10 s, a second hello, a `refused`, an `input` with `hand`, an unknown message, a result whose `media` is not as above | ends |
 | 4002 | Its mind is a fork's child not made yet | dials again, for up to 2 minutes |
 | 4003 | A newer connection has this mind and hand | ends |
 | 4004 | Its mind released it, or ended | ends |
