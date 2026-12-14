@@ -54,10 +54,15 @@ its policy. By default it is outside the hand's directory, in
 0700, so neither a command in the directory nor a clone's copy of it
 reaches the session's socket, lock or log.
 
-A hand starts a harness's session only once it has started itself, and
-ends only the sessions it started: a hand that fails to start, pointed at
-a session another left, leaves it be. As a hand ends, its sessions are
-stopped before its folders are removed.
+A hand owns a harness's session only once it has sent a request through
+it, and ends only the sessions it has driven: a hand pointed at a session
+another left leaves it be if it fails to start, cannot reach its mind, or
+connects and is never asked to use it. As a hand ends, the sessions it
+drove are stopped before its folders are removed. If a stop fails, nothing
+is removed: a clone's copy, where the daemon works, and its state, which
+holds harness-kit's record of the daemon, are kept and recorded, and the
+hand's next start stops them again before anything else and removes them
+only once that succeeds.
 
 A harness whose sessions are shared, such as one that drives a phone's
 screen, gives every session the same thing to act on. A hand with one

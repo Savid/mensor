@@ -35,8 +35,10 @@ pub trait Spawn: Send + Sync {
 pub trait Started: Send {
     /// Stops it, because the clone that started it was undone, and
     /// resolves once it has ended, its harnesses' sessions too, or within
-    /// seconds if it does not. Its copy is removed after.
-    fn stop(self: Box<Self>) -> BoxFuture<'static, ()>;
+    /// seconds if it does not. True if its copy may be removed: false when
+    /// a session it ran may not have ended, whose daemon works in the
+    /// copy, which is then kept.
+    fn stop(self: Box<Self>) -> BoxFuture<'static, bool>;
 }
 
 /// The `clone` capability of a hand that works in a directory.
@@ -170,7 +172,7 @@ impl Cloning {
                 .spawn(mind.clone(), hand.clone(), dir.clone())
                 .await
             {
-                Ok(started) => made.started.push(started),
+                Ok(started) => made.started.push((dir.clone(), started)),
                 Err(error) => {
                     return Err(Reply::Error(format!(
                         "the clone could not be started: {error}"
@@ -351,7 +353,8 @@ fn suffix() -> String {
 #[derive(Default)]
 struct Made {
     dirs: Vec<PathBuf>,
-    started: Vec<Box<dyn Started>>,
+    /// Each hand started, with its copy.
+    started: Vec<(PathBuf, Box<dyn Started>)>,
     /// Tells a copy still being made to stop, and remove what it made.
     stop: Arc<Stop>,
     kept: bool,
@@ -362,11 +365,12 @@ impl Made {
         self.kept = true;
     }
 
-    /// Undoes what was made: stops a copy still being made, stops each
-    /// hand started and waits for it, its harnesses' sessions included,
-    /// and only then removes the copies.
+    /// Undoes what was made, as [`Undo::run`] does, on a task of its own
+    /// that it waits for: cancelling the call that waits cannot cut the
+    /// undoing short.
     async fn undo(mut self) {
-        self.take().run().await;
+        let undo = tokio::spawn(self.take().run());
+        let _ = undo.await;
     }
 
     /// What is to be undone, which is then no longer this one's.
@@ -381,8 +385,8 @@ impl Made {
 }
 
 impl Drop for Made {
-    /// Undoes what was made, as [`Made::undo`] does, on a task of its own:
-    /// the clone's call was dropped before it ended.
+    /// Undoes what was made, on a task of its own: the clone's call was
+    /// dropped before it ended.
     fn drop(&mut self) {
         if self.kept {
             return;
@@ -403,19 +407,30 @@ impl Drop for Made {
 /// What a clone that failed made, to be undone.
 struct Undo {
     dirs: Vec<PathBuf>,
-    started: Vec<Box<dyn Started>>,
+    started: Vec<(PathBuf, Box<dyn Started>)>,
     stop: Arc<Stop>,
 }
 
 impl Undo {
+    /// Stops a copy still being made, stops each hand started and waits
+    /// for it, its harnesses' sessions included, and only then removes the
+    /// copies: all but one whose hand's sessions may not have ended.
     async fn run(self) {
         self.stop.set();
-        futures_util::future::join_all(self.started.into_iter().map(Started::stop)).await;
+        let stopped = self
+            .started
+            .into_iter()
+            .map(|(dir, started)| async move { (dir, started.stop().await) });
+        let kept: Vec<PathBuf> = futures_util::future::join_all(stopped)
+            .await
+            .into_iter()
+            .filter_map(|(dir, ended)| (!ended).then_some(dir))
+            .collect();
         let dirs = self.dirs;
         // Off the runtime's threads: a large copy takes a while to remove.
         let _ = tokio::task::spawn_blocking(move || {
-            for dir in dirs {
-                let _ = remove_tree(&dir);
+            for dir in dirs.iter().filter(|dir| !kept.contains(dir)) {
+                let _ = remove_tree(dir);
             }
         })
         .await;
@@ -483,6 +498,8 @@ mod tests {
         /// it had ended.
         stopped: Arc<Mutex<Vec<(String, bool)>>>,
         fails: Option<&'static str>,
+        /// A mind whose hand's sessions do not end when it is stopped.
+        stays: Option<&'static str>,
     }
 
     /// A hand that takes a while to end, as one stopping its harnesses'
@@ -491,14 +508,16 @@ mod tests {
         name: String,
         dir: PathBuf,
         stopped: Arc<Mutex<Vec<(String, bool)>>>,
+        ends: bool,
     }
 
     impl Started for Fake {
-        fn stop(self: Box<Self>) -> BoxFuture<'static, ()> {
+        fn stop(self: Box<Self>) -> BoxFuture<'static, bool> {
             Box::pin(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 let there = self.dir.join("notes.txt").exists();
                 self.stopped.lock().unwrap().push((self.name, there));
+                self.ends
             })
         }
     }
@@ -518,7 +537,13 @@ mod tests {
                 let name = format!("{mind}/{hand}");
                 self.started.lock().unwrap().push(name.clone());
                 let stopped = Arc::clone(&self.stopped);
-                Ok(Box::new(Fake { name, dir, stopped }) as Box<dyn Started>)
+                let ends = self.stays != Some(mind.as_str());
+                Ok(Box::new(Fake {
+                    name,
+                    dir,
+                    stopped,
+                    ends,
+                }) as Box<dyn Started>)
             })
         }
     }
@@ -594,15 +619,64 @@ mod tests {
         );
         for mind in ["m.a", "m.b"] {
             let dir = root.path().join("clones").join(mind);
-            assert!(
-                std::fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_none()),
-                "{} still holds something",
-                dir.display()
-            );
+            assert!(empty(&dir), "{} still holds something", dir.display());
         }
     }
 
     /// Waits until `dir` holds nothing: removal happens off the runtime.
+    /// Whether `dir` holds nothing, or is gone.
+    fn empty(dir: &Path) -> bool {
+        std::fs::read_dir(dir).map_or(true, |mut entries| entries.next().is_none())
+    }
+
+    #[tokio::test]
+    async fn a_clone_whose_hand_s_sessions_stay_keeps_its_copy() {
+        let (root, cloning, spawner) = hand(Spawner {
+            fails: Some("m.c"),
+            stays: Some("m.a"),
+            ..Spawner::default()
+        });
+        let reply = cloning
+            .call(
+                "clone",
+                into(&[("m.a", "a1"), ("m.b", "a1"), ("m.c", "a1")]),
+            )
+            .await;
+        assert!(matches!(reply, Reply::Error(_)), "{reply:?}");
+        assert_eq!(spawner.stopped.lock().unwrap().len(), 2);
+        // Its daemon works in it: kept, for the next start to stop.
+        assert!(!empty(&root.path().join("clones/m.a")));
+        assert!(empty(&root.path().join("clones/m.b")));
+        assert!(empty(&root.path().join("clones/m.c")));
+    }
+
+    #[tokio::test]
+    async fn a_failed_clone_is_undone_even_if_its_call_is_cancelled() {
+        let (root, cloning, spawner) = hand(Spawner {
+            fails: Some("m.b"),
+            ..Spawner::default()
+        });
+        // Cancelled while it waits for the hand it started to stop.
+        let call = cloning.call("clone", into(&[("m.a", "a1"), ("m.b", "a1")]));
+        let cut = tokio::time::timeout(std::time::Duration::from_millis(50), call).await;
+        assert!(cut.is_err(), "the clone ended before it was cancelled");
+        assert!(spawner.stopped.lock().unwrap().is_empty());
+        for _ in 0..100 {
+            if !spawner.stopped.lock().unwrap().is_empty()
+                && empty(&root.path().join("clones/m.a"))
+                && empty(&root.path().join("clones/m.b"))
+            {
+                assert_eq!(
+                    *spawner.stopped.lock().unwrap(),
+                    [("m.a/a1".to_owned(), true)]
+                );
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the clone was not undone");
+    }
+
     #[tokio::test]
     async fn a_clone_runs_again_beside_what_an_earlier_one_left() {
         let (root, cloning, _) = hand(Spawner::default());

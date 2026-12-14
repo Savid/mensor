@@ -1592,8 +1592,8 @@ struct Unstarted;
 struct Nothing;
 
 impl Started for Nothing {
-    fn stop(self: Box<Self>) -> BoxFuture<'static, ()> {
-        Box::pin(async {})
+    fn stop(self: Box<Self>) -> BoxFuture<'static, bool> {
+        Box::pin(async { true })
     }
 }
 
@@ -3505,7 +3505,7 @@ async fn a_hand_with_a_shared_harness_is_not_offered_for_fork_or_clone_hand() {
             args.extend(["--harness-share".to_owned(), "phone".to_owned()]);
         }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let _hand = common::spawn(
+        let mut hand = common::spawn(
             env!("CARGO_BIN_EXE_mensor-hand"),
             &args,
             &[("MENSOR_TOKEN", "fake-host-token")],
@@ -3522,62 +3522,183 @@ async fn a_hand_with_a_shared_harness_is_not_offered_for_fork_or_clone_hand() {
         for own in ["fork", "clone_hand"] {
             assert_eq!(names.contains(&own), offered, "share {share}: {names:?}");
         }
+        // It never drove the harness, so it stops no session as it ends.
+        assert!(hand.terminate().success());
+        let calls = std::fs::read_to_string(root.path().join("calls")).unwrap();
+        assert!(
+            calls.lines().all(|line| line.ends_with(" schema")),
+            "{calls}"
+        );
     }
 }
 
-/// A real tty-harness, when `TTY_HARNESS_BIN` names one: a hand that fails
-/// to start leaves alone the session it was pointed at.
+/// A session a real tty-harness keeps in a folder of its own, made outside
+/// any hand: its shell holds a mark, so a test can tell it is still the
+/// same daemon.
+struct TtySession {
+    tty: std::path::PathBuf,
+    root: tempfile::TempDir,
+}
+
+impl TtySession {
+    /// One, when `TTY_HARNESS_BIN` names the harness.
+    fn start() -> Option<Self> {
+        let tty = std::path::PathBuf::from(std::env::var_os("TTY_HARNESS_BIN")?);
+        let session = Self {
+            tty,
+            root: tempfile::tempdir().unwrap(),
+        };
+        std::fs::create_dir(session.work()).unwrap();
+        assert!(
+            session
+                .request(r#"{"cmd":"start","argv":["bash"]}"#)
+                .status
+                .success()
+        );
+        let marked = session.request(r#"{"cmd":"run","line":"MARK=still-here"}"#);
+        assert!(marked.status.success());
+        Some(session)
+    }
+
+    fn dir(&self) -> std::path::PathBuf {
+        self.root.path().join("s")
+    }
+
+    fn work(&self) -> std::path::PathBuf {
+        self.root.path().join("work")
+    }
+
+    fn request(&self, line: &str) -> std::process::Output {
+        std::process::Command::new(&self.tty)
+            .arg("--dir")
+            .arg(self.dir())
+            .args(["--json", "request", line])
+            .output()
+            .unwrap()
+    }
+
+    /// Whether the daemon the session started serves still: the socket is
+    /// there, and its shell still holds the mark.
+    fn alive(&self) -> bool {
+        if !self.dir().join("sock").exists() {
+            return false;
+        }
+        let echoed = self.request(r#"{"cmd":"run","line":"echo \"mark=$MARK\""}"#);
+        String::from_utf8_lossy(&echoed.stdout).contains("mark=still-here")
+    }
+
+    /// The flags that point a hand's `tty` harness at this session.
+    fn flags(&self) -> Vec<String> {
+        vec![
+            "--dir".into(),
+            self.work().display().to_string(),
+            "--capabilities".into(),
+            String::new(),
+            "--harness".into(),
+            format!("tty={}", self.tty.display()),
+            "--harness-dir".into(),
+            format!("tty={}", self.dir().display()),
+        ]
+    }
+}
+
+impl Drop for TtySession {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new(&self.tty)
+            .arg("--dir")
+            .arg(self.dir())
+            .arg("stop")
+            .stdout(std::process::Stdio::null())
+            .status();
+    }
+}
+
+fn hand_with(args: &[String], vars: &[(&str, &str)]) -> common::Running {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    common::spawn(env!("CARGO_BIN_EXE_mensor-hand"), &args, vars)
+}
+
+/// A real tty-harness, when `TTY_HARNESS_BIN` names one: a hand that never
+/// drives the session it is pointed at leaves it be, whether it fails to
+/// start, cannot reach its mind, or connects and sits idle.
 #[tokio::test]
-async fn a_hand_that_fails_to_start_leaves_an_existing_session_be() {
-    let Some(tty) = std::env::var_os("TTY_HARNESS_BIN") else {
+async fn a_hand_that_never_drives_an_existing_session_leaves_it_be() {
+    let Some(session) = TtySession::start() else {
         return;
     };
-    let tty = std::path::PathBuf::from(tty);
-    let root = tempfile::tempdir().unwrap();
-    let session = root.path().join("s");
-    let work = root.path().join("work");
-    std::fs::create_dir(&work).unwrap();
-    let request = |line: &str| {
-        std::process::Command::new(&tty)
-            .arg("--dir")
-            .arg(&session)
-            .args(["--json", "request", line])
-            .stdout(std::process::Stdio::null())
-            .status()
-            .unwrap()
-    };
-    assert!(request(r#"{"cmd":"start","argv":["sh"]}"#).success());
+    assert!(session.alive());
+    for (url, capabilities) in [("ws://127.0.0.1:9/v1/attach", "bogus"), ("not a url", "")] {
+        let mut args = vec![
+            "--url".to_owned(),
+            url.to_owned(),
+            "--mind".into(),
+            "m".into(),
+            "--hand".into(),
+            "a1".into(),
+        ];
+        args.extend(session.flags());
+        args[9] = capabilities.to_owned();
+        let mut hand = hand_with(&args, &[]);
+        assert!(!hand.0.wait().unwrap().success(), "{url}: the hand ran");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(session.alive(), "{url}: the session did not survive");
+    }
 
-    let mut hand = common::spawn(
-        env!("CARGO_BIN_EXE_mensor-hand"),
-        &[
-            "--url",
-            "ws://127.0.0.1:9/v1/attach",
-            "--mind",
-            "m",
-            "--hand",
-            "a1",
-            "--dir",
-            work.to_str().unwrap(),
-            "--capabilities",
-            "bogus",
-            "--harness",
-            &format!("tty={}", tty.display()),
-            "--harness-dir",
-            &format!("tty={}", session.display()),
-        ],
-        &[],
-    );
-    assert!(!hand.0.wait().unwrap().success(), "the hand started");
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // One that connects, is never asked for anything, and is stopped.
+    let server = guarded().await;
+    let url = server.attach();
+    let mut args = vec![
+        "--url".to_owned(),
+        url,
+        "--mind".into(),
+        "m".into(),
+        "--hand".into(),
+        "a1".into(),
+    ];
+    args.extend(session.flags());
+    let mut hand = hand_with(&args, &[("MENSOR_TOKEN", "fake-host-token")]);
+    server.settled("m").await;
+    assert!(hand.terminate().success());
+    assert!(session.alive(), "an idle hand stopped the session");
+}
+
+/// A real tty-harness, when `TTY_HARNESS_BIN` names one: a hand that drove
+/// a session ends it as it is stopped.
+#[tokio::test]
+async fn a_hand_that_drove_a_session_ends_it() {
+    let Some(session) = TtySession::start() else {
+        return;
+    };
+    let server = guarded().await;
+    server
+        .model
+        .then(vec![own("tu_1", "run", json!({"line": "echo driven"}))])
+        .then(vec![text("Ran.")]);
+    let mut args = vec![
+        "--url".to_owned(),
+        server.attach(),
+        "--mind".into(),
+        "m".into(),
+        "--hand".into(),
+        "a1".into(),
+    ];
+    args.extend(session.flags());
+    let mut hand = hand_with(&args, &[("MENSOR_TOKEN", "fake-host-token")]);
+    server.settled("m").await;
+    server.prompt("m", "run it").await;
+    server.settled("m").await;
+    let history = server.history("m");
+    let output = match outcome(&history, "tu_1") {
+        Outcome::Output(output) | Outcome::Shown { output, .. } => output,
+        other => panic!("the run failed: {other:?}"),
+    };
     assert!(
-        request(r#"{"cmd":"look"}"#).success(),
-        "the session did not survive"
+        output["view"].as_str().unwrap().contains("driven"),
+        "{output}"
     );
-    let _ = std::process::Command::new(&tty)
-        .arg("--dir")
-        .arg(&session)
-        .arg("stop")
-        .stdout(std::process::Stdio::null())
-        .status();
+    assert!(hand.terminate().success());
+    assert!(
+        !session.dir().join("sock").exists(),
+        "the session outlived its hand"
+    );
 }

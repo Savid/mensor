@@ -234,22 +234,68 @@ impl Launch {
             serde_json::from_slice(&bytes)
                 .map_err(|error| format!("its schema is not JSON: {error}"))
         };
-        // The hand reads schemas as it starts, which may be inside a runtime
-        // that cannot be blocked on: this one is the read's own.
-        let schema = std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|error| format!("its schema could not be read: {error}"))?
-                        .block_on(read)
-                })
-                .join()
-                .unwrap_or_else(|_| Err("its schema could not be read".into()))
-        });
-        schema.map_err(|error| format!("{}: {error}", self.program.display()))
+        blocking(read)
+            .unwrap_or_else(|| Err("its schema could not be read".into()))
+            .map_err(|error| format!("{}: {error}", self.program.display()))
     }
+
+    /// Asks harness-kit to end the session, with `stop --timeout 5000`,
+    /// and says whether it made sure no daemon remains: exit 0. It is
+    /// killed past eight seconds. A failure is logged, never retried here:
+    /// the kit knows its daemon, the hand does not.
+    pub async fn stop(&self) -> bool {
+        let session = self.session.display();
+        let mut command = Command::from(self.stop_command());
+        command.kill_on_drop(true);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                tracing::warn!(%session, %error, "a harness's session could not be stopped");
+                return false;
+            }
+        };
+        // Dropping the child on the deadline kills it.
+        match timeout(self.stop_deadline, child.wait()).await {
+            Ok(Ok(status)) if status.success() => true,
+            Ok(Ok(status)) => {
+                tracing::warn!(%session, %status, "a harness could not make sure its session ended");
+                false
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%session, %error, "a harness's stop could not be waited on");
+                false
+            }
+            Err(_) => {
+                tracing::warn!(%session, "a harness did not stop its session in time");
+                false
+            }
+        }
+    }
+
+    /// [`Launch::stop`], blocking for it: for a hand that is starting.
+    #[must_use]
+    pub fn stop_blocking(&self) -> bool {
+        blocking(self.stop()).unwrap_or(false)
+    }
+}
+
+/// Runs `work` to its end on a runtime of its own, on a thread of its own,
+/// and blocks for it: the hand starts inside a runtime that cannot be
+/// blocked on. None if it could not run.
+fn blocking<T: Send>(work: impl Future<Output = T> + Send) -> Option<T> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()
+                    .map(|runtime| runtime.block_on(work))
+            })
+            .join()
+            .ok()
+            .flatten()
+    })
 }
 
 /// A harness, as a capability named for it.
@@ -266,11 +312,12 @@ impl Launch {
 /// the model sends is passed on as it is, but for `cmd` and `policy`,
 /// which are the contract's.
 ///
-/// A harness built is not yet its session's owner: a hand that fails to
-/// start must leave alone a session it never ran. Whoever runs the hand
-/// [claims](Harness::claim) it once the hand has started, and then
-/// [stops](Harness::stop) it as the hand ends, before the hand's folders
-/// are removed. Dropping the last copy of a claimed harness that was not
+/// A harness built is not yet its session's owner: a hand leaves alone a
+/// session it never drove, such as a daemon another run left, whether it
+/// fails to start, cannot reach its mind, or sits idle. The first request
+/// sent through it makes the session the hand's, and whoever runs the
+/// hand then [stops](Harness::stop) it as the hand ends, before the
+/// hand's folders are removed. Dropping the last copy of a claimed harness that was not
 /// stopped asks its session to end, and does not wait. mensor asks;
 /// harness-kit ends the daemon and makes sure of it.
 #[derive(Clone, Debug)]
@@ -385,44 +432,28 @@ impl Harness {
         self.inner.shared
     }
 
-    /// Makes the hand its session's owner: [`Harness::stop`] and the last
-    /// drop end the session from now on, and before it they leave it be.
-    pub fn claim(&self) {
+    /// Makes the hand its session's owner, as its first request does:
+    /// [`Harness::stop`] and the last drop end the session from then on,
+    /// and before it they leave it be.
+    fn claim(&self) {
         self.inner.claimed.store(true, Ordering::SeqCst);
     }
 
-    /// Ends the session the hand owns, once, and waits for it: harness-kit's
-    /// `stop --timeout 5000` ends the daemon, and says with its exit
-    /// whether none remains. It is killed past eight seconds. A failure is
-    /// logged, never retried: the kit knows its daemon, the hand does not.
-    pub async fn stop(&self) {
+    /// Whether the hand has driven the session, and so owns it.
+    #[must_use]
+    pub fn claimed(&self) -> bool {
+        self.inner.claimed.load(Ordering::SeqCst)
+    }
+
+    /// Ends the session the hand owns, once, as [`Launch::stop`] does, and
+    /// says whether no daemon remains. A session the hand never sent a
+    /// request through is not its own, and is left be: true.
+    pub async fn stop(&self) -> bool {
         let inner = &self.inner;
-        if !inner.claimed.load(Ordering::SeqCst) || inner.stopped.swap(true, Ordering::SeqCst) {
-            return;
+        if !self.claimed() || inner.stopped.swap(true, Ordering::SeqCst) {
+            return true;
         }
-        let name = &inner.name;
-        let mut command = Command::from(inner.launch.stop_command());
-        command.kill_on_drop(true);
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                tracing::warn!(harness = %name, %error, "the harness's session could not be stopped");
-                return;
-            }
-        };
-        // Dropping the child on the deadline kills it.
-        match timeout(inner.launch.stop_deadline, child.wait()).await {
-            Ok(Ok(status)) if status.success() => {}
-            Ok(Ok(status)) => {
-                tracing::warn!(harness = %name, %status, "the harness could not make sure its session ended");
-            }
-            Ok(Err(error)) => {
-                tracing::warn!(harness = %name, %error, "the harness's stop could not be waited on");
-            }
-            Err(_) => {
-                tracing::warn!(harness = %name, "the harness did not stop its session in time");
-            }
-        }
+        inner.launch.stop().await
     }
 
     async fn run(&self, operation: &str, input: Value) -> Reply {
@@ -435,6 +466,9 @@ impl Harness {
                 "the request is more than {MAX_REQUEST} bytes of JSON"
             ));
         }
+        // The first request makes the session the hand's, whether or not it
+        // started the daemon: from here, the hand ends it.
+        self.claim();
         let mut command = self.inner.launch.command();
         command
             .arg("request")
@@ -624,9 +658,13 @@ impl Capability for Harness {
     }
 }
 
-/// Stops each session the hand owns, at once, and waits for them all.
-pub async fn stop_all(harnesses: &[Harness]) {
-    futures_util::future::join_all(harnesses.iter().map(Harness::stop)).await;
+/// Stops each session the hand owns, at once, waits for them all, and
+/// says whether every one ended.
+pub async fn stop_all(harnesses: &[Harness]) -> bool {
+    futures_util::future::join_all(harnesses.iter().map(Harness::stop))
+        .await
+        .into_iter()
+        .all(|ended| ended)
 }
 
 impl Drop for Inner {
@@ -908,8 +946,7 @@ exit 1
         assert!(media.is_empty());
         let (_, media) = output(harness.call("look", json!(null)).await);
         assert_eq!(media.len(), 1, "PNG, passed by name, reached the harness");
-        harness.claim();
-        harness.stop().await;
+        assert!(harness.stop().await);
 
         let calls = fake.calls();
         let lines: Vec<_> = calls.iter().map(|(_, _, line)| line.as_str()).collect();
@@ -988,45 +1025,55 @@ exit 1
     }
 
     #[tokio::test]
-    async fn stop_asks_the_kit_once_and_only_for_a_claimed_session() {
+    async fn stop_ends_only_a_session_the_hand_drove_and_once() {
         if !has("flock") || !has("setsid") {
             return;
         }
         let fake = Fake::new(&schema(false, None));
-        let harness = fake.load(None).unwrap();
-        output(harness.call("hold", json!({})).await);
+        // A daemon another run left.
+        let left = std::process::Command::new(&fake.program)
+            .arg("--dir")
+            .arg(&fake.session)
+            .args(["--json", "request", r#"{"cmd":"hold"}"#])
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(left.success());
         assert!(held(&fake.session));
-        // Not the hand's yet: neither stop nor the drop touch it.
-        harness.stop().await;
-        drop(harness.clone());
+        // A hand that never drives it neither stops it nor drops it.
+        let harness = fake.load(None).unwrap();
+        assert!(!harness.claimed());
+        assert!(harness.stop().await);
+        drop(harness);
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(stops(&fake), 0);
         assert!(held(&fake.session));
-        harness.claim();
-        harness.stop().await;
+        // One that drives it owns it, and ends it once.
+        let harness = fake.load(None).unwrap();
+        let _ = harness.call("tap", json!({"x": 1})).await;
+        assert!(harness.claimed());
+        assert!(harness.stop().await);
         assert!(!held(&fake.session));
-        // Once only: neither another stop nor the drop runs it again.
-        harness.stop().await;
+        assert!(harness.stop().await);
         drop(harness);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(stops(&fake), 1);
     }
 
     #[tokio::test]
-    async fn a_stop_that_fails_or_hangs_is_bounded() {
+    async fn a_stop_that_fails_or_hangs_says_so_in_time() {
         let fake = Fake::new(&schema(false, None));
         std::fs::write(fake.dir.path().join("stubborn"), "").unwrap();
         let harness = fake.load(None).unwrap();
-        harness.claim();
-        harness.stop().await;
+        let _ = harness.call("tap", json!({"x": 1})).await;
+        assert!(!harness.stop().await);
         assert_eq!(stops(&fake), 1);
 
         std::fs::write(fake.dir.path().join("hang"), "").unwrap();
         let mut launch = fake.launch();
         launch.stop_deadline = Duration::from_millis(300);
-        let harness = Harness::load("phone", launch).unwrap();
-        harness.claim();
         let started = std::time::Instant::now();
-        harness.stop().await;
+        assert!(!launch.stop().await);
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
@@ -1041,6 +1088,7 @@ exit 1
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(stops(&fake), 0, "an unclaimed session was stopped");
         let harness = fake.load(None).unwrap();
+        // As its first request does.
         harness.claim();
         let copy = harness.clone();
         drop(harness);
@@ -1098,8 +1146,7 @@ exit 1
         let (ran, _) = output(harness.call("run", json!({"line": "pwd"})).await);
         let view = ran["view"].as_str().unwrap();
         assert!(view.contains(workspace.to_str().unwrap()), "{view}");
-        harness.claim();
-        harness.stop().await;
+        assert!(harness.stop().await);
         assert!(!session.join("sock").exists());
         assert!(!held(&session));
         remove_dir_all(&workspace);

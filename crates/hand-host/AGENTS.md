@@ -26,13 +26,20 @@ the machine.
     request that loosens it; the hand never edits requests for it.
   - A cancelled call kills the client, never the daemon, which finishes
     its action.
-  - A harness built owns no session. Whoever runs the hand claims it once
-    the whole hand has started, so a hand that fails to start touches no
-    session, and awaits `Harness::stop` as the hand ends, before removing
-    its folders: `stop --timeout 5000`, killed past eight seconds, whose
-    exit says whether harness-kit made sure the daemon is gone. A failure
-    is logged. Dropping the last copy of a claimed, unstopped one only
-    asks.
-- A clone undone part-way is undone in order: each hand it started is
-  stopped and awaited, its sessions with it, and only then are the copies
-  removed. `Started::stop` resolves within seconds.
+  - A hand owns a session only once it has sent a request through it: a
+    hand that fails to start, cannot reach its mind, or connects and sits
+    idle leaves a daemon it finds alone. Whoever runs the hand awaits
+    `Harness::stop` as the hand ends, before removing its folders: `stop
+    --timeout 5000`, killed past eight seconds, whose exit says whether
+    harness-kit made sure the daemon is gone. Dropping the last copy of an
+    owned, unstopped one only asks.
+  - A failed stop removes nothing: the daemon works in the hand's folder
+    and harness-kit's record of it is in the session's. A clone's copy
+    and state are then kept, logged and recorded as left over, and the
+    next start of the hand runs `stop` on them first, removing them once
+    it exits 0 and starting no hand on such a copy.
+- A clone undone part-way is undone in order, on a task of its own that
+  the call waits for, so cancelling the call cannot cut it short: each
+  hand it started is stopped and awaited, its sessions with it, and only
+  then are the copies removed, but for one whose sessions may not have
+  ended. `Started::stop` resolves within seconds, and says which.
