@@ -301,15 +301,36 @@ impl<'a> MediaInfo<'a> {
     }
 }
 
-/// The headers every host serves an image with, besides its type. Only
-/// same-origin pages may embed it. Private caching is brief because an
-/// in-memory store can reuse the same index after a restart.
+/// The headers every host serves an image with, besides its type and
+/// [`Served::etag`]. Only same-origin pages may embed it. A cache keeps it
+/// but asks again each time, by its digest: an in-memory store can give
+/// the same index another image after a restart.
 pub const MEDIA_HEADERS: [(&str, &str); 4] = [
     ("x-content-type-options", "nosniff"),
     ("content-security-policy", "sandbox"),
     ("cross-origin-resource-policy", "same-origin"),
-    ("cache-control", "private, max-age=300"),
+    ("cache-control", "private, no-cache"),
 ];
+
+/// An image as `GET /v1/minds/{name}/media/{at}/{index}` serves it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Served {
+    /// Its media type.
+    pub media_type: String,
+    /// Its `ETag`: its SHA-256, quoted.
+    pub etag: String,
+    /// Its bytes, or `None` when the request's `If-None-Match` names its
+    /// `ETag`, which is served as a 304 with no body.
+    pub bytes: Option<Vec<u8>>,
+}
+
+/// Whether an `If-None-Match` header names `etag`, weakly or not, or is `*`.
+fn matches(if_none_match: &str, etag: &str) -> bool {
+    if_none_match
+        .split(',')
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag)
+}
 
 /// Where `GET /v1/minds/{name}/media/{at}/{index}` points, read from its
 /// last two parts: an item's index and an image's place in it, each a
@@ -335,14 +356,18 @@ pub fn media_place(at: &str, index: &str) -> Result<(u64, usize), Problem> {
 }
 
 /// The image `GET /v1/minds/{name}/media/{at}/{index}` serves: the
-/// `index`th of the outcome `item`, the history's item at `at`, as its
-/// media type and bytes.
+/// `index`th of the outcome `item`, the history's item at `at`, unless the
+/// request's `if_none_match` names it.
 ///
 /// # Errors
 ///
 /// A 404 when `item` is no outcome with that image, and a 500 when what
 /// the store holds of it is not an image, which a mind never stores.
-pub fn image(item: Option<&Item>, at: u64, index: usize) -> Result<(String, Vec<u8>), Problem> {
+pub fn image(
+    item: Option<&Item>,
+    (at, index): (u64, usize),
+    if_none_match: Option<&str>,
+) -> Result<Served, Problem> {
     let missing = || Problem::new(404, format!("item {at} has no image {index}"));
     let Some(Item::Outcome {
         outcome: Outcome::Shown { media, .. },
@@ -352,13 +377,21 @@ pub fn image(item: Option<&Item>, at: u64, index: usize) -> Result<(String, Vec<
         return Err(missing());
     };
     let image = media.get(index).ok_or_else(missing)?;
-    let bytes = image.media.bytes().map_err(|problem| {
-        Problem::new(
-            500,
-            format!("item {at}'s image {index} is stored broken: {problem}"),
-        )
-    })?;
-    Ok((image.media.media_type.clone(), bytes))
+    let etag = format!("\"{}\"", image.sha256);
+    let bytes = match if_none_match {
+        Some(tags) if matches(tags, &etag) => None,
+        _ => Some(image.media.bytes().map_err(|problem| {
+            Problem::new(
+                500,
+                format!("item {at}'s image {index} is stored broken: {problem}"),
+            )
+        })?),
+    };
+    Ok(Served {
+        media_type: image.media.media_type.clone(),
+        etag,
+        bytes,
+    })
 }
 
 /// Text a model has written of a reply that is not stored yet: the data of
@@ -488,7 +521,24 @@ mod tests {
     #[test]
     fn an_image_is_served_by_where_its_outcome_is_and_its_place_in_it() {
         let item = picture();
-        assert_eq!(image(Some(&item), 7, 0), Ok(("image/png".into(), png())));
+        let served = image(Some(&item), (7, 0), None).unwrap();
+        assert_eq!(
+            (served.media_type.as_str(), served.bytes),
+            ("image/png", Some(png()))
+        );
+        assert!(served.etag.len() == 66 && served.etag.starts_with('"'));
+        // A cache that holds it is told it still may, by its digest.
+        for tags in [
+            served.etag.clone(),
+            format!("W/{}", served.etag),
+            format!("\"other\", {}", served.etag),
+            "*".into(),
+        ] {
+            let again = image(Some(&item), (7, 0), Some(&tags)).unwrap();
+            assert_eq!(again.bytes, None, "{tags}");
+        }
+        let other = image(Some(&item), (7, 0), Some("\"other\"")).unwrap();
+        assert_eq!(other.bytes, Some(png()));
         // What a store holds broken is a fault of the host's, never an
         // empty image.
         let mut broken = item.clone();
@@ -499,11 +549,11 @@ mod tests {
         {
             media[0].media.data = "YR==".into();
         }
-        assert_eq!(image(Some(&broken), 7, 0).unwrap_err().status, 500);
-        assert_eq!(image(Some(&item), 7, 1).unwrap_err().status, 404);
+        assert_eq!(image(Some(&broken), (7, 0), None).unwrap_err().status, 500);
+        assert_eq!(image(Some(&item), (7, 1), None).unwrap_err().status, 404);
         let paused = Item::Paused { reason: "x".into() };
-        assert_eq!(image(Some(&paused), 7, 0).unwrap_err().status, 404);
-        assert_eq!(image(None, 7, 0).unwrap_err().status, 404);
+        assert_eq!(image(Some(&paused), (7, 0), None).unwrap_err().status, 404);
+        assert_eq!(image(None, (7, 0), None).unwrap_err().status, 404);
     }
 
     #[test]

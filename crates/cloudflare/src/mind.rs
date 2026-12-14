@@ -101,7 +101,7 @@ impl DurableObject for Mind {
             Route::Status(name) => self.status(&name).await,
             Route::History(name) => self.history(&name, url.query()).await,
             Route::Events(name) => self.events(&name, url.query()).await,
-            Route::Media(name, at, index) => self.media(&name, at, index).await,
+            Route::Media(name, at, index) => self.media(&name, (at, index), &request).await,
         };
         match served {
             Ok(response) => Ok(response),
@@ -348,16 +348,21 @@ impl Mind {
     async fn media(
         &self,
         name: &Name,
-        at: u64,
-        index: usize,
+        (at, index): (u64, usize),
+        request: &Request,
     ) -> std::result::Result<Response, Unserved> {
         let object = self.known(name)?;
         self.wake(&object).await?;
         let item = object.borrow().read(at, 1)?.pop();
-        let (media_type, bytes) = mensor_api::image(item.as_ref(), at, index)?;
-        let mut response = Response::from_bytes(bytes)?;
+        let if_none_match = request.headers().get("if-none-match")?;
+        let served = mensor_api::image(item.as_ref(), (at, index), if_none_match.as_deref())?;
+        let mut response = match served.bytes {
+            Some(bytes) => Response::from_bytes(bytes)?,
+            None => Response::empty()?.with_status(304),
+        };
         let headers = response.headers_mut();
-        headers.set("content-type", &media_type)?;
+        headers.set("content-type", &served.media_type)?;
+        headers.set("etag", &served.etag)?;
         for (name, value) in mensor_api::MEDIA_HEADERS {
             headers.set(name, value)?;
         }
