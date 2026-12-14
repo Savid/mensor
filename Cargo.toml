@@ -23,7 +23,6 @@ mensor-store-postgres = { path = "crates/store-postgres" }
 mensor-store-sqlite = { path = "crates/store-sqlite" }
 
 # A screenshot in a result: reqwest and hyper-util are on 0.23 already.
-base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 # The images of results: decoded only where the API serves them. axum is on
 # 0.22 already, so this adds nothing to a host.

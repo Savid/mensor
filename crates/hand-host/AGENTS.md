@@ -16,3 +16,14 @@ the machine.
   tests fake), a `Guard` around a `Device` is the deny list, and `Screen`
   is what the model is offered. A policy belongs in the `Guard`, never in
   an operation. Every action answers with the view it led to.
+- `browser` (`src/capabilities/browser/`) speaks CDP through its own small
+  client (`cdp.rs`): each method it uses is a struct in `methods.rs` with
+  its answer, and no other. The full generated protocol of chromiumoxide
+  and its forks is far larger than what is used. It starts Chromium with
+  `--remote-debugging-pipe` through FIFOs and `sh`, since giving a child
+  fds 3 and 4 directly would take `unsafe`.
+- The browser's allow list is enforced by the browser (`Fetch` on every
+  page target, set up before the target runs), never only by checking what
+  the model asks for. A target that cannot be set up is closed.
+- The browser's tests against a real Chromium run only with `CHROMIUM_BIN`
+  set.

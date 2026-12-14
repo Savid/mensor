@@ -23,6 +23,29 @@ die with it. Still open:
 - whatever holds the variables around mensor: a shell script, an init such
   as tini, a `docker exec` shell.
 
+## The browser
+
+The `browser` capability's Chromium runs as the hand's user, in a process
+group the hand kills when it ends, with the hand's environment less the
+same credentials commands lose. It speaks CDP on a pipe, so it opens no
+port another process could drive. Its own sandbox is on unless a
+`--browser-arg` turns it off; a container must allow the user namespaces it
+needs (see the browser hand in the kit that runs one) rather than pass
+`--no-sandbox`.
+
+`--browser-allow` holds each document the browser loads, in every tab and
+frame, redirects and links a page follows included, until its host is
+checked, and fails it if the host is not listed. It does not check a page's
+own requests, such as `fetch()` or images: a page on an allowed host can
+still send what it holds anywhere. A tab whose requests cannot be held is
+closed before it runs. Hosts are compared as the browser writes them, so
+`user@host`, ports and `\` tricks do not pass.
+
+`eval` is off unless `--browser-eval`: it runs whatever JavaScript the
+model writes, in whatever page is open, signed in or not. A kept profile
+(`--browser-profile`) keeps sign-ins for every later mind that reaches this
+hand; leave it unset for a fresh profile each start.
+
 ## Tokens
 
 With `MENSOR_TOKEN` set, every request needs `Authorization: Bearer <token>`,

@@ -1062,7 +1062,7 @@ dependencies = [
 name = "mensor-hand-host"
 version = "0.1.7"
 dependencies = [
- "base64 0.23.1",
+ "base64 0.22.1",
  "futures-util",
  "getrandom 0.3.4",
  "log",
