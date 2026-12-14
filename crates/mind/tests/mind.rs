@@ -2071,6 +2071,92 @@ fn a_hand_that_joins_after_the_step_does_not_make_its_tool_use_ambiguous() {
     assert_eq!(host.sent_to(), vec![("a1".into(), call(1, "ls"))]);
 }
 
+/// A mind with `a1`, which runs commands, and `w1`, which fetches, whose
+/// model asked for `bash` without naming a hand while `a1` was away.
+fn bash_queued_for_a1() -> Host {
+    let mut host = Host::new();
+    host.attach(&hand("a1", "boot-a"));
+    host.attach(&with(
+        hand("w1", "boot-w"),
+        vec![capability("fetch", "fetch")],
+    ));
+    host.prompt("list");
+    host.mind.detach(&name("a1"));
+    host.reply(vec![bash("tu_1", "ls")]);
+    assert!(host.sent().is_empty());
+    host
+}
+
+fn with(mut hello: Hello, capabilities: Vec<CapabilityDecl>) -> Hello {
+    hello.capabilities = capabilities;
+    hello
+}
+
+#[test]
+fn a_hand_that_comes_back_able_to_do_a_queued_tool_does_not_make_it_ambiguous() {
+    let mut host = bash_queued_for_a1();
+    // w1 restarts, now able to run commands too: the use still meant a1.
+    host.attach(&with(
+        hand("w1", "boot-w2"),
+        vec![capability("fetch", "fetch"), capability("commands", "bash")],
+    ));
+    assert!(host.sent().is_empty());
+    host.attach(&hand("a1", "boot-a"));
+    assert_eq!(host.sent_to(), vec![("a1".into(), call(1, "ls"))]);
+}
+
+#[test]
+fn a_hand_that_joins_with_a_queued_tool_under_another_capability_leaves_it_be() {
+    let mut host = bash_queued_for_a1();
+    // A new hand offers `bash` under a capability of another name.
+    host.attach(&with(
+        hand("n3", "boot-n"),
+        vec![capability("shell", "bash")],
+    ));
+    assert!(host.sent().is_empty());
+    host.attach(&hand("a1", "boot-a"));
+    assert_eq!(host.sent_to(), vec![("a1".into(), call(1, "ls"))]);
+}
+
+#[test]
+fn a_queued_tool_whose_hand_comes_back_without_it_is_not_run_and_not_moved() {
+    let mut host = bash_queued_for_a1();
+    // a1 comes back having renamed `bash`, and w1 comes back able to run
+    // it: the command was meant for a1, so it runs on neither.
+    host.attach(&with(
+        hand("a1", "boot-a2"),
+        vec![capability("commands", "run")],
+    ));
+    host.attach(&with(
+        hand("w1", "boot-w2"),
+        vec![capability("fetch", "fetch"), capability("commands", "bash")],
+    ));
+    assert!(host.sent().is_empty());
+    assert!(
+        matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(why) if why.contains("a1") && why.contains("bash"))
+    );
+}
+
+#[test]
+fn a_mind_loaded_with_a_queued_tool_routes_it_as_when_it_was_asked() {
+    let mut before = bash_queued_for_a1();
+    before.attach(&with(
+        hand("w1", "boot-w2"),
+        vec![capability("fetch", "fetch"), capability("commands", "bash")],
+    ));
+    let mut host = Host::around(
+        Mind::load(name("m"), 0, before.stored.clone(), Settings::default()),
+        before.stored,
+    );
+    host.attach(&with(
+        hand("w1", "boot-w2"),
+        vec![capability("fetch", "fetch"), capability("commands", "bash")],
+    ));
+    assert!(host.sent().is_empty());
+    host.attach(&hand("a1", "boot-a"));
+    assert_eq!(host.sent_to(), vec![("a1".into(), call(1, "ls"))]);
+}
+
 #[test]
 fn a_tool_a_hand_lacks_is_not_run_there() {
     let mut host = Host::new();
