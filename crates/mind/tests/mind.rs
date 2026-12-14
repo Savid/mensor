@@ -2157,6 +2157,68 @@ fn a_mind_loaded_with_a_queued_tool_routes_it_as_when_it_was_asked() {
     assert_eq!(host.sent_to(), vec![("a1".into(), call(1, "ls"))]);
 }
 
+/// A mind with `a1`, which runs commands, and `w1`, which fetches, that has
+/// asked its model and not heard back.
+fn asked_with_a1_and_w1() -> Host {
+    let mut host = Host::new();
+    host.attach(&hand("a1", "boot-a"));
+    host.attach(&with(
+        hand("w1", "boot-w"),
+        vec![capability("fetch", "fetch")],
+    ));
+    host.prompt("list");
+    assert_eq!(host.asked(), 1);
+    host
+}
+
+#[test]
+fn a_command_does_not_run_on_a_hand_that_joined_while_the_model_was_asked() {
+    let mut host = asked_with_a1_and_w1();
+    // While the model answers, a1 is let go and b2 joins, able to run it.
+    let outputs = host.mind.release(&name("a1")).unwrap();
+    host.perform(outputs);
+    host.attach(&hand("b2", "boot-b"));
+    // The model meant a1, the only hand it was told could run `bash`.
+    host.reply(vec![bash("tu_1", "ls")]);
+    assert!(host.sent().is_empty(), "b2 was never offered to the model");
+    assert!(
+        matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(why) if why.contains("a1") && why.contains("bash"))
+    );
+}
+
+#[test]
+fn a_command_does_not_follow_its_tool_to_another_hand_while_the_model_was_asked() {
+    let mut host = asked_with_a1_and_w1();
+    // While the model answers, a1 comes back calling `bash` `run`, and w1
+    // comes back able to run `bash`.
+    host.attach(&with(
+        hand("a1", "boot-a2"),
+        vec![capability("commands", "run")],
+    ));
+    host.attach(&with(
+        hand("w1", "boot-w2"),
+        vec![capability("fetch", "fetch"), capability("commands", "bash")],
+    ));
+    host.reply(vec![bash("tu_1", "ls")]);
+    assert!(host.sent().is_empty(), "the model meant a1, not w1");
+    assert!(
+        matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(why) if why.contains("a1") && why.contains("bash"))
+    );
+}
+
+#[test]
+fn a_command_runs_on_the_hand_the_model_was_told_of_when_others_join_meanwhile() {
+    let mut host = asked_with_a1_and_w1();
+    // A hand that only fetches joins while the model answers: `bash` still
+    // means a1, as it did when the model was asked.
+    host.attach(&with(
+        hand("f2", "boot-f"),
+        vec![capability("fetch", "fetch")],
+    ));
+    host.reply(vec![bash("tu_1", "ls")]);
+    assert_eq!(host.sent_to(), vec![("a1".into(), call(1, "ls"))]);
+}
+
 #[test]
 fn a_tool_a_hand_lacks_is_not_run_there() {
     let mut host = Host::new();
@@ -2458,6 +2520,31 @@ fn clone_queued_for_a1() -> Host {
     assert!(host.sent().is_empty());
     assert_eq!(host.mind.waiting(), [name("a1")]);
     host
+}
+
+#[test]
+fn a_clone_naming_no_hand_does_not_clone_a_hand_that_joined_while_the_model_was_asked() {
+    let mut host = Host::new();
+    host.attach(&cloning("a1", "boot-a"));
+    host.attach(&hand("b2", "boot-b"));
+    host.prompt("clone");
+    // While the model answers, a1 is let go and c3 joins, able to be cloned.
+    let outputs = host.mind.release(&name("a1")).unwrap();
+    host.perform(outputs);
+    host.attach(&cloning("c3", "boot-c"));
+    host.reply(vec![own("tu_1", "clone_hand", json!({}))]);
+    assert!(
+        !host
+            .sent()
+            .iter()
+            .any(|message| matches!(message, FromMind::Call(Call { capability, .. }) if capability == CLONE)),
+        "c3 was never offered to the model"
+    );
+    assert!(
+        matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(why) if why.contains("a1") && why.contains("c3")),
+        "{:?}",
+        outcome(&host.stored, "tu_1")
+    );
 }
 
 #[test]
