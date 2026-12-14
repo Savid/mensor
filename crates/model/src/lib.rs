@@ -95,6 +95,31 @@ impl Api {
     }
 }
 
+/// Where the images a tool returned are put in a request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolImages {
+    /// In the tool's result, after its text.
+    #[default]
+    InResult,
+    /// In the user's turn after the step's results, each image after a line
+    /// that names the tool use it came from: some models act on what a user
+    /// shows more than on what a tool returns, and some servers drop images
+    /// in a tool's result.
+    AfterResults,
+}
+
+/// An image as a `data:` URL, as Chat Completions and the Responses API
+/// take one.
+pub(crate) fn data_url(image: &mensor_mind::Media) -> String {
+    format!("data:{};base64,{}", image.media_type, image.data)
+}
+
+/// The line before the images of one tool's result when they follow the
+/// results: [`ToolImages::AfterResults`].
+pub(crate) fn images_of(tool_use: &str) -> String {
+    format!("(Images from the result of tool use {tool_use}:)")
+}
+
 /// How to prove who is asking.
 #[derive(Clone)]
 pub enum Credential {
@@ -143,6 +168,8 @@ pub struct Config {
     pub max_retries: u32,
     /// How long a host lets one request take.
     pub timeout: Duration,
+    /// Where the images a tool returned go.
+    pub tool_images: ToolImages,
 }
 
 impl Config {
@@ -158,6 +185,7 @@ impl Config {
             fallbacks: true,
             max_retries: 4,
             timeout: Duration::from_mins(10),
+            tool_images: ToolImages::InResult,
         }
     }
 
@@ -603,11 +631,13 @@ mod tests {
                             tool_use: "tu_1".into(),
                             text: String::new(),
                             error: false,
+                            images: Vec::new(),
                         },
                         Content::ToolResult {
                             tool_use: "tu_2".into(),
                             text: "no".into(),
                             error: true,
+                            images: Vec::new(),
                         },
                         Content::Text(String::new()),
                     ],
