@@ -77,8 +77,9 @@ curl -sN $api/m/events
 | `clone` | | Copies the hand, for `fork` and `clone_hand`. |
 | a harness, `--harness NAME=PATH` | its commands | Drives one environment through a program that keeps [harness-kit](https://github.com/Savid/harness-kit)'s contract: a terminal, a phone's screen, a browser. |
 
-- Every hand tool takes `hand`, optional while the mind has one. Calls to
-  different hands run at once; calls to one hand, in order.
+- Every hand tool takes `hand`, optional while only one of the mind's hands
+  can do that tool. Calls to different hands run at once; calls to one hand,
+  in order.
 - A new capability is a `mensor_hand::Capability`. A hand in another
   language speaks the protocol, as [examples/own-hand](examples/own-hand)
   and [examples/opencode](examples/opencode) do.

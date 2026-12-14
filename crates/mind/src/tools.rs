@@ -364,7 +364,7 @@ fn with_hand(schema: &Value) -> Value {
             properties.insert(
                 HAND.into(),
                 json!({"type": "string", "description":
-                    "Which of your hands runs this. You may leave it out when you have one hand."}),
+                    "Which of your hands runs this. You may leave it out when only one of your hands can do this."}),
             );
         }
     }
