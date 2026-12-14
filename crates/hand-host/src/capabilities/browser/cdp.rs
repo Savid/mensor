@@ -223,11 +223,18 @@ pub(crate) fn over_pipe(
                 Ok(0) | Err(_) => break,
                 Ok(read) => read,
             };
+            // Only the bytes just read can end a message: each byte is
+            // looked at once, and the messages ended are taken out at once.
+            let mut start = 0;
+            let mut scan = buffer.len();
             buffer.extend_from_slice(&chunk[..read]);
-            while let Some(end) = buffer.iter().position(|&byte| byte == 0) {
-                let message: Vec<u8> = buffer.drain(..=end).collect();
-                reading.receive(&String::from_utf8_lossy(&message[..end]));
+            while let Some(at) = buffer[scan..].iter().position(|&byte| byte == 0) {
+                let end = scan + at;
+                reading.receive(&String::from_utf8_lossy(&buffer[start..end]));
+                start = end + 1;
+                scan = start;
             }
+            buffer.drain(..start);
             if buffer.len() > MAX_MESSAGE {
                 reading.close("the browser sent a message too large to read");
                 return;
@@ -369,5 +376,30 @@ mod tests {
         let read = their_read.read(&mut got).await.unwrap();
         assert_eq!(got[read - 1], 0);
         assert!(String::from_utf8_lossy(&got[..read - 1]).contains("\"Page.enable\""));
+    }
+
+    #[tokio::test]
+    async fn a_large_message_and_many_small_ones_are_read_in_linear_time() {
+        let (client, requests, mut all) = Client::new();
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let (from, to) = tokio::io::split(ours);
+        let _tasks = over_pipe(&client, requests, to, from);
+        let (_their_read, mut their_write) = tokio::io::split(theirs);
+        let started = std::time::Instant::now();
+        let big = format!(
+            "{{\"method\":\"Big.one\",\"params\":{{\"data\":\"{}\"}}}}\0",
+            "x".repeat(24 * 1024 * 1024)
+        );
+        let small = "{\"method\":\"Small.one\",\"params\":{}}\0".repeat(2000);
+        tokio::spawn(async move {
+            their_write.write_all(big.as_bytes()).await.unwrap();
+            their_write.write_all(small.as_bytes()).await.unwrap();
+        });
+        assert_eq!(all.recv().await.unwrap().method, "Big.one");
+        for _ in 0..2000 {
+            assert_eq!(all.recv().await.unwrap().method, "Small.one");
+        }
+        // Scanning the whole buffer on each read took minutes for this.
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
     }
 }

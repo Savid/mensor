@@ -107,8 +107,34 @@ pub(crate) struct SetDownloadBehavior<'a> {
     pub(crate) behavior: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) download_path: Option<&'a str>,
+    pub(crate) events_enabled: bool,
 }
 method!("Browser.setDownloadBehavior", SetDownloadBehavior<'_> => Empty);
+
+#[derive(Serialize)]
+pub(crate) struct CancelDownload<'a> {
+    pub(crate) guid: &'a str,
+}
+method!("Browser.cancelDownload", CancelDownload<'_> => Empty);
+
+/// `Browser.downloadWillBegin`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DownloadWillBegin {
+    pub(crate) guid: String,
+    #[serde(default)]
+    pub(crate) suggested_filename: String,
+}
+
+/// `Browser.downloadProgress`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DownloadProgress {
+    pub(crate) guid: String,
+    #[serde(default)]
+    pub(crate) received_bytes: f64,
+    pub(crate) state: String,
+}
 
 // Runtime
 
@@ -243,7 +269,8 @@ pub(crate) struct Rect {
     pub(crate) height: f64,
 }
 
-/// `Page.frameRequestedNavigation`, `Page.frameStartedLoading`.
+/// `Page.frameRequestedNavigation`, `Page.frameStartedLoading`,
+/// `Page.frameStoppedLoading`, `Page.navigatedWithinDocument`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FrameEvent {
@@ -257,8 +284,12 @@ pub(crate) struct FrameNavigated {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Frame {
     pub(crate) id: String,
+    /// The document's loader: a new one for each new document.
+    #[serde(default)]
+    pub(crate) loader_id: String,
 }
 
 // Accessibility
@@ -350,11 +381,13 @@ pub(crate) struct FetchEnable {
 }
 method!("Fetch.enable", FetchEnable => Empty);
 
+/// Requests to hold: every one, of every kind, unless `resource_type`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RequestPattern {
     pub(crate) url_pattern: &'static str,
-    pub(crate) resource_type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) resource_type: Option<&'static str>,
     pub(crate) request_stage: &'static str,
 }
 
@@ -379,6 +412,8 @@ method!("Fetch.failRequest", FailRequest<'_> => Empty);
 pub(crate) struct RequestPaused {
     pub(crate) request_id: String,
     pub(crate) request: PausedRequest,
+    #[serde(default)]
+    pub(crate) resource_type: String,
 }
 
 #[derive(Deserialize)]

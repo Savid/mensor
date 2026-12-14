@@ -73,6 +73,8 @@ pub(crate) struct Snapshot {
     pub(crate) text: String,
     /// Every ref in the whole tree, shown or not.
     pub(crate) refs: HashSet<i64>,
+    /// Every line, uncut, to look for text in.
+    pub(crate) whole: String,
 }
 
 /// Nodes left out with everything under them.
@@ -181,9 +183,15 @@ pub(crate) fn render(nodes: &[AxNode], from: usize, limits: Limits) -> Snapshot 
     if total == 0 {
         text.push_str("(the page has nothing to show)\n");
     }
+    let mut whole = String::new();
+    for line in &walk.lines {
+        whole.push_str(&line.text);
+        whole.push('\n');
+    }
     Snapshot {
         text,
         refs: walk.refs,
+        whole,
     }
 }
 

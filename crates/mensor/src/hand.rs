@@ -78,15 +78,25 @@ pub struct BrowserFlags {
     /// time the browser starts unless set. Relative to --dir.
     #[arg(long = "browser-profile", value_name = "DIR")]
     profile: Option<PathBuf>,
-    /// The only hosts pages may be loaded from, in any tab, redirects and
-    /// navigations a page starts included: `example.org` or `*.example.org`.
-    /// Any host unless set.
+    /// The only hosts the browser may load anything from, in any tab, frame
+    /// or worker, pages, redirects, images, scripts, fetches and web sockets
+    /// included: `example.org` or `*.example.org`. Any public host unless
+    /// set.
     #[arg(long = "browser-allow", value_name = "HOSTS", value_delimiter = ',')]
     allow: Vec<String>,
+    /// Let the browser reach private networks too: loopback, LAN,
+    /// link-local and Tailscale addresses, localhost, and local names. A host
+    /// named in --browser-allow is reached without it.
+    #[arg(long = "browser-private")]
+    private: bool,
     /// Where downloads go, relative to --dir. Downloads are refused unless
     /// set.
     #[arg(long = "browser-downloads", value_name = "DIR")]
     downloads: Option<PathBuf>,
+    /// The most megabytes downloads may take, those already in the
+    /// directory included: 200 unless set.
+    #[arg(long = "browser-download-max", value_name = "MB")]
+    download_max: Option<u64>,
     /// Let the model run JavaScript in pages, with `eval`.
     #[arg(long = "browser-eval")]
     eval: bool,
@@ -102,11 +112,11 @@ impl BrowserFlags {
             bin: self.bin.clone(),
             connect: self.connect.clone(),
             profile: self.profile.as_ref().map(|profile| dir.join(profile)),
-            allow: Allow::new(&self.allow)?,
+            allow: Allow::new(&self.allow)?.private(self.private),
             downloads: self.downloads.as_ref().map(|downloads| dir.join(downloads)),
+            download_max: self.download_max.unwrap_or(200).saturating_mul(1024 * 1024),
             eval: self.eval,
             args: self.arg.clone(),
-            hidden: CREDENTIALS.iter().map(|&name| name.to_owned()).collect(),
         })
     }
 }
