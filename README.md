@@ -154,9 +154,9 @@ under the 32 MB most platforms serving Claude accept (Anthropic's own API
 takes 128 MB, Amazon Bedrock 20 MB). The history keeps the full results.
 Summaries use text alone. If the API refuses what a request with images
 holds (400, 413, 415 or 422), the mind leaves those images out of future
-requests. Any other failure, such as a bad key (401), a missing model
-(404), an overload or a lost connection, stops the turn with the images
-kept.
+requests and asks again at once without them. Any other failure, such as
+a bad key (401), a missing model (404), an overload or a lost connection,
+stops the turn with the images kept.
 
 ## API
 

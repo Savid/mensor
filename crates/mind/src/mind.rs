@@ -953,24 +953,27 @@ impl Mind {
     /// The model could not answer the request that carried `seen`. The mind
     /// stops until it is prompted.
     ///
-    /// A request that showed images and whose content the API refused
-    /// ([`ModelError::refused`]) may have been refused for one of them: a
-    /// model refuses an image it cannot read, and every request after would
-    /// show it again. So every image it showed is left out from then on,
-    /// those no step has seen included, before the failure is recorded. Any
-    /// other failure keeps its images. The error is kept as
-    /// [`tidy_error`](crate::tidy_error) leaves it, told the images the
-    /// mind holds, which include those the request showed.
+    /// Unless the request showed images and the API refused what it holds
+    /// ([`ModelError::refused`]): it may have been refused for one of them,
+    /// as a model refuses an image it cannot read, and every request after
+    /// would show it again. So every image it showed is left out from then
+    /// on, those no step has seen included, and the model is asked once
+    /// more without them. That request shows no image, so if it fails too,
+    /// the mind stops. Any other failure keeps its images, and the mind
+    /// stops. The error is kept as [`tidy_error`](crate::tidy_error) leaves
+    /// it, told the images the mind holds, which include those the request
+    /// showed; the host logs it either way.
     pub fn failed(&mut self, seen: u64, error: &ModelError) -> Vec<Output> {
         let Some(asking) = self.asking.take_if(|asking| asking.seen == seen) else {
             return Vec::new();
         };
         let mut outputs = Vec::new();
-        let error_text = self.tidy_error(&error.message);
-        if asking.images && error.refused {
-            self.leave_out_images(&mut outputs);
+        if asking.images && error.refused && self.leave_out_images(&mut outputs) {
+            self.drive(&mut outputs);
+            return outputs;
         }
-        self.append(Item::Failed { error: error_text }, &mut outputs);
+        let error = self.tidy_error(&error.message);
+        self.append(Item::Failed { error }, &mut outputs);
         outputs
     }
 
@@ -998,11 +1001,14 @@ impl Mind {
     }
 
     /// Leaves out of every request from now on each image the window shows,
-    /// those no step has seen included, and lets go of their data.
-    fn leave_out_images(&mut self, outputs: &mut Vec<Output>) {
-        if let Some(before) = after_images(&self.items, self.before) {
-            self.append(Item::ImagesTrimmed { before }, outputs);
-        }
+    /// those no step has seen included, and lets go of their data. Says
+    /// whether there was one.
+    fn leave_out_images(&mut self, outputs: &mut Vec<Output>) -> bool {
+        let Some(before) = after_images(&self.items, self.before) else {
+            return false;
+        };
+        self.append(Item::ImagesTrimmed { before }, outputs);
+        true
     }
 
     /// Lets go of the data of every image the window no longer shows: those
