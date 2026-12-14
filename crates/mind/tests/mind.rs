@@ -1090,7 +1090,7 @@ fn an_image_that_is_not_what_it_says_is_an_error_and_never_shown() {
     let Outcome::Error(error) = outcome(&host.stored, "tu_1") else {
         panic!("the image was kept");
     };
-    assert!(error.contains("but is 30x60"), "{error}");
+    assert!(error.contains("those of its data"), "{error}");
     assert_eq!(shown_images(&host), Vec::<Vec<u32>>::new());
 }
 

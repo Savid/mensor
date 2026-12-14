@@ -159,48 +159,40 @@ impl Media {
     ///
     /// # Errors
     ///
-    /// What is wrong with it, for the hand that sent it.
+    /// What is wrong with it, for the hand that sent it, in words that
+    /// never repeat what it sent: an error is kept in the history.
     pub fn bytes(&self) -> Result<Vec<u8>, String> {
         if !matches!(
             self.media_type.as_str(),
             "image/png" | "image/jpeg" | "image/webp"
         ) {
-            return Err(format!(
-                "media type {} is not image/png, image/jpeg or image/webp",
-                self.media_type
-            ));
+            return Err("an image's media type must be image/png, image/jpeg or image/webp".into());
         }
         if self.data.len() > MAX_MEDIA_BYTES {
             return Err(format!(
-                "an image is more than {MAX_MEDIA_BYTES} bytes of base64"
+                "an image may be at most {MAX_MEDIA_BYTES} bytes of base64"
             ));
         }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(&self.data)
             .ok()
             .filter(|bytes| !bytes.is_empty())
-            .ok_or("an image's data is not canonical standard base64 with padding")?;
+            .ok_or("an image's data must be canonical standard base64 with padding")?;
         let header = crate::image::header(&bytes)
-            .ok_or("an image's data is not a PNG, JPEG or WebP image")?;
+            .ok_or("an image's data must be a PNG, JPEG or WebP image")?;
         if header.media_type != self.media_type {
-            return Err(format!(
-                "an image says it is {} but its data is {}",
-                self.media_type, header.media_type
-            ));
+            return Err("an image's media type must be that of its data".into());
         }
         if header.width == 0 || header.height == 0 {
-            return Err("an image has no width or no height".into());
+            return Err("an image must have a width and a height".into());
         }
         if header.width.max(header.height) > MAX_MEDIA_SIDE {
             return Err(format!(
-                "an image is more than {MAX_MEDIA_SIDE} pixels on a side"
+                "an image may be at most {MAX_MEDIA_SIDE} pixels on a side"
             ));
         }
         if (header.width, header.height) != (self.width, self.height) {
-            return Err(format!(
-                "an image says it is {}x{} but is {}x{}",
-                self.width, self.height, header.width, header.height
-            ));
+            return Err("an image's width and height must be those of its data".into());
         }
         Ok(bytes)
     }
@@ -595,20 +587,24 @@ mod media_tests {
         assert_eq!(problem(png_of(MAX_MEDIA_SIDE, 1)), None);
         let mut gif = png();
         gif.media_type = "image/gif".into();
-        assert!(problem(gif).unwrap().contains("image/gif"));
+        assert!(problem(gif).unwrap().contains("must be image/png"));
         let mut jpeg = png();
         jpeg.media_type = "image/jpeg".into();
-        assert!(problem(jpeg).unwrap().contains("its data is image/png"));
+        assert!(problem(jpeg).unwrap().contains("that of its data"));
         let mut lying = png();
         lying.width = u32::MAX;
         lying.height = u32::MAX;
-        assert!(problem(lying).unwrap().contains("but is 2x1"));
+        assert!(problem(lying).unwrap().contains("those of its data"));
         assert!(
             problem(png_of(MAX_MEDIA_SIDE + 1, 1))
                 .unwrap()
                 .contains("pixels")
         );
-        assert!(problem(png_of(0, 5)).unwrap().contains("no width"));
+        assert!(
+            problem(png_of(0, 5))
+                .unwrap()
+                .contains("a width and a height")
+        );
         // Not base64, base64 that is not canonical, or bytes that are no
         // image: `YR==` decodes leniently to `a`, but not canonically.
         for data in [
@@ -621,5 +617,17 @@ mod media_tests {
         let mut huge = png();
         huge.data = "A".repeat(MAX_MEDIA_BYTES + 4);
         assert!(problem(huge).unwrap().contains("bytes of base64"));
+    }
+
+    #[test]
+    fn what_is_wrong_with_an_image_never_repeats_it() {
+        let mut sent = png();
+        sent.media_type = "image/QUJDREVGR0hJSktM".into();
+        sent.width = 987_654;
+        assert!(!sent.problem().unwrap().contains("QUJDREVGR0hJSktM"));
+        sent.media_type = "image/png".into();
+        assert!(!sent.problem().unwrap().contains("987654"));
+        sent.data = "QUJDREVGR0hJSktM".into();
+        assert!(!sent.problem().unwrap().contains("QUJDREVGR0hJSktM"));
     }
 }
