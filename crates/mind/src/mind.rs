@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::fork::{Fork, child_name, shares};
 use crate::tools::{CLONE, Does, HAND, MAX_CHILDREN, MindTool, Table, split, wait_time};
-use crate::window::{sent, to_summarise, trimmed, window};
+use crate::window::{image_bytes, image_trim, sent, to_summarise, trimmed, window};
 use crate::{
     Block, Content, HandRecord, Item, Latest, MadeFrom, Message, MindSettings, ModelReply,
     ModelRequest, Outcome, Stop, Switch,
@@ -279,6 +279,13 @@ pub struct Settings {
     /// equally between the tools that step used. A result longer than its
     /// share is shown with its middle left out. The history keeps it whole.
     pub max_results: usize,
+    /// Whether the model is shown the images results carry. Without, each
+    /// is a one-line note in its result, as one left out is.
+    pub images: bool,
+    /// How many images a request shows, the newest: before one would show
+    /// more, an [`Item::ImagesTrimmed`] leaves the older out. Those of
+    /// results the model has not been shown yet stay, however many.
+    pub max_images: usize,
     /// How many clones the mind may have made with `clone_hand` and not
     /// released. Hands that join by themselves are not counted.
     pub max_clones: usize,
@@ -295,7 +302,8 @@ pub struct Settings {
 impl Default for Settings {
     /// The host's model, no system prompt, a summary once a request would
     /// pass 150,000 tokens, 96 KB of results a step (40,000 tokens at the
-    /// most), four clones, 64 forks, and every tool of the mind's own. The
+    /// most), images, the newest three of them, four clones, 64 forks, and
+    /// every tool of the mind's own. The
     /// summary is asked for with the last step's results, so a model that
     /// reads 200,000 has room for it.
     fn default() -> Self {
@@ -303,6 +311,8 @@ impl Default for Settings {
             own: MindSettings::default(),
             compact_at: Some(150_000),
             max_results: 96 * 1024,
+            images: true,
+            max_images: 3,
             max_clones: 4,
             max_forks: Some(64),
             tools: MindTool::ALL.to_vec(),
@@ -1397,6 +1407,12 @@ impl Mind {
                     if let Some(before) = self.due_trim() {
                         self.append(Item::Trimmed { before }, outputs);
                     }
+                    if self.settings.images
+                        && let Some(before) =
+                            image_trim(&self.items, self.before, self.settings.max_images)
+                    {
+                        self.append(Item::ImagesTrimmed { before }, outputs);
+                    }
                     let (request, under) = self.request();
                     self.asking = Some(Asking {
                         seen: request.seen,
@@ -2210,7 +2226,8 @@ impl Mind {
         };
         let under = request.fingerprint();
         let max = self.settings.max_results;
-        request.messages = window(&self.items, self.before, max, &under);
+        let images = self.settings.images;
+        request.messages = window(&self.items, self.before, max, images, &under);
         if self.is_full(&request.messages) {
             request.messages = to_summarise(&self.items, self.before, SUMMARISE, max, &under);
             request.text_only = true;
@@ -2240,12 +2257,12 @@ impl Mind {
         let trim = self.settings.own.trim?;
         let at = trim.at.or(self.settings.compact_at)?;
         let at = self.settings.compact_at.map_or(at, |limit| limit.min(at));
-        let max = self.settings.max_results;
-        if self.counted(&window(&self.items, self.before, max, ""))? < at {
+        let (max, images) = (self.settings.max_results, self.settings.images);
+        if self.counted(&window(&self.items, self.before, max, images, ""))? < at {
             return None;
         }
         let before = self.trim_point(trim.keep)?;
-        let sent = |trimmed| sent(&self.items, self.before, max, trimmed);
+        let sent = |trimmed| sent(&self.items, self.before, max, images, trimmed);
         (sent(before) * 2 <= sent(trimmed(&self.items))).then_some(before)
     }
 
@@ -2283,8 +2300,8 @@ impl Mind {
         }
         let own = self.settings.own.trim.map_or(0, |trim| trim.keep);
         let keep = keep.unwrap_or(own);
-        let max = self.settings.max_results;
-        let sent = |trimmed| sent(&self.items, self.before, max, trimmed);
+        let (max, images) = (self.settings.max_results, self.settings.images);
+        let sent = |trimmed| sent(&self.items, self.before, max, images, trimmed);
         if let Some(before) = self.trim_point(keep)
             && sent(before) < sent(trimmed(&self.items))
         {
@@ -2338,11 +2355,12 @@ impl Mind {
             return None;
         }
         let results = |content: &Content| match content {
-            Content::ToolResult { text, .. } => text.len(),
+            Content::ToolResult { text, images, .. } => text.len() + image_bytes(images),
             Content::Text(_) | Content::ToolUse { .. } | Content::Other(_) => 0,
         };
         let everything = |content: &Content| match content {
-            Content::Text(text) | Content::ToolResult { text, .. } => text.len(),
+            Content::Text(text) => text.len(),
+            Content::ToolResult { text, images, .. } => text.len() + image_bytes(images),
             Content::ToolUse { input, .. } => input.to_string().len(),
             Content::Other(value) => value.to_string().len(),
         };

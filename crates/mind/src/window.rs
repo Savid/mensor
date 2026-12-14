@@ -5,7 +5,7 @@ use mensor_protocol::{CapabilityDecl, Name};
 use serde_json::Value;
 
 use crate::tools::abilities;
-use crate::{Block, Content, HandRecord, Item, Message, Outcome, Role};
+use crate::{Block, Content, HandRecord, Item, Media, Message, Outcome, Role, image_tokens};
 
 /// What stands before a summary when the model is shown one.
 const SUMMARISED: &str =
@@ -28,40 +28,112 @@ const LEFT_OUT: &str = "(An older result, left out to keep the conversation shor
 /// hands the mind has and the minds it is kin to, then every prompt no step
 /// had seen when it was written. After that summary, the last trim shows
 /// each result before the index it names as a one-line note, unless the
-/// result is no longer than the note.
+/// result is no longer than the note. The last image trim after that
+/// summary shows each image of a result before the index it names as a
+/// one-line note, and so does every image when `images` is false.
 ///
 /// `items` are the end of a history, and `before` is how many items of it
 /// come before them: none, or those a summary replaced. The results of one
 /// step are shown in `max_results` bytes at the most, shared equally
 /// between them. A step's reasoning is shown only if it was asked `under`
 /// the fingerprint of the request this is for.
-pub(crate) fn window(items: &[Item], before: u64, max_results: usize, under: &str) -> Vec<Message> {
-    conversation(items, before, None, max_results, under, None)
+pub(crate) fn window(
+    items: &[Item],
+    before: u64,
+    max_results: usize,
+    images: bool,
+    under: &str,
+) -> Vec<Message> {
+    conversation(items, before, None, max_results, images, under, None)
 }
 
 /// The index before which the window of `items` shows no result whole:
 /// the one the last trim after the last summary names, or 0.
 pub(crate) fn trimmed(items: &[Item]) -> u64 {
+    last_since_summary(items, |item| match item {
+        Item::Trimmed { before } => Some(*before),
+        _ => None,
+    })
+}
+
+/// The index before which the window of `items` shows no image: the one
+/// the last image trim after the last summary names, or 0.
+pub(crate) fn images_trimmed(items: &[Item]) -> u64 {
+    last_since_summary(items, |item| match item {
+        Item::ImagesTrimmed { before } => Some(*before),
+        _ => None,
+    })
+}
+
+fn last_since_summary(items: &[Item], named: impl Fn(&Item) -> Option<u64>) -> u64 {
     items
         .iter()
         .rev()
         .take_while(|item| !matches!(item, Item::Summary { .. }))
-        .find_map(|item| match item {
-            Item::Trimmed { before } => Some(*before),
+        .find_map(named)
+        .unwrap_or(0)
+}
+
+/// Where an image trim leaves the window of `items` showing at most
+/// `max_images` images, if it shows more: the index of the outcome after
+/// the newest whose images it leaves out. The images of the newest results
+/// stay, and so do all of those no step has been shown yet, however many.
+pub(crate) fn image_trim(items: &[Item], before: u64, max_images: usize) -> Option<u64> {
+    let from = images_trimmed(items).max(trimmed(items));
+    let start = items
+        .iter()
+        .rposition(|item| matches!(item, Item::Summary { .. }))
+        .unwrap_or(0);
+    let last_step = items
+        .iter()
+        .rposition(|item| matches!(item, Item::Step { .. }))?;
+    // The results the window shows images of, newest first.
+    let index = |at: usize| before + u64::try_from(at).unwrap_or(u64::MAX);
+    let shown: Vec<(u64, usize, bool)> = items
+        .iter()
+        .enumerate()
+        .skip(start)
+        .rev()
+        .take_while(|(at, _)| index(*at) >= from)
+        .filter_map(|(at, item)| match item {
+            Item::Outcome {
+                outcome: Outcome::Shown { media, .. },
+                ..
+            } => Some((index(at), media.len(), at > last_step)),
             _ => None,
         })
-        .unwrap_or(0)
+        .collect();
+    if shown.iter().map(|(_, count, _)| count).sum::<usize>() <= max_images {
+        return None;
+    }
+    let mut kept = 0;
+    let dropped = shown.iter().find(|(_, count, unseen)| {
+        if *unseen || kept + count <= max_images {
+            kept += count;
+            false
+        } else {
+            true
+        }
+    })?;
+    Some(dropped.0 + 1)
 }
 
 /// How many bytes of the conversation of `items` a request would send if
 /// every result before `trimmed` were left out, in place of what its trims
 /// say: its text, tool uses and results, but not its reasoning, of which a
 /// request sends little.
-pub(crate) fn sent(items: &[Item], before: u64, max_results: usize, trimmed: u64) -> usize {
-    let window = conversation(items, before, None, max_results, "", Some(trimmed));
+pub(crate) fn sent(
+    items: &[Item],
+    before: u64,
+    max_results: usize,
+    images: bool,
+    trimmed: u64,
+) -> usize {
+    let window = conversation(items, before, None, max_results, images, "", Some(trimmed));
     let said = window.iter().flat_map(|message| &message.content);
     said.map(|content| match content {
-        Content::Text(text) | Content::ToolResult { text, .. } => text.len(),
+        Content::Text(text) => text.len(),
+        Content::ToolResult { text, images, .. } => text.len() + image_bytes(images),
         Content::ToolUse { name, input, .. } => name.len() + input.to_string().len(),
         Content::Other(_) => 0,
     })
@@ -70,7 +142,7 @@ pub(crate) fn sent(items: &[Item], before: u64, max_results: usize, trimmed: u64
 
 /// The request for a summary: everything the steps have seen, then `ask`.
 /// A prompt no step has seen is left out, and follows the summary as it was
-/// said.
+/// said. A summary is written from text: every image is shown as a note.
 pub(crate) fn to_summarise(
     items: &[Item],
     before: u64,
@@ -78,20 +150,30 @@ pub(crate) fn to_summarise(
     max_results: usize,
     under: &str,
 ) -> Vec<Message> {
-    conversation(items, before, Some(ask), max_results, under, None)
+    conversation(items, before, Some(ask), max_results, false, under, None)
+}
+
+/// What the images of a result count as among bytes of text: two for each
+/// token, as the mind counts text.
+pub(crate) fn image_bytes(images: &[Media]) -> usize {
+    let tokens: u64 = images.iter().map(image_tokens).sum();
+    usize::try_from(tokens.saturating_mul(2)).unwrap_or(usize::MAX)
 }
 
 /// The conversation of `items`, with every result before `left_out` shown
-/// as a note, or before the index the last trim names when it is `None`.
+/// as a note, or before the index the last trim names when it is `None`,
+/// and images only if `images`, from the index the last image trim names.
 fn conversation(
     items: &[Item],
     before: u64,
     ask: Option<&str>,
     max_results: usize,
+    images: bool,
     under: &str,
     left_out: Option<u64>,
 ) -> Vec<Message> {
     let left_out = left_out.unwrap_or_else(|| trimmed(items));
+    let images_from = images.then(|| images_trimmed(items));
     let summary = items
         .iter()
         .enumerate()
@@ -130,8 +212,8 @@ fn conversation(
     let mut messages = Vec::new();
     let mut prompts: VecDeque<(u64, Cow<'_, str>)> = VecDeque::new();
     // The tool asked of the last step, each with its outcome once one is
-    // read, and whether a trim left that outcome's result out.
-    let mut asked: Vec<(&str, Option<(&Outcome, bool)>)> = Vec::new();
+    // read, and how much of it is shown.
+    let mut asked: Vec<(&str, Option<(&Outcome, Shows)>)> = Vec::new();
     for (at, (index, item)) in (before..).zip(items).enumerate().skip(prompts_from) {
         let counted = at >= steps_from;
         if let Some(said) = among_prompts(item, counted, &mut told) {
@@ -174,7 +256,11 @@ fn conversation(
                     .iter_mut()
                     .find(|(id, ended)| *id == tool_use && ended.is_none());
                 if let Some((_, ended)) = open {
-                    *ended = Some((outcome, index < left_out));
+                    let shows = Shows {
+                        left_out: index < left_out,
+                        images: images_from.is_some_and(|from| index >= from),
+                    };
+                    *ended = Some((outcome, shows));
                 }
             }
             _ => {}
@@ -277,15 +363,24 @@ fn can(capabilities: &[CapabilityDecl]) -> String {
     can
 }
 
+/// How much of a result the model is shown.
+#[derive(Clone, Copy, Debug)]
+struct Shows {
+    /// Whether a trim left the result out.
+    left_out: bool,
+    /// Whether its images are shown, and not only noted.
+    images: bool,
+}
+
 /// The results of a step's tool asked that have ended, in the step's order,
 /// each within its share of `max` bytes.
 fn results<'a>(
-    asked: &'a [(&str, Option<(&Outcome, bool)>)],
+    asked: &'a [(&str, Option<(&Outcome, Shows)>)],
     max: usize,
 ) -> impl Iterator<Item = Content> + 'a {
     let share = max / asked.len().max(1);
     asked.iter().filter_map(move |(id, ended)| {
-        ended.map(|(outcome, left_out)| result(id, outcome, share, left_out))
+        ended.map(|(outcome, shows)| result(id, outcome, share, shows))
     })
 }
 
@@ -331,11 +426,20 @@ fn said(block: &Block) -> Content {
 }
 
 /// An outcome as the model is shown it: within `max` bytes, or as a note
-/// if it is `left_out` and longer than the note.
-fn result(tool_use: &str, outcome: &Outcome, max: usize, left_out: bool) -> Content {
+/// if it is left out and longer than the note or has images. Its images
+/// follow its text, or a line for each says it was left out.
+fn result(tool_use: &str, outcome: &Outcome, max: usize, shows: Shows) -> Content {
+    let media: &[Media] = match outcome {
+        Outcome::Shown { media, .. } => media,
+        _ => &[],
+    };
     let (text, error) = match outcome {
-        Outcome::Output(Value::String(text)) => (text.clone(), false),
-        Outcome::Output(output) => (output.to_string(), false),
+        Outcome::Output(Value::String(text))
+        | Outcome::Shown {
+            output: Value::String(text),
+            ..
+        } => (text.clone(), false),
+        Outcome::Output(output) | Outcome::Shown { output, .. } => (output.to_string(), false),
         Outcome::Error(error) => (error.clone(), true),
         Outcome::NotRun(why) => (format!("This call did not run: {why}."), true),
         Outcome::Unknown(why) => (
@@ -346,16 +450,41 @@ fn result(tool_use: &str, outcome: &Outcome, max: usize, left_out: bool) -> Cont
             true,
         ),
     };
-    let text = if left_out && text.len() > LEFT_OUT.len() {
-        LEFT_OUT.to_owned()
+    if shows.left_out && (text.len() > LEFT_OUT.len() || !media.is_empty()) {
+        return Content::ToolResult {
+            tool_use: tool_use.to_owned(),
+            text: LEFT_OUT.to_owned(),
+            error,
+            images: Vec::new(),
+        };
+    }
+    let mut text = fitted(text, max);
+    let images = if shows.images {
+        media.to_vec()
     } else {
-        fitted(text, max)
+        for image in media {
+            text.push_str(&unshown(image));
+        }
+        Vec::new()
     };
     Content::ToolResult {
         tool_use: tool_use.to_owned(),
         text,
         error,
+        images,
     }
+}
+
+/// The line that stands for an image the model is not shown.
+fn unshown(image: &Media) -> String {
+    let kind = image
+        .media_type
+        .strip_prefix("image/")
+        .unwrap_or(&image.media_type);
+    format!(
+        "\n[image left out: {}×{} {kind}]",
+        image.width, image.height
+    )
 }
 
 /// `text` if it is `max` bytes or fewer. Otherwise its two ends, about `max`
@@ -447,6 +576,7 @@ mod tests {
             tool_use: tool_use.into(),
             text: text.into(),
             error,
+            images: Vec::new(),
         }
     }
 
@@ -454,7 +584,7 @@ mod tests {
     fn prompts_and_steps_alternate() {
         let items = [prompt("one"), step(1, vec![text("two")]), prompt("three")];
         assert_eq!(
-            window(&items, 0, usize::MAX, ""),
+            window(&items, 0, usize::MAX, true, ""),
             vec![
                 user(vec![Content::Text("one".into())]),
                 assistant(vec![Content::Text("two".into())]),
@@ -471,7 +601,7 @@ mod tests {
             outcome("b", Outcome::Error("no".into())),
             outcome("a", Outcome::Output(json!({"exit": 0}))),
         ];
-        let messages = window(&items, 0, usize::MAX, "");
+        let messages = window(&items, 0, usize::MAX, true, "");
         assert_eq!(
             messages[2],
             user(vec![
@@ -491,7 +621,7 @@ mod tests {
             step(1, vec![text("answer")]),
         ];
         assert_eq!(
-            window(&items, 0, usize::MAX, ""),
+            window(&items, 0, usize::MAX, true, ""),
             vec![
                 user(vec![Content::Text("first".into())]),
                 assistant(vec![Content::Text("answer".into())]),
@@ -509,7 +639,7 @@ mod tests {
             outcome("a", Outcome::Output(json!("done"))),
         ];
         assert_eq!(
-            window(&items, 0, usize::MAX, "")[2],
+            window(&items, 0, usize::MAX, true, "")[2],
             user(vec![
                 told("a", "done", false),
                 Content::Text("also this".into())
@@ -532,7 +662,7 @@ mod tests {
             text: not_run,
             error: true,
             ..
-        } = &window(&items, 0, usize::MAX, "")[2].content[0]
+        } = &window(&items, 0, usize::MAX, true, "")[2].content[0]
         else {
             panic!("not an error result");
         };
@@ -544,7 +674,7 @@ mod tests {
             text: unknown,
             error: true,
             ..
-        } = &window(&items, 0, usize::MAX, "")[2].content[1]
+        } = &window(&items, 0, usize::MAX, true, "")[2].content[1]
         else {
             panic!("not an error result");
         };
@@ -561,7 +691,7 @@ mod tests {
             prompt("two"),
         ];
         assert_eq!(
-            window(&items, 0, usize::MAX, ""),
+            window(&items, 0, usize::MAX, true, ""),
             vec![user(vec![
                 Content::Text("one".into()),
                 Content::Text("two".into())

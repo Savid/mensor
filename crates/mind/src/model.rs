@@ -1,3 +1,4 @@
+use mensor_protocol::Media;
 use serde_json::Value;
 
 use crate::{Block, Stop, Usage};
@@ -108,7 +109,15 @@ pub enum Content {
         text: String,
         /// Whether it is told as an error.
         error: bool,
+        /// The images it returned that the model is shown, after the text.
+        images: Vec<Media>,
     },
+}
+
+/// How many tokens the mind counts an image as: its pixels over 750, as
+/// Claude counts one no larger than it reads. Other models count fewer.
+pub fn image_tokens(image: &Media) -> u64 {
+    u64::from(image.width) * u64::from(image.height) / 750
 }
 
 /// A tool the model is shown.

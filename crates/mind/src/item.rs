@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use mensor_protocol::{CallId, CapabilityDecl, Name, Reply};
+use mensor_protocol::{CallId, CapabilityDecl, Media, Name, Reply};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -160,6 +160,13 @@ pub enum Item {
         /// The index of the first outcome whose result is still shown.
         before: u64,
     },
+    /// Older images were left out to keep requests short: from here on,
+    /// each image of an outcome before `before` is shown to the model as a
+    /// one-line note, and the rest of its result as it was.
+    ImagesTrimmed {
+        /// The index of the first outcome whose images are still shown.
+        before: u64,
+    },
     /// The mind asks another model from here on: every request after this
     /// item, a summary's included, goes to that model at that effort. A
     /// fork's children, and a mind made from this history after it, ask it
@@ -252,6 +259,7 @@ impl Item {
             Self::Paused { .. } => "paused",
             Self::Failed { .. } => "failed",
             Self::Trimmed { .. } => "trimmed",
+            Self::ImagesTrimmed { .. } => "images_trimmed",
             Self::Switched { .. } => "switched",
             Self::Summary { .. } => "summary",
         }
@@ -314,6 +322,13 @@ pub enum Stop {
 pub enum Outcome {
     /// The hand ran it and returned this.
     Output(Value),
+    /// The hand ran it and returned this, and these images with it.
+    Shown {
+        /// What it returned, as with [`Outcome::Output`].
+        output: Value,
+        /// The images.
+        media: Vec<Media>,
+    },
     /// The hand ran it, or tried to, and it failed.
     Error(String),
     /// Nothing ran it, for this reason.
@@ -326,8 +341,7 @@ impl From<Reply> for Outcome {
     fn from(reply: Reply) -> Self {
         match reply {
             Reply::Output(output) => Self::Output(output),
-            // TODO(images): keep the media (Phase 1).
-            Reply::Shown { output, .. } => Self::Output(output),
+            Reply::Shown { output, media } => Self::Shown { output, media },
             Reply::Error(error) => Self::Error(error),
         }
     }

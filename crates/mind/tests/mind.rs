@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use mensor_mind::{
-    Block, CLONE, Conflict, Content, Fork, HandRecord, Item, MadeFrom, MemoryStore, Message, Mind,
-    MindRecord, MindSettings, MindTool, ModelReply, ModelRequest, Outcome, Output, Report, Role,
-    Settings, State, Status, Stop, Store, Switch, Trim, Unbranched, Untold, Usage, tail_from,
+    Block, CLONE, Conflict, Content, Fork, HandRecord, Item, MadeFrom, Media, MemoryStore, Message,
+    Mind, MindRecord, MindSettings, MindTool, ModelReply, ModelRequest, Outcome, Output, Report,
+    Role, Settings, State, Status, Stop, Store, Switch, Trim, Unbranched, Untold, Usage, tail_from,
 };
 use mensor_protocol::{
     Call, CallId, CallResult, CapabilityDecl, FromMind, Hello, Name, OperationDecl, Refusal, Reply,
@@ -286,6 +286,7 @@ fn told(tool_use: &str, text: &str) -> Content {
         tool_use: tool_use.into(),
         text: text.into(),
         error: false,
+        images: Vec::new(),
     }
 }
 
@@ -768,7 +769,8 @@ fn an_interrupt_cancels_the_running_call_and_asks_no_model_after_it() {
             Content::ToolResult {
                 tool_use: "tu_1".into(),
                 text: "cancelled".into(),
-                error: true
+                error: true,
+                images: Vec::new(),
             },
             stopped("interrupted"),
             Content::Text("try something else".into())
@@ -968,6 +970,184 @@ fn results_too_long_for_the_next_request_are_summed_up_before_it() {
     host.reply_costing(vec![bash("tu_1", "cat log")], costing(40, 10));
     host.result(1, json!("x".repeat(30)));
     assert!(!host.asked.last().unwrap().text_only);
+}
+
+/// A screenshot of `width` by `height` pixels, which the mind counts as
+/// `width * height / 750` tokens.
+fn screenshot(width: u32, height: u32) -> Media {
+    Media {
+        media_type: "image/png".into(),
+        width,
+        height,
+        data: format!("iVBORw0KGgo{width}x{height}="),
+    }
+}
+
+/// The images of the results of the last request's last message.
+fn shown_images(host: &Host) -> Vec<Vec<u32>> {
+    host.asked
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|content| match content {
+            Content::ToolResult { images, .. } if !images.is_empty() => {
+                Some(images.iter().map(|image| image.width).collect())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The text of every result the last request shows.
+fn result_texts(host: &Host) -> Vec<String> {
+    host.asked
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|content| match content {
+            Content::ToolResult { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_result_with_images_is_shown_with_them_and_kept_whole() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("what is on the screen?");
+    host.reply(vec![bash("tu_1", "screenshot")]);
+    let shown = Reply::shown(json!({"app": "settings"}), vec![screenshot(30, 60)]);
+    host.result_from("a1", 1, shown);
+    assert_eq!(
+        host.last_message().content,
+        vec![Content::ToolResult {
+            tool_use: "tu_1".into(),
+            text: r#"{"app":"settings"}"#.into(),
+            error: false,
+            images: vec![screenshot(30, 60)],
+        }]
+    );
+    let stored = host.stored.iter().find_map(|item| match item {
+        Item::Outcome { outcome, .. } => Some(outcome.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        stored,
+        Some(Outcome::Shown {
+            output: json!({"app": "settings"}),
+            media: vec![screenshot(30, 60)],
+        })
+    );
+}
+
+#[test]
+fn only_the_newest_images_are_shown_and_the_older_are_noted() {
+    let settings = Settings {
+        max_images: 2,
+        ..Settings::default()
+    };
+    let mut host = Host::with(settings);
+    host.attach(&hello("boot-1"));
+    host.prompt("look four times");
+    for id in 1..=4 {
+        host.reply(vec![bash(&format!("tu_{id}"), "screenshot")]);
+        let width = u32::try_from(id).unwrap() * 10;
+        host.result_from(
+            "a1",
+            id,
+            Reply::shown(json!(id), vec![screenshot(width, 10)]),
+        );
+    }
+    // Four results with an image each: the two newest are shown.
+    assert_eq!(shown_images(&host), vec![vec![30], vec![40]]);
+    assert_eq!(
+        result_texts(&host),
+        [
+            "1\n[image left out: 10×10 png]",
+            "2\n[image left out: 20×10 png]",
+            "3",
+            "4"
+        ]
+    );
+    let trims: Vec<&Item> = host
+        .stored
+        .iter()
+        .filter(|item| matches!(item, Item::ImagesTrimmed { .. }))
+        .collect();
+    assert_eq!(trims.len(), 2, "one trim for each image past the second");
+
+    // Images no step has been shown stay, however many.
+    host.reply(vec![
+        bash("tu_5", "a"),
+        bash("tu_6", "b"),
+        bash("tu_7", "c"),
+    ]);
+    for id in 5..=7 {
+        host.result_from("a1", id, Reply::shown(json!(id), vec![screenshot(50, 10)]));
+    }
+    assert_eq!(shown_images(&host), vec![vec![50], vec![50], vec![50]]);
+}
+
+#[test]
+fn a_mind_that_shows_no_images_notes_each() {
+    let settings = Settings {
+        images: false,
+        ..Settings::default()
+    };
+    let mut host = Host::with(settings);
+    host.attach(&hello("boot-1"));
+    host.prompt("what is on the screen?");
+    host.reply(vec![bash("tu_1", "screenshot")]);
+    host.result_from(
+        "a1",
+        1,
+        Reply::shown(json!("seen"), vec![screenshot(743, 1568)]),
+    );
+    assert_eq!(shown_images(&host), Vec::<Vec<u32>>::new());
+    assert_eq!(
+        result_texts(&host),
+        ["seen\n[image left out: 743×1568 png]"]
+    );
+    assert!(
+        !host
+            .stored
+            .iter()
+            .any(|item| matches!(item, Item::ImagesTrimmed { .. }))
+    );
+}
+
+#[test]
+fn images_count_toward_a_summary_and_are_not_in_it() {
+    // 300 by 250 pixels is a hundred tokens: past what this mind lets one
+    // request hold.
+    let mut host = compacting();
+    host.prompt("look");
+    host.reply_costing(vec![bash("tu_1", "screenshot")], costing(40, 10));
+    host.result_from(
+        "a1",
+        1,
+        Reply::shown(json!("seen"), vec![screenshot(300, 250)]),
+    );
+    let summary = host.asked.last().unwrap();
+    assert!(summary.text_only);
+    assert_eq!(shown_images(&host), Vec::<Vec<u32>>::new());
+    assert!(result_texts(&host)[0].contains("[image left out: 300×250 png]"));
+
+    let mut host = compacting();
+    host.prompt("look");
+    host.reply_costing(vec![bash("tu_1", "screenshot")], costing(40, 10));
+    host.result_from(
+        "a1",
+        1,
+        Reply::shown(json!("seen"), vec![screenshot(30, 25)]),
+    );
+    assert!(!host.asked.last().unwrap().text_only);
+    assert_eq!(shown_images(&host), vec![vec![30]]);
 }
 
 #[test]
