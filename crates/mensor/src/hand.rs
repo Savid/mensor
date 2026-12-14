@@ -171,27 +171,48 @@ impl Does {
     /// Asks each session in a clone's `state` folder to end, with the
     /// harness of its name, working in its `copy`: true once every one has.
     /// A session whose harness the hand no longer has cannot be asked.
+    /// Only a state that is not there has no session: one that cannot be
+    /// read is not known to be stopped.
     fn stop_left(&self, state: &std::path::Path, copy: &std::path::Path) -> bool {
         let Ok(flags) = self.harness_flags() else {
             return false;
         };
-        let Ok(sessions) = std::fs::read_dir(state) else {
-            return !state.exists();
-        };
-        let workspace = if real_dir(copy) {
-            copy.to_owned()
-        } else {
-            match self.dir() {
-                Ok(dir) => dir,
-                Err(_) => return false,
+        let sessions = match std::fs::read_dir(state) {
+            Ok(sessions) => sessions,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(error) => {
+                unreadable(state, &error);
+                return false;
             }
         };
+        let workspace = match probe(copy) {
+            Ok(Some(found)) if found.is_dir() => copy.to_owned(),
+            Ok(_) => match self.dir() {
+                Ok(dir) => dir,
+                Err(_) => return false,
+            },
+            Err(_) => return false,
+        };
         let known: Vec<&str> = flags.iter().map(|flag| flag.name.as_str()).collect();
-        let mut ended = unknown_sessions(state, &known).is_empty();
-        for session in sessions.flatten() {
+        let mut ended = unknown_sessions(state, &known).is_ok_and(|unknown| unknown.is_empty());
+        for session in sessions {
+            let session = match session {
+                Ok(session) => session,
+                Err(error) => {
+                    unreadable(state, &error);
+                    ended = false;
+                    continue;
+                }
+            };
             // A session is a folder of its own, never a link to one.
-            if !session.file_type().is_ok_and(|kind| kind.is_dir()) {
-                continue;
+            match session.file_type() {
+                Ok(kind) if kind.is_dir() => {}
+                Ok(_) => continue,
+                Err(error) => {
+                    unreadable(&session.path(), &error);
+                    ended = false;
+                    continue;
+                }
             }
             let name = session.file_name();
             let Some(flag) = flags.iter().find(|flag| *flag.name == *name) else {
@@ -497,9 +518,14 @@ impl Hands {
         self.inner.retry_leftovers();
         let mut found = copies(&clones, mind.root())
             .map_err(|error| format!("{} cannot be read: {error}", clones.display()))?;
+        // Only a marker that is not there lets a copy start: one that
+        // cannot be looked for keeps it, logged.
         found.retain(|copy| {
             let marked = clone_id(&copy.dir).is_none_or(|id| {
-                std::fs::symlink_metadata(clones.join(".state").join(id).join(LEFT_OVER)).is_ok()
+                !matches!(
+                    probe(&clones.join(".state").join(id).join(LEFT_OVER)),
+                    Ok(None)
+                )
             });
             if marked {
                 tracing::warn!(dir = %copy.dir.display(), "a clone left over is not started again");
@@ -561,7 +587,13 @@ impl Hands {
     ) -> Result<(Handle, watch::Receiver<Option<bool>>), String> {
         let spawn: Arc<dyn Spawn> = Arc::new(self.clone());
         let (capabilities, sessions) = does.capabilities(&spawn)?;
-        let state = copy.as_ref().and_then(|_| does.state().ok());
+        let state = match copy.as_ref().map(|_| does.state()) {
+            Some(Err(error)) => {
+                tracing::warn!(%mind, %hand, %error, "a clone's state cannot be found: it is kept");
+                None
+            }
+            state => state.and_then(Result::ok),
+        };
         let (done, ended_rx) = watch::channel(None);
         let core = Core::new(mind.clone(), hand.clone(), boot(), Limits::default());
         let config = Config::over(Arc::clone(&self.inner.dial), capabilities);
@@ -590,9 +622,11 @@ impl Hands {
             let mut ended_all = stop_all(&sessions).await;
             // A clone's state may hold a session of a harness it no longer
             // has, which nothing here can stop.
-            if let (Some(_), Some(state)) = (&copy, &state) {
+            if copy.is_some() {
                 let known: Vec<&str> = sessions.iter().map(Harness::name).collect();
-                ended_all &= unknown_sessions(state, &known).is_empty();
+                ended_all &= state.as_ref().is_some_and(|state| {
+                    unknown_sessions(state, &known).is_ok_and(|unknown| unknown.is_empty())
+                });
             }
             // A clone its mind let go is done with its copy and its state,
             // once its sessions have ended; else both are left over, for the
@@ -733,34 +767,55 @@ fn parse_clone_id(id: &str) -> Option<(Name, &str)> {
     Some((mind, copy))
 }
 
-/// Whether `path` is a folder itself, not a link to one.
-fn real_dir(path: &std::path::Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+/// Logs that `path` could not be read, so the clone it belongs to is kept
+/// as it is: neither started nor removed.
+fn unreadable(path: &std::path::Path, error: &std::io::Error) {
+    tracing::warn!(
+        path = %path.display(),
+        kind = ?error.kind(),
+        %error,
+        "cannot be read: the clone it belongs to is kept as it is, neither started nor removed"
+    );
 }
 
-/// Whether `path` is a link.
-fn linked(path: &std::path::Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+/// What is at `path`, a link not followed: none only if nothing is. Any
+/// other error is logged, and returned.
+fn probe(path: &std::path::Path) -> std::io::Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            unreadable(path, &error);
+            Err(error)
+        }
+    }
 }
 
 /// The entries of a clone's `state` that are not sessions of the harnesses
 /// `known`, the marker aside: sessions of a harness the hand no longer has.
 /// Mensor runs no program but one it is given, never one a session's
-/// record names, so it cannot stop them. Logged, with how to clear them.
-fn unknown_sessions(state: &std::path::Path, known: &[&str]) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(state) else {
-        return Vec::new();
+/// record names, so it cannot stop them. Logged, with how to clear them. A
+/// state that is not there has none; one that cannot be read is an error,
+/// logged.
+fn unknown_sessions(state: &std::path::Path, known: &[&str]) -> std::io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(state) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            unreadable(state, &error);
+            return Err(error);
+        }
     };
-    let unknown: Vec<String> = entries
-        .flatten()
-        .filter(|entry| {
-            let name = entry.file_name();
-            let session = entry.file_type().is_ok_and(|kind| kind.is_dir())
-                && known.iter().any(|known| *known == name);
-            name != LEFT_OVER && !session
-        })
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
+    let mut unknown = Vec::new();
+    for entry in entries {
+        let read = entry.and_then(|entry| Ok((entry.file_type()?, entry)));
+        let (kind, entry) = read.inspect_err(|error| unreadable(state, error))?;
+        let name = entry.file_name();
+        let session = kind.is_dir() && known.iter().any(|known| *known == name);
+        if name != LEFT_OVER && !session {
+            unknown.push(name.to_string_lossy().into_owned());
+        }
+    }
     if !unknown.is_empty() {
         tracing::warn!(
             state = %state.display(),
@@ -769,7 +824,7 @@ fn unknown_sessions(state: &std::path::Path, known: &[&str]) -> Vec<String> {
              give it those --harness flags again, or stop and remove those folders by hand"
         );
     }
-    unknown
+    Ok(unknown)
 }
 
 /// Keeps a clone's `state` and `copy`, `why` they cannot go: a daemon may
@@ -835,26 +890,56 @@ impl Inner {
             return;
         };
         let states = clones.join(".state");
-        let Ok(entries) = std::fs::read_dir(&states).map(Iterator::flatten) else {
-            return;
+        let entries = match std::fs::read_dir(&states) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                unreadable(&states, &error);
+                return;
+            }
         };
-        if !real_dir(&states) {
-            tracing::warn!(states = %states.display(), "a link is not followed to clones left over");
-            return;
+        match probe(&states) {
+            Ok(Some(found)) if found.is_dir() => {}
+            Ok(_) => {
+                tracing::warn!(states = %states.display(), "a link is not followed to clones left over");
+                return;
+            }
+            Err(_) => return,
         }
         for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    unreadable(&states, &error);
+                    continue;
+                }
+            };
             let name = entry.file_name();
             let Some((mind, copy)) = name.to_str().and_then(parse_clone_id) else {
                 continue;
             };
             let state = states.join(&name);
-            let copy = clones.join(mind.as_str()).join(copy);
-            if !std::fs::symlink_metadata(state.join(LEFT_OVER))
-                .is_ok_and(|marker| marker.is_file())
-            {
-                continue;
+            let folder = clones.join(mind.as_str());
+            let copy = folder.join(copy);
+            // Each is looked at as it is, and an error keeps the clone.
+            match probe(&state.join(LEFT_OVER)) {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => continue,
             }
-            if !real_dir(&state) || linked(&clones.join(mind.as_str())) || linked(&copy) {
+            let (Ok(state_is), Ok(folder_is), Ok(copy_is)) =
+                (probe(&state), probe(&folder), probe(&copy))
+            else {
+                continue;
+            };
+            let linked = |found: &Option<std::fs::Metadata>| {
+                found
+                    .as_ref()
+                    .is_some_and(|found| found.file_type().is_symlink())
+            };
+            if !state_is.is_some_and(|found| found.is_dir())
+                || linked(&folder_is)
+                || linked(&copy_is)
+            {
                 tracing::warn!(
                     state = %state.display(),
                     copy = %copy.display(),
@@ -1007,6 +1092,26 @@ mod tests {
         }
     }
 
+    /// Makes `path` an executable holding `contents`, written by another
+    /// process: one this process wrote could still be open for writing in a
+    /// child another test forked meanwhile, and could not run ("Text file
+    /// busy").
+    fn executable(path: &std::path::Path, contents: &str) {
+        let source = path.with_extension("source");
+        std::fs::write(&source, contents).unwrap();
+        let installed = std::process::Command::new("install")
+            .args(["-m", "755"])
+            .arg(&source)
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(
+            installed.success(),
+            "{} could not be installed",
+            path.display()
+        );
+    }
+
     /// A hand in a fresh directory with the harness `a`, whose schema
     /// says `sessions`, and `flags` besides.
     fn with_harness(sessions: &str, flags: &[(&str, &str)]) -> (tempfile::TempDir, Does) {
@@ -1028,12 +1133,7 @@ esac
 exit 0
 "#
         );
-        std::fs::write(&program, fake).unwrap();
-        std::fs::set_permissions(
-            &program,
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .unwrap();
+        executable(&program, &fake);
         let work = root.path().join("work");
         std::fs::create_dir(&work).unwrap();
         let mut does = Does::new(&work, None, &["clone"]);
@@ -1360,7 +1460,7 @@ exit 0
         hands(does.clone()).inner.retry_leftovers();
         assert!(copy.exists() && state.join("b").exists() && state.join(LEFT_OVER).exists());
         assert!(stops(&root).iter().all(|stop| !stop.contains("/b ")));
-        assert_eq!(unknown_sessions(&state, &["a"]), ["b"]);
+        assert_eq!(unknown_sessions(&state, &["a"]).unwrap(), ["b"]);
         // Given again, it is stopped, and both go.
         let mut again = does;
         let program = root.path().join("harness");
@@ -1425,6 +1525,96 @@ exit 0
         }
         assert!(remove_clone(Some(&state), &copy));
         assert!(!copy.exists() && !state.exists());
+    }
+
+    /// What `work` logs, as text.
+    fn logged<T>(work: impl FnOnce() -> T) -> (T, String) {
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let done = tracing::subscriber::with_default(subscriber, work);
+        let text = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+        (done, text)
+    }
+
+    #[tokio::test]
+    async fn a_clone_whose_marker_cannot_be_looked_for_is_neither_started_nor_removed() {
+        if as_root() {
+            eprintln!("SKIPPED: as root, which reads what modes forbid");
+            return;
+        }
+        let (root, does) = with_harness("independent", &[]);
+        let clones = does.clones().unwrap();
+        let (copy, state) = left_over(&clones);
+        let hands = hands(does);
+        {
+            let _unreadable = Mode::set(&state, 0o000);
+            let ((), log) = logged(|| hands.start(name("m"), name("a1")).unwrap());
+            // The hand alone: the clone is not started, nor stopped, nor
+            // removed, and why is logged.
+            assert_eq!(hands.inner.running().hands.len(), 1);
+            assert!(copy.join("..").exists() && copy.exists());
+            assert!(std::fs::symlink_metadata(&state).is_ok());
+            assert!(stops(&root).is_empty(), "{:?}", stops(&root));
+            let marker = state.join(LEFT_OVER);
+            assert!(log.contains(&marker.display().to_string()), "{log}");
+            assert!(log.contains("PermissionDenied"), "{log}");
+        }
+        assert!(state.join(LEFT_OVER).exists() && state.join("a").exists());
+        hands.stop();
+        hands.ended().await.unwrap_or_default();
+    }
+
+    #[test]
+    fn a_state_that_cannot_be_read_is_not_taken_for_one_with_no_sessions() {
+        if as_root() {
+            eprintln!("SKIPPED: as root, which reads what modes forbid");
+            return;
+        }
+        let (root, does) = with_harness("independent", &[]);
+        let clones = does.clones().unwrap();
+        let (copy, state) = left_over(&clones);
+        {
+            let _unreadable = Mode::set(&state, 0o000);
+            let (unknown, log) = logged(|| unknown_sessions(&state, &["a"]));
+            assert_eq!(
+                unknown.unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert!(log.contains(&state.display().to_string()), "{log}");
+            assert!(log.contains("PermissionDenied"), "{log}");
+            let (ended, _) = logged(|| does.stop_left(&state, &copy));
+            assert!(
+                !ended,
+                "an unreadable state's sessions were taken to have ended"
+            );
+            let ((), log) = logged(|| hands(does.clone()).inner.retry_leftovers());
+            assert!(log.contains("PermissionDenied"), "{log}");
+            assert!(copy.exists());
+        }
+        assert!(state.join(LEFT_OVER).exists() && state.join("a").exists());
+        assert!(stops(&root).is_empty(), "{:?}", stops(&root));
+        // Only a state that is not there has no sessions.
+        let gone = clones.join(".state/m.a~a1.89abcdef");
+        assert_eq!(
+            unknown_sessions(&gone, &["a"]).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(does.stop_left(&gone, &copy));
     }
 
     fn name(name: &str) -> Name {

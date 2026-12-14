@@ -207,12 +207,15 @@ pub fn copies(clones: &Path, root: &str) -> std::io::Result<Vec<Copied>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(found),
         Err(error) => return Err(error),
     };
-    for entry in minds.flatten() {
+    for entry in minds {
+        let Some((entry, kind)) = looked_at(clones, entry) else {
+            continue;
+        };
         let named = entry.file_name();
         let Some(mind) = named.to_str().and_then(|name| Name::new(name).ok()) else {
             continue;
         };
-        if mind.root() != root || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        if mind.root() != root || !kind.is_dir() {
             continue;
         }
         let copies = match std::fs::read_dir(entry.path()) {
@@ -222,12 +225,15 @@ pub fn copies(clones: &Path, root: &str) -> std::io::Result<Vec<Copied>> {
                 continue;
             }
         };
-        for copy in copies.flatten() {
+        for copy in copies {
+            let Some((copy, kind)) = looked_at(&entry.path(), copy) else {
+                continue;
+            };
             let (dir, name) = (copy.path(), copy.file_name());
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if !copy.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if !kind.is_dir() {
                 continue;
             }
             match name.strip_suffix(PART).map(copy_of) {
@@ -252,6 +258,24 @@ pub fn copies(clones: &Path, root: &str) -> std::io::Result<Vec<Copied>> {
     }
     found.sort_by(|a, b| a.dir.cmp(&b.dir));
     Ok(found)
+}
+
+/// An entry of the folder `in_dir` and what it is, a link not followed:
+/// none if either cannot be read, logged, so what it is is passed over,
+/// never taken for something else.
+fn looked_at(
+    in_dir: &Path,
+    entry: std::io::Result<std::fs::DirEntry>,
+) -> Option<(std::fs::DirEntry, std::fs::FileType)> {
+    let looked = entry.and_then(|entry| Ok((entry.file_type()?, entry)));
+    match looked {
+        Ok((kind, entry)) => Some((entry, kind)),
+        Err(error) => {
+            let dir = in_dir.display();
+            tracing::warn!(%dir, kind = ?error.kind(), %error, "an entry cannot be read, and is passed over");
+            None
+        }
+    }
 }
 
 /// The hand a copy named `name`, `<hand>.<code>`, is for: none if `name`
@@ -432,7 +456,21 @@ impl Undo {
         // Off the runtime's threads: a large copy takes a while to remove.
         let _ = tokio::task::spawn_blocking(move || {
             for dir in dirs.iter().filter(|dir| !kept.contains(dir)) {
-                let _ = remove_tree(dir);
+                if let Err(error) = remove_tree(dir) {
+                    // Marked cut short, it is never started, and the next
+                    // start removes it.
+                    let mut part = dir.clone().into_os_string();
+                    part.push(PART);
+                    let marked = std::fs::rename(dir, &part);
+                    let dir = dir.display();
+                    tracing::warn!(
+                        %dir,
+                        kind = ?error.kind(),
+                        %error,
+                        marked_cut_short = marked.is_ok(),
+                        "a copy undone cannot be removed"
+                    );
+                }
             }
         })
         .await;

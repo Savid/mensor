@@ -690,7 +690,6 @@ impl Drop for Inner {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
 
     use super::*;
 
@@ -788,12 +787,31 @@ exit 1
         session: PathBuf,
     }
 
+    /// Makes `path` an executable holding `contents`, written by another
+    /// process: one this process wrote could still be open for writing in a
+    /// child another test forked meanwhile, and could not run ("Text file
+    /// busy").
+    fn executable(path: &std::path::Path, contents: &str) {
+        let source = path.with_extension("source");
+        std::fs::write(&source, contents).unwrap();
+        let installed = std::process::Command::new("install")
+            .args(["-m", "755"])
+            .arg(&source)
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(
+            installed.success(),
+            "{} could not be installed",
+            path.display()
+        );
+    }
+
     impl Fake {
         fn new(schema: &Value) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let program = dir.path().join("fake-harness");
-            std::fs::write(&program, FAKE).unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            executable(&program, FAKE);
             std::fs::write(dir.path().join("schema.json"), schema.to_string()).unwrap();
             let workspace = dir.path().join("work");
             let session = dir.path().join("state").join("phone");

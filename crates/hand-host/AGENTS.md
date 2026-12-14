@@ -57,6 +57,13 @@ the machine.
     the state and copy from that folder and the ID, refuses any reached
     through a link, runs `stop` on them, and removes them once every
     session's stop exits 0. No absolute path is ever recorded.
+  - Only `NotFound` means absent. A marker, state, session folder, copy
+    or folder entry that cannot be read for any other reason keeps the
+    clone as it is, neither started nor removed, and is logged with its
+    path and error kind. `Path::exists`, `is_dir` and `is_file`, and
+    `.ok()` or `flatten()` over filesystem results, are not used for
+    these decisions. A copy undone that cannot be removed is renamed
+    `.part`, so it is never started and the next start removes it.
 - A clone undone part-way is undone in order, on a task of its own that
   the call waits for, so cancelling the call cannot cut it short: each
   hand it started is stopped and awaited, its sessions with it, and only

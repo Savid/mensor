@@ -3466,12 +3466,7 @@ async fn a_harness_the_hand_offers_runs_under_its_policy_and_stops_with_it() {
 /// The fake harness, executable, in `root`.
 fn fake_harness(root: &std::path::Path) -> std::path::PathBuf {
     let program = root.join("fake-harness");
-    std::fs::write(&program, FAKE_HARNESS).unwrap();
-    std::fs::set_permissions(
-        &program,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .unwrap();
+    executable(&program, FAKE_HARNESS);
     program
 }
 
@@ -3744,12 +3739,7 @@ async fn a_clone_started_again_and_let_go_at_once_stops_its_session_before_its_c
     }
     let root = tempfile::tempdir().unwrap();
     let program = root.path().join("harness");
-    std::fs::write(&program, STUBBORN_HARNESS).unwrap();
-    std::fs::set_permissions(
-        &program,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .unwrap();
+    executable(&program, STUBBORN_HARNESS);
     let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
     std::fs::create_dir(&dir).unwrap();
     let harness = format!("a={}", program.display());
@@ -3852,12 +3842,7 @@ async fn a_clone_whose_harness_is_no_longer_given_is_kept_when_let_go() {
     }
     let root = tempfile::tempdir().unwrap();
     let program = root.path().join("harness");
-    std::fs::write(&program, STUBBORN_HARNESS).unwrap();
-    std::fs::set_permissions(
-        &program,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .unwrap();
+    executable(&program, STUBBORN_HARNESS);
     let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
     std::fs::create_dir(&dir).unwrap();
     let harness = format!("a={}", program.display());
@@ -4021,4 +4006,112 @@ impl Drop for ReadOnly {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
     }
+}
+
+#[tokio::test]
+async fn a_clone_let_go_whose_state_cannot_be_read_is_kept_and_says_why() {
+    if common::skipped_as_root("a_clone_let_go_whose_state_cannot_be_read_is_kept_and_says_why") {
+        return;
+    }
+    let server = guarded().await;
+    for _ in 0..3 {
+        server.model.then_with(cloning_and_tapping);
+    }
+    let root = tempfile::tempdir().unwrap();
+    let program = root.path().join("harness");
+    executable(&program, STUBBORN_HARNESS);
+    let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
+    std::fs::create_dir(&dir).unwrap();
+    let harness = format!("a={}", program.display());
+    let log = root.path().join("log");
+    let start = || {
+        common::spawn_logging(
+            env!("CARGO_BIN_EXE_mensor-hand"),
+            &[
+                "--url",
+                &server.attach(),
+                "--mind",
+                "m",
+                "--hand",
+                "a1",
+                "--dir",
+                dir.to_str().unwrap(),
+                "--clones",
+                clones.to_str().unwrap(),
+                "--harness",
+                &harness,
+            ],
+            &[("MENSOR_TOKEN", "fake-host-token")],
+            std::fs::File::create(&log).unwrap(),
+        )
+    };
+
+    let mut hand = start();
+    server.settled_with("m", &["a1"]).await;
+    server.prompt("m", "clone yourself, and tap there").await;
+    eventually("the clone tapped", || async {
+        said(&server.history("m")) == ["Tapped in the clone."]
+    })
+    .await;
+    let copy = only_in(&clones.join("m"));
+    let state = clones
+        .join(".state")
+        .join(format!("m~{}", copy.file_name().unwrap().to_str().unwrap()));
+    assert!(state.join("a").is_dir());
+
+    // Its state unreadable, the clone let go is kept, and the log says why.
+    {
+        let _unreadable = Unreadable::set(&state);
+        server.host.release(&name("m"), name("a1-2")).await.unwrap();
+        server.settled_with("m", &["a1"]).await;
+        eventually("the hand says why it keeps the clone", || async {
+            let log = std::fs::read_to_string(&log).unwrap_or_default();
+            log.contains(&state.display().to_string()) && log.contains("PermissionDenied")
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(copy.exists());
+        assert!(std::fs::symlink_metadata(&state).is_ok());
+    }
+    assert!(state.join("a").is_dir() && copy.exists() && state.join(".left-over").exists());
+    assert!(hand.terminate().success());
+}
+
+/// A folder made unreadable, mode 0, and its owner's again as it is
+/// dropped.
+struct Unreadable(std::path::PathBuf);
+
+impl Unreadable {
+    fn set(dir: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        Self(dir.to_owned())
+    }
+}
+
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// Makes `path` an executable holding `contents`, written by another
+/// process: one this process wrote could still be open for writing in a
+/// child another test forked meanwhile, and could not run ("Text file
+/// busy").
+fn executable(path: &std::path::Path, contents: &str) {
+    let source = path.with_extension("source");
+    std::fs::write(&source, contents).unwrap();
+    let installed = std::process::Command::new("install")
+        .args(["-m", "755"])
+        .arg(&source)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(
+        installed.success(),
+        "{} could not be installed",
+        path.display()
+    );
 }
