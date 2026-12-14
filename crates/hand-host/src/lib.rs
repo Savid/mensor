@@ -11,6 +11,8 @@
 //! reads and writes files, and [`capabilities::Cloning`] copies the hand's
 //! directory and starts a hand on each copy, for the mind's `fork` and
 //! `clone_hand`.
+//! On Android, [`capabilities::screen::Screen`] sees and works the phone's
+//! screen.
 
 pub mod capabilities;
 mod driver;

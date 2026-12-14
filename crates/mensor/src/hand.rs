@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use clap::Args;
 use mensor_hand::{Capabilities, Core, Limits};
+use mensor_hand_host::capabilities::screen::{self, Android, Guard, Screen};
 use mensor_hand_host::capabilities::{
     Cloning, Commands, Disk, Files, Spawn, Started, copies, remove_tree,
 };
@@ -43,10 +44,19 @@ pub struct Does {
     /// process, and starting it again starts one on each copy.
     #[arg(long)]
     clones: Option<PathBuf>,
-    /// What the hand can do: `commands`, `files` and `clone`.
+    /// What the hand can do: `commands`, `files` and `clone`, and on
+    /// Android `screen`.
     #[arg(long, value_delimiter = ',', default_value = "commands,files,clone")]
     capabilities: Vec<String>,
+    /// The apps `screen` will not read or work: while one is on the screen,
+    /// it answers with only its name, and lets only back and home through.
+    /// An empty list denies none.
+    #[arg(long, value_delimiter = ',', default_value = SCREEN_DENY)]
+    screen_deny: Vec<String>,
 }
+
+/// [`screen::DEFAULT_DENY`], as the flag's default.
+const SCREEN_DENY: &str = "org.telegram.messenger,com.discord,org.thoughtcrime.securesms";
 
 impl Does {
     /// A hand that works in `dir`, can do `capabilities`, and makes its
@@ -56,6 +66,10 @@ impl Does {
             dir: dir.into(),
             clones,
             capabilities: capabilities.iter().map(|&name| name.to_owned()).collect(),
+            screen_deny: screen::DEFAULT_DENY
+                .iter()
+                .map(|&name| name.to_owned())
+                .collect(),
         }
     }
 
@@ -92,6 +106,12 @@ impl Does {
                 "commands" => capabilities.with(Commands::new(&dir).hide(CREDENTIALS)),
                 "files" => capabilities.with(Files::new(Disk::new(&dir))),
                 "clone" => capabilities.with(Cloning::new(&dir, self.clones()?, Arc::clone(spawn))),
+                "screen" => {
+                    let phone = Android::here().ok_or(
+                        "the screen capability needs Android: there is no /system/bin/screencap",
+                    )?;
+                    capabilities.with(Screen::new(Guard::new(phone, &self.screen_deny)))
+                }
                 other => return Err(format!("this hand has no capability named {other}")),
             };
         }
@@ -105,6 +125,7 @@ impl Does {
             dir,
             clones: Some(self.clones()?),
             capabilities: self.capabilities.clone(),
+            screen_deny: self.screen_deny.clone(),
         })
     }
 }
@@ -295,5 +316,42 @@ struct Spawned(Handle);
 impl Started for Spawned {
     fn stop(self: Box<Self>) {
         self.0.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_screen_flag_denies_what_the_capability_does_by_default() {
+        assert_eq!(
+            SCREEN_DENY.split(',').collect::<Vec<_>>(),
+            screen::DEFAULT_DENY
+        );
+    }
+
+    struct Never;
+    impl Spawn for Never {
+        fn spawn(
+            &self,
+            _: Name,
+            _: Name,
+            _: PathBuf,
+        ) -> BoxFuture<'_, Result<Box<dyn Started>, String>> {
+            Box::pin(async { Err("no".to_owned()) })
+        }
+    }
+
+    #[test]
+    fn screen_is_refused_where_there_is_no_android() {
+        let dir = tempfile::tempdir().unwrap();
+        let does = Does::new(dir.path(), None, &["screen"]);
+        let spawn: Arc<dyn Spawn> = Arc::new(Never);
+        if std::path::Path::new("/system/bin/screencap").exists() {
+            return;
+        }
+        let error = does.capabilities(&spawn).unwrap_err();
+        assert!(error.contains("needs Android"), "{error}");
     }
 }

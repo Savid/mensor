@@ -4,6 +4,7 @@ mod capture;
 mod clone;
 mod commands;
 mod files;
+pub mod screen;
 
 pub use clone::{Cloning, Copied, Spawn, Started, copies, remove_tree};
 pub use commands::Commands;

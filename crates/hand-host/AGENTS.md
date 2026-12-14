@@ -11,3 +11,8 @@ the machine.
   every group it started when its last copy is dropped, which is when its
   hand ends. What a command leaves running outlives its call, never its
   hand.
+- `screen` (`src/capabilities/screen/`) is three layers: a `Device` reads
+  and works a screen (`Android`, through `/system/bin`, behind a `Run` that
+  tests fake), a `Guard` around a `Device` is the deny list, and `Screen`
+  is what the model is offered. A policy belongs in the `Guard`, never in
+  an operation. Every action answers with the view it led to.
