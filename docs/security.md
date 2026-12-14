@@ -25,6 +25,13 @@ die with it. Still open:
 
 ## Harnesses
 
+Who does what is fixed. mensor discovers a harness's commands, supplies
+its configuration, sends requests and asks its sessions to stop.
+harness-kit owns the daemon: it creates it, knows its identity, holds its
+lock, ends it and cleans up after it, and kills only a daemon whose
+identity it can check. Each harness owns its environment, and enforces
+its policy in it. mensor never looks for a daemon or signals one.
+
 A harness runs as the hand's user, in the hand's directory, with a cleared
 environment: `PATH`, `HOME`, the locale, a few more and Android's own, and
 only what `--harness-env` names besides. The hand's token and model keys
@@ -42,11 +49,20 @@ enforces its policy itself, so a policy is only as strong as that harness:
 give a hand that holds a harness for confinement no `commands` or
 `files`, which reach past it. Its session directory, `sock` included, is
 the hand's user's, and whoever reaches `sock` drives the harness, within
-its policy.
+its policy. By default it is outside the hand's directory, in
+`<clones>/.state/<ID>/NAME`, where `.state` and each hand's `<ID>` are mode
+0700, so neither a command in the directory nor a clone's copy of it
+reaches the session's socket, lock or log.
+
+A hand starts a harness's session only once it has started itself, and
+ends only the sessions it started: a hand that fails to start, pointed at
+a session another left, leaves it be. As a hand ends, its sessions are
+stopped before its folders are removed.
 
 A harness whose sessions are shared, such as one that drives a phone's
 screen, gives every session the same thing to act on. A hand with one
-refuses to be cloned, so two minds do not drive it at once, unless
+does not offer `clone`, so its mind is offered neither `fork` nor
+`clone_hand` for it and two minds do not drive it at once, unless
 `--harness-share` says they may.
 
 ## Tokens

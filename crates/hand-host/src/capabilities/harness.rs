@@ -3,8 +3,6 @@
 //! operations, and each call runs its client once.
 
 use std::ffi::OsString;
-use std::fs::File;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -13,8 +11,6 @@ use std::time::Duration;
 
 use mensor_hand::{CallFuture, Capability};
 use mensor_protocol::{CapabilityDecl, Media, OperationDecl, Reply};
-use nix::sys::signal::{Signal, killpg};
-use nix::unistd::Pid;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -23,11 +19,13 @@ use tokio::time::timeout;
 /// How long a harness may take to print its schema and exit.
 const SCHEMA_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long `stop` may take to reach the daemon and exit.
-const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long harness-kit's `stop` is given to end the daemon, as its
+/// `--timeout`, in milliseconds.
+const STOP_TIMEOUT_MS: u64 = 5000;
 
-/// How long a daemon told to stop, or killed, may take to let its lock go.
-const EXIT_GRACE: Duration = Duration::from_secs(2);
+/// How long `stop` may run before it is killed: its timeout, and room to
+/// start and answer.
+const STOP_DEADLINE: Duration = Duration::from_secs(8);
 
 /// The most bytes read of a harness's schema.
 const MAX_SCHEMA: usize = 4 * 1024 * 1024;
@@ -108,6 +106,8 @@ pub struct Launch {
     env: Vec<(OsString, OsString)>,
     /// How long `schema` may take.
     schema_timeout: Duration,
+    /// How long `stop` may take.
+    stop_deadline: Duration,
 }
 
 impl Launch {
@@ -133,6 +133,7 @@ impl Launch {
             workspace: workspace.to_owned(),
             policy: None,
             schema_timeout: SCHEMA_TIMEOUT,
+            stop_deadline: STOP_DEADLINE,
             env: env
                 .into_iter()
                 .filter(|(name, _)| passes(name, passed))
@@ -153,6 +154,16 @@ impl Launch {
             Some(_) => return Err("the policy is not a JSON object".into()),
         };
         Ok(self)
+    }
+
+    /// The program, asked to end its session: `stop --timeout MS`.
+    fn stop_command(&self) -> std::process::Command {
+        let mut command = self.std_command();
+        command
+            .arg("stop")
+            .arg("--timeout")
+            .arg(STOP_TIMEOUT_MS.to_string());
+        command
     }
 
     /// The program, ready for its command, killed if its handle is
@@ -255,9 +266,13 @@ impl Launch {
 /// the model sends is passed on as it is, but for `cmd` and `policy`,
 /// which are the contract's.
 ///
-/// [`Harness::stop`] ends the session and waits until its daemon has
-/// gone. Whoever runs the hand calls it as the hand ends, before its
-/// directory is removed; dropping the last copy unstopped only asks.
+/// A harness built is not yet its session's owner: a hand that fails to
+/// start must leave alone a session it never ran. Whoever runs the hand
+/// [claims](Harness::claim) it once the hand has started, and then
+/// [stops](Harness::stop) it as the hand ends, before the hand's folders
+/// are removed. Dropping the last copy of a claimed harness that was not
+/// stopped asks its session to end, and does not wait. mensor asks;
+/// harness-kit ends the daemon and makes sure of it.
 #[derive(Clone, Debug)]
 pub struct Harness {
     inner: Arc<Inner>,
@@ -273,6 +288,8 @@ struct Inner {
     operations: Vec<OperationDecl>,
     /// Whether two of its sessions act on the same thing.
     shared: bool,
+    /// Whether the hand owns its session, having started.
+    claimed: AtomicBool,
     /// Whether its session was stopped.
     stopped: AtomicBool,
 }
@@ -347,6 +364,7 @@ impl Harness {
                 launch,
                 operations,
                 shared,
+                claimed: AtomicBool::new(false),
                 stopped: AtomicBool::new(false),
             }),
             timeout: Duration::from_mins(11),
@@ -367,43 +385,43 @@ impl Harness {
         self.inner.shared
     }
 
-    /// Ends the session, once, and waits until its daemon has gone.
-    ///
-    /// It runs `PROGRAM stop` for at most five seconds, then waits for the
-    /// daemon to let go of its lock. A daemon that still holds it two
-    /// seconds on, such as one busy with an action whose call was
-    /// cancelled, is killed with its process group. It returns within
-    /// about ten seconds, whatever the harness does.
+    /// Makes the hand its session's owner: [`Harness::stop`] and the last
+    /// drop end the session from now on, and before it they leave it be.
+    pub fn claim(&self) {
+        self.inner.claimed.store(true, Ordering::SeqCst);
+    }
+
+    /// Ends the session the hand owns, once, and waits for it: harness-kit's
+    /// `stop --timeout 5000` ends the daemon, and says with its exit
+    /// whether none remains. It is killed past eight seconds. A failure is
+    /// logged, never retried: the kit knows its daemon, the hand does not.
     pub async fn stop(&self) {
-        if self.inner.stopped.swap(true, Ordering::SeqCst) {
+        let inner = &self.inner;
+        if !inner.claimed.load(Ordering::SeqCst) || inner.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
-        let name = &self.inner.name;
-        let mut command = self.inner.launch.command();
-        command.arg("stop");
-        match command.spawn() {
-            // Dropping the child on the deadline kills it.
-            Ok(mut child) => {
-                if timeout(STOP_TIMEOUT, child.wait()).await.is_err() {
-                    tracing::warn!(harness = %name, "the harness did not stop its session in time");
-                }
-            }
+        let name = &inner.name;
+        let mut command = Command::from(inner.launch.stop_command());
+        command.kill_on_drop(true);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
             Err(error) => {
                 tracing::warn!(harness = %name, %error, "the harness's session could not be stopped");
+                return;
             }
-        }
-        let lock = self.inner.launch.session.join("sock.lock");
-        if released(&lock, EXIT_GRACE).await {
-            return;
-        }
-        let Some(daemon) = holder(&lock) else {
-            tracing::warn!(harness = %name, "the harness's daemon did not exit and was not found");
-            return;
         };
-        tracing::warn!(harness = %name, %daemon, "the harness's daemon did not exit, and is killed");
-        let _ = killpg(Pid::from_raw(daemon), Signal::SIGKILL);
-        if !released(&lock, EXIT_GRACE).await {
-            tracing::warn!(harness = %name, %daemon, "the harness's daemon still holds its session");
+        // Dropping the child on the deadline kills it.
+        match timeout(inner.launch.stop_deadline, child.wait()).await {
+            Ok(Ok(status)) if status.success() => {}
+            Ok(Ok(status)) => {
+                tracing::warn!(harness = %name, %status, "the harness could not make sure its session ended");
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(harness = %name, %error, "the harness's stop could not be waited on");
+            }
+            Err(_) => {
+                tracing::warn!(harness = %name, "the harness did not stop its session in time");
+            }
         }
     }
 
@@ -473,48 +491,6 @@ fn request(operation: &str, input: Value) -> Result<String, String> {
     request.remove("policy");
     request.insert("cmd".into(), Value::String(operation.to_owned()));
     Ok(Value::Object(request).to_string())
-}
-
-/// Waits up to `within` for nobody to hold the lock at `path`, which a
-/// daemon holds while it serves. True once nobody does, or there is none.
-///
-/// The wait blocks a thread of its own on the lock, so it is woken when
-/// the daemon exits; a thread left waiting past `within` ends when the
-/// daemon does.
-async fn released(path: &Path, within: Duration) -> bool {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
-    };
-    let (sent, got) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let _ = sent.send(file.lock().is_ok());
-    });
-    matches!(timeout(within, got).await, Ok(Ok(true)))
-}
-
-/// The process that holds the lock at `path`, as `/proc/locks` lists it.
-fn holder(path: &Path) -> Option<i32> {
-    let metadata = std::fs::metadata(path).ok()?;
-    let dev = metadata.dev();
-    let (major, minor) = (
-        ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff),
-        (dev & 0xff) | ((dev >> 12) & !0xff),
-    );
-    let locks = std::fs::read_to_string("/proc/locks").ok()?;
-    locks.lines().find_map(|line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        // `N: FLOCK ADVISORY WRITE PID MAJ:MIN:INODE START END`; a waiter's
-        // line has `->` after `N:`.
-        let [_, "FLOCK", _, _, pid, file, ..] = fields.as_slice() else {
-            return None;
-        };
-        let mut parts = file.split(':');
-        let held = u64::from_str_radix(parts.next()?, 16).ok() == Some(major)
-            && u64::from_str_radix(parts.next()?, 16).ok() == Some(minor)
-            && parts.next()?.parse::<u64>().ok() == Some(metadata.ino());
-        held.then(|| pid.parse().ok()).flatten()
-    })
 }
 
 /// The result a reply gives, after the code its client exited with.
@@ -648,15 +624,20 @@ impl Capability for Harness {
     }
 }
 
+/// Stops each session the hand owns, at once, and waits for them all.
+pub async fn stop_all(harnesses: &[Harness]) {
+    futures_util::future::join_all(harnesses.iter().map(Harness::stop)).await;
+}
+
 impl Drop for Inner {
-    /// Asks a session nobody stopped to end, without waiting: the client
-    /// carries on if this process exits first.
+    /// Asks a session the hand owns and did not stop to end, without
+    /// waiting: the client carries on if this process exits first. A
+    /// session the hand never owned is left be.
     fn drop(&mut self) {
-        if *self.stopped.get_mut() {
+        if !*self.claimed.get_mut() || *self.stopped.get_mut() {
             return;
         }
-        let mut stop = self.launch.std_command();
-        stop.arg("stop");
+        let mut stop = self.launch.stop_command();
         match stop.spawn() {
             Ok(mut child) => {
                 std::thread::spawn(move || child.wait());
@@ -678,20 +659,25 @@ mod tests {
     /// beside it, and `request` by printing back what it was given. Each
     /// time it runs it records, in `calls` beside it, the directory it ran
     /// in, the `SECRET` it was given and its command line. `hold` starts a
-    /// stand-in daemon that holds the session's lock; `stop` ends it unless
-    /// `stubborn` is beside it.
+    /// stand-in daemon that holds the session's lock; `stop` ends it, and
+    /// says so, unless `stubborn` is beside it, and never answers if `hang`
+    /// is.
     const FAKE: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 printf '%s|%s|%s\n' "$PWD" "${SECRET-}" "$*" >> "$here/calls"
 dir=$2
+case "$*" in
+  *" stop --timeout 5000")
+    [ -e "$here/hang" ] && exec sleep 30
+    [ -e "$here/stubborn" ] && exit 1
+    [ -e "$dir/pid" ] && kill -- "-$(cat "$dir/pid")"
+    exit 0 ;;
+esac
 for last; do :; done
 case "$last" in
   schema)
     cat "$here/schema.json"
     [ -e "$here/linger" ] && exec sleep 30
-    exit 0 ;;
-  stop)
-    [ -e "$here/stubborn" ] || { [ -e "$dir/pid" ] && kill -- "-$(cat "$dir/pid")"; }
     exit 0 ;;
   *'"cmd":"hold"'*)
     setsid sh -c 'echo $$ > "$1/pid"; exec flock "$1/sock.lock" sleep 300' _ "$dir" </dev/null >/dev/null 2>&1 &
@@ -756,8 +742,9 @@ exit 1
             std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
             std::fs::write(dir.path().join("schema.json"), schema.to_string()).unwrap();
             let workspace = dir.path().join("work");
-            let session = workspace.join(".harness").join("phone");
+            let session = dir.path().join("state").join("phone");
             std::fs::create_dir_all(&session).unwrap();
+            std::fs::create_dir(&workspace).unwrap();
             Self {
                 dir,
                 program,
@@ -921,6 +908,7 @@ exit 1
         assert!(media.is_empty());
         let (_, media) = output(harness.call("look", json!(null)).await);
         assert_eq!(media.len(), 1, "PNG, passed by name, reached the harness");
+        harness.claim();
         harness.stop().await;
 
         let calls = fake.calls();
@@ -936,7 +924,7 @@ exit 1
             "{}",
             lines[1]
         );
-        assert_eq!(lines.last().unwrap(), &format!("{head}stop"));
+        assert_eq!(lines.last().unwrap(), &format!("{head}stop --timeout 5000"));
         for (pwd, secret, line) in &calls {
             assert_eq!(Path::new(pwd), fake.workspace, "{line}");
             assert_eq!(secret, "", "{line} saw the credential");
@@ -985,13 +973,22 @@ exit 1
 
     /// Whether a process holds the session's lock.
     fn held(session: &Path) -> bool {
-        let file = File::open(session.join("sock.lock")).unwrap();
+        let Ok(file) = std::fs::File::open(session.join("sock.lock")) else {
+            return false;
+        };
         let free = file.try_lock().is_ok();
         !free
     }
 
+    fn stops(fake: &Fake) -> usize {
+        fake.calls()
+            .iter()
+            .filter(|(_, _, line)| line.ends_with(" stop --timeout 5000"))
+            .count()
+    }
+
     #[tokio::test]
-    async fn stop_waits_for_the_daemon_to_go() {
+    async fn stop_asks_the_kit_once_and_only_for_a_claimed_session() {
         if !has("flock") || !has("setsid") {
             return;
         }
@@ -999,36 +996,38 @@ exit 1
         let harness = fake.load(None).unwrap();
         output(harness.call("hold", json!({})).await);
         assert!(held(&fake.session));
-        assert!(holder(&fake.session.join("sock.lock")).is_some());
+        // Not the hand's yet: neither stop nor the drop touch it.
+        harness.stop().await;
+        drop(harness.clone());
+        assert_eq!(stops(&fake), 0);
+        assert!(held(&fake.session));
+        harness.claim();
         harness.stop().await;
         assert!(!held(&fake.session));
         // Once only: neither another stop nor the drop runs it again.
         harness.stop().await;
         drop(harness);
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let stops = fake
-            .calls()
-            .iter()
-            .filter(|(_, _, line)| line.ends_with(" stop"))
-            .count();
-        assert_eq!(stops, 1);
+        assert_eq!(stops(&fake), 1);
     }
 
     #[tokio::test]
-    async fn stop_kills_a_daemon_that_stays() {
-        if !has("flock") || !has("setsid") {
-            return;
-        }
+    async fn a_stop_that_fails_or_hangs_is_bounded() {
         let fake = Fake::new(&schema(false, None));
         std::fs::write(fake.dir.path().join("stubborn"), "").unwrap();
         let harness = fake.load(None).unwrap();
-        output(harness.call("hold", json!({})).await);
+        harness.claim();
+        harness.stop().await;
+        assert_eq!(stops(&fake), 1);
+
+        std::fs::write(fake.dir.path().join("hang"), "").unwrap();
+        let mut launch = fake.launch();
+        launch.stop_deadline = Duration::from_millis(300);
+        let harness = Harness::load("phone", launch).unwrap();
+        harness.claim();
         let started = std::time::Instant::now();
         harness.stop().await;
-        assert!(!held(&fake.session), "the daemon outlived stop");
-        assert!(started.elapsed() < Duration::from_secs(8));
-        // Its workspace can go now: nothing serves from it.
-        remove_dir_all(&fake.workspace);
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     fn remove_dir_all(path: &Path) {
@@ -1036,32 +1035,19 @@ exit 1
     }
 
     #[test]
-    fn finds_who_holds_a_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sock.lock");
-        let file = File::create(&path).unwrap();
-        assert_eq!(holder(&path), None);
-        file.lock().unwrap();
-        assert_eq!(
-            holder(&path),
-            Some(i32::try_from(std::process::id()).unwrap())
-        );
-    }
-
-    #[test]
-    fn dropping_an_unstopped_harness_asks_its_session_to_end() {
+    fn dropping_a_claimed_unstopped_harness_asks_its_session_to_end() {
         let fake = Fake::new(&schema(false, None));
+        drop(fake.load(None).unwrap());
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(stops(&fake), 0, "an unclaimed session was stopped");
         let harness = fake.load(None).unwrap();
+        harness.claim();
         let copy = harness.clone();
         drop(harness);
-        assert_eq!(fake.calls().len(), 1);
+        assert_eq!(stops(&fake), 0);
         drop(copy);
         for _ in 0..100 {
-            if fake
-                .calls()
-                .iter()
-                .any(|(_, _, line)| line.ends_with(" stop"))
-            {
+            if stops(&fake) == 1 {
                 return;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -1096,7 +1082,7 @@ exit 1
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("work");
         std::fs::create_dir(&workspace).unwrap();
-        let session = workspace.join(".harness").join("tty");
+        let session = dir.path().join("state").join("tty");
         let launch = Launch::new(Path::new(&program), &session, &workspace, &[]);
         let harness = Harness::load("tty", launch).unwrap();
         assert!(!harness.shared());
@@ -1112,6 +1098,7 @@ exit 1
         let (ran, _) = output(harness.call("run", json!({"line": "pwd"})).await);
         let view = ran["view"].as_str().unwrap();
         assert!(view.contains(workspace.to_str().unwrap()), "{view}");
+        harness.claim();
         harness.stop().await;
         assert!(!session.join("sock").exists());
         assert!(!held(&session));
