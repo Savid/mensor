@@ -149,6 +149,13 @@ pub fn local(host: Option<&str>, origin: Option<&str>) -> bool {
     host.is_some_and(loopback) && origin.is_none_or(from_here)
 }
 
+/// Whether `Sec-Fetch-Site` identifies a cross-site request. A page can
+/// load an image without sending an `Origin`, so a host without a token
+/// checks this header too.
+pub fn cross_site(fetch_site: Option<&str>) -> bool {
+    fetch_site.is_some_and(|site| site.eq_ignore_ascii_case("cross-site"))
+}
+
 /// Whether `authority`, a host and perhaps a port, names this machine.
 fn loopback(authority: &str) -> bool {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -306,6 +313,15 @@ mod tests {
             assert!(!local(Some(host), None), "{host}");
         }
         assert!(!local(None, None));
+    }
+
+    #[test]
+    fn only_cross_site_requests_are_refused_by_fetch_metadata() {
+        assert!(cross_site(Some("cross-site")));
+        assert!(cross_site(Some("Cross-Site")));
+        for site in [None, Some("same-origin"), Some("same-site"), Some("none")] {
+            assert!(!cross_site(site), "{site:?}");
+        }
     }
 
     #[test]

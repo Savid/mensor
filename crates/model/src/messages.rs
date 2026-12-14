@@ -2,11 +2,11 @@
 
 use std::sync::LazyLock;
 
-use mensor_mind::{Block, Content, Message, ModelReply, ModelRequest, Role, Stop, Usage};
+use mensor_mind::{Block, Content, Media, Message, ModelReply, ModelRequest, Role, Stop, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::{CUT_OFF, Config, Credential, Failure, Post};
+use crate::{CUT_OFF, Config, Credential, Failure, Post, ToolImages};
 
 /// The API version every request names.
 pub const VERSION: &str = "2026-10-21";
@@ -90,15 +90,55 @@ enum Part<'a> {
     },
     ToolResult {
         tool_use_id: &'a str,
-        content: &'a str,
+        content: Told<'a>,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<&'static Value>,
+    },
+    /// Text of the request's own, written as `Text` is.
+    #[serde(rename = "text")]
+    Label {
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<&'static Value>,
+    },
+    Image {
+        source: Source<'a>,
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<&'static Value>,
     },
     /// A block of the model's own, written as it came.
     #[serde(untagged)]
     Other(&'a Value),
+}
+
+/// What a tool's result says: its text alone, as it always was, or its
+/// text and then its images.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Told<'a> {
+    Text(&'a str),
+    Blocks(Vec<Part<'a>>),
+}
+
+/// An image, in base64.
+#[derive(Serialize)]
+struct Source<'a> {
+    r#type: &'static str,
+    media_type: &'a str,
+    data: &'a str,
+}
+
+fn image(image: &Media) -> Part<'_> {
+    Part::Image {
+        source: Source {
+            r#type: "base64",
+            media_type: &image.media_type,
+            data: &image.data,
+        },
+        cache_control: None,
+    }
 }
 
 // A request that must be answered in text is not told so with `tool_choice`:
@@ -122,7 +162,7 @@ fn body<'a>(config: &'a Config, request: &'a ModelRequest, drop_reasoning: bool)
                 input_schema: &tool.input,
             })
             .collect(),
-        messages: conversation(&request.messages),
+        messages: conversation(&request.messages, config.tool_images),
         // A history only grows, so each request extends the last one's
         // prefix, up to the thinking it leaves out.
         cache_control: BREAKPOINT.clone(),
@@ -156,7 +196,7 @@ static BREAKPOINT: LazyLock<Value> = LazyLock::new(|| json!({"type": "ephemeral"
 /// after it, so the message before the newest thinking carries a breakpoint:
 /// the next request, which leaves that thinking out too, reads the cache up
 /// to there.
-fn conversation(messages: &[Message]) -> Vec<Said<'_>> {
+fn conversation(messages: &[Message], images: ToolImages) -> Vec<Said<'_>> {
     let thought = messages.iter().rposition(|message| {
         message.role == Role::Assistant && message.content.iter().any(is_thinking)
     });
@@ -166,7 +206,7 @@ fn conversation(messages: &[Message]) -> Vec<Said<'_>> {
         if thinks && let Some(before) = conversation.last_mut() {
             mark(&mut before.content);
         }
-        conversation.extend(said(message, thinks));
+        conversation.extend(said(message, thinks, images));
     }
     conversation
 }
@@ -183,20 +223,49 @@ fn is_thinking(content: &Content) -> bool {
 
 /// Puts a breakpoint on a message's last block, if it is one that takes it.
 fn mark(content: &mut [Part<'_>]) {
-    if let Some(Part::Text { cache_control, .. } | Part::ToolResult { cache_control, .. }) =
-        content.last_mut()
+    if let Some(
+        Part::Text { cache_control, .. }
+        | Part::Label { cache_control, .. }
+        | Part::ToolResult { cache_control, .. }
+        | Part::Image { cache_control, .. },
+    ) = content.last_mut()
     {
         *cache_control = Some(&BREAKPOINT);
     }
 }
 
-fn said(message: &Message, thinks: bool) -> Option<Said<'_>> {
-    let content: Vec<Part<'_>> = message
+fn said(message: &Message, thinks: bool, images: ToolImages) -> Option<Said<'_>> {
+    let mut content: Vec<Part<'_>> = message
         .content
         .iter()
         .filter(|content| thinks || !is_thinking(content))
-        .filter_map(part)
+        .filter_map(|content| part(content, images))
         .collect();
+    if images == ToolImages::AfterResults {
+        // The API takes the user's own blocks after every result.
+        let after = content
+            .iter()
+            .rposition(|part| matches!(part, Part::ToolResult { .. }))
+            .map_or(0, |at| at + 1);
+        let shown: Vec<Part<'_>> = message
+            .content
+            .iter()
+            .filter_map(|content| match content {
+                Content::ToolResult {
+                    tool_use, images, ..
+                } if !images.is_empty() => Some((tool_use, images)),
+                _ => None,
+            })
+            .flat_map(|(tool_use, images)| {
+                let line = Part::Label {
+                    text: crate::images_of(tool_use),
+                    cache_control: None,
+                };
+                std::iter::once(line).chain(images.iter().map(image))
+            })
+            .collect();
+        content.splice(after..after, shown);
+    }
     let role = match message.role {
         Role::User => "user",
         Role::Assistant => "assistant",
@@ -207,7 +276,7 @@ fn said(message: &Message, thinks: bool) -> Option<Said<'_>> {
 /// The input of a tool use whose own is no object.
 static NO_INPUT: LazyLock<Value> = LazyLock::new(|| Value::Object(Map::new()));
 
-fn part(content: &Content) -> Option<Part<'_>> {
+fn part(content: &Content, images: ToolImages) -> Option<Part<'_>> {
     Some(match content {
         // The API refuses a text block with nothing in it.
         Content::Text(text) if text.is_empty() => return None,
@@ -233,12 +302,29 @@ fn part(content: &Content) -> Option<Part<'_>> {
             tool_use,
             text,
             error,
-        } => Part::ToolResult {
-            tool_use_id: tool_use,
-            content: if text.is_empty() { "(no output)" } else { text },
-            is_error: *error,
-            cache_control: None,
-        },
+            images: shown,
+        } => {
+            let text = if text.is_empty() { "(no output)" } else { text };
+            let content = if shown.is_empty() || images == ToolImages::AfterResults {
+                Told::Text(text)
+            } else {
+                let text = Part::Text {
+                    text,
+                    cache_control: None,
+                };
+                Told::Blocks(
+                    std::iter::once(text)
+                        .chain(shown.iter().map(image))
+                        .collect(),
+                )
+            };
+            Part::ToolResult {
+                tool_use_id: tool_use,
+                content,
+                is_error: *error,
+                cache_control: None,
+            }
+        }
     })
 }
 
@@ -539,6 +625,7 @@ mod tests {
                         tool_use: format!("tu_{n}"),
                         text: format!("out {n}"),
                         error: false,
+                        images: Vec::new(),
                     }],
                 },
             ]

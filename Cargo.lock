@@ -986,6 +986,7 @@ name = "mensor"
 version = "0.1.7"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "clap",
  "mensor-hand",
  "mensor-hand-host",
@@ -999,6 +1000,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",
@@ -1009,6 +1011,7 @@ dependencies = [
 name = "mensor-api"
 version = "0.1.7"
 dependencies = [
+ "base64 0.22.1",
  "hmac 0.12.1",
  "mensor-mind",
  "mensor-protocol",
@@ -1073,6 +1076,7 @@ dependencies = [
 name = "mensor-mind"
 version = "0.1.7"
 dependencies = [
+ "base64 0.22.1",
  "mensor-protocol",
  "serde",
  "serde_json",
@@ -1124,6 +1128,7 @@ dependencies = [
 name = "mensor-protocol"
 version = "0.1.7"
 dependencies = [
+ "base64 0.22.1",
  "serde",
  "serde_json",
  "thiserror",

@@ -1,8 +1,8 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use mensor_protocol::{
-    Call, CallId, CallResult, CapabilityDecl, FromHand, FromMind, Hello, MAX_FRAME_BYTES, Name,
-    Refused, Reply,
+    Call, CallId, CallResult, CapabilityDecl, FromHand, FromMind, Hello, MAX_FRAME_BYTES,
+    MAX_MEDIA, Media, Name, Refused, Reply,
 };
 use serde::{Deserialize, Serialize};
 
@@ -156,13 +156,27 @@ impl Core {
     /// mind is connected. The core holds the result either way, until the
     /// mind acks it. `None` when the call is not running.
     ///
-    /// A result too large to hold is replaced by an error that says so. When
+    /// A result too large to hold, or with images the protocol does not
+    /// take, is replaced by an error that says so. When
     /// the held results pass [`Limits::max_held_bytes`], the oldest are
     /// forgotten, and the mind settles them as unknown.
     pub fn finished(&mut self, id: CallId, reply: Reply) -> Option<CallResult> {
         if !self.running.remove(&id) {
             return None;
         }
+        let reply = match reply {
+            Reply::Shown { media, .. } if media.len() > MAX_MEDIA => Reply::Error(format!(
+                "the result had {} images, more than the {MAX_MEDIA} a result carries",
+                media.len()
+            )),
+            Reply::Shown { output, media } => match media.iter().find_map(Media::problem) {
+                Some(problem) => {
+                    Reply::Error(format!("the result's images were not valid: {problem}"))
+                }
+                None => Reply::shown(output, media),
+            },
+            reply => reply,
+        };
         let mut result = CallResult { id, reply };
         let mut bytes = written(&result);
         if bytes > self.limits.max_held_bytes {
@@ -307,6 +321,35 @@ mod tests {
             .unwrap();
         assert!(matches!(&result.reply, Reply::Error(e) if e.contains("more than the 200")));
         assert_eq!(core.hello(Vec::new()).held, vec![result]);
+    }
+
+    #[test]
+    fn a_result_with_images_is_held_and_sent_with_them_unless_they_are_not_valid() {
+        let png = |media_type: &str| Media {
+            media_type: media_type.into(),
+            width: 2,
+            height: 1,
+            // As much of a PNG of 2 by 1 pixels as says its size.
+            data: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAAAAAAA".into(),
+        };
+        let mut core = core();
+        start(&mut core, 1);
+        let shown = Reply::shown(json!("seen"), vec![png("image/png")]);
+        let result = core.finished(1, shown.clone()).unwrap();
+        assert_eq!(result.reply, shown);
+        assert_eq!(core.hello(Vec::new()).held, vec![result]);
+
+        start(&mut core, 2);
+        let gif = core.finished(2, Reply::shown(json!(1), vec![png("image/gif")]));
+        assert!(matches!(gif.unwrap().reply, Reply::Error(e) if e.contains("image/gif")));
+        start(&mut core, 3);
+        let many = core.finished(3, Reply::shown(json!(1), vec![png("image/png"); 5]));
+        assert!(matches!(many.unwrap().reply, Reply::Error(e) if e.contains("more than the 4")));
+        start(&mut core, 4);
+        let mut lying = png("image/png");
+        lying.width = 9;
+        let lying = core.finished(4, Reply::shown(json!(1), vec![lying]));
+        assert!(matches!(lying.unwrap().reply, Reply::Error(e) if e.contains("but is 2x1")));
     }
 
     #[test]
