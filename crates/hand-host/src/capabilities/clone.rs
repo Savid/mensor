@@ -29,12 +29,21 @@ pub trait Spawn: Send + Sync {
         hand: Name,
         dir: PathBuf,
     ) -> BoxFuture<'_, Result<Box<dyn Started>, String>>;
+
+    /// Keeps the whole copy `copy` of a clone undone, which could be
+    /// neither removed nor marked cut short, from being started again:
+    /// true once it is marked so. It blocks.
+    fn keep(&self, copy: &Path) -> bool;
 }
 
 /// A hand a [`Spawn`] started.
 pub trait Started: Send {
-    /// Stops it, because the clone that started it was undone.
-    fn stop(self: Box<Self>);
+    /// Stops it, because the clone that started it was undone, and
+    /// resolves once it has ended, its harnesses' sessions too, or within
+    /// seconds if it does not. True if its copy may be removed: false when
+    /// a session it ran may not have ended, whose daemon works in the
+    /// copy, which is then kept.
+    fn stop(self: Box<Self>) -> BoxFuture<'static, bool>;
 }
 
 /// The `clone` capability of a hand that works in a directory.
@@ -118,8 +127,23 @@ impl Cloning {
     /// copy. Starting is quick once every copy is made, so a clone does not
     /// wait on the copies after it for the mind it joins.
     async fn clone_into(&self, into: Vec<Target>) -> Reply {
-        // Undone if this future is dropped or fails before the end.
-        let mut made = Made::default();
+        // Undone if this fails, and if this future is dropped before the end.
+        let mut made = Made::new(Arc::clone(&self.spawn));
+        match self.make(into, &mut made).await {
+            Ok(reply) => {
+                made.keep();
+                reply
+            }
+            Err(reply) => {
+                made.undo().await;
+                reply
+            }
+        }
+    }
+
+    /// Makes each copy and starts a hand on it, writing down in `made`
+    /// what is to be undone if it fails.
+    async fn make(&self, into: Vec<Target>, made: &mut Made) -> Result<Reply, Reply> {
         let mut copies = Vec::new();
         for Target { mind, hand } in into {
             // A directory of its own, whatever another run left here.
@@ -139,9 +163,11 @@ impl Cloning {
             match ended {
                 Ok(Ok(())) => copies.push((mind, hand, dir)),
                 Ok(Err(error)) => {
-                    return Reply::Error(format!("the directory could not be copied: {error}"));
+                    return Err(Reply::Error(format!(
+                        "the directory could not be copied: {error}"
+                    )));
                 }
-                Err(error) => return Reply::Error(format!("the copy stopped: {error}")),
+                Err(error) => return Err(Reply::Error(format!("the copy stopped: {error}"))),
             }
         }
         let mut clones = Vec::new();
@@ -151,15 +177,16 @@ impl Cloning {
                 .spawn(mind.clone(), hand.clone(), dir.clone())
                 .await
             {
-                Ok(started) => made.started.push(started),
+                Ok(started) => made.started.push((dir.clone(), started)),
                 Err(error) => {
-                    return Reply::Error(format!("the clone could not be started: {error}"));
+                    return Err(Reply::Error(format!(
+                        "the clone could not be started: {error}"
+                    )));
                 }
             }
             clones.push(json!({"mind": mind, "hand": hand, "dir": dir.display().to_string()}));
         }
-        made.keep();
-        Reply::Output(json!({ "clones": clones }))
+        Ok(Reply::Output(json!({ "clones": clones })))
     }
 }
 
@@ -185,12 +212,15 @@ pub fn copies(clones: &Path, root: &str) -> std::io::Result<Vec<Copied>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(found),
         Err(error) => return Err(error),
     };
-    for entry in minds.flatten() {
+    for entry in minds {
+        let Some((entry, kind)) = looked_at(clones, entry) else {
+            continue;
+        };
         let named = entry.file_name();
         let Some(mind) = named.to_str().and_then(|name| Name::new(name).ok()) else {
             continue;
         };
-        if mind.root() != root || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        if mind.root() != root || !kind.is_dir() {
             continue;
         }
         let copies = match std::fs::read_dir(entry.path()) {
@@ -200,12 +230,15 @@ pub fn copies(clones: &Path, root: &str) -> std::io::Result<Vec<Copied>> {
                 continue;
             }
         };
-        for copy in copies.flatten() {
+        for copy in copies {
+            let Some((copy, kind)) = looked_at(&entry.path(), copy) else {
+                continue;
+            };
             let (dir, name) = (copy.path(), copy.file_name());
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if !copy.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if !kind.is_dir() {
                 continue;
             }
             match name.strip_suffix(PART).map(copy_of) {
@@ -232,8 +265,28 @@ pub fn copies(clones: &Path, root: &str) -> std::io::Result<Vec<Copied>> {
     Ok(found)
 }
 
-/// The hand a copy named `name`, `<hand>.<code>`, is for.
-fn copy_of(name: &str) -> Option<Name> {
+/// An entry of the folder `in_dir` and what it is, a link not followed:
+/// none if either cannot be read, logged, so what it is is passed over,
+/// never taken for something else.
+fn looked_at(
+    in_dir: &Path,
+    entry: std::io::Result<std::fs::DirEntry>,
+) -> Option<(std::fs::DirEntry, std::fs::FileType)> {
+    let looked = entry.and_then(|entry| Ok((entry.file_type()?, entry)));
+    match looked {
+        Ok((kind, entry)) => Some((entry, kind)),
+        Err(error) => {
+            let dir = in_dir.display();
+            tracing::warn!(%dir, kind = ?error.kind(), %error, "an entry cannot be read, and is passed over");
+            None
+        }
+    }
+}
+
+/// The hand a copy named `name`, `<hand>.<code>`, is for: none if `name`
+/// is no copy's.
+#[must_use]
+pub fn copy_of(name: &str) -> Option<Name> {
     let (hand, code) = name.rsplit_once('.')?;
     if code.len() != 8 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -328,42 +381,142 @@ fn suffix() -> String {
 /// of it, so a clone makes every copy or none, failed or cancelled: it
 /// stops a copy still being made, stops the hands it started, and removes
 /// the copies.
-#[derive(Default)]
 struct Made {
     dirs: Vec<PathBuf>,
-    started: Vec<Box<dyn Started>>,
+    /// Each hand started, with its copy.
+    started: Vec<(PathBuf, Box<dyn Started>)>,
     /// Tells a copy still being made to stop, and remove what it made.
     stop: Arc<Stop>,
     kept: bool,
+    /// Keeps a copy that cannot be removed from being started.
+    spawn: Arc<dyn Spawn>,
 }
 
 impl Made {
+    fn new(spawn: Arc<dyn Spawn>) -> Self {
+        Self {
+            dirs: Vec::new(),
+            started: Vec::new(),
+            stop: Arc::default(),
+            kept: false,
+            spawn,
+        }
+    }
+
     fn keep(mut self) {
         self.kept = true;
+    }
+
+    /// Undoes what was made, as [`Undo::run`] does, on a task of its own
+    /// that it waits for: cancelling the call that waits cannot cut the
+    /// undoing short.
+    async fn undo(mut self) {
+        let undo = tokio::spawn(self.take().run());
+        let _ = undo.await;
+    }
+
+    /// What is to be undone, which is then no longer this one's.
+    fn take(&mut self) -> Undo {
+        self.kept = true;
+        Undo {
+            dirs: std::mem::take(&mut self.dirs),
+            started: std::mem::take(&mut self.started),
+            stop: Arc::clone(&self.stop),
+            spawn: Arc::clone(&self.spawn),
+        }
     }
 }
 
 impl Drop for Made {
+    /// Undoes what was made, on a task of its own: the clone's call was
+    /// dropped before it ended.
     fn drop(&mut self) {
         if self.kept {
             return;
         }
-        self.stop.set();
-        for started in self.started.drain(..) {
-            started.stop();
-        }
-        let dirs = std::mem::take(&mut self.dirs);
-        let remove = move || {
-            for dir in dirs {
-                let _ = remove_tree(&dir);
+        let undo = self.take();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            drop(runtime.spawn(undo.run()));
+        } else {
+            // Without a runtime no hand was started, which takes one.
+            undo.stop.set();
+            for dir in &undo.dirs {
+                if let Err(error) = remove_tree(dir) {
+                    abandon(dir, &error, &*undo.spawn);
+                }
             }
-        };
-        // Off the runtime's threads, where there is one: a large copy takes
-        // a while to remove.
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => drop(runtime.spawn_blocking(remove)),
-            Err(_) => remove(),
         }
+    }
+}
+
+/// What a clone that failed made, to be undone.
+struct Undo {
+    dirs: Vec<PathBuf>,
+    started: Vec<(PathBuf, Box<dyn Started>)>,
+    stop: Arc<Stop>,
+    spawn: Arc<dyn Spawn>,
+}
+
+impl Undo {
+    /// Stops a copy still being made, stops each hand started and waits
+    /// for it, its harnesses' sessions included, and only then removes the
+    /// copies: all but one whose hand's sessions may not have ended.
+    async fn run(self) {
+        self.stop.set();
+        let stopped = self
+            .started
+            .into_iter()
+            .map(|(dir, started)| async move { (dir, started.stop().await) });
+        let kept: Vec<PathBuf> = futures_util::future::join_all(stopped)
+            .await
+            .into_iter()
+            .filter_map(|(dir, ended)| (!ended).then_some(dir))
+            .collect();
+        let (dirs, spawn) = (self.dirs, self.spawn);
+        // Off the runtime's threads: a large copy takes a while to remove.
+        let _ = tokio::task::spawn_blocking(move || {
+            for dir in dirs.iter().filter(|dir| !kept.contains(dir)) {
+                if let Err(error) = remove_tree(dir) {
+                    abandon(dir, &error, &*spawn);
+                }
+            }
+        })
+        .await;
+    }
+}
+
+/// Keeps `dir`, made for a clone undone, which could not be removed for
+/// `error`, from ever being started: a copy cut short never is, and the
+/// next start removes it. A whole copy is marked cut short, or else kept
+/// by `spawn`. If neither can be done, which only someone with the
+/// machine can then put right, it says so loudly.
+fn abandon(dir: &Path, error: &std::io::Error, spawn: &dyn Spawn) {
+    let shown = dir.display();
+    let kind = error.kind();
+    let cut_short = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(PART));
+    if cut_short {
+        tracing::warn!(dir = %shown, ?kind, %error, "a copy cut short cannot be removed: the next start removes it");
+        return;
+    }
+    let mut part = dir.to_owned().into_os_string();
+    part.push(PART);
+    match std::fs::rename(dir, &part) {
+        Ok(()) => {
+            tracing::warn!(dir = %shown, ?kind, %error, "a copy undone cannot be removed: it is marked cut short, and the next start removes it");
+        }
+        Err(renamed) if spawn.keep(dir) => {
+            tracing::warn!(dir = %shown, ?kind, %error, %renamed, "a copy undone cannot be removed nor renamed: it is kept as left over, and the next start removes it");
+        }
+        Err(renamed) => tracing::error!(
+            dir = %shown,
+            ?kind,
+            %error,
+            %renamed,
+            "a copy undone cannot be removed, renamed or marked left over: it may be started again as a clone; remove it by hand"
+        ),
     }
 }
 
@@ -424,15 +577,31 @@ mod tests {
     #[derive(Default)]
     struct Spawner {
         started: Arc<Mutex<Vec<String>>>,
-        stopped: Arc<Mutex<Vec<String>>>,
+        /// Each hand stopped, and whether its copy was still there when
+        /// it had ended.
+        stopped: Arc<Mutex<Vec<(String, bool)>>>,
         fails: Option<&'static str>,
+        /// A mind whose hand's sessions do not end when it is stopped.
+        stays: Option<&'static str>,
     }
 
-    struct Fake(String, Arc<Mutex<Vec<String>>>);
+    /// A hand that takes a while to end, as one stopping its harnesses'
+    /// sessions does.
+    struct Fake {
+        name: String,
+        dir: PathBuf,
+        stopped: Arc<Mutex<Vec<(String, bool)>>>,
+        ends: bool,
+    }
 
     impl Started for Fake {
-        fn stop(self: Box<Self>) {
-            self.1.lock().unwrap().push(self.0);
+        fn stop(self: Box<Self>) -> BoxFuture<'static, bool> {
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                let there = self.dir.join("notes.txt").exists();
+                self.stopped.lock().unwrap().push((self.name, there));
+                self.ends
+            })
         }
     }
 
@@ -448,10 +617,21 @@ mod tests {
                 if self.fails == Some(mind.as_str()) {
                     return Err("no room".into());
                 }
-                let started = format!("{mind}/{hand}");
-                self.started.lock().unwrap().push(started.clone());
-                Ok(Box::new(Fake(started, Arc::clone(&self.stopped))) as Box<dyn Started>)
+                let name = format!("{mind}/{hand}");
+                self.started.lock().unwrap().push(name.clone());
+                let stopped = Arc::clone(&self.stopped);
+                let ends = self.stays != Some(mind.as_str());
+                Ok(Box::new(Fake {
+                    name,
+                    dir,
+                    stopped,
+                    ends,
+                }) as Box<dyn Started>)
             })
+        }
+
+        fn keep(&self, _: &Path) -> bool {
+            false
         }
     }
 
@@ -518,20 +698,70 @@ mod tests {
             matches!(&reply, Reply::Error(error) if error.contains("no room")),
             "{reply:?}"
         );
-        assert_eq!(*spawner.stopped.lock().unwrap(), ["m.a/a1"]);
-        eventually_empty(&root.path().join("clones/m.a")).await;
-        eventually_empty(&root.path().join("clones/m.b")).await;
+        // The hand started was stopped, and had ended, while its copy was
+        // still there; both copies were gone by the reply.
+        assert_eq!(
+            *spawner.stopped.lock().unwrap(),
+            [("m.a/a1".to_owned(), true)]
+        );
+        for mind in ["m.a", "m.b"] {
+            let dir = root.path().join("clones").join(mind);
+            assert!(empty(&dir), "{} still holds something", dir.display());
+        }
     }
 
     /// Waits until `dir` holds nothing: removal happens off the runtime.
-    async fn eventually_empty(dir: &Path) {
-        for _ in 0..200 {
-            if std::fs::read_dir(dir).map_or(true, |mut entries| entries.next().is_none()) {
+    /// Whether `dir` holds nothing, or is gone.
+    fn empty(dir: &Path) -> bool {
+        std::fs::read_dir(dir).map_or(true, |mut entries| entries.next().is_none())
+    }
+
+    #[tokio::test]
+    async fn a_clone_whose_hand_s_sessions_stay_keeps_its_copy() {
+        let (root, cloning, spawner) = hand(Spawner {
+            fails: Some("m.c"),
+            stays: Some("m.a"),
+            ..Spawner::default()
+        });
+        let reply = cloning
+            .call(
+                "clone",
+                into(&[("m.a", "a1"), ("m.b", "a1"), ("m.c", "a1")]),
+            )
+            .await;
+        assert!(matches!(reply, Reply::Error(_)), "{reply:?}");
+        assert_eq!(spawner.stopped.lock().unwrap().len(), 2);
+        // Its daemon works in it: kept, for the next start to stop.
+        assert!(!empty(&root.path().join("clones/m.a")));
+        assert!(empty(&root.path().join("clones/m.b")));
+        assert!(empty(&root.path().join("clones/m.c")));
+    }
+
+    #[tokio::test]
+    async fn a_failed_clone_is_undone_even_if_its_call_is_cancelled() {
+        let (root, cloning, spawner) = hand(Spawner {
+            fails: Some("m.b"),
+            ..Spawner::default()
+        });
+        // Cancelled while it waits for the hand it started to stop.
+        let call = cloning.call("clone", into(&[("m.a", "a1"), ("m.b", "a1")]));
+        let cut = tokio::time::timeout(std::time::Duration::from_millis(50), call).await;
+        assert!(cut.is_err(), "the clone ended before it was cancelled");
+        assert!(spawner.stopped.lock().unwrap().is_empty());
+        for _ in 0..100 {
+            if !spawner.stopped.lock().unwrap().is_empty()
+                && empty(&root.path().join("clones/m.a"))
+                && empty(&root.path().join("clones/m.b"))
+            {
+                assert_eq!(
+                    *spawner.stopped.lock().unwrap(),
+                    [("m.a/a1".to_owned(), true)]
+                );
                 return;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        panic!("{} still holds something", dir.display());
+        panic!("the clone was not undone");
     }
 
     #[tokio::test]
