@@ -127,10 +127,16 @@ impl Capability for Commands {
 impl Commands {
     async fn bash(&self, bash: Bash) -> Reply {
         let mut command = Command::new("bash");
+        // `PWD` names the directory too: a shell trusts it when it matches
+        // where it starts, and otherwise finds its way up the parents
+        // itself, which some builds (Android's bash, below /data) cannot.
+        let directory =
+            std::path::absolute(&self.directory).unwrap_or_else(|_| self.directory.clone());
         command
             .arg("-c")
             .arg(&bash.command)
-            .current_dir(&self.directory)
+            .current_dir(&directory)
+            .env("PWD", &directory)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -354,6 +360,21 @@ mod tests {
             std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
             "hi\n"
         );
+    }
+
+    #[tokio::test]
+    async fn a_command_is_told_its_directory_in_pwd() {
+        // Through a link, so the shell's `PWD` shows whether it was told
+        // the directory (the link) or had to find it (the target).
+        let (dir, _) = here();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let commands = Commands::new(&link);
+        let ran = bash(&commands, json!({"command": "printf %s \"$PWD\""})).await;
+        assert_eq!(ran["stdout"], json!(link.to_str().unwrap()));
+        assert_eq!(ran["stderr"], json!(""));
     }
 
     #[tokio::test]
