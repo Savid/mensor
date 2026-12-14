@@ -29,6 +29,11 @@ pub trait Spawn: Send + Sync {
         hand: Name,
         dir: PathBuf,
     ) -> BoxFuture<'_, Result<Box<dyn Started>, String>>;
+
+    /// Keeps the whole copy `copy` of a clone undone, which could be
+    /// neither removed nor marked cut short, from being started again:
+    /// true once it is marked so. It blocks.
+    fn keep(&self, copy: &Path) -> bool;
 }
 
 /// A hand a [`Spawn`] started.
@@ -123,7 +128,7 @@ impl Cloning {
     /// wait on the copies after it for the mind it joins.
     async fn clone_into(&self, into: Vec<Target>) -> Reply {
         // Undone if this fails, and if this future is dropped before the end.
-        let mut made = Made::default();
+        let mut made = Made::new(Arc::clone(&self.spawn));
         match self.make(into, &mut made).await {
             Ok(reply) => {
                 made.keep();
@@ -376,7 +381,6 @@ fn suffix() -> String {
 /// of it, so a clone makes every copy or none, failed or cancelled: it
 /// stops a copy still being made, stops the hands it started, and removes
 /// the copies.
-#[derive(Default)]
 struct Made {
     dirs: Vec<PathBuf>,
     /// Each hand started, with its copy.
@@ -384,9 +388,21 @@ struct Made {
     /// Tells a copy still being made to stop, and remove what it made.
     stop: Arc<Stop>,
     kept: bool,
+    /// Keeps a copy that cannot be removed from being started.
+    spawn: Arc<dyn Spawn>,
 }
 
 impl Made {
+    fn new(spawn: Arc<dyn Spawn>) -> Self {
+        Self {
+            dirs: Vec::new(),
+            started: Vec::new(),
+            stop: Arc::default(),
+            kept: false,
+            spawn,
+        }
+    }
+
     fn keep(mut self) {
         self.kept = true;
     }
@@ -406,6 +422,7 @@ impl Made {
             dirs: std::mem::take(&mut self.dirs),
             started: std::mem::take(&mut self.started),
             stop: Arc::clone(&self.stop),
+            spawn: Arc::clone(&self.spawn),
         }
     }
 }
@@ -423,8 +440,10 @@ impl Drop for Made {
         } else {
             // Without a runtime no hand was started, which takes one.
             undo.stop.set();
-            for dir in undo.dirs {
-                let _ = remove_tree(&dir);
+            for dir in &undo.dirs {
+                if let Err(error) = remove_tree(dir) {
+                    abandon(dir, &error, &*undo.spawn);
+                }
             }
         }
     }
@@ -435,6 +454,7 @@ struct Undo {
     dirs: Vec<PathBuf>,
     started: Vec<(PathBuf, Box<dyn Started>)>,
     stop: Arc<Stop>,
+    spawn: Arc<dyn Spawn>,
 }
 
 impl Undo {
@@ -452,28 +472,51 @@ impl Undo {
             .into_iter()
             .filter_map(|(dir, ended)| (!ended).then_some(dir))
             .collect();
-        let dirs = self.dirs;
+        let (dirs, spawn) = (self.dirs, self.spawn);
         // Off the runtime's threads: a large copy takes a while to remove.
         let _ = tokio::task::spawn_blocking(move || {
             for dir in dirs.iter().filter(|dir| !kept.contains(dir)) {
                 if let Err(error) = remove_tree(dir) {
-                    // Marked cut short, it is never started, and the next
-                    // start removes it.
-                    let mut part = dir.clone().into_os_string();
-                    part.push(PART);
-                    let marked = std::fs::rename(dir, &part);
-                    let dir = dir.display();
-                    tracing::warn!(
-                        %dir,
-                        kind = ?error.kind(),
-                        %error,
-                        marked_cut_short = marked.is_ok(),
-                        "a copy undone cannot be removed"
-                    );
+                    abandon(dir, &error, &*spawn);
                 }
             }
         })
         .await;
+    }
+}
+
+/// Keeps `dir`, made for a clone undone, which could not be removed for
+/// `error`, from ever being started: a copy cut short never is, and the
+/// next start removes it. A whole copy is marked cut short, or else kept
+/// by `spawn`. If neither can be done, which only someone with the
+/// machine can then put right, it says so loudly.
+fn abandon(dir: &Path, error: &std::io::Error, spawn: &dyn Spawn) {
+    let shown = dir.display();
+    let kind = error.kind();
+    let cut_short = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(PART));
+    if cut_short {
+        tracing::warn!(dir = %shown, ?kind, %error, "a copy cut short cannot be removed: the next start removes it");
+        return;
+    }
+    let mut part = dir.to_owned().into_os_string();
+    part.push(PART);
+    match std::fs::rename(dir, &part) {
+        Ok(()) => {
+            tracing::warn!(dir = %shown, ?kind, %error, "a copy undone cannot be removed: it is marked cut short, and the next start removes it");
+        }
+        Err(renamed) if spawn.keep(dir) => {
+            tracing::warn!(dir = %shown, ?kind, %error, %renamed, "a copy undone cannot be removed nor renamed: it is kept as left over, and the next start removes it");
+        }
+        Err(renamed) => tracing::error!(
+            dir = %shown,
+            ?kind,
+            %error,
+            %renamed,
+            "a copy undone cannot be removed, renamed or marked left over: it may be started again as a clone; remove it by hand"
+        ),
     }
 }
 
@@ -585,6 +628,10 @@ mod tests {
                     ends,
                 }) as Box<dyn Started>)
             })
+        }
+
+        fn keep(&self, _: &Path) -> bool {
+            false
         }
     }
 

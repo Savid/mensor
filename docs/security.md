@@ -80,7 +80,10 @@ stops the sessions again, and removes both only once every stop exits 0. No
 path is recorded, so a copied or moved clones folder never reaches back into
 the original. Only a path that is not there counts as absent. One that cannot
 be read for any other reason keeps its clone as it is, neither started nor
-removed, and the error is logged.
+removed, and the error is logged. A copy of a clone that failed to start,
+which can be neither removed nor renamed, is marked left over in its state
+instead. Only if that also fails is it left to the operator, with an error
+logged, since it could then be started again.
 
 A harness whose sessions are shared, such as one that drives a phone's
 screen, gives every session the same thing to act on. A hand with one

@@ -684,6 +684,12 @@ impl Spawn for Hands {
             }) as Box<dyn Started>)
         })
     }
+
+    /// Marks the copy's state left over, made if need be: outside the
+    /// copy's own folder, so it can be written when that cannot.
+    fn keep(&self, copy: &std::path::Path) -> bool {
+        keep(None, copy, "a clone undone could not be removed")
+    }
 }
 
 /// How long a clone being undone may take to end, its harnesses' sessions
@@ -830,8 +836,8 @@ fn unknown_sessions(state: &std::path::Path, known: &[&str]) -> std::io::Result<
 /// Keeps a clone's `state` and `copy`, `why` they cannot go: a daemon may
 /// work in the copy, with harness-kit's record of it in the state. A
 /// marker in the state, made if need be, keeps the copy from being started
-/// and tells the next start to try again.
-fn keep(state: Option<&std::path::Path>, copy: &std::path::Path, why: &str) {
+/// and tells the next start to try again: true once it is written.
+fn keep(state: Option<&std::path::Path>, copy: &std::path::Path, why: &str) -> bool {
     tracing::warn!(
         state = ?state.map(std::path::Path::display),
         copy = %copy.display(),
@@ -847,9 +853,10 @@ fn keep(state: Option<&std::path::Path>, copy: &std::path::Path, why: &str) {
             private(&state)?;
             std::fs::write(state.join(LEFT_OVER), "")
         });
-    if let Err(error) = marked {
+    if let Err(error) = &marked {
         tracing::warn!(copy = %copy.display(), %error, "a clone left over could not be marked");
     }
+    marked.is_ok()
 }
 
 /// Removes a clone's `copy`, then its `state` last, once its sessions have
@@ -1090,6 +1097,76 @@ mod tests {
         ) -> mensor_hand_host::BoxFuture<'_, Result<Box<dyn Started>, String>> {
             Box::pin(async { Err("no".to_owned()) })
         }
+
+        fn keep(&self, _: &std::path::Path) -> bool {
+            false
+        }
+    }
+
+    /// Fails to start a clone, as one whose start fails does, once its
+    /// mind's folder of copies cannot be written; keeps a copy as `hands`
+    /// do.
+    struct FailsReadOnly {
+        hands: Hands,
+        read_only: Mutex<Option<Mode>>,
+    }
+
+    impl Spawn for FailsReadOnly {
+        fn spawn(
+            &self,
+            _: Name,
+            _: Name,
+            dir: PathBuf,
+        ) -> mensor_hand_host::BoxFuture<'_, Result<Box<dyn Started>, String>> {
+            *self.read_only.lock().unwrap() = Some(Mode::set(dir.parent().unwrap(), 0o555));
+            Box::pin(async { Err("it could not start".to_owned()) })
+        }
+
+        fn keep(&self, copy: &std::path::Path) -> bool {
+            Spawn::keep(&self.hands, copy)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_clone_that_fails_to_start_and_cannot_be_removed_is_not_started_again() {
+        use mensor_hand::Capability;
+        if as_root() {
+            eprintln!("SKIPPED: as root, which removes what modes forbid");
+            return;
+        }
+        let (_root, does) = with_harness("independent", &[]);
+        let (dir, clones) = (does.dir().unwrap(), does.clones().unwrap());
+        let hands = hands(does.clone());
+        let failing = Arc::new(FailsReadOnly {
+            hands: hands.clone(),
+            read_only: Mutex::default(),
+        });
+        let cloning = Cloning::new(&dir, &clones, failing.clone());
+        let reply = cloning
+            .call(
+                "clone",
+                serde_json::json!({"into": [{"mind": "m", "hand": "a1-2"}]}),
+            )
+            .await;
+        assert!(
+            format!("{reply:?}").contains("it could not start"),
+            "{reply:?}"
+        );
+        // Neither removed nor renamed: the copy is there, whole.
+        let copies: Vec<PathBuf> = std::fs::read_dir(clones.join("m"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert!(copy_of(copies[0].file_name().unwrap().to_str().unwrap()).is_some());
+
+        // Its folder writable again, the next start starts the hand alone.
+        drop(failing.read_only.lock().unwrap().take());
+        hands.start(name("m"), name("a1")).unwrap();
+        assert_eq!(hands.inner.running().hands.len(), 1);
+        assert!(!copies[0].exists(), "the copy left over is removed");
+        hands.stop();
+        hands.ended().await.unwrap_or_default();
     }
 
     /// Makes `path` an executable holding `contents`, written by another

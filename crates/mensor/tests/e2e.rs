@@ -1606,6 +1606,10 @@ impl Spawn for Unstarted {
     ) -> BoxFuture<'_, Result<Box<dyn Started>, String>> {
         Box::pin(async { Ok(Box::new(Nothing) as Box<dyn Started>) })
     }
+
+    fn keep(&self, _: &Path) -> bool {
+        false
+    }
 }
 
 /// Answers a parent that forks two children and, told to, waits two
