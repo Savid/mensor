@@ -107,9 +107,26 @@ fn a_request_without_images_is_sent_byte_for_byte_as_before() {
 }
 
 #[test]
-fn images_go_in_the_tools_result_by_default() {
+fn each_api_puts_images_where_it_takes_them_by_default() {
     let request = request(vec![png()]);
-    let [messages, chat, responses] = configs(ToolImages::default());
+    let defaults = [
+        Config::messages(Credential::ApiKey("sk".into()), "claude-opus-5-5"),
+        Config::chat("sk", "gpt-6.1"),
+        Config::responses("sk", "gpt-6.2"),
+    ];
+    let [messages, chat, responses] = configs(ToolImages::InResult);
+    assert_eq!(body(&defaults[0], &request), body(&messages, &request));
+    assert_eq!(body(&defaults[2], &request), body(&responses, &request));
+    // Chat Completions refuses an image in a tool message.
+    let [_, after, _] = configs(ToolImages::AfterResults);
+    assert_eq!(body(&defaults[1], &request), body(&after, &request));
+    assert_eq!(chat.api.tool_images(), ToolImages::AfterResults);
+}
+
+#[test]
+fn images_go_in_the_tools_result_when_a_host_says() {
+    let request = request(vec![png()]);
+    let [messages, chat, responses] = configs(ToolImages::InResult);
 
     let sent_messages = sent(&messages, &request);
     let results = &sent_messages["messages"][2]["content"];

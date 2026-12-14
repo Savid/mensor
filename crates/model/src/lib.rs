@@ -84,6 +84,16 @@ impl Api {
         }
     }
 
+    /// Where it takes the images a tool returned, unless a host says: in
+    /// the result for the Messages and Responses APIs, after the results
+    /// for Chat Completions, whose `tool` messages carry text alone.
+    pub fn tool_images(self) -> ToolImages {
+        match self {
+            Self::Messages | Self::Responses => ToolImages::InResult,
+            Self::Chat => ToolImages::AfterResults,
+        }
+    }
+
     /// The efforts it takes: Claude's for the Messages API. Other servers
     /// and models differ in theirs, so any that is not empty is sent, and
     /// one a server does not take fails its request.
@@ -95,16 +105,18 @@ impl Api {
     }
 }
 
-/// Where the images a tool returned are put in a request.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Where the images a tool returned are put in a request. Each API has its
+/// own default: [`Api::tool_images`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolImages {
-    /// In the tool's result, after its text.
-    #[default]
+    /// In the tool's result, after its text: as the Messages and Responses
+    /// APIs take them.
     InResult,
     /// In the user's turn after the step's results, each image after a line
-    /// that names the tool use it came from: some models act on what a user
-    /// shows more than on what a tool returns, and some servers drop images
-    /// in a tool's result.
+    /// that names the tool use it came from: as Chat Completions takes
+    /// them, since OpenAI's refuses a request with an image in a `tool`
+    /// message, and for a model that acts on what a user shows more than on
+    /// what a tool returns.
     AfterResults,
 }
 
@@ -168,7 +180,8 @@ pub struct Config {
     pub max_retries: u32,
     /// How long a host lets one request take.
     pub timeout: Duration,
-    /// Where the images a tool returned go.
+    /// Where the images a tool returned go: [`Api::tool_images`] unless a
+    /// host says.
     pub tool_images: ToolImages,
 }
 
@@ -185,7 +198,7 @@ impl Config {
             fallbacks: true,
             max_retries: 4,
             timeout: Duration::from_mins(10),
-            tool_images: ToolImages::InResult,
+            tool_images: Api::Messages.tool_images(),
         }
     }
 
@@ -194,6 +207,7 @@ impl Config {
         Self {
             api: Api::Chat,
             base_url: "https://api.openai.com/v1".into(),
+            tool_images: Api::Chat.tool_images(),
             ..Self::messages(Credential::ApiKey(key.into()), model)
         }
     }
@@ -202,6 +216,7 @@ impl Config {
     pub fn responses(key: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             api: Api::Responses,
+            tool_images: Api::Responses.tool_images(),
             ..Self::chat(key, model)
         }
     }

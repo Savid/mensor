@@ -78,10 +78,11 @@ pub struct Hosting {
     compact_at: u64,
     /// Where a model is shown the images a tool returned: `tool`, in the
     /// tool's result, or `user`, in the user's turn after the step's
-    /// results, for a model that heeds what a user shows more, or a server
-    /// that drops images in a tool's result.
-    #[arg(long, default_value = "tool", value_parser = tool_images)]
-    tool_images: ToolImages,
+    /// results, for a model that heeds what a user shows more. By default
+    /// each API's own: `tool` for the Messages and Responses APIs, `user`
+    /// for Chat Completions, which refuses an image in a tool message.
+    #[arg(long, value_parser = tool_images)]
+    tool_images: Option<ToolImages>,
     /// Show the model no image a result carries, but a one-line note of
     /// each: for a model that reads no images.
     #[arg(long)]
@@ -228,7 +229,9 @@ fn models(
         config.effort = effort;
         config.fallbacks = !hosting.no_fallbacks;
         config.max_tokens = hosting.max_tokens;
-        config.tool_images = hosting.tool_images;
+        if let Some(placed) = hosting.tool_images {
+            config.tool_images = placed;
+        }
         let api = config.api;
         let model: Arc<dyn Model> =
             Arc::new(Provider::new(config).map_err(|error| error.to_string())?);
@@ -371,12 +374,12 @@ mod tests {
         );
         assert!(tools("fork,bash").unwrap_err().contains("bash"));
         let images = parsed(&[]).unwrap();
-        assert_eq!(images.tool_images, ToolImages::InResult);
+        assert_eq!(images.tool_images, None, "each API's own");
         assert!(!images.no_images);
         assert_eq!(images.max_images, 3);
         let images = parsed(&["--tool-images", "user", "--no-images", "--max-images", "1"]);
         let images = images.unwrap();
-        assert_eq!(images.tool_images, ToolImages::AfterResults);
+        assert_eq!(images.tool_images, Some(ToolImages::AfterResults));
         assert!(images.no_images);
         assert_eq!(images.max_images, 1);
         assert!(parsed(&["--tool-images", "assistant"]).is_err());
