@@ -22,8 +22,12 @@ the machine.
   and its forks is far larger than what is used. It starts Chromium with
   `--remote-debugging-pipe` through FIFOs and `sh`, since giving a child
   fds 3 and 4 directly would take `unsafe`.
-- The browser's allow list is enforced by the browser (`Fetch` on every
-  page target, set up before the target runs), never only by checking what
-  the model asks for. A target that cannot be set up is closed.
+- The browser's allow list and private-network block are enforced by the
+  browser, never only by checking what the model asks for: `Fetch` on
+  every page, frame and worker target, each set up, with auto-attach for
+  what it starts, before it runs, and a proxy setting for what `Fetch`
+  never sees (web sockets). A target that cannot be set up is never run.
+- Anything a page chooses (title, URL, text) is cut short in the header and
+  below the untrusted-content line, never above it.
 - The browser's tests against a real Chromium run only with `CHROMIUM_BIN`
   set.

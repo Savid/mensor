@@ -26,20 +26,61 @@ die with it. Still open:
 ## The browser
 
 The `browser` capability's Chromium runs as the hand's user, in a process
-group the hand kills when it ends, with the hand's environment less the
-same credentials commands lose. It speaks CDP on a pipe, so it opens no
-port another process could drive. Its own sandbox is on unless a
-`--browser-arg` turns it off; a container must allow the user namespaces it
-needs (see the browser hand in the kit that runs one) rather than pass
-`--no-sandbox`.
+group the hand kills when it ends. It gets only the environment a browser
+needs (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LANGUAGE`, `TZ`, `TMPDIR`,
+`LC_*`, `XDG_*`, `FONTCONFIG_*`), never the hand's other variables. It
+speaks CDP on a pipe, so it opens no port another process could drive. Its
+own sandbox is on unless a `--browser-arg` turns it off; a container must
+allow the user namespaces it needs (see the browser hand in the kit that
+runs one) rather than pass `--no-sandbox`. A hand that starts a browser
+removes the directories of browsers whose hands died without doing so: only
+its user's, and never through a link.
 
-`--browser-allow` holds each document the browser loads, in every tab and
-frame, redirects and links a page follows included, until its host is
-checked, and fails it if the host is not listed. It does not check a page's
-own requests, such as `fetch()` or images: a page on an allowed host can
-still send what it holds anywhere. A tab whose requests cannot be held is
-closed before it runs. Hosts are compared as the browser writes them, so
-`user@host`, ports and `\` tricks do not pass.
+Every request the browser makes, of every kind, in every tab, frame of
+another site and worker, is held until its host is checked. Each new
+target is set up to be held, and to have the frames and workers it starts
+set up too, before it runs; one that cannot be is never run. A request is
+refused if:
+
+- `--browser-allow` is set and does not name its host;
+- or its host is private, unless `--browser-private` is set or
+  `--browser-allow` names it: an IP address that is loopback, RFC 1918,
+  link-local (cloud metadata), shared or CGNAT (`100.64.0.0/10`, which is
+  Tailscale's), IPv6 unique-local or link-local, or an IPv4 address in IPv6;
+  `localhost` and the names under it; a name of one label; and names under
+  `.local`, `.lan`, `.internal`, `.intranet`, `.home.arpa` and `.ts.net`.
+
+Hosts are compared as the browser writes them, so `user@host`, ports, `\`,
+decimal and hex addresses do not pass.
+
+What CDP never holds, the browser is told to refuse itself, through its
+proxy settings: web sockets, and connections it would open before it is
+asked, which its network prediction, turned off in the profile, would make.
+With `--browser-allow`, every host it does not name goes to a proxy that
+cannot be reached. Without it, a proxy script sends private hosts there;
+Chromium never asks such a script about loopback and link-local hosts, so
+a page on a public host can still open a web socket to `127.0.0.1` or
+`169.254.169.254`, though no other request. An attached browser
+(`--browser-connect`) has its requests held, but not its proxy set.
+
+Checking every request costs little: a page of 200 requests on loopback
+took about 80 ms in place of 65 ms.
+
+The private networks are known by the host as written, not by the address
+it resolves to: a public name whose DNS answers with a private address
+(DNS rebinding) is let through. `--browser-allow` with only public hosts
+closes most of that gap, as the page can then reach only names its owner
+controls; a container on a network of its own (see the kit's browser hand)
+closes the rest.
+
+Downloads are refused unless `--browser-downloads`. Each is saved under its
+id in a directory of its own, then moved to its name when it ends; one that
+would take the downloads past `--browser-download-max`, or past 100, is
+cancelled and removed.
+
+What a page says is data. Each page the model reads starts with a line that
+says so, and its title is quoted, but a page can still write words meant to
+steer the model: a mind that browses must not trust what it reads there.
 
 `eval` is off unless `--browser-eval`: it runs whatever JavaScript the
 model writes, in whatever page is open, signed in or not. A kept profile

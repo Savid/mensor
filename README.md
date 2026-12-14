@@ -74,7 +74,7 @@ curl -sN $api/m/events
 | `commands` | `bash` | A command: 10 minutes unless `timeoutMs` says, 64 KiB of output a stream. |
 | `files` | `read`, `write`, `edit`, `list` | A relative path starts at `--dir`; nothing confines it. `read` returns at most 256 KiB. |
 | `fetch` | `fetch` | An HTTP request. Cloudflare only. |
-| `browser` | `open`, `snapshot`, `click`, `type`, `key`, `scroll`, `screenshot`, `tabs`, `tab`, `close`, `back`, `forward`, `wait`, and `eval` with `--browser-eval` | A Chromium it starts on the first call, CDP on a pipe and no port, or one it attaches to. A page reads as its accessibility tree, each element it can act on a ref such as `r15`, at most 400 refs and 24 KiB a call; a screenshot is a PNG of at most 1568 px a side. Not in `--capabilities` unless named. |
+| `browser` | `open`, `snapshot`, `click`, `type`, `key`, `scroll`, `screenshot`, `tabs`, `tab`, `close`, `back`, `forward`, `wait`, and `eval` with `--browser-eval` | A Chromium it starts on the first call, CDP on a pipe and no port, or one it attaches to. A page reads as its accessibility tree, marked as untrusted page content, each element it can act on a ref such as `r15`, at most 400 refs and 24 KiB a call; a ref of a page that has gone acts on nothing; a screenshot is a PNG of at most 1568 px a side. Not in `--capabilities` unless named. |
 | `clone` | | Copies the hand, for `fork` and `clone_hand`. |
 | `screen` | `look`, `screenshot`, `tap`, `swipe`, `type`, `key`, `launch`, `wait` | An Android phone's screen, through `/system/bin`, with the hand as root. `look` lists the elements as text, at most 300 and 16 KiB; `screenshot` is a PNG, its longer edge at most 1568 pixels, and coordinates are its pixels. Each action answers with the view after it. Refuses to read or work the apps in `--screen-deny`, and to read the notification shade or lock screen, which can show them. |
 
@@ -140,8 +140,10 @@ released every hand: release a dead one with `POST /v1/minds/{m}/release`.
 | `--browser-bin` | Chromium on `PATH` | The browser `browser` starts: the first of `chromium`, `chromium-browser`, `google-chrome-stable`, `google-chrome`, `chrome`. |
 | `--browser-connect` | none | A running browser's `webSocketDebuggerUrl` to attach to, in place of starting one. |
 | `--browser-profile` | new each start | A profile directory under `--dir` that is kept, so sign-ins last. One browser at a time can use it: clones share it. |
-| `--browser-allow` | any host | The only hosts a page may come from, `example.org` or `*.example.org`, in any tab and frame, redirects and links included. Documents only: a page's own requests are not checked. |
+| `--browser-allow` | any public host | The only hosts the browser may load anything from, `example.org` or `*.example.org`: pages, frames, redirects, images, scripts, `fetch()` and web sockets, in any tab, frame or worker. A host named here is reached even if private. |
+| `--browser-private` | off | Lets the browser reach private networks: loopback, LAN, link-local, Tailscale and other CGNAT addresses, IPv6 ULA, `localhost` and local names such as `*.local`. |
 | `--browser-downloads` | refused | Where downloads go, under `--dir`. |
+| `--browser-download-max` | 200 | The most megabytes downloads may take, those already there included; a browser makes at most 100. |
 | `--browser-eval` | off | Offers `eval`, which runs the model's JavaScript in the page. |
 | `--browser-arg` | none | One more argument for the browser it starts; repeat for more. |
 
