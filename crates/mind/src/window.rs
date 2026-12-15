@@ -293,10 +293,11 @@ fn conversation(
                     })
                     .collect();
             }
-            // An outcome answers a tool use of the step before it.
+            // An outcome answers a tool use of the step before it: none
+            // before the first step counted, which asks of none.
             Item::Outcome {
                 tool_use, outcome, ..
-            } if counted => {
+            } => {
                 let open = asked
                     .iter_mut()
                     .find(|(id, ended)| *id == tool_use && ended.is_none());

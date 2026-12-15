@@ -133,13 +133,6 @@ pub enum State {
     Ended,
 }
 
-impl State {
-    /// Whether the mind is at rest: idle, or ended.
-    pub fn rests(self) -> bool {
-        matches!(self, Self::Idle | Self::Ended)
-    }
-}
-
 /// What a mind is doing, told from its history.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Status {
