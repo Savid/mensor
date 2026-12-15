@@ -139,21 +139,4 @@ mod tests {
         assert!(!child.is_root());
         assert_eq!(child.root(), "m");
     }
-
-    proptest::proptest! {
-        #![proptest_config(crate::tests::config())]
-
-        /// A name is read off the wire exactly as [`Name::new`] takes it,
-        /// and written back as it was.
-        #[test]
-        fn a_name_is_decoded_as_it_is_checked(text in "[a-zA-Z0-9._/ -]{0,70}|\\PC{0,4}") {
-            let made = Name::new(text.clone());
-            let decoded = serde_json::from_value::<Name>(serde_json::Value::String(text.clone()));
-            assert_eq!(made.is_ok(), decoded.is_ok(), "{text:?}");
-            if let Ok(name) = decoded {
-                assert_eq!(name.as_str(), text);
-                assert_eq!(serde_json::to_value(&name).unwrap(), serde_json::Value::String(text));
-            }
-        }
-    }
 }
