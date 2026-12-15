@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use clap::Args;
 use mensor_mind::{
-    MAX_IMAGE_BYTES, MIN_IMAGE_BYTES, MemoryStore, MindSettings, MindTool, NoMindTool, Settings,
-    Store, Trim,
+    AllThinking, MAX_IMAGE_BYTES, MIN_IMAGE_BYTES, MemoryStore, MindSettings, MindTool, NoMindTool,
+    Settings, Store, Trim,
 };
 use mensor_mind_host::{Config, Host, Model, Provider, Token};
 use mensor_model::ToolImages;
@@ -97,13 +97,21 @@ pub struct Hosting {
     /// for Chat Completions, which refuses an image in a tool message.
     #[arg(long, value_parser = tool_images)]
     tool_images: Option<ToolImages>,
+    /// Send the model every step's thinking, not only the newest's: for a
+    /// server that reads its cache of a conversation only up to the first
+    /// change, such as a local one. Claude takes the newest without the
+    /// older. Only the Messages API sends thinking back.
+    #[arg(long)]
+    all_thinking: bool,
     /// Show the model no image a result carries, but a one-line note of
     /// each: for a model that reads no images.
     #[arg(long)]
     no_images: bool,
     /// How many images, the newest, one request shows: older ones are told
     /// in a line each. New results can exceed this count within the limit
-    /// on image data, `--max-image-bytes`.
+    /// on image data, `--max-image-bytes`. Past it, a trim keeps the newest
+    /// half, rounded up, so the model's cache reads on until it is reached
+    /// again.
     #[arg(long, default_value_t = 3)]
     max_images: usize,
     /// How many bytes of base64 image data a mind holds in its window, the
@@ -203,7 +211,7 @@ pub async fn open(hosting: Hosting) -> Result<(Host, TcpListener), String> {
         None => None,
     };
     let store = store(hosting.store.as_deref()).await?;
-    let (model, models) = models(&hosting, |name| std::env::var(name).ok())?;
+    let (model, models, all_thinking) = models(&hosting, |name| std::env::var(name).ok())?;
     let config = Config {
         token,
         mind: Settings {
@@ -216,6 +224,7 @@ pub async fn open(hosting: Hosting) -> Result<(Host, TcpListener), String> {
             images: !hosting.no_images,
             max_images: hosting.max_images,
             max_image_bytes: hosting.max_image_bytes,
+            all_thinking,
             max_clones: hosting.max_clones,
             max_forks: hosting.max_forks.0,
             tools: hosting.mind_tools.0,
@@ -244,12 +253,14 @@ pub async fn open(hosting: Hosting) -> Result<(Host, TcpListener), String> {
 /// The models a host offers beside its own, by name.
 type Offered = BTreeMap<String, Arc<dyn Model>>;
 
-/// The host's own model, and every other it offers, each asked with the
-/// variables `var` gives. Models behind one API share a client.
+/// The host's own model, every other it offers, each asked with the
+/// variables `var` gives, and with `--all-thinking` those sent every step's
+/// reasoning: the ones behind the Messages API, by name, `None` for the
+/// host's own. Models behind one API share a client.
 fn models(
     hosting: &Hosting,
     var: impl Fn(&str) -> Option<String>,
-) -> Result<(Arc<dyn Model>, Offered), String> {
+) -> Result<(Arc<dyn Model>, Offered, AllThinking), String> {
     let own =
         mensor_model::Config::from_vars(&hosting.model, &var).map_err(|error| error.to_string())?;
     if let Some(effort) = &hosting.effort {
@@ -272,11 +283,20 @@ fn models(
         if let Some(placed) = hosting.tool_images {
             config.tool_images = placed;
         }
+        // Only the Messages API sends thinking back.
+        config.all_thinking = hosting.all_thinking && config.api == mensor_model::Api::Messages;
         let api = config.api;
         let model: Arc<dyn Model> =
             Arc::new(Provider::new(config).map_err(|error| error.to_string())?);
         clients.push((api, Arc::clone(&model)));
         Ok::<_, String>(model)
+    };
+    let thinks = |config: &mensor_model::Config| {
+        hosting.all_thinking && config.api == mensor_model::Api::Messages
+    };
+    let mut all_thinking = AllThinking {
+        own: thinks(&own),
+        ..AllThinking::default()
     };
     let own_name = own.model.clone();
     let model = client(own, hosting.effort.clone())?;
@@ -288,9 +308,10 @@ fn models(
         if name == own_name || models.contains_key(&name) {
             return Err(format!("{name} is offered twice"));
         }
+        all_thinking.offered.insert(name.clone(), thinks(&config));
         models.insert(name, client(config, None)?);
     }
-    Ok((model, models))
+    Ok((model, models, all_thinking))
 }
 
 /// Where every history is kept: the `SQLite` file `path`, the Postgres
@@ -416,6 +437,8 @@ mod tests {
         let images = parsed(&[]).unwrap();
         assert_eq!(images.tool_images, None, "each API's own");
         assert!(!images.no_images);
+        assert!(!images.all_thinking);
+        assert!(parsed(&["--all-thinking"]).unwrap().all_thinking);
         assert_eq!(images.max_images, 3);
         assert_eq!(images.max_image_bytes, MAX_IMAGE_BYTES);
         let images = parsed(&[
@@ -467,14 +490,48 @@ mod tests {
             "claude-haiku-5-5,responses:gpt-6.2,chat:gpt-6.1",
         ])
         .unwrap();
-        let (own, offered) = models(&hosting, keys).unwrap();
-        let names: Vec<&str> = offered.keys().map(String::as_str).collect();
-        assert_eq!(names, ["claude-haiku-5-5", "gpt-6.1", "gpt-6.2"]);
+        let (own, offered, all_thinking) = models(&hosting, keys).unwrap();
+        let offered_names: Vec<&str> = offered.keys().map(String::as_str).collect();
+        assert_eq!(offered_names, ["claude-haiku-5-5", "gpt-6.1", "gpt-6.2"]);
         // Models behind one API share its client; the others take any effort.
         assert!(Arc::ptr_eq(&offered["claude-haiku-5-5"], &own));
         assert!(!Arc::ptr_eq(&offered["gpt-6.1"], &offered["gpt-6.2"]));
         assert!(own.efforts().is_some());
         assert_eq!(offered["gpt-6.2"].efforts(), None);
+        assert!(!all_thinking.sends(None), "without --all-thinking");
+        assert!(!all_thinking.offered.values().any(|sends| *sends));
+
+        // Only the models behind the Messages API are sent every step's
+        // thinking, the host's own as `None` too.
+        let thinking = parsed(&[
+            "--model",
+            "claude-opus-5-5",
+            "--models",
+            "claude-haiku-5-5,responses:gpt-6.2,chat:gpt-6.1",
+            "--all-thinking",
+        ])
+        .unwrap();
+        let (_, _, all_thinking) = models(&thinking, keys).unwrap();
+        assert_eq!(
+            all_thinking,
+            AllThinking {
+                own: true,
+                offered: BTreeMap::from([
+                    ("claude-haiku-5-5".to_owned(), true),
+                    ("gpt-6.1".to_owned(), false),
+                    ("gpt-6.2".to_owned(), false),
+                ]),
+            }
+        );
+        // As the host asks them: its own by its name and by none, and a model
+        // it no longer offers by its own too.
+        for asked in [None, Some("claude-opus-5-5"), Some("claude-gone-1")] {
+            assert!(all_thinking.sends(asked), "{asked:?}");
+        }
+        assert!(!all_thinking.sends(Some("gpt-6.2")));
+        let gpt = parsed(&["--model", "responses:gpt-6.2", "--all-thinking"]).unwrap();
+        let gpt = models(&gpt, keys).unwrap().2;
+        assert!(!gpt.sends(None) && !gpt.sends(Some("claude-gone-1")));
 
         let twice = parsed(&["--models", "claude-haiku-5-5,messages:claude-haiku-5-5"]);
         let error = models(&twice.unwrap(), keys).unwrap_err();

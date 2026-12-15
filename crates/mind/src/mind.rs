@@ -298,14 +298,22 @@ pub struct Settings {
     /// is a one-line note in its result, as one left out is.
     pub images: bool,
     /// How many images a request shows, the newest: before one would show
-    /// more, an [`Item::ImagesTrimmed`] leaves the older out. Those of
-    /// results no step has seen may exceed this count within the byte limit.
+    /// more, an [`Item::ImagesTrimmed`] leaves the older out, all but the
+    /// newest half, rounded up, so the images after it only add to the
+    /// conversation until the count is reached again. Those of results no
+    /// step has seen may exceed this count within the byte limit.
     pub max_images: usize,
     /// How many bytes of image data, as base64, the mind holds of the
     /// images its window shows, the newest: before it would hold more, an
     /// [`Item::ImagesTrimmed`] leaves the older out, shown or not, and the
     /// mind lets go of their data. Its store keeps it.
     pub max_image_bytes: usize,
+    /// Which models are sent every step's reasoning, not only the newest
+    /// step's, as those behind the Messages API are with a host's
+    /// `--all-thinking`. While the mind asks one of them, after a switch
+    /// too, a trim, which leaves results out and never reasoning, is weighed
+    /// against all of it, and so is the request it would cut down.
+    pub all_thinking: AllThinking,
     /// How many clones the mind may have made with `clone_hand` and not
     /// released. Hands that join by themselves are not counted.
     pub max_clones: usize,
@@ -349,10 +357,33 @@ impl Default for Settings {
             // takes up to 512 MiB of inline images a request:
             // https://developers.openai.com/api/docs/guides/images-vision.
             max_image_bytes: MAX_IMAGE_BYTES,
+            all_thinking: AllThinking::default(),
             max_clones: 4,
             max_forks: Some(64),
             tools: MindTool::ALL.to_vec(),
         }
+    }
+}
+
+/// Which models a host sends every step's reasoning, as it routes them: a
+/// model it does not offer, or no longer does, is asked by its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AllThinking {
+    /// Whether its own model is: the one that asks a mind that names no
+    /// model, its own name, or one the host does not offer.
+    pub own: bool,
+    /// The other models it offers, by name, and whether each is.
+    pub offered: BTreeMap<String, bool>,
+}
+
+impl AllThinking {
+    /// Whether `model`, as a mind names it, is sent every step's reasoning.
+    #[must_use]
+    pub fn sends(&self, model: Option<&str>) -> bool {
+        model
+            .and_then(|model| self.offered.get(model))
+            .copied()
+            .unwrap_or(self.own)
     }
 }
 
@@ -2614,15 +2645,7 @@ impl Mind {
     /// fingerprint is taken from the request as it is sent, and decides
     /// whose reasoning its messages carry.
     fn request(&self) -> (ModelRequest, String) {
-        let mut request = ModelRequest {
-            seen: self.length(),
-            model: self.settings.own.model.clone(),
-            effort: self.settings.own.effort.clone(),
-            system: self.settings.own.system.clone(),
-            messages: Vec::new(),
-            tools: self.table().tools(),
-            text_only: false,
-        };
+        let mut request = self.unsaid();
         let under = request.fingerprint();
         let max = self.settings.max_results;
         let images = self.settings.images;
@@ -2632,6 +2655,36 @@ impl Mind {
             request.text_only = true;
         }
         (request, under)
+    }
+
+    /// The next request with no messages yet: what its fingerprint is
+    /// taken from.
+    fn unsaid(&self) -> ModelRequest {
+        ModelRequest {
+            seen: self.length(),
+            model: self.settings.own.model.clone(),
+            effort: self.settings.own.effort.clone(),
+            system: self.settings.own.system.clone(),
+            messages: Vec::new(),
+            tools: self.table().tools(),
+            text_only: false,
+        }
+    }
+
+    /// The fingerprint whose steps' reasoning a request sends whole: the
+    /// next request's when the model the mind asks now is sent every step's
+    /// reasoning, and none when it is sent the newest's alone, which a trim
+    /// does not weigh.
+    fn reasoned_under(&self) -> String {
+        if self
+            .settings
+            .all_thinking
+            .sends(self.settings.own.model.as_deref())
+        {
+            self.unsaid().fingerprint()
+        } else {
+            String::new()
+        }
     }
 
     /// Whether the request `messages` make would hold `compact_at` tokens
@@ -2679,11 +2732,12 @@ impl Mind {
         let at = trim.at.or(self.settings.compact_at)?;
         let at = self.settings.compact_at.map_or(at, |limit| limit.min(at));
         let (max, images) = (self.settings.max_results, self.settings.images);
-        if self.counted(&window(&self.items, self.before, max, images, ""))? < at {
+        let under = self.reasoned_under();
+        if self.counted(&window(&self.items, self.before, max, images, &under))? < at {
             return None;
         }
         let before = self.trim_point(trim.keep)?;
-        let sent = |trimmed| sent(&self.items, self.before, max, images, trimmed);
+        let sent = |trimmed| sent(&self.items, self.before, max, images, &under, trimmed);
         (sent(before) * 2 <= sent(trimmed(&self.items))).then_some(before)
     }
 
@@ -2724,7 +2778,8 @@ impl Mind {
         let own = self.settings.own.trim.map_or(0, |trim| trim.keep);
         let keep = keep.unwrap_or(own);
         let (max, images) = (self.settings.max_results, self.settings.images);
-        let sent = |trimmed| sent(&self.items, self.before, max, images, trimmed);
+        let under = self.reasoned_under();
+        let sent = |trimmed| sent(&self.items, self.before, max, images, &under, trimmed);
         if let Some(before) = self.trim_point(keep)
             && sent(before) < sent(trimmed(&self.items))
         {

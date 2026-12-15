@@ -162,7 +162,7 @@ fn body<'a>(config: &'a Config, request: &'a ModelRequest, drop_reasoning: bool)
                 input_schema: &tool.input,
             })
             .collect(),
-        messages: conversation(&request.messages, config.tool_images),
+        messages: conversation(&request.messages, config.tool_images, config.all_thinking),
         // A history only grows, so each request extends the last one's
         // prefix, up to the thinking it leaves out.
         cache_control: BREAKPOINT.clone(),
@@ -189,23 +189,28 @@ fn thinking(drop_reasoning: bool) -> Value {
 /// Where the prompt's cache is written: up to the block that carries it.
 static BREAKPOINT: LazyLock<Value> = LazyLock::new(|| json!({"type": "ephemeral"}));
 
-/// The conversation as sent. Only the newest assistant message that holds
-/// thinking sends it: Claude takes the newest thinking without the older,
-/// and a tool loop's older thinking is a large share of its history. A
-/// message whose thinking is left out changes the prefix of every request
-/// after it, so the message before the newest thinking carries a breakpoint:
-/// the next request, which leaves that thinking out too, reads the cache up
-/// to there.
-fn conversation(messages: &[Message], images: ToolImages) -> Vec<Said<'_>> {
+/// The conversation as sent. Unless `all_thinking`, only the newest
+/// assistant message that holds thinking sends it: Claude takes the newest
+/// thinking without the older, and a tool loop's older thinking is a large
+/// share of its history. A message whose thinking is left out changes the
+/// prefix of every request after it, so the message before the newest
+/// thinking carries a breakpoint: the next request, which leaves that
+/// thinking out too, reads the cache up to there. With `all_thinking` every
+/// request only adds to the one before it.
+fn conversation(messages: &[Message], images: ToolImages, all_thinking: bool) -> Vec<Said<'_>> {
     let thought = messages.iter().rposition(|message| {
         message.role == Role::Assistant && message.content.iter().any(is_thinking)
     });
     let mut conversation: Vec<Said<'_>> = Vec::new();
     for (at, message) in messages.iter().enumerate() {
-        let thinks = Some(at) == thought;
-        if thinks && let Some(before) = conversation.last_mut() {
+        let newest = Some(at) == thought;
+        if newest
+            && !all_thinking
+            && let Some(before) = conversation.last_mut()
+        {
             mark(&mut before.content);
         }
+        let thinks = newest || all_thinking;
         conversation.extend(said(message, thinks, images));
     }
     conversation
@@ -666,6 +671,71 @@ mod tests {
             .map(|block| &block["content"])
             .collect();
         assert_eq!(marked, [&json!("out 1")]);
+
+        // With all thinking, every step's goes back as it came, and the
+        // breakpoint stays where every request puts it.
+        let mut all = config();
+        all.all_thinking = true;
+        let written_all = written(&all, &request, false);
+        let messages = written_all["messages"].as_array().unwrap();
+        assert_eq!(
+            messages[1]["content"].as_array().unwrap()[..3],
+            [
+                thinking("s1"),
+                json!({"type": "redacted_thinking", "data": "r1"}),
+                fallback.clone()
+            ]
+        );
+        assert_eq!(messages[3]["content"][0], thinking("s2"));
+        assert!(
+            messages
+                .iter()
+                .flat_map(|message| message["content"].as_array().unwrap())
+                .all(|block| block.get("cache_control").is_none())
+        );
+    }
+
+    #[test]
+    fn with_all_thinking_each_request_only_adds_to_the_one_before() {
+        let thinking =
+            |signature: &str| json!({"type": "thinking", "thinking": "", "signature": signature});
+        let mut request = request();
+        request.messages.truncate(1);
+        let mut config = config();
+        config.all_thinking = true;
+        let mut before: Vec<Value> = Vec::new();
+        for n in 1..=3 {
+            request.messages.push(Message {
+                role: Role::Assistant,
+                content: vec![
+                    Content::Other(thinking(&format!("s{n}"))),
+                    Content::ToolUse {
+                        id: format!("tu_{n}"),
+                        name: "bash".into(),
+                        input: json!({"command": "ls"}),
+                    },
+                ],
+            });
+            request.messages.push(Message {
+                role: Role::User,
+                content: vec![Content::ToolResult {
+                    tool_use: format!("tu_{n}"),
+                    text: format!("out {n}"),
+                    error: false,
+                    images: Vec::new(),
+                }],
+            });
+            let sent = written(&config, &request, false)["messages"]
+                .as_array()
+                .unwrap()
+                .clone();
+            assert_eq!(
+                sent[..before.len()],
+                before[..],
+                "step {n} changed what was sent"
+            );
+            before = sent;
+        }
     }
 
     #[test]

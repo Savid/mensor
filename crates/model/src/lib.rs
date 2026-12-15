@@ -183,6 +183,13 @@ pub struct Config {
     /// Where the images a tool returned go: [`Api::tool_images`] unless a
     /// host says.
     pub tool_images: ToolImages,
+    /// Whether every step's thinking goes back to the model, not only the
+    /// newest's. Claude takes the newest without the older. A server that
+    /// keeps a conversation's cache as it was sent, such as a local one,
+    /// reads it only up to the first block that changed, and older
+    /// thinking left out is such a change. Only the Messages API sends
+    /// thinking back.
+    pub all_thinking: bool,
 }
 
 impl Config {
@@ -199,6 +206,7 @@ impl Config {
             max_retries: 4,
             timeout: Duration::from_mins(10),
             tool_images: Api::Messages.tool_images(),
+            all_thinking: false,
         }
     }
 
