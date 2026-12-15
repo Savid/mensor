@@ -39,3 +39,28 @@ pub use settle::{Plan, Settled, settle};
 /// A hand tells it from any other 403 by it.
 pub const NOT_LOCAL: &str =
     "this host has no token, so it serves only requests from its own machine";
+
+#[cfg(test)]
+mod tests {
+    use proptest::test_runner::{Config, RngSeed};
+
+    /// The seed every property here starts from, unless `PROPTEST_RNG_SEED`
+    /// says another: the same as the mind's.
+    const PROPERTY_SEED: u64 = 0x6d65_6e73_6f72;
+
+    /// Properties run 256 cases from [`PROPERTY_SEED`], the same each run,
+    /// unless `PROPTEST_CASES` or `PROPTEST_RNG_SEED` say otherwise.
+    pub(crate) fn config() -> Config {
+        let mut config = Config {
+            failure_persistence: None,
+            ..Config::default()
+        };
+        if std::env::var_os("PROPTEST_CASES").is_none() {
+            config.cases = 256;
+        }
+        if std::env::var_os("PROPTEST_RNG_SEED").is_none() {
+            config.rng_seed = RngSeed::Fixed(PROPERTY_SEED);
+        }
+        config
+    }
+}

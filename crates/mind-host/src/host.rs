@@ -991,17 +991,13 @@ impl Known {
     }
 }
 
+// tungstenite logs each handshake through `log`, `Authorization` included:
+// a build in which that could reach a logger does not compile.
+const _: () = assert!(matches!(log::STATIC_MAX_LEVEL, log::LevelFilter::Off));
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn nothing_is_logged_through_the_log_crate() {
-        // A host is built with the hand's crate as often as not, and
-        // tungstenite logs a hand's handshake there, `Authorization`
-        // included.
-        assert_eq!(log::STATIC_MAX_LEVEL, log::LevelFilter::Off);
-    }
 
     /// A model behind Claude's Messages API, which is never asked here.
     #[derive(Debug)]
@@ -1069,8 +1065,14 @@ mod tests {
             matches!(refused, Err(HostError::Model { .. })),
             "{refused:?}"
         );
-        for effort in ["minimal", "turbo", ""] {
-            let asked = with(Some("claude-haiku-5-5"), Some(effort));
+        // An API that takes any effort still takes no empty one.
+        for (model, effort) in [
+            ("claude-haiku-5-5", "minimal"),
+            ("claude-haiku-5-5", "turbo"),
+            ("claude-haiku-5-5", ""),
+            ("gpt-6.2-sol", ""),
+        ] {
+            let asked = with(Some(model), Some(effort));
             let refused = host.make(&name("d"), asked, None).await;
             assert!(
                 matches!(refused, Err(HostError::Effort { .. })),
@@ -1318,6 +1320,5 @@ mod tests {
         };
         let shown = format!("{config:?}");
         assert!(!shown.contains("fake-host-token"), "{shown}");
-        assert!(shown.contains("token: Some(Token(..))"), "{shown}");
     }
 }

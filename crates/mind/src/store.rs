@@ -84,8 +84,8 @@ pub struct MindSettings {
 pub struct Trim {
     /// How many of the newest results stay whole.
     pub keep: u64,
-    /// How many tokens a request may hold before the mind trims, counted
-    /// as for a summary. Left out, it trims where it would sum up.
+    /// From how many tokens of a request the mind trims, counted as for a
+    /// summary. Left out, it trims where it would sum up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,
 }
@@ -566,5 +566,18 @@ mod tests {
                 trim,
             }
         );
+        // A mind's own trim is kept over its host's.
+        let keep_one = MindSettings {
+            trim: Some(Trim { keep: 1, at: None }),
+            ..MindSettings::default()
+        };
+        let keep_five = MindSettings {
+            trim: Some(Trim {
+                keep: 5,
+                at: Some(9),
+            }),
+            ..MindSettings::default()
+        };
+        assert_eq!(keep_one.clone().or(&keep_five), keep_one);
     }
 }

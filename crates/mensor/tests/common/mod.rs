@@ -112,15 +112,15 @@ pub(crate) fn ends(pid: u32) {
     }
 }
 
-/// Whether `test` cannot show what it is for, because it runs as root, who
-/// reads every process however it is set. It says so on standard error, so
-/// that the pass it leaves is not taken for one that tested something.
+/// Refuses to run as root, who reads every process and file however it is
+/// set, so a test that shows something is kept from a user would pass
+/// without showing it. CI runs as a user.
 #[cfg(target_os = "linux")]
-pub(crate) fn skipped_as_root(test: &str) -> bool {
+pub(crate) fn not_root() {
     use std::os::unix::fs::MetadataExt;
     let root = std::fs::metadata("/proc/self").is_ok_and(|me| me.uid() == 0);
-    if root {
-        eprintln!("SKIPPED {test}: as root, which reads every process however it is set");
-    }
-    root
+    assert!(
+        !root,
+        "run this test as a user: root reads what it is kept from"
+    );
 }

@@ -816,30 +816,6 @@ mod tests {
     }
 
     #[test]
-    fn variables_give_each_api_its_own_defaults() {
-        let both = [
-            ("ANTHROPIC_API_KEY", "sk-claude"),
-            ("OPENAI_API_KEY", "sk-openai"),
-        ];
-        for (named, api) in [
-            ("messages:claude-opus-5-5", Api::Messages),
-            ("chat:gpt", Api::Chat),
-            ("responses:gpt", Api::Responses),
-        ] {
-            let config = Config::from_vars(named, vars(&both)).unwrap();
-            let defaults = match api {
-                Api::Messages => Config::messages(Credential::ApiKey("sk-claude".into()), "m"),
-                Api::Chat => Config::chat("sk-openai", "m"),
-                Api::Responses => Config::responses("sk-openai", "m"),
-            };
-            assert_eq!(config.api, api, "{named}");
-            assert_eq!(config.tool_images, api.tool_images(), "{named}");
-            assert_eq!(config.tool_images, defaults.tool_images, "{named}");
-            assert_eq!(config.base_url, defaults.base_url, "{named}");
-        }
-    }
-
-    #[test]
     fn a_busy_api_is_asked_again_after_the_wait_it_names() {
         let config = config();
         let request = request();

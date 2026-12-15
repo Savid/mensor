@@ -480,9 +480,10 @@ mod tests {
     #[tokio::test]
     async fn a_hidden_variable_is_not_in_a_commands_environment() {
         // HOME stands in for a credential: bash gives it no default.
-        if std::env::var_os("HOME").is_none() {
-            return;
-        }
+        assert!(
+            std::env::var_os("HOME").is_some(),
+            "the test needs HOME set"
+        );
         let (_dir, commands) = here();
         let seen = bash(&commands, json!({"command": "echo ${HOME:+set}"})).await;
         assert_eq!(seen["stdout"], json!("set\n"));

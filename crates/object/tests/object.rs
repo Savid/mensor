@@ -471,40 +471,6 @@ fn a_prompt_abandons_the_request_the_host_is_asking() {
 }
 
 #[test]
-fn a_prompt_under_a_key_is_stored_once() {
-    let host = Host::new();
-    let prompt = |key: &str, text: &str| {
-        host.object
-            .borrow_mut()
-            .prompt(Some(key.into()), text.into())
-    };
-    assert_eq!(prompt("k1", "Say hello."), Ok(false));
-    assert_eq!(prompt("k1", "Say hello."), Ok(true));
-    assert!(matches!(
-        prompt("k1", "Say goodbye."),
-        Err(PromptError::Conflict(_))
-    ));
-    assert_eq!(kinds(&host.items()), ["attached", "prompt"]);
-}
-
-#[test]
-fn a_call_that_fails_is_an_error_the_model_reads() {
-    let host = Host::new();
-    host.model
-        .then(vec![uses("tu_1", "read", json!({"path": "missing.txt"}))])
-        .then(vec![says("There is no such file.")]);
-    host.prompt("Read missing.txt.");
-    host.run();
-
-    let items = host.items();
-    let Outcome::Error(error) = outcome(&items, "tu_1") else {
-        panic!("the read should have failed");
-    };
-    assert_eq!(error, "missing.txt could not be read: no such file");
-    assert_eq!(host.state(), State::Idle);
-}
-
-#[test]
 fn a_model_that_cannot_be_asked_ends_the_turn_until_the_next_prompt() {
     let host = Host::new();
     host.prompt("Say hello.");

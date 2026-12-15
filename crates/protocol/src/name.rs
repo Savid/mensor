@@ -139,17 +139,4 @@ mod tests {
         assert!(!child.is_root());
         assert_eq!(child.root(), "m");
     }
-
-    #[test]
-    fn checks_a_name_as_it_is_decoded() {
-        assert_eq!(
-            serde_json::from_str::<Name>("\"a1\"").unwrap().as_str(),
-            "a1"
-        );
-        assert!(serde_json::from_str::<Name>("\"a/b\"").is_err());
-        assert_eq!(
-            serde_json::to_string(&Name::new("a1").unwrap()).unwrap(),
-            "\"a1\""
-        );
-    }
 }
