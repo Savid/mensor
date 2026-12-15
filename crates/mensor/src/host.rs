@@ -86,6 +86,12 @@ pub struct Hosting {
     /// for Chat Completions, which refuses an image in a tool message.
     #[arg(long, value_parser = tool_images)]
     tool_images: Option<ToolImages>,
+    /// Send the model every step's thinking, not only the newest's: for a
+    /// server that reads its cache of a conversation only up to the first
+    /// change, such as a local one. Claude takes the newest without the
+    /// older. Only the Messages API sends thinking back.
+    #[arg(long)]
+    all_thinking: bool,
     /// Show the model no image a result carries, but a one-line note of
     /// each: for a model that reads no images.
     #[arg(long)]
@@ -252,6 +258,7 @@ fn models(
         if let Some(placed) = hosting.tool_images {
             config.tool_images = placed;
         }
+        config.all_thinking = hosting.all_thinking;
         let api = config.api;
         let model: Arc<dyn Model> =
             Arc::new(Provider::new(config).map_err(|error| error.to_string())?);
@@ -396,6 +403,8 @@ mod tests {
         let images = parsed(&[]).unwrap();
         assert_eq!(images.tool_images, None, "each API's own");
         assert!(!images.no_images);
+        assert!(!images.all_thinking);
+        assert!(parsed(&["--all-thinking"]).unwrap().all_thinking);
         assert_eq!(images.max_images, 3);
         assert_eq!(images.max_image_bytes, MAX_IMAGE_BYTES);
         let images = parsed(&[
