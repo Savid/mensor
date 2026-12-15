@@ -79,6 +79,9 @@ forks, and the `Store` trait (`src/store.rs`).
   counted, and shown, from its width and height alone (`image_tokens`).
 - A summary is written from text, every image a note: an image the model
   had not been shown before a summary is lost to it. This is accepted.
+- An image trim past the count keeps the newest half, rounded up, not all it
+  may: each trim changes the conversation where it starts, and the model's
+  cache reads only up to there, so trims come once in several images.
 - The image count limit spares results no step has seen. A request with
   images whose content the API refused (`ModelError::refused`: 400, 413,
   415 or 422), and an explicit `trim`, leave out all current images; after

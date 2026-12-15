@@ -76,6 +76,12 @@ fn last_since_summary(items: &[Item], named: impl Fn(&Item) -> Option<u64>) -> u
 
 /// Keep whole results, newest first. Unseen images may exceed the count,
 /// but the byte limit applies even while a step is still running.
+///
+/// A trim past `max_images` keeps the newest half of them, rounded up, not
+/// all it may: a trim changes the conversation where the oldest image it
+/// leaves out was, and the model's cache is read only up to there. Trimmed
+/// with room to spare, the images that follow add to the conversation
+/// until the count is reached again.
 pub(crate) fn image_trim(
     items: &[Item],
     before: u64,
@@ -85,16 +91,20 @@ pub(crate) fn image_trim(
     let last_step = items
         .iter()
         .rposition(|item| matches!(item, Item::Step { .. }))?;
-    let mut count = 0;
-    let mut bytes = 0_usize;
-    for (at, media) in with_images(items, before) {
-        count += media.len();
-        bytes = bytes.saturating_add(held(media));
-        if bytes > max_bytes || (at <= last_step && count > max_images) {
-            return Some(before + u64::try_from(at).unwrap_or(u64::MAX) + 1);
+    let past = |keep: usize| {
+        let mut count = 0;
+        let mut bytes = 0_usize;
+        for (at, media) in with_images(items, before) {
+            count += media.len();
+            bytes = bytes.saturating_add(held(media));
+            if bytes > max_bytes || (at <= last_step && count > keep) {
+                return Some(before + u64::try_from(at).unwrap_or(u64::MAX) + 1);
+            }
         }
-    }
-    None
+        None
+    };
+    let over = past(max_images)?;
+    Some(past(max_images.div_ceil(2)).map_or(over, |half| half.max(over)))
 }
 
 /// The index after the newest result with images in the window of
@@ -764,9 +774,10 @@ mod tests {
         assert_eq!(image_trim(&items, 0, 4, usize::MAX), None);
         // c and d have not been shown: they stay, even past the limit.
         assert_eq!(image_trim(&items, 0, 1, usize::MAX), Some(5));
-        assert_eq!(image_trim(&items, 0, 3, usize::MAX), Some(3));
+        // Past three, the newest two of the shown are kept: b goes with a.
+        assert_eq!(image_trim(&items, 0, 3, usize::MAX), Some(5));
         // Counted from where the history starts.
-        assert_eq!(image_trim(&items, 100, 3, usize::MAX), Some(103));
+        assert_eq!(image_trim(&items, 100, 3, usize::MAX), Some(105));
 
         let mut trimmed = items.to_vec();
         trimmed.push(Item::ImagesTrimmed { before: 5 });
@@ -777,6 +788,28 @@ mod tests {
         assert_eq!(image_trim(&trimmed, 0, 2, usize::MAX), None);
         assert!(images_in(&window(&trimmed, 0, usize::MAX, false, "")).is_empty());
         assert!(images_in(&to_summarise(&trimmed, 0, "sum up", usize::MAX, "")).is_empty());
+    }
+
+    #[test]
+    fn an_image_trim_leaves_room_so_the_next_images_only_add() {
+        let mut items = vec![prompt("look")];
+        let mut trims = Vec::new();
+        for n in 0..12_u32 {
+            let id = format!("t{n}");
+            items.push(step(u64::from(n) * 2 + 1, vec![tool_use(&id)]));
+            items.push(shown(&id, n + 1));
+            // The step after each result has seen it.
+            items.push(step(u64::from(n) * 2 + 2, vec![tool_use("x")]));
+            if let Some(before) = image_trim(&items, 0, 6, usize::MAX) {
+                trims.push(n);
+                items.push(Item::ImagesTrimmed { before });
+                let kept = images_in(&window(&items, 0, usize::MAX, true, ""));
+                assert_eq!(kept.len(), 3, "after the trim at image {n}: {kept:?}");
+            }
+            assert!(images_in(&window(&items, 0, usize::MAX, true, "")).len() <= 6);
+        }
+        // Past the first six, one trim for every four images, not one each.
+        assert_eq!(trims, [6, 10]);
     }
 
     #[test]
