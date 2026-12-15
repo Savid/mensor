@@ -44,6 +44,7 @@ npx wrangler@4.160.1 deploy
 | `MENSOR_EFFORT`, `MENSOR_SYSTEM` | none | Its effort and system prompt. |
 | `MENSOR_FALLBACKS` | on | `off` turns off the API's fallback model for a request Claude declines. |
 | `MENSOR_COMPACT_AT` | `150000` | Tokens before the mind summarises; `0` never does. |
+| `MENSOR_TRIM_KEEP`, `MENSOR_TRIM_AT` | none | The mind's trim, as a host's `--trim-keep` and `--trim-at`. |
 | `MENSOR_MAX_IMAGE_BYTES` | `25165824` (24 MiB) | The base64 image data a mind keeps in its window, as a host's `--max-image-bytes`; at least 1 MiB. |
 | `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` | the API's | Another address for the API. |
 | `MENSOR_RECOVERY_MS` | `30000` | How soon an object stopped mid-work is woken. |
