@@ -34,6 +34,8 @@ struct Host {
     waits: Vec<(String, Duration)>,
     /// The key of each wait that ended.
     unwatched: Vec<String>,
+    /// The `seen` of each request the mind gave up.
+    abandoned: Vec<u64>,
 }
 
 impl Host {
@@ -57,6 +59,7 @@ impl Host {
             watched: Vec::new(),
             waits: Vec::new(),
             unwatched: Vec::new(),
+            abandoned: Vec::new(),
         }
     }
 
@@ -88,6 +91,7 @@ impl Host {
                     self.waits.push((key, timeout));
                 }
                 Output::Unwatch { key } => self.unwatched.push(key),
+                Output::Abandon { seen } => self.abandoned.push(seen),
             }
         }
         // The mind holds the end of what is stored, but for the data of
@@ -425,28 +429,284 @@ fn a_prompt_mid_turn_joins_the_next_model_call() {
 }
 
 #[test]
-fn a_prompt_that_arrives_while_the_model_is_asked_gets_a_step_of_its_own() {
+fn a_prompt_that_arrives_while_the_model_is_asked_is_asked_about_at_once() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("first");
+    let first = host.asked[0].seen;
+    host.prompt("second");
+    assert_eq!(host.asked(), 2, "the model is asked again at once");
+    let second = host.asked[1].seen;
+    assert!(second > first, "with the prompt in view");
+    assert_eq!(
+        host.last_message().content,
+        vec![
+            joined("a1"),
+            Content::Text("first".into()),
+            Content::Text("second".into())
+        ]
+    );
+    assert_eq!(host.mind.state(), State::Thinking);
+
+    // The request given up answers anyway: nothing is stored or run.
+    let stored = host.stored.len();
+    let late = ModelReply {
+        model: None,
+        content: vec![bash("tu_1", "rm -rf build")],
+        stop: Stop::ToolUse,
+        usage: Usage::default(),
+    };
+    assert!(host.mind.replied(first, late).is_empty());
+    assert!(host.mind.failed(first, &ModelError::new("cut")).is_empty());
+    assert_eq!(host.stored.len(), stored);
+    assert!(host.sent().is_empty());
+
+    host.reply(vec![text("answer to both")]);
+    assert!(matches!(&host.stored[stored], Item::Step { seen, .. } if *seen == second));
+    assert_eq!(host.mind.state(), State::Idle);
+    assert_eq!(host.asked(), 2);
+}
+
+#[test]
+fn prompts_in_quick_succession_each_ask_once_with_all_of_them_in_view() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("one");
+    host.prompt("two");
+    host.prompt("three");
+    assert_eq!(host.asked(), 3, "one request for each prompt, no more");
+    let seen: Vec<u64> = host.asked.iter().map(|request| request.seen).collect();
+    assert!(seen.is_sorted() && seen[0] < seen[2]);
+    assert_eq!(host.last_message().content.len(), 4);
+
+    host.reply(vec![text("all three")]);
+    assert_eq!(host.mind.state(), State::Idle);
+    assert_eq!(host.asked(), 3);
+}
+
+#[test]
+fn a_prompt_mid_summary_waits_for_the_summary() {
+    let mut host = compacting();
+    host.prompt("list the files");
+    host.reply_costing(vec![bash("tu_1", "ls")], costing(90, 20));
+    host.result(1, json!("a.txt"));
+    assert!(host.asked.last().unwrap().text_only);
+    let asked = host.asked();
+
+    host.prompt("and count them");
+    assert_eq!(host.asked(), asked, "a summary is not given up");
+
+    host.reply_costing(vec![text("Listed the files: a.txt.")], costing(120, 10));
+    assert_eq!(host.asked(), asked + 1);
+    assert!(!host.asked.last().unwrap().text_only);
+    assert_eq!(
+        host.last_message().content.last(),
+        Some(&Content::Text("and count them".into()))
+    );
+}
+
+#[test]
+fn a_prompt_while_a_call_runs_lets_it_finish_and_drops_the_calls_not_started() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("build, test and lint");
+    host.reply(vec![
+        bash("tu_1", "cargo build"),
+        bash("tu_2", "cargo test"),
+        bash("tu_3", "cargo clippy"),
+    ]);
+    assert_eq!(host.sent(), vec![call(1, "cargo build")]);
+
+    host.prompt("skip the tests");
+    assert_eq!(host.asked(), 1, "no model is asked while a call runs");
+    assert!(host.sent().is_empty(), "the running call is not cancelled");
+    for tool_use in ["tu_2", "tu_3"] {
+        assert!(
+            matches!(outcome(&host.stored, tool_use), Outcome::NotRun(why) if why.contains("newer prompt"))
+        );
+    }
+    assert_eq!(host.mind.state(), State::Working);
+
+    host.result(1, json!("built"));
+    assert_eq!(host.sent(), vec![ack(&[1])], "nothing more runs");
+    assert_eq!(host.asked(), 2);
+    let content = &host.last_message().content;
+    assert_eq!(content[0], told("tu_1", "built"));
+    assert!(matches!(&content[1], Content::ToolResult { tool_use, .. } if tool_use == "tu_2"));
+    assert!(matches!(&content[2], Content::ToolResult { tool_use, .. } if tool_use == "tu_3"));
+    assert_eq!(content[3], Content::Text("skip the tests".into()));
+}
+
+#[test]
+fn a_prompt_while_the_hand_is_away_runs_none_of_what_waits_for_it() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("list the files");
+    host.mind.detach(&name("a1"));
+    host.reply(vec![bash("tu_1", "ls"), bash("tu_2", "rm -rf build")]);
+    // Nothing has started: the uses wait for their hand, and the prompt
+    // overtakes them.
+    host.prompt("never mind, do not touch anything");
+    for tool_use in ["tu_1", "tu_2"] {
+        assert!(
+            matches!(outcome(&host.stored, tool_use), Outcome::NotRun(why) if why.contains("newer prompt"))
+        );
+    }
+    assert_eq!(host.asked(), 1, "no model is asked without a hand");
+    host.attach(&hello("boot-1"));
+    assert!(
+        !host
+            .sent()
+            .iter()
+            .any(|message| matches!(message, FromMind::Call(_))),
+        "nothing the prompt overtook is sent"
+    );
+    assert_eq!(host.asked(), 2);
+    assert_eq!(
+        host.last_message().content.last(),
+        Some(&Content::Text("never mind, do not touch anything".into()))
+    );
+}
+
+#[test]
+fn a_call_the_hand_never_read_does_not_run_after_a_prompt() {
+    let mut host = waiting_on_a_call();
+    // The hand drops before it reads the call, and a prompt arrives.
+    host.mind.detach(&name("a1"));
+    host.prompt("never mind, count them");
+    assert_eq!(host.asked(), 1);
+    assert_eq!(host.mind.state(), State::Waiting);
+
+    // Back, it says it never read the call: it is not sent again.
+    host.attach(&hello("boot-1"));
+    assert!(
+        !host
+            .sent()
+            .iter()
+            .any(|message| matches!(message, FromMind::Call(_))),
+        "the call the prompt overtook is not sent again"
+    );
+    assert!(
+        matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(why) if why.contains("newer prompt"))
+    );
+    assert_eq!(host.asked(), 2);
+    assert_eq!(
+        host.last_message().content.last(),
+        Some(&Content::Text("never mind, count them".into()))
+    );
+}
+
+#[test]
+fn a_call_the_hand_read_runs_on_after_a_prompt() {
+    let mut host = waiting_on_a_call();
+    host.mind.detach(&name("a1"));
+    host.prompt("and count them");
+    // Back, the hand is running the call: the mind waits for it.
+    host.attach(&Hello {
+        last_id: 1,
+        running: vec![1],
+        ..hello("boot-1")
+    });
+    assert!(host.sent().is_empty());
+    assert_eq!(host.mind.state(), State::Working);
+    host.result(1, json!("Cargo.toml"));
+    assert_eq!(host.asked(), 2);
+    assert_eq!(host.last_message().content[0], told("tu_1", "Cargo.toml"));
+}
+
+#[test]
+fn a_host_withdraws_a_call_only_once_a_prompt_overtook_it() {
+    let mut host = waiting_on_a_call();
+    assert_eq!(host.mind.withdraw(&name("a1"), 1), None, "no prompt came");
+
+    host.prompt("stop listing");
+    assert_eq!(host.mind.withdraw(&name("a2"), 1), None, "not that hand's");
+    assert_eq!(host.mind.withdraw(&name("a1"), 2), None, "no such call");
+    let outputs = host.mind.withdraw(&name("a1"), 1).expect("it is withdrawn");
+    host.perform(outputs);
+    assert_eq!(host.sent(), vec![ack(&[1])]);
+    assert!(
+        matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(why) if why.contains("newer prompt"))
+    );
+    assert_eq!(host.asked(), 2);
+    assert_eq!(
+        host.mind.withdraw(&name("a1"), 1),
+        None,
+        "it has an outcome"
+    );
+}
+
+#[test]
+fn a_request_given_up_is_abandoned_for_its_host() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("first");
+    let first = host.asked[0].seen;
+    host.prompt("second");
+    let second = host.asked[1].seen;
+    assert_eq!(host.abandoned, vec![first]);
+    assert!(second > first);
+
+    host.interrupt();
+    assert_eq!(host.abandoned, vec![first, second]);
+
+    // A request answered is not abandoned.
+    host.prompt("third");
+    host.reply(vec![text("done")]);
+    host.interrupt();
+    assert_eq!(host.abandoned.len(), 2);
+}
+
+#[test]
+fn a_prompt_abandons_the_request_even_when_no_other_can_be_asked() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("list the files");
+    let seen = host.asked[0].seen;
+    // The last hand goes while the model answers, and a prompt arrives:
+    // nothing can be asked until a hand is back, and the request is given up.
+    host.mind.detach(&name("a1"));
+    host.prompt("and count them");
+    assert_eq!(host.mind.state(), State::Waiting);
+    assert_eq!(host.asked(), 1);
+    assert_eq!(host.abandoned, vec![seen]);
+}
+
+#[test]
+fn an_ended_mind_abandons_its_request() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("list the files");
+    let seen = host.asked[0].seen;
+    let outputs = host.mind.end();
+    host.perform(outputs);
+    assert_eq!(host.abandoned, vec![seen]);
+}
+
+#[test]
+fn an_interrupt_after_a_prompt_gives_up_the_newer_request() {
     let mut host = Host::new();
     host.attach(&hello("boot-1"));
     host.prompt("first");
     host.prompt("second");
-    assert_eq!(host.asked(), 1, "one request at a time");
-
-    host.reply(vec![text("answer to first")]);
-    assert_eq!(host.asked(), 2, "the late prompt is still owed an answer");
-    let roles: Vec<_> = host.asked[1]
-        .messages
-        .iter()
-        .map(|message| message.role)
-        .collect();
-    assert_eq!(roles, [Role::User, Role::Assistant, Role::User]);
-    assert_eq!(
-        host.last_message().content,
-        vec![Content::Text("second".into())]
-    );
-
-    host.reply(vec![text("answer to second")]);
+    let (first, second) = (host.asked[0].seen, host.asked[1].seen);
+    host.interrupt();
     assert_eq!(host.mind.state(), State::Idle);
+    for seen in [first, second] {
+        let reply = ModelReply {
+            model: None,
+            content: vec![text("late")],
+            stop: Stop::EndTurn,
+            usage: Usage::default(),
+        };
+        assert!(host.mind.replied(seen, reply).is_empty());
+    }
+    assert_eq!(
+        host.stored.last(),
+        Some(&Item::Paused {
+            reason: "interrupted".into()
+        })
+    );
 }
 
 #[test]
@@ -648,7 +908,8 @@ fn a_model_that_fails_stops_the_turn_until_the_next_prompt() {
     assert_eq!(
         host.stored.last(),
         Some(&Item::Failed {
-            error: "the model is down".into()
+            error: "the model is down".into(),
+            seen: Some(seen),
         })
     );
     assert_eq!(host.mind.state(), State::Idle);
@@ -1178,7 +1439,8 @@ fn a_request_with_images_that_is_refused_is_asked_again_once_without_them() {
     assert_eq!(
         host.stored.last(),
         Some(&Item::Failed {
-            error: "400: could not read [base64 elided]".into()
+            error: "400: could not read [base64 elided]".into(),
+            seen: Some(seen),
         })
     );
     assert_eq!(host.asked.len(), asked + 1);
@@ -3375,6 +3637,90 @@ fn an_interrupt_ends_a_wait_and_lets_a_message_on_its_way_arrive() {
 }
 
 #[test]
+fn a_prompt_during_a_wait_ends_it_at_once_and_runs_nothing_after_it() {
+    let (mut host, children) = forked();
+    host.reply(vec![
+        own("tu_2", "wait", json!({})),
+        own("tu_3", "clone_hand", json!({"hand": "a1"})),
+    ]);
+    assert_eq!(host.watched, std::slice::from_ref(&children));
+    host.rested(&children[0], Report::Said("done".into()));
+    let asked = host.asked();
+
+    host.prompt("Stop waiting. Do not make any more clones.");
+    // A wait has nothing to undo: it ends with what it heard, the rest
+    // working, and the model is asked at once.
+    assert_eq!(host.unwatched.len(), 1, "the host is told the wait ended");
+    let Outcome::Output(reports) = outcome(&host.stored, "tu_2") else {
+        panic!("the wait ends with what it heard");
+    };
+    assert_eq!(reports[children[0].as_str()], json!({"said": "done"}));
+    assert_eq!(reports[children[1].as_str()], json!("working"));
+    assert!(
+        matches!(outcome(&host.stored, "tu_3"), Outcome::NotRun(why) if why.contains("newer prompt"))
+    );
+    assert!(
+        !host
+            .sent()
+            .iter()
+            .any(|message| matches!(message, FromMind::Call(_))),
+        "no clone is made"
+    );
+    assert_eq!(host.asked(), asked + 1);
+    assert_eq!(
+        host.last_message().content.last(),
+        Some(&Content::Text(
+            "Stop waiting. Do not make any more clones.".into()
+        ))
+    );
+
+    // The child that comes to rest later changes nothing.
+    let stored = host.stored.len();
+    host.rested(&children[1], Report::Said("done".into()));
+    assert_eq!(host.stored.len(), stored);
+}
+
+#[test]
+fn a_prompt_while_a_message_is_on_its_way_lets_it_arrive_and_runs_nothing_after_it() {
+    let (mut host, children) = forked();
+    host.reply(vec![
+        own(
+            "tu_2",
+            "tell",
+            json!({"mind": children[0], "text": "and the tests?"}),
+        ),
+        own("tu_3", "clone_hand", json!({"hand": "a1"})),
+        own("tu_4", "wait", json!({})),
+    ]);
+    let (_, key, _) = host.told.pop().unwrap();
+    let asked = host.asked();
+
+    host.prompt("Do not make any more clones.");
+    assert_eq!(host.asked(), asked, "the message is still on its way");
+    for tool_use in ["tu_3", "tu_4"] {
+        assert!(
+            matches!(outcome(&host.stored, tool_use), Outcome::NotRun(why) if why.contains("newer prompt"))
+        );
+    }
+
+    let outputs = host.mind.told(&key, Ok(()));
+    host.perform(outputs);
+    assert_eq!(
+        outcome(&host.stored, "tu_2"),
+        &Outcome::Output(json!({"told": children[0]}))
+    );
+    assert!(
+        !host
+            .sent()
+            .iter()
+            .any(|message| matches!(message, FromMind::Call(_))),
+        "no clone is made"
+    );
+    assert!(host.watched.is_empty(), "no wait starts");
+    assert_eq!(host.asked(), asked + 1);
+}
+
+#[test]
 fn a_mind_at_rest_reports_what_it_said_last() {
     let mut host = Host::new();
     host.attach(&hello("boot-1"));
@@ -4390,4 +4736,130 @@ fn a_mind_with_no_fork_limit_gives_its_children_none() {
         host.stored.last(),
         Some(Item::Forked { left: None, .. })
     ));
+}
+
+#[test]
+fn a_prompt_that_waited_for_a_summary_is_answered_though_the_summary_fails() {
+    let mut host = compacting();
+    host.prompt("list the files");
+    host.reply_costing(vec![bash("tu_1", "ls")], costing(90, 20));
+    host.result(1, json!("a.txt"));
+    let summary = host.asked.last().unwrap().clone();
+    assert!(summary.text_only);
+    host.prompt("and count them");
+    assert!(host.abandoned.is_empty(), "a summary is not given up");
+
+    let outputs = host
+        .mind
+        .failed(summary.seen, &ModelError::new("overloaded"));
+    host.perform(outputs);
+    assert_eq!(
+        host.mind.state(),
+        State::Thinking,
+        "the prompt the summary did not see is owed an answer"
+    );
+    let again = host.asked.last().unwrap().clone();
+    assert!(again.seen > summary.seen);
+
+    // Asked once more: if that fails too, the mind stops.
+    let outputs = host.mind.failed(again.seen, &ModelError::new("overloaded"));
+    host.perform(outputs);
+    assert_eq!(host.mind.state(), State::Idle);
+}
+
+#[test]
+fn a_prompt_that_waited_for_a_summary_is_answered_though_the_summary_is_empty() {
+    let mut host = compacting();
+    host.prompt("list the files");
+    host.reply_costing(vec![bash("tu_1", "ls")], costing(90, 20));
+    host.result(1, json!("a.txt"));
+    assert!(host.asked.last().unwrap().text_only);
+    host.prompt("and count them");
+    host.reply_costing(vec![text("   ")], costing(120, 10));
+    assert!(matches!(host.stored.last(), Some(Item::Failed { .. })));
+    assert_eq!(host.mind.state(), State::Thinking);
+}
+
+#[test]
+fn a_message_from_a_child_mid_turn_drops_nothing_the_parent_planned() {
+    let (mut host, children) = forked();
+    host.reply(vec![
+        on("tu_2", "b2", "make"),
+        own(
+            "tu_3",
+            "tell",
+            json!({"mind": children[0], "text": "the build is ready"}),
+        ),
+    ]);
+    let prompted = host
+        .mind
+        .prompt(
+            Some("child-status-1".into()),
+            "halfway there".into(),
+            Some(children[0].clone()),
+            None,
+        )
+        .unwrap();
+    host.perform(prompted.outputs);
+    let call = host
+        .sent()
+        .into_iter()
+        .find_map(|message| match message {
+            FromMind::Call(call) => Some(call.id),
+            _ => None,
+        })
+        .expect("the build is sent");
+    assert!(
+        !host
+            .stored
+            .iter()
+            .any(|item| matches!(item, Item::Outcome { tool_use, .. } if tool_use == "tu_3")),
+        "the tell waits its turn"
+    );
+    host.result_from("b2", call, Reply::Output(json!("built")));
+    let (to, _, text) = host
+        .told
+        .last()
+        .expect("the tell goes once the build is done");
+    assert_eq!((to, text.as_str()), (&children[0], "the build is ready"));
+}
+
+#[test]
+fn messages_from_a_child_mid_request_give_up_nothing() {
+    let (mut host, children) = forked();
+    let asked = host.asked();
+    for n in 0..5 {
+        let prompted = host
+            .mind
+            .prompt(
+                Some(format!("child-status-{n}")),
+                format!("progress {n}"),
+                Some(children[0].clone()),
+                None,
+            )
+            .unwrap();
+        host.perform(prompted.outputs);
+    }
+    assert!(host.abandoned.is_empty());
+    assert_eq!(host.asked(), asked, "they join the next request");
+}
+
+#[test]
+fn a_failure_stored_before_it_said_what_it_saw_still_loads() {
+    let item: Item = serde_json::from_value(json!({"type": "failed", "error": "down"})).unwrap();
+    assert_eq!(
+        item,
+        Item::Failed {
+            error: "down".into(),
+            seen: None,
+        }
+    );
+    let failed = Item::Failed {
+        error: "down".into(),
+        seen: Some(4),
+    };
+    assert_eq!(
+        serde_json::to_value(&failed).unwrap(),
+        json!({"type": "failed", "error": "down", "seen": 4})
+    );
 }

@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,23 @@ enum Scripted {
     Answer(Value),
     /// Never answer: the request hangs until its sender is gone.
     Hold,
+    /// Answer with this message once the flag is set.
+    After(Value, Arc<AtomicBool>),
+}
+
+/// A message of the Messages API with `content`, that says it read `input`
+/// tokens.
+fn answer(content: Value, input: u64) -> Value {
+    let uses_tools = content
+        .as_array()
+        .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"));
+    let stop = if uses_tools { "tool_use" } else { "end_turn" };
+    let mut answer = json!({
+        "stop_reason": stop,
+        "usage": {"input_tokens": input, "output_tokens": 1},
+    });
+    answer["content"] = content;
+    answer
 }
 
 /// A stand-in for Claude's Messages API, and a slow page for `fetch`.
@@ -64,20 +81,18 @@ impl Model {
 
     /// Adds an answer that says it read `input` tokens.
     fn then_costing(&self, content: Value, input: u64) -> &Self {
-        let uses_tools = content
-            .as_array()
-            .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"));
-        let stop = if uses_tools { "tool_use" } else { "end_turn" };
-        let mut answer = json!({
-            "stop_reason": stop,
-            "usage": {"input_tokens": input, "output_tokens": 1},
-        });
-        answer["content"] = content;
-        self.push(Scripted::Answer(answer))
+        self.push(Scripted::Answer(answer(content, input)))
     }
 
     fn then_hold(&self) -> &Self {
         self.push(Scripted::Hold)
+    }
+
+    /// Adds an answer held back until the flag it returns is set.
+    fn then_after(&self, content: Value) -> Arc<AtomicBool> {
+        let released = Arc::new(AtomicBool::new(false));
+        self.push(Scripted::After(answer(content, 1), Arc::clone(&released)));
+        released
     }
 
     fn push(&self, scripted: Scripted) -> &Self {
@@ -110,6 +125,12 @@ async fn messages(
             ([("content-type", "text/event-stream")], streamed(&answer)).into_response()
         }
         Some(Scripted::Hold) => std::future::pending().await,
+        Some(Scripted::After(answer, released)) => {
+            while !released.load(Ordering::SeqCst) {
+                sleep(Duration::from_millis(10)).await;
+            }
+            ([("content-type", "text/event-stream")], streamed(&answer)).into_response()
+        }
         None => (
             StatusCode::BAD_REQUEST,
             Json(json!({"type": "error", "error": {
@@ -658,6 +679,61 @@ async fn a_call_in_flight_when_its_object_is_killed_is_lost_and_never_run_again(
         ["attached", "prompt", "step", "call", "outcome", "step"]
     );
     assert!(outcome(&items, "tu_1")["error"].is_string());
+}
+
+/// The text of every `writing` event in what an event stream sent.
+fn written(read: &str) -> String {
+    read.split("event: writing\ndata: ")
+        .skip(1)
+        .map(|event| {
+            let data = event.lines().next().unwrap();
+            let writing: Value = serde_json::from_str(data).unwrap();
+            writing["text"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Node and the built worker: run `make test-cloudflare`"]
+async fn a_prompt_mid_request_asks_again_and_the_old_answer_is_told_to_nobody() {
+    let directory = tempfile::tempdir().unwrap();
+    let (model, model_url) = Model::serve().await;
+    let worker = Worker::start(directory.path(), &model_url).await;
+
+    let released = model.then_after(text("STALEOLD"));
+    model.then(text("NEWREPLY"));
+    worker.prompt("a1", json!({"text": "Say something."})).await;
+    let events = worker.http.get(worker.mind("a1", "/events?after=0"));
+    let mut events = events.bearer_auth(TOKEN).send().await.unwrap();
+    let read = Arc::new(Mutex::new(String::new()));
+    let reading = Arc::clone(&read);
+    tokio::spawn(async move {
+        while let Ok(Some(chunk)) = events.chunk().await {
+            lock(&reading).push_str(&String::from_utf8_lossy(&chunk));
+        }
+    });
+    eventually("the model is asked", || async { model.asked() == 1 }).await;
+
+    // A prompt while the model answers: it is asked again at once, with
+    // the prompt in view, and does not wait for the answer it gave up.
+    worker
+        .prompt("a1", json!({"text": "Say something new."}))
+        .await;
+    eventually("the model is asked again", || async { model.asked() == 2 }).await;
+    // The answer given up comes anyway.
+    released.store(true, Ordering::SeqCst);
+    eventually("the turn ends", || async { worker.idle("a1").await }).await;
+
+    let items = worker.history("a1").await;
+    assert_eq!(kinds(&items), ["attached", "prompt", "prompt", "step"]);
+    assert_eq!(items[3]["content"][0]["text"], "NEWREPLY");
+    eventually("the step is told", || async {
+        lock(&read).contains("id: 3\n")
+    })
+    .await;
+    let read = lock(&read).clone();
+    assert_eq!(written(&read), "NEWREPLY", "{read}");
+    assert_eq!(model.asked(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -355,29 +355,119 @@ fn a_call_that_was_running_when_the_object_stopped_is_lost_and_never_run_again()
 }
 
 #[test]
-fn a_prompt_that_arrives_mid_turn_joins_the_next_model_call() {
+fn a_prompt_mid_turn_drops_a_call_the_host_has_not_taken() {
     let host = Host::new();
     host.model
-        .then(vec![uses("tu_1", "list", json!({}))])
-        .then(vec![says("Nothing there, and noted.")]);
-    host.prompt("List the files.");
+        .then(vec![uses(
+            "tu_1",
+            "write",
+            json!({"path": "a.txt", "content": "x"}),
+        )])
+        .then(vec![says("Done.")]);
+    // Counted from what the model read, the request stays short of a
+    // summary.
+    host.model.replies.borrow_mut()[0].usage.input = 20;
+    host.prompt("Write a.txt.");
     assert!(now(step(&host.object, &host.capabilities, &host.model)).unwrap());
 
-    // The model has asked for a call. A second prompt arrives before it runs.
-    host.prompt("Also: be quick.");
-    assert_eq!(host.state(), State::Working);
+    // The model has asked for a write, queued for the host. A second prompt
+    // arrives before the host takes it: the write never starts.
+    host.prompt("Stop.");
+    assert_eq!(host.state(), State::Thinking);
     host.run();
 
+    assert_eq!(host.files.text("a.txt"), None);
+    assert!(
+        matches!(outcome(&host.items(), "tu_1"), Outcome::NotRun(why) if why.contains("newer prompt")),
+        "{:?}",
+        outcome(&host.items(), "tu_1")
+    );
     let requests = host.model.requests.borrow();
     assert_eq!(requests.len(), 2);
     let last = requests[1].messages.last().unwrap();
     assert!(
         last.content
             .iter()
-            .any(|content| matches!(content, Content::Text(text) if text == "Also: be quick.")),
+            .any(|content| matches!(content, Content::Text(text) if text == "Stop.")),
         "{last:?}"
     );
+    drop(requests);
     assert_eq!(host.state(), State::Idle);
+
+    // The hand forgot the call: opened again, it holds nothing to settle.
+    let length = host.items().len();
+    let host = host.reopened();
+    assert_eq!(host.items().len(), length);
+}
+
+#[test]
+fn a_call_the_host_took_runs_on_after_a_prompt() {
+    let host = Host::new();
+    host.model
+        .then(vec![uses(
+            "tu_1",
+            "write",
+            json!({"path": "notes/kept.txt", "content": "kept\n"}),
+        )])
+        .then(vec![says("Written, and noted.")]);
+    host.prompt("Write notes/kept.txt.");
+    assert!(now(step(&host.object, &host.capabilities, &host.model)).unwrap());
+
+    // The host takes the write and is running it when the prompt arrives.
+    let Some(Work::Call(call)) = host.object.borrow_mut().take() else {
+        panic!("the host has no call to take");
+    };
+    host.prompt("Also: be quick.");
+    assert_eq!(host.state(), State::Working);
+    let capability = host.capabilities.get(&call.capability).unwrap();
+    let reply = now(capability.call(&call.operation, call.input));
+    host.object.borrow_mut().finished(call.id, reply).unwrap();
+    host.run();
+
+    assert_eq!(host.files.text("notes/kept.txt").as_deref(), Some("kept\n"));
+    assert!(matches!(outcome(&host.items(), "tu_1"), Outcome::Output(_)));
+    assert_eq!(host.model.asked(), 2);
+    assert_eq!(host.state(), State::Idle);
+}
+
+#[test]
+fn a_prompt_abandons_the_request_the_host_is_asking() {
+    let host = Host::new();
+    host.model.then(vec![says("Hello again.")]);
+    host.prompt("Say hello.");
+    let Some(Work::Ask(old)) = host.object.borrow_mut().take() else {
+        panic!("the host has no request to take");
+    };
+    assert!(host.object.borrow().wants(old.seen));
+    assert!(!host.object.borrow().abandoned());
+
+    // A prompt arrives while the host asks: the request answers nobody, so
+    // the host may stop it, and tells nobody what it writes.
+    host.prompt("Say it twice.");
+    assert!(host.object.borrow().abandoned());
+    assert!(!host.object.borrow().wants(old.seen));
+
+    // Its answer, if it comes anyway, is dropped.
+    let stale = ModelReply {
+        model: None,
+        content: vec![says("STALE")],
+        stop: Stop::EndTurn,
+        usage: Usage::default(),
+    };
+    host.object
+        .borrow_mut()
+        .replied(old.seen, Ok(stale))
+        .unwrap();
+    assert!(!kinds(&host.items()).contains(&"step"));
+    host.run();
+    assert_eq!(host.model.asked(), 1);
+    let items = host.items();
+    let steps: Vec<&Item> = (items.iter())
+        .filter(|item| matches!(item, Item::Step { .. }))
+        .collect();
+    assert_eq!(steps.len(), 1);
+    assert!(!format!("{steps:?}").contains("STALE"));
+    assert!(!host.object.borrow().abandoned());
 }
 
 #[test]
@@ -432,6 +522,39 @@ fn a_model_that_cannot_be_asked_ends_the_turn_until_the_next_prompt() {
 }
 
 #[test]
+fn a_prompt_before_the_host_asks_replaces_the_request_it_had_not_taken() {
+    let host = Host::new();
+    host.prompt("Say hello.");
+    host.prompt("In French.");
+    let Some(Work::Ask(request)) = host.object.borrow_mut().take() else {
+        panic!("the model should be asked");
+    };
+    assert_eq!(request.seen, 3, "with both prompts in view");
+    assert!(!host.object.borrow().has_work());
+
+    // A prompt while the host asks: the answer to the request it took is
+    // dropped, and the model is asked again.
+    host.prompt("Briefly.");
+    let late = ModelReply {
+        model: None,
+        content: vec![says("Bonjour, longuement.")],
+        stop: Stop::EndTurn,
+        usage: Usage::default(),
+    };
+    host.object
+        .borrow_mut()
+        .replied(request.seen, Ok(late))
+        .unwrap();
+    host.model.then(vec![says("Salut.")]);
+    host.run();
+    assert_eq!(host.model.asked(), 1);
+    assert_eq!(
+        kinds(&host.items()),
+        ["attached", "prompt", "prompt", "prompt", "step"]
+    );
+}
+
+#[test]
 fn an_interrupt_ends_the_turn_whatever_the_host_was_doing() {
     // While the model is asked.
     let host = Host::new();
@@ -442,6 +565,8 @@ fn an_interrupt_ends_the_turn_whatever_the_host_was_doing() {
     host.object.borrow_mut().interrupt().unwrap();
     assert_eq!(host.state(), State::Idle);
     assert_eq!(kinds(&host.items()), ["attached", "prompt", "paused"]);
+    assert!(host.object.borrow().abandoned());
+    assert!(!host.object.borrow().wants(request.seen));
     // The answer comes anyway, and changes nothing.
     let late = ModelReply {
         model: None,

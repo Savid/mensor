@@ -23,8 +23,9 @@ pub(crate) const TIMEOUT: Duration = Duration::from_mins(4);
 /// A model behind an HTTP API, or the reason it cannot be asked.
 pub(crate) struct Provider<W> {
     config: Result<Config, ModelError>,
-    /// Told the text of a reply as the model writes it: how many bytes of
-    /// the text came before, and the next piece.
+    /// Told the text of a reply as the model writes it: the `seen` of the
+    /// request it answers, how many bytes of the text came before, and the
+    /// next piece.
     wrote: W,
 }
 
@@ -40,7 +41,7 @@ pub(crate) fn model(env: &Env) -> String {
     Api::named(&named(env)).1.to_owned()
 }
 
-impl<W: Fn(u64, &str)> Provider<W> {
+impl<W: Fn(u64, u64, &str)> Provider<W> {
     /// The model the object's variables and secrets describe.
     pub(crate) fn from_env(env: &Env, wrote: W) -> Self {
         let var = |name: &str| env.var(name).ok().map(|value| value.to_string());
@@ -54,14 +55,14 @@ impl<W: Fn(u64, &str)> Provider<W> {
     }
 }
 
-impl<W: Fn(u64, &str)> Model for Provider<W> {
+impl<W: Fn(u64, u64, &str)> Model for Provider<W> {
     async fn ask(&self, request: &ModelRequest) -> Result<ModelReply, ModelError> {
         let config = self.config.as_ref().map_err(Clone::clone)?;
         let mut exchange = Exchange::new(config, request);
         // A summary is no reply, so nobody is told it is being written.
         let mut wrote = |at: u64, text: &str| {
             if !request.text_only {
-                (self.wrote)(at, text);
+                (self.wrote)(request.seen, at, text);
             }
         };
         loop {
@@ -87,6 +88,9 @@ async fn send(
     let post = exchange.post();
     let controller = AbortController::default();
     let signal = controller.signal();
+    // Ends the request whenever this returns or is dropped: after a
+    // timeout, and when the request is given up.
+    let _aborts = Aborts(Some(controller));
     let answered = std::pin::pin!(async {
         let headers = Headers::new();
         headers.set("content-type", "application/json")?;
@@ -131,8 +135,20 @@ async fn send(
         Either::Left((Ok(answer), _)) => answer,
         Either::Left((Err(error), _)) => Answer::Unreachable(error.to_string()),
         Either::Right(((), _)) => {
-            controller.abort();
             Answer::Unreachable(format!("no answer in {} seconds", timeout.as_secs()))
+        }
+    }
+}
+
+/// Aborts its request when dropped: a request given up, whose future is
+/// dropped unfinished, is not left for the model to answer. Aborting one
+/// that has ended does nothing.
+struct Aborts(Option<AbortController>);
+
+impl Drop for Aborts {
+    fn drop(&mut self) {
+        if let Some(controller) = self.0.take() {
+            controller.abort();
         }
     }
 }

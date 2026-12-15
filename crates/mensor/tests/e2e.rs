@@ -3118,7 +3118,7 @@ async fn an_image_a_model_error_echoes_is_never_kept_or_told() {
         .history("m")
         .into_iter()
         .find_map(|item| match item {
-            Item::Failed { error } => Some(error),
+            Item::Failed { error, .. } => Some(error),
             _ => None,
         })
         .unwrap();
@@ -3293,7 +3293,7 @@ async fn an_image_a_failed_reply_echoes_after_a_trim_is_never_kept_or_told() {
     let failed = history()
         .into_iter()
         .find_map(|item| match item {
-            Item::Failed { error } => Some(error),
+            Item::Failed { error, .. } => Some(error),
             _ => None,
         })
         .unwrap();
