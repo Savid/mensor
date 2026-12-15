@@ -199,4 +199,24 @@ mod tests {
             assert_eq!(header(bytes), None, "{bytes:?}");
         }
     }
+
+    proptest::proptest! {
+        #![proptest_config(crate::tests::config())]
+
+        /// A hand sends any bytes it likes: none of them panic the reader,
+        /// and a PNG of any size, however cut, is that size or no image.
+        #[test]
+        fn any_bytes_are_read_without_a_panic(
+            bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..64),
+            width in 1..u32::MAX,
+            height in 1..u32::MAX,
+            cut in 0..40usize,
+        ) {
+            let _ = header(&bytes);
+            let png = png_stub(width, height);
+            let read = header(&png[..cut.min(png.len())]);
+            assert!(read.is_none() || read == Some(header_of("image/png", width, height)));
+            assert_eq!(header(&png), Some(header_of("image/png", width, height)));
+        }
+    }
 }

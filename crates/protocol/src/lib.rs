@@ -39,3 +39,18 @@ pub use settle::{Plan, Settled, settle};
 /// A hand tells it from any other 403 by it.
 pub const NOT_LOCAL: &str =
     "this host has no token, so it serves only requests from its own machine";
+
+#[cfg(test)]
+mod tests {
+    use proptest::test_runner::{Config, RngSeed};
+
+    /// Properties run a bounded number of cases, the same each run.
+    pub(crate) fn config() -> Config {
+        Config {
+            cases: 256,
+            rng_seed: RngSeed::Fixed(0x6d65_6e73_6f72),
+            failure_persistence: None,
+            ..Config::default()
+        }
+    }
+}

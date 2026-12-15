@@ -1154,13 +1154,13 @@ exit 1
         }
     }
 
-    /// A real harness, when `TTY_HARNESS_BIN` names one: it runs in the
+    /// A real harness, which `TTY_HARNESS_BIN` names: it runs in the
     /// workspace, and stopping it leaves nothing serving.
     #[tokio::test]
-    async fn drives_tty_harness() {
-        let Some(program) = std::env::var_os("TTY_HARNESS_BIN") else {
-            return;
-        };
+    #[ignore = "needs a real tty-harness: set TTY_HARNESS_BIN and run with --ignored"]
+    async fn a_real_tty_harness_runs_in_the_workspace_and_stops_serving() {
+        let program =
+            std::env::var_os("TTY_HARNESS_BIN").expect("TTY_HARNESS_BIN names a tty-harness");
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("work");
         std::fs::create_dir(&workspace).unwrap();

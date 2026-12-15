@@ -17,6 +17,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
+proptest.workspace = true
 
 [features]
 # The tests every store runs over itself, `mensor_mind::store_suite!`: for a

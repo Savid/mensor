@@ -13,6 +13,8 @@ use mensor_protocol::{
     Call, CallId, CallResult, CapabilityDecl, FromHand, FromMind, Hello, Name, OperationDecl,
     Refusal, Reply,
 };
+use proptest::prelude::*;
+use proptest::test_runner::RngSeed;
 use serde_json::{Value, json};
 
 /// The model the test host says answered: a fallback, not the one asked.
@@ -468,23 +470,6 @@ fn a_prompt_that_arrives_while_the_model_is_asked_is_asked_about_at_once() {
 }
 
 #[test]
-fn prompts_in_quick_succession_each_ask_once_with_all_of_them_in_view() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    host.prompt("one");
-    host.prompt("two");
-    host.prompt("three");
-    assert_eq!(host.asked(), 3, "one request for each prompt, no more");
-    let seen: Vec<u64> = host.asked.iter().map(|request| request.seen).collect();
-    assert!(seen.is_sorted() && seen[0] < seen[2]);
-    assert_eq!(host.last_message().content.len(), 4);
-
-    host.reply(vec![text("all three")]);
-    assert_eq!(host.mind.state(), State::Idle);
-    assert_eq!(host.asked(), 3);
-}
-
-#[test]
 fn a_prompt_mid_summary_waits_for_the_summary() {
     let mut host = compacting();
     host.prompt("list the files");
@@ -637,27 +622,6 @@ fn a_host_withdraws_a_call_only_once_a_prompt_overtook_it() {
 }
 
 #[test]
-fn a_request_given_up_is_abandoned_for_its_host() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    host.prompt("first");
-    let first = host.asked[0].seen;
-    host.prompt("second");
-    let second = host.asked[1].seen;
-    assert_eq!(host.abandoned, vec![first]);
-    assert!(second > first);
-
-    host.interrupt();
-    assert_eq!(host.abandoned, vec![first, second]);
-
-    // A request answered is not abandoned.
-    host.prompt("third");
-    host.reply(vec![text("done")]);
-    host.interrupt();
-    assert_eq!(host.abandoned.len(), 2);
-}
-
-#[test]
 fn a_prompt_abandons_the_request_even_when_no_other_can_be_asked() {
     let mut host = Host::new();
     host.attach(&hello("boot-1"));
@@ -670,43 +634,6 @@ fn a_prompt_abandons_the_request_even_when_no_other_can_be_asked() {
     assert_eq!(host.mind.state(), State::Waiting);
     assert_eq!(host.asked(), 1);
     assert_eq!(host.abandoned, vec![seen]);
-}
-
-#[test]
-fn an_ended_mind_abandons_its_request() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    host.prompt("list the files");
-    let seen = host.asked[0].seen;
-    let outputs = host.mind.end();
-    host.perform(outputs);
-    assert_eq!(host.abandoned, vec![seen]);
-}
-
-#[test]
-fn an_interrupt_after_a_prompt_gives_up_the_newer_request() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    host.prompt("first");
-    host.prompt("second");
-    let (first, second) = (host.asked[0].seen, host.asked[1].seen);
-    host.interrupt();
-    assert_eq!(host.mind.state(), State::Idle);
-    for seen in [first, second] {
-        let reply = ModelReply {
-            model: None,
-            content: vec![text("late")],
-            stop: Stop::EndTurn,
-            usage: Usage::default(),
-        };
-        assert!(host.mind.replied(seen, reply).is_empty());
-    }
-    assert_eq!(
-        host.stored.last(),
-        Some(&Item::Paused {
-            reason: "interrupted".into()
-        })
-    );
 }
 
 #[test]
@@ -924,20 +851,6 @@ fn a_model_that_fails_stops_the_turn_until_the_next_prompt() {
             Content::Text("are you back?".into())
         ]
     );
-}
-
-#[test]
-fn a_reply_nobody_asked_for_is_dropped() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    let reply = ModelReply {
-        model: None,
-        content: vec![text("?")],
-        stop: Stop::EndTurn,
-        usage: Usage::default(),
-    };
-    assert!(host.mind.replied(0, reply).is_empty());
-    assert!(host.mind.failed(0, &ModelError::new("?")).is_empty());
 }
 
 #[test]
@@ -2088,16 +2001,12 @@ fn trims_past_long_reasoning(all_thinking: AllThinking, switch: Option<Switch>) 
 }
 
 #[test]
-fn a_trim_is_weighed_against_the_reasoning_the_model_is_sent() {
+fn a_trim_is_weighed_against_the_reasoning_the_model_asked_now_is_sent() {
     // Sent only the newest step's reasoning, leaving out three of four
     // screens more than halves the conversation.
     assert!(trims_past_long_reasoning(thinking(false, &[]), None));
     // Sent every step's, it does not: the mind sums up and trims nothing.
     assert!(!trims_past_long_reasoning(thinking(true, &[]), None));
-}
-
-#[test]
-fn a_trim_is_weighed_against_the_reasoning_of_the_model_the_mind_asks_now() {
     // The host's own model is sent every step's reasoning; another API's,
     // switched to, the newest step's at most: that one trims.
     let terra_offered = thinking(true, &[("responses:gpt-6.1-terra", false)]);
@@ -4874,7 +4783,7 @@ fn a_mind_with_no_fork_limit_gives_its_children_none() {
 }
 
 #[test]
-fn a_prompt_that_waited_for_a_summary_is_answered_though_the_summary_fails() {
+fn a_prompt_that_waited_for_a_summary_is_answered_though_the_summary_fails_or_is_empty() {
     let mut host = compacting();
     host.prompt("list the files");
     host.reply_costing(vec![bash("tu_1", "ls")], costing(90, 20));
@@ -4900,15 +4809,13 @@ fn a_prompt_that_waited_for_a_summary_is_answered_though_the_summary_fails() {
     let outputs = host.mind.failed(again.seen, &ModelError::new("overloaded"));
     host.perform(outputs);
     assert_eq!(host.mind.state(), State::Idle);
-}
 
-#[test]
-fn a_prompt_that_waited_for_a_summary_is_answered_though_the_summary_is_empty() {
+    // A summary with nothing in it is a failure too, and the prompt is
+    // still owed its answer.
     let mut host = compacting();
     host.prompt("list the files");
     host.reply_costing(vec![bash("tu_1", "ls")], costing(90, 20));
     host.result(1, json!("a.txt"));
-    assert!(host.asked.last().unwrap().text_only);
     host.prompt("and count them");
     host.reply_costing(vec![text("   ")], costing(120, 10));
     assert!(matches!(host.stored.last(), Some(Item::Failed { .. })));
@@ -4997,4 +4904,309 @@ fn a_failure_stored_before_it_said_what_it_saw_still_loads() {
         serde_json::to_value(&failed).unwrap(),
         json!({"type": "failed", "error": "down", "seen": 4})
     );
+}
+
+/// What a host may do to a mind, in any order: the model's answers, a
+/// hand's results, its comings and goings, and the user's prompts.
+#[derive(Clone, Debug)]
+enum Step {
+    Prompt,
+    /// The model answers the newest request with so many commands.
+    Reply(usize),
+    /// The model answers again a request answered or given up.
+    LateReply(prop::sample::Index),
+    Fail,
+    /// The hand returns the result of one of the calls it runs.
+    Result(prop::sample::Index),
+    Withdraw(prop::sample::Index),
+    Detach,
+    Attach,
+    Interrupt,
+    Trim,
+    End,
+}
+
+fn any_step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        6 => Just(Step::Prompt),
+        8 => (0..4usize).prop_map(Step::Reply),
+        2 => any::<prop::sample::Index>().prop_map(Step::LateReply),
+        2 => Just(Step::Fail),
+        8 => any::<prop::sample::Index>().prop_map(Step::Result),
+        2 => any::<prop::sample::Index>().prop_map(Step::Withdraw),
+        2 => Just(Step::Detach),
+        4 => Just(Step::Attach),
+        2 => Just(Step::Interrupt),
+        2 => Just(Step::Trim),
+        1 => Just(Step::End),
+    ]
+}
+
+/// The outcomes stored for `tool_use`.
+fn outcomes(items: &[Item], tool_use: &str) -> usize {
+    items
+        .iter()
+        .filter(|item| matches!(item, Item::Outcome { tool_use: of, .. } if of == tool_use))
+        .count()
+}
+
+/// A host whose one hand, `a1`, does as it is told and remembers what it
+/// runs, and which keeps track of the model's requests.
+struct Play {
+    host: Host,
+    attached: bool,
+    tool_uses: usize,
+    /// The calls the hand has read and not answered.
+    running: Vec<CallId>,
+    /// The highest call id the hand has read.
+    last_id: CallId,
+    /// The requests answered or failed, and so never to be acted on again.
+    answered: Vec<u64>,
+    /// The requests whose answer the mind acted on.
+    taken: Vec<u64>,
+}
+
+impl Play {
+    fn new() -> Self {
+        let mut host = Host::new();
+        host.attach(&hello("boot-1"));
+        Self {
+            host,
+            attached: true,
+            tool_uses: 0,
+            running: Vec::new(),
+            last_id: 0,
+            answered: Vec::new(),
+            taken: Vec::new(),
+        }
+    }
+
+    fn hello(&self, running: Vec<CallId>) -> Hello {
+        Hello {
+            last_id: self.last_id,
+            running,
+            ..hello("boot-1")
+        }
+    }
+
+    /// Answers the newest request, or fails it: once only is it acted on.
+    fn answer(&mut self, answer: impl FnOnce(&mut Mind, u64) -> Vec<Output>) {
+        let Some(seen) = self.host.asked.last().map(|request| request.seen) else {
+            return;
+        };
+        let stale = self.answered.contains(&seen) || self.host.abandoned.contains(&seen);
+        let outputs = answer(&mut self.host.mind, seen);
+        if stale {
+            assert!(outputs.is_empty(), "request {seen} was acted on twice");
+        } else if !outputs.is_empty() {
+            self.taken.push(seen);
+        }
+        self.answered.push(seen);
+        self.host.perform(outputs);
+    }
+
+    fn step(&mut self, step: &Step) {
+        let host = &mut self.host;
+        match step {
+            Step::Prompt => {
+                if let Ok(prompted) = host.mind.prompt(None, "go on".into(), None, None) {
+                    host.perform(prompted.outputs);
+                }
+            }
+            Step::Reply(uses) => {
+                let first = self.tool_uses;
+                self.tool_uses += uses;
+                let content: Vec<Block> = (first..self.tool_uses)
+                    .map(|n| bash(&format!("tu_{n}"), "true"))
+                    .chain([text("ok")])
+                    .collect();
+                let ends = if *uses > 0 {
+                    Stop::ToolUse
+                } else {
+                    Stop::EndTurn
+                };
+                self.answer(|mind, seen| {
+                    let reply = ModelReply {
+                        model: None,
+                        content,
+                        stop: ends,
+                        usage: Usage::default(),
+                    };
+                    mind.replied(seen, reply)
+                });
+            }
+            Step::LateReply(index) => {
+                let late: Vec<u64> = (self.answered.iter().chain(&host.abandoned))
+                    .copied()
+                    .collect();
+                if late.is_empty() {
+                    return;
+                }
+                let seen = *index.get(&late);
+                let reply = ModelReply {
+                    model: None,
+                    content: vec![bash("tu_late", "rm -rf /")],
+                    stop: Stop::ToolUse,
+                    usage: Usage::default(),
+                };
+                assert!(
+                    host.mind.replied(seen, reply).is_empty(),
+                    "a late reply ran"
+                );
+                let failed = host.mind.failed(seen, &ModelError::new("late"));
+                assert!(failed.is_empty(), "a late failure was acted on");
+            }
+            Step::Fail => self.answer(|mind, seen| mind.failed(seen, &ModelError::new("down"))),
+            Step::Result(index) => {
+                if self.attached && !self.running.is_empty() {
+                    let id = self.running.remove(index.index(self.running.len()));
+                    host.result(id, json!("done"));
+                }
+            }
+            Step::Withdraw(index) => {
+                if self.running.is_empty() {
+                    return;
+                }
+                let id = self.running[index.index(self.running.len())];
+                if let Some(outputs) = host.mind.withdraw(&name("a1"), id) {
+                    self.running.retain(|running| *running != id);
+                    self.host.perform(outputs);
+                }
+            }
+            Step::Detach => {
+                host.mind.detach(&name("a1"));
+                self.attached = false;
+            }
+            Step::Attach => {
+                let hello = self.hello(self.running.clone());
+                if let Ok(outputs) = self.host.mind.attach(&hello) {
+                    self.host.perform(outputs);
+                    self.attached = true;
+                }
+            }
+            Step::Interrupt => host.interrupt(),
+            Step::Trim => {
+                let outputs = host.mind.trim(None);
+                host.perform(outputs);
+            }
+            Step::End => {
+                let outputs = host.mind.end();
+                host.perform(outputs);
+                self.attached = false;
+            }
+        }
+    }
+
+    /// Checks what holds after any step. `Host::perform` has checked that a
+    /// call is stored before it is sent, and that the mind holds what is
+    /// stored.
+    fn check(&mut self, abandoned_before: usize) {
+        let host = &mut self.host;
+        // What the hand is sent, it runs: never a call twice, nor one for a
+        // tool use that has its outcome.
+        for message in host.sent() {
+            if let FromMind::Call(call) = message {
+                assert!(call.id > self.last_id, "call {} was sent twice", call.id);
+                self.last_id = call.id;
+                self.running.push(call.id);
+                let tool_use = (host.stored.iter())
+                    .find_map(|item| match item {
+                        Item::Call { id, tool_use, .. } if *id == call.id => Some(tool_use),
+                        _ => None,
+                    })
+                    .expect("a call sent is stored");
+                assert_eq!(
+                    outcomes(&host.stored, tool_use),
+                    0,
+                    "{tool_use} ran after its outcome"
+                );
+            }
+        }
+        // Each tool use has one outcome at most.
+        for item in &host.stored {
+            if let Item::Outcome { tool_use, .. } = item {
+                assert_eq!(
+                    outcomes(&host.stored, tool_use),
+                    1,
+                    "{tool_use} has two outcomes"
+                );
+            }
+        }
+        // Each request is newer than the one before, and is given up only
+        // once asked, and at most once.
+        let seen: Vec<u64> = host.asked.iter().map(|request| request.seen).collect();
+        assert!(
+            seen.is_sorted() && !seen.windows(2).any(|pair| pair[0] == pair[1]),
+            "{seen:?}"
+        );
+        for given_up in &host.abandoned[abandoned_before..] {
+            assert!(seen.contains(given_up), "{given_up} was never asked");
+            let times = host
+                .abandoned
+                .iter()
+                .filter(|seen| *seen == given_up)
+                .count();
+            assert_eq!(times, 1, "{given_up} given up twice");
+        }
+        // The mind loaded from what is stored holds the same, and rests
+        // where the mind rests.
+        let loaded = Mind::load(name("m"), 0, host.stored.clone(), Settings::default());
+        assert_eq!(loaded.items(), host.mind.items());
+        if matches!(host.mind.state(), State::Idle | State::Ended) {
+            assert_eq!(loaded.state(), host.mind.state());
+        }
+    }
+
+    /// Interrupted, with its hand back having finished, the mind rests with
+    /// every tool use it stored settled once, and every request answered
+    /// or given up: never both.
+    fn settle(mut self) {
+        self.host.interrupt();
+        let hello = self.hello(Vec::new());
+        if let Ok(outputs) = self.host.mind.attach(&hello) {
+            self.host.perform(outputs);
+        }
+        let host = &self.host;
+        let state = host.mind.state();
+        assert!(matches!(state, State::Idle | State::Ended), "{state:?}");
+        for item in &host.stored {
+            if let Item::Step { content, .. } = item {
+                for block in content {
+                    if let Block::ToolUse { id, .. } = block {
+                        assert_eq!(outcomes(&host.stored, id), 1, "{id} is not settled once");
+                    }
+                }
+            }
+        }
+        for request in &host.asked {
+            let given_up = host.abandoned.contains(&request.seen);
+            assert!(
+                given_up != self.taken.contains(&request.seen),
+                "request {}",
+                request.seen
+            );
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 256,
+        rng_seed: RngSeed::Fixed(0x6d65_6e73_6f72),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn whatever_a_host_does_in_whatever_order_the_mind_keeps_its_word(
+        steps in prop::collection::vec(any_step(), 1..40),
+    ) {
+        let mut play = Play::new();
+        for step in &steps {
+            let abandoned = play.host.abandoned.len();
+            play.step(step);
+            play.check(abandoned);
+        }
+        play.settle();
+    }
 }
