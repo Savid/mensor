@@ -16,8 +16,8 @@ use mensor_hand_host::{
     Backoff, BoxFuture, Dial, DialError, Ended, Error, Handle, Link, WebSocket, boot, start,
 };
 use mensor_mind::{
-    Block, Content, Item, MemoryStore, MindRecord, ModelReply, ModelRequest, Origin, Outcome, Role,
-    Settings, State, Stop, Store, StoreError, Usage,
+    Block, Content, Item, MemoryStore, MindRecord, MindSettings, ModelReply, ModelRequest, Origin,
+    Outcome, Role, Settings, State, Stop, Store, StoreError, Trim, Usage,
 };
 use mensor_mind_host::{
     Config, Host, HostError, MindStatus, Model, Prompted, Scripted, Token, mind_token,
@@ -2319,6 +2319,45 @@ async fn a_mind_trimmed_through_the_api_shows_its_older_results_as_notes() {
     let trimmed = server.history("p1").into_iter().last();
     assert!(matches!(trimmed, Some(Item::Trimmed { .. })), "{trimmed:?}");
 
+    server.model.then(vec![text("Still counted.")]);
+    server.prompt("p1", "again").await;
+    server.settled("p1").await;
+    let told = told(&server.model.requests()[3]);
+    assert!(
+        !told.contains(r"150\n") && told.contains("left out"),
+        "{told}"
+    );
+    assert!(told.contains(r"250\n"), "{told}");
+}
+
+#[tokio::test]
+async fn a_mind_made_without_a_trim_trims_as_its_host_says() {
+    let config = Config {
+        mind: Settings {
+            own: MindSettings {
+                trim: Some(Trim { keep: 1, at: None }),
+                ..MindSettings::default()
+            },
+            ..Settings::default()
+        },
+        ..Config::default()
+    };
+    let server = Server::start(config).await;
+    let (status, made) = make(&server, "p1", json!({})).await;
+    assert_eq!((status, made.get("trim")), (201, None), "none of its own");
+    server.model.then(vec![bash("tu_1", "seq 100 199")]);
+    server.model.then(vec![bash("tu_2", "seq 200 299")]);
+    server.model.then(vec![text("Counted.")]);
+    let dir = tempfile::tempdir().unwrap();
+    let (_handle, _task) = server.hand(fresh("p1", "a1"), dir.path());
+    server.settled("p1").await;
+    server.prompt("p1", "count").await;
+    server.settled("p1").await;
+
+    // The host's trim keeps one result whole: the newest.
+    let path = server.api("/minds/p1/trim");
+    let answer = client().post(&path).json(&json!({})).send().await.unwrap();
+    assert_eq!(answer.status(), 200);
     server.model.then(vec![text("Still counted.")]);
     server.prompt("p1", "again").await;
     server.settled("p1").await;
