@@ -1,6 +1,6 @@
 //! What a mind does, driven the way a host drives it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use mensor_mind::{
@@ -2041,19 +2041,27 @@ fn a_mind_that_trims_shows_older_results_as_notes_and_sums_up_only_when_trimming
 }
 
 /// Plays four moves whose steps each reason at length, with a mind that
-/// trims every result but its newest and is or is not sent every step's
-/// reasoning, and says whether the mind trimmed.
-fn trims_past_long_reasoning(all_thinking: bool) -> bool {
+/// trims every result but its newest, whose host sends every step's
+/// reasoning to the models `all_thinking` names, and that switches to
+/// `switch` first if given; says whether the mind trimmed.
+fn trims_past_long_reasoning(all_thinking: &[Option<&str>], switch: Option<Switch>) -> bool {
     let mut host = Host::with(Settings {
         compact_at: Some(1_000),
         own: MindSettings {
             trim: Some(Trim { keep: 1, at: None }),
             ..MindSettings::default()
         },
-        all_thinking,
+        all_thinking: all_thinking
+            .iter()
+            .map(|model| model.map(str::to_owned))
+            .collect(),
         ..Settings::default()
     });
     host.attach(&hello("boot-1"));
+    if let Some(switch) = switch {
+        let outputs = host.mind.switch(switch).unwrap();
+        host.perform(outputs);
+    }
     host.prompt("play");
     for n in 1..=4 {
         let tool_use = format!("tu_{n}");
@@ -2074,9 +2082,55 @@ fn trims_past_long_reasoning(all_thinking: bool) -> bool {
 fn a_trim_is_weighed_against_the_reasoning_the_model_is_sent() {
     // Sent only the newest step's reasoning, leaving out three of four
     // screens more than halves the conversation.
-    assert!(trims_past_long_reasoning(false));
+    assert!(trims_past_long_reasoning(&[], None));
     // Sent every step's, it does not: the mind sums up and trims nothing.
-    assert!(!trims_past_long_reasoning(true));
+    assert!(!trims_past_long_reasoning(&[None], None));
+}
+
+#[test]
+fn a_trim_is_weighed_against_the_reasoning_of_the_model_the_mind_asks_now() {
+    // The host's own model is sent every step's reasoning; another API's,
+    // switched to, the newest step's at most: that one trims.
+    assert!(trims_past_long_reasoning(&[None], Some(terra())));
+    // Switched to a model that is sent every step's, it sums up.
+    let haiku_too = [None, Some("claude-haiku-5-5")];
+    assert!(!trims_past_long_reasoning(&haiku_too, Some(haiku())));
+}
+
+#[test]
+fn a_mind_told_no_usage_counts_the_reasoning_it_sends_toward_a_trim() {
+    // A server that says nothing of usage: the mind counts what it sends,
+    // every step's reasoning with it. Without it, three screens stay under
+    // the trim's 1,800 tokens, and the request that does hold them, with its
+    // reasoning, is summed up in place of a trim that more than halves it.
+    let mut host = Host::with(Settings {
+        compact_at: Some(2_300),
+        own: MindSettings {
+            trim: Some(Trim { keep: 1, at: None }),
+            ..MindSettings::default()
+        },
+        all_thinking: BTreeSet::from([None]),
+        ..Settings::default()
+    });
+    host.attach(&hello("boot-1"));
+    host.prompt("play");
+    for n in 1..=4 {
+        let tool_use = format!("tu_{n}");
+        let step = vec![
+            reasoning(&"weighing, ".repeat(12)),
+            text(&format!("move {n}")),
+            bash(&tool_use, "move"),
+        ];
+        host.reply(step);
+        host.result(n, json!(screen(n)));
+    }
+    assert!(
+        host.stored
+            .iter()
+            .any(|item| matches!(item, Item::Trimmed { .. })),
+        "the mind trims"
+    );
+    assert!(!host.asked.last().unwrap().text_only, "and sums nothing up");
 }
 
 #[test]

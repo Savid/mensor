@@ -308,11 +308,13 @@ pub struct Settings {
     /// [`Item::ImagesTrimmed`] leaves the older out, shown or not, and the
     /// mind lets go of their data. Its store keeps it.
     pub max_image_bytes: usize,
-    /// Whether its model is sent every step's reasoning, not only the
-    /// newest step's, as a host's is with `--all-thinking`. A trim, which
-    /// leaves results out and never reasoning, is then weighed against all
-    /// of it.
-    pub all_thinking: bool,
+    /// The models sent every step's reasoning, not only the newest step's,
+    /// as those behind the Messages API are with a host's `--all-thinking`:
+    /// by name, and `None` for the host's own, which a mind that names no
+    /// model asks. While the mind asks one of them, after a switch too, a
+    /// trim, which leaves results out and never reasoning, is weighed
+    /// against all of it, and so is the request it would cut down.
+    pub all_thinking: BTreeSet<Option<String>>,
     /// How many clones the mind may have made with `clone_hand` and not
     /// released. Hands that join by themselves are not counted.
     pub max_clones: usize,
@@ -356,7 +358,7 @@ impl Default for Settings {
             // takes up to 512 MiB of inline images a request:
             // https://developers.openai.com/api/docs/guides/images-vision.
             max_image_bytes: MAX_IMAGE_BYTES,
-            all_thinking: false,
+            all_thinking: BTreeSet::new(),
             max_clones: 4,
             max_forks: Some(64),
             tools: MindTool::ALL.to_vec(),
@@ -2649,11 +2651,15 @@ impl Mind {
     }
 
     /// The fingerprint whose steps' reasoning a request sends whole: the
-    /// next request's when its model is sent every step's reasoning, and
-    /// none when it is sent the newest's alone, which a trim does not
-    /// weigh.
+    /// next request's when the model the mind asks now is sent every step's
+    /// reasoning, and none when it is sent the newest's alone, which a trim
+    /// does not weigh.
     fn reasoned_under(&self) -> String {
-        if self.settings.all_thinking {
+        if self
+            .settings
+            .all_thinking
+            .contains(&self.settings.own.model)
+        {
             self.unsaid().fingerprint()
         } else {
             String::new()
@@ -2705,11 +2711,11 @@ impl Mind {
         let at = trim.at.or(self.settings.compact_at)?;
         let at = self.settings.compact_at.map_or(at, |limit| limit.min(at));
         let (max, images) = (self.settings.max_results, self.settings.images);
-        if self.counted(&window(&self.items, self.before, max, images, ""))? < at {
+        let under = self.reasoned_under();
+        if self.counted(&window(&self.items, self.before, max, images, &under))? < at {
             return None;
         }
         let before = self.trim_point(trim.keep)?;
-        let under = self.reasoned_under();
         let sent = |trimmed| sent(&self.items, self.before, max, images, &under, trimmed);
         (sent(before) * 2 <= sent(trimmed(&self.items))).then_some(before)
     }
