@@ -180,6 +180,7 @@ nothing: it joins the next request. Only an interrupt cancels what runs.
 | `--max-forks` | `64` | Total forks under one root; each fork splits what's left between parent and children. `0` none; `unlimited` leaves it to the hand's `clone`. |
 | `--max-clones` | `4` | A mind's `clone_hand` clones not yet released. |
 | `--tool-images` | the API's | Where the model is shown the images a tool returned: `tool`, in its result, or `user`, in the user's turn after the step's results. By default `tool` for the Messages and Responses APIs, and `user` for Chat Completions, which refuses an image in a tool message. |
+| `--all-thinking` | off | Send the model every step's thinking, not only the newest's. Claude takes the newest without the older; a server that reads its cache of a conversation only up to the first change, such as a local one, reads it whole with this. Messages API only. |
 | `--max-images` | `3` | Keep the newest images in model requests, counting whole results. New results can exceed this count within the byte limit. |
 | `--max-image-bytes` | `25165824` (24 MiB) | The base64 image data a mind keeps in its window, newest first: keep it under what the API accepts with room for the text, such as `14680064` (14 MiB) for Amazon Bedrock's 20 MB. At least 1 MiB. |
 | `--no-images` | off | Every image a one-line note, for a model that reads none. |
