@@ -293,8 +293,8 @@ fn conversation(
                     })
                     .collect();
             }
-            // An outcome answers a tool use of the step before it: none
-            // before the first step counted, which asks of none.
+            // An outcome answers a tool use of the step before it: before
+            // the first counted step, nothing has been asked.
             Item::Outcome {
                 tool_use, outcome, ..
             } => {

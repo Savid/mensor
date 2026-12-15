@@ -360,9 +360,15 @@ mod tests {
             effort: None,
             system: Some("Be brief.".into()),
             messages: Vec::new(),
-            tools: Vec::new(),
+            // Its schema's keys written out of order: a build that kept
+            // their order would hash another text.
+            tools: vec![Tool {
+                name: "read".into(),
+                description: "Reads a file.".into(),
+                input: serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+            }],
             text_only: false,
         };
-        assert_eq!(request.fingerprint(), "8980dd8cce7e8acb");
+        assert_eq!(request.fingerprint(), "ff592eb43deb1e75");
     }
 }

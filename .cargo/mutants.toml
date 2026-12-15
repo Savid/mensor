@@ -8,39 +8,33 @@
 # test, not what the tests check.
 exclude_globs = ["crates/mind/src/suite.rs"]
 
-# Changes that change nothing anyone can see. Each is named by what it
-# changes, so that a new survivor still shows.
+# Changes that change nothing anyone can see. Each is named by its file,
+# function and operator, so it leaves out every such change in that
+# function: when one of these functions changes, look at its line again.
 exclude_re = [
     # A default's value: a test pinning it would only repeat it.
-    'mind\.rs:\d+:\d+: replace \* with [+/]$',
-    # Child names need only differ between calls: named from the call
-    # before the clone, they still do.
-    'replace \+ with \* in Mind::drive$',
-    # A hand's joining is an item of its own: never at the index of a
-    # fork's clone call, or of the step or call it is asked about at.
-    'replace < with <= in Mind::forked$',
-    'replace < with <= in Mind::had$',
-    # A step that forks runs none of the mind's other tools, so the first
-    # tool use with prompts in it is its fork.
-    'replace match guard of == tool_use with true in Mind::forked$',
+    '^crates/mind/src/mind\.rs:\d+:\d+: replace \* with [+/]$',
+    # A hand's joining is an item of its own: never at the index of the
+    # step or call it is asked about at.
+    '^crates/mind/src/mind\.rs:.*: replace < with <= in Mind::had$',
     # A fork's clone is called once the other calls of its step have
     # ended, so a call of unknown outcome in its round is the clone.
-    'replace && with \|\| in Mind::unknown$',
+    '^crates/mind/src/mind\.rs:.*: replace && with \|\| in Mind::unknown$',
     # Of one more name than there are hands, one is free; of more, too.
-    'replace \+ with \* in Mind::clone_name$',
-    # A trim at the limit or a token past it.
-    'replace < with <= in Mind::due_trim$',
+    '^crates/mind/src/mind\.rs:.*: replace \+ with \* in Mind::clone_name$',
     # An outside prompt ends the round it comes in, so none comes before a
     # call of that round.
-    'delete ! in Mind::overtaken$',
+    '^crates/mind/src/mind\.rs:.*: delete ! in Mind::overtaken$',
+    # The `gate + 1` a failure's `seen` is clamped under (column 61): a
+    # failed request saw nothing past its own failure, so `gate * 1` clamps
+    # nothing either.
+    '^crates/mind/src/mind\.rs:\d+:61: replace \+ with \* in Mind::next$',
     # A result with no images is an output: none is shown with none.
-    'replace match guard !media\.is_empty\(\) with true in with_images$',
-    # A byte estimate of the tool uses a trim leaves as they are.
-    'replace \+ with \* in sent$',
-    # A result no longer than the note that leaves it out costs the same
-    # either way.
-    'replace > with >= in result$',
+    '^crates/mind/src/window\.rs:.*: replace match guard !media\.is_empty\(\) with true in with_images$',
+    # A boundary nobody relies on: a result exactly as long as the note
+    # that leaves it out is shown whole, or as the note.
+    '^crates/mind/src/window\.rs:.*: replace > with >= in result$',
     # A known item at a step's own index is read among the items too, and
     # what is known twice is known once.
-    'replace < with <= in Store::recent$',
+    '^crates/mind/src/store\.rs:.*: replace < with <= in Store::recent$',
 ]

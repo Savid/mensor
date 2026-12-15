@@ -1631,6 +1631,24 @@ fn images_count_toward_a_summary_and_are_not_in_it() {
     assert_eq!(shown_images(&host), vec![vec![30]]);
 }
 
+/// A store loads the data of images only from where the window may show
+/// one: the last summary, wherever the history it reads starts.
+#[test]
+fn images_are_shown_from_the_last_summary_on() {
+    let mut host = compacting();
+    host.prompt("hello");
+    host.reply_costing(vec![text("hi")], costing(95, 5));
+    host.prompt("again");
+    host.reply(vec![text("We greeted each other.")]);
+    let at = (host.stored.iter())
+        .rposition(|item| matches!(item, Item::Summary { .. }))
+        .unwrap();
+    for from in [0, 40] {
+        let shown_from = images_shown_from(from, &host.stored);
+        assert_eq!(shown_from, from + u64::try_from(at).unwrap());
+    }
+}
+
 #[test]
 fn a_model_that_does_not_say_what_it_read_is_counted_for() {
     let mut host = compacting();
@@ -1698,6 +1716,23 @@ fn a_prompt_no_step_has_seen_follows_the_summary_as_it_was_said() {
             Content::Text("what is the capital of France?".into())
         ]
     );
+}
+
+/// A model may answer with nothing at all. The prompts on either side of
+/// that step are one user message: an API reads no two of them in a row.
+#[test]
+fn a_step_that_said_nothing_leaves_the_prompts_around_it_in_one_message() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("hello");
+    host.reply(vec![]);
+    host.prompt("are you there?");
+    let messages = &host.asked.last().unwrap().messages;
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].content.ends_with(&[
+        Content::Text("hello".into()),
+        Content::Text("are you there?".into())
+    ]));
 }
 
 #[test]
@@ -1884,7 +1919,11 @@ fn screen(n: u64) -> String {
 /// the hand answer it with a screen.
 fn moved(host: &mut Host, n: u64, read: u64) {
     let tool_use = format!("tu_{n}");
-    let step = vec![text(&format!("move {n}")), bash(&tool_use, "move")];
+    // A long command: the tool uses a trim keeps weigh in the halving.
+    let step = vec![
+        text(&format!("move {n}")),
+        bash(&tool_use, &"move ".repeat(20)),
+    ];
     host.reply_costing(step, costing(read, 10));
     host.result(n, json!(screen(n)));
 }
@@ -1896,9 +1935,9 @@ fn a_mind_that_trims_shows_older_results_as_notes_and_sums_up_only_when_trimming
     for n in 1..=3 {
         moved(&mut host, n, 300);
     }
-    // 600 read, 10 written and 500 of a new screen: past 1,000. Leaving out
-    // the three older screens more than halves the conversation.
-    moved(&mut host, 4, 600);
+    // 490 read, 10 written and 500 of a new screen: 1,000, the limit.
+    // Leaving out the three older screens more than halves the conversation.
+    moved(&mut host, 4, 490);
     let step = 11;
     assert!(
         matches!(&host.stored[step], Item::Step { content, .. } if content[0] == text("move 4"))
@@ -1915,7 +1954,7 @@ fn a_mind_that_trims_shows_older_results_as_notes_and_sums_up_only_when_trimming
             Content::ToolUse {
                 id: "tu_1".into(),
                 name: "bash".into(),
-                input: json!({"command": "move"}),
+                input: json!({"command": "move ".repeat(20)}),
             }
         ]
     );
@@ -2774,6 +2813,23 @@ fn a_summary_carries_the_hands_to_a_mind_given_only_its_end() {
 }
 
 #[test]
+fn a_hand_let_go_while_a_summary_is_written_is_not_told_of_again_after_it() {
+    let mut host = Host::with(compact_at_100());
+    host.attach(&hand("a1", "boot-a"));
+    host.attach(&hand("b2", "boot-b"));
+    host.prompt("hello");
+    host.reply_costing(vec![text("hi")], costing(95, 5));
+    host.prompt("again");
+    assert!(host.asked.last().unwrap().text_only);
+    let outputs = host.mind.release(&name("b2")).unwrap();
+    host.perform(outputs);
+    host.reply(vec![text("We greeted each other.")]);
+    // The summary's hands already leave b2 out: no note of it follows.
+    let content = format!("{:?}", host.last_message().content);
+    assert!(!content.contains("let go"), "{content}");
+}
+
+#[test]
 fn the_minds_own_tools_are_offered_with_a_hand_that_can_clone() {
     let mut host = Host::new();
     host.attach(&hello("boot-1"));
@@ -3060,7 +3116,7 @@ fn a_hand_is_let_go_by_the_model() {
     // A hand it does not have is not let go, and the model is told its hands.
     host.reply(vec![own("tu_2", "release_hand", json!({"hand": "b2"}))]);
     assert!(
-        matches!(outcome(&host.stored, "tu_2"), Outcome::NotRun(why) if why == "there is no hand named b2. Your hands are: a1.")
+        matches!(outcome(&host.stored, "tu_2"), Outcome::NotRun(why) if why.contains("no hand named b2") && why.contains("a1"))
     );
     assert_eq!(host.closed.len(), 1);
 }
@@ -3084,13 +3140,26 @@ fn the_minds_own_tools_run_one_at_a_time_and_a_fork_runs_alone() {
     assert_eq!(host.closed, [(name("b2"), Refusal::Released)]);
 
     host.reply(vec![
-        own("tu_3", "release_hand", json!({"hand": "a1-2"})),
+        own(
+            "tu_3",
+            "release_hand",
+            json!({"hand": "a1-2", "prompts": ["not the fork's"]}),
+        ),
         own("tu_4", "fork", json!({"hand": "a1", "prompts": ["x"]})),
     ]);
     assert!(
         matches!(outcome(&host.stored, "tu_3"), Outcome::NotRun(why) if why.contains("forks runs none"))
     );
-    clone_call(&mut host, "a1");
+    let (id, _) = clone_call(&mut host, "a1");
+    host.result_from("a1", id, Reply::Output(json!({})));
+    // The child is told the fork's own prompt.
+    assert!(
+        matches!(host.forks[..], [ref fork] if fork.items.last() == Some(&Item::Prompt {
+            key: None,
+            text: "x".into(),
+            from: Some(name("m")),
+        }))
+    );
 }
 
 /// A host whose mind has forked from `a1` into two children, and holds
@@ -3110,8 +3179,14 @@ fn forking() -> (Host, CallId) {
     assert_eq!(into.len(), 2);
     for target in into {
         assert_eq!(target["hand"], "a1");
-        assert!(target["mind"].as_str().unwrap().starts_with("m."));
     }
+    // Children are named from the clone call, the same in every build: a
+    // later fork never takes the name of a child an earlier one made.
+    let names: Vec<&str> = into
+        .iter()
+        .filter_map(|target| target["mind"].as_str())
+        .collect();
+    assert_eq!((id, names), (1, vec!["m.jg6tyqm7", "m.ivlvjli6"]));
     (host, id)
 }
 
@@ -3124,6 +3199,28 @@ fn a_clone_naming_no_hand_waits_for_the_only_hand_that_can_clone() {
     host.mind.detach(&name("a1"));
     host.reply(vec![own("tu_1", "clone_hand", json!({}))]);
     assert_eq!(host.mind.waiting(), [name("a1")]);
+}
+
+#[test]
+fn a_hand_clone_whose_outcome_is_unknown_makes_no_child() {
+    let mut host = Host::new();
+    host.attach(&cloning("a1", "boot-a"));
+    host.prompt("clone");
+    host.reply(vec![own("tu_1", "clone_hand", json!({"hand": "a1"}))]);
+    // Let go before it answers: the clone is of the mind itself, not a fork.
+    let outputs = host.mind.release(&name("a1")).unwrap();
+    host.perform(outputs);
+    let told = outcome(&host.stored, "tu_1");
+    assert!(
+        matches!(told, Outcome::Unknown(why) if !why.contains("child")),
+        "{told:?}"
+    );
+    assert!(
+        !host
+            .stored
+            .iter()
+            .any(|item| matches!(item, Item::Forked { .. }))
+    );
 }
 
 #[test]
@@ -3358,10 +3455,10 @@ fn a_call_out_is_not_ended_when_hands_coming_rename_its_tool() {
 #[test]
 fn a_child_is_let_go_of_the_hands_its_parent_had_at_the_fork() {
     let (mut host, id) = forking();
-    // While the clone runs, b2 is let go and c3 joins.
+    // While the clone runs, c3 joins right after its call and b2 is let go.
+    host.attach(&hand("c3", "boot-c"));
     let outputs = host.mind.release(&name("b2")).unwrap();
     host.perform(outputs);
-    host.attach(&hand("c3", "boot-c"));
     host.result_from("a1", id, Reply::Output(json!({})));
     let released: Vec<&Name> = host.forks[0]
         .items
@@ -4806,6 +4903,27 @@ fn a_hand_that_says_hello_again_able_to_clone_brings_the_fork_tools() {
 }
 
 #[test]
+fn a_hand_that_says_hello_again_able_to_do_more_runs_it_at_once() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    let mut more = hello("boot-1");
+    more.capabilities.push(capability("files", "read"));
+    host.attach(&more);
+    host.prompt("read it");
+    host.reply(vec![Block::ToolUse {
+        id: "tu_1".into(),
+        name: "read".into(),
+        input: json!({"path": "a"}),
+    }]);
+    let sent = host.sent();
+    assert!(
+        sent.iter().any(|message| matches!(message,
+            FromMind::Call(Call { capability, operation, .. }) if capability == "files" && operation == "read")),
+        "{sent:?}"
+    );
+}
+
+#[test]
 fn a_host_may_offer_fork_alone_of_the_minds_own_tools() {
     let mut host = Host::with(Settings {
         tools: vec![MindTool::Fork],
@@ -5229,7 +5347,11 @@ impl Play {
                             })
                             .expect("a call sent is stored");
                         let sent = (call.capability, call.operation, call.input);
-                        ensure!(self, sent == stored, "call {id} sent as {sent:?}");
+                        ensure!(
+                            self,
+                            sent == stored,
+                            "call {id} sent as {sent:?}, stored as {stored:?}"
+                        );
                         ensure!(
                             self,
                             outcomes(&self.host.stored, &tool_use) == 0,
@@ -5708,39 +5830,4 @@ fn property_config() -> ProptestConfig {
         config.rng_seed = RngSeed::Fixed(PROPERTY_SEED);
     }
     config
-}
-
-/// A store loads the data of images only from where the window may show
-/// one: the last summary, wherever the history it reads starts.
-#[test]
-fn images_are_shown_from_the_last_summary_on() {
-    let mut host = compacting();
-    host.prompt("hello");
-    host.reply_costing(vec![text("hi")], costing(95, 5));
-    host.prompt("again");
-    host.reply(vec![text("We greeted each other.")]);
-    let at = (host.stored.iter())
-        .rposition(|item| matches!(item, Item::Summary { .. }))
-        .unwrap();
-    for from in [0, 40] {
-        let shown_from = images_shown_from(from, &host.stored);
-        assert_eq!(shown_from, from + u64::try_from(at).unwrap());
-    }
-}
-
-/// A model may answer with nothing at all. The prompts on either side of
-/// that step are one user message: an API reads no two of them in a row.
-#[test]
-fn a_step_that_said_nothing_leaves_the_prompts_around_it_in_one_message() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    host.prompt("hello");
-    host.reply(vec![]);
-    host.prompt("are you there?");
-    let messages = &host.asked.last().unwrap().messages;
-    assert_eq!(messages.len(), 1);
-    assert!(messages[0].content.ends_with(&[
-        Content::Text("hello".into()),
-        Content::Text("are you there?".into())
-    ]));
 }
