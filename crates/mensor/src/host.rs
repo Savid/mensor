@@ -1,6 +1,6 @@
 //! Hosting minds: the flags, and the host they describe.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use clap::Args;
 use mensor_mind::{
-    MAX_IMAGE_BYTES, MIN_IMAGE_BYTES, MemoryStore, MindSettings, MindTool, NoMindTool, Settings,
-    Store,
+    AllThinking, MAX_IMAGE_BYTES, MIN_IMAGE_BYTES, MemoryStore, MindSettings, MindTool, NoMindTool,
+    Settings, Store,
 };
 use mensor_mind_host::{Config, Host, Model, Provider, Token};
 use mensor_model::ToolImages;
@@ -233,10 +233,6 @@ pub async fn open(hosting: Hosting) -> Result<(Host, TcpListener), String> {
 /// The models a host offers beside its own, by name.
 type Offered = BTreeMap<String, Arc<dyn Model>>;
 
-/// The models sent every step's reasoning: by name, and `None` for the
-/// host's own.
-type Thinking = BTreeSet<Option<String>>;
-
 /// The host's own model, every other it offers, each asked with the
 /// variables `var` gives, and with `--all-thinking` those sent every step's
 /// reasoning: the ones behind the Messages API, by name, `None` for the
@@ -244,7 +240,7 @@ type Thinking = BTreeSet<Option<String>>;
 fn models(
     hosting: &Hosting,
     var: impl Fn(&str) -> Option<String>,
-) -> Result<(Arc<dyn Model>, Offered, Thinking), String> {
+) -> Result<(Arc<dyn Model>, Offered, AllThinking), String> {
     let own =
         mensor_model::Config::from_vars(&hosting.model, &var).map_err(|error| error.to_string())?;
     if let Some(effort) = &hosting.effort {
@@ -278,10 +274,10 @@ fn models(
     let thinks = |config: &mensor_model::Config| {
         hosting.all_thinking && config.api == mensor_model::Api::Messages
     };
-    let mut all_thinking = BTreeSet::new();
-    if thinks(&own) {
-        all_thinking.extend([None, Some(own.model.clone())]);
-    }
+    let mut all_thinking = AllThinking {
+        own: thinks(&own),
+        ..AllThinking::default()
+    };
     let own_name = own.model.clone();
     let model = client(own, hosting.effort.clone())?;
     let mut models = BTreeMap::new();
@@ -292,9 +288,7 @@ fn models(
         if name == own_name || models.contains_key(&name) {
             return Err(format!("{name} is offered twice"));
         }
-        if thinks(&config) {
-            all_thinking.insert(Some(name.clone()));
-        }
+        all_thinking.offered.insert(name.clone(), thinks(&config));
         models.insert(name, client(config, None)?);
     }
     Ok((model, models, all_thinking))
@@ -468,7 +462,8 @@ mod tests {
         assert!(!Arc::ptr_eq(&offered["gpt-6.1"], &offered["gpt-6.2"]));
         assert!(own.efforts().is_some());
         assert_eq!(offered["gpt-6.2"].efforts(), None);
-        assert!(all_thinking.is_empty(), "without --all-thinking");
+        assert!(!all_thinking.sends(None), "without --all-thinking");
+        assert!(!all_thinking.offered.values().any(|sends| *sends));
 
         // Only the models behind the Messages API are sent every step's
         // thinking, the host's own as `None` too.
@@ -481,13 +476,26 @@ mod tests {
         ])
         .unwrap();
         let (_, _, all_thinking) = models(&thinking, keys).unwrap();
-        let by = |name: &str| Some(name.to_owned());
         assert_eq!(
             all_thinking,
-            BTreeSet::from([None, by("claude-haiku-5-5"), by("claude-opus-5-5")])
+            AllThinking {
+                own: true,
+                offered: BTreeMap::from([
+                    ("claude-haiku-5-5".to_owned(), true),
+                    ("gpt-6.1".to_owned(), false),
+                    ("gpt-6.2".to_owned(), false),
+                ]),
+            }
         );
+        // As the host asks them: its own by its name and by none, and a model
+        // it no longer offers by its own too.
+        for asked in [None, Some("claude-opus-5-5"), Some("claude-gone-1")] {
+            assert!(all_thinking.sends(asked), "{asked:?}");
+        }
+        assert!(!all_thinking.sends(Some("gpt-6.2")));
         let gpt = parsed(&["--model", "responses:gpt-6.2", "--all-thinking"]).unwrap();
-        assert!(models(&gpt, keys).unwrap().2.is_empty());
+        let gpt = models(&gpt, keys).unwrap().2;
+        assert!(!gpt.sends(None) && !gpt.sends(Some("claude-gone-1")));
 
         let twice = parsed(&["--models", "claude-haiku-5-5,messages:claude-haiku-5-5"]);
         let error = models(&twice.unwrap(), keys).unwrap_err();

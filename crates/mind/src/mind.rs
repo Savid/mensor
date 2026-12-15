@@ -308,13 +308,12 @@ pub struct Settings {
     /// [`Item::ImagesTrimmed`] leaves the older out, shown or not, and the
     /// mind lets go of their data. Its store keeps it.
     pub max_image_bytes: usize,
-    /// The models sent every step's reasoning, not only the newest step's,
-    /// as those behind the Messages API are with a host's `--all-thinking`:
-    /// by name, and `None` for the host's own, which a mind that names no
-    /// model asks. While the mind asks one of them, after a switch too, a
-    /// trim, which leaves results out and never reasoning, is weighed
+    /// Which models are sent every step's reasoning, not only the newest
+    /// step's, as those behind the Messages API are with a host's
+    /// `--all-thinking`. While the mind asks one of them, after a switch
+    /// too, a trim, which leaves results out and never reasoning, is weighed
     /// against all of it, and so is the request it would cut down.
-    pub all_thinking: BTreeSet<Option<String>>,
+    pub all_thinking: AllThinking,
     /// How many clones the mind may have made with `clone_hand` and not
     /// released. Hands that join by themselves are not counted.
     pub max_clones: usize,
@@ -358,11 +357,33 @@ impl Default for Settings {
             // takes up to 512 MiB of inline images a request:
             // https://developers.openai.com/api/docs/guides/images-vision.
             max_image_bytes: MAX_IMAGE_BYTES,
-            all_thinking: BTreeSet::new(),
+            all_thinking: AllThinking::default(),
             max_clones: 4,
             max_forks: Some(64),
             tools: MindTool::ALL.to_vec(),
         }
+    }
+}
+
+/// Which models a host sends every step's reasoning, as it routes them: a
+/// model it does not offer, or no longer does, is asked by its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AllThinking {
+    /// Whether its own model is: the one that asks a mind that names no
+    /// model, its own name, or one the host does not offer.
+    pub own: bool,
+    /// The other models it offers, by name, and whether each is.
+    pub offered: BTreeMap<String, bool>,
+}
+
+impl AllThinking {
+    /// Whether `model`, as a mind names it, is sent every step's reasoning.
+    #[must_use]
+    pub fn sends(&self, model: Option<&str>) -> bool {
+        model
+            .and_then(|model| self.offered.get(model))
+            .copied()
+            .unwrap_or(self.own)
     }
 }
 
@@ -2658,7 +2679,7 @@ impl Mind {
         if self
             .settings
             .all_thinking
-            .contains(&self.settings.own.model)
+            .sends(self.settings.own.model.as_deref())
         {
             self.unsaid().fingerprint()
         } else {

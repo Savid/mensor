@@ -46,8 +46,8 @@ pub use fork::Fork;
 pub use item::{Block, HandRecord, Image, Item, Outcome, Stop, Switch, Usage};
 pub use mensor_protocol::Media;
 pub use mind::{
-    Conflict, MAX_IMAGE_BYTES, MIN_IMAGE_BYTES, Mind, NoHand, Output, Prompted, Report, Settings,
-    State, Status, Unbranched, Untold, images_shown_from, in_force,
+    AllThinking, Conflict, MAX_IMAGE_BYTES, MIN_IMAGE_BYTES, Mind, NoHand, Output, Prompted,
+    Report, Settings, State, Status, Unbranched, Untold, images_shown_from, in_force,
 };
 pub use model::{
     Content, LONGEST_ERROR, Message, ModelError, ModelReply, ModelRequest, Role, Tool,
