@@ -85,10 +85,12 @@ forks, and the `Store` trait (`src/store.rs`).
   trim for the byte limit alone keeps as many as fit.
 - Whether a trim is due, and whether it halves the conversation, counts
   the reasoning the request carries: none when the model is sent only the
-  newest step's, all of it when the model the mind asks now, after any
-  switch, is one `Settings::all_thinking` names. A host names only models
-  behind the Messages API there: another API's assistant output, kept as
-  `Content::Other`, would be counted twice.
+  newest step's, all of it when `Settings::all_thinking` says the model
+  the mind asks now, after any switch, is sent every step's. It says so as
+  the host routes models: one the host does not offer, or no longer does
+  after a restart, is its own. A host says so only of models behind the
+  Messages API: another API's assistant output, kept as `Content::Other`,
+  would be counted twice.
 - The image count limit spares results no step has seen. A request with
   images whose content the API refused (`ModelError::refused`: 400, 413,
   415 or 422), and an explicit `trim`, leave out all current images; after
