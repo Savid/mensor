@@ -318,8 +318,17 @@ impl Table {
     /// tool it named before hands came or went, by its operation alone or
     /// as `<capability>_<operation>`.
     pub(crate) fn find_all(&self, name: &str) -> Vec<(&Does, &[Name])> {
-        if let Some(exact) = self.entries.iter().find(|(tool, ..)| tool.name == name) {
-            return vec![found(exact)];
+        // Every exact match: two hands can give one name to different
+        // operations (commands.bash and remote.commands_bash are both
+        // commands_bash), and then the name alone does not say which.
+        let exact: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(tool, ..)| tool.name == name)
+            .map(found)
+            .collect();
+        if !exact.is_empty() {
+            return exact;
         }
         self.entries
             .iter()
@@ -364,7 +373,7 @@ fn with_hand(schema: &Value) -> Value {
             properties.insert(
                 HAND.into(),
                 json!({"type": "string", "description":
-                    "Which of your hands runs this. You may leave it out when you have one hand."}),
+                    "Which of your hands runs this. You may leave it out when only one of your hands can do this."}),
             );
         }
     }
