@@ -221,7 +221,7 @@ stops the turn with the images kept.
 | `POST /v1/minds/{m}/trim` | `{"keep"?}`: from now on, shows every result but the newest `keep` (its own `trim`'s, or none) as a one-line note. One the model has not seen stays whole, but every image is a note. |
 | `POST /v1/minds/{m}/end` | Stops the turn, releases every hand and takes no new prompt. Ending a fork's child deletes its copy of the directory. The history stays. |
 | `GET /v1/minds/{m}/history?after=` | Up to 512 items from index `after`, and the next cursor. |
-| `GET /v1/minds/{m}/events?after=` | The same as server-sent events, live, plus `writing` events that stream each reply. Resume with `after` as the last id plus one. |
+| `GET /v1/minds/{m}/events?after=` | The same as server-sent events, live, plus `writing` events that stream each reply. The text of a reply comes before the step that holds it; the text of a request that was given up, or that a follower that fell behind reads only after its step, is not sent. Resume with `after` as the last id plus one. |
 | `GET /v1/minds/{m}/media/{at}/{i}` | The bytes of image `i` of the outcome at index `at`. Its `ETag` is its `sha256`: a private cache may keep it, and asks with `If-None-Match` each time, which a 304 answers. A history and its events describe each image (`mediaType`, `width`, `height`, `bytes`, `sha256`) and never carry it. |
 | `GET /v1/attach` | The WebSocket hands dial. |
 

@@ -102,7 +102,19 @@ pub(crate) enum Told {
     Grew,
     /// The model wrote this of a reply that is not stored yet: a
     /// [`Writing`], as JSON.
-    Wrote(Arc<str>),
+    Wrote {
+        writing: Arc<str>,
+        /// The `seen` of the request that wrote it: every item that ends
+        /// the request, its reply or the prompt that gave it up, is stored
+        /// at this index or after it.
+        seen: u64,
+        /// Open while the request is the one the mind waits for. It is
+        /// shut before the items that end the request are stored, so a
+        /// follower that finds it shut, and has told an item from `seen`
+        /// on, may have told those items already, and tells nobody this
+        /// text.
+        live: Arc<Gate>,
+    },
 }
 
 /// One connection to a hand: its id, and the way to write to it.
@@ -210,7 +222,8 @@ struct Asked {
     /// Stops the task.
     abort: AbortHandle,
     /// Whether what the model writes is still told: shut the moment the
-    /// request is given up, before the task stops at its next await.
+    /// request is given up, before the task stops at its next await, or
+    /// answered, before its reply is stored.
     wanted: Arc<Gate>,
 }
 
@@ -228,7 +241,13 @@ impl Asked {
 /// shut: the model may write on another thread while the mind gives the
 /// request up, and what it wrote must not reach anyone after the reply that
 /// replaced it.
-struct Gate(Mutex<bool>);
+pub(crate) struct Gate(Mutex<bool>);
+
+impl std::fmt::Debug for Gate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Gate").field(&self.is_open()).finish()
+    }
+}
 
 impl Gate {
     fn open() -> Self {
@@ -246,6 +265,11 @@ impl Gate {
     /// Shuts the gate, once anything going through has gone through.
     fn shut(&self) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = false;
+    }
+
+    /// Whether the gate is still open.
+    pub(crate) fn is_open(&self) -> bool {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -360,7 +384,11 @@ impl Task {
             }
             Command::FromHand { .. } | Command::Detached { .. } => {}
             Command::Model { seen, result } => {
-                self.asking.take_if(|asked| asked.seen == seen);
+                // Shut before the reply is stored: a follower that has told
+                // the step tells none of the text that came before it.
+                if let Some(answered) = self.asking.take_if(|asked| asked.seen == seen) {
+                    answered.wanted.shut();
+                }
                 let outputs = match result {
                     Ok(reply) => self.mind.replied(seen, reply),
                     Err(error) => {
@@ -664,6 +692,7 @@ impl Task {
         let (told, quiet) = (self.told.clone(), request.text_only);
         let wanted = Arc::new(Gate::open());
         let gate = Arc::clone(&wanted);
+        let seen = request.seen;
         let wrote = move |at: u64, text: &str| {
             if quiet || told.receiver_count() == 0 {
                 return;
@@ -672,11 +701,15 @@ impl Task {
             // nothing it wrote is told, however long telling takes.
             gate.pass(|| {
                 if let Ok(writing) = serde_json::to_string(&Writing { at, text }) {
-                    let _ = told.send(Told::Wrote(writing.into()));
+                    let live = Arc::clone(&gate);
+                    let _ = told.send(Told::Wrote {
+                        writing: writing.into(),
+                        seen,
+                        live,
+                    });
                 }
             });
         };
-        let seen = request.seen;
         let asking = tokio::spawn(async move {
             let result = model.call(request, Box::new(wrote)).await;
             if let Some(commands) = myself.upgrade() {

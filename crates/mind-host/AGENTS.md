@@ -19,6 +19,13 @@ client.
   `Output::Abandon` shuts: the check and the telling happen under one lock,
   so nothing of it is told once the request is abandoned. The model writes
   on another thread: never check that it is still wanted apart from telling.
+  The gate is also shut when the reply comes, before it is stored, and each
+  `writing` event carries its gate and its request's `seen`: a follower
+  that fell behind reads the history ahead of what was told, so `events`
+  (`src/http.rs`) sends no text whose gate is shut once it has sent an item
+  from `seen` on. Shut the gate before storing whatever ends a request.
+  A follower that keeps up still gets all of a reply's text: the gate
+  alone would drop the last of it, told just before the reply came.
 - A mind is in memory only while it is awake. The way to reach its task is
   cloned only under the lock on the host's map of minds, and dropped once
   used, except by a hand's `Connection`, which holds it until the hand

@@ -11,7 +11,7 @@ use futures_util::{StreamExt, stream};
 use mensor_api::{History, MindStatus, PAGE, Problem, PromptBody, PromptReply, Prompted};
 use mensor_hand::{Capabilities, Files};
 use mensor_mind::{MIN_IMAGE_BYTES, MindRecord, MindSettings, Settings};
-use mensor_object::{LOCAL, Object, PromptError, StorageError, step};
+use mensor_object::{LOCAL, Object, PromptError, Storage, StorageError, step};
 use mensor_protocol::Name;
 // The object's attribute expands to code that names this crate.
 use worker::wasm_bindgen;
@@ -130,8 +130,8 @@ enum Told {
     /// The history grew.
     Grew,
     /// The model wrote this of a reply that is not stored yet: a `writing`
-    /// event.
-    Wrote(Vec<u8>),
+    /// event, of the request that carried `seen`.
+    Wrote { seen: u64, event: Vec<u8> },
 }
 
 /// Why a request was not served.
@@ -251,10 +251,12 @@ impl Mind {
             .retain(|watcher| watcher.unbounded_send(told.clone()).is_ok());
     }
 
-    /// Tells everyone following the mind the text its model has written.
-    fn wrote(&self, at: u64, text: &str) {
+    /// Tells everyone following the mind the text its model has written
+    /// for the request that carried `seen`.
+    fn wrote(&self, seen: u64, at: u64, text: &str) {
         if !self.watchers.borrow().is_empty() {
-            self.tell(&Told::Wrote(api::writing(at, text)));
+            let event = api::writing(at, text);
+            self.tell(&Told::Wrote { seen, event });
         }
     }
 
@@ -424,7 +426,7 @@ impl Mind {
         // future may run on until the wake notices.
         let model = Provider::from_env(&self.env, |seen, at, text| {
             if object.borrow().wants(seen) {
-                self.wrote(at, text);
+                self.wrote(seen, at, text);
             }
         });
         let (stopper, mut interrupts) = unbounded();
@@ -478,8 +480,8 @@ impl Mind {
 /// A followed mind: the index of the next item to read, what the mind
 /// tells, whether the history may hold that item, and the events read and
 /// not yet sent.
-type Following = (
-    Shared,
+type Following<S> = (
+    Rc<RefCell<Object<S>>>,
     u64,
     UnboundedReceiver<Told>,
     bool,
@@ -491,10 +493,13 @@ type Following = (
 ///
 /// The history is read a page at a time: at the start, and then only when
 /// it is told to have grown. What is told comes in the order it happened,
-/// so the text of a reply always comes before the step that holds it.
-async fn follow(
-    (object, mut next, mut told, mut grew, mut ready): Following,
-) -> Option<(Result<Vec<u8>>, Following)> {
+/// so the text of a reply always comes before the step that holds it. The
+/// text of a request answered or given up is dropped once the follower has
+/// read an item that may have ended it: one that read the history late may
+/// have sent those items already.
+async fn follow<S: Storage>(
+    (object, mut next, mut told, mut grew, mut ready): Following<S>,
+) -> Option<(Result<Vec<u8>>, Following<S>)> {
     loop {
         if let Some(event) = ready.pop_front() {
             return Some((Ok(event), (object, next, told, grew, ready)));
@@ -511,7 +516,15 @@ async fn follow(
         }
         match told.next().await? {
             Told::Grew => grew = true,
-            Told::Wrote(event) => return Some((Ok(event), (object, next, told, grew, ready))),
+            // The text of a request answered or given up is told to
+            // nobody once this follower has read an item that may have
+            // ended it, at `seen` or after: the object stops wanting it in
+            // the same turn as it stores those items, and one that fell
+            // behind reads them ahead of what was told.
+            Told::Wrote { seen, .. } if next > seen && !object.borrow().wants(seen) => {}
+            Told::Wrote { event, .. } => {
+                return Some((Ok(event), (object, next, told, grew, ready)));
+            }
         }
     }
 }
@@ -522,4 +535,76 @@ fn boot() -> String {
     // The 52 random bits of each number the platform draws.
     let half = || js_sys::Math::random().to_bits() & ((1 << 52) - 1);
     format!("{:013x}{:013x}", half(), half())
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::FutureExt;
+    use mensor_mind::{Block, ModelReply, Stop, Usage};
+    use mensor_object::{MemoryStorage, Work};
+
+    use super::*;
+
+    /// The `seen` of the request the object gives the host next.
+    fn asked(object: &RefCell<Object<MemoryStorage>>) -> u64 {
+        match object.borrow_mut().take() {
+            Some(Work::Ask(request)) => request.seen,
+            other => panic!("the model is not asked: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_follower_that_falls_behind_tells_no_text_after_the_items_that_ended_it() {
+        let object = Object::start(
+            Name::new("a1").unwrap(),
+            || "b".into(),
+            Vec::new(),
+            Settings::default(),
+            MemoryStorage::new(),
+        )
+        .unwrap();
+        let object = Rc::new(RefCell::new(object));
+        // A follower that reads nothing of its events until the turn is
+        // over: everything told meanwhile waits for it.
+        let (watcher, told) = unbounded();
+        let following = (Rc::clone(&object), 0, told, true, VecDeque::new());
+        let wrote = |seen: u64, text: &str| {
+            let event = api::writing(0, text);
+            watcher.unbounded_send(Told::Wrote { seen, event }).unwrap();
+        };
+
+        object.borrow_mut().prompt(None, "first".into()).unwrap();
+        watcher.unbounded_send(Told::Grew).unwrap();
+        let first = asked(&object);
+        wrote(first, "STALEOLD");
+        // A prompt mid-request gives it up, and the next is answered.
+        object.borrow_mut().prompt(None, "second".into()).unwrap();
+        watcher.unbounded_send(Told::Grew).unwrap();
+        let second = asked(&object);
+        assert!(second > first);
+        wrote(second, "NEWREPLY");
+        let reply = ModelReply {
+            model: None,
+            content: vec![Block::Text {
+                text: "NEWREPLY".into(),
+            }],
+            stop: Stop::EndTurn,
+            usage: Usage::default(),
+        };
+        object.borrow_mut().replied(second, Ok(reply)).unwrap();
+        watcher.unbounded_send(Told::Grew).unwrap();
+
+        // It reads the history, the step included, and then whatever was
+        // told: none of it is text, given up or answered, after that step.
+        let mut events = std::pin::pin!(stream::unfold(following, follow));
+        let mut read = String::new();
+        while let Some(Some(event)) = events.next().now_or_never() {
+            read.push_str(&String::from_utf8(event.unwrap()).unwrap());
+        }
+        let last = object.borrow().listed(0, PAGE).unwrap().len() - 1;
+        let step = read.find(&format!("id: {last}\n")).expect(&read);
+        assert!(read[step..].contains(r#""type":"step""#), "{read}");
+        assert!(!read.contains("STALEOLD"), "{read}");
+        assert!(!read[step..].contains("event: writing"), "{read}");
+    }
 }
