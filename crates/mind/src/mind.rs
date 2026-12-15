@@ -298,8 +298,10 @@ pub struct Settings {
     /// is a one-line note in its result, as one left out is.
     pub images: bool,
     /// How many images a request shows, the newest: before one would show
-    /// more, an [`Item::ImagesTrimmed`] leaves the older out. Those of
-    /// results no step has seen may exceed this count within the byte limit.
+    /// more, an [`Item::ImagesTrimmed`] leaves the older out, all but the
+    /// newest half, rounded up, so the images after it only add to the
+    /// conversation until the count is reached again. Those of results no
+    /// step has seen may exceed this count within the byte limit.
     pub max_images: usize,
     /// How many bytes of image data, as base64, the mind holds of the
     /// images its window shows, the newest: before it would hold more, an

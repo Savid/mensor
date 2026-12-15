@@ -1658,7 +1658,12 @@ fn only_the_newest_images_are_shown_and_the_older_are_noted() {
         .iter()
         .filter(|item| matches!(item, Item::ImagesTrimmed { .. }))
         .collect();
-    assert_eq!(trims.len(), 2, "one trim for each image past the second");
+    // The third image trims down to one, leaving room: the fourth only adds.
+    assert_eq!(
+        trims.len(),
+        1,
+        "one trim, not one for each image past the second"
+    );
 
     // Images no step has been shown stay, however many.
     host.reply(vec![

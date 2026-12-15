@@ -98,7 +98,9 @@ pub struct Hosting {
     no_images: bool,
     /// How many images, the newest, one request shows: older ones are told
     /// in a line each. New results can exceed this count within the limit
-    /// on image data, `--max-image-bytes`.
+    /// on image data, `--max-image-bytes`. Past it, a trim keeps the newest
+    /// half, rounded up, so the model's cache reads on until it is reached
+    /// again.
     #[arg(long, default_value_t = 3)]
     max_images: usize,
     /// How many bytes of base64 image data a mind holds in its window, the
