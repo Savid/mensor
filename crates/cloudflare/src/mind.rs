@@ -10,7 +10,7 @@ use futures_util::future::{Either, select};
 use futures_util::{StreamExt, stream};
 use mensor_api::{History, MindStatus, PAGE, Problem, PromptBody, PromptReply, Prompted};
 use mensor_hand::{Capabilities, Files};
-use mensor_mind::{MindRecord, MindSettings, Settings};
+use mensor_mind::{MIN_IMAGE_BYTES, MindRecord, MindSettings, Settings};
 use mensor_object::{LOCAL, Object, PromptError, StorageError, step};
 use mensor_protocol::Name;
 // The object's attribute expands to code that names this crate.
@@ -22,7 +22,7 @@ use worker::{
 
 use crate::api::{self, Route};
 use crate::provider::{self, Provider};
-use crate::sql::{self, SqlFiles, SqlStore};
+use crate::sql::{self, ObjectSql, SqlFiles, SqlStore};
 use crate::web::Web;
 use crate::{json, problem};
 
@@ -41,7 +41,7 @@ const STEPS_PER_WAKE: usize = 32;
 /// ends in time. One that is stopped anyway carries on as after any stop.
 const WAKE: Duration = Duration::from_mins(8);
 
-type Shared = Rc<RefCell<Object<SqlStore>>>;
+type Shared = Rc<RefCell<Object<SqlStore<ObjectSql>>>>;
 
 /// One mind: its history, its one hand and the hand's files, in this
 /// object's database.
@@ -162,12 +162,14 @@ impl From<StorageError> for Unserved {
 }
 
 impl Mind {
-    fn store(&self) -> SqlStore {
-        SqlStore::new(self.state.storage().sql())
+    fn store(&self) -> SqlStore<ObjectSql> {
+        SqlStore::new(ObjectSql::new(&self.state))
     }
 
-    /// What the mind is told: the model it asks, `MENSOR_SYSTEM`, and
-    /// `MENSOR_COMPACT_AT` in tokens, where 0 never sums a conversation up.
+    /// What the mind is told: the model it asks, `MENSOR_SYSTEM`,
+    /// `MENSOR_COMPACT_AT` in tokens, where 0 never sums a conversation up,
+    /// and `MENSOR_MAX_IMAGE_BYTES`, the base64 image data its window holds,
+    /// at least [`MIN_IMAGE_BYTES`].
     /// It is offered none of its own tools: its hand cannot clone, and it
     /// has no kin to talk to.
     fn settings(&self) -> Settings {
@@ -183,6 +185,9 @@ impl Mind {
         };
         if let Some(tokens) = var("MENSOR_COMPACT_AT").and_then(|tokens| tokens.parse().ok()) {
             settings.compact_at = (tokens > 0).then_some(tokens);
+        }
+        if let Some(bytes) = var("MENSOR_MAX_IMAGE_BYTES").and_then(|bytes| bytes.parse().ok()) {
+            settings.max_image_bytes = usize::max(bytes, MIN_IMAGE_BYTES);
         }
         settings
     }
@@ -212,7 +217,7 @@ impl Mind {
         Ok(self.hold(object))
     }
 
-    fn hold(&self, object: Object<SqlStore>) -> Shared {
+    fn hold(&self, object: Object<SqlStore<ObjectSql>>) -> Shared {
         let object = Rc::new(RefCell::new(object));
         self.object.replace(Some(Rc::clone(&object)));
         object
@@ -340,7 +345,7 @@ impl Mind {
         let after = api::after(query)?;
         let object = self.known(name)?;
         self.wake(&object).await?;
-        let items = object.borrow().read(after, PAGE)?;
+        let items = object.borrow().listed(after, PAGE)?;
         Ok(json(200, &History::from(after, &items))?)
     }
 
@@ -481,7 +486,7 @@ async fn follow(
             return Some((Ok(event), (object, next, told, grew, ready)));
         }
         if grew {
-            let page = object.borrow().read(next, PAGE).ok()?;
+            let page = object.borrow().listed(next, PAGE).ok()?;
             // A full page may not be the last.
             grew = page.len() == PAGE;
             for item in &page {
