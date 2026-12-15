@@ -2758,6 +2758,8 @@ async fn the_list_of_minds_leaves_out_each_ones_system_prompt() {
         .await
         .unwrap();
     assert_eq!(one["system"], "Play.");
+    // An effort is not empty, and a person is told so.
+    assert_eq!(make(&server, "p2", json!({"effort": ""})).await.0, 400);
 }
 
 #[tokio::test]
