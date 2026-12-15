@@ -34,6 +34,8 @@ struct Host {
     waits: Vec<(String, Duration)>,
     /// The key of each wait that ended.
     unwatched: Vec<String>,
+    /// The `seen` of each request the mind gave up.
+    abandoned: Vec<u64>,
 }
 
 impl Host {
@@ -57,6 +59,7 @@ impl Host {
             watched: Vec::new(),
             waits: Vec::new(),
             unwatched: Vec::new(),
+            abandoned: Vec::new(),
         }
     }
 
@@ -88,6 +91,7 @@ impl Host {
                     self.waits.push((key, timeout));
                 }
                 Output::Unwatch { key } => self.unwatched.push(key),
+                Output::Abandon { seen } => self.abandoned.push(seen),
             }
         }
         // The mind holds the end of what is stored, but for the data of
@@ -545,6 +549,123 @@ fn a_prompt_while_the_hand_is_away_changes_nothing_until_it_is_back() {
     assert_eq!(host.asked(), 1);
     host.attach(&hello("boot-1"));
     assert_eq!(host.sent(), vec![call(1, "ls")]);
+}
+
+#[test]
+fn a_call_the_hand_never_read_does_not_run_after_a_prompt() {
+    let mut host = waiting_on_a_call();
+    // The hand drops before it reads the call, and a prompt arrives.
+    host.mind.detach(&name("a1"));
+    host.prompt("never mind, count them");
+    assert_eq!(host.asked(), 1);
+    assert_eq!(host.mind.state(), State::Waiting);
+
+    // Back, it says it never read the call: it is not sent again.
+    host.attach(&hello("boot-1"));
+    assert!(
+        !host
+            .sent()
+            .iter()
+            .any(|message| matches!(message, FromMind::Call(_))),
+        "the call the prompt overtook is not sent again"
+    );
+    assert!(
+        matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(why) if why.contains("newer prompt"))
+    );
+    assert_eq!(host.asked(), 2);
+    assert_eq!(
+        host.last_message().content.last(),
+        Some(&Content::Text("never mind, count them".into()))
+    );
+}
+
+#[test]
+fn a_call_the_hand_read_runs_on_after_a_prompt() {
+    let mut host = waiting_on_a_call();
+    host.mind.detach(&name("a1"));
+    host.prompt("and count them");
+    // Back, the hand is running the call: the mind waits for it.
+    host.attach(&Hello {
+        last_id: 1,
+        running: vec![1],
+        ..hello("boot-1")
+    });
+    assert!(host.sent().is_empty());
+    assert_eq!(host.mind.state(), State::Working);
+    host.result(1, json!("Cargo.toml"));
+    assert_eq!(host.asked(), 2);
+    assert_eq!(host.last_message().content[0], told("tu_1", "Cargo.toml"));
+}
+
+#[test]
+fn a_host_withdraws_a_call_only_once_a_prompt_overtook_it() {
+    let mut host = waiting_on_a_call();
+    assert_eq!(host.mind.withdraw(&name("a1"), 1), None, "no prompt came");
+
+    host.prompt("stop listing");
+    assert_eq!(host.mind.withdraw(&name("a2"), 1), None, "not that hand's");
+    assert_eq!(host.mind.withdraw(&name("a1"), 2), None, "no such call");
+    let outputs = host.mind.withdraw(&name("a1"), 1).expect("it is withdrawn");
+    host.perform(outputs);
+    assert_eq!(host.sent(), vec![ack(&[1])]);
+    assert!(
+        matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(why) if why.contains("newer prompt"))
+    );
+    assert_eq!(host.asked(), 2);
+    assert_eq!(
+        host.mind.withdraw(&name("a1"), 1),
+        None,
+        "it has an outcome"
+    );
+}
+
+#[test]
+fn a_request_given_up_is_abandoned_for_its_host() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("first");
+    let first = host.asked[0].seen;
+    assert!(host.mind.asks(first));
+    host.prompt("second");
+    let second = host.asked[1].seen;
+    assert_eq!(host.abandoned, vec![first]);
+    assert!(!host.mind.asks(first) && host.mind.asks(second));
+
+    host.interrupt();
+    assert_eq!(host.abandoned, vec![first, second]);
+    assert!(!host.mind.asks(second));
+
+    // A request answered is not abandoned.
+    host.prompt("third");
+    host.reply(vec![text("done")]);
+    host.interrupt();
+    assert_eq!(host.abandoned.len(), 2);
+}
+
+#[test]
+fn a_prompt_abandons_the_request_even_when_no_other_can_be_asked() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("list the files");
+    let seen = host.asked[0].seen;
+    // The last hand goes while the model answers, and a prompt arrives:
+    // nothing can be asked until a hand is back, and the request is given up.
+    host.mind.detach(&name("a1"));
+    host.prompt("and count them");
+    assert_eq!(host.mind.state(), State::Waiting);
+    assert_eq!(host.asked(), 1);
+    assert_eq!(host.abandoned, vec![seen]);
+}
+
+#[test]
+fn an_ended_mind_abandons_its_request() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("list the files");
+    let seen = host.asked[0].seen;
+    let outputs = host.mind.end();
+    host.perform(outputs);
+    assert_eq!(host.abandoned, vec![seen]);
 }
 
 #[test]
