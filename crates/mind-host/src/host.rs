@@ -1255,6 +1255,61 @@ mod tests {
         assert_eq!(status.length, 5);
     }
 
+    #[tokio::test]
+    async fn a_request_given_up_with_nothing_to_ask_next_is_stopped() {
+        let store = Arc::new(mensor_mind::MemoryStore::new());
+        let model = Arc::new(Stalling::default());
+        let host = Host::open(
+            store,
+            Arc::clone(&model) as Arc<dyn Model>,
+            Config::default(),
+        )
+        .await
+        .unwrap();
+        let connection = host
+            .connect(mensor_protocol::Hello {
+                mind: name("m"),
+                hand: name("a1"),
+                boot: "b".into(),
+                last_id: 0,
+                running: Vec::new(),
+                held: Vec::new(),
+                capabilities: Vec::new(),
+            })
+            .await
+            .unwrap();
+        host.prompt(&name("m"), None, "first".into()).await.unwrap();
+        for _ in 0..200 {
+            if !model.seen.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(model.seen.lock().unwrap().len(), 1);
+
+        // The only hand goes while the model answers, and a prompt comes:
+        // the mind gives the request up and can ask nothing until a hand is
+        // back, so no newer request replaces it.
+        drop(connection);
+        host.prompt(&name("m"), None, "second".into())
+            .await
+            .unwrap();
+        for _ in 0..200 {
+            if model.dropped.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            model.dropped.load(Ordering::SeqCst),
+            1,
+            "the request given up is stopped"
+        );
+        let status = host.mind(&name("m")).await.unwrap();
+        assert_eq!(status.state, State::Waiting);
+        assert_eq!(model.seen.lock().unwrap().len(), 1);
+    }
+
     #[test]
     fn a_config_never_shows_its_token() {
         let config = Config {

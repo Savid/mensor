@@ -294,6 +294,13 @@ impl Mind {
                 return Err(error.into());
             }
         };
+        // A prompt mid-turn gives up the request the wake is asking: the
+        // wake stops waiting for it and goes on to the next.
+        if object.borrow().abandoned()
+            && let Some(stopper) = &*self.stopper.borrow()
+        {
+            let _ = stopper.unbounded_send(());
+        }
         self.publish();
         self.wake(&object).await?;
         let status = if existing {
@@ -413,7 +420,13 @@ impl Mind {
         }
         self.armed.set(true);
 
-        let model = Provider::from_env(&self.env, |at, text| self.wrote(at, text));
+        // What a request the mind gave up writes is told to nobody: its
+        // future may run on until the wake notices.
+        let model = Provider::from_env(&self.env, |seen, at, text| {
+            if object.borrow().wants(seen) {
+                self.wrote(at, text);
+            }
+        });
         let (stopper, mut interrupts) = unbounded();
         self.stopper.replace(Some(stopper));
         let began = Date::now().as_millis();
@@ -429,8 +442,9 @@ impl Mind {
             let stepping = std::pin::pin!(step(&object, &self.capabilities, &model));
             let stepped = match select(stepping, interrupts.next()).await {
                 Either::Left((stepped, _)) => stepped,
-                // The turn was interrupted: the object has answered for this
-                // work itself, so the wake interrupts waiting for it.
+                // The turn was interrupted, or a prompt gave up the request:
+                // the object has answered for this work itself, so the wake
+                // stops waiting for it.
                 Either::Right(_) => Ok(true),
             };
             match stepped {

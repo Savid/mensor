@@ -68,6 +68,10 @@ it has no parent or children.
 - **The alarm is its only worker.** A prompt is stored, sets the alarm for
   now, and is answered. The alarm then asks the model or runs a call, one
   at a time, until the mind is idle. An interrupt stops it waiting at once.
+  So does a prompt while the model answers: the request is aborted, what it
+  wrote so far is the last anyone is told of it, and the model is asked
+  again with the prompt. A call the alarm has not started when a prompt
+  arrives does not run; one it is running finishes.
 - **A wake has a budget:** 32 pieces of work or eight minutes, then it sets
   the alarm again. A model request gets four minutes and four retries.
 - **A stop is recovered.** Work sets the alarm `MENSOR_RECOVERY_MS` ahead,

@@ -41,6 +41,14 @@ pub enum Output {
     },
     /// Ask the model, and answer with [`Mind::replied`] or [`Mind::failed`].
     Ask(ModelRequest),
+    /// The request that carried `seen` answers nobody now: stop asking it,
+    /// and tell nobody what it writes. Its answer, if one comes anyway, is
+    /// dropped. It comes when a prompt, an interrupt or the mind's end
+    /// gives a request up, whether or not another is asked.
+    Abandon {
+        /// The request's `seen`.
+        seen: u64,
+    },
     /// Make a child mind.
     Fork(Fork),
     /// Say `text` to the mind `to`, as a prompt from this one under `key`,
@@ -757,11 +765,15 @@ impl Mind {
     }
 
     /// Makes way for a prompt that arrives mid-turn: gives up a request for
-    /// a step, and while calls run on hands, keeps the step's tool uses that
-    /// have not started from running. Its host gives up the request when
-    /// the next [`Output::Ask`] comes.
+    /// a step ([`Output::Abandon`]), and while calls run on hands, keeps the
+    /// step's tool uses that have not started from running. A call a hand
+    /// was sent and has not started is not run either, once that is known:
+    /// when the hand says hello having never read it, or when its host
+    /// [withdraws](Mind::withdraw) it.
     fn steer(&mut self, outputs: &mut Vec<Output>) {
-        self.asking.take_if(|asking| !asking.summary);
+        if let Some(asking) = self.asking.take_if(|asking| !asking.summary) {
+            outputs.push(Output::Abandon { seen: asking.seen });
+        }
         // The mind's own tools start only once every hand call of their step
         // has ended, so while one runs, none of them has started either.
         if self.pending().is_empty() {
@@ -842,6 +854,7 @@ impl Mind {
                 Settled::Resend if interrupted => Outcome::NotRun(
                     "the turn was interrupted before the hand read this call".into(),
                 ),
+                Settled::Resend if self.overtaken(id) => Outcome::NotRun(STEERED.into()),
                 Settled::Resend => {
                     resend.push(id);
                     continue;
@@ -934,6 +947,44 @@ impl Mind {
         });
         self.drive(&mut outputs);
         outputs
+    }
+
+    /// A host that holds call `id` for `hand` and has not started it says it
+    /// need not run. When a prompt arrived after the call was made, it does
+    /// not run: the mind stores that and acks the call, and the host drops
+    /// it and runs nothing. Otherwise `None`: the host runs it.
+    ///
+    /// Only a host that queues calls it was sent, such as an object, can
+    /// tell a call it has not started; a hand runs what it reads.
+    pub fn withdraw(&mut self, hand: &Name, id: CallId) -> Option<Vec<Output>> {
+        let (id, _, tool_use) = self
+            .pending()
+            .into_iter()
+            .find(|(of, at, _)| *of == id && at == hand)?;
+        if !self.overtaken(id) {
+            return None;
+        }
+        let mut outputs = Vec::new();
+        let item = Item::Outcome {
+            tool_use,
+            call: Some(id),
+            outcome: Outcome::NotRun(STEERED.into()),
+        };
+        self.append(item, &mut outputs);
+        outputs.push(Output::Send {
+            hand: hand.clone(),
+            message: FromMind::Ack { ids: vec![id] },
+        });
+        self.drive(&mut outputs);
+        Some(outputs)
+    }
+
+    /// Whether the model's answer to the request that carried `seen` is
+    /// still wanted: it is the request the mind waits on.
+    pub fn asks(&self, seen: u64) -> bool {
+        self.asking
+            .as_ref()
+            .is_some_and(|asking| asking.seen == seen)
     }
 
     /// Takes the model's reply to the request that carried `seen`. A reply
@@ -1088,8 +1139,12 @@ impl Mind {
     /// with nothing to stop does nothing.
     pub fn interrupt(&mut self) -> Vec<Output> {
         let mut outputs = Vec::new();
-        if self.asking.take().is_none() && matches!(self.next(), Next::Idle) {
+        let asking = self.asking.take();
+        if asking.is_none() && matches!(self.next(), Next::Idle) {
             return outputs;
+        }
+        if let Some(asking) = asking {
+            outputs.push(Output::Abandon { seen: asking.seen });
         }
         self.unwatch(&mut outputs);
         // A message on its way may have arrived: its outcome is what the
@@ -1227,7 +1282,9 @@ impl Mind {
         if self.ended {
             return outputs;
         }
-        self.asking = None;
+        if let Some(asking) = self.asking.take() {
+            outputs.push(Output::Abandon { seen: asking.seen });
+        }
         self.unwatch(&mut outputs);
         if let Some(telling) = self.telling.take()
             && self.outcome_of(&telling.tool_use).is_none()
@@ -2824,6 +2881,16 @@ impl Mind {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Whether a prompt arrived after call `id` was made, in the round
+    /// that made it: a prompt mid-turn, which a call not yet started makes
+    /// way for.
+    fn overtaken(&self, id: CallId) -> bool {
+        self.round()
+            .iter()
+            .skip_while(|item| !matches!(item, Item::Call { id: of, .. } if *of == id))
+            .any(|item| matches!(item, Item::Prompt { .. }))
     }
 
     /// The last step's tool uses that have neither a call nor an outcome.
