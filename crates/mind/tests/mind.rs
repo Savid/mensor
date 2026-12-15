@@ -14,7 +14,7 @@ use mensor_protocol::{
     Refusal, Reply,
 };
 use proptest::prelude::*;
-use proptest::test_runner::RngSeed;
+use proptest::test_runner::{RngSeed, TestCaseError};
 use serde_json::{Value, json};
 
 /// The model the test host says answered: a fallback, not the one asked.
@@ -807,22 +807,6 @@ fn a_mind_loaded_while_its_model_was_asked_asks_again() {
 }
 
 #[test]
-fn a_second_result_for_a_call_is_only_acked() {
-    let mut host = waiting_on_a_call();
-    host.result(1, json!("first"));
-    host.sent();
-    let stored = host.stored.len();
-    host.result(1, json!("second"));
-    host.result(9, json!("never asked"));
-    assert_eq!(host.sent(), vec![ack(&[1]), ack(&[9])]);
-    assert_eq!(host.stored.len(), stored);
-    assert_eq!(
-        outcome(&host.stored, "tu_1"),
-        &Outcome::Output(json!("first"))
-    );
-}
-
-#[test]
 fn a_model_that_fails_stops_the_turn_until_the_next_prompt() {
     let mut host = Host::new();
     host.attach(&hello("boot-1"));
@@ -978,6 +962,23 @@ fn an_interrupt_of_a_mind_whose_hand_is_away_runs_none_of_what_was_asked() {
 }
 
 #[test]
+fn a_call_the_hand_never_read_does_not_run_once_its_turn_is_interrupted() {
+    let mut host = waiting_on_a_call();
+    host.mind.detach(&name("a1"));
+    host.interrupt();
+    host.sent();
+
+    // The call was lost on its way: the hand has read nothing.
+    host.attach(&hello("boot-1"));
+    assert!(host.sent().is_empty());
+    assert!(matches!(
+        outcome(&host.stored, "tu_1"),
+        Outcome::NotRun(why) if why.contains("interrupted")
+    ));
+    assert_eq!(host.mind.state(), State::Idle);
+}
+
+#[test]
 fn a_call_interrupted_while_the_hand_was_away_is_cancelled_when_it_is_back() {
     let mut host = waiting_on_a_call();
     host.mind.detach(&name("a1"));
@@ -996,34 +997,6 @@ fn a_call_interrupted_while_the_hand_was_away_is_cancelled_when_it_is_back() {
     host.result_from("a1", 1, Reply::Error("cancelled".into()));
     assert_eq!(host.mind.state(), State::Idle);
     assert_eq!(host.asked(), 1);
-}
-
-#[test]
-fn a_call_the_hand_never_read_does_not_run_once_its_turn_is_interrupted() {
-    let mut host = waiting_on_a_call();
-    host.mind.detach(&name("a1"));
-    host.interrupt();
-    host.sent();
-
-    // The call was lost on its way: the hand has read nothing.
-    host.attach(&hello("boot-1"));
-    assert!(host.sent().is_empty());
-    assert!(matches!(
-        outcome(&host.stored, "tu_1"),
-        Outcome::NotRun(why) if why.contains("interrupted")
-    ));
-    assert_eq!(host.mind.state(), State::Idle);
-}
-
-#[test]
-fn an_interrupt_of_an_idle_mind_does_nothing() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    host.prompt("hello");
-    host.reply(vec![text("hi")]);
-    let stored = host.stored.len();
-    host.interrupt();
-    assert_eq!(host.stored.len(), stored);
 }
 
 /// A host whose mind sums its conversation up past 100 tokens.
@@ -4906,39 +4879,71 @@ fn a_failure_stored_before_it_said_what_it_saw_still_loads() {
     );
 }
 
-/// What a host may do to a mind, in any order: the model's answers, a
-/// hand's results, its comings and goings, and the user's prompts.
+/// What a host, a model and a hand may do to a mind, in any order. The
+/// hand may misbehave: it reads its calls late, loses those on the wire when
+/// it drops, restarts, and says a result twice or for a call it was never
+/// sent.
 #[derive(Clone, Debug)]
 enum Step {
+    /// A prompt from outside.
     Prompt,
-    /// The model answers the newest request with so many commands.
-    Reply(usize),
-    /// The model answers again a request answered or given up.
+    /// The model answers the newest request: with so many commands after
+    /// reading so many tokens, or cut off.
+    Reply {
+        uses: usize,
+        read: u64,
+        cut: bool,
+    },
+    /// The model answers a request answered or given up, or never asked.
     LateReply(prop::sample::Index),
     Fail,
-    /// The hand returns the result of one of the calls it runs.
-    Result(prop::sample::Index),
+    /// The hand reads the next call on the wire.
+    Read,
+    /// The hand finishes one of the calls it runs, or fails it.
+    Finish {
+        at: prop::sample::Index,
+        error: bool,
+    },
+    /// The hand says again a result it said.
+    Again(prop::sample::Index),
+    /// The hand says a result for a call it was never sent.
+    Stray,
+    /// The hand lets go of a result it holds, as one that holds too many
+    /// does.
+    Forget(prop::sample::Index),
+    /// Another hand says a result for one of `a1`'s calls.
+    Elsewhere(prop::sample::Index),
+    /// The host takes back a call that is still on the wire.
     Withdraw(prop::sample::Index),
+    /// The hand's connection drops, and the calls on the wire with it.
     Detach,
-    Attach,
+    /// The hand says hello: the same process, or one that restarted.
+    Attach {
+        restarted: bool,
+    },
     Interrupt,
     Trim,
-    End,
 }
 
 fn any_step() -> impl Strategy<Value = Step> {
     prop_oneof![
         6 => Just(Step::Prompt),
-        8 => (0..4usize).prop_map(Step::Reply),
+        8 => (0..4usize, 1..60u64, prop::bool::weighted(0.1))
+            .prop_map(|(uses, read, cut)| Step::Reply { uses, read, cut }),
         2 => any::<prop::sample::Index>().prop_map(Step::LateReply),
         2 => Just(Step::Fail),
-        8 => any::<prop::sample::Index>().prop_map(Step::Result),
-        2 => any::<prop::sample::Index>().prop_map(Step::Withdraw),
-        2 => Just(Step::Detach),
-        4 => Just(Step::Attach),
-        2 => Just(Step::Interrupt),
+        8 => Just(Step::Read),
+        8 => (any::<prop::sample::Index>(), prop::bool::weighted(0.2))
+            .prop_map(|(at, error)| Step::Finish { at, error }),
+        1 => any::<prop::sample::Index>().prop_map(Step::Again),
+        1 => Just(Step::Stray),
+        4 => any::<prop::sample::Index>().prop_map(Step::Forget),
+        1 => any::<prop::sample::Index>().prop_map(Step::Elsewhere),
+        4 => any::<prop::sample::Index>().prop_map(Step::Withdraw),
+        3 => Just(Step::Detach),
+        4 => prop::bool::weighted(0.25).prop_map(|restarted| Step::Attach { restarted }),
+        3 => Just(Step::Interrupt),
         2 => Just(Step::Trim),
-        1 => Just(Step::End),
     ]
 }
 
@@ -4950,98 +4955,444 @@ fn outcomes(items: &[Item], tool_use: &str) -> usize {
         .count()
 }
 
-/// A host whose one hand, `a1`, does as it is told and remembers what it
-/// runs, and which keeps track of the model's requests.
+/// The tool uses of every step stored.
+fn tool_uses(items: &[Item]) -> Vec<String> {
+    let blocks = items.iter().flat_map(|item| match item {
+        Item::Step { content, .. } => content.as_slice(),
+        _ => &[],
+    });
+    blocks
+        .filter_map(|block| match block {
+            Block::ToolUse { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The hand `a1`, as the property plays it.
+#[derive(Default)]
+struct Hand {
+    attached: bool,
+    boot: u32,
+    /// The calls sent and not yet read, in order.
+    wire: Vec<CallId>,
+    /// The highest call id this process read.
+    last_id: CallId,
+    running: Vec<CallId>,
+    /// The results not yet acked.
+    held: Vec<CallResult>,
+    /// Every call any process of this hand read.
+    read: Vec<CallId>,
+    /// Every result said while attached.
+    said: Vec<CallResult>,
+}
+
+impl Hand {
+    fn hello(&self) -> Hello {
+        Hello {
+            last_id: self.last_id,
+            running: self.running.clone(),
+            held: self.held.clone(),
+            ..hello(&format!("boot-{}", self.boot))
+        }
+    }
+
+    fn read_next(&mut self) -> Option<CallId> {
+        if self.wire.is_empty() {
+            return None;
+        }
+        let id = self.wire.remove(0);
+        self.last_id = self.last_id.max(id);
+        self.read.push(id);
+        self.running.push(id);
+        Some(id)
+    }
+}
+
+/// Fails the case with what each step did so far.
+macro_rules! ensure {
+    ($play:expr, $holds:expr, $($why:tt)+) => {
+        if !$holds {
+            let why = format!($($why)+);
+            return Err(TestCaseError::fail(format!("{why}\n{}", $play.trace.join("\n"))));
+        }
+    };
+}
+
+/// A host whose one hand, `a1`, is played as [`Hand`], and which keeps
+/// track of the model's requests.
 struct Play {
     host: Host,
-    attached: bool,
+    hand: Hand,
+    settings: Settings,
     tool_uses: usize,
-    /// The calls the hand has read and not answered.
-    running: Vec<CallId>,
-    /// The highest call id the hand has read.
-    last_id: CallId,
     /// The requests answered or failed, and so never to be acted on again.
     answered: Vec<u64>,
     /// The requests whose answer the mind acted on.
     taken: Vec<u64>,
+    /// The tool uses stored before the latest prompt or interrupt: none of
+    /// them is sent to the hand again.
+    cut: Vec<String>,
+    /// Whether a request failed and no prompt has come since.
+    failed: bool,
+    cancelled: Vec<CallId>,
+    trace: Vec<String>,
 }
 
 impl Play {
-    fn new() -> Self {
-        let mut host = Host::new();
-        host.attach(&hello("boot-1"));
-        Self {
-            host,
-            attached: true,
+    fn new(compacting: bool) -> Self {
+        let settings = if compacting {
+            compact_at_100()
+        } else {
+            Settings::default()
+        };
+        let mut play = Self {
+            host: Host::with(settings.clone()),
+            hand: Hand::default(),
+            settings,
             tool_uses: 0,
-            running: Vec::new(),
-            last_id: 0,
             answered: Vec::new(),
             taken: Vec::new(),
-        }
+            cut: Vec::new(),
+            failed: false,
+            cancelled: Vec::new(),
+            trace: Vec::new(),
+        };
+        play.hand.attached = true;
+        let hello = play.hand.hello();
+        play.host.attach(&hello);
+        play
     }
 
-    fn hello(&self, running: Vec<CallId>) -> Hello {
-        Hello {
-            last_id: self.last_id,
-            running,
-            ..hello("boot-1")
-        }
+    /// The newest request, if the mind waits on its answer.
+    fn open(&self) -> Option<&ModelRequest> {
+        let request = self.host.asked.last()?;
+        let done =
+            self.taken.contains(&request.seen) || self.host.abandoned.contains(&request.seen);
+        (!done).then_some(request)
     }
 
     /// Answers the newest request, or fails it: once only is it acted on.
-    fn answer(&mut self, answer: impl FnOnce(&mut Mind, u64) -> Vec<Output>) {
-        let Some(seen) = self.host.asked.last().map(|request| request.seen) else {
-            return;
+    fn answer(
+        &mut self,
+        answer: impl FnOnce(&mut Mind, &ModelRequest) -> Vec<Output>,
+    ) -> Result<(), TestCaseError> {
+        let Some(request) = self.host.asked.last().cloned() else {
+            return Ok(());
         };
+        let seen = request.seen;
         let stale = self.answered.contains(&seen) || self.host.abandoned.contains(&seen);
-        let outputs = answer(&mut self.host.mind, seen);
+        let outputs = answer(&mut self.host.mind, &request);
         if stale {
-            assert!(outputs.is_empty(), "request {seen} was acted on twice");
+            ensure!(
+                self,
+                outputs.is_empty(),
+                "request {seen} was acted on twice"
+            );
         } else if !outputs.is_empty() {
             self.taken.push(seen);
         }
         self.answered.push(seen);
         self.host.perform(outputs);
+        Ok(())
     }
 
-    fn step(&mut self, step: &Step) {
-        let host = &mut self.host;
-        match step {
-            Step::Prompt => {
-                if let Ok(prompted) = host.mind.prompt(None, "go on".into(), None, None) {
-                    host.perform(prompted.outputs);
+    /// Takes what the mind sent the hand, and gives the mind what the hand
+    /// says back, until neither has more to say.
+    fn exchange(&mut self) -> Result<(), TestCaseError> {
+        loop {
+            let sent = self.host.sent_to();
+            if sent.is_empty() {
+                return Ok(());
+            }
+            let mut said = Vec::new();
+            for (to, message) in sent {
+                // A host drops what it is given for a hand that is away; a
+                // call must never be.
+                let away = to != "a1" || !self.hand.attached;
+                if away {
+                    let call = matches!(message, FromMind::Call(_));
+                    ensure!(self, !call, "{message:?} sent to {to}, which is away");
+                    continue;
+                }
+                match message {
+                    FromMind::Call(call) => {
+                        let id = call.id;
+                        let twice = self.hand.wire.contains(&id) || self.hand.read.contains(&id);
+                        ensure!(self, !twice, "call {id} was sent twice");
+                        let tool_use = (self.host.stored.iter())
+                            .find_map(|item| match item {
+                                Item::Call {
+                                    id: of, tool_use, ..
+                                } if *of == id => Some(tool_use.clone()),
+                                _ => None,
+                            })
+                            .expect("a call sent is stored");
+                        ensure!(
+                            self,
+                            outcomes(&self.host.stored, &tool_use) == 0,
+                            "{tool_use} sent after its outcome"
+                        );
+                        ensure!(
+                            self,
+                            !self.cut.contains(&tool_use),
+                            "{tool_use} sent after a newer prompt or an interrupt"
+                        );
+                        self.hand.wire.push(id);
+                    }
+                    FromMind::Cancel { id } => {
+                        self.cancelled.push(id);
+                        // What was on the wire before the cancel is read first.
+                        while self.hand.read_next().is_some() {}
+                        if let Some(at) =
+                            self.hand.running.iter().position(|running| *running == id)
+                        {
+                            self.hand.running.remove(at);
+                            said.push(CallResult {
+                                id,
+                                reply: Reply::Error("cancelled".into()),
+                            });
+                        }
+                    }
+                    FromMind::Ack { ids } => self.hand.held.retain(|held| !ids.contains(&held.id)),
                 }
             }
-            Step::Reply(uses) => {
-                let first = self.tool_uses;
-                self.tool_uses += uses;
-                let content: Vec<Block> = (first..self.tool_uses)
-                    .map(|n| bash(&format!("tu_{n}"), "true"))
-                    .chain([text("ok")])
-                    .collect();
-                let ends = if *uses > 0 {
-                    Stop::ToolUse
-                } else {
-                    Stop::EndTurn
-                };
-                self.answer(|mind, seen| {
-                    let reply = ModelReply {
-                        model: None,
-                        content,
-                        stop: ends,
-                        usage: Usage::default(),
-                    };
-                    mind.replied(seen, reply)
-                });
+            for result in said {
+                self.say(result);
             }
-            Step::LateReply(index) => {
-                let late: Vec<u64> = (self.answered.iter().chain(&host.abandoned))
+        }
+    }
+
+    /// The hand holds a result until it is acked, and says it if it can.
+    fn say(&mut self, result: CallResult) {
+        self.hand.held.push(result.clone());
+        if self.hand.attached {
+            self.hand.said.push(result.clone());
+            self.host.result_from("a1", result.id, result.reply);
+        }
+    }
+
+    /// A result the mind must only ack: it stores nothing for it.
+    fn only_acked(&mut self, hand: &str, result: CallResult) -> Result<(), TestCaseError> {
+        let id = result.id;
+        let outputs = self.host.mind.result(&name(hand), result);
+        let appends = outputs
+            .iter()
+            .any(|output| matches!(output, Output::Append(_)));
+        ensure!(
+            self,
+            !appends,
+            "a result for call {id} from {hand} was stored again"
+        );
+        let acked = matches!(outputs.as_slice(), [Output::Send { message: FromMind::Ack { ids }, .. }] if ids == &[id]);
+        ensure!(
+            self,
+            acked,
+            "a result for call {id} from {hand} was answered with {outputs:?}"
+        );
+        if hand == "a1" {
+            self.host.perform(outputs);
+        }
+        Ok(())
+    }
+
+    fn prompt(&mut self) -> Result<(), TestCaseError> {
+        let open = self
+            .open()
+            .filter(|request| !request.text_only)
+            .map(|request| request.seen);
+        let stored = tool_uses(&self.host.stored);
+        if let Ok(prompted) = self.host.mind.prompt(None, "go on".into(), None, None) {
+            self.host.perform(prompted.outputs);
+            self.cut.extend(stored);
+            self.failed = false;
+            ensure!(
+                self,
+                self.host.mind.state() != State::Idle,
+                "a prompt left the mind idle"
+            );
+            if let Some(seen) = open {
+                ensure!(
+                    self,
+                    self.host.abandoned.contains(&seen),
+                    "a prompt left request {seen} open"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn reply(&mut self, uses: usize, read: u64, cut: bool) -> Result<(), TestCaseError> {
+        let summary = self
+            .host
+            .asked
+            .last()
+            .is_some_and(|request| request.text_only);
+        let first = self.tool_uses;
+        if !summary {
+            self.tool_uses += uses;
+        }
+        let content: Vec<Block> = (first..self.tool_uses)
+            .map(|n| bash(&format!("tu_{n}"), "true"))
+            .chain([text(if summary && uses == 0 { " " } else { "ok" })])
+            .collect();
+        let ends = match (cut, first < self.tool_uses) {
+            (true, _) => Stop::MaxTokens,
+            (false, true) => Stop::ToolUse,
+            (false, false) => Stop::EndTurn,
+        };
+        let usage = costing(read + 1, 10);
+        self.answer(|mind, request| {
+            let reply = ModelReply {
+                model: None,
+                content,
+                stop: ends,
+                usage,
+            };
+            mind.replied(request.seen, reply)
+        })?;
+        Ok(())
+    }
+
+    fn interrupt(&mut self, state: State) -> Result<(), TestCaseError> {
+        let pending: Vec<CallId> = (self.host.stored.iter())
+            .filter_map(|item| match item {
+                Item::Call { id, tool_use, .. } if outcomes(&self.host.stored, tool_use) == 0 => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .collect();
+        let stored = tool_uses(&self.host.stored);
+        let outputs = self.host.mind.interrupt();
+        ensure!(
+            self,
+            state != State::Idle || outputs.is_empty(),
+            "an interrupt at rest did {outputs:?}"
+        );
+        self.host.perform(outputs);
+        self.cut.extend(stored);
+        self.cancelled.clear();
+        self.exchange()?;
+        if self.hand.attached {
+            for id in pending {
+                ensure!(
+                    self,
+                    self.cancelled.contains(&id),
+                    "an interrupt left call {id} running"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// What the hand does, well or badly.
+    fn hand_does(&mut self, step: &Step) -> Result<(), TestCaseError> {
+        match step {
+            Step::Read => {
+                if self.hand.attached {
+                    self.hand.read_next();
+                }
+            }
+            Step::Finish { at, error } => {
+                if !self.hand.running.is_empty() {
+                    let id = self.hand.running.remove(at.index(self.hand.running.len()));
+                    let reply = if *error {
+                        Reply::Error("failed".into())
+                    } else {
+                        Reply::Output(json!("done"))
+                    };
+                    self.say(CallResult { id, reply });
+                }
+            }
+            Step::Again(index) => {
+                if self.hand.attached && !self.hand.said.is_empty() {
+                    let result = index.get(&self.hand.said).clone();
+                    self.only_acked("a1", result)?;
+                }
+            }
+            Step::Stray => {
+                if self.hand.attached {
+                    let result = CallResult {
+                        id: 1_000_000,
+                        reply: Reply::Output(json!("stray")),
+                    };
+                    self.only_acked("a1", result)?;
+                }
+            }
+            Step::Forget(index) => {
+                if !self.hand.held.is_empty() {
+                    let at = index.index(self.hand.held.len());
+                    self.hand.held.remove(at);
+                }
+            }
+            Step::Elsewhere(index) => {
+                let calls: Vec<CallId> = self
+                    .hand
+                    .wire
+                    .iter()
+                    .chain(&self.hand.running)
                     .copied()
                     .collect();
-                if late.is_empty() {
-                    return;
+                if !calls.is_empty() {
+                    let result = CallResult {
+                        id: *index.get(&calls),
+                        reply: Reply::Output(json!("not mine")),
+                    };
+                    self.only_acked("b2", result)?;
                 }
+            }
+            Step::Withdraw(index) => {
+                if !self.hand.wire.is_empty() {
+                    let id = *index.get(&self.hand.wire);
+                    if let Some(outputs) = self.host.mind.withdraw(&name("a1"), id) {
+                        self.hand.wire.retain(|on| *on != id);
+                        self.host.perform(outputs);
+                    }
+                }
+            }
+            Step::Detach => {
+                self.host.mind.detach(&name("a1"));
+                self.hand.attached = false;
+                self.hand.wire.clear();
+            }
+            Step::Attach { restarted } => {
+                if *restarted {
+                    let boot = self.hand.boot + 1;
+                    let (read, said) = (
+                        std::mem::take(&mut self.hand.read),
+                        std::mem::take(&mut self.hand.said),
+                    );
+                    self.hand = Hand {
+                        boot,
+                        read,
+                        said,
+                        ..Hand::default()
+                    };
+                }
+                self.hand.wire.clear();
+                let hello = self.hand.hello();
+                if let Ok(outputs) = self.host.mind.attach(&hello) {
+                    self.hand.attached = true;
+                    self.host.perform(outputs);
+                }
+            }
+            _ => unreachable!("{step:?} is not the hand's"),
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, step: &Step) -> Result<(), TestCaseError> {
+        let state = self.host.mind.state();
+        let asks = self.host.asked.len();
+        match step {
+            Step::Prompt => self.prompt()?,
+            Step::Reply { uses, read, cut } => self.reply(*uses, *read, *cut)?,
+            Step::LateReply(index) => {
+                let mut late: Vec<u64> = (self.answered.iter().chain(&self.host.abandoned))
+                    .copied()
+                    .collect();
+                late.push(u64::MAX);
                 let seen = *index.get(&late);
                 let reply = ModelReply {
                     model: None,
@@ -5049,164 +5400,202 @@ impl Play {
                     stop: Stop::ToolUse,
                     usage: Usage::default(),
                 };
-                assert!(
-                    host.mind.replied(seen, reply).is_empty(),
-                    "a late reply ran"
+                ensure!(
+                    self,
+                    self.host.mind.replied(seen, reply).is_empty(),
+                    "a late reply to {seen} ran"
                 );
-                let failed = host.mind.failed(seen, &ModelError::new("late"));
-                assert!(failed.is_empty(), "a late failure was acted on");
+                let failed = self.host.mind.failed(seen, &ModelError::new("late"));
+                ensure!(
+                    self,
+                    failed.is_empty(),
+                    "a late failure of {seen} was acted on"
+                );
             }
-            Step::Fail => self.answer(|mind, seen| mind.failed(seen, &ModelError::new("down"))),
-            Step::Result(index) => {
-                if self.attached && !self.running.is_empty() {
-                    let id = self.running.remove(index.index(self.running.len()));
-                    host.result(id, json!("done"));
+            Step::Fail => {
+                let step = self
+                    .host
+                    .asked
+                    .last()
+                    .is_some_and(|request| !request.text_only);
+                let taken = self.taken.len();
+                self.answer(|mind, request| mind.failed(request.seen, &ModelError::new("down")))?;
+                if step && self.taken.len() > taken {
+                    self.failed = true;
                 }
             }
-            Step::Withdraw(index) => {
-                if self.running.is_empty() {
-                    return;
-                }
-                let id = self.running[index.index(self.running.len())];
-                if let Some(outputs) = host.mind.withdraw(&name("a1"), id) {
-                    self.running.retain(|running| *running != id);
-                    self.host.perform(outputs);
-                }
-            }
-            Step::Detach => {
-                host.mind.detach(&name("a1"));
-                self.attached = false;
-            }
-            Step::Attach => {
-                let hello = self.hello(self.running.clone());
-                if let Ok(outputs) = self.host.mind.attach(&hello) {
-                    self.host.perform(outputs);
-                    self.attached = true;
-                }
-            }
-            Step::Interrupt => host.interrupt(),
+            Step::Interrupt => self.interrupt(state)?,
             Step::Trim => {
-                let outputs = host.mind.trim(None);
-                host.perform(outputs);
+                let outputs = self.host.mind.trim(None);
+                self.host.perform(outputs);
             }
-            Step::End => {
-                let outputs = host.mind.end();
-                host.perform(outputs);
-                self.attached = false;
-            }
+            hand => self.hand_does(hand)?,
         }
+        self.exchange()?;
+        let line = format!(
+            "{step:?}: {state:?} -> {:?}, {} stored, {} asked, wire {:?}, running {:?}",
+            self.host.mind.state(),
+            self.host.stored.len(),
+            self.host.asked.len(),
+            self.hand.wire,
+            self.hand.running,
+        );
+        self.trace.push(line);
+        if self.failed {
+            ensure!(
+                self,
+                self.host.asked.len() == asks,
+                "the mind asked again after a failure"
+            );
+        }
+        Ok(())
     }
 
-    /// Checks what holds after any step. `Host::perform` has checked that a
-    /// call is stored before it is sent, and that the mind holds what is
-    /// stored.
-    fn check(&mut self, abandoned_before: usize) {
-        let host = &mut self.host;
-        // What the hand is sent, it runs: never a call twice, nor one for a
-        // tool use that has its outcome.
-        for message in host.sent() {
-            if let FromMind::Call(call) = message {
-                assert!(call.id > self.last_id, "call {} was sent twice", call.id);
-                self.last_id = call.id;
-                self.running.push(call.id);
-                let tool_use = (host.stored.iter())
-                    .find_map(|item| match item {
-                        Item::Call { id, tool_use, .. } if *id == call.id => Some(tool_use),
-                        _ => None,
-                    })
-                    .expect("a call sent is stored");
-                assert_eq!(
-                    outcomes(&host.stored, tool_use),
-                    0,
-                    "{tool_use} ran after its outcome"
-                );
-            }
-        }
-        // Each tool use has one outcome at most.
+    /// What holds after any step. `Host::perform` has checked that a call
+    /// is stored before it is sent, and that the mind holds what is stored.
+    fn check(&self, abandoned_before: usize) -> Result<(), TestCaseError> {
+        let host = &self.host;
         for item in &host.stored {
             if let Item::Outcome { tool_use, .. } = item {
-                assert_eq!(
-                    outcomes(&host.stored, tool_use),
-                    1,
+                ensure!(
+                    self,
+                    outcomes(&host.stored, tool_use) == 1,
                     "{tool_use} has two outcomes"
                 );
             }
         }
-        // Each request is newer than the one before, and is given up only
-        // once asked, and at most once.
         let seen: Vec<u64> = host.asked.iter().map(|request| request.seen).collect();
-        assert!(
-            seen.is_sorted() && !seen.windows(2).any(|pair| pair[0] == pair[1]),
-            "{seen:?}"
+        ensure!(
+            self,
+            seen.windows(2).all(|pair| pair[0] < pair[1]),
+            "requests out of order: {seen:?}"
         );
         for given_up in &host.abandoned[abandoned_before..] {
-            assert!(seen.contains(given_up), "{given_up} was never asked");
+            ensure!(
+                self,
+                seen.contains(given_up),
+                "{given_up} was given up but never asked"
+            );
             let times = host
                 .abandoned
                 .iter()
                 .filter(|seen| *seen == given_up)
                 .count();
-            assert_eq!(times, 1, "{given_up} given up twice");
+            ensure!(self, times == 1, "{given_up} was given up twice");
         }
-        // The mind loaded from what is stored holds the same, and rests
-        // where the mind rests.
-        let loaded = Mind::load(name("m"), 0, host.stored.clone(), Settings::default());
-        assert_eq!(loaded.items(), host.mind.items());
+        let thinking = host.mind.state() == State::Thinking;
+        ensure!(
+            self,
+            thinking == self.open().is_some(),
+            "thinking: {thinking}, open: {:?}",
+            self.open().map(|request| request.seen)
+        );
+        // A host loads the mind from the end of what is stored.
+        let from = tail_from(&host.stored);
+        let tail = host.stored[usize::try_from(from).unwrap()..].to_vec();
+        let loaded = Mind::load(name("m"), from, tail, self.settings.clone());
+        ensure!(
+            self,
+            loaded.items() == host.mind.items(),
+            "a loaded mind holds something else"
+        );
         if matches!(host.mind.state(), State::Idle | State::Ended) {
-            assert_eq!(loaded.state(), host.mind.state());
+            ensure!(
+                self,
+                loaded.state() == host.mind.state(),
+                "a loaded mind is {:?}",
+                loaded.state()
+            );
         }
+        Ok(())
     }
 
     /// Interrupted, with its hand back having finished, the mind rests with
     /// every tool use it stored settled once, and every request answered
     /// or given up: never both.
-    fn settle(mut self) {
-        self.host.interrupt();
-        let hello = self.hello(Vec::new());
-        if let Ok(outputs) = self.host.mind.attach(&hello) {
+    fn settle(mut self, end: bool) -> Result<(), TestCaseError> {
+        if end {
+            let abandoned = self.host.abandoned.len();
+            let outputs = self.host.mind.end();
             self.host.perform(outputs);
+            self.trace.push("End".into());
+            self.check(abandoned)?;
         }
-        let host = &self.host;
-        let state = host.mind.state();
-        assert!(matches!(state, State::Idle | State::Ended), "{state:?}");
-        for item in &host.stored {
-            if let Item::Step { content, .. } = item {
-                for block in content {
-                    if let Block::ToolUse { id, .. } = block {
-                        assert_eq!(outcomes(&host.stored, id), 1, "{id} is not settled once");
-                    }
-                }
+        self.step(&Step::Interrupt)?;
+        self.step(&Step::Attach { restarted: false })?;
+        while !self.hand.running.is_empty() || !self.hand.wire.is_empty() {
+            self.step(&Step::Read)?;
+            if !self.hand.running.is_empty() {
+                let id = self.hand.running.remove(0);
+                self.say(CallResult {
+                    id,
+                    reply: Reply::Output(json!("done")),
+                });
+                self.exchange()?;
             }
         }
-        for request in &host.asked {
-            let given_up = host.abandoned.contains(&request.seen);
-            assert!(
-                given_up != self.taken.contains(&request.seen),
-                "request {}",
-                request.seen
+        let state = self.host.mind.state();
+        ensure!(
+            self,
+            matches!(state, State::Idle | State::Ended),
+            "the mind does not rest: {state:?}"
+        );
+        for tool_use in tool_uses(&self.host.stored) {
+            ensure!(
+                self,
+                outcomes(&self.host.stored, &tool_use) == 1,
+                "{tool_use} is not settled once"
             );
         }
+        for request in &self.host.asked {
+            let given_up = self.host.abandoned.contains(&request.seen);
+            ensure!(
+                self,
+                given_up != self.taken.contains(&request.seen),
+                "request {} answered: {}, given up: {given_up}",
+                request.seen,
+                !given_up
+            );
+        }
+        Ok(())
     }
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: 256,
-        rng_seed: RngSeed::Fixed(0x6d65_6e73_6f72),
-        failure_persistence: None,
-        ..ProptestConfig::default()
-    })]
+    #![proptest_config(property_config())]
 
     #[test]
     fn whatever_a_host_does_in_whatever_order_the_mind_keeps_its_word(
-        steps in prop::collection::vec(any_step(), 1..40),
+        compacting in any::<bool>(),
+        steps in prop::collection::vec(any_step(), 1..100),
+        end in prop::bool::weighted(0.2),
     ) {
-        let mut play = Play::new();
+        let mut play = Play::new(compacting);
         for step in &steps {
             let abandoned = play.host.abandoned.len();
-            play.step(step);
-            play.check(abandoned);
+            play.step(step)?;
+            play.check(abandoned)?;
         }
-        play.settle();
+        play.settle(end)?;
     }
+}
+
+/// The seed every property here starts from, unless `PROPTEST_RNG_SEED`
+/// says another: the same as the protocol's.
+const PROPERTY_SEED: u64 = 0x6d65_6e73_6f72;
+
+/// Properties run 256 cases from [`PROPERTY_SEED`], the same each run,
+/// unless `PROPTEST_CASES` or `PROPTEST_RNG_SEED` say otherwise.
+fn property_config() -> ProptestConfig {
+    let mut config = ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        config.cases = 256;
+    }
+    if std::env::var_os("PROPTEST_RNG_SEED").is_none() {
+        config.rng_seed = RngSeed::Fixed(PROPERTY_SEED);
+    }
+    config
 }

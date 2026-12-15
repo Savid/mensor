@@ -44,13 +44,23 @@ pub const NOT_LOCAL: &str =
 mod tests {
     use proptest::test_runner::{Config, RngSeed};
 
-    /// Properties run a bounded number of cases, the same each run.
+    /// The seed every property here starts from, unless `PROPTEST_RNG_SEED`
+    /// says another: the same as the mind's.
+    const PROPERTY_SEED: u64 = 0x6d65_6e73_6f72;
+
+    /// Properties run 256 cases from [`PROPERTY_SEED`], the same each run,
+    /// unless `PROPTEST_CASES` or `PROPTEST_RNG_SEED` say otherwise.
     pub(crate) fn config() -> Config {
-        Config {
-            cases: 256,
-            rng_seed: RngSeed::Fixed(0x6d65_6e73_6f72),
+        let mut config = Config {
             failure_persistence: None,
             ..Config::default()
+        };
+        if std::env::var_os("PROPTEST_CASES").is_none() {
+            config.cases = 256;
         }
+        if std::env::var_os("PROPTEST_RNG_SEED").is_none() {
+            config.rng_seed = RngSeed::Fixed(PROPERTY_SEED);
+        }
+        config
     }
 }
