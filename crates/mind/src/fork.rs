@@ -70,8 +70,13 @@ mod tests {
     fn a_child_is_named_from_its_root_the_same_way_every_time() {
         let first = child_name(&name("m"), 7, 0).unwrap();
         assert_eq!(first, child_name(&name("m"), 7, 0).unwrap());
-        assert_ne!(first, child_name(&name("m"), 7, 1).unwrap());
-        assert_ne!(first, child_name(&name("m"), 8, 0).unwrap());
+        // Siblings and cousins never share a name.
+        let mut names = std::collections::BTreeSet::new();
+        for call in 1..=64 {
+            for index in 0..16 {
+                assert!(names.insert(child_name(&name("m"), call, index).unwrap()));
+            }
+        }
         assert!(first.as_str().starts_with("m.") && first.as_str().len() == 10);
 
         // A grandchild keeps the root and the length.

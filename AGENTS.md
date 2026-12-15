@@ -112,6 +112,10 @@ While iterating, test the crate you touched: `cargo test -p mensor-mind`.
   shows.
 - A test that needs what CI lacks is `#[ignore = "why"]`, and one that
   needs what CI has asserts it: never one that returns early and passes.
+- `cargo mutants -p <crate>` shows what no test notices. A survivor is a
+  gap, or code that says more than it means: test it or simplify the code.
+  One that changes nothing anyone can see is excluded in
+  `.cargo/mutants.toml`, with why.
 - `make check` runs every test in seconds: keep it so.
 
 ## Docs
