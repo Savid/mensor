@@ -175,6 +175,7 @@ nothing: it joins the next request. Only an interrupt cancels what runs.
 | `--system-file` | none | The system prompt. |
 | `--max-tokens` | `16000` | Caps one Messages reply, reasoning included: that API needs a cap. Chat and Responses are sent none, so a server's own limit applies. |
 | `--compact-at` | `150000` | Tokens before the mind summarises the conversation and carries on, unless a [trim](#making-a-mind) is enough. `0` never does. |
+| `--trim-keep`, `--trim-at` | none | The [trim](#making-a-mind) of a mind made without one: `--trim-keep` results stay whole, from `--trim-at` tokens, or `--compact-at`'s. See [Long conversations](#long-conversations). |
 | `--no-fallbacks` | off | Turns off the API's fallback model for a request Claude declines. |
 | `--mind-tools` | all five | A comma list of the mind's own tools to offer. `''` offers none. |
 | `--max-forks` | `64` | Total forks under one root; each fork splits what's left between parent and children. `0` none; `unlimited` leaves it to the hand's `clone`. |
@@ -219,6 +220,21 @@ requests and asks again at once without them. Any other failure, such as
 a bad key (401), a missing model (404), an overload or a lost connection,
 stops the turn with the images kept.
 
+### Long conversations
+
+A mind that runs long trims or sums up. A trim asks no model: it shows
+every result but the newest few as a one-line note, keeping the mind's
+own words and calls, and the model reads the conversation again from the
+first result it left out. A summary is a model call that writes the
+conversation anew, and the model reads all of it again. Both are one
+pause; a summary's is longer.
+
+For a mind whose results are mostly what a tool saw (a screen, a page, a
+command's output), trim first: such results go stale, and a trim pauses
+for no model call. A trim that would not halve the conversation is not
+made, so the cache is rewritten seldom. Keep the few results the next steps build on, such
+as `--trim-keep 8`.
+
 ## API
 
 | Request | Does |
@@ -255,7 +271,7 @@ settings. `PUT` first to give it its own, fixed from then on but for a
 | `model` | `--model` or one of `--models`, without its API prefix. |
 | `effort` | For the Messages API `low` to `max`; for the others any the server takes. |
 | `system` | The system prompt. |
-| `trim` | `{"keep", "at"?}`: once a request would hold `at` tokens (`--compact-at` if that is sooner or `at` is left out), every result but the newest `keep` is shown as a one-line note from then on, if that at least halves the conversation (the system prompt and tools aside). The mind's own words and tool calls stay. It summarises only when a trim cannot. Off unless given. |
+| `trim` | `{"keep", "at"?}`: once a request would hold `at` tokens (`--compact-at` if that is sooner or `at` is left out), every result but the newest `keep` is shown as a one-line note from then on, if that at least halves the conversation (the system prompt and tools aside). The mind's own words and tool calls stay. It summarises only when a trim cannot. Off unless given, or the host's `--trim-keep`. |
 | `from` | `{"mind", "at", "hand"}`: start from `mind`'s first `at` items, keeping its hand `hand`, such as a VM restored from a snapshot taken then. The other hands stay behind. Its model may be behind another API than that mind's. |
 
 A setting left out is the host's, or with `from`, that mind's as it asked

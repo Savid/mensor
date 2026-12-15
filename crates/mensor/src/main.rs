@@ -33,7 +33,7 @@ enum Command {
     /// process that holds the model's credentials. Use it on a machine you
     /// trust the model with. Its clones run in this process too, and start
     /// again with it.
-    Run(Run),
+    Run(Box<Run>),
     /// Print a token for one mind, made from the host's token in
     /// `MENSOR_TOKEN`.
     ///
@@ -70,7 +70,7 @@ fn main() -> ExitCode {
         match command {
             Command::Serve(hosting) => mensor::host::serve(hosting).await,
             Command::Hand(hand) => mensor::hand::run(hand).await,
-            Command::Run(run) => self::run(run).await,
+            Command::Run(run) => self::run(*run).await,
             Command::Token(token) => self::token(&token),
         }
     }))

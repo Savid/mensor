@@ -9,7 +9,7 @@ use std::time::Duration;
 use clap::Args;
 use mensor_mind::{
     AllThinking, MAX_IMAGE_BYTES, MIN_IMAGE_BYTES, MemoryStore, MindSettings, MindTool, NoMindTool,
-    Settings, Store,
+    Settings, Store, Trim,
 };
 use mensor_mind_host::{Config, Host, Model, Provider, Token};
 use mensor_model::ToolImages;
@@ -79,6 +79,17 @@ pub struct Hosting {
     /// conversation up and carries on from the summary. Zero never does.
     #[arg(long, default_value_t = 150_000)]
     compact_at: u64,
+    /// For each mind made without a trim of its own: how many of the
+    /// newest results stay whole when it trims. Once a request would hold
+    /// `--trim-at` tokens, every older result is shown as a one-line note,
+    /// if that at least halves the conversation, and the mind sums up only
+    /// when a trim cannot. Without it, such a mind never trims.
+    #[arg(long)]
+    trim_keep: Option<u64>,
+    /// The tokens a request may hold before `--trim-keep` trims. Left out,
+    /// it trims where it would sum up.
+    #[arg(long, requires = "trim_keep")]
+    trim_at: Option<u64>,
     /// Where a model is shown the images a tool returned: `tool`, in the
     /// tool's result, or `user`, in the user's turn after the step's
     /// results, for a model that heeds what a user shows more. By default
@@ -108,6 +119,14 @@ pub struct Hosting {
     /// such as 14 MiB for Amazon Bedrock's 20 MB. At least 1 MiB.
     #[arg(long, default_value_t = MAX_IMAGE_BYTES, value_parser = image_bytes)]
     max_image_bytes: usize,
+}
+
+/// The trim a mind made without its own is given, if the host gives one.
+fn host_trim(hosting: &Hosting) -> Option<Trim> {
+    hosting.trim_keep.map(|keep| Trim {
+        keep,
+        at: hosting.trim_at,
+    })
 }
 
 /// A number of bytes, at least [`MIN_IMAGE_BYTES`].
@@ -198,6 +217,7 @@ pub async fn open(hosting: Hosting) -> Result<(Host, TcpListener), String> {
         mind: Settings {
             own: MindSettings {
                 system,
+                trim: host_trim(&hosting),
                 ..MindSettings::default()
             },
             compact_at: (hosting.compact_at > 0).then_some(hosting.compact_at),
@@ -438,6 +458,22 @@ mod tests {
         assert!(parsed(&["--tool-images", "assistant"]).is_err());
         assert!(parsed(&["--max-image-bytes", "1000"]).is_err());
         assert!(parsed(&["--max-image-bytes", "14MiB"]).is_err());
+    }
+
+    #[test]
+    fn a_host_trims_the_minds_made_without_a_trim_only_when_told_to() {
+        assert_eq!(host_trim(&parsed(&[]).unwrap()), None);
+        let keeping = parsed(&["--trim-keep", "8"]).unwrap();
+        assert_eq!(host_trim(&keeping), Some(Trim { keep: 8, at: None }));
+        let at = parsed(&["--trim-keep", "8", "--trim-at", "60000"]).unwrap();
+        assert_eq!(
+            host_trim(&at),
+            Some(Trim {
+                keep: 8,
+                at: Some(60_000)
+            })
+        );
+        assert!(parsed(&["--trim-at", "60000"]).is_err(), "nothing to keep");
     }
 
     #[test]
