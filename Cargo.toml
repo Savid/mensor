@@ -42,6 +42,7 @@ log = { version = "0.4", features = ["max_level_off", "release_max_level_off"] }
 nix = { version = "0.31", default-features = false, features = ["signal"] }
 percent-encoding = "2"
 postgres = "0.19"
+proptest = { version = "1", default-features = false, features = ["std"] }
 # No crypto of its own: a host installs ring, as the hand does, which is a
 # third the size of the default.
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }

@@ -1130,10 +1130,7 @@ mod tests {
     #[tokio::test]
     async fn a_clone_that_fails_to_start_and_cannot_be_removed_is_not_started_again() {
         use mensor_hand::Capability;
-        if as_root() {
-            eprintln!("SKIPPED: as root, which removes what modes forbid");
-            return;
-        }
+        not_root();
         let (_root, does) = with_harness("independent", &[]);
         let (dir, clones) = (does.dir().unwrap(), does.clones().unwrap());
         let hands = hands(does.clone());
@@ -1504,9 +1501,16 @@ exit 0
     }
 
     /// Whether this runs as root, which removes what modes forbid.
-    fn as_root() -> bool {
+    /// Refuses to run as root, who reads and removes what modes forbid, so
+    /// a test of a folder that cannot be would pass without showing it. CI
+    /// runs as a user.
+    fn not_root() {
         use std::os::unix::fs::MetadataExt;
-        std::fs::metadata("/proc/self").is_ok_and(|me| me.uid() == 0)
+        let root = std::fs::metadata("/proc/self").is_ok_and(|me| me.uid() == 0);
+        assert!(
+            !root,
+            "run this test as a user: root ignores what modes forbid"
+        );
     }
 
     /// Sets `dir`'s mode, and puts it back as it is dropped.
@@ -1556,10 +1560,7 @@ exit 0
 
     #[tokio::test]
     async fn a_copy_that_cannot_be_removed_keeps_its_marker_and_is_not_started_again() {
-        if as_root() {
-            eprintln!("SKIPPED: as root, which removes what modes forbid");
-            return;
-        }
+        not_root();
         let (_root, does) = with_harness("independent", &[]);
         let clones = does.clones().unwrap();
         let (copy, state) = left_over(&clones);
@@ -1580,10 +1581,7 @@ exit 0
 
     #[test]
     fn a_clone_is_removed_copy_first_and_kept_marked_if_it_cannot_be() {
-        if as_root() {
-            eprintln!("SKIPPED: as root, which removes what modes forbid");
-            return;
-        }
+        not_root();
         let root = tempfile::tempdir().unwrap();
         let clones = root.path().join("clones");
         let copy = clones.join("m/a1-2.0123abcd");
@@ -1630,10 +1628,7 @@ exit 0
 
     #[tokio::test]
     async fn a_clone_whose_marker_cannot_be_looked_for_is_neither_started_nor_removed() {
-        if as_root() {
-            eprintln!("SKIPPED: as root, which reads what modes forbid");
-            return;
-        }
+        not_root();
         let (root, does) = with_harness("independent", &[]);
         let clones = does.clones().unwrap();
         let (copy, state) = left_over(&clones);
@@ -1658,10 +1653,7 @@ exit 0
 
     #[test]
     fn a_state_that_cannot_be_read_is_not_taken_for_one_with_no_sessions() {
-        if as_root() {
-            eprintln!("SKIPPED: as root, which reads what modes forbid");
-            return;
-        }
+        not_root();
         let (root, does) = with_harness("independent", &[]);
         let clones = does.clones().unwrap();
         let (copy, state) = left_over(&clones);

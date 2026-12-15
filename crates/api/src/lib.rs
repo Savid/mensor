@@ -681,6 +681,8 @@ mod tests {
         assert_eq!(plain.effort, None);
         assert!(serde_json::from_value::<SwitchBody>(json!({"effort": "high"})).is_err());
         assert!(serde_json::from_value::<SwitchBody>(json!({"modle": "x"})).is_err());
+        let misspelt = json!({"model": "x", "efort": "high"});
+        assert!(serde_json::from_value::<SwitchBody>(misspelt).is_err());
     }
 
     #[test]

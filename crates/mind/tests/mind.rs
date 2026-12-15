@@ -7,12 +7,14 @@ use mensor_mind::{
     AllThinking, Block, CLONE, Conflict, Content, Fork, HandRecord, Image, Item, MadeFrom, Media,
     MemoryStore, Message, Mind, MindRecord, MindSettings, MindTool, ModelError, ModelReply,
     ModelRequest, Outcome, Output, Report, Role, Settings, State, Status, Stop, Store, Switch,
-    Trim, Unbranched, Untold, Usage, tail_from,
+    Trim, Unbranched, Untold, Usage, images_shown_from, tail_from,
 };
 use mensor_protocol::{
-    Call, CallId, CallResult, CapabilityDecl, FromHand, FromMind, Hello, Name, OperationDecl,
-    Refusal, Reply,
+    Call, CallId, CallResult, CapabilityDecl, FromHand, FromMind, Hello, MAX_MEDIA, Name,
+    OperationDecl, Refusal, Reply,
 };
+use proptest::prelude::*;
+use proptest::test_runner::{RngSeed, TestCaseError};
 use serde_json::{Value, json};
 
 /// The model the test host says answered: a fallback, not the one asked.
@@ -64,7 +66,9 @@ impl Host {
     }
 
     /// Performs outputs, checking that a call is stored before it is sent,
-    /// and a fork made before anything after it is stored.
+    /// a fork made before anything after it is stored, and that a request
+    /// is the user's first and then each side's in turn, as every API reads
+    /// one.
     fn perform(&mut self, outputs: Vec<Output>) {
         for output in outputs {
             match output {
@@ -80,7 +84,17 @@ impl Host {
                 }
                 Output::Close { hand, refusal } => self.closed.push((hand, refusal)),
                 Output::Fork(fork) => self.forks.push(fork),
-                Output::Ask(request) => self.asked.push(request),
+                Output::Ask(request) => {
+                    let roles: Vec<Role> = request.messages.iter().map(|m| m.role).collect();
+                    let alternate = roles.iter().step_by(2).all(|role| *role == Role::User)
+                        && roles
+                            .iter()
+                            .skip(1)
+                            .step_by(2)
+                            .all(|role| *role == Role::Assistant);
+                    assert!(alternate, "a request's roles do not alternate: {roles:?}");
+                    self.asked.push(request);
+                }
                 Output::Tell { to, key, text } => self.told.push((to, key, text)),
                 Output::Watch {
                     key,
@@ -468,23 +482,6 @@ fn a_prompt_that_arrives_while_the_model_is_asked_is_asked_about_at_once() {
 }
 
 #[test]
-fn prompts_in_quick_succession_each_ask_once_with_all_of_them_in_view() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    host.prompt("one");
-    host.prompt("two");
-    host.prompt("three");
-    assert_eq!(host.asked(), 3, "one request for each prompt, no more");
-    let seen: Vec<u64> = host.asked.iter().map(|request| request.seen).collect();
-    assert!(seen.is_sorted() && seen[0] < seen[2]);
-    assert_eq!(host.last_message().content.len(), 4);
-
-    host.reply(vec![text("all three")]);
-    assert_eq!(host.mind.state(), State::Idle);
-    assert_eq!(host.asked(), 3);
-}
-
-#[test]
 fn a_prompt_mid_summary_waits_for_the_summary() {
     let mut host = compacting();
     host.prompt("list the files");
@@ -637,27 +634,6 @@ fn a_host_withdraws_a_call_only_once_a_prompt_overtook_it() {
 }
 
 #[test]
-fn a_request_given_up_is_abandoned_for_its_host() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    host.prompt("first");
-    let first = host.asked[0].seen;
-    host.prompt("second");
-    let second = host.asked[1].seen;
-    assert_eq!(host.abandoned, vec![first]);
-    assert!(second > first);
-
-    host.interrupt();
-    assert_eq!(host.abandoned, vec![first, second]);
-
-    // A request answered is not abandoned.
-    host.prompt("third");
-    host.reply(vec![text("done")]);
-    host.interrupt();
-    assert_eq!(host.abandoned.len(), 2);
-}
-
-#[test]
 fn a_prompt_abandons_the_request_even_when_no_other_can_be_asked() {
     let mut host = Host::new();
     host.attach(&hello("boot-1"));
@@ -670,43 +646,6 @@ fn a_prompt_abandons_the_request_even_when_no_other_can_be_asked() {
     assert_eq!(host.mind.state(), State::Waiting);
     assert_eq!(host.asked(), 1);
     assert_eq!(host.abandoned, vec![seen]);
-}
-
-#[test]
-fn an_ended_mind_abandons_its_request() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    host.prompt("list the files");
-    let seen = host.asked[0].seen;
-    let outputs = host.mind.end();
-    host.perform(outputs);
-    assert_eq!(host.abandoned, vec![seen]);
-}
-
-#[test]
-fn an_interrupt_after_a_prompt_gives_up_the_newer_request() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    host.prompt("first");
-    host.prompt("second");
-    let (first, second) = (host.asked[0].seen, host.asked[1].seen);
-    host.interrupt();
-    assert_eq!(host.mind.state(), State::Idle);
-    for seen in [first, second] {
-        let reply = ModelReply {
-            model: None,
-            content: vec![text("late")],
-            stop: Stop::EndTurn,
-            usage: Usage::default(),
-        };
-        assert!(host.mind.replied(seen, reply).is_empty());
-    }
-    assert_eq!(
-        host.stored.last(),
-        Some(&Item::Paused {
-            reason: "interrupted".into()
-        })
-    );
 }
 
 #[test]
@@ -880,22 +819,6 @@ fn a_mind_loaded_while_its_model_was_asked_asks_again() {
 }
 
 #[test]
-fn a_second_result_for_a_call_is_only_acked() {
-    let mut host = waiting_on_a_call();
-    host.result(1, json!("first"));
-    host.sent();
-    let stored = host.stored.len();
-    host.result(1, json!("second"));
-    host.result(9, json!("never asked"));
-    assert_eq!(host.sent(), vec![ack(&[1]), ack(&[9])]);
-    assert_eq!(host.stored.len(), stored);
-    assert_eq!(
-        outcome(&host.stored, "tu_1"),
-        &Outcome::Output(json!("first"))
-    );
-}
-
-#[test]
 fn a_model_that_fails_stops_the_turn_until_the_next_prompt() {
     let mut host = Host::new();
     host.attach(&hello("boot-1"));
@@ -924,20 +847,6 @@ fn a_model_that_fails_stops_the_turn_until_the_next_prompt() {
             Content::Text("are you back?".into())
         ]
     );
-}
-
-#[test]
-fn a_reply_nobody_asked_for_is_dropped() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    let reply = ModelReply {
-        model: None,
-        content: vec![text("?")],
-        stop: Stop::EndTurn,
-        usage: Usage::default(),
-    };
-    assert!(host.mind.replied(0, reply).is_empty());
-    assert!(host.mind.failed(0, &ModelError::new("?")).is_empty());
 }
 
 #[test]
@@ -1065,6 +974,23 @@ fn an_interrupt_of_a_mind_whose_hand_is_away_runs_none_of_what_was_asked() {
 }
 
 #[test]
+fn a_call_the_hand_never_read_does_not_run_once_its_turn_is_interrupted() {
+    let mut host = waiting_on_a_call();
+    host.mind.detach(&name("a1"));
+    host.interrupt();
+    host.sent();
+
+    // The call was lost on its way: the hand has read nothing.
+    host.attach(&hello("boot-1"));
+    assert!(host.sent().is_empty());
+    assert!(matches!(
+        outcome(&host.stored, "tu_1"),
+        Outcome::NotRun(why) if why.contains("interrupted")
+    ));
+    assert_eq!(host.mind.state(), State::Idle);
+}
+
+#[test]
 fn a_call_interrupted_while_the_hand_was_away_is_cancelled_when_it_is_back() {
     let mut host = waiting_on_a_call();
     host.mind.detach(&name("a1"));
@@ -1085,34 +1011,6 @@ fn a_call_interrupted_while_the_hand_was_away_is_cancelled_when_it_is_back() {
     assert_eq!(host.asked(), 1);
 }
 
-#[test]
-fn a_call_the_hand_never_read_does_not_run_once_its_turn_is_interrupted() {
-    let mut host = waiting_on_a_call();
-    host.mind.detach(&name("a1"));
-    host.interrupt();
-    host.sent();
-
-    // The call was lost on its way: the hand has read nothing.
-    host.attach(&hello("boot-1"));
-    assert!(host.sent().is_empty());
-    assert!(matches!(
-        outcome(&host.stored, "tu_1"),
-        Outcome::NotRun(why) if why.contains("interrupted")
-    ));
-    assert_eq!(host.mind.state(), State::Idle);
-}
-
-#[test]
-fn an_interrupt_of_an_idle_mind_does_nothing() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    host.prompt("hello");
-    host.reply(vec![text("hi")]);
-    let stored = host.stored.len();
-    host.interrupt();
-    assert_eq!(host.stored.len(), stored);
-}
-
 /// A host whose mind sums its conversation up past 100 tokens.
 fn compacting() -> Host {
     let mut host = Host::with(compact_at_100());
@@ -1127,11 +1025,13 @@ fn compact_at_100() -> Settings {
     }
 }
 
-/// A step that read `read` tokens, all but one from the cache.
+/// A step that read `read` tokens: one new, a tenth written to the cache,
+/// the rest read from it.
 fn costing(read: u64, output: u64) -> Usage {
     Usage {
         input: 1,
-        cache_read: read - 1,
+        cache_written: read / 10,
+        cache_read: read - 1 - read / 10,
         output,
         ..Usage::default()
     }
@@ -1315,7 +1215,8 @@ fn a_result_with_images_is_shown_with_them_and_kept_whole() {
     host.attach(&hello("boot-1"));
     host.prompt("what colour is the card?");
     host.reply(vec![bash("tu_1", "draw")]);
-    let shown = Reply::shown(json!({"drawn": true}), vec![picture(30, 60)]);
+    // As many as a result may carry.
+    let shown = Reply::shown(json!({"drawn": true}), vec![picture(30, 60); MAX_MEDIA]);
     host.result_from("a1", 1, shown);
     assert_eq!(
         host.last_message().content,
@@ -1323,7 +1224,7 @@ fn a_result_with_images_is_shown_with_them_and_kept_whole() {
             tool_use: "tu_1".into(),
             text: r#"{"drawn":true}"#.into(),
             error: false,
-            images: vec![picture(30, 60)],
+            images: vec![picture(30, 60); MAX_MEDIA],
         }]
     );
     let stored = host.stored.iter().find_map(|item| match item {
@@ -1334,7 +1235,7 @@ fn a_result_with_images_is_shown_with_them_and_kept_whole() {
         stored,
         Some(Outcome::Shown {
             output: json!({"drawn": true}),
-            media: vec![Image::of(picture(30, 60)).unwrap()],
+            media: vec![Image::of(picture(30, 60)).unwrap(); MAX_MEDIA],
         })
     );
 }
@@ -1730,6 +1631,24 @@ fn images_count_toward_a_summary_and_are_not_in_it() {
     assert_eq!(shown_images(&host), vec![vec![30]]);
 }
 
+/// A store loads the data of images only from where the window may show
+/// one: the last summary, wherever the history it reads starts.
+#[test]
+fn images_are_shown_from_the_last_summary_on() {
+    let mut host = compacting();
+    host.prompt("hello");
+    host.reply_costing(vec![text("hi")], costing(95, 5));
+    host.prompt("again");
+    host.reply(vec![text("We greeted each other.")]);
+    let at = (host.stored.iter())
+        .rposition(|item| matches!(item, Item::Summary { .. }))
+        .unwrap();
+    for from in [0, 40] {
+        let shown_from = images_shown_from(from, &host.stored);
+        assert_eq!(shown_from, from + u64::try_from(at).unwrap());
+    }
+}
+
 #[test]
 fn a_model_that_does_not_say_what_it_read_is_counted_for() {
     let mut host = compacting();
@@ -1799,6 +1718,23 @@ fn a_prompt_no_step_has_seen_follows_the_summary_as_it_was_said() {
     );
 }
 
+/// A model may answer with nothing at all. The prompts on either side of
+/// that step are one user message: an API reads no two of them in a row.
+#[test]
+fn a_step_that_said_nothing_leaves_the_prompts_around_it_in_one_message() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("hello");
+    host.reply(vec![]);
+    host.prompt("are you there?");
+    let messages = &host.asked.last().unwrap().messages;
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].content.ends_with(&[
+        Content::Text("hello".into()),
+        Content::Text("are you there?".into())
+    ]));
+}
+
 #[test]
 fn a_summary_with_nothing_in_it_fails_the_turn_and_is_asked_for_again() {
     let mut host = compacting();
@@ -1862,6 +1798,7 @@ fn a_switched_mind_asks_its_new_model_from_its_next_request_on_however_it_is_loa
     let outputs = host.mind.switch(terra()).unwrap();
     host.perform(outputs);
     assert_eq!(host.stored.last(), Some(&Item::Switched(terra())));
+    assert_eq!(host.mind.switched(), Some(&terra()));
     // The request already sent is answered as it was asked.
     assert_eq!(asks(&host), (None, None));
     host.reply_costing(vec![bash("tu_1", "ls")], costing(30, 5));
@@ -1933,8 +1870,18 @@ fn a_mind_made_from_a_switched_history_asks_what_it_is_made_with() {
 }
 
 #[test]
-fn a_mind_that_has_ended_is_not_switched() {
+fn a_mind_is_switched_to_another_model_or_effort_until_it_ends() {
     let mut host = Host::new();
+    let outputs = host.mind.switch(terra()).unwrap();
+    host.perform(outputs);
+    let lower = Switch {
+        effort: Some("low".into()),
+        ..terra()
+    };
+    let outputs = host.mind.switch(lower.clone()).unwrap();
+    host.perform(outputs);
+    assert_eq!(host.stored.last(), Some(&Item::Switched(lower)));
+
     let outputs = host.mind.end();
     host.perform(outputs);
     assert_eq!(host.mind.switch(terra()), Err(Conflict::Ended(name("m"))));
@@ -1972,7 +1919,11 @@ fn screen(n: u64) -> String {
 /// the hand answer it with a screen.
 fn moved(host: &mut Host, n: u64, read: u64) {
     let tool_use = format!("tu_{n}");
-    let step = vec![text(&format!("move {n}")), bash(&tool_use, "move")];
+    // A long command: the tool uses a trim keeps weigh in the halving.
+    let step = vec![
+        text(&format!("move {n}")),
+        bash(&tool_use, &"move ".repeat(20)),
+    ];
     host.reply_costing(step, costing(read, 10));
     host.result(n, json!(screen(n)));
 }
@@ -1984,9 +1935,9 @@ fn a_mind_that_trims_shows_older_results_as_notes_and_sums_up_only_when_trimming
     for n in 1..=3 {
         moved(&mut host, n, 300);
     }
-    // 600 read, 10 written and 500 of a new screen: past 1,000. Leaving out
-    // the three older screens more than halves the conversation.
-    moved(&mut host, 4, 600);
+    // 490 read, 10 written and 500 of a new screen: 1,000, the limit.
+    // Leaving out the three older screens more than halves the conversation.
+    moved(&mut host, 4, 490);
     let step = 11;
     assert!(
         matches!(&host.stored[step], Item::Step { content, .. } if content[0] == text("move 4"))
@@ -2003,7 +1954,7 @@ fn a_mind_that_trims_shows_older_results_as_notes_and_sums_up_only_when_trimming
             Content::ToolUse {
                 id: "tu_1".into(),
                 name: "bash".into(),
-                input: json!({"command": "move"}),
+                input: json!({"command": "move ".repeat(20)}),
             }
         ]
     );
@@ -2088,16 +2039,12 @@ fn trims_past_long_reasoning(all_thinking: AllThinking, switch: Option<Switch>) 
 }
 
 #[test]
-fn a_trim_is_weighed_against_the_reasoning_the_model_is_sent() {
+fn a_trim_is_weighed_against_the_reasoning_the_model_asked_now_is_sent() {
     // Sent only the newest step's reasoning, leaving out three of four
     // screens more than halves the conversation.
     assert!(trims_past_long_reasoning(thinking(false, &[]), None));
     // Sent every step's, it does not: the mind sums up and trims nothing.
     assert!(!trims_past_long_reasoning(thinking(true, &[]), None));
-}
-
-#[test]
-fn a_trim_is_weighed_against_the_reasoning_of_the_model_the_mind_asks_now() {
     // The host's own model is sent every step's reasoning; another API's,
     // switched to, the newest step's at most: that one trims.
     let terra_offered = thinking(true, &[("responses:gpt-6.1-terra", false)]);
@@ -2697,20 +2644,6 @@ fn a_tool_a_hand_lacks_is_not_run_there() {
 }
 
 #[test]
-fn a_tool_use_that_names_no_hand_means_the_one_the_mind_had_when_it_was_asked() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    host.prompt("list");
-    host.mind.detach(&name("a1"));
-    host.reply(vec![bash("tu_1", "ls")]);
-    // A second hand joins before the first is back: the step still meant a1.
-    host.attach(&hand("b2", "boot-b"));
-    assert!(host.sent().is_empty());
-    host.attach(&hello("boot-1"));
-    assert_eq!(host.sent_to(), vec![("a1".into(), call(1, "ls"))]);
-}
-
-#[test]
 fn a_hand_that_is_away_holds_up_only_its_own_tool_uses() {
     let mut host = two_hands();
     host.mind.detach(&name("b2"));
@@ -2880,6 +2813,23 @@ fn a_summary_carries_the_hands_to_a_mind_given_only_its_end() {
 }
 
 #[test]
+fn a_hand_let_go_while_a_summary_is_written_is_not_told_of_again_after_it() {
+    let mut host = Host::with(compact_at_100());
+    host.attach(&hand("a1", "boot-a"));
+    host.attach(&hand("b2", "boot-b"));
+    host.prompt("hello");
+    host.reply_costing(vec![text("hi")], costing(95, 5));
+    host.prompt("again");
+    assert!(host.asked.last().unwrap().text_only);
+    let outputs = host.mind.release(&name("b2")).unwrap();
+    host.perform(outputs);
+    host.reply(vec![text("We greeted each other.")]);
+    // The summary's hands already leave b2 out: no note of it follows.
+    let content = format!("{:?}", host.last_message().content);
+    assert!(!content.contains("let go"), "{content}");
+}
+
+#[test]
 fn the_minds_own_tools_are_offered_with_a_hand_that_can_clone() {
     let mut host = Host::new();
     host.attach(&hello("boot-1"));
@@ -2963,6 +2913,29 @@ fn a_hand_is_cloned_into_the_mind_once_its_step_has_run() {
         host.sent_to(),
         vec![("a1".into(), call(3, "ls")), ("a1-2".into(), call(4, "ls"))]
     );
+}
+
+#[test]
+fn a_clone_takes_the_name_the_model_gives_it_unless_a_hand_has_it() {
+    let mut host = Host::new();
+    host.attach(&cloning("a1", "boot-a"));
+    host.attach(&hand("b2", "boot-b"));
+    host.prompt("clone");
+    host.reply(vec![own(
+        "tu_1",
+        "clone_hand",
+        json!({"hand": "a1", "name": "b2"}),
+    )]);
+    assert!(
+        matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(why) if why.contains("already named b2"))
+    );
+    host.reply(vec![own(
+        "tu_2",
+        "clone_hand",
+        json!({"hand": "a1", "name": "spare"}),
+    )]);
+    let (_, input) = clone_call(&mut host, "a1");
+    assert_eq!(input, json!({"into": [{"mind": "m", "hand": "spare"}]}));
 }
 
 /// A mind with `a1`, which can be cloned, and `b2`, whose model asked to
@@ -3139,6 +3112,13 @@ fn a_hand_is_let_go_by_the_model() {
     );
     assert_eq!(host.closed, [(name("b2"), Refusal::Released)]);
     assert_eq!(host.asked(), 2);
+
+    // A hand it does not have is not let go, and the model is told its hands.
+    host.reply(vec![own("tu_2", "release_hand", json!({"hand": "b2"}))]);
+    assert!(
+        matches!(outcome(&host.stored, "tu_2"), Outcome::NotRun(why) if why.contains("no hand named b2") && why.contains("a1"))
+    );
+    assert_eq!(host.closed.len(), 1);
 }
 
 #[test]
@@ -3160,13 +3140,26 @@ fn the_minds_own_tools_run_one_at_a_time_and_a_fork_runs_alone() {
     assert_eq!(host.closed, [(name("b2"), Refusal::Released)]);
 
     host.reply(vec![
-        own("tu_3", "release_hand", json!({"hand": "a1-2"})),
+        own(
+            "tu_3",
+            "release_hand",
+            json!({"hand": "a1-2", "prompts": ["not the fork's"]}),
+        ),
         own("tu_4", "fork", json!({"hand": "a1", "prompts": ["x"]})),
     ]);
     assert!(
         matches!(outcome(&host.stored, "tu_3"), Outcome::NotRun(why) if why.contains("forks runs none"))
     );
-    clone_call(&mut host, "a1");
+    let (id, _) = clone_call(&mut host, "a1");
+    host.result_from("a1", id, Reply::Output(json!({})));
+    // The child is told the fork's own prompt.
+    assert!(
+        matches!(host.forks[..], [ref fork] if fork.items.last() == Some(&Item::Prompt {
+            key: None,
+            text: "x".into(),
+            from: Some(name("m")),
+        }))
+    );
 }
 
 /// A host whose mind has forked from `a1` into two children, and holds
@@ -3186,9 +3179,48 @@ fn forking() -> (Host, CallId) {
     assert_eq!(into.len(), 2);
     for target in into {
         assert_eq!(target["hand"], "a1");
-        assert!(target["mind"].as_str().unwrap().starts_with("m."));
     }
+    // Children are named from the clone call, the same in every build: a
+    // later fork never takes the name of a child an earlier one made.
+    let names: Vec<&str> = into
+        .iter()
+        .filter_map(|target| target["mind"].as_str())
+        .collect();
+    assert_eq!((id, names), (1, vec!["m.jg6tyqm7", "m.ivlvjli6"]));
     (host, id)
+}
+
+#[test]
+fn a_clone_naming_no_hand_waits_for_the_only_hand_that_can_clone() {
+    let mut host = Host::new();
+    host.attach(&cloning("a1", "boot-a"));
+    host.attach(&hand("b2", "boot-b"));
+    host.prompt("clone");
+    host.mind.detach(&name("a1"));
+    host.reply(vec![own("tu_1", "clone_hand", json!({}))]);
+    assert_eq!(host.mind.waiting(), [name("a1")]);
+}
+
+#[test]
+fn a_hand_clone_whose_outcome_is_unknown_makes_no_child() {
+    let mut host = Host::new();
+    host.attach(&cloning("a1", "boot-a"));
+    host.prompt("clone");
+    host.reply(vec![own("tu_1", "clone_hand", json!({"hand": "a1"}))]);
+    // Let go before it answers: the clone is of the mind itself, not a fork.
+    let outputs = host.mind.release(&name("a1")).unwrap();
+    host.perform(outputs);
+    let told = outcome(&host.stored, "tu_1");
+    assert!(
+        matches!(told, Outcome::Unknown(why) if !why.contains("child")),
+        "{told:?}"
+    );
+    assert!(
+        !host
+            .stored
+            .iter()
+            .any(|item| matches!(item, Item::Forked { .. }))
+    );
 }
 
 #[test]
@@ -3423,10 +3455,10 @@ fn a_call_out_is_not_ended_when_hands_coming_rename_its_tool() {
 #[test]
 fn a_child_is_let_go_of_the_hands_its_parent_had_at_the_fork() {
     let (mut host, id) = forking();
-    // While the clone runs, b2 is let go and c3 joins.
+    // While the clone runs, c3 joins right after its call and b2 is let go.
+    host.attach(&hand("c3", "boot-c"));
     let outputs = host.mind.release(&name("b2")).unwrap();
     host.perform(outputs);
-    host.attach(&hand("c3", "boot-c"));
     host.result_from("a1", id, Reply::Output(json!({})));
     let released: Vec<&Name> = host.forks[0]
         .items
@@ -3519,7 +3551,21 @@ fn a_hand_whose_operation_takes_a_hand_of_its_own_is_refused() {
 
 #[test]
 fn a_fork_whose_clone_may_have_run_names_its_children_and_spends_their_share() {
-    let (host, id) = forking();
+    // A call of the same step ran before the fork's clone.
+    let mut host = Host::new();
+    host.attach(&cloning("a1", "boot-a"));
+    host.attach(&hand("b2", "boot-b"));
+    host.prompt("look, then try two ways");
+    host.reply(vec![
+        on("tu_0", "b2", "ls"),
+        own(
+            "tu_1",
+            "fork",
+            json!({"hand": "a1", "prompts": ["the first way", "the second way"]}),
+        ),
+    ]);
+    host.result_from("b2", 1, Reply::Output(json!("a.txt")));
+    let (id, _) = clone_call(&mut host, "a1");
     // The host stopped, and a1 came back a new process that remembers
     // nothing: the children may or may not have been made.
     let mut again = Host::around(
@@ -3677,7 +3723,17 @@ fn text_block(said: &str) -> Block {
 
 #[test]
 fn a_mind_tells_only_its_parent_and_children_and_waits_only_for_children() {
-    let (host, _) = forked();
+    let (mut host, _) = forked();
+    // A child whose hand cannot clone still has kin to tell.
+    let mut plain = first_child(&host);
+    plain.attach(&Hello {
+        mind: host.forks[0].name.clone(),
+        ..hand("a1", "boot-clone")
+    });
+    plain.reply(vec![text("Done.")]);
+    plain.prompt("anything else?");
+    assert_eq!(shown(&plain), ["bash", "tell", "wait"]);
+
     let mut child = first_child(&host);
     child.reply(vec![own(
         "tu_9",
@@ -3692,6 +3748,12 @@ fn a_mind_tells_only_its_parent_and_children_and_waits_only_for_children() {
         matches!(outcome(&child.stored, "tu_10"), Outcome::NotRun(why) if why.contains("no children to wait for"))
     );
     assert!(child.told.is_empty() && child.watched.is_empty());
+
+    host.reply(vec![own("tu_9", "wait", json!({"minds": ["m.zzzzzzzz"]}))]);
+    assert!(
+        matches!(outcome(&host.stored, "tu_9"), Outcome::NotRun(why) if why.contains("waited for only by its parent"))
+    );
+    assert!(host.watched.is_empty());
 }
 
 #[test]
@@ -3874,6 +3936,13 @@ fn a_mind_at_rest_reports_what_it_said_last() {
     assert_eq!(
         host.mind.report(),
         Some(Report::Paused("interrupted".into()))
+    );
+    host.prompt("and again");
+    let seen = host.asked.last().unwrap().seen;
+    let outputs = host.mind.failed(seen, &ModelError::new("overloaded"));
+    host.perform(outputs);
+    assert!(
+        matches!(host.mind.report(), Some(Report::Failed(error)) if error.contains("overloaded"))
     );
 }
 
@@ -4834,6 +4903,27 @@ fn a_hand_that_says_hello_again_able_to_clone_brings_the_fork_tools() {
 }
 
 #[test]
+fn a_hand_that_says_hello_again_able_to_do_more_runs_it_at_once() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    let mut more = hello("boot-1");
+    more.capabilities.push(capability("files", "read"));
+    host.attach(&more);
+    host.prompt("read it");
+    host.reply(vec![Block::ToolUse {
+        id: "tu_1".into(),
+        name: "read".into(),
+        input: json!({"path": "a"}),
+    }]);
+    let sent = host.sent();
+    assert!(
+        sent.iter().any(|message| matches!(message,
+            FromMind::Call(Call { capability, operation, .. }) if capability == "files" && operation == "read")),
+        "{sent:?}"
+    );
+}
+
+#[test]
 fn a_host_may_offer_fork_alone_of_the_minds_own_tools() {
     let mut host = Host::with(Settings {
         tools: vec![MindTool::Fork],
@@ -4874,7 +4964,7 @@ fn a_mind_with_no_fork_limit_gives_its_children_none() {
 }
 
 #[test]
-fn a_prompt_that_waited_for_a_summary_is_answered_though_the_summary_fails() {
+fn a_prompt_that_waited_for_a_summary_is_answered_though_the_summary_fails_or_is_empty() {
     let mut host = compacting();
     host.prompt("list the files");
     host.reply_costing(vec![bash("tu_1", "ls")], costing(90, 20));
@@ -4900,10 +4990,9 @@ fn a_prompt_that_waited_for_a_summary_is_answered_though_the_summary_fails() {
     let outputs = host.mind.failed(again.seen, &ModelError::new("overloaded"));
     host.perform(outputs);
     assert_eq!(host.mind.state(), State::Idle);
-}
 
-#[test]
-fn a_prompt_that_waited_for_a_summary_is_answered_though_the_summary_is_empty() {
+    // A summary with nothing in it is a failure too, and the prompt is
+    // still owed its answer.
     let mut host = compacting();
     host.prompt("list the files");
     host.reply_costing(vec![bash("tu_1", "ls")], costing(90, 20));
@@ -4997,4 +5086,748 @@ fn a_failure_stored_before_it_said_what_it_saw_still_loads() {
         serde_json::to_value(&failed).unwrap(),
         json!({"type": "failed", "error": "down", "seen": 4})
     );
+}
+
+/// What a host, a model and a hand may do to a mind, in any order. The
+/// hand may misbehave: it reads its calls late, loses those on the wire when
+/// it drops, restarts, and says a result twice or for a call it was never
+/// sent.
+#[derive(Clone, Debug)]
+enum Step {
+    /// A prompt from outside.
+    Prompt,
+    /// The model answers the newest request: with so many commands after
+    /// reading so many tokens, or cut off.
+    Reply {
+        uses: usize,
+        read: u64,
+        cut: bool,
+    },
+    /// The model answers a request answered or given up, or never asked.
+    LateReply(prop::sample::Index),
+    Fail,
+    /// The hand reads the next call on the wire.
+    Read,
+    /// The hand finishes one of the calls it runs, or fails it.
+    Finish {
+        at: prop::sample::Index,
+        error: bool,
+    },
+    /// The hand says again a result it said.
+    Again(prop::sample::Index),
+    /// The hand says a result for a call it was never sent.
+    Stray,
+    /// The hand lets go of a result it holds, as one that holds too many
+    /// does.
+    Forget(prop::sample::Index),
+    /// Another hand says a result for one of `a1`'s calls.
+    Elsewhere(prop::sample::Index),
+    /// The host takes back a call that is still on the wire.
+    Withdraw(prop::sample::Index),
+    /// The hand's connection drops, and the calls on the wire with it.
+    Detach,
+    /// The hand says hello: the same process, or one that restarted.
+    Attach {
+        restarted: bool,
+    },
+    Interrupt,
+    Trim,
+}
+
+fn any_step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        6 => Just(Step::Prompt),
+        8 => (0..4usize, 1..60u64, prop::bool::weighted(0.1))
+            .prop_map(|(uses, read, cut)| Step::Reply { uses, read, cut }),
+        2 => any::<prop::sample::Index>().prop_map(Step::LateReply),
+        2 => Just(Step::Fail),
+        8 => Just(Step::Read),
+        8 => (any::<prop::sample::Index>(), prop::bool::weighted(0.2))
+            .prop_map(|(at, error)| Step::Finish { at, error }),
+        1 => any::<prop::sample::Index>().prop_map(Step::Again),
+        1 => Just(Step::Stray),
+        4 => any::<prop::sample::Index>().prop_map(Step::Forget),
+        1 => any::<prop::sample::Index>().prop_map(Step::Elsewhere),
+        4 => any::<prop::sample::Index>().prop_map(Step::Withdraw),
+        3 => Just(Step::Detach),
+        4 => prop::bool::weighted(0.25).prop_map(|restarted| Step::Attach { restarted }),
+        3 => Just(Step::Interrupt),
+        2 => Just(Step::Trim),
+    ]
+}
+
+/// The outcomes stored for `tool_use`.
+fn outcomes(items: &[Item], tool_use: &str) -> usize {
+    items
+        .iter()
+        .filter(|item| matches!(item, Item::Outcome { tool_use: of, .. } if of == tool_use))
+        .count()
+}
+
+/// The tool uses of every step stored.
+fn tool_uses(items: &[Item]) -> Vec<String> {
+    let blocks = items.iter().flat_map(|item| match item {
+        Item::Step { content, .. } => content.as_slice(),
+        _ => &[],
+    });
+    blocks
+        .filter_map(|block| match block {
+            Block::ToolUse { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The hand `a1`, as the property plays it.
+#[derive(Default)]
+struct Hand {
+    attached: bool,
+    boot: u32,
+    /// The calls sent and not yet read, in order.
+    wire: Vec<CallId>,
+    /// The highest call id this process read.
+    last_id: CallId,
+    running: Vec<CallId>,
+    /// The results not yet acked.
+    held: Vec<CallResult>,
+    /// Every call any process of this hand read.
+    read: Vec<CallId>,
+    /// Every result said while attached.
+    said: Vec<CallResult>,
+}
+
+impl Hand {
+    fn hello(&self) -> Hello {
+        Hello {
+            last_id: self.last_id,
+            running: self.running.clone(),
+            held: self.held.clone(),
+            ..hello(&format!("boot-{}", self.boot))
+        }
+    }
+
+    fn read_next(&mut self) -> Option<CallId> {
+        if self.wire.is_empty() {
+            return None;
+        }
+        let id = self.wire.remove(0);
+        self.last_id = self.last_id.max(id);
+        self.read.push(id);
+        self.running.push(id);
+        Some(id)
+    }
+}
+
+/// Fails the case with what each step did so far.
+macro_rules! ensure {
+    ($play:expr, $holds:expr, $($why:tt)+) => {
+        if !$holds {
+            let why = format!($($why)+);
+            return Err(TestCaseError::fail(format!("{why}\n{}", $play.trace.join("\n"))));
+        }
+    };
+}
+
+/// A host whose one hand, `a1`, is played as [`Hand`], and which keeps
+/// track of the model's requests.
+struct Play {
+    host: Host,
+    hand: Hand,
+    settings: Settings,
+    tool_uses: usize,
+    /// The requests answered or failed, and so never to be acted on again.
+    answered: Vec<u64>,
+    /// The requests whose answer the mind acted on.
+    taken: Vec<u64>,
+    /// The tool uses stored before the latest prompt or interrupt: none of
+    /// them is sent to the hand again.
+    cut: Vec<String>,
+    /// Whether a request failed and no prompt has come since.
+    failed: bool,
+    cancelled: Vec<CallId>,
+    trace: Vec<String>,
+}
+
+impl Play {
+    fn new(compacting: bool) -> Self {
+        let settings = if compacting {
+            compact_at_100()
+        } else {
+            Settings::default()
+        };
+        let mut play = Self {
+            host: Host::with(settings.clone()),
+            hand: Hand::default(),
+            settings,
+            tool_uses: 0,
+            answered: Vec::new(),
+            taken: Vec::new(),
+            cut: Vec::new(),
+            failed: false,
+            cancelled: Vec::new(),
+            trace: Vec::new(),
+        };
+        play.hand.attached = true;
+        let hello = play.hand.hello();
+        play.host.attach(&hello);
+        play
+    }
+
+    /// The newest request, if the mind waits on its answer.
+    fn open(&self) -> Option<&ModelRequest> {
+        let request = self.host.asked.last()?;
+        let done =
+            self.taken.contains(&request.seen) || self.host.abandoned.contains(&request.seen);
+        (!done).then_some(request)
+    }
+
+    /// Answers the newest request, or fails it: once only is it acted on.
+    fn answer(
+        &mut self,
+        answer: impl FnOnce(&mut Mind, &ModelRequest) -> Vec<Output>,
+    ) -> Result<(), TestCaseError> {
+        let Some(request) = self.host.asked.last().cloned() else {
+            return Ok(());
+        };
+        let seen = request.seen;
+        let stale = self.answered.contains(&seen) || self.host.abandoned.contains(&seen);
+        let outputs = answer(&mut self.host.mind, &request);
+        if stale {
+            ensure!(
+                self,
+                outputs.is_empty(),
+                "request {seen} was acted on twice"
+            );
+        } else if !outputs.is_empty() {
+            self.taken.push(seen);
+        }
+        self.answered.push(seen);
+        self.host.perform(outputs);
+        Ok(())
+    }
+
+    /// Takes what the mind sent the hand, and gives the mind what the hand
+    /// says back, until neither has more to say.
+    fn exchange(&mut self) -> Result<(), TestCaseError> {
+        loop {
+            let sent = self.host.sent_to();
+            if sent.is_empty() {
+                return Ok(());
+            }
+            let mut said = Vec::new();
+            for (to, message) in sent {
+                // A host drops what it is given for a hand that is away; a
+                // call must never be.
+                let away = to != "a1" || !self.hand.attached;
+                if away {
+                    let call = matches!(message, FromMind::Call(_));
+                    ensure!(self, !call, "{message:?} sent to {to}, which is away");
+                    continue;
+                }
+                match message {
+                    FromMind::Call(call) => {
+                        let id = call.id;
+                        let twice = self.hand.wire.contains(&id) || self.hand.read.contains(&id);
+                        ensure!(self, !twice, "call {id} was sent twice");
+                        // A call is sent as it is stored, however often.
+                        let (tool_use, stored) = (self.host.stored.iter())
+                            .find_map(|item| match item {
+                                Item::Call {
+                                    id: of,
+                                    tool_use,
+                                    capability,
+                                    operation,
+                                    input,
+                                    ..
+                                } if *of == id => Some((
+                                    tool_use.clone(),
+                                    (capability.clone(), operation.clone(), input.clone()),
+                                )),
+                                _ => None,
+                            })
+                            .expect("a call sent is stored");
+                        let sent = (call.capability, call.operation, call.input);
+                        ensure!(
+                            self,
+                            sent == stored,
+                            "call {id} sent as {sent:?}, stored as {stored:?}"
+                        );
+                        ensure!(
+                            self,
+                            outcomes(&self.host.stored, &tool_use) == 0,
+                            "{tool_use} sent after its outcome"
+                        );
+                        ensure!(
+                            self,
+                            !self.cut.contains(&tool_use),
+                            "{tool_use} sent after a newer prompt or an interrupt"
+                        );
+                        self.hand.wire.push(id);
+                    }
+                    FromMind::Cancel { id } => {
+                        self.cancelled.push(id);
+                        // What was on the wire before the cancel is read first.
+                        while self.hand.read_next().is_some() {}
+                        if let Some(at) =
+                            self.hand.running.iter().position(|running| *running == id)
+                        {
+                            self.hand.running.remove(at);
+                            said.push(CallResult {
+                                id,
+                                reply: Reply::Error("cancelled".into()),
+                            });
+                        }
+                    }
+                    FromMind::Ack { ids } => self.hand.held.retain(|held| !ids.contains(&held.id)),
+                }
+            }
+            for result in said {
+                self.say(result);
+            }
+        }
+    }
+
+    /// The hand holds a result until it is acked, and says it if it can.
+    fn say(&mut self, result: CallResult) {
+        self.hand.held.push(result.clone());
+        if self.hand.attached {
+            self.hand.said.push(result.clone());
+            self.host.result_from("a1", result.id, result.reply);
+        }
+    }
+
+    /// A result the mind must only ack: it stores nothing for it.
+    fn only_acked(&mut self, hand: &str, result: CallResult) -> Result<(), TestCaseError> {
+        let id = result.id;
+        let outputs = self.host.mind.result(&name(hand), result);
+        let appends = outputs
+            .iter()
+            .any(|output| matches!(output, Output::Append(_)));
+        ensure!(
+            self,
+            !appends,
+            "a result for call {id} from {hand} was stored again"
+        );
+        let acked = matches!(outputs.as_slice(), [Output::Send { message: FromMind::Ack { ids }, .. }] if ids == &[id]);
+        ensure!(
+            self,
+            acked,
+            "a result for call {id} from {hand} was answered with {outputs:?}"
+        );
+        if hand == "a1" {
+            self.host.perform(outputs);
+        }
+        Ok(())
+    }
+
+    fn prompt(&mut self) -> Result<(), TestCaseError> {
+        let open = self
+            .open()
+            .filter(|request| !request.text_only)
+            .map(|request| request.seen);
+        let stored = tool_uses(&self.host.stored);
+        if let Ok(prompted) = self.host.mind.prompt(None, "go on".into(), None, None) {
+            self.host.perform(prompted.outputs);
+            self.cut.extend(stored);
+            self.failed = false;
+            ensure!(
+                self,
+                self.host.mind.state() != State::Idle,
+                "a prompt left the mind idle"
+            );
+            if let Some(seen) = open {
+                ensure!(
+                    self,
+                    self.host.abandoned.contains(&seen),
+                    "a prompt left request {seen} open"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn reply(&mut self, uses: usize, read: u64, cut: bool) -> Result<(), TestCaseError> {
+        let summary = self
+            .host
+            .asked
+            .last()
+            .is_some_and(|request| request.text_only);
+        let first = self.tool_uses;
+        if !summary {
+            self.tool_uses += uses;
+        }
+        let content: Vec<Block> = (first..self.tool_uses)
+            .map(|n| bash(&format!("tu_{n}"), &format!("echo {n}")))
+            .chain([text(if summary && uses == 0 { " " } else { "ok" })])
+            .collect();
+        let ends = match (cut, first < self.tool_uses) {
+            (true, _) => Stop::MaxTokens,
+            (false, true) => Stop::ToolUse,
+            (false, false) => Stop::EndTurn,
+        };
+        let usage = costing(read + 1, 10);
+        self.answer(|mind, request| {
+            let reply = ModelReply {
+                model: None,
+                content,
+                stop: ends,
+                usage,
+            };
+            mind.replied(request.seen, reply)
+        })?;
+        Ok(())
+    }
+
+    fn interrupt(&mut self, state: State) -> Result<(), TestCaseError> {
+        let pending: Vec<CallId> = (self.host.stored.iter())
+            .filter_map(|item| match item {
+                Item::Call { id, tool_use, .. } if outcomes(&self.host.stored, tool_use) == 0 => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .collect();
+        let stored = tool_uses(&self.host.stored);
+        let outputs = self.host.mind.interrupt();
+        ensure!(
+            self,
+            state != State::Idle || outputs.is_empty(),
+            "an interrupt at rest did {outputs:?}"
+        );
+        self.host.perform(outputs);
+        self.cut.extend(stored);
+        self.cancelled.clear();
+        self.exchange()?;
+        if self.hand.attached {
+            for id in pending {
+                ensure!(
+                    self,
+                    self.cancelled.contains(&id),
+                    "an interrupt left call {id} running"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// What the hand does, well or badly.
+    fn hand_does(&mut self, step: &Step) -> Result<(), TestCaseError> {
+        match step {
+            Step::Read => {
+                if self.hand.attached {
+                    self.hand.read_next();
+                }
+            }
+            Step::Finish { at, error } => {
+                if !self.hand.running.is_empty() {
+                    let id = self.hand.running.remove(at.index(self.hand.running.len()));
+                    let reply = if *error {
+                        Reply::Error("failed".into())
+                    } else {
+                        Reply::Output(json!("done"))
+                    };
+                    self.say(CallResult { id, reply });
+                }
+            }
+            Step::Again(index) => {
+                if self.hand.attached && !self.hand.said.is_empty() {
+                    let result = index.get(&self.hand.said).clone();
+                    self.only_acked("a1", result)?;
+                }
+            }
+            Step::Stray => {
+                if self.hand.attached {
+                    let result = CallResult {
+                        id: 1_000_000,
+                        reply: Reply::Output(json!("stray")),
+                    };
+                    self.only_acked("a1", result)?;
+                }
+            }
+            Step::Forget(index) => {
+                if !self.hand.held.is_empty() {
+                    let at = index.index(self.hand.held.len());
+                    self.hand.held.remove(at);
+                }
+            }
+            Step::Elsewhere(index) => {
+                let calls: Vec<CallId> = self
+                    .hand
+                    .wire
+                    .iter()
+                    .chain(&self.hand.running)
+                    .copied()
+                    .collect();
+                if !calls.is_empty() {
+                    let result = CallResult {
+                        id: *index.get(&calls),
+                        reply: Reply::Output(json!("not mine")),
+                    };
+                    self.only_acked("b2", result)?;
+                }
+            }
+            Step::Withdraw(index) => {
+                if !self.hand.wire.is_empty() {
+                    let id = *index.get(&self.hand.wire);
+                    if let Some(outputs) = self.host.mind.withdraw(&name("a1"), id) {
+                        self.hand.wire.retain(|on| *on != id);
+                        self.host.perform(outputs);
+                    }
+                }
+            }
+            Step::Detach => {
+                self.host.mind.detach(&name("a1"));
+                self.hand.attached = false;
+                self.hand.wire.clear();
+            }
+            Step::Attach { restarted } => {
+                if *restarted {
+                    let boot = self.hand.boot + 1;
+                    let (read, said) = (
+                        std::mem::take(&mut self.hand.read),
+                        std::mem::take(&mut self.hand.said),
+                    );
+                    self.hand = Hand {
+                        boot,
+                        read,
+                        said,
+                        ..Hand::default()
+                    };
+                }
+                self.hand.wire.clear();
+                let hello = self.hand.hello();
+                if let Ok(outputs) = self.host.mind.attach(&hello) {
+                    self.hand.attached = true;
+                    self.host.perform(outputs);
+                }
+            }
+            _ => unreachable!("{step:?} is not the hand's"),
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, step: &Step) -> Result<(), TestCaseError> {
+        let state = self.host.mind.state();
+        let asks = self.host.asked.len();
+        match step {
+            Step::Prompt => self.prompt()?,
+            Step::Reply { uses, read, cut } => self.reply(*uses, *read, *cut)?,
+            Step::LateReply(index) => {
+                let mut late: Vec<u64> = (self.answered.iter().chain(&self.host.abandoned))
+                    .copied()
+                    .collect();
+                late.push(u64::MAX);
+                let seen = *index.get(&late);
+                let reply = ModelReply {
+                    model: None,
+                    content: vec![bash("tu_late", "rm -rf /")],
+                    stop: Stop::ToolUse,
+                    usage: Usage::default(),
+                };
+                ensure!(
+                    self,
+                    self.host.mind.replied(seen, reply).is_empty(),
+                    "a late reply to {seen} ran"
+                );
+                let failed = self.host.mind.failed(seen, &ModelError::new("late"));
+                ensure!(
+                    self,
+                    failed.is_empty(),
+                    "a late failure of {seen} was acted on"
+                );
+            }
+            Step::Fail => {
+                let step = self
+                    .host
+                    .asked
+                    .last()
+                    .is_some_and(|request| !request.text_only);
+                let taken = self.taken.len();
+                self.answer(|mind, request| mind.failed(request.seen, &ModelError::new("down")))?;
+                if step && self.taken.len() > taken {
+                    self.failed = true;
+                }
+            }
+            Step::Interrupt => self.interrupt(state)?,
+            Step::Trim => {
+                let outputs = self.host.mind.trim(None);
+                self.host.perform(outputs);
+            }
+            hand => self.hand_does(hand)?,
+        }
+        self.exchange()?;
+        let line = format!(
+            "{step:?}: {state:?} -> {:?}, {} stored, {} asked, wire {:?}, running {:?}",
+            self.host.mind.state(),
+            self.host.stored.len(),
+            self.host.asked.len(),
+            self.hand.wire,
+            self.hand.running,
+        );
+        self.trace.push(line);
+        if self.failed {
+            ensure!(
+                self,
+                self.host.asked.len() == asks,
+                "the mind asked again after a failure"
+            );
+        }
+        Ok(())
+    }
+
+    /// What holds after any step. `Host::perform` has checked that a call
+    /// is stored before it is sent, and that the mind holds what is stored.
+    fn check(&self, abandoned_before: usize) -> Result<(), TestCaseError> {
+        let host = &self.host;
+        for item in &host.stored {
+            if let Item::Outcome { tool_use, .. } = item {
+                ensure!(
+                    self,
+                    outcomes(&host.stored, tool_use) == 1,
+                    "{tool_use} has two outcomes"
+                );
+            }
+        }
+        let seen: Vec<u64> = host.asked.iter().map(|request| request.seen).collect();
+        ensure!(
+            self,
+            seen.windows(2).all(|pair| pair[0] < pair[1]),
+            "requests out of order: {seen:?}"
+        );
+        for given_up in &host.abandoned[abandoned_before..] {
+            ensure!(
+                self,
+                seen.contains(given_up),
+                "{given_up} was given up but never asked"
+            );
+            let times = host
+                .abandoned
+                .iter()
+                .filter(|seen| *seen == given_up)
+                .count();
+            ensure!(self, times == 1, "{given_up} was given up twice");
+        }
+        let thinking = host.mind.state() == State::Thinking;
+        ensure!(
+            self,
+            thinking == self.open().is_some(),
+            "thinking: {thinking}, open: {:?}",
+            self.open().map(|request| request.seen)
+        );
+        // A host loads the mind from the end of what is stored.
+        let from = tail_from(&host.stored);
+        let tail = host.stored[usize::try_from(from).unwrap()..].to_vec();
+        let loaded = Mind::load(name("m"), from, tail, self.settings.clone());
+        ensure!(
+            self,
+            loaded.items() == host.mind.items(),
+            "a loaded mind holds something else"
+        );
+        if matches!(host.mind.state(), State::Idle | State::Ended) {
+            // A host tells the status of a resting mind it has not loaded
+            // from the store.
+            let (told, now) = (told_from_store(&host.stored), host.mind.status_now());
+            ensure!(
+                self,
+                told == now,
+                "told from the store: {told:?}, now: {now:?}"
+            );
+            ensure!(
+                self,
+                loaded.state() == host.mind.state(),
+                "a loaded mind is {:?}",
+                loaded.state()
+            );
+        }
+        Ok(())
+    }
+
+    /// Interrupted, with its hand back having finished, the mind rests with
+    /// every tool use it stored settled once, and every request answered
+    /// or given up: never both.
+    fn settle(mut self, end: bool) -> Result<(), TestCaseError> {
+        if end {
+            let abandoned = self.host.abandoned.len();
+            let outputs = self.host.mind.end();
+            self.host.perform(outputs);
+            self.trace.push("End".into());
+            self.check(abandoned)?;
+        }
+        self.step(&Step::Interrupt)?;
+        self.step(&Step::Attach { restarted: false })?;
+        while !self.hand.running.is_empty() || !self.hand.wire.is_empty() {
+            self.step(&Step::Read)?;
+            if !self.hand.running.is_empty() {
+                let id = self.hand.running.remove(0);
+                self.say(CallResult {
+                    id,
+                    reply: Reply::Output(json!("done")),
+                });
+                self.exchange()?;
+            }
+        }
+        let state = self.host.mind.state();
+        ensure!(
+            self,
+            matches!(state, State::Idle | State::Ended),
+            "the mind does not rest: {state:?}"
+        );
+        for tool_use in tool_uses(&self.host.stored) {
+            ensure!(
+                self,
+                outcomes(&self.host.stored, &tool_use) == 1,
+                "{tool_use} is not settled once"
+            );
+        }
+        for request in &self.host.asked {
+            let given_up = self.host.abandoned.contains(&request.seen);
+            ensure!(
+                self,
+                given_up != self.taken.contains(&request.seen),
+                "request {} answered: {}, given up: {given_up}",
+                request.seen,
+                !given_up
+            );
+        }
+        Ok(())
+    }
+}
+
+proptest! {
+    #![proptest_config(property_config())]
+
+    #[test]
+    fn whatever_a_host_does_in_whatever_order_the_mind_keeps_its_word(
+        compacting in any::<bool>(),
+        steps in prop::collection::vec(any_step(), 1..100),
+        end in prop::bool::weighted(0.2),
+    ) {
+        let mut play = Play::new(compacting);
+        for step in &steps {
+            let abandoned = play.host.abandoned.len();
+            play.step(step)?;
+            play.check(abandoned)?;
+        }
+        play.settle(end)?;
+    }
+}
+
+/// The seed every property here starts from, unless `PROPTEST_RNG_SEED`
+/// says another: the same as the protocol's.
+const PROPERTY_SEED: u64 = 0x6d65_6e73_6f72;
+
+/// Properties run 256 cases from [`PROPERTY_SEED`], the same each run,
+/// unless `PROPTEST_CASES` or `PROPTEST_RNG_SEED` say otherwise.
+fn property_config() -> ProptestConfig {
+    let mut config = ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        config.cases = 256;
+    }
+    if std::env::var_os("PROPTEST_RNG_SEED").is_none() {
+        config.rng_seed = RngSeed::Fixed(PROPERTY_SEED);
+    }
+    config
 }

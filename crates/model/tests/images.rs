@@ -90,22 +90,6 @@ fn sent(config: &Config, request: &ModelRequest) -> Value {
     serde_json::from_str(&body(config, request)).unwrap()
 }
 
-/// The bodies mensor 0.1.7 sent for `request(vec![])`, byte for byte.
-const MESSAGES_0_1_7: &str = r#"{"model":"claude-opus-5-5","max_tokens":16000,"stream":true,"system":"Be brief.","tools":[{"name":"bash","description":"Run a command.","input_schema":{"properties":{"command":{"type":"string"}},"type":"object"}}],"messages":[{"role":"user","content":[{"type":"text","text":"list the files"}]},{"role":"assistant","content":[{"type":"text","text":"Looking."},{"type":"tool_use","id":"tu_1","name":"bash","input":{"command":"ls"}},{"type":"tool_use","id":"tu_2","name":"bash","input":{"command":"cat x"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":"a.txt\nb.txt"},{"type":"tool_result","tool_use_id":"tu_2","content":"no such file","is_error":true},{"type":"text","text":"and then stop"}]}],"cache_control":{"type":"ephemeral"},"fallbacks":"default","thinking":{"display":"summarized","type":"adaptive"}}"#;
-const CHAT_0_1_7: &str = r#"{"model":"gpt-6.1","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"list the files"},{"role":"assistant","content":"Looking.","tool_calls":[{"id":"tu_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}},{"id":"tu_2","type":"function","function":{"name":"bash","arguments":"{\"command\":\"cat x\"}"}}]},{"role":"tool","content":"a.txt\nb.txt","tool_call_id":"tu_1"},{"role":"tool","content":"Error: no such file","tool_call_id":"tu_2"},{"role":"user","content":"and then stop"}],"tools":[{"type":"function","function":{"name":"bash","description":"Run a command.","parameters":{"properties":{"command":{"type":"string"}},"type":"object"}}}]}"#;
-const RESPONSES_0_1_7: &str = r#"{"model":"gpt-6.2","instructions":"Be brief.","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"list the files"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Looking."}]},{"type":"function_call","call_id":"tu_1","name":"bash","arguments":"{\"command\":\"ls\"}"},{"type":"function_call","call_id":"tu_2","name":"bash","arguments":"{\"command\":\"cat x\"}"},{"type":"function_call_output","call_id":"tu_1","output":"a.txt\nb.txt"},{"type":"function_call_output","call_id":"tu_2","output":"Error: no such file"},{"type":"message","role":"user","content":[{"type":"input_text","text":"and then stop"}]}],"tools":[{"type":"function","name":"bash","description":"Run a command.","parameters":{"properties":{"command":{"type":"string"}},"type":"object"},"strict":false}],"stream":true,"store":false,"include":["reasoning.encrypted_content"]}"#;
-
-#[test]
-fn a_request_without_images_is_sent_byte_for_byte_as_before() {
-    for placed in [ToolImages::InResult, ToolImages::AfterResults] {
-        let [messages, chat, responses] = configs(placed);
-        let request = request(Vec::new());
-        assert_eq!(body(&messages, &request), MESSAGES_0_1_7);
-        assert_eq!(body(&chat, &request), CHAT_0_1_7);
-        assert_eq!(body(&responses, &request), RESPONSES_0_1_7);
-    }
-}
-
 #[test]
 fn each_api_puts_images_where_it_takes_them_by_default() {
     let request = request(vec![png()]);

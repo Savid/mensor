@@ -163,9 +163,7 @@ async fn run_once(command: &'static str, work: &std::path::Path) -> (Running, St
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_command_cannot_read_the_credentials_of_the_mensor_run_it_runs_in() {
-    if common::skipped_as_root("a_command_cannot_read_the_credentials_of_the_mensor_run") {
-        return;
-    }
+    common::not_root();
     let work = tempfile::tempdir().unwrap();
     let (running, history) = run_once(common::PROBE, work.path()).await;
 
@@ -192,9 +190,7 @@ async fn what_a_command_leaves_running_ends_with_the_mensor_run_a_signal_stops()
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_host_alone_hides_its_environment_from_its_users_other_processes() {
-    if common::skipped_as_root("the_host_alone_hides_its_environment") {
-        return;
-    }
+    common::not_root();
     let listen = listen();
     let running = spawn(
         env!("CARGO_BIN_EXE_mensor-mind"),

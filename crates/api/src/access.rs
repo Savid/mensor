@@ -204,7 +204,7 @@ mod tests {
     fn a_token_is_never_empty_and_never_shown() {
         assert_eq!(Token::new(""), None);
         let shown = format!("{:?}", token("s3cret"));
-        assert_eq!(shown, "Token(..)");
+        assert!(!shown.contains("s3cret"), "{shown}");
     }
 
     #[test]
@@ -222,6 +222,14 @@ mod tests {
         ] {
             assert!(!authorized(&host, other), "{other:?}");
         }
+        // Nor one whose digest differs from the token's in bytes that,
+        // folded together, cancel out: one guess in 256 does.
+        let folded = |text: &str| Sha256::digest(text).iter().fold(0, |all, byte| all ^ byte);
+        let guess = (0..100_000)
+            .map(|n| format!("guess {n}"))
+            .find(|guess| folded(guess) == folded("s3cret"))
+            .unwrap();
+        assert!(!authorized(&host, Some(&format!("Bearer {guess}"))));
     }
 
     #[test]

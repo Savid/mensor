@@ -21,6 +21,7 @@ make build    # target/release/mensor, mensor-mind and mensor-hand
 make image    # the image, from the root Dockerfile, for this machine's arch (needs Docker)
 make test-cloudflare    # builds the worker and runs it on workerd under wrangler (needs Node)
 make test-postgres      # the Postgres store, and the end-to-end tests over it, in Docker (needs Docker)
+make test-tty           # the hand against a real tty-harness (needs TTY_HARNESS_BIN)
 ```
 
 `make test-cloudflare` is not part of `make check`: run it after changing
@@ -96,6 +97,28 @@ While iterating, test the crate you touched: `cargo test -p mensor-mind`.
 - Wait in a test by polling, as `eventually` does. Sleep only to show that
   something does not happen.
 - Tests that run commands use a `tempfile` directory.
+- A test earns its place by catching a change in behaviour a user or a host
+  relies on. One claim each: a second test of the same claim, a test of a
+  dependency, a `Debug` format or a constant, or of code that is gone, goes.
+- Decide in a pure crate and test it there; an end-to-end test proves only
+  the wiring between the pure crate, the host and the hand.
+- Where an invariant holds for any input or any order of inputs, state it
+  as a property with `proptest`: 256 cases from `PROPERTY_SEED`, the same
+  each run, nothing persisted, unless `PROPTEST_CASES` or
+  `PROPTEST_RNG_SEED` say otherwise for a soak. The mind's is the stateful
+  `whatever_a_host_does_in_whatever_order_the_mind_keeps_its_word`: extend
+  it when a claim holds for every order. A behaviour of one order stays an
+  example test, and so does a failure a property finds, named for what it
+  shows.
+- A test that needs what CI lacks is `#[ignore = "why"]`, and one that
+  needs what CI has asserts it: never one that returns early and passes.
+  So tests that need a user, `HOME`, `flock` or `setsid` fail when run as
+  root or without them, as CI never is.
+- `cargo mutants -p <crate>` shows what no test notices. A survivor is a
+  gap, or code that says more than it means: test it or simplify the code.
+  One that changes nothing anyone can see is excluded in
+  `.cargo/mutants.toml`, with why.
+- `make check`'s tests run in seconds: keep them so.
 
 ## Docs
 

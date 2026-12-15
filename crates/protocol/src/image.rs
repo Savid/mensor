@@ -138,18 +138,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_png_says_its_size() {
-        assert_eq!(
-            header(&png_stub(743, 1568)),
-            Some(header_of("image/png", 743, 1568))
-        );
-        let mut wrong = png_stub(1, 1);
-        wrong[12] = b'X';
-        assert_eq!(header(&wrong), None);
-        assert_eq!(header(&png_stub(1, 1)[..20]), None);
-    }
-
-    #[test]
     fn a_jpeg_says_its_size_after_any_markers() {
         // SOI, APP0 of 16 bytes, padding, a restart marker, SOF2 of 200x100.
         let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
@@ -193,10 +181,49 @@ mod tests {
         assert_eq!(header(&riff(b"ALPH", &[0; 10])), None);
     }
 
-    #[test]
-    fn other_bytes_are_no_image() {
-        for bytes in [&b""[..], b"GIF89a", b"abc", b"\x89PNG", b"RIFF"] {
-            assert_eq!(header(bytes), None, "{bytes:?}");
+    /// How each format starts, up to where its size is read.
+    const STARTS: [&[u8]; 9] = [
+        b"\x89PNG\r\n\x1a\n",
+        b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR",
+        &[0xFF, 0xD8],
+        &[0xFF, 0xD8, 0xFF, 0xC0],
+        &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0, 0, 0xFF, 0xC2],
+        b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0\0\0\0\x9D\x01\x2A",
+        b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2F",
+        b"RIFF\0\0\0\0WEBPVP8X",
+        b"",
+    ];
+
+    proptest::proptest! {
+        #![proptest_config(crate::tests::config())]
+
+        /// A hand sends any bytes it likes: none panics the reader, however
+        /// a header starts or is cut; bytes that start as no format are no
+        /// image; and a PNG of any size is read as that size, or cut before
+        /// it, as none.
+        #[test]
+        fn any_bytes_are_read_without_a_panic(
+            start in proptest::sample::select(STARTS.as_slice()),
+            tail in proptest::collection::vec(proptest::num::u8::ANY, 0..32),
+            width in 1..u32::MAX,
+            height in 1..u32::MAX,
+            cut in 0..40usize,
+        ) {
+            let bytes = [start, tail.as_slice()].concat();
+            let read = header(&bytes);
+            let known = [&b"\x89PNG"[..], &[0xFF, 0xD8], b"RIFF"];
+            if !known.iter().any(|magic| bytes.starts_with(magic)) {
+                assert_eq!(read, None);
+            }
+            if read.is_some_and(|read| read.media_type == "image/png") {
+                assert_eq!(&bytes[12..16], b"IHDR");
+            }
+            let png = png_stub(width, height);
+            let whole = header_of("image/png", width, height);
+            assert_eq!(header(&png), Some(whole));
+            let cut = cut.min(png.len());
+            let expected = (cut >= 24).then_some(whole);
+            assert_eq!(header(&png[..cut]), expected);
         }
     }
 }

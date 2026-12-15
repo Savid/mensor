@@ -129,11 +129,9 @@ pub fn tidy_error(error: &str, images: &[&str]) -> String {
         .collect();
     let mut error = error.to_owned();
     for data in &images {
-        if error.contains(data) {
-            error = error.replace(data, ELIDED);
-        }
+        error = error.replace(data, ELIDED);
         let escaped = data.replace('/', "\\/");
-        if escaped != *data && error.contains(&escaped) {
+        if escaped != *data {
             error = error.replace(&escaped, ELIDED);
         }
     }
@@ -256,13 +254,8 @@ pub enum Content {
 pub fn image_tokens(image: &Media) -> u64 {
     const LONGEST: u64 = 1568;
     let (width, height) = (u64::from(image.width), u64::from(image.height));
-    let long = width.max(height);
-    let (width, height) = if long > LONGEST {
-        (width * LONGEST / long, height * LONGEST / long)
-    } else {
-        (width, height)
-    };
-    width * height / 750
+    let long = width.max(height).max(LONGEST);
+    (width * LONGEST / long) * (height * LONGEST / long) / 750
 }
 
 /// A tool the model is shown.
@@ -293,6 +286,7 @@ mod tests {
             ),
             // Glued to other text.
             (format!("x{PIXEL}y"), "x[base64 elided]y"),
+            (format!("x{}y", r"ab\/cd+ef\/gh=="), "x[base64 elided]y"),
             (
                 format!("bad {} at 3", r"ab\/cd+ef\/gh=="),
                 "bad [base64 elided] at 3",
@@ -322,8 +316,59 @@ mod tests {
 
     #[test]
     fn an_error_is_cut_short() {
-        let told = tidy_error(&"no ".repeat(5000), &[]);
-        assert_eq!(told.chars().count(), LONGEST_ERROR + 1);
-        assert!(told.ends_with('…'));
+        for long in ["no ".repeat(5000), "no ".repeat(LONGEST_ERROR / 3 + 1)] {
+            let told = tidy_error(&long, &[]);
+            assert_eq!(told.chars().count(), LONGEST_ERROR + 1);
+            assert!(told.ends_with('…'));
+        }
+        let short = "no ".repeat(LONGEST_ERROR / 3);
+        assert_eq!(tidy_error(&short, &[]), short);
+    }
+
+    #[test]
+    fn an_image_counts_its_pixels_over_750_at_most_1568_on_its_longer_side() {
+        let image = |width, height| Media {
+            media_type: "image/png".into(),
+            width,
+            height,
+            data: String::new(),
+        };
+        for ((width, height), tokens) in [
+            ((100, 75), 10),
+            ((1568, 1000), 2090),
+            ((1000, 1568), 2090),
+            // Scaled to 1568 x 784, then counted.
+            ((3136, 1568), 1639),
+            ((1568, 3136), 1639),
+            ((6272, 100), 52),
+        ] {
+            assert_eq!(
+                image_tokens(&image(width, height)),
+                tokens,
+                "{width}x{height}"
+            );
+        }
+    }
+
+    /// A step stored with a fingerprint is compared with requests made by
+    /// later builds: the hash must not change with one.
+    #[test]
+    fn a_fingerprint_is_the_same_in_every_build() {
+        let request = ModelRequest {
+            seen: 0,
+            model: Some("qwen".into()),
+            effort: None,
+            system: Some("Be brief.".into()),
+            messages: Vec::new(),
+            // Its schema's keys written out of order: a build that kept
+            // their order would hash another text.
+            tools: vec![Tool {
+                name: "read".into(),
+                description: "Reads a file.".into(),
+                input: serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+            }],
+            text_only: false,
+        };
+        assert_eq!(request.fingerprint(), "ff592eb43deb1e75");
     }
 }

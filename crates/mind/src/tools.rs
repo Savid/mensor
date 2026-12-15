@@ -305,11 +305,7 @@ impl Table {
         let found = self.find_all(name);
         self.entries
             .iter()
-            .filter(|(_, does, holders)| {
-                found.iter().any(|(of, by)| {
-                    std::ptr::eq(*of, does) && std::ptr::eq(*by, holders.as_slice())
-                })
-            })
+            .filter(|(_, does, _)| found.iter().any(|(of, _)| std::ptr::eq(*of, does)))
             .map(|(tool, _, holders)| (tool.name.as_str(), holders.as_slice()))
             .collect()
     }
