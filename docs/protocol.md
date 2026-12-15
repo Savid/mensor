@@ -27,7 +27,7 @@ results it holds.
 | hand | `hello` | First on every connection: who it is, and where it stands. |
 | hand | `result` `{"id", "output"}`, `{"id", "output", "media"}` or `{"id", "error"}` | A call finished. `output` is any JSON; `media`, images it returned, below; `error` a string. `"media": null` is no media, and `"output": null` beside an `error` is that error. |
 | hand | `refused` `{"id", "reason"}` | A call not above `lastId`, not started. The mind never sends such a call, so the host closes with 4000. |
-| mind | `call` `{"id", "capability", "operation", "input"}` | Do one thing. A hand gets one call at a time. |
+| mind | `call` `{"id", "capability", "operation", "input"}` | Do one thing. A hand gets one call at a time: one a mind runs in the background holds its hand until it ends. |
 | mind | `cancel` `{"id"}` | Stop a running call. Its result follows, as an error. |
 | mind | `ack` `{"ids"}` | These results are stored: forget them. |
 

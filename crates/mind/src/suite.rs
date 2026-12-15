@@ -742,6 +742,7 @@ fn summary(from: u64) -> Item {
         parent: None,
         children: Vec::new(),
         switched: None,
+        background: Vec::new(),
     }
 }
 

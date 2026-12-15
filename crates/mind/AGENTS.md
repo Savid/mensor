@@ -38,6 +38,16 @@ forks, and the `Store` trait (`src/store.rs`).
   Hands that come, go or rename a tool while the model answers make it not
   run, never run on a hand the model was not told of. `fork` and
   `clone_hand` without `hand` are checked the same.
+- A call in the background (`MindTool::Background`) is an `Item::Call`
+  with `background`, whose tool use ends as it is sent. It outlives its
+  round: `Mind::background` finds those running from the items held and
+  the last summary's `background`, and nothing before a `Parted` or
+  `Branched`. How one ends is an `Item::Returned`, told among the prompts,
+  which wakes a mind at rest as a prompt does, and joins the next request
+  of one that is not. A hello settles it as any call. An interrupt or a
+  release stores it as unknown before the pause, so it wakes nothing. Its
+  hand runs nothing else until it returns. A mind's status read from the
+  store does not know of those made before its last step.
 - Child names and fork budgets are decided here (`src/fork.rs`), never in a
   host.
 - Minds talk only to their parent and children. `Output::Tell` is a prompt

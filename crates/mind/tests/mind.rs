@@ -1094,6 +1094,7 @@ fn a_conversation_that_grew_too_long_is_summed_up_mid_turn() {
             parent: None,
             children: Vec::new(),
             switched: None,
+            background: Vec::new(),
         })
     );
     // The mind has let go of what the summary replaced.
@@ -5097,11 +5098,13 @@ enum Step {
     /// A prompt from outside.
     Prompt,
     /// The model answers the newest request: with so many commands after
-    /// reading so many tokens, or cut off.
+    /// reading so many tokens, or cut off, the last of them run in the
+    /// background or not.
     Reply {
         uses: usize,
         read: u64,
         cut: bool,
+        background: bool,
     },
     /// The model answers a request answered or given up, or never asked.
     LateReply(prop::sample::Index),
@@ -5137,8 +5140,8 @@ enum Step {
 fn any_step() -> impl Strategy<Value = Step> {
     prop_oneof![
         6 => Just(Step::Prompt),
-        8 => (0..4usize, 1..60u64, prop::bool::weighted(0.1))
-            .prop_map(|(uses, read, cut)| Step::Reply { uses, read, cut }),
+        8 => (0..4usize, 1..60u64, prop::bool::weighted(0.1), prop::bool::weighted(0.25))
+            .prop_map(|(uses, read, cut, background)| Step::Reply { uses, read, cut, background }),
         2 => any::<prop::sample::Index>().prop_map(Step::LateReply),
         2 => Just(Step::Fail),
         8 => Just(Step::Read),
@@ -5154,6 +5157,14 @@ fn any_step() -> impl Strategy<Value = Step> {
         3 => Just(Step::Interrupt),
         2 => Just(Step::Trim),
     ]
+}
+
+/// How often call `id` is stored as returned from the background.
+fn returns(items: &[Item], id: CallId) -> usize {
+    items
+        .iter()
+        .filter(|item| matches!(item, Item::Returned { call, .. } if *call == id))
+        .count()
 }
 
 /// The outcomes stored for `tool_use`.
@@ -5250,11 +5261,12 @@ struct Play {
 
 impl Play {
     fn new(compacting: bool) -> Self {
-        let settings = if compacting {
+        let mut settings = if compacting {
             compact_at_100()
         } else {
             Settings::default()
         };
+        settings.tools.push(MindTool::Background);
         let mut play = Self {
             host: Host::with(settings.clone()),
             hand: Hand::default(),
@@ -5330,7 +5342,7 @@ impl Play {
                         let twice = self.hand.wire.contains(&id) || self.hand.read.contains(&id);
                         ensure!(self, !twice, "call {id} was sent twice");
                         // A call is sent as it is stored, however often.
-                        let (tool_use, stored) = (self.host.stored.iter())
+                        let (tool_use, stored, background) = (self.host.stored.iter())
                             .find_map(|item| match item {
                                 Item::Call {
                                     id: of,
@@ -5338,10 +5350,12 @@ impl Play {
                                     capability,
                                     operation,
                                     input,
+                                    background,
                                     ..
                                 } if *of == id => Some((
                                     tool_use.clone(),
                                     (capability.clone(), operation.clone(), input.clone()),
+                                    *background,
                                 )),
                                 _ => None,
                             })
@@ -5352,16 +5366,27 @@ impl Play {
                             sent == stored,
                             "call {id} sent as {sent:?}, stored as {stored:?}"
                         );
-                        ensure!(
-                            self,
-                            outcomes(&self.host.stored, &tool_use) == 0,
-                            "{tool_use} sent after its outcome"
-                        );
-                        ensure!(
-                            self,
-                            !self.cut.contains(&tool_use),
-                            "{tool_use} sent after a newer prompt or an interrupt"
-                        );
+                        // One in the background ended its tool use when it
+                        // was made, and runs on past a prompt: it is sent
+                        // until it returns.
+                        if background {
+                            ensure!(
+                                self,
+                                returns(&self.host.stored, id) == 0,
+                                "call {id} sent after it returned"
+                            );
+                        } else {
+                            ensure!(
+                                self,
+                                outcomes(&self.host.stored, &tool_use) == 0,
+                                "{tool_use} sent after its outcome"
+                            );
+                            ensure!(
+                                self,
+                                !self.cut.contains(&tool_use),
+                                "{tool_use} sent after a newer prompt or an interrupt"
+                            );
+                        }
                         self.hand.wire.push(id);
                     }
                     FromMind::Cancel { id } => {
@@ -5446,7 +5471,13 @@ impl Play {
         Ok(())
     }
 
-    fn reply(&mut self, uses: usize, read: u64, cut: bool) -> Result<(), TestCaseError> {
+    fn reply(
+        &mut self,
+        uses: usize,
+        read: u64,
+        cut: bool,
+        background: bool,
+    ) -> Result<(), TestCaseError> {
         let summary = self
             .host
             .asked
@@ -5456,8 +5487,16 @@ impl Play {
         if !summary {
             self.tool_uses += uses;
         }
+        let last = self.tool_uses.checked_sub(1).filter(|_| background);
         let content: Vec<Block> = (first..self.tool_uses)
-            .map(|n| bash(&format!("tu_{n}"), &format!("echo {n}")))
+            .map(|n| {
+                let (id, command) = (format!("tu_{n}"), format!("echo {n}"));
+                if Some(n) == last {
+                    in_background(&id, &command)
+                } else {
+                    bash(&id, &command)
+                }
+            })
             .chain([text(if summary && uses == 0 { " " } else { "ok" })])
             .collect();
         let ends = match (cut, first < self.tool_uses) {
@@ -5487,19 +5526,27 @@ impl Play {
                 _ => None,
             })
             .collect();
+        let background: Vec<CallId> = (self.host.mind.status_now().background.iter())
+            .map(|call| call.id)
+            .collect();
         let stored = tool_uses(&self.host.stored);
         let outputs = self.host.mind.interrupt();
         ensure!(
             self,
-            state != State::Idle || outputs.is_empty(),
+            state != State::Idle || !background.is_empty() || outputs.is_empty(),
             "an interrupt at rest did {outputs:?}"
         );
         self.host.perform(outputs);
         self.cut.extend(stored);
         self.cancelled.clear();
         self.exchange()?;
+        ensure!(
+            self,
+            self.host.mind.status_now().background.is_empty(),
+            "an interrupt left a call running in the background"
+        );
         if self.hand.attached {
-            for id in pending {
+            for id in pending.into_iter().chain(background) {
                 ensure!(
                     self,
                     self.cancelled.contains(&id),
@@ -5611,7 +5658,12 @@ impl Play {
         let asks = self.host.asked.len();
         match step {
             Step::Prompt => self.prompt()?,
-            Step::Reply { uses, read, cut } => self.reply(*uses, *read, *cut)?,
+            Step::Reply {
+                uses,
+                read,
+                cut,
+                background,
+            } => self.reply(*uses, *read, *cut, *background)?,
             Step::LateReply(index) => {
                 let mut late: Vec<u64> = (self.answered.iter().chain(&self.host.abandoned))
                     .copied()
@@ -5688,6 +5740,23 @@ impl Play {
                 );
             }
         }
+        for item in &host.stored {
+            if let Item::Returned { call, .. } = item {
+                let background = host.stored.iter().any(
+                    |item| matches!(item, Item::Call { id, background: true, .. } if id == call),
+                );
+                ensure!(
+                    self,
+                    background,
+                    "call {call} returned, not run in the background"
+                );
+                ensure!(
+                    self,
+                    returns(&host.stored, *call) == 1,
+                    "call {call} returned twice"
+                );
+            }
+        }
         let seen: Vec<u64> = host.asked.iter().map(|request| request.seen).collect();
         ensure!(
             self,
@@ -5725,8 +5794,16 @@ impl Play {
         );
         if matches!(host.mind.state(), State::Idle | State::Ended) {
             // A host tells the status of a resting mind it has not loaded
-            // from the store.
-            let (told, now) = (told_from_store(&host.stored), host.mind.status_now());
+            // from the store: but for the calls it runs in the background,
+            // which only a mind loaded knows of.
+            let now = Status {
+                background: Vec::new(),
+                ..host.mind.status_now()
+            };
+            let told = Status {
+                background: Vec::new(),
+                ..told_from_store(&host.stored)
+            };
             ensure!(
                 self,
                 told == now,
@@ -5779,6 +5856,20 @@ impl Play {
                 "{tool_use} is not settled once"
             );
         }
+        for item in &self.host.stored {
+            if let Item::Call {
+                id,
+                background: true,
+                ..
+            } = item
+            {
+                ensure!(
+                    self,
+                    returns(&self.host.stored, *id) == 1,
+                    "call {id}, run in the background, did not return once"
+                );
+            }
+        }
         for request in &self.host.asked {
             let given_up = self.host.abandoned.contains(&request.seen);
             ensure!(
@@ -5791,6 +5882,259 @@ impl Play {
         }
         Ok(())
     }
+}
+
+/// Settings that offer the mind's `background` tool.
+fn backgrounding() -> Settings {
+    Settings {
+        tools: vec![MindTool::Background],
+        ..Settings::default()
+    }
+}
+
+/// A use of `background` to run `bash` with `command` on `a1`.
+fn in_background(id: &str, command: &str) -> Block {
+    Block::ToolUse {
+        id: id.into(),
+        name: "background".into(),
+        input: json!({"tool": "bash", "hand": "a1", "input": {"command": command}}),
+    }
+}
+
+/// What the model is told when call `id` on `a1`, run in the background,
+/// ended this way.
+fn returned(id: CallId, ended: &str) -> Content {
+    Content::Text(format!(
+        "(Call {id} on a1, run in the background, {ended}.)"
+    ))
+}
+
+/// A host whose mind ran `sleep 60` in the background on its one hand and
+/// ended its turn.
+fn running_in_background() -> Host {
+    let mut host = Host::with(backgrounding());
+    host.attach(&hello("boot-1"));
+    host.prompt("tell me when it is done");
+    host.reply(vec![in_background("tu_1", "sleep 60")]);
+    assert_eq!(host.sent(), vec![call(1, "sleep 60")]);
+    host.reply(vec![text("I will.")]);
+    assert_eq!(host.mind.state(), State::Idle);
+    host
+}
+
+#[test]
+fn a_call_in_the_background_ends_its_tool_use_at_once_and_wakes_the_mind_when_it_returns() {
+    let mut host = running_in_background();
+    assert_eq!(
+        outcome(&host.stored, "tu_1"),
+        &Outcome::Output(json!({"call": 1, "hand": "a1", "running": "in the background"}))
+    );
+    assert_eq!(host.mind.status_now().background.len(), 1);
+
+    host.result(1, json!("done"));
+    assert_eq!(host.sent(), vec![ack(&[1])]);
+    assert_eq!(host.asked(), 3);
+    assert_eq!(
+        host.last_message().content,
+        vec![returned(1, "returned: \"done\"")]
+    );
+    host.reply(vec![text("It is done.")]);
+    assert!(host.mind.status_now().background.is_empty());
+
+    // A second result for it is only acked: it is told once.
+    host.result(1, json!("done"));
+    assert_eq!(host.sent(), vec![ack(&[1])]);
+    assert_eq!(host.asked(), 3);
+}
+
+#[test]
+fn a_call_in_the_background_that_returns_mid_turn_joins_the_next_request() {
+    let mut host = running_in_background();
+    host.attach(&hand("b2", "boot-b"));
+    host.prompt("list the files");
+    host.reply(vec![on("tu_2", "b2", "ls")]);
+    // A prompt cancels nothing that runs in the background.
+    assert_eq!(host.sent(), vec![call(2, "ls")]);
+
+    host.result(1, json!("done"));
+    assert_eq!(host.asked(), 3, "a turn in progress is not asked again");
+    host.result_from("b2", 2, Reply::Output(json!("a b")));
+    assert_eq!(
+        host.last_message().content,
+        vec![told("tu_2", "a b"), returned(1, "returned: \"done\"")]
+    );
+}
+
+#[test]
+fn a_hand_running_a_call_in_the_background_runs_nothing_else_until_it_returns() {
+    let mut host = running_in_background();
+    host.prompt("list the files, and look again");
+    let look = Block::ToolUse {
+        id: "tu_3".into(),
+        name: "background".into(),
+        input: json!({"tool": "bash"}),
+    };
+    host.reply(vec![bash("tu_2", "ls"), look]);
+    assert!(host.sent().is_empty());
+    for tool_use in ["tu_2", "tu_3"] {
+        assert!(
+            matches!(outcome(&host.stored, tool_use), Outcome::NotRun(why) if why.contains("a1 runs call 1")),
+            "{tool_use} ran"
+        );
+    }
+
+    host.result(1, json!("done"));
+    host.prompt("now list them");
+    host.reply(vec![bash("tu_4", "ls")]);
+    assert_eq!(host.sent(), vec![ack(&[1]), call(2, "ls")]);
+}
+
+#[test]
+fn a_mind_runs_no_more_calls_in_the_background_than_it_may() {
+    let mut host = Host::with(Settings {
+        max_background: 1,
+        ..backgrounding()
+    });
+    host.attach(&hello("boot-1"));
+    host.attach(&hand("b2", "boot-b"));
+    let on = |id: &str, hand: &str| Block::ToolUse {
+        id: id.into(),
+        name: "background".into(),
+        input: json!({"tool": "bash", "hand": hand, "input": {"command": "sleep 60"}}),
+    };
+    host.prompt("watch both");
+    host.reply(vec![on("tu_1", "a1"), on("tu_2", "b2")]);
+    assert_eq!(host.sent(), vec![call(1, "sleep 60")]);
+    assert!(
+        matches!(outcome(&host.stored, "tu_2"), Outcome::NotRun(why) if why.contains("all the calls in the background it may: 1"))
+    );
+}
+
+#[test]
+fn an_interrupt_ends_the_calls_in_the_background_and_wakes_nothing() {
+    let mut host = running_in_background();
+    host.interrupt();
+    assert_eq!(host.sent(), vec![FromMind::Cancel { id: 1 }]);
+    assert!(host.mind.status_now().background.is_empty());
+    assert_eq!(host.mind.state(), State::Idle);
+
+    // What the hand returns for it is only acked.
+    host.result_from("a1", 1, Reply::Error("cancelled".into()));
+    assert_eq!(host.sent(), vec![ack(&[1])]);
+    assert_eq!(host.asked(), 2);
+}
+
+#[test]
+fn an_ended_mind_has_no_call_in_the_background() {
+    let mut host = running_in_background();
+    let outputs = host.mind.end();
+    host.perform(outputs);
+    assert!(host.mind.status_now().background.is_empty());
+    assert_eq!(host.asked(), 2);
+}
+
+#[test]
+fn a_call_in_the_background_is_settled_by_the_hand_that_comes_back() {
+    // A hand that never read it is sent it again.
+    let mut host = running_in_background();
+    host.mind.detach(&name("a1"));
+    host.attach(&hello("boot-1"));
+    assert_eq!(host.sent(), vec![call(1, "sleep 60")]);
+
+    // One that holds its result gives it, and the mind wakes.
+    let mut host = running_in_background();
+    host.mind.detach(&name("a1"));
+    host.attach(&Hello {
+        last_id: 1,
+        held: vec![held(1, json!("done"))],
+        ..hello("boot-1")
+    });
+    assert_eq!(host.sent(), vec![ack(&[1])]);
+    assert_eq!(
+        host.last_message().content,
+        vec![returned(1, "returned: \"done\"")]
+    );
+
+    // One that restarted, or read it and holds nothing, cannot say how it
+    // ended: the model is told so, and why.
+    for (hello, why) in [
+        (hello("boot-2"), "the hand restarted"),
+        (
+            Hello {
+                last_id: 1,
+                ..hello("boot-1")
+            },
+            "holds no result",
+        ),
+    ] {
+        let mut host = running_in_background();
+        host.mind.detach(&name("a1"));
+        host.attach(&hello);
+        assert!(host.sent().is_empty());
+        assert!(host.mind.status_now().background.is_empty());
+        let told = host.last_message().content.iter().any(|content| {
+            matches!(content, Content::Text(note) if note.contains("how is not known") && note.contains(why))
+        });
+        assert!(told, "the model is not told that {why}");
+    }
+}
+
+#[test]
+fn a_forks_child_has_none_of_its_parents_calls_in_the_background() {
+    let mut host = Host::with(Settings {
+        tools: vec![MindTool::Fork, MindTool::Background],
+        ..Settings::default()
+    });
+    host.attach(&cloning("a1", "boot-a"));
+    host.attach(&hand("b2", "boot-b"));
+    host.prompt("watch, then try another way");
+    host.reply(vec![own(
+        "tu_1",
+        "background",
+        json!({"tool": "bash", "hand": "b2", "input": {"command": "sleep 60"}}),
+    )]);
+    host.reply(vec![own(
+        "tu_2",
+        "fork",
+        json!({"hand": "a1", "prompts": ["the other way"]}),
+    )]);
+    let (id, _) = clone_call(&mut host, "a1");
+    host.result_from("a1", id, Reply::Output(json!({})));
+    assert_eq!(host.mind.status_now().background.len(), 1);
+    assert!(child_of(&host, 0).mind.status_now().background.is_empty());
+}
+
+#[test]
+fn a_summary_carries_the_calls_in_the_background() {
+    let mut host = Host::with(Settings {
+        compact_at: Some(2000),
+        ..backgrounding()
+    });
+    host.attach(&hello("boot-1"));
+    host.attach(&hand("b2", "boot-b"));
+    host.prompt("tell me when it is done");
+    host.reply(vec![in_background("tu_1", "sleep 60")]);
+    host.reply(vec![text("I will.")]);
+    // A later turn grows past what a request may hold, and is summed up:
+    // the mind lets go of the turn that started the call.
+    host.prompt("list the files");
+    host.reply_costing(vec![on("tu_2", "b2", "ls")], costing(1900, 200));
+    host.result_from("b2", 2, Reply::Output(json!("a b")));
+    assert!(host.asked.last().unwrap().text_only);
+    host.reply(vec![text("We wait for sleep 60, and listed the files.")]);
+    host.reply(vec![text("Listed.")]);
+    assert!(
+        host.mind
+            .items()
+            .iter()
+            .all(|item| !matches!(item, Item::Call { id: 1, .. }))
+    );
+
+    host.result(1, json!("done"));
+    assert_eq!(
+        host.last_message().content.last(),
+        Some(&returned(1, "returned: \"done\""))
+    );
 }
 
 proptest! {

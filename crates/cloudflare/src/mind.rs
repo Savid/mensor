@@ -345,6 +345,7 @@ impl Mind {
             hands: vec![Name::new(LOCAL).map_err(|error| Problem::new(500, error.to_string()))?],
             waiting: Vec::new(),
             watching: Vec::new(),
+            background: Vec::new(),
             length: object.length(),
             switched: None,
         };

@@ -65,6 +65,21 @@ pub enum Item {
         operation: String,
         /// The operation's input, without the `hand` the model named.
         input: Value,
+        /// Whether it runs in the background: the model's tool use ended
+        /// when it was sent, and how it ends is an [`Item::Returned`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        background: bool,
+    },
+    /// How a call that runs in the background ended. It is told the model
+    /// as a prompt is, and wakes a mind at rest.
+    Returned {
+        /// The call.
+        call: CallId,
+        /// The hand it ran on.
+        hand: Name,
+        /// What happened. Images it returned are not kept: a note in its
+        /// output says how many there were.
+        outcome: Outcome,
     },
     /// How one of the model's tool uses ended.
     Outcome {
@@ -215,7 +230,27 @@ pub enum Item {
         /// changed it from the one it was made with.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         switched: Option<Switch>,
+        /// The calls running in the background, oldest first.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        background: Vec<Background>,
     },
+}
+
+/// A call that runs in the background and has not ended: see
+/// [`Item::Returned`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Background {
+    /// The call's id, as the hand knows it.
+    pub id: CallId,
+    /// The hand it runs on.
+    pub hand: Name,
+    /// The capability asked.
+    pub capability: String,
+    /// The operation of that capability.
+    pub operation: String,
+    /// The operation's input.
+    pub input: Value,
 }
 
 /// A model a mind was switched to, and how hard it works: see
@@ -302,6 +337,7 @@ impl Item {
             Self::Prompt { .. } => "prompt",
             Self::Step { .. } => "step",
             Self::Call { .. } => "call",
+            Self::Returned { .. } => "returned",
             Self::Outcome { .. } => "outcome",
             Self::Attached { .. } => "attached",
             Self::Cloned { .. } => "cloned",
@@ -545,6 +581,7 @@ mod tests {
                     capability: "commands".into(),
                     operation: "bash".into(),
                     input: json!({"command": "ls"}),
+                    background: false,
                 },
                 json!({"type": "call", "id": 3, "hand": "a1", "toolUse": "tu_1", "capability": "commands",
                        "operation": "bash", "input": {"command": "ls"}}),
@@ -611,6 +648,7 @@ mod tests {
                     parent: Some(Name::new("m").unwrap()),
                     children: vec![Name::new("m.d3342iuj").unwrap()],
                     switched: None,
+                    background: Vec::new(),
                 },
                 json!({"type": "summary", "text": "So far.", "usage": {"input": 10, "output": 2},
                        "from": 4, "hands": {"a1": {"boot": "9f3c"}}, "lastCall": 3, "forksLeft": 20,
@@ -657,6 +695,7 @@ mod tests {
                     parent: None,
                     children: Vec::new(),
                     switched: None,
+                    background: Vec::new(),
                 },
                 json!({"type": "summary", "text": "So far.", "usage": {"input": 0, "output": 0},
                        "from": 0, "lastCall": 0}),

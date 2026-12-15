@@ -7,8 +7,9 @@
 //! survives hands coming and going.
 //!
 //! The mind has tools of its own: `fork`, `clone_hand` and `release_hand`,
-//! shown while a hand can clone itself, and `tell` and `wait`, shown while
-//! a hand can clone itself or the mind has kin. Forking needs the first, so
+//! shown while a hand can clone itself, `tell` and `wait`, shown while
+//! a hand can clone itself or the mind has kin, and `background`, shown
+//! while a hand has a tool. Forking needs the first, so
 //! a fork leaves its tools as they were, and its children start with the
 //! same. A host may offer only some of them
 //! ([`Settings::tools`](crate::Settings::tools)).
@@ -50,21 +51,27 @@ pub enum MindTool {
     Tell,
     /// `wait`: waits for children to end their turns.
     Wait,
+    /// `background`: runs a hand tool without waiting for it, and wakes
+    /// the mind when it ends.
+    Background,
 }
 
 /// A name that is not one of the mind's own tools.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{0} is not one of a mind's own tools: fork, clone_hand, release_hand, tell or wait")]
+#[error(
+    "{0} is not one of a mind's own tools: fork, clone_hand, release_hand, tell, wait or background"
+)]
 pub struct NoMindTool(pub String);
 
 impl MindTool {
     /// Every one, in the order they are shown.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Fork,
         Self::CloneHand,
         Self::ReleaseHand,
         Self::Tell,
         Self::Wait,
+        Self::Background,
     ];
 
     /// Its name, as the model is shown it.
@@ -75,6 +82,7 @@ impl MindTool {
             Self::ReleaseHand => "release_hand",
             Self::Tell => "tell",
             Self::Wait => "wait",
+            Self::Background => "background",
         }
     }
 
@@ -146,6 +154,23 @@ impl MindTool {
                         "seconds": {"type": "integer", "minimum": 1, "maximum": MAX_WAIT_SECONDS,
                             "description": format!("The most seconds to wait: {WAIT_SECONDS} when you leave it out.")},
                     },
+                }),
+            ),
+            Self::Background => (
+                "Run one of your hand tools in the background, and go on without its result: \
+                 for a call that waits for something to happen, such as a wait for text on a \
+                 screen, and may take long. You are told how it ended as a message, even once \
+                 your turn has ended. Until then that hand runs nothing else, and an interrupt \
+                 stops it.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "tool": {"type": "string", "description": "The hand tool to run, by name."},
+                        "input": {"type": "object", "description": "Its input, as that tool takes it."},
+                        "hand": {"type": "string", "description":
+                            "Which of your hands runs it. You may leave it out when only one of your hands can."},
+                    },
+                    "required": ["tool"],
                 }),
             ),
         };
@@ -267,12 +292,13 @@ impl Table {
             let shown = match tool {
                 MindTool::Fork | MindTool::CloneHand | MindTool::ReleaseHand => !cloners.is_empty(),
                 MindTool::Tell | MindTool::Wait => kin || !cloners.is_empty(),
+                MindTool::Background => !operations.is_empty(),
             };
             if !shown || !offered.contains(&tool) {
                 continue;
             }
             let holders = match tool {
-                MindTool::Tell | MindTool::Wait => Vec::new(),
+                MindTool::Tell | MindTool::Wait | MindTool::Background => Vec::new(),
                 MindTool::Fork | MindTool::CloneHand | MindTool::ReleaseHand => cloners.clone(),
             };
             entries.push((tool.tool(), Does::Mind(tool), holders));
@@ -491,10 +517,13 @@ mod tests {
     fn the_minds_own_tools_come_with_a_hand_that_can_clone_and_tell_and_wait_with_kin_too() {
         let plain = vec![capability("commands", &["bash"])];
         let hands = [(&name("a1"), plain.as_slice())];
-        assert_eq!(names(&Table::new(hands, false, &MindTool::ALL)), ["bash"]);
+        assert_eq!(
+            names(&Table::new(hands, false, &MindTool::ALL)),
+            ["bash", "background"]
+        );
         assert_eq!(
             names(&Table::new(hands, true, &MindTool::ALL)),
-            ["bash", "tell", "wait"]
+            ["bash", "tell", "wait", "background"]
         );
 
         let cloning = vec![
@@ -520,7 +549,8 @@ mod tests {
                 "clone_hand",
                 "release_hand",
                 "tell",
-                "wait"
+                "wait",
+                "background"
             ]
         );
         let (does, cloners) = table.find("fork").unwrap();

@@ -12,7 +12,9 @@ pub mod access;
 
 pub use access::{Access, NotRoot, Token, authorized, cross_site, local, mind_token};
 
-use mensor_mind::{Image, Item, MadeFrom, MindRecord, MindSettings, Outcome, State, Switch, Trim};
+use mensor_mind::{
+    Background, Image, Item, MadeFrom, MindRecord, MindSettings, Outcome, State, Switch, Trim,
+};
 use mensor_protocol::{CallId, Name};
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -148,6 +150,9 @@ pub struct MindStatus {
     pub waiting: Vec<Name>,
     /// The children a `wait` of its turn waits for.
     pub watching: Vec<Name>,
+    /// Its calls running in the background, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background: Vec<Background>,
     /// How many items its history holds.
     pub length: u64,
     /// The model it asks, and how hard, when a switch changed it from the
@@ -429,6 +434,7 @@ mod tests {
             hands: vec![Name::new("a1").unwrap()],
             waiting: vec![Name::new("b2").unwrap()],
             watching: vec![Name::new("m.d3342iuj").unwrap()],
+            background: Vec::new(),
             length: 3,
             switched: None,
         };
@@ -642,6 +648,7 @@ mod tests {
             hands: Vec::new(),
             waiting: Vec::new(),
             watching: Vec::new(),
+            background: Vec::new(),
             length: 44,
             switched: None,
         };

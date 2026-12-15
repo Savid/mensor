@@ -326,7 +326,8 @@ fn conversation(
 }
 
 /// What an item tells the model among the prompts, if anything: a prompt,
-/// marked with the mind that said it when one did; a pause; a hand joining
+/// marked with the mind that said it when one did; a pause; how a call in
+/// the background ended; a hand joining
 /// for the first time, or able to do something other than `told` records;
 /// and, once it `counted`, a hand let go.
 ///
@@ -348,6 +349,14 @@ fn among_prompts<'a>(
             ..
         } => format!("(From {from}:)\n\n{text}"),
         Item::Paused { reason } => format!("(The turn before this was stopped: {reason}.)"),
+        Item::Returned {
+            call,
+            hand,
+            outcome,
+        } => format!(
+            "(Call {call} on {hand}, run in the background, {}.)",
+            ended(outcome)
+        ),
         Item::Attached {
             hand, capabilities, ..
         } => match told.insert(hand, capabilities) {
@@ -363,6 +372,16 @@ fn among_prompts<'a>(
         _ => return None,
     };
     Some(Cow::Owned(note))
+}
+
+/// How a call ended, as a note says it.
+fn ended(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Output(output) | Outcome::Shown { output, .. } => format!("returned: {output}"),
+        Outcome::Error(error) => format!("failed: {error}"),
+        Outcome::NotRun(why) => format!("did not run: {why}"),
+        Outcome::Unknown(why) => format!("ended, and how is not known: {why}"),
+    }
 }
 
 /// A summary, with the hands and the kin of the mind that wrote it, as they
