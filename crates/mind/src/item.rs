@@ -148,10 +148,16 @@ pub enum Item {
         /// Why.
         reason: String,
     },
-    /// The model could not be asked, and the mind waits for a prompt.
+    /// The model could not be asked, and the mind waits for a prompt: one
+    /// the request that failed did not see, even one stored before this.
     Failed {
         /// What went wrong.
         error: String,
+        /// The `seen` of the request that failed, when it is known: a prompt
+        /// stored from there on was not in it, as one that came while a
+        /// summary was written, and the mind asks once more for it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seen: Option<u64>,
     },
     /// Older results were left out to keep requests short: from here on,
     /// each result of an outcome before `before` is shown to the model as

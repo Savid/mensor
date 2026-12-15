@@ -57,6 +57,11 @@ pub struct Object<S> {
     declared: Vec<CapabilityDecl>,
     storage: S,
     work: VecDeque<Work>,
+    /// The `seen` of the request the host took and has not answered for,
+    /// while the mind still wants its answer.
+    doing: Option<u64>,
+    /// Whether the mind gave up the request the host took last.
+    abandoned: bool,
 }
 
 impl<S: Storage> Object<S> {
@@ -119,6 +124,8 @@ impl<S: Storage> Object<S> {
             declared,
             storage,
             work: VecDeque::new(),
+            doing: None,
+            abandoned: false,
         };
         object.settle()?;
         Ok(object)
@@ -158,6 +165,11 @@ impl<S: Storage> Object<S> {
 
     /// Says something to the mind. `true` when the history already held this
     /// prompt under its key, so nothing was added.
+    ///
+    /// Mid-turn, a prompt gives up the request the model is answering: one
+    /// the host has not taken is dropped, and one it has is
+    /// [abandoned](Object::abandoned). Calls the host has not taken are
+    /// dropped and never run.
     pub fn prompt(&mut self, key: Option<String>, text: String) -> Result<bool, PromptError> {
         // The mind knows the keys of the items it holds. One from before
         // them is in the storage.
@@ -167,7 +179,50 @@ impl<S: Storage> Object<S> {
         };
         let prompted = self.mind.prompt(key, text, None, earlier.as_deref())?;
         self.perform(prompted.outputs)?;
+        if !prompted.existing {
+            self.withdraw()?;
+        }
         Ok(prompted.existing)
+    }
+
+    /// Drops the calls the host has not taken that a prompt mid-turn
+    /// overtook: they never start, and the mind is told so.
+    fn withdraw(&mut self) -> Result<(), StorageError> {
+        let queued: Vec<CallId> = self
+            .work
+            .iter()
+            .filter_map(|work| match work {
+                Work::Call(call) => Some(call.id),
+                Work::Ask(_) => None,
+            })
+            .collect();
+        for id in queued {
+            let Some(outputs) = self.mind.withdraw(&local(), id) else {
+                continue;
+            };
+            self.work
+                .retain(|work| !matches!(work, Work::Call(call) if call.id == id));
+            // The hand let go of the call as one that ended; the mind acks
+            // it, so the hand forgets it, and stores that it did not run.
+            self.hand.finished(id, Reply::Error("withdrawn".into()));
+            self.storage.keep(&self.hand)?;
+            self.perform(outputs)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the model's answer to the request that carried `seen` is
+    /// still wanted: the host took it, and the mind has neither had its
+    /// answer nor given it up. Nobody is told what a request that is not
+    /// writes.
+    pub fn wants(&self, seen: u64) -> bool {
+        self.doing == Some(seen)
+    }
+
+    /// Whether the request the host took answers nobody now: a prompt or
+    /// an interrupt gave it up. The host may stop asking it.
+    pub fn abandoned(&self) -> bool {
+        self.abandoned
     }
 
     /// Stops the turn, as [`Mind::interrupt`] does. Work the host has not
@@ -175,7 +230,6 @@ impl<S: Storage> Object<S> {
     /// afterwards changes nothing, so a host may stop waiting for it.
     pub fn interrupt(&mut self) -> Result<(), StorageError> {
         let outputs = self.mind.interrupt();
-        self.work.retain(|work| !matches!(work, Work::Ask(_)));
         self.perform(outputs)
     }
 
@@ -183,7 +237,13 @@ impl<S: Storage> Object<S> {
     /// ended. Work a host takes and never reports is settled when the object
     /// is next opened.
     pub fn take(&mut self) -> Option<Work> {
-        self.work.pop_front()
+        let work = self.work.pop_front();
+        self.doing = match &work {
+            Some(Work::Ask(request)) => Some(request.seen),
+            Some(Work::Call(_)) | None => None,
+        };
+        self.abandoned = false;
+        work
     }
 
     /// Reports the model's answer to the request that carried `seen`.
@@ -192,6 +252,7 @@ impl<S: Storage> Object<S> {
         seen: u64,
         answer: Result<ModelReply, ModelError>,
     ) -> Result<(), StorageError> {
+        self.doing.take_if(|doing| *doing == seen);
         let outputs = match answer {
             Ok(reply) => self.mind.replied(seen, reply),
             Err(error) => self.mind.failed(seen, &error),
@@ -234,6 +295,15 @@ impl<S: Storage> Object<S> {
                 Output::Ask(request) => {
                     self.store(&mut items)?;
                     self.work.push_back(Work::Ask(request));
+                }
+                // A request the host has not taken is dropped. One it is
+                // asking is [abandoned](Object::abandoned).
+                Output::Abandon { seen } => {
+                    self.work
+                        .retain(|work| !matches!(work, Work::Ask(request) if request.seen == seen));
+                    if self.doing.take_if(|doing| *doing == seen).is_some() {
+                        self.abandoned = true;
+                    }
                 }
                 // The hand cannot clone, so its mind forks nothing, lets no
                 // hand go, and has no parent or children to talk to.

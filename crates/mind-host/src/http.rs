@@ -333,7 +333,11 @@ async fn read(host: &Host, name: &Name, from: u64) -> Result<Vec<Item>, HostErro
 /// Between the items come `writing` events, which have no id: the text of
 /// the reply the model is writing, as a [`mensor_api::Writing`]. They are
 /// told in the order they happened, so the text of a reply always comes
-/// before the step that holds it.
+/// before the step that holds it. A follower that falls behind reads the
+/// history ahead of what was told, and skips the text of a request that
+/// was answered or given up once it has told an item that may have ended
+/// it: it never tells text after the items that ended its request. The
+/// step holds what the text said, and a request given up is in no step.
 async fn events(
     State(host): State<Host>,
     Reached(name): Reached,
@@ -364,7 +368,13 @@ async fn events(
                     continue;
                 }
                 match told.recv().await {
-                    Ok(Told::Wrote(writing)) => {
+                    // Text of a request given up, or of a reply now stored,
+                    // is told to nobody once this follower has told an item
+                    // that may have ended it: one that fell behind reads
+                    // those from the history ahead of what was told.
+                    Ok(Told::Wrote { seen, live, .. })
+                        if next > seen && !live.load(std::sync::atomic::Ordering::Acquire) => {}
+                    Ok(Told::Wrote { writing, .. }) => {
                         let event = Event::default().event(Writing::EVENT).data(&*writing);
                         return Some((Ok(event), (host, name, next, ready, told, grew)));
                     }
@@ -488,4 +498,140 @@ async fn close(mut socket: WebSocket, code: u16, reason: &'static str) {
         reason: reason.into(),
     };
     let _ = socket.send(Message::Close(Some(frame))).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use mensor_mind::{
+        Block, MemoryStore, MindRecord, ModelReply, ModelRequest, Origin, State as MindState, Stop,
+        Store, Usage,
+    };
+
+    use super::*;
+    use crate::{Config, Model, ModelFuture, Wrote};
+
+    /// A model that writes `STALEOLD` for its first request and never
+    /// answers it, then writes `NEWREPLY` for the next and answers with it.
+    #[derive(Debug, Default)]
+    struct Overtaken {
+        asked: Mutex<u32>,
+        wrote_first: AtomicBool,
+    }
+
+    impl Model for Overtaken {
+        fn call(&self, _: ModelRequest, mut wrote: Wrote) -> ModelFuture<'_> {
+            let first = {
+                let mut asked = self.asked.lock().unwrap();
+                *asked += 1;
+                *asked == 1
+            };
+            Box::pin(async move {
+                if first {
+                    wrote(0, "STALEOLD");
+                    self.wrote_first.store(true, Ordering::SeqCst);
+                    std::future::pending::<()>().await;
+                }
+                wrote(0, "NEWREPLY");
+                Ok(ModelReply {
+                    model: None,
+                    content: vec![Block::Text {
+                        text: "NEWREPLY".into(),
+                    }],
+                    stop: Stop::EndTurn,
+                    usage: Usage::default(),
+                })
+            })
+        }
+
+        fn name(&self) -> &'static str {
+            "overtaken"
+        }
+    }
+
+    #[tokio::test]
+    async fn a_follower_that_falls_behind_tells_no_text_after_the_items_that_ended_it() {
+        let name = Name::new("m").unwrap();
+        // A mind whose one hand was let go asks its model without it.
+        let store = Arc::new(MemoryStore::new());
+        let record = MindRecord {
+            name: name.clone(),
+            origin: Origin::Root,
+            settings: Arc::new(MindSettings::default()),
+        };
+        let items = [
+            Item::Attached {
+                hand: Name::new("vm").unwrap(),
+                boot: "b".into(),
+                capabilities: Vec::new(),
+            },
+            Item::Released {
+                hand: Name::new("vm").unwrap(),
+                reason: "gone".into(),
+            },
+        ];
+        store.create(&record, &items).unwrap();
+        let model = Arc::new(Overtaken::default());
+        let host = Host::open(
+            store,
+            Arc::clone(&model) as Arc<dyn Model>,
+            Config::default(),
+        )
+        .await
+        .unwrap();
+
+        // A follower that reads nothing of its events until the turn is
+        // over: everything told meanwhile waits for it.
+        let response = events(
+            State(host.clone()),
+            Reached(name.clone()),
+            Query(Cursor { after: 0 }),
+        )
+        .await
+        .unwrap();
+        host.prompt(&name, None, "first".into()).await.unwrap();
+        for _ in 0..400 {
+            if model.wrote_first.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(model.wrote_first.load(Ordering::SeqCst));
+        // A prompt mid-request gives it up, and the next is answered.
+        host.prompt(&name, None, "second".into()).await.unwrap();
+        let mut status = host.mind(&name).await.unwrap();
+        for _ in 0..400 {
+            if status.state == MindState::Idle {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            status = host.mind(&name).await.unwrap();
+        }
+        assert_eq!(status.state, MindState::Idle);
+
+        // It reads the history, the step included, and then whatever was
+        // told: none of it is text, given up or answered, after that step.
+        let last = status.length - 1;
+        let mut body = response.into_body().into_data_stream();
+        let mut stream = String::new();
+        while !stream.contains(&format!("id: {last}\n")) {
+            let chunk = tokio::time::timeout(Duration::from_secs(5), body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            stream.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+        while let Ok(Some(chunk)) =
+            tokio::time::timeout(Duration::from_millis(300), body.next()).await
+        {
+            stream.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
+        }
+        assert!(!stream.contains("STALEOLD"), "{stream}");
+        let after = &stream[stream.find(&format!("id: {last}\n")).unwrap()..];
+        assert!(!after.contains("event: writing"), "{stream}");
+    }
 }

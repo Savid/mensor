@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -102,7 +103,19 @@ pub(crate) enum Told {
     Grew,
     /// The model wrote this of a reply that is not stored yet: a
     /// [`Writing`], as JSON.
-    Wrote(Arc<str>),
+    Wrote {
+        writing: Arc<str>,
+        /// The `seen` of the request that wrote it: every item that ends
+        /// the request, its reply or the prompt that gave it up, is stored
+        /// at this index or after it.
+        seen: u64,
+        /// True while the request is the one the mind waits for. It is
+        /// cleared before the items that end the request are stored, so a
+        /// follower that finds it cleared, and has told an item from `seen`
+        /// on, may have told those items already, and tells nobody this
+        /// text.
+        live: Arc<AtomicBool>,
+    },
 }
 
 /// One connection to a hand: its id, and the way to write to it.
@@ -140,9 +153,8 @@ struct Task {
     myself: mpsc::WeakUnboundedSender<Command>,
     /// The connection of each hand that is connected.
     links: BTreeMap<Name, Link>,
-    /// The request the model is answering now: what it had seen, and the
-    /// way to give it up.
-    asking: Option<(u64, AbortHandle)>,
+    /// The request the model is answering now.
+    asking: Option<Asked>,
     told: broadcast::Sender<Told>,
     /// Whether the host has stopped.
     stopped: watch::Receiver<bool>,
@@ -204,12 +216,33 @@ pub(crate) fn spawn(record: &MindRecord, host: &Arc<Inner>) -> mpsc::UnboundedSe
     sender
 }
 
+/// A request the model is answering on a task of its own.
+struct Asked {
+    /// What it had seen.
+    seen: u64,
+    /// Stops the task.
+    abort: AbortHandle,
+    /// Whether the request is still the one the mind waits for: cleared
+    /// the moment it is given up, before the task stops at its next await,
+    /// or answered, before its reply is stored.
+    wanted: Arc<AtomicBool>,
+}
+
+impl Asked {
+    /// Gives the request up: nobody is told more of what it writes, and
+    /// the model is asked nothing more for it.
+    fn give_up(self) {
+        self.wanted.store(false, Ordering::Release);
+        self.abort.abort();
+    }
+}
+
 impl Task {
     async fn run(mut self) {
         let served = self.serve().await;
         // A model still answering answers nobody.
-        if let Some((_, asking)) = self.asking.take() {
-            asking.abort();
+        if let Some(asking) = self.asking.take() {
+            asking.give_up();
         }
         if let Err(error) = served {
             tracing::error!(mind = %self.name, %error, "the mind stopped: its history could not be read or stored");
@@ -315,7 +348,11 @@ impl Task {
             }
             Command::FromHand { .. } | Command::Detached { .. } => {}
             Command::Model { seen, result } => {
-                self.asking.take_if(|(asked, _)| *asked == seen);
+                // Shut before the reply is stored: a follower that has told
+                // the step tells none of the text that came before it.
+                if let Some(answered) = self.asking.take_if(|asked| asked.seen == seen) {
+                    answered.wanted.store(false, Ordering::Release);
+                }
                 let outputs = match result {
                     Ok(reply) => self.mind.replied(seen, reply),
                     Err(error) => {
@@ -420,14 +457,12 @@ impl Task {
     }
 
     /// Performs what stopping the mind's turn gave, saying `what` happened
-    /// if anything did. The model's request is given up, so its answer is
-    /// not paid for in full: one that lands anyway is one the mind drops.
+    /// if anything did. The model's request is given up with them
+    /// ([`Output::Abandon`]), so its answer is not paid for in full: one
+    /// that lands anyway is one the mind drops.
     async fn stop_turn(&mut self, outputs: Vec<Output>, what: &str) -> Result<(), StoreError> {
         if !outputs.is_empty() {
             tracing::info!(mind = %self.name, what, "the turn stopped");
-        }
-        if let Some((_, asking)) = self.asking.take() {
-            asking.abort();
         }
         self.perform(outputs).await
     }
@@ -520,6 +555,13 @@ impl Task {
                     self.store(&mut items).await?;
                     self.ask(request);
                 }
+                // Given up at once, before the items that come with it are
+                // stored: nothing the request writes is told after them.
+                Output::Abandon { seen } => {
+                    if let Some(asking) = self.asking.take_if(|asked| asked.seen == seen) {
+                        asking.give_up();
+                    }
+                }
                 Output::Tell { to, key, text } => {
                     self.store(&mut items).await?;
                     self.tell(to, key, text);
@@ -610,21 +652,39 @@ impl Task {
         let model = Arc::clone(&self.model);
         let myself = self.myself.clone();
         let (told, quiet) = (self.told.clone(), request.text_only);
+        let wanted = Arc::new(AtomicBool::new(true));
+        let live = Arc::clone(&wanted);
+        let seen = request.seen;
+        // A request given up tells nothing more. Text that races the giving
+        // up is told before the items that ended the request, or skipped by
+        // a follower that has told them.
         let wrote = move |at: u64, text: &str| {
-            if quiet || told.receiver_count() == 0 {
+            if quiet || told.receiver_count() == 0 || !live.load(Ordering::Acquire) {
                 return;
             }
             if let Ok(writing) = serde_json::to_string(&Writing { at, text }) {
-                let _ = told.send(Told::Wrote(writing.into()));
+                let _ = told.send(Told::Wrote {
+                    writing: writing.into(),
+                    seen,
+                    live: Arc::clone(&live),
+                });
             }
         };
-        let seen = request.seen;
         let asking = tokio::spawn(async move {
             let result = model.call(request, Box::new(wrote)).await;
             if let Some(commands) = myself.upgrade() {
                 let _ = commands.send(Command::Model { seen, result });
             }
         });
-        self.asking = Some((seen, asking.abort_handle()));
+        let asked = Asked {
+            seen,
+            abort: asking.abort_handle(),
+            wanted,
+        };
+        debug_assert!(
+            self.asking.is_none(),
+            "the mind abandons a request before it asks another"
+        );
+        self.asking = Some(asked);
     }
 }

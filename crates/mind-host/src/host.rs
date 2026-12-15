@@ -1153,6 +1153,163 @@ mod tests {
         assert!(matches!(again, Ok(Made::Existing)), "{again:?}");
     }
 
+    /// A model that never answers its first request, and answers each
+    /// later one at once. It counts the requests it gave up on.
+    #[derive(Debug, Default)]
+    struct Stalling {
+        seen: std::sync::Mutex<Vec<u64>>,
+        dropped: Arc<AtomicU64>,
+    }
+
+    /// Counts a request given up when the future that asks it is dropped.
+    struct Dropped(Arc<AtomicU64>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Model for Stalling {
+        fn call(
+            &self,
+            request: mensor_mind::ModelRequest,
+            _: crate::Wrote,
+        ) -> crate::ModelFuture<'_> {
+            let mut seen = self.seen.lock().unwrap();
+            seen.push(request.seen);
+            let first = seen.len() == 1;
+            let dropped = first.then(|| Dropped(Arc::clone(&self.dropped)));
+            Box::pin(async move {
+                if let Some(_dropped) = dropped {
+                    std::future::pending::<()>().await;
+                }
+                Ok(mensor_mind::ModelReply {
+                    model: None,
+                    content: vec![mensor_mind::Block::Text {
+                        text: "both".into(),
+                    }],
+                    stop: mensor_mind::Stop::EndTurn,
+                    usage: mensor_mind::Usage::default(),
+                })
+            })
+        }
+
+        fn name(&self) -> &'static str {
+            "stalling"
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prompt_mid_request_gives_up_that_request_and_asks_again() {
+        // A mind whose one hand was let go asks its model without it.
+        let store = Arc::new(mensor_mind::MemoryStore::new());
+        let record = MindRecord {
+            name: name("m"),
+            origin: Origin::Root,
+            settings: Arc::new(MindSettings::default()),
+        };
+        let items = [
+            Item::Attached {
+                hand: name("vm"),
+                boot: "b".into(),
+                capabilities: Vec::new(),
+            },
+            Item::Released {
+                hand: name("vm"),
+                reason: "gone".into(),
+            },
+        ];
+        store.create(&record, &items).unwrap();
+        let model = Arc::new(Stalling::default());
+        let host = Host::open(
+            store,
+            Arc::clone(&model) as Arc<dyn Model>,
+            Config::default(),
+        )
+        .await
+        .unwrap();
+
+        host.prompt(&name("m"), None, "first".into()).await.unwrap();
+        host.prompt(&name("m"), None, "second".into())
+            .await
+            .unwrap();
+        let mut status = host.mind(&name("m")).await.unwrap();
+        for _ in 0..200 {
+            if status.state == State::Idle {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            status = host.mind(&name("m")).await.unwrap();
+        }
+        assert_eq!(status.state, State::Idle);
+        let seen = model.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[1] > seen[0]);
+        assert_eq!(
+            model.dropped.load(Ordering::SeqCst),
+            1,
+            "the first request was given up"
+        );
+        // The prompts, and one step that saw both.
+        assert_eq!(status.length, 5);
+    }
+
+    #[tokio::test]
+    async fn a_request_given_up_with_nothing_to_ask_next_is_stopped() {
+        let store = Arc::new(mensor_mind::MemoryStore::new());
+        let model = Arc::new(Stalling::default());
+        let host = Host::open(
+            store,
+            Arc::clone(&model) as Arc<dyn Model>,
+            Config::default(),
+        )
+        .await
+        .unwrap();
+        let connection = host
+            .connect(mensor_protocol::Hello {
+                mind: name("m"),
+                hand: name("a1"),
+                boot: "b".into(),
+                last_id: 0,
+                running: Vec::new(),
+                held: Vec::new(),
+                capabilities: Vec::new(),
+            })
+            .await
+            .unwrap();
+        host.prompt(&name("m"), None, "first".into()).await.unwrap();
+        for _ in 0..200 {
+            if !model.seen.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(model.seen.lock().unwrap().len(), 1);
+
+        // The only hand goes while the model answers, and a prompt comes:
+        // the mind gives the request up and can ask nothing until a hand is
+        // back, so no newer request replaces it.
+        drop(connection);
+        host.prompt(&name("m"), None, "second".into())
+            .await
+            .unwrap();
+        for _ in 0..200 {
+            if model.dropped.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            model.dropped.load(Ordering::SeqCst),
+            1,
+            "the request given up is stopped"
+        );
+        let status = host.mind(&name("m")).await.unwrap();
+        assert_eq!(status.state, State::Waiting);
+        assert_eq!(model.seen.lock().unwrap().len(), 1);
+    }
+
     #[test]
     fn a_config_never_shows_its_token() {
         let config = Config {

@@ -706,6 +706,7 @@ mod tests {
             prompt("one"),
             Item::Failed {
                 error: "model down".into(),
+                seen: None,
             },
             prompt("two"),
         ];

@@ -6,6 +6,27 @@ forks, and the `Store` trait (`src/store.rs`).
 - `src/tools.rs` is what the model is shown and what each tool does. A tool
   use for a hand that is away waits unissued. The mind's own tools run after
   their step's hand tools, one at a time, and a fork runs alone among them.
+- A prompt from outside mid-turn makes way at once (`Mind::steer`): it
+  gives up a request for a step, ends a `wait` in progress with what it has
+  heard, and every tool use of the step that has not started does not run,
+  the mind's own tools and uses waiting for a hand that is away included.
+  What has started runs on: calls on hands, and a `tell` on its way. A
+  summary is never given up, and nothing started is cancelled: only an
+  interrupt does that. A message from the parent or a child (`from`) steers
+  nothing: it joins the next request, so a chatty child cannot starve its
+  parent's model.
+- A `failed` item records the request's `seen`: a prompt stored from there
+  on, as one that waited for a summary, is still owed an answer, and the
+  mind asks once more for it.
+- Every request given up without a reply (a prompt, an interrupt, `end`)
+  is an `Output::Abandon`: a host stops asking it and tells nobody what it
+  writes. A host acts on that output alone: never infer it from the next
+  `Output::Ask` (none may come, as when the last hand has gone), from an
+  interrupt, or by asking the mind.
+- A call made before a prompt from outside mid-turn (`Mind::overtaken`)
+  that is known not to have started does not run: a hand that says hello
+  having never read it, or a host that queued it and `withdraw`s it. A call
+  a hand read runs on.
 - A tool use is routed by what the mind's hands could do when its step was
   stored (`Mind::table_at`, from the `attached` items before it), never by
   what they can do now, so a reload or a hand that comes back changed routes

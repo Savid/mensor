@@ -14,7 +14,15 @@ client.
 - A hand reaches a host through `Host::connect`, which returns a
   `Connection`.
 - What a mind tells its followers goes down one ordered channel each, so a
-  reply's text always comes before the step that holds it.
+  reply's text always comes before the step that holds it. Each `writing`
+  event carries its request's `seen` and a flag, `wanted` (`src/task.rs`),
+  cleared on `Output::Abandon` and when the reply comes, always before
+  whatever ends the request is stored. `events` (`src/http.rs`) sends no
+  text whose flag is cleared once it has sent an item from `seen` on. That
+  check is what keeps given-up text from following the items that ended
+  its request, for a follower that keeps up and one that fell behind: text
+  that races the flag is told before those items or skipped. The flag
+  alone would drop the last of a reply's text, told just before it came.
 - A mind is in memory only while it is awake. The way to reach its task is
   cloned only under the lock on the host's map of minds, and dropped once
   used, except by a hand's `Connection`, which holds it until the hand
