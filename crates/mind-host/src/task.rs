@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use mensor_api::Writing;
@@ -108,12 +109,12 @@ pub(crate) enum Told {
         /// the request, its reply or the prompt that gave it up, is stored
         /// at this index or after it.
         seen: u64,
-        /// Open while the request is the one the mind waits for. It is
-        /// shut before the items that end the request are stored, so a
-        /// follower that finds it shut, and has told an item from `seen`
+        /// True while the request is the one the mind waits for. It is
+        /// cleared before the items that end the request are stored, so a
+        /// follower that finds it cleared, and has told an item from `seen`
         /// on, may have told those items already, and tells nobody this
         /// text.
-        live: Arc<Gate>,
+        live: Arc<AtomicBool>,
     },
 }
 
@@ -221,55 +222,18 @@ struct Asked {
     seen: u64,
     /// Stops the task.
     abort: AbortHandle,
-    /// Whether what the model writes is still told: shut the moment the
-    /// request is given up, before the task stops at its next await, or
-    /// answered, before its reply is stored.
-    wanted: Arc<Gate>,
+    /// Whether the request is still the one the mind waits for: cleared
+    /// the moment it is given up, before the task stops at its next await,
+    /// or answered, before its reply is stored.
+    wanted: Arc<AtomicBool>,
 }
 
 impl Asked {
     /// Gives the request up: nobody is told more of what it writes, and
     /// the model is asked nothing more for it.
     fn give_up(self) {
-        self.wanted.shut();
+        self.wanted.store(false, Ordering::Release);
         self.abort.abort();
-    }
-}
-
-/// Lets through what a request writes until it is given up. Shutting it
-/// waits for anything going through, so nothing goes through after it is
-/// shut: the model may write on another thread while the mind gives the
-/// request up, and what it wrote must not reach anyone after the reply that
-/// replaced it.
-pub(crate) struct Gate(Mutex<bool>);
-
-impl std::fmt::Debug for Gate {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Gate").field(&self.is_open()).finish()
-    }
-}
-
-impl Gate {
-    fn open() -> Self {
-        Self(Mutex::new(true))
-    }
-
-    /// Runs `pass`, if the gate is open, before it can be shut.
-    fn pass(&self, pass: impl FnOnce()) {
-        let open = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if *open {
-            pass();
-        }
-    }
-
-    /// Shuts the gate, once anything going through has gone through.
-    fn shut(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = false;
-    }
-
-    /// Whether the gate is still open.
-    pub(crate) fn is_open(&self) -> bool {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -387,7 +351,7 @@ impl Task {
                 // Shut before the reply is stored: a follower that has told
                 // the step tells none of the text that came before it.
                 if let Some(answered) = self.asking.take_if(|asked| asked.seen == seen) {
-                    answered.wanted.shut();
+                    answered.wanted.store(false, Ordering::Release);
                 }
                 let outputs = match result {
                     Ok(reply) => self.mind.replied(seen, reply),
@@ -493,14 +457,12 @@ impl Task {
     }
 
     /// Performs what stopping the mind's turn gave, saying `what` happened
-    /// if anything did. The model's request is given up, so its answer is
-    /// not paid for in full: one that lands anyway is one the mind drops.
+    /// if anything did. The model's request is given up with them
+    /// ([`Output::Abandon`]), so its answer is not paid for in full: one
+    /// that lands anyway is one the mind drops.
     async fn stop_turn(&mut self, outputs: Vec<Output>, what: &str) -> Result<(), StoreError> {
         if !outputs.is_empty() {
             tracing::info!(mind = %self.name, what, "the turn stopped");
-        }
-        if let Some(asking) = self.asking.take() {
-            asking.give_up();
         }
         self.perform(outputs).await
     }
@@ -690,25 +652,23 @@ impl Task {
         let model = Arc::clone(&self.model);
         let myself = self.myself.clone();
         let (told, quiet) = (self.told.clone(), request.text_only);
-        let wanted = Arc::new(Gate::open());
-        let gate = Arc::clone(&wanted);
+        let wanted = Arc::new(AtomicBool::new(true));
+        let live = Arc::clone(&wanted);
         let seen = request.seen;
+        // A request given up tells nothing more. Text that races the giving
+        // up is told before the items that ended the request, or skipped by
+        // a follower that has told them.
         let wrote = move |at: u64, text: &str| {
-            if quiet || told.receiver_count() == 0 {
+            if quiet || told.receiver_count() == 0 || !live.load(Ordering::Acquire) {
                 return;
             }
-            // Checked and told together: once the request is given up,
-            // nothing it wrote is told, however long telling takes.
-            gate.pass(|| {
-                if let Ok(writing) = serde_json::to_string(&Writing { at, text }) {
-                    let live = Arc::clone(&gate);
-                    let _ = told.send(Told::Wrote {
-                        writing: writing.into(),
-                        seen,
-                        live,
-                    });
-                }
-            });
+            if let Ok(writing) = serde_json::to_string(&Writing { at, text }) {
+                let _ = told.send(Told::Wrote {
+                    writing: writing.into(),
+                    seen,
+                    live: Arc::clone(&live),
+                });
+            }
         };
         let asking = tokio::spawn(async move {
             let result = model.call(request, Box::new(wrote)).await;
@@ -721,62 +681,10 @@ impl Task {
             abort: asking.abort_handle(),
             wanted,
         };
-        // The mind abandons a request before it asks another, so none is
-        // left here; one that is answers nobody.
-        if let Some(superseded) = self.asking.replace(asked) {
-            superseded.give_up();
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    use super::*;
-
-    /// What a request writes while it is given up goes out before the
-    /// giving up ends, or not at all: never after it.
-    #[test]
-    fn nothing_passes_a_gate_after_it_is_shut() {
-        let gate = Arc::new(Gate::open());
-        let (log, events) = mpsc::channel();
-        let (inside, entered) = mpsc::channel();
-        let (shut_tx, shut) = mpsc::channel();
-
-        let writer = {
-            let (gate, log) = (Arc::clone(&gate), log.clone());
-            std::thread::spawn(move || {
-                gate.pass(|| {
-                    inside.send(()).unwrap();
-                    // Taking long to tell: the request is given up
-                    // meanwhile. A gate that let this through unguarded
-                    // would see the shutting end first.
-                    let _ = shut.recv_timeout(Duration::from_millis(300));
-                    log.send("told").unwrap();
-                });
-            })
-        };
-        entered.recv().unwrap();
-        let shutter = {
-            let gate = Arc::clone(&gate);
-            std::thread::spawn(move || {
-                gate.shut();
-                log.send("shut").unwrap();
-                let _ = shut_tx.send(());
-            })
-        };
-        writer.join().unwrap();
-        shutter.join().unwrap();
-        let order: Vec<&str> = events.try_iter().collect();
-        assert_eq!(order, ["told", "shut"]);
-
-        let (late, heard) = mpsc::channel();
-        gate.pass(|| late.send(()).unwrap());
-        assert!(
-            heard.try_recv().is_err(),
-            "a shut gate lets nothing through"
+        debug_assert!(
+            self.asking.is_none(),
+            "the mind abandons a request before it asks another"
         );
+        self.asking = Some(asked);
     }
 }

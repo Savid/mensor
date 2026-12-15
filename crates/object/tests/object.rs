@@ -565,6 +565,8 @@ fn an_interrupt_ends_the_turn_whatever_the_host_was_doing() {
     host.object.borrow_mut().interrupt().unwrap();
     assert_eq!(host.state(), State::Idle);
     assert_eq!(kinds(&host.items()), ["attached", "prompt", "paused"]);
+    assert!(host.object.borrow().abandoned());
+    assert!(!host.object.borrow().wants(request.seen));
     // The answer comes anyway, and changes nothing.
     let late = ModelReply {
         model: None,

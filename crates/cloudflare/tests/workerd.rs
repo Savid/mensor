@@ -39,6 +39,21 @@ enum Scripted {
     After(Value, Arc<AtomicBool>),
 }
 
+/// A message of the Messages API with `content`, that says it read `input`
+/// tokens.
+fn answer(content: Value, input: u64) -> Value {
+    let uses_tools = content
+        .as_array()
+        .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"));
+    let stop = if uses_tools { "tool_use" } else { "end_turn" };
+    let mut answer = json!({
+        "stop_reason": stop,
+        "usage": {"input_tokens": input, "output_tokens": 1},
+    });
+    answer["content"] = content;
+    answer
+}
+
 /// A stand-in for Claude's Messages API, and a slow page for `fetch`.
 #[derive(Clone, Default)]
 struct Model {
@@ -66,16 +81,7 @@ impl Model {
 
     /// Adds an answer that says it read `input` tokens.
     fn then_costing(&self, content: Value, input: u64) -> &Self {
-        let uses_tools = content
-            .as_array()
-            .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"));
-        let stop = if uses_tools { "tool_use" } else { "end_turn" };
-        let mut answer = json!({
-            "stop_reason": stop,
-            "usage": {"input_tokens": input, "output_tokens": 1},
-        });
-        answer["content"] = content;
-        self.push(Scripted::Answer(answer))
+        self.push(Scripted::Answer(answer(content, input)))
     }
 
     fn then_hold(&self) -> &Self {
@@ -85,11 +91,7 @@ impl Model {
     /// Adds an answer held back until the flag it returns is set.
     fn then_after(&self, content: Value) -> Arc<AtomicBool> {
         let released = Arc::new(AtomicBool::new(false));
-        self.then(content);
-        let Some(Scripted::Answer(answer)) = lock(&self.script).pop_back() else {
-            unreachable!("an answer was just added");
-        };
-        self.push(Scripted::After(answer, Arc::clone(&released)));
+        self.push(Scripted::After(answer(content, 1), Arc::clone(&released)));
         released
     }
 

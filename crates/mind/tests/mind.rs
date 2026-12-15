@@ -642,15 +642,13 @@ fn a_request_given_up_is_abandoned_for_its_host() {
     host.attach(&hello("boot-1"));
     host.prompt("first");
     let first = host.asked[0].seen;
-    assert!(host.mind.asks(first));
     host.prompt("second");
     let second = host.asked[1].seen;
     assert_eq!(host.abandoned, vec![first]);
-    assert!(!host.mind.asks(first) && host.mind.asks(second));
+    assert!(second > first);
 
     host.interrupt();
     assert_eq!(host.abandoned, vec![first, second]);
-    assert!(!host.mind.asks(second));
 
     // A request answered is not abandoned.
     host.prompt("third");
@@ -910,7 +908,8 @@ fn a_model_that_fails_stops_the_turn_until_the_next_prompt() {
     assert_eq!(
         host.stored.last(),
         Some(&Item::Failed {
-            error: "the model is down".into()
+            error: "the model is down".into(),
+            seen: Some(seen),
         })
     );
     assert_eq!(host.mind.state(), State::Idle);
@@ -1440,7 +1439,8 @@ fn a_request_with_images_that_is_refused_is_asked_again_once_without_them() {
     assert_eq!(
         host.stored.last(),
         Some(&Item::Failed {
-            error: "400: could not read [base64 elided]".into()
+            error: "400: could not read [base64 elided]".into(),
+            seen: Some(seen),
         })
     );
     assert_eq!(host.asked.len(), asked + 1);
@@ -3637,37 +3637,47 @@ fn an_interrupt_ends_a_wait_and_lets_a_message_on_its_way_arrive() {
 }
 
 #[test]
-fn a_prompt_during_a_wait_lets_it_end_and_runs_nothing_after_it() {
+fn a_prompt_during_a_wait_ends_it_at_once_and_runs_nothing_after_it() {
     let (mut host, children) = forked();
     host.reply(vec![
         own("tu_2", "wait", json!({})),
         own("tu_3", "clone_hand", json!({"hand": "a1"})),
     ]);
     assert_eq!(host.watched, std::slice::from_ref(&children));
+    host.rested(&children[0], Report::Said("done".into()));
     let asked = host.asked();
 
-    host.prompt("Do not make any more clones.");
-    assert_eq!(host.asked(), asked, "the wait runs on");
-    assert_eq!(host.mind.watching(), children, "and is not ended");
+    host.prompt("Stop waiting. Do not make any more clones.");
+    // A wait has nothing to undo: it ends with what it heard, the rest
+    // working, and the model is asked at once.
+    assert_eq!(host.unwatched.len(), 1, "the host is told the wait ended");
+    let Outcome::Output(reports) = outcome(&host.stored, "tu_2") else {
+        panic!("the wait ends with what it heard");
+    };
+    assert_eq!(reports[children[0].as_str()], json!({"said": "done"}));
+    assert_eq!(reports[children[1].as_str()], json!("working"));
     assert!(
         matches!(outcome(&host.stored, "tu_3"), Outcome::NotRun(why) if why.contains("newer prompt"))
     );
-
-    host.rested(&children[0], Report::Said("done".into()));
-    host.rested(&children[1], Report::Said("done".into()));
-    assert!(matches!(outcome(&host.stored, "tu_2"), Outcome::Output(_)));
     assert!(
         !host
             .sent()
             .iter()
             .any(|message| matches!(message, FromMind::Call(_))),
-        "no clone is made, nothing runs"
+        "no clone is made"
     );
     assert_eq!(host.asked(), asked + 1);
     assert_eq!(
         host.last_message().content.last(),
-        Some(&Content::Text("Do not make any more clones.".into()))
+        Some(&Content::Text(
+            "Stop waiting. Do not make any more clones.".into()
+        ))
     );
+
+    // The child that comes to rest later changes nothing.
+    let stored = host.stored.len();
+    host.rested(&children[1], Report::Said("done".into()));
+    assert_eq!(host.stored.len(), stored);
 }
 
 #[test]
@@ -4726,4 +4736,130 @@ fn a_mind_with_no_fork_limit_gives_its_children_none() {
         host.stored.last(),
         Some(Item::Forked { left: None, .. })
     ));
+}
+
+#[test]
+fn a_prompt_that_waited_for_a_summary_is_answered_though_the_summary_fails() {
+    let mut host = compacting();
+    host.prompt("list the files");
+    host.reply_costing(vec![bash("tu_1", "ls")], costing(90, 20));
+    host.result(1, json!("a.txt"));
+    let summary = host.asked.last().unwrap().clone();
+    assert!(summary.text_only);
+    host.prompt("and count them");
+    assert!(host.abandoned.is_empty(), "a summary is not given up");
+
+    let outputs = host
+        .mind
+        .failed(summary.seen, &ModelError::new("overloaded"));
+    host.perform(outputs);
+    assert_eq!(
+        host.mind.state(),
+        State::Thinking,
+        "the prompt the summary did not see is owed an answer"
+    );
+    let again = host.asked.last().unwrap().clone();
+    assert!(again.seen > summary.seen);
+
+    // Asked once more: if that fails too, the mind stops.
+    let outputs = host.mind.failed(again.seen, &ModelError::new("overloaded"));
+    host.perform(outputs);
+    assert_eq!(host.mind.state(), State::Idle);
+}
+
+#[test]
+fn a_prompt_that_waited_for_a_summary_is_answered_though_the_summary_is_empty() {
+    let mut host = compacting();
+    host.prompt("list the files");
+    host.reply_costing(vec![bash("tu_1", "ls")], costing(90, 20));
+    host.result(1, json!("a.txt"));
+    assert!(host.asked.last().unwrap().text_only);
+    host.prompt("and count them");
+    host.reply_costing(vec![text("   ")], costing(120, 10));
+    assert!(matches!(host.stored.last(), Some(Item::Failed { .. })));
+    assert_eq!(host.mind.state(), State::Thinking);
+}
+
+#[test]
+fn a_message_from_a_child_mid_turn_drops_nothing_the_parent_planned() {
+    let (mut host, children) = forked();
+    host.reply(vec![
+        on("tu_2", "b2", "make"),
+        own(
+            "tu_3",
+            "tell",
+            json!({"mind": children[0], "text": "the build is ready"}),
+        ),
+    ]);
+    let prompted = host
+        .mind
+        .prompt(
+            Some("child-status-1".into()),
+            "halfway there".into(),
+            Some(children[0].clone()),
+            None,
+        )
+        .unwrap();
+    host.perform(prompted.outputs);
+    let call = host
+        .sent()
+        .into_iter()
+        .find_map(|message| match message {
+            FromMind::Call(call) => Some(call.id),
+            _ => None,
+        })
+        .expect("the build is sent");
+    assert!(
+        !host
+            .stored
+            .iter()
+            .any(|item| matches!(item, Item::Outcome { tool_use, .. } if tool_use == "tu_3")),
+        "the tell waits its turn"
+    );
+    host.result_from("b2", call, Reply::Output(json!("built")));
+    let (to, _, text) = host
+        .told
+        .last()
+        .expect("the tell goes once the build is done");
+    assert_eq!((to, text.as_str()), (&children[0], "the build is ready"));
+}
+
+#[test]
+fn messages_from_a_child_mid_request_give_up_nothing() {
+    let (mut host, children) = forked();
+    let asked = host.asked();
+    for n in 0..5 {
+        let prompted = host
+            .mind
+            .prompt(
+                Some(format!("child-status-{n}")),
+                format!("progress {n}"),
+                Some(children[0].clone()),
+                None,
+            )
+            .unwrap();
+        host.perform(prompted.outputs);
+    }
+    assert!(host.abandoned.is_empty());
+    assert_eq!(host.asked(), asked, "they join the next request");
+}
+
+#[test]
+fn a_failure_stored_before_it_said_what_it_saw_still_loads() {
+    let item: Item = serde_json::from_value(json!({"type": "failed", "error": "down"})).unwrap();
+    assert_eq!(
+        item,
+        Item::Failed {
+            error: "down".into(),
+            seen: None,
+        }
+    );
+    let failed = Item::Failed {
+        error: "down".into(),
+        seen: Some(4),
+    };
+    assert_eq!(
+        serde_json::to_value(&failed).unwrap(),
+        json!({"type": "failed", "error": "down", "seen": 4})
+    );
 }

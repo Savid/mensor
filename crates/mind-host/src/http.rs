@@ -372,7 +372,8 @@ async fn events(
                     // is told to nobody once this follower has told an item
                     // that may have ended it: one that fell behind reads
                     // those from the history ahead of what was told.
-                    Ok(Told::Wrote { seen, live, .. }) if next > seen && !live.is_open() => {}
+                    Ok(Told::Wrote { seen, live, .. })
+                        if next > seen && !live.load(std::sync::atomic::Ordering::Acquire) => {}
                     Ok(Told::Wrote { writing, .. }) => {
                         let event = Event::default().event(Writing::EVENT).data(&*writing);
                         return Some((Ok(event), (host, name, next, ready, told, grew)));

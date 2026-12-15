@@ -429,7 +429,7 @@ impl Mind {
                 self.wrote(seen, at, text);
             }
         });
-        let (stopper, mut interrupts) = unbounded();
+        let (stopper, mut stop_signals) = unbounded();
         self.stopper.replace(Some(stopper));
         let began = Date::now().as_millis();
         let mut steps = 0;
@@ -438,11 +438,11 @@ impl Mind {
             if steps == STEPS_PER_WAKE || spent > WAKE {
                 break Ok(object.borrow().has_work());
             }
-            // An interrupt that came between two pieces of work has nothing
-            // of this wake's to stop.
-            while interrupts.try_recv().is_ok() {}
+            // A stop that came between two pieces of work has nothing of
+            // this wake's to stop.
+            while stop_signals.try_recv().is_ok() {}
             let stepping = std::pin::pin!(step(&object, &self.capabilities, &model));
-            let stepped = match select(stepping, interrupts.next()).await {
+            let stepped = match select(stepping, stop_signals.next()).await {
                 Either::Left((stepped, _)) => stepped,
                 // The turn was interrupted, or a prompt gave up the request:
                 // the object has answered for this work itself, so the wake

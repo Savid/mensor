@@ -57,8 +57,11 @@ pub struct Object<S> {
     declared: Vec<CapabilityDecl>,
     storage: S,
     work: VecDeque<Work>,
-    /// The `seen` of the request the host took and has not answered for.
+    /// The `seen` of the request the host took and has not answered for,
+    /// while the mind still wants its answer.
     doing: Option<u64>,
+    /// Whether the mind gave up the request the host took last.
+    abandoned: bool,
 }
 
 impl<S: Storage> Object<S> {
@@ -122,6 +125,7 @@ impl<S: Storage> Object<S> {
             storage,
             work: VecDeque::new(),
             doing: None,
+            abandoned: false,
         };
         object.settle()?;
         Ok(object)
@@ -208,15 +212,17 @@ impl<S: Storage> Object<S> {
     }
 
     /// Whether the model's answer to the request that carried `seen` is
-    /// still wanted. Nobody is told what a request that is not writes.
+    /// still wanted: the host took it, and the mind has neither had its
+    /// answer nor given it up. Nobody is told what a request that is not
+    /// writes.
     pub fn wants(&self, seen: u64) -> bool {
-        self.mind.asks(seen)
+        self.doing == Some(seen)
     }
 
     /// Whether the request the host took answers nobody now: a prompt or
     /// an interrupt gave it up. The host may stop asking it.
     pub fn abandoned(&self) -> bool {
-        self.doing.is_some_and(|seen| !self.mind.asks(seen))
+        self.abandoned
     }
 
     /// Stops the turn, as [`Mind::interrupt`] does. Work the host has not
@@ -224,7 +230,6 @@ impl<S: Storage> Object<S> {
     /// afterwards changes nothing, so a host may stop waiting for it.
     pub fn interrupt(&mut self) -> Result<(), StorageError> {
         let outputs = self.mind.interrupt();
-        self.work.retain(|work| !matches!(work, Work::Ask(_)));
         self.perform(outputs)
     }
 
@@ -237,6 +242,7 @@ impl<S: Storage> Object<S> {
             Some(Work::Ask(request)) => Some(request.seen),
             Some(Work::Call(_)) | None => None,
         };
+        self.abandoned = false;
         work
     }
 
@@ -295,6 +301,9 @@ impl<S: Storage> Object<S> {
                 Output::Abandon { seen } => {
                     self.work
                         .retain(|work| !matches!(work, Work::Ask(request) if request.seen == seen));
+                    if self.doing.take_if(|doing| *doing == seen).is_some() {
+                        self.abandoned = true;
+                    }
                 }
                 // The hand cannot clone, so its mind forks nothing, lets no
                 // hand go, and has no parent or children to talk to.
