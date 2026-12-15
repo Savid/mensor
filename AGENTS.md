@@ -21,6 +21,7 @@ make build    # target/release/mensor, mensor-mind and mensor-hand
 make image    # the image, from the root Dockerfile, for this machine's arch (needs Docker)
 make test-cloudflare    # builds the worker and runs it on workerd under wrangler (needs Node)
 make test-postgres      # the Postgres store, and the end-to-end tests over it, in Docker (needs Docker)
+make test-tty           # the hand against a real tty-harness (needs TTY_HARNESS_BIN)
 ```
 
 `make test-cloudflare` is not part of `make check`: run it after changing
@@ -102,12 +103,15 @@ While iterating, test the crate you touched: `cargo test -p mensor-mind`.
 - Decide in a pure crate and test it there; an end-to-end test proves only
   the wiring between the pure crate, the host and the hand.
 - Where an invariant holds for any input or any order of inputs, state it
-  as a property with `proptest`, run from `crate::tests::config()` or its
-  like: a fixed seed, at most 256 cases, nothing persisted. The mind's is
-  `whatever_a_host_does_in_whatever_order_the_mind_keeps_its_word`; extend
-  it before adding one more test of an order of events.
-- A test that needs what CI lacks is `#[ignore = "why"]`, never one that
-  returns early and passes.
+  as a property with `proptest`: 256 cases from `PROPERTY_SEED`, the same
+  each run, nothing persisted, unless `PROPTEST_CASES` or
+  `PROPTEST_RNG_SEED` say otherwise for a soak. The mind's is the stateful
+  `whatever_a_host_does_in_whatever_order_the_mind_keeps_its_word`: extend
+  it when a claim holds for every order. A behaviour of one order stays an
+  example test, and so does a failure a property finds, named for what it
+  shows.
+- A test that needs what CI lacks is `#[ignore = "why"]`, and one that
+  needs what CI has asserts it: never one that returns early and passes.
 - `make check` runs every test in seconds: keep it so.
 
 ## Docs

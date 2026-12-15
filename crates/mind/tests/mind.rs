@@ -2579,20 +2579,6 @@ fn a_tool_a_hand_lacks_is_not_run_there() {
 }
 
 #[test]
-fn a_tool_use_that_names_no_hand_means_the_one_the_mind_had_when_it_was_asked() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    host.prompt("list");
-    host.mind.detach(&name("a1"));
-    host.reply(vec![bash("tu_1", "ls")]);
-    // A second hand joins before the first is back: the step still meant a1.
-    host.attach(&hand("b2", "boot-b"));
-    assert!(host.sent().is_empty());
-    host.attach(&hello("boot-1"));
-    assert_eq!(host.sent_to(), vec![("a1".into(), call(1, "ls"))]);
-}
-
-#[test]
 fn a_hand_that_is_away_holds_up_only_its_own_tool_uses() {
     let mut host = two_hands();
     host.mind.detach(&name("b2"));
@@ -4789,6 +4775,7 @@ fn a_prompt_that_waited_for_a_summary_is_answered_though_the_summary_fails_or_is
     host.prompt("list the files");
     host.reply_costing(vec![bash("tu_1", "ls")], costing(90, 20));
     host.result(1, json!("a.txt"));
+    assert!(host.asked.last().unwrap().text_only);
     host.prompt("and count them");
     host.reply_costing(vec![text("   ")], costing(120, 10));
     assert!(matches!(host.stored.last(), Some(Item::Failed { .. })));

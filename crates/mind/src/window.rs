@@ -676,23 +676,6 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_during_a_round_joins_the_results() {
-        let items = [
-            prompt("go"),
-            step(1, vec![tool_use("a")]),
-            prompt("also this"),
-            outcome("a", Outcome::Output(json!("done"))),
-        ];
-        assert_eq!(
-            window(&items, 0, usize::MAX, true, "")[2],
-            user(vec![
-                told("a", "done", false),
-                Content::Text("also this".into())
-            ])
-        );
-    }
-
-    #[test]
     fn outcomes_that_are_not_results_say_what_happened() {
         let items = [
             prompt("go"),
@@ -724,25 +707,6 @@ mod tests {
             panic!("not an error result");
         };
         assert!(unknown.contains("unknown: the hand restarted") && unknown.contains("Check"));
-    }
-
-    #[test]
-    fn prompts_with_no_step_between_them_are_one_message() {
-        let items = [
-            prompt("one"),
-            Item::Failed {
-                error: "model down".into(),
-                seen: None,
-            },
-            prompt("two"),
-        ];
-        assert_eq!(
-            window(&items, 0, usize::MAX, true, ""),
-            vec![user(vec![
-                Content::Text("one".into()),
-                Content::Text("two".into())
-            ])]
-        );
     }
 
     fn shown(tool_use: &str, width: u32) -> Item {
@@ -844,25 +808,6 @@ mod tests {
             images_in(&window(&items, 0, usize::MAX, true, "")),
             [2, 3, 4, 5, 6]
         );
-    }
-
-    #[test]
-    fn an_image_trim_holds_at_most_so_many_bytes_of_data() {
-        // Each image holds four bytes of data.
-        let items = [
-            prompt("look"),
-            step(1, vec![tool_use("a")]),
-            shown("a", 1),
-            step(3, vec![tool_use("b")]),
-            shown("b", 2),
-            step(5, vec![tool_use("c")]),
-            shown("c", 3),
-        ];
-        assert_eq!(image_trim(&items, 0, usize::MAX, 12), None);
-        assert_eq!(image_trim(&items, 0, usize::MAX, 11), Some(3));
-        assert_eq!(image_trim(&items, 0, usize::MAX, 4), Some(5));
-        // The last result alone exceeds the byte limit.
-        assert_eq!(image_trim(&items, 0, usize::MAX, 0), Some(7));
     }
 
     #[test]

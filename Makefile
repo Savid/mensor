@@ -53,3 +53,9 @@ build-cloudflare: ## The Cloudflare worker, at crates/cloudflare/build (needs wo
 .PHONY: test-cloudflare
 test-cloudflare: build-cloudflare ## The worker on workerd, run by wrangler (needs Node)
 	cargo test --locked -p mensor-cloudflare --test workerd -- --ignored
+
+.PHONY: test-tty
+test-tty: ## The hand against a real tty-harness (needs TTY_HARNESS_BIN)
+	@[ -n "$$TTY_HARNESS_BIN" ] || { echo "set TTY_HARNESS_BIN to a tty-harness" >&2; exit 1; }
+	cargo test --locked -p mensor-hand-host --lib -- --ignored --exact capabilities::harness::tests::a_real_tty_harness_runs_in_the_workspace_and_stops_serving
+	cargo test --locked -p mensor --test e2e -- --ignored --exact a_hand_that_never_drives_an_existing_session_leaves_it_be a_hand_that_drove_a_session_ends_it
