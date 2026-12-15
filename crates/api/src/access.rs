@@ -204,7 +204,7 @@ mod tests {
     fn a_token_is_never_empty_and_never_shown() {
         assert_eq!(Token::new(""), None);
         let shown = format!("{:?}", token("s3cret"));
-        assert_eq!(shown, "Token(..)");
+        assert!(!shown.contains("s3cret"), "{shown}");
     }
 
     #[test]

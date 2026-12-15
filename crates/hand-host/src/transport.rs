@@ -237,15 +237,13 @@ impl Link for Socket {
     }
 }
 
+// tungstenite logs each handshake through `log`, `Authorization` included:
+// a build in which that could reach a logger does not compile.
+const _: () = assert!(matches!(log::STATIC_MAX_LEVEL, log::LevelFilter::Off));
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn nothing_is_logged_through_the_log_crate() {
-        // tungstenite logs each handshake there, `Authorization` included.
-        assert_eq!(log::STATIC_MAX_LEVEL, log::LevelFilter::Off);
-    }
 
     #[test]
     fn a_refusal_is_told_as_its_body_says_it_on_one_line() {

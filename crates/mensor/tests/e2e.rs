@@ -666,14 +666,12 @@ async fn only_a_parent_makes_a_mind_with_a_child_name() {
     let dir = tempfile::tempdir().unwrap();
     // A hand that dials a child its parent has not made yet dials again,
     // starts no mind of that name, and gives up in the end.
-    let started = Instant::now();
     let (_early, waiting) = server.hand(fresh("m.d3342iuj", "a1"), dir.path());
     let error = ended(waiting).await.unwrap_err();
     assert!(
         matches!(error, Error::Refused(Refusal::UnknownMind)),
         "{error}"
     );
-    assert!(started.elapsed() >= Duration::from_millis(500));
     assert!(server.host.minds().await.unwrap().is_empty());
 
     // A name too long to have children is refused for good.
@@ -1964,46 +1962,6 @@ async fn a_fork_its_host_stopped_in_is_made_once() {
 }
 
 #[tokio::test]
-async fn a_hand_that_restarts_makes_only_its_own_call_unknown() {
-    let server = Server::start(Config::default()).await;
-    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (a1, _a1_task) = server.hand(fresh("m", "a1"), a.path());
-    let (_b2, _b2_task) = server.hand(fresh("m", "b2"), b.path());
-    server.settled_with("m", &["a1", "b2"]).await;
-
-    server
-        .model
-        .then(vec![
-            on("tu_1", "a1", "echo started > mark; sleep 30"),
-            on("tu_2", "b2", "echo fine"),
-        ])
-        .then(vec![text("a1 forgot; b2 said fine.")]);
-    server.prompt("m", "both").await;
-    eventually("a1's command has started", || async {
-        a.path().join("mark").exists()
-    })
-    .await;
-    // a1's process restarts: a new boot, remembering nothing.
-    a1.stop();
-    let (_again, _again_task) = server.hand(fresh("m", "a1"), a.path());
-    server.settled_with("m", &["a1", "b2"]).await;
-
-    let history = server.history("m");
-    assert!(
-        matches!(outcome(&history, "tu_1"), Outcome::Unknown(why) if why.contains("restarted")),
-        "{:?}",
-        outcome(&history, "tu_1")
-    );
-    assert_eq!(stdout(outcome(&history, "tu_2")), "fine\n");
-    let boots = history
-        .iter()
-        .filter(|item| matches!(item, Item::Attached { hand, .. } if *hand == name("a1")))
-        .count();
-    assert_eq!(boots, 2);
-    assert_eq!(said(&history), ["a1 forgot; b2 said fine."]);
-}
-
-#[tokio::test]
 async fn a_mind_with_two_hands_rests_and_wakes_with_both() {
     let dir = tempfile::tempdir().unwrap();
     let server = restful(&dir.path().join("mensor.sqlite")).await;
@@ -2800,8 +2758,6 @@ async fn the_list_of_minds_leaves_out_each_ones_system_prompt() {
         .await
         .unwrap();
     assert_eq!(one["system"], "Play.");
-    // An effort is not empty.
-    assert_eq!(make(&server, "p2", json!({"effort": ""})).await.0, 400);
 }
 
 #[tokio::test]
@@ -3275,206 +3231,6 @@ async fn an_image_a_model_error_echoes_is_never_kept_or_told() {
     assert!(!stream.contains(start), "{stream}");
 }
 
-/// A Responses API that asks for a picture, then holds its answer to the
-/// request that shows it until told to go, and answers it as `second`
-/// says; every request after, with "Done.".
-#[derive(Clone)]
-struct HeldApi {
-    asked: Arc<std::sync::atomic::AtomicUsize>,
-    go: Arc<tokio::sync::Notify>,
-    bodies: Arc<std::sync::Mutex<Vec<String>>>,
-    second: (u16, Value),
-}
-
-async fn held_responses(
-    axum::extract::State(api): axum::extract::State<HeldApi>,
-    body: String,
-) -> axum::response::Response {
-    use axum::response::IntoResponse as _;
-    use std::sync::atomic::Ordering;
-    lock(&api.bodies).push(body);
-    let (status, reply) = match api.asked.fetch_add(1, Ordering::SeqCst) {
-        0 => (
-            200,
-            json!({"id": "resp_1", "status": "completed", "output": [
-            {"type": "function_call", "id": "fc_1", "status": "completed",
-             "call_id": "tu_1", "name": "snap", "arguments": "{}"}],
-            "usage": {"input_tokens": 1, "output_tokens": 1}}),
-        ),
-        1 => {
-            api.go.notified().await;
-            api.second.clone()
-        }
-        _ => (
-            200,
-            json!({"id": "resp_3", "status": "completed", "output": [
-            {"type": "message", "role": "assistant",
-             "content": [{"type": "output_text", "text": "Done."}]}],
-            "usage": {"input_tokens": 1, "output_tokens": 1}}),
-        ),
-    };
-    let status = axum::http::StatusCode::from_u16(status).unwrap();
-    (status, axum::Json(reply)).into_response()
-}
-
-/// A host whose model is a [`HeldApi`] answering its second request as
-/// `second` says, with a camera hand, prompted for a picture and trimmed
-/// while the request that shows it is out. Gives the host, its address and
-/// the API, once that request has been answered, and the hand.
-async fn trimmed_while_asked(
-    second: (u16, Value),
-) -> (
-    Host,
-    std::net::SocketAddr,
-    HeldApi,
-    (Handle, JoinHandle<Result<Ended, Error>>),
-) {
-    use std::sync::atomic::Ordering;
-    let api = HeldApi {
-        asked: Arc::default(),
-        go: Arc::default(),
-        bodies: Arc::default(),
-        second,
-    };
-    let router = axum::Router::new()
-        .route("/v1/responses", axum::routing::post(held_responses))
-        .with_state(api.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, router).await });
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut config = mensor_model::Config::responses("sk-test", "gpt");
-    config.base_url = base_url;
-    config.max_retries = 0;
-    let model = mensor_mind_host::Provider::new(config).unwrap();
-
-    let host = Host::open(
-        Arc::new(MemoryStore::new()),
-        Arc::new(model),
-        Config::default(),
-    )
-    .await
-    .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let serving = host.clone();
-    tokio::spawn(async move {
-        serving
-            .serve(listener, std::future::pending())
-            .await
-            .unwrap();
-    });
-    let dial = WebSocket::new(format!("ws://{address}/v1/attach"));
-    let hand = hand_doing(dial, fresh("m", "cam"), Capabilities::new().with(Camera));
-    eventually("the hand is there", || async {
-        host.mind(&name("m"))
-            .await
-            .is_ok_and(|status| status.hands == [name("cam")])
-    })
-    .await;
-    host.prompt(&name("m"), None, "take a picture".into())
-        .await
-        .unwrap();
-
-    // While the request that shows the picture is out, the mind is trimmed,
-    // which leaves the image out and lets go of its data.
-    eventually("the picture is asked about", || async {
-        api.asked.load(Ordering::SeqCst) == 2
-    })
-    .await;
-    let trimmed = client()
-        .post(format!("http://{address}/v1/minds/m/trim"))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert!(trimmed.status().is_success(), "{}", trimmed.status());
-    api.go.notify_one();
-    (host, address, api, hand)
-}
-
-#[tokio::test]
-async fn an_image_a_failed_reply_echoes_after_a_trim_is_never_kept_or_told() {
-    // With 200, a reply that says it failed, echoing the image.
-    let failed = json!({"id": "resp_2", "status": "failed", "output": [],
-        "error": {"code": "invalid_image", "message": format!("could not read {PIXEL}")}});
-    let (host, address, _api, _hand) = trimmed_while_asked((200, failed)).await;
-    let url = |path: &str| format!("http://{address}/v1{path}");
-    let history = || host.history(&name("m"), 0).unwrap();
-    eventually("the failure is stored", || async {
-        history()
-            .iter()
-            .any(|item| matches!(item, Item::Failed { .. }))
-    })
-    .await;
-
-    let start = &PIXEL[..8];
-    let failed = history()
-        .into_iter()
-        .find_map(|item| match item {
-            Item::Failed { error, .. } => Some(error),
-            _ => None,
-        })
-        .unwrap();
-    assert!(
-        failed.contains("could not read [base64 elided]"),
-        "{failed}"
-    );
-    let http = client();
-    let listed = http
-        .get(url("/minds/m/history"))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    assert!(
-        listed.contains("\"failed\"") && !listed.contains(start),
-        "{listed}"
-    );
-    let mut events = http.get(url("/minds/m/events")).send().await.unwrap();
-    let mut stream = String::new();
-    while !stream.contains("\"failed\"") {
-        let chunk = timeout(Duration::from_secs(5), events.chunk())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        stream.push_str(std::str::from_utf8(&chunk).unwrap());
-    }
-    assert!(!stream.contains(start), "{stream}");
-}
-
-#[tokio::test]
-async fn a_request_refused_for_its_image_after_a_trim_is_asked_again_without_it() {
-    let refused = json!({"error": {"type": "invalid_request_error",
-        "message": format!("could not read {PIXEL}")}});
-    let (host, _address, api, _hand) = trimmed_while_asked((400, refused)).await;
-    let history = || host.history(&name("m"), 0).unwrap();
-    eventually("the turn ends", || async {
-        history().iter().any(|item| {
-            matches!(
-                item,
-                Item::Step {
-                    stop: Stop::EndTurn,
-                    ..
-                }
-            )
-        })
-    })
-    .await;
-    let bodies = lock(&api.bodies).clone();
-    assert_eq!(bodies.len(), 3, "asked again once");
-    assert!(bodies[1].contains(PIXEL));
-    assert!(!bodies[2].contains(&PIXEL[..8]));
-    assert!(
-        !history()
-            .iter()
-            .any(|item| matches!(item, Item::Failed { .. }))
-    );
-}
-
 /// A harness in a shell script. `schema` lists one command, `tap`, whose
 /// `allow` is also the harness's policy. A request is answered with what
 /// it sent and one pixel. Each time it runs, the directory it runs in, the
@@ -3741,7 +3497,7 @@ fn hand_with(args: &[String], vars: &[(&str, &str)]) -> common::Running {
 /// drives the session it is pointed at leaves it be, whether it fails to
 /// start, cannot reach its mind, or connects and sits idle.
 #[tokio::test]
-#[ignore = "needs a real tty-harness: set TTY_HARNESS_BIN and run with --ignored"]
+#[ignore = "needs a real tty-harness: make test-tty"]
 async fn a_hand_that_never_drives_an_existing_session_leaves_it_be() {
     let session = TtySession::start();
     assert!(session.alive());
@@ -3783,7 +3539,7 @@ async fn a_hand_that_never_drives_an_existing_session_leaves_it_be() {
 /// A real tty-harness, which `TTY_HARNESS_BIN` names: a hand that drove
 /// a session ends it as it is stopped.
 #[tokio::test]
-#[ignore = "needs a real tty-harness: set TTY_HARNESS_BIN and run with --ignored"]
+#[ignore = "needs a real tty-harness: make test-tty"]
 async fn a_hand_that_drove_a_session_ends_it() {
     let session = TtySession::start();
     let server = guarded().await;

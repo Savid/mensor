@@ -952,7 +952,7 @@ exit 1
         let fake = Fake::new(&schema(false, None));
         std::fs::write(fake.dir.path().join("linger"), "").unwrap();
         let mut launch = fake.launch();
-        launch.schema_timeout = Duration::from_millis(500);
+        launch.schema_timeout = Duration::from_millis(100);
         let started = std::time::Instant::now();
         let error = Harness::load("phone", launch).unwrap_err();
         assert!(error.contains("within"), "{error}");
@@ -1060,9 +1060,10 @@ exit 1
 
     #[tokio::test]
     async fn stop_ends_only_a_session_the_hand_drove_and_once() {
-        if !has("flock") || !has("setsid") {
-            return;
-        }
+        assert!(
+            has("flock") && has("setsid"),
+            "the test needs util-linux's flock and setsid"
+        );
         let fake = Fake::new(&schema(false, None));
         // A daemon another run left.
         let left = std::process::Command::new(&fake.program)
@@ -1157,7 +1158,7 @@ exit 1
     /// A real harness, which `TTY_HARNESS_BIN` names: it runs in the
     /// workspace, and stopping it leaves nothing serving.
     #[tokio::test]
-    #[ignore = "needs a real tty-harness: set TTY_HARNESS_BIN and run with --ignored"]
+    #[ignore = "needs a real tty-harness: make test-tty"]
     async fn a_real_tty_harness_runs_in_the_workspace_and_stops_serving() {
         let program =
             std::env::var_os("TTY_HARNESS_BIN").expect("TTY_HARNESS_BIN names a tty-harness");
