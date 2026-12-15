@@ -1935,7 +1935,7 @@ impl Mind {
                 Item::Failed {
                     seen: Some(seen), ..
                 } => self.local(*seen).clamp(round_at, gate + 1),
-                _ => gate + 1,
+                _ => gate,
             },
             (None, Some((_, seen, ..))) => self.local(seen),
             (None, None) => 0,

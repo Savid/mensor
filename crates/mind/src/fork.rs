@@ -70,7 +70,7 @@ mod tests {
     fn a_child_is_named_from_its_root_the_same_way_every_time() {
         let first = child_name(&name("m"), 7, 0).unwrap();
         assert_eq!(first, child_name(&name("m"), 7, 0).unwrap());
-        // Siblings and cousins never share a name.
+        // No two children of one mind's forks share a name.
         let mut names = std::collections::BTreeSet::new();
         for call in 1..=64 {
             for index in 0..16 {

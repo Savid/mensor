@@ -99,7 +99,7 @@ While iterating, test the crate you touched: `cargo test -p mensor-mind`.
 - Tests that run commands use a `tempfile` directory.
 - A test earns its place by catching a change in behaviour a user or a host
   relies on. One claim each: a second test of the same claim, a test of a
-  dependency, a `Debug` or a constant, or of code that is gone, goes.
+  dependency, a `Debug` format or a constant, or of code that is gone, goes.
 - Decide in a pure crate and test it there; an end-to-end test proves only
   the wiring between the pure crate, the host and the hand.
 - Where an invariant holds for any input or any order of inputs, state it
@@ -112,11 +112,13 @@ While iterating, test the crate you touched: `cargo test -p mensor-mind`.
   shows.
 - A test that needs what CI lacks is `#[ignore = "why"]`, and one that
   needs what CI has asserts it: never one that returns early and passes.
+  So tests that need a user, `HOME`, `flock` or `setsid` fail when run as
+  root or without them, as CI never is.
 - `cargo mutants -p <crate>` shows what no test notices. A survivor is a
   gap, or code that says more than it means: test it or simplify the code.
   One that changes nothing anyone can see is excluded in
   `.cargo/mutants.toml`, with why.
-- `make check` runs every test in seconds: keep it so.
+- `make check`'s tests run in seconds: keep them so.
 
 ## Docs
 
