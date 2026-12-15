@@ -538,17 +538,34 @@ fn a_prompt_while_a_call_runs_lets_it_finish_and_drops_the_calls_not_started() {
 }
 
 #[test]
-fn a_prompt_while_the_hand_is_away_changes_nothing_until_it_is_back() {
+fn a_prompt_while_the_hand_is_away_runs_none_of_what_waits_for_it() {
     let mut host = Host::new();
     host.attach(&hello("boot-1"));
     host.prompt("list the files");
     host.mind.detach(&name("a1"));
-    host.reply(vec![bash("tu_1", "ls")]);
-    // No call has started: the use waits for its hand, and still runs.
-    host.prompt("and count them");
-    assert_eq!(host.asked(), 1);
+    host.reply(vec![bash("tu_1", "ls"), bash("tu_2", "rm -rf build")]);
+    // Nothing has started: the uses wait for their hand, and the prompt
+    // overtakes them.
+    host.prompt("never mind, do not touch anything");
+    for tool_use in ["tu_1", "tu_2"] {
+        assert!(
+            matches!(outcome(&host.stored, tool_use), Outcome::NotRun(why) if why.contains("newer prompt"))
+        );
+    }
+    assert_eq!(host.asked(), 1, "no model is asked without a hand");
     host.attach(&hello("boot-1"));
-    assert_eq!(host.sent(), vec![call(1, "ls")]);
+    assert!(
+        !host
+            .sent()
+            .iter()
+            .any(|message| matches!(message, FromMind::Call(_))),
+        "nothing the prompt overtook is sent"
+    );
+    assert_eq!(host.asked(), 2);
+    assert_eq!(
+        host.last_message().content.last(),
+        Some(&Content::Text("never mind, do not touch anything".into()))
+    );
 }
 
 #[test]
@@ -3617,6 +3634,80 @@ fn an_interrupt_ends_a_wait_and_lets_a_message_on_its_way_arrive() {
     host.perform(outputs);
     assert!(matches!(outcome(&host.stored, "tu_3"), Outcome::Output(_)));
     assert_eq!(host.mind.state(), State::Idle);
+}
+
+#[test]
+fn a_prompt_during_a_wait_lets_it_end_and_runs_nothing_after_it() {
+    let (mut host, children) = forked();
+    host.reply(vec![
+        own("tu_2", "wait", json!({})),
+        own("tu_3", "clone_hand", json!({"hand": "a1"})),
+    ]);
+    assert_eq!(host.watched, std::slice::from_ref(&children));
+    let asked = host.asked();
+
+    host.prompt("Do not make any more clones.");
+    assert_eq!(host.asked(), asked, "the wait runs on");
+    assert_eq!(host.mind.watching(), children, "and is not ended");
+    assert!(
+        matches!(outcome(&host.stored, "tu_3"), Outcome::NotRun(why) if why.contains("newer prompt"))
+    );
+
+    host.rested(&children[0], Report::Said("done".into()));
+    host.rested(&children[1], Report::Said("done".into()));
+    assert!(matches!(outcome(&host.stored, "tu_2"), Outcome::Output(_)));
+    assert!(
+        !host
+            .sent()
+            .iter()
+            .any(|message| matches!(message, FromMind::Call(_))),
+        "no clone is made, nothing runs"
+    );
+    assert_eq!(host.asked(), asked + 1);
+    assert_eq!(
+        host.last_message().content.last(),
+        Some(&Content::Text("Do not make any more clones.".into()))
+    );
+}
+
+#[test]
+fn a_prompt_while_a_message_is_on_its_way_lets_it_arrive_and_runs_nothing_after_it() {
+    let (mut host, children) = forked();
+    host.reply(vec![
+        own(
+            "tu_2",
+            "tell",
+            json!({"mind": children[0], "text": "and the tests?"}),
+        ),
+        own("tu_3", "clone_hand", json!({"hand": "a1"})),
+        own("tu_4", "wait", json!({})),
+    ]);
+    let (_, key, _) = host.told.pop().unwrap();
+    let asked = host.asked();
+
+    host.prompt("Do not make any more clones.");
+    assert_eq!(host.asked(), asked, "the message is still on its way");
+    for tool_use in ["tu_3", "tu_4"] {
+        assert!(
+            matches!(outcome(&host.stored, tool_use), Outcome::NotRun(why) if why.contains("newer prompt"))
+        );
+    }
+
+    let outputs = host.mind.told(&key, Ok(()));
+    host.perform(outputs);
+    assert_eq!(
+        outcome(&host.stored, "tu_2"),
+        &Outcome::Output(json!({"told": children[0]}))
+    );
+    assert!(
+        !host
+            .sent()
+            .iter()
+            .any(|message| matches!(message, FromMind::Call(_))),
+        "no clone is made"
+    );
+    assert!(host.watched.is_empty(), "no wait starts");
+    assert_eq!(host.asked(), asked + 1);
 }
 
 #[test]

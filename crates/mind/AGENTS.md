@@ -7,8 +7,10 @@ forks, and the `Store` trait (`src/store.rs`).
   use for a hand that is away waits unissued. The mind's own tools run after
   their step's hand tools, one at a time, and a fork runs alone among them.
 - A prompt mid-turn makes way at once (`Mind::steer`): it gives up a
-  request for a step, and while hand calls run, the step's unstarted tool
-  uses do not run. A summary is never given up, and a running call is never
+  request for a step, and every tool use of the step that has not started
+  does not run, the mind's own tools and uses waiting for a hand that is
+  away included. What has started runs on: calls on hands, and a `tell` or
+  `wait` in progress. A summary is never given up, and nothing started is
   cancelled: only an interrupt does that.
 - Every request given up without a reply (a prompt, an interrupt, `end`)
   is an `Output::Abandon`: a host stops asking it and tells nobody what it

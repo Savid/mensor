@@ -14,7 +14,11 @@ client.
 - A hand reaches a host through `Host::connect`, which returns a
   `Connection`.
 - What a mind tells its followers goes down one ordered channel each, so a
-  reply's text always comes before the step that holds it.
+  reply's text always comes before the step that holds it. The text of a
+  request the mind gives up is told through a `Gate` (`src/task.rs`) that
+  `Output::Abandon` shuts: the check and the telling happen under one lock,
+  so nothing of it is told once the request is abandoned. The model writes
+  on another thread: never check that it is still wanted apart from telling.
 - A mind is in memory only while it is awake. The way to reach its task is
   cloned only under the lock on the host's map of minds, and dropped once
   used, except by a hand's `Connection`, which holds it until the hand
