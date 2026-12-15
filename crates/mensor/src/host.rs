@@ -44,10 +44,6 @@ pub struct Hosting {
     /// /v1/minds/{m}/release` lets a hand go whatever this says.
     #[arg(long, default_value = "fork,clone_hand,release_hand,tell,wait", value_parser = tools)]
     mind_tools: Tools,
-    /// How many calls a mind may run in the background at once, with its
-    /// `background` tool.
-    #[arg(long, default_value_t = 3)]
-    max_background: usize,
     /// The model every mind asks, unless it was made with its own. A name
     /// may start with the API it is asked through: `messages:`, `chat:` or
     /// `responses:`. Without one it is the Messages API if
@@ -231,7 +227,6 @@ pub async fn open(hosting: Hosting) -> Result<(Host, TcpListener), String> {
             all_thinking,
             max_clones: hosting.max_clones,
             max_forks: hosting.max_forks.0,
-            max_background: hosting.max_background,
             tools: hosting.mind_tools.0,
             ..Settings::default()
         },

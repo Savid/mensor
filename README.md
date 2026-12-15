@@ -186,7 +186,6 @@ nothing: it joins the next request. Only an interrupt cancels what runs.
 | `--trim-keep`, `--trim-at` | none | The [trim](#making-a-mind) of a mind made without one: `--trim-keep` results stay whole, from `--trim-at` tokens, or `--compact-at`'s. See [Long conversations](#long-conversations). |
 | `--no-fallbacks` | off | Turns off the API's fallback model for a request Claude declines. |
 | `--mind-tools` | `fork,clone_hand,release_hand,tell,wait` | A comma list of the mind's own tools to offer, of those and `background`. `''` offers none. |
-| `--max-background` | `3` | The calls a mind may run in the background at once. |
 | `--max-forks` | `64` | Total forks under one root; each fork splits what's left between parent and children. `0` none; `unlimited` leaves it to the hand's `clone`. |
 | `--max-clones` | `4` | A mind's `clone_hand` clones not yet released. |
 | `--tool-images` | the API's | Where the model is shown the images a tool returned: `tool`, in its result, or `user`, in the user's turn after the step's results. By default `tool` for the Messages and Responses APIs, and `user` for Chat Completions, which refuses an image in a tool message. |

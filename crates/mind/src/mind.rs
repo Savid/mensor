@@ -324,9 +324,6 @@ pub struct Settings {
     /// mind and its children. `None` sets no limit, and splits nothing:
     /// whether a fork is made is then for the hand it clones to say.
     pub max_forks: Option<u64>,
-    /// How many calls the mind may run in the background at once, with
-    /// `background`.
-    pub max_background: usize,
     /// Which of the mind's own tools its model is offered, each while it
     /// applies.
     pub tools: Vec<MindTool>,
@@ -366,7 +363,6 @@ impl Default for Settings {
             all_thinking: AllThinking::default(),
             max_clones: 4,
             max_forks: Some(64),
-            max_background: 3,
             tools: MindTool::ALL
                 .into_iter()
                 .filter(|tool| *tool != MindTool::Background)
@@ -2393,13 +2389,6 @@ impl Mind {
             Ok(hand) => hand,
             Err(why) => return skip(why),
         };
-        let max = self.settings.max_background;
-        if self.background().len() >= max {
-            return skip(format!(
-                "this mind runs all the calls in the background it may: {max}. \
-                 Wait for one to end, or interrupt to stop them."
-            ));
-        }
         if let Some(why) = self.running_in_background(&hand) {
             return skip(why);
         }

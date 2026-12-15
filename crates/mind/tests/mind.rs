@@ -5990,27 +5990,6 @@ fn a_hand_running_a_call_in_the_background_runs_nothing_else_until_it_returns() 
 }
 
 #[test]
-fn a_mind_runs_no_more_calls_in_the_background_than_it_may() {
-    let mut host = Host::with(Settings {
-        max_background: 1,
-        ..backgrounding()
-    });
-    host.attach(&hello("boot-1"));
-    host.attach(&hand("b2", "boot-b"));
-    let on = |id: &str, hand: &str| Block::ToolUse {
-        id: id.into(),
-        name: "background".into(),
-        input: json!({"tool": "bash", "hand": hand, "input": {"command": "sleep 60"}}),
-    };
-    host.prompt("watch both");
-    host.reply(vec![on("tu_1", "a1"), on("tu_2", "b2")]);
-    assert_eq!(host.sent(), vec![call(1, "sleep 60")]);
-    assert!(
-        matches!(outcome(&host.stored, "tu_2"), Outcome::NotRun(why) if why.contains("all the calls in the background it may: 1"))
-    );
-}
-
-#[test]
 fn an_interrupt_ends_the_calls_in_the_background_and_wakes_nothing() {
     let mut host = running_in_background();
     host.interrupt();
