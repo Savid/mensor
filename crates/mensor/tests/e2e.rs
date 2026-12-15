@@ -1612,16 +1612,16 @@ impl Spawn for Unstarted {
     }
 }
 
-/// Answers a parent that forks two children and, told to, waits two
-/// seconds for them; and its first child, which runs a long command.
-fn waiting_two_seconds(request: &ModelRequest) -> ModelReply {
+/// Answers a parent that forks two children and, told to, waits a
+/// second for them; and its first child, which runs a long command.
+fn waiting_a_second(request: &ModelRequest) -> ModelReply {
     let told = told(request);
     reply(if told.contains("\"you\"") {
         vec![bash("tu_s", "sleep 30")]
     } else if told.contains("\"working\"") {
         vec![text("Moved on.")]
     } else if told.contains("wait now") {
-        vec![own("tu_w", "wait", json!({"seconds": 2}))]
+        vec![own("tu_w", "wait", json!({"seconds": 1}))]
     } else if told.contains("\"children\"") {
         vec![text("Forked.")]
     } else {
@@ -1637,7 +1637,7 @@ async fn a_wait_that_runs_out_of_time_wakes_its_parent_and_says_what_each_child_
     })
     .await;
     for _ in 0..5 {
-        server.model.then_with(waiting_two_seconds);
+        server.model.then_with(waiting_a_second);
     }
     let root = tempfile::tempdir().unwrap();
     let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
@@ -1779,6 +1779,7 @@ async fn a_wait_that_ends_early_stops_its_timer() {
     std::fs::create_dir(&dir).unwrap();
     let _hands = server.cloning_hand("m", "a1", &dir, &clones);
     server.settled("m").await;
+    let prompted = Instant::now();
     server.prompt("m", "go").await;
 
     // The child answers within the first wait's two seconds, so that wait
@@ -1801,7 +1802,8 @@ async fn a_wait_that_ends_early_stops_its_timer() {
     .await;
 
     // The first wait's two seconds pass, and nothing wakes the parent.
-    stays_at_rest(&server, Duration::from_millis(2500)).await;
+    let passed = prompted + Duration::from_millis(2500);
+    stays_at_rest(&server, passed.saturating_duration_since(Instant::now())).await;
     let parent = server.status("m").await.unwrap();
     assert_eq!((parent.state, parent.watching.len()), (State::Working, 1));
 
@@ -2299,38 +2301,6 @@ async fn a_mind_made_with_settings_of_its_own_asks_with_them_and_is_made_once() 
 }
 
 #[tokio::test]
-async fn a_mind_trimmed_through_the_api_shows_its_older_results_as_notes() {
-    let server = Server::start(Config::default()).await;
-    let (status, made) = make(&server, "p1", json!({"trim": {"keep": 1}})).await;
-    assert_eq!((status, &made["trim"]), (201, &json!({"keep": 1})));
-    server.model.then(vec![bash("tu_1", "seq 100 199")]);
-    server.model.then(vec![bash("tu_2", "seq 200 299")]);
-    server.model.then(vec![text("Counted.")]);
-    let dir = tempfile::tempdir().unwrap();
-    let (_handle, _task) = server.hand(fresh("p1", "a1"), dir.path());
-    server.settled("p1").await;
-    server.prompt("p1", "count").await;
-    server.settled("p1").await;
-
-    // Its own trim keeps one result: the newest.
-    let path = server.api("/minds/p1/trim");
-    let answer = client().post(&path).json(&json!({})).send().await.unwrap();
-    assert_eq!(answer.status(), 200);
-    let trimmed = server.history("p1").into_iter().last();
-    assert!(matches!(trimmed, Some(Item::Trimmed { .. })), "{trimmed:?}");
-
-    server.model.then(vec![text("Still counted.")]);
-    server.prompt("p1", "again").await;
-    server.settled("p1").await;
-    let told = told(&server.model.requests()[3]);
-    assert!(
-        !told.contains(r"150\n") && told.contains("left out"),
-        "{told}"
-    );
-    assert!(told.contains(r"250\n"), "{told}");
-}
-
-#[tokio::test]
 async fn a_mind_made_without_a_trim_trims_as_its_host_says() {
     let config = Config {
         mind: Settings {
@@ -2354,10 +2324,13 @@ async fn a_mind_made_without_a_trim_trims_as_its_host_says() {
     server.prompt("p1", "count").await;
     server.settled("p1").await;
 
-    // The host's trim keeps one result whole: the newest.
+    // Trimmed through the API, the host's trim keeps one result whole: the
+    // newest.
     let path = server.api("/minds/p1/trim");
     let answer = client().post(&path).json(&json!({})).send().await.unwrap();
     assert_eq!(answer.status(), 200);
+    let trimmed = server.history("p1").into_iter().last();
+    assert!(matches!(trimmed, Some(Item::Trimmed { .. })), "{trimmed:?}");
     server.model.then(vec![text("Still counted.")]);
     server.prompt("p1", "again").await;
     server.settled("p1").await;
@@ -3648,9 +3621,10 @@ struct TtySession {
 }
 
 impl TtySession {
-    /// One, when `TTY_HARNESS_BIN` names the harness.
-    fn start() -> Option<Self> {
-        let tty = std::path::PathBuf::from(std::env::var_os("TTY_HARNESS_BIN")?);
+    /// One, of the harness `TTY_HARNESS_BIN` names.
+    fn start() -> Self {
+        let tty = std::env::var_os("TTY_HARNESS_BIN").expect("TTY_HARNESS_BIN names a tty-harness");
+        let tty = std::path::PathBuf::from(tty);
         let session = Self {
             tty,
             root: tempfile::tempdir().unwrap(),
@@ -3664,7 +3638,7 @@ impl TtySession {
         );
         let marked = session.request(r#"{"cmd":"run","line":"MARK=still-here"}"#);
         assert!(marked.status.success());
-        Some(session)
+        session
     }
 
     fn dir(&self) -> std::path::PathBuf {
@@ -3725,14 +3699,13 @@ fn hand_with(args: &[String], vars: &[(&str, &str)]) -> common::Running {
     common::spawn(env!("CARGO_BIN_EXE_mensor-hand"), &args, vars)
 }
 
-/// A real tty-harness, when `TTY_HARNESS_BIN` names one: a hand that never
+/// A real tty-harness, which `TTY_HARNESS_BIN` names: a hand that never
 /// drives the session it is pointed at leaves it be, whether it fails to
 /// start, cannot reach its mind, or connects and sits idle.
 #[tokio::test]
+#[ignore = "needs a real tty-harness: set TTY_HARNESS_BIN and run with --ignored"]
 async fn a_hand_that_never_drives_an_existing_session_leaves_it_be() {
-    let Some(session) = TtySession::start() else {
-        return;
-    };
+    let session = TtySession::start();
     assert!(session.alive());
     for (url, capabilities) in [("ws://127.0.0.1:9/v1/attach", "bogus"), ("not a url", "")] {
         let mut args = vec![
@@ -3769,13 +3742,12 @@ async fn a_hand_that_never_drives_an_existing_session_leaves_it_be() {
     assert!(session.alive(), "an idle hand stopped the session");
 }
 
-/// A real tty-harness, when `TTY_HARNESS_BIN` names one: a hand that drove
+/// A real tty-harness, which `TTY_HARNESS_BIN` names: a hand that drove
 /// a session ends it as it is stopped.
 #[tokio::test]
+#[ignore = "needs a real tty-harness: set TTY_HARNESS_BIN and run with --ignored"]
 async fn a_hand_that_drove_a_session_ends_it() {
-    let Some(session) = TtySession::start() else {
-        return;
-    };
+    let session = TtySession::start();
     let server = guarded().await;
     server
         .model

@@ -96,6 +96,19 @@ While iterating, test the crate you touched: `cargo test -p mensor-mind`.
 - Wait in a test by polling, as `eventually` does. Sleep only to show that
   something does not happen.
 - Tests that run commands use a `tempfile` directory.
+- A test earns its place by catching a change in behaviour a user or a host
+  relies on. One claim each: a second test of the same claim, a test of a
+  dependency, a `Debug` or a constant, or of code that is gone, goes.
+- Decide in a pure crate and test it there; an end-to-end test proves only
+  the wiring between the pure crate, the host and the hand.
+- Where an invariant holds for any input or any order of inputs, state it
+  as a property with `proptest`, run from `crate::tests::config()` or its
+  like: a fixed seed, at most 256 cases, nothing persisted. The mind's is
+  `whatever_a_host_does_in_whatever_order_the_mind_keeps_its_word`; extend
+  it before adding one more test of an order of events.
+- A test that needs what CI lacks is `#[ignore = "why"]`, never one that
+  returns early and passes.
+- `make check` runs every test in seconds: keep it so.
 
 ## Docs
 
