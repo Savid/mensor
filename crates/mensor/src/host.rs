@@ -7,7 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Args;
-use mensor_mind::{MemoryStore, MindSettings, MindTool, NoMindTool, Settings, Store};
+use mensor_mind::{
+    MAX_IMAGE_BYTES, MIN_IMAGE_BYTES, MemoryStore, MindSettings, MindTool, NoMindTool, Settings,
+    Store,
+};
 use mensor_mind_host::{Config, Host, Model, Provider, Token};
 use mensor_model::ToolImages;
 use mensor_store_sqlite::SqliteStore;
@@ -88,10 +91,26 @@ pub struct Hosting {
     #[arg(long)]
     no_images: bool,
     /// How many images, the newest, one request shows: older ones are told
-    /// in a line each. New results can exceed this count within the
-    /// 24 MiB limit on image data.
+    /// in a line each. New results can exceed this count within the limit
+    /// on image data, `--max-image-bytes`.
     #[arg(long, default_value_t = 3)]
     max_images: usize,
+    /// How many bytes of base64 image data a mind holds in its window, the
+    /// newest images first: keep a request under what its API accepts,
+    /// such as 14 MiB for Amazon Bedrock's 20 MB. At least 1 MiB.
+    #[arg(long, default_value_t = MAX_IMAGE_BYTES, value_parser = image_bytes)]
+    max_image_bytes: usize,
+}
+
+/// A number of bytes, at least [`MIN_IMAGE_BYTES`].
+fn image_bytes(said: &str) -> Result<usize, String> {
+    let bytes: usize = said
+        .parse()
+        .map_err(|_| format!("{said} is not a number of bytes"))?;
+    if bytes < MIN_IMAGE_BYTES {
+        return Err(format!("{bytes} is less than {MIN_IMAGE_BYTES} bytes"));
+    }
+    Ok(bytes)
 }
 
 /// `tool` or `user`.
@@ -176,6 +195,7 @@ pub async fn open(hosting: Hosting) -> Result<(Host, TcpListener), String> {
             compact_at: (hosting.compact_at > 0).then_some(hosting.compact_at),
             images: !hosting.no_images,
             max_images: hosting.max_images,
+            max_image_bytes: hosting.max_image_bytes,
             max_clones: hosting.max_clones,
             max_forks: hosting.max_forks.0,
             tools: hosting.mind_tools.0,
@@ -377,12 +397,24 @@ mod tests {
         assert_eq!(images.tool_images, None, "each API's own");
         assert!(!images.no_images);
         assert_eq!(images.max_images, 3);
-        let images = parsed(&["--tool-images", "user", "--no-images", "--max-images", "1"]);
+        assert_eq!(images.max_image_bytes, MAX_IMAGE_BYTES);
+        let images = parsed(&[
+            "--tool-images",
+            "user",
+            "--no-images",
+            "--max-images",
+            "1",
+            "--max-image-bytes",
+            "14680064",
+        ]);
         let images = images.unwrap();
         assert_eq!(images.tool_images, Some(ToolImages::AfterResults));
         assert!(images.no_images);
         assert_eq!(images.max_images, 1);
+        assert_eq!(images.max_image_bytes, 14 * 1024 * 1024);
         assert!(parsed(&["--tool-images", "assistant"]).is_err());
+        assert!(parsed(&["--max-image-bytes", "1000"]).is_err());
+        assert!(parsed(&["--max-image-bytes", "14MiB"]).is_err());
     }
 
     #[test]

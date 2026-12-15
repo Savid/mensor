@@ -763,6 +763,10 @@ async fn an_object_wakes_from_its_last_summary_and_keeps_its_whole_history() {
         kinds(page["items"].as_array().unwrap()),
         ["summary", "step"]
     );
+    // An item read whole, as the media endpoint reads it, joins its row
+    // with the image data kept apart from it: a step has none to serve.
+    let (status, _) = worker.get("a1", "/media/5/0").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     // A key from before the summary is still the prompt it was.
     let (status, existing) = worker.prompt("a1", hello).await;

@@ -23,5 +23,6 @@ MENSOR_MODEL = "claude-opus-5-5"
 #   ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN   the model's credential
 #   MENSOR_TOKEN                                the bearer token every request must carry
 # Optional vars: ANTHROPIC_BASE_URL, MENSOR_EFFORT, MENSOR_SYSTEM,
-# MENSOR_FALLBACKS ("off" where the API has no fallback model) and
+# MENSOR_FALLBACKS ("off" where the API has no fallback model),
+# MENSOR_MAX_IMAGE_BYTES (the base64 image data a window keeps: 25165824) and
 # MENSOR_RECOVERY_MS (how soon an object stopped mid-work is woken: 30000).

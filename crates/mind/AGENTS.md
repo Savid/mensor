@@ -11,6 +11,17 @@ forks, and the `Store` trait (`src/store.rs`).
   a host drops the request it replaces; and while hand calls run, the
   step's unstarted tool uses do not run. A summary is never given up, and a
   running call is never cancelled: only an interrupt does that.
+- A tool use is routed by what the mind's hands could do when its step was
+  stored (`Mind::table_at`, from the `attached` items before it), never by
+  what they can do now, so a reload or a hand that comes back changed routes
+  it the same. A use without `hand` runs on the only hand that could do it
+  then. If that hand comes back unable to do it, the use is not run: it is
+  never moved to another hand.
+- A use without `hand` also runs only where the tools the model was shown
+  when it was asked would have sent it (`Step.seen`, `Mind::shown_route`).
+  Hands that come, go or rename a tool while the model answers make it not
+  run, never run on a hand the model was not told of. `fork` and
+  `clone_hand` without `hand` are checked the same.
 - Child names and fork budgets are decided here (`src/fork.rs`), never in a
   host.
 - Minds talk only to their parent and children. `Output::Tell` is a prompt
