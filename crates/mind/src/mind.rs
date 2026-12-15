@@ -765,21 +765,25 @@ impl Mind {
     }
 
     /// Makes way for a prompt that arrives mid-turn: gives up a request for
-    /// a step ([`Output::Abandon`]), and while calls run on hands, keeps the
-    /// step's tool uses that have not started from running. A call a hand
-    /// was sent and has not started is not run either, once that is known:
-    /// when the hand says hello having never read it, or when its host
-    /// [withdraws](Mind::withdraw) it.
+    /// a step ([`Output::Abandon`]), and keeps every tool use of the step
+    /// that has not started from running. What has started runs on: calls
+    /// on hands, and the mind's own `tell` or `wait` in progress. A call a
+    /// hand was sent and has not started is not run either, once that is
+    /// known: when the hand says hello having never read it, or when its
+    /// host [withdraws](Mind::withdraw) it.
     fn steer(&mut self, outputs: &mut Vec<Output>) {
         if let Some(asking) = self.asking.take_if(|asking| !asking.summary) {
             outputs.push(Output::Abandon { seen: asking.seen });
         }
-        // The mind's own tools start only once every hand call of their step
-        // has ended, so while one runs, none of them has started either.
-        if self.pending().is_empty() {
-            return;
-        }
+        let started = [
+            self.telling.as_ref().map(|telling| &telling.tool_use),
+            self.watching.as_ref().map(|watching| &watching.tool_use),
+        ];
+        let started: Vec<String> = started.into_iter().flatten().cloned().collect();
         for tool_use in self.unissued() {
+            if started.contains(&tool_use) {
+                continue;
+            }
             let outcome = Outcome::NotRun(STEERED.into());
             self.append(
                 Item::Outcome {
