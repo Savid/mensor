@@ -204,6 +204,7 @@ pub async fn open(hosting: Hosting) -> Result<(Host, TcpListener), String> {
             images: !hosting.no_images,
             max_images: hosting.max_images,
             max_image_bytes: hosting.max_image_bytes,
+            all_thinking: hosting.all_thinking,
             max_clones: hosting.max_clones,
             max_forks: hosting.max_forks.0,
             tools: hosting.mind_tools.0,
