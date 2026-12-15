@@ -229,10 +229,9 @@ conversation anew, and the model reads all of it again. Both are one
 pause; a summary's is longer.
 
 For a mind whose results are mostly what a tool saw (a screen, a page, a
-command's output), trim first: such results go stale, and leaving them
-out has done as well as summing up in agent benchmarks at half the cost.
-A trim that would not halve the conversation is not made, so the cache
-is rewritten seldom. Keep the few results the next steps build on, such
+command's output), trim first: such results go stale, and a trim pauses
+for no model call. A trim that would not halve the conversation is not
+made, so the cache is rewritten seldom. Keep the few results the next steps build on, such
 as `--trim-keep 8`.
 
 ## API
