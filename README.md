@@ -169,6 +169,7 @@ released every hand: release a dead one with `POST /v1/minds/{m}/release`.
 | `--max-clones` | `4` | A mind's `clone_hand` clones not yet released. |
 | `--tool-images` | the API's | Where the model is shown the images a tool returned: `tool`, in its result, or `user`, in the user's turn after the step's results. By default `tool` for the Messages and Responses APIs, and `user` for Chat Completions, which refuses an image in a tool message. |
 | `--max-images` | `3` | Keep the newest images in model requests, counting whole results. New results can exceed this count within the byte limit. |
+| `--max-image-bytes` | `25165824` (24 MiB) | The base64 image data a mind keeps in its window, newest first: keep it under what the API accepts with room for the text, such as `14680064` (14 MiB) for Amazon Bedrock's 20 MB. At least 1 MiB. |
 | `--no-images` | off | Every image a one-line note, for a model that reads none. |
 
 | `hand` and `run` | Default | |
@@ -197,7 +198,8 @@ of result text per step, a long result losing its middle. The mind keeps
 up to 24 MiB of base64 image data in its active window, leaving out older
 images first, even those the model has yet to see: a request then stays
 under the 32 MB most platforms serving Claude accept (Anthropic's own API
-takes 128 MB, Amazon Bedrock 20 MB). The history keeps the full results.
+takes 128 MB, Amazon Bedrock 20 MB, which needs `--max-image-bytes`).
+The history keeps the full results.
 Summaries use text alone. If the API refuses what a request with images
 holds (400, 413, 415 or 422), the mind leaves those images out of future
 requests and asks again at once without them. Any other failure, such as

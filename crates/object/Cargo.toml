@@ -12,10 +12,8 @@ repository.workspace = true
 mensor-hand.workspace = true
 mensor-mind.workspace = true
 mensor-protocol.workspace = true
-thiserror.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true
