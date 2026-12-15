@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 376" width="880" height="376" role="img" aria-label="What happens when something fails. A connection drops: the hand holds the result, and the mind gets it when the hand reconnects. A hand restarts mid-call: the call&#x27;s outcome is unknown, and the model is told to check. A hand is away: the call waits, and is sent when the hand is back. A hand dies: release it, its call is unknown, and the turn goes on. An interrupt: a running call is cancelled, and one not yet sent does not run. The host stops mid-fork: the children are made first, so the fork completes once.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 376" width="880" height="376" role="img" aria-label="What happens when something fails. A connection drops: the hand holds the result, and the mind gets it when the hand reconnects. A hand restarts mid-call: the call&#x27;s outcome is unknown, and the model is told to check. A hand is away: the call waits, and is sent when the hand is back, unless a prompt comes first: then it does not run. A hand dies: release it, its call is unknown, and the turn goes on. An interrupt: a running call is cancelled, and one not yet sent does not run. The host stops mid-fork: the children are made first, so the fork completes once.">
   <title>When something fails</title>
   <style>
     svg {
@@ -135,7 +135,7 @@
   <text x="820" y="110" class="lbl" text-anchor="middle">result</text>
   <rect class="soft k-ok" x="608" y="124" width="152" height="22" rx="11"/>
   <text x="684.0" y="139.0" class="pill ok" text-anchor="middle">sent when it is back</text>
-  <text x="608" y="166" class="lbl">other hands keep working</text>
+  <text x="608" y="166" class="lbl">unless a new prompt comes first: not run</text>
 
   <!-- A hand dies -->
   <rect class="node" x="28" y="196" width="264" height="156" rx="12"/>

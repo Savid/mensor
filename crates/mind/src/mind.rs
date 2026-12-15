@@ -642,7 +642,7 @@ impl Mind {
                 Some(Report::Said(said.join("\n\n")))
             }
             Item::Paused { reason } => Some(Report::Paused(reason.clone())),
-            Item::Failed { error } => Some(Report::Failed(error.clone())),
+            Item::Failed { error, .. } => Some(Report::Failed(error.clone())),
             _ => None,
         });
         Some(last.unwrap_or(Report::Said(String::new())))
@@ -700,17 +700,13 @@ impl Mind {
 
     /// Says something to the mind.
     ///
-    /// A prompt that arrives mid-turn is stored at once and joins the turn
-    /// as soon as it can, without stopping anything already running:
-    ///
-    /// - While the model answers a request for a step, that request is given
-    ///   up and the model is asked again at once with the prompt in view. The
-    ///   reply to the request given up is dropped when it comes, so no step
-    ///   the prompt did not inform is stored or run. A request for a summary
-    ///   is not given up: the prompt follows it.
-    /// - While calls of the step run on hands, they run to the end, but the
-    ///   step's tool uses that have not started do not run: the model, asked
-    ///   once the running calls end, plans the rest with the prompt in view.
+    /// A prompt that arrives mid-turn is stored at once. One from outside,
+    /// with no `from`, steers the turn: a request for a step is given up
+    /// ([`Output::Abandon`]) and the model asked again with the prompt in
+    /// view, a `wait` in progress ends with what it heard, and no tool use
+    /// of the step that has not started runs. What has started runs on. A
+    /// message from the parent or a child joins the turn at the next
+    /// request, and stops nothing.
     ///
     /// A prompt under a key the history already holds adds nothing; if its
     /// text differs, it is a [`Conflict`].
@@ -755,7 +751,9 @@ impl Mind {
             return Err(Conflict::Ended(self.name.clone()));
         }
         let mut outputs = Vec::new();
-        self.steer(&mut outputs);
+        if from.is_none() {
+            self.steer(&mut outputs);
+        }
         self.append(Item::Prompt { key, text, from }, &mut outputs);
         self.drive(&mut outputs);
         Ok(Prompted {
@@ -764,35 +762,54 @@ impl Mind {
         })
     }
 
-    /// Makes way for a prompt that arrives mid-turn: gives up a request for
-    /// a step ([`Output::Abandon`]), and keeps every tool use of the step
-    /// that has not started from running. What has started runs on: calls
-    /// on hands, and the mind's own `tell` or `wait` in progress. A call a
-    /// hand was sent and has not started is not run either, once that is
-    /// known: when the hand says hello having never read it, or when its
-    /// host [withdraws](Mind::withdraw) it.
+    /// Makes way for a prompt from outside that arrives mid-turn, so the
+    /// model sees it as soon as it can and nothing it did not inform runs:
+    ///
+    /// - A request for a step is given up ([`Output::Abandon`]): the model
+    ///   is asked again at once with the prompt in view, and the reply to
+    ///   the request given up is dropped when it comes. A request for a
+    ///   summary is not: the prompt follows it.
+    /// - A `wait` in progress ends at once with what it has heard, as when
+    ///   it runs out of time: it has nothing to undo.
+    /// - Every tool use of the step that has not started does not run. What
+    ///   has started runs on: calls on hands, and a `tell` on its way. A
+    ///   call a hand was sent and has not started does not run either, once
+    ///   that is known: when the hand says hello having never read it, or
+    ///   when its host [withdraws](Mind::withdraw) it.
     fn steer(&mut self, outputs: &mut Vec<Output>) {
-        if let Some(asking) = self.asking.take_if(|asking| !asking.summary) {
+        if self.asking.as_ref().is_some_and(|asking| !asking.summary) {
+            self.give_up_asking(outputs);
+        }
+        self.hear_the_rest(BTreeMap::new());
+        self.forgo_unstarted(STEERED, outputs);
+    }
+
+    /// Gives up the request the model is answering, if there is one: its
+    /// answer is dropped when it comes.
+    fn give_up_asking(&mut self, outputs: &mut Vec<Output>) {
+        if let Some(asking) = self.asking.take() {
             outputs.push(Output::Abandon { seen: asking.seen });
         }
-        let started = [
-            self.telling.as_ref().map(|telling| &telling.tool_use),
-            self.watching.as_ref().map(|watching| &watching.tool_use),
-        ];
-        let started: Vec<String> = started.into_iter().flatten().cloned().collect();
+    }
+
+    /// Stores every tool use of the last step that has not started as not
+    /// run, for `why`. A `tell` on its way and the `wait` in progress have
+    /// started.
+    fn forgo_unstarted(&mut self, why: &str, outputs: &mut Vec<Output>) {
         for tool_use in self.unissued() {
-            if started.contains(&tool_use) {
+            let started = [
+                self.telling.as_ref().map(|telling| &telling.tool_use),
+                self.watching.as_ref().map(|watching| &watching.tool_use),
+            ];
+            if started.contains(&Some(&tool_use)) {
                 continue;
             }
-            let outcome = Outcome::NotRun(STEERED.into());
-            self.append(
-                Item::Outcome {
-                    tool_use,
-                    call: None,
-                    outcome,
-                },
-                outputs,
-            );
+            let item = Item::Outcome {
+                tool_use,
+                call: None,
+                outcome: Outcome::NotRun(why.into()),
+            };
+            self.append(item, outputs);
         }
     }
 
@@ -983,14 +1000,6 @@ impl Mind {
         Some(outputs)
     }
 
-    /// Whether the model's answer to the request that carried `seen` is
-    /// still wanted: it is the request the mind waits on.
-    pub fn asks(&self, seen: u64) -> bool {
-        self.asking
-            .as_ref()
-            .is_some_and(|asking| asking.seen == seen)
-    }
-
     /// Takes the model's reply to the request that carried `seen`. A reply
     /// to any other request, such as one an interrupt or a prompt gave up on,
     /// is dropped.
@@ -1016,6 +1025,7 @@ impl Mind {
             if text.trim().is_empty() {
                 Item::Failed {
                     error: "the model wrote no summary of the conversation".into(),
+                    seen: Some(seen),
                 }
             } else {
                 // A mind carries on from the last step's prompts, the hands
@@ -1059,7 +1069,8 @@ impl Mind {
     }
 
     /// The model could not answer the request that carried `seen`. The mind
-    /// stops until it is prompted.
+    /// stops until it is prompted, and asks once more for a prompt the
+    /// request did not see: one that came while a summary was written.
     ///
     /// Unless the request showed images and the API refused what it holds
     /// ([`ModelError::refused`]): it may have been refused for one of them,
@@ -1085,7 +1096,15 @@ impl Mind {
             return outputs;
         }
         let error = self.tidy_error(&error.message);
-        self.append(Item::Failed { error }, &mut outputs);
+        self.append(
+            Item::Failed {
+                error,
+                seen: Some(seen),
+            },
+            &mut outputs,
+        );
+        // A prompt the request did not see is owed an answer.
+        self.drive(&mut outputs);
         outputs
     }
 
@@ -1143,35 +1162,17 @@ impl Mind {
     /// with nothing to stop does nothing.
     pub fn interrupt(&mut self) -> Vec<Output> {
         let mut outputs = Vec::new();
-        let asking = self.asking.take();
-        if asking.is_none() && matches!(self.next(), Next::Idle) {
+        if self.asking.is_none() && matches!(self.next(), Next::Idle) {
             return outputs;
         }
-        if let Some(asking) = asking {
-            outputs.push(Output::Abandon { seen: asking.seen });
-        }
+        self.give_up_asking(&mut outputs);
         self.unwatch(&mut outputs);
         // A message on its way may have arrived: its outcome is what the
         // mind it went to says.
-        let telling = self
-            .telling
-            .as_ref()
-            .map(|telling| telling.tool_use.clone());
-        for tool_use in self.unissued() {
-            if telling.as_ref() == Some(&tool_use) {
-                continue;
-            }
-            let outcome =
-                Outcome::NotRun("the turn was interrupted before this call started".into());
-            self.append(
-                Item::Outcome {
-                    tool_use,
-                    call: None,
-                    outcome,
-                },
-                &mut outputs,
-            );
-        }
+        self.forgo_unstarted(
+            "the turn was interrupted before this call started",
+            &mut outputs,
+        );
         self.append(
             Item::Paused {
                 reason: INTERRUPTED.into(),
@@ -1232,22 +1233,32 @@ impl Mind {
     /// mind it waits for is doing, as [`Status::report_now`] says it. What a
     /// mind said when it came to rest is kept, and one `now` leaves out is
     /// said to be working. A wait that has ended does nothing.
-    pub fn timed_out(&mut self, key: &str, mut now: BTreeMap<Name, Report>) -> Vec<Output> {
+    pub fn timed_out(&mut self, key: &str, now: BTreeMap<Name, Report>) -> Vec<Output> {
         let mut outputs = Vec::new();
-        let unheard = self.watching();
-        let Some(watching) = self
+        if self
             .watching
-            .as_mut()
-            .filter(|watching| watching.key == key)
-        else {
+            .as_ref()
+            .is_none_or(|watching| watching.key != key)
+        {
             return outputs;
+        }
+        self.hear_the_rest(now);
+        self.drive(&mut outputs);
+        outputs
+    }
+
+    /// Ends the wait in progress, if there is one, with what it has heard:
+    /// each mind it has not heard from is doing what `now` says, or is
+    /// working. The next drive stores what it heard.
+    fn hear_the_rest(&mut self, mut now: BTreeMap<Name, Report>) {
+        let unheard = self.watching();
+        let Some(watching) = self.watching.as_mut() else {
+            return;
         };
         for mind in unheard {
             let report = now.remove(&mind).unwrap_or(Report::Working);
             watching.reports.insert(mind, report);
         }
-        self.drive(&mut outputs);
-        outputs
     }
 
     /// Ends the wait in progress, if there is one.
@@ -1286,9 +1297,7 @@ impl Mind {
         if self.ended {
             return outputs;
         }
-        if let Some(asking) = self.asking.take() {
-            outputs.push(Output::Abandon { seen: asking.seen });
-        }
+        self.give_up_asking(&mut outputs);
         self.unwatch(&mut outputs);
         if let Some(telling) = self.telling.take()
             && self.outcome_of(&telling.tool_use).is_none()
@@ -1304,15 +1313,7 @@ impl Mind {
             };
             self.append(item, &mut outputs);
         }
-        for tool_use in self.unissued() {
-            let outcome = Outcome::NotRun("the mind ended before this call started".into());
-            let item = Item::Outcome {
-                tool_use,
-                call: None,
-                outcome,
-            };
-            self.append(item, &mut outputs);
-        }
+        self.forgo_unstarted("the mind ended before this call started", &mut outputs);
         let hands: Vec<Name> = self
             .hands
             .iter()
@@ -1897,14 +1898,21 @@ impl Mind {
         }
 
         // The round is closed. A pause or a failure after the last step holds
-        // the mind until a prompt follows it.
+        // the mind until a prompt follows it, or, for a failure, until a
+        // prompt the request that failed did not see: one stored while a
+        // summary was written comes before the failure of that summary.
         let round_at = step.map_or(0, |(at, ..)| at);
         let gate = self.items[round_at..]
             .iter()
             .rposition(|item| matches!(item, Item::Paused { .. } | Item::Failed { .. }))
             .map(|gate| round_at + gate);
         let unseen_from = match (gate, step) {
-            (Some(gate), _) => gate + 1,
+            (Some(gate), _) => match &self.items[gate] {
+                Item::Failed {
+                    seen: Some(seen), ..
+                } => self.local(*seen).clamp(round_at, gate + 1),
+                _ => gate + 1,
+            },
             (None, Some((_, seen, ..))) => self.local(seen),
             (None, None) => 0,
         };
@@ -2887,14 +2895,14 @@ impl Mind {
             .collect()
     }
 
-    /// Whether a prompt arrived after call `id` was made, in the round
-    /// that made it: a prompt mid-turn, which a call not yet started makes
-    /// way for.
+    /// Whether a prompt from outside arrived after call `id` was made, in
+    /// the round that made it: one that [steers](Mind::steer) the turn, which
+    /// a call not yet started makes way for.
     fn overtaken(&self, id: CallId) -> bool {
         self.round()
             .iter()
             .skip_while(|item| !matches!(item, Item::Call { id: of, .. } if *of == id))
-            .any(|item| matches!(item, Item::Prompt { .. }))
+            .any(|item| matches!(item, Item::Prompt { from: None, .. }))
     }
 
     /// The last step's tool uses that have neither a call nor an outcome.
