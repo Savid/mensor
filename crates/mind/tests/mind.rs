@@ -2040,6 +2040,45 @@ fn a_mind_that_trims_shows_older_results_as_notes_and_sums_up_only_when_trimming
     );
 }
 
+/// Plays four moves whose steps each reason at length, with a mind that
+/// trims every result but its newest and is or is not sent every step's
+/// reasoning, and says whether the mind trimmed.
+fn trims_past_long_reasoning(all_thinking: bool) -> bool {
+    let mut host = Host::with(Settings {
+        compact_at: Some(1_000),
+        own: MindSettings {
+            trim: Some(Trim { keep: 1, at: None }),
+            ..MindSettings::default()
+        },
+        all_thinking,
+        ..Settings::default()
+    });
+    host.attach(&hello("boot-1"));
+    host.prompt("play");
+    for n in 1..=4 {
+        let tool_use = format!("tu_{n}");
+        let step = vec![
+            reasoning(&"weighing the board, ".repeat(75)),
+            text(&format!("move {n}")),
+            bash(&tool_use, "move"),
+        ];
+        host.reply_costing(step, costing(if n < 4 { 300 } else { 600 }, 10));
+        host.result(n, json!(screen(n)));
+    }
+    host.stored
+        .iter()
+        .any(|item| matches!(item, Item::Trimmed { .. }))
+}
+
+#[test]
+fn a_trim_is_weighed_against_the_reasoning_the_model_is_sent() {
+    // Sent only the newest step's reasoning, leaving out three of four
+    // screens more than halves the conversation.
+    assert!(trims_past_long_reasoning(false));
+    // Sent every step's, it does not: the mind sums up and trims nothing.
+    assert!(!trims_past_long_reasoning(true));
+}
+
 #[test]
 fn a_mind_trimmed_on_demand_keeps_short_results_and_what_its_model_has_not_seen() {
     let mut host = Host::new();

@@ -81,7 +81,8 @@ fn last_since_summary(items: &[Item], named: impl Fn(&Item) -> Option<u64>) -> u
 /// all it may: a trim changes the conversation where the oldest image it
 /// leaves out was, and the model's cache is read only up to there. Trimmed
 /// with room to spare, the images that follow add to the conversation
-/// until the count is reached again.
+/// until the count is reached again. A trim for `max_bytes` alone keeps as
+/// many as fit.
 pub(crate) fn image_trim(
     items: &[Item],
     before: u64,
@@ -91,7 +92,7 @@ pub(crate) fn image_trim(
     let last_step = items
         .iter()
         .rposition(|item| matches!(item, Item::Step { .. }))?;
-    let past = |keep: usize| {
+    let past = |keep: usize, max_bytes: usize| {
         let mut count = 0;
         let mut bytes = 0_usize;
         for (at, media) in with_images(items, before) {
@@ -103,8 +104,13 @@ pub(crate) fn image_trim(
         }
         None
     };
-    let over = past(max_images)?;
-    Some(past(max_images.div_ceil(2)).map_or(over, |half| half.max(over)))
+    let over = past(max_images, max_bytes)?;
+    // Only past the count does a trim make room: one for bytes alone keeps
+    // as many as fit, as the count does not grow with them.
+    if past(max_images, usize::MAX).is_none() {
+        return Some(over);
+    }
+    Some(past(max_images.div_ceil(2), max_bytes).map_or(over, |half| half.max(over)))
 }
 
 /// The index after the newest result with images in the window of
@@ -149,22 +155,32 @@ fn held(media: &[Image]) -> usize {
 
 /// How many bytes of the conversation of `items` a request would send if
 /// every result before `trimmed` were left out, in place of what its trims
-/// say: its text, tool uses and results, but not its reasoning, of which a
-/// request sends little.
+/// say: its text, tool uses and results, and the reasoning of the steps
+/// asked `under` the fingerprint given. A host that sends the model only
+/// the newest step's reasoning, which is little, gives none.
 pub(crate) fn sent(
     items: &[Item],
     before: u64,
     max_results: usize,
     images: bool,
+    under: &str,
     trimmed: u64,
 ) -> usize {
-    let window = conversation(items, before, None, max_results, images, "", Some(trimmed));
+    let window = conversation(
+        items,
+        before,
+        None,
+        max_results,
+        images,
+        under,
+        Some(trimmed),
+    );
     let said = window.iter().flat_map(|message| &message.content);
     said.map(|content| match content {
         Content::Text(text) => text.len(),
         Content::ToolResult { text, images, .. } => text.len().saturating_add(image_bytes(images)),
         Content::ToolUse { name, input, .. } => name.len() + input.to_string().len(),
-        Content::Other(_) => 0,
+        Content::Other(value) => value.to_string().len(),
     })
     .fold(0, usize::saturating_add)
 }
@@ -810,6 +826,24 @@ mod tests {
         }
         // Past the first six, one trim for every four images, not one each.
         assert_eq!(trims, [6, 10]);
+    }
+
+    #[test]
+    fn an_image_trim_for_bytes_alone_keeps_as_many_as_fit() {
+        let mut items = vec![prompt("look")];
+        for n in 0..6_u32 {
+            let id = format!("t{n}");
+            items.push(step(u64::from(n) * 2 + 1, vec![tool_use(&id)]));
+            items.push(shown(&id, n + 1));
+        }
+        items.push(step(13, vec![tool_use("x")]));
+        // Six images within the count, each of four bytes, and room for five.
+        let before = image_trim(&items, 0, 6, 20).expect("past the bytes");
+        items.push(Item::ImagesTrimmed { before });
+        assert_eq!(
+            images_in(&window(&items, 0, usize::MAX, true, "")),
+            [2, 3, 4, 5, 6]
+        );
     }
 
     #[test]

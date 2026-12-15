@@ -81,7 +81,11 @@ forks, and the `Store` trait (`src/store.rs`).
   had not been shown before a summary is lost to it. This is accepted.
 - An image trim past the count keeps the newest half, rounded up, not all it
   may: each trim changes the conversation where it starts, and the model's
-  cache reads only up to there, so trims come once in several images.
+  cache reads only up to there, so trims come once in several images. A
+  trim for the byte limit alone keeps as many as fit.
+- Whether a trim halves the conversation counts the reasoning the request
+  carries: none when the model is sent only the newest step's, all of it
+  with `Settings::all_thinking`.
 - The image count limit spares results no step has seen. A request with
   images whose content the API refused (`ModelError::refused`: 400, 413,
   415 or 422), and an explicit `trim`, leave out all current images; after
