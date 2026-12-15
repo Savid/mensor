@@ -2369,6 +2369,75 @@ async fn a_mind_made_without_a_trim_trims_as_its_host_says() {
     assert!(told.contains(r"250\n"), "{told}");
 }
 
+/// A step that runs `command`, after reading `read` tokens.
+fn ran(id: &str, command: &str, read: u64) -> ModelReply {
+    ModelReply {
+        model: None,
+        content: vec![bash(id, command)],
+        stop: Stop::ToolUse,
+        usage: Usage {
+            input: read,
+            output: 10,
+            ..Usage::default()
+        },
+    }
+}
+
+#[tokio::test]
+async fn a_root_its_hand_starts_trims_by_itself_at_its_hosts_threshold() {
+    let config = Config {
+        mind: Settings {
+            own: MindSettings {
+                trim: Some(Trim {
+                    keep: 1,
+                    at: Some(1_000),
+                }),
+                ..MindSettings::default()
+            },
+            ..Settings::default()
+        },
+        ..Config::default()
+    };
+    let server = Server::start(config).await;
+    // A thousand bytes of output each, which the mind counts as 500 tokens.
+    let screen = |n: u32| format!("head -c 1000 /dev/zero | tr '\\0' {n}");
+    for (n, read) in [(1, 300), (2, 300), (3, 300), (4, 600)] {
+        let (id, command) = (format!("tu_{n}"), screen(n));
+        server.model.then_with(move |_| ran(&id, &command, read));
+    }
+    server.model.then(vec![text("Played.")]);
+    // No one made the mind: its hand starts it, with the host's settings.
+    let dir = tempfile::tempdir().unwrap();
+    let (_handle, _task) = server.hand(fresh("p1", "a1"), dir.path());
+    server.settled("p1").await;
+    server.prompt("p1", "play").await;
+    server.settled("p1").await;
+
+    // 600 read, 10 written and 500 of a new screen: past 1,000. The mind
+    // trimmed before its next request, by itself, and summed nothing up.
+    let history = server.history("p1");
+    assert!(
+        history
+            .iter()
+            .any(|item| matches!(item, Item::Trimmed { .. })),
+        "{history:?}"
+    );
+    assert!(
+        !history
+            .iter()
+            .any(|item| matches!(item, Item::Summary { .. }))
+    );
+    let requests = server.model.requests();
+    assert_eq!(requests.len(), 5);
+    assert!(requests.iter().all(|request| !request.text_only));
+    let told = told(&requests[4]);
+    assert!(
+        told.contains("left out") && !told.contains(&"3".repeat(1_000)),
+        "{told}"
+    );
+    assert!(told.contains(&"4".repeat(1_000)), "{told}");
+}
+
 #[tokio::test]
 async fn a_mind_that_ends_lets_its_hands_go_and_takes_nothing_more() {
     let server = Server::start(Config::default()).await;
