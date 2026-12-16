@@ -119,9 +119,7 @@ elements are Chrome's toolbar and an empty view of the page. When Chrome is in f
 through Chrome's DevTools socket (`@chrome_devtools_remote`, there while USB debugging is on; root may connect) and
 lists what its visual viewport shows after Chrome's own elements: links, buttons, fields and boxes to check, and the
 text of each block, up to 300 characters a block, placed in screen units through the bounds of Chrome's view. A tap by
-`text`, a `wait` for a text and `steps` work on them as on any element. Typing goes to the field a tap focused. Any app can
-bind that abstract name first, so the harness talks to the socket only when its peer's uid (`SO_PEERCRED`) is the owner
-of `/data/data/com.android.chrome`, and refuses it otherwise.
+`text`, a `wait` for a text and `steps` work on them as on any element. Typing goes to the field a tap focused.
 
 It only reads (`src/page.rs`):
 
@@ -266,7 +264,7 @@ rustup target add aarch64-unknown-linux-musl
 make build-android   # target/aarch64-unknown-linux-musl/harness/android-harness
 ```
 
-Dependencies are std, serde and serde_json, and `rustix` (`process` and `net`): to end a timed-out tool's whole
-process group and to read the uid behind Chrome's socket, without `unsafe`. The PNG's zlib stream is the harness's own
+Dependencies are std, serde and serde_json, and `rustix` (`process`): to end a timed-out tool's whole
+process group without `unsafe`. The PNG's zlib stream is the harness's own
 (`src/deflate.rs`: LZ77 and deflate's fixed Huffman codes), so no compression crate is needed; the tests decode it with
 `miniz_oxide`, a dev-dependency only.
