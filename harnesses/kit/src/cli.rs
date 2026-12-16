@@ -337,7 +337,7 @@ fn stop<H: Harness>(args: &Args, request: &Value) -> i32 {
     let deadline = started + Duration::from_millis(timeout);
     let paths = Paths::new(&args.dir);
     let record = Record::read(&paths);
-    let running = serving(&paths) || record.as_ref().is_some_and(|r| r.verify(&paths).is_ok());
+    let running = serving(&paths) || record.as_ref().is_some_and(|r| r.verify().is_ok());
     let mut said = None;
     if running && let Ok(stream) = UnixStream::connect(&paths.socket) {
         let left = deadline.saturating_duration_since(Instant::now());

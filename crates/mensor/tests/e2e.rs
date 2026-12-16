@@ -3294,8 +3294,7 @@ async fn a_harness_the_hand_offers_runs_under_its_policy_and_stops_with_it() {
     server.prompt("m", "tap it").await;
     server.settled("m").await;
 
-    // The model is offered the command as the harness gives it: a policy
-    // field is the model's to narrow, and the harness refuses wider.
+    // The model is offered the command as the harness gives it.
     let tools = &server.model.requests()[0].tools;
     let tap = tools.iter().find(|tool| tool.name == "tap").unwrap();
     assert_eq!(tap.input["properties"]["x"], json!({"type": "integer"}));

@@ -48,32 +48,6 @@ pub enum Kind {
     },
 }
 
-/// How a request's field narrows the startup policy's field of the same name. A request can only tighten the policy:
-/// what would loosen it is refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Narrow {
-    /// A list: the request's items must all be among the policy's, and they replace them.
-    Within,
-    /// A list: the request's items are added to the policy's.
-    Adds,
-    /// An integer: the request's may not exceed the policy's.
-    AtMost,
-    /// An integer: the request's may not be below the policy's.
-    AtLeast,
-}
-
-impl Narrow {
-    /// The word `schema` reports for it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Narrow::Within => "within",
-            Narrow::Adds => "adds",
-            Narrow::AtMost => "atMost",
-            Narrow::AtLeast => "atLeast",
-        }
-    }
-}
-
 /// One field of a request or the policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
@@ -85,8 +59,6 @@ pub struct Field {
     pub kind: Kind,
     /// Whether a request must carry it.
     pub required: bool,
-    /// On a policy field: how a request's field of the same name narrows it. Without one, no request may carry it.
-    pub narrow: Option<Narrow>,
 }
 
 impl Field {
@@ -169,7 +141,6 @@ impl Field {
             about,
             kind,
             required: false,
-            narrow: None,
         }
     }
 
@@ -177,13 +148,6 @@ impl Field {
     #[must_use]
     pub fn required(mut self) -> Field {
         self.required = true;
-        self
-    }
-
-    /// Makes a policy field narrowable by a request's field of the same name, by `rule`.
-    #[must_use]
-    pub fn narrows(mut self, rule: Narrow) -> Field {
-        self.narrow = Some(rule);
         self
     }
 
@@ -210,9 +174,6 @@ impl Field {
             }),
         };
         s["description"] = json!(self.about);
-        if let Some(rule) = self.narrow {
-            s["narrow"] = json!(rule.name());
-        }
         s
     }
 

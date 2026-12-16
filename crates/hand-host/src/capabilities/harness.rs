@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mensor_hand::{CallFuture, Capability};
-use mensor_protocol::{CapabilityDecl, MAX_MEDIA, MAX_MEDIA_BYTES, Media, OperationDecl, Reply};
+use mensor_protocol::{CapabilityDecl, MAX_FRAME_BYTES, Media, OperationDecl, Reply};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -31,14 +31,13 @@ const STOP_DEADLINE: Duration = Duration::from_secs(12);
 /// The most bytes read of a harness's schema.
 const MAX_SCHEMA: usize = 4 * 1024 * 1024;
 
-/// The most bytes of a request passed as one argument: harness-kit's
-/// daemon reads no longer request line.
+/// The most bytes of a request line harness-kit's daemon reads: the
+/// request, with the client's `,"policy":` and policy, and its newline.
 const MAX_REQUEST: usize = 64 * 1024;
 
-/// The most bytes of a reply read: as many images as a result carries, each
-/// at its limit, and 4 MiB for the rest. Past it the call fails rather than
-/// return part of a reply.
-const MAX_REPLY: usize = MAX_MEDIA * MAX_MEDIA_BYTES + 4 * 1024 * 1024;
+/// The most bytes of a reply read: as much as one message to the mind
+/// carries. Past it the call fails rather than return part of a reply.
+const MAX_REPLY: usize = MAX_FRAME_BYTES;
 
 /// The most bytes of the client's standard error kept for an error.
 const MAX_STDERR: usize = 4 * 1024;
@@ -156,6 +155,14 @@ impl Launch {
             Some(_) => return Err("the policy is not a JSON object".into()),
         };
         Ok(self)
+    }
+
+    /// The bytes the kit's client adds to a request line: `,"policy":`, the
+    /// policy, and the newline.
+    fn policy_len(&self) -> usize {
+        self.policy.as_ref().map_or(1, |policy| {
+            ",\"policy\":".len() + Value::Object(policy.clone()).to_string().len() + 1
+        })
     }
 
     /// The program, asked to end its session: `stop --timeout MS`.
@@ -309,10 +316,9 @@ fn blocking<T: Send>(work: impl Future<Output = T> + Send) -> Option<T> {
 /// starting it if none answers, and the reply comes back as the result:
 /// its `media` as the result's images, the rest as its output.
 ///
-/// The policy is the hand's: the daemon is started under it and keeps it,
-/// and a request can only narrow it, which harness-kit enforces. A field
-/// the model sends is passed on as it is, but for `cmd` and `policy`,
-/// which are the contract's.
+/// The policy is the hand's: the daemon is started under it and keeps it.
+/// A field the model sends is passed on as it is, but for `cmd` and
+/// `policy`, which are the contract's.
 ///
 /// A harness built is not yet its session's owner: a hand leaves alone a
 /// session it never drove, such as a daemon another run left, whether it
@@ -464,9 +470,10 @@ impl Harness {
             Ok(request) => request,
             Err(error) => return Reply::Error(error),
         };
-        if request.len() > MAX_REQUEST {
+        let room = MAX_REQUEST.saturating_sub(self.inner.launch.policy_len());
+        if request.len() >= room {
             return Reply::Error(format!(
-                "the request is more than {MAX_REQUEST} bytes of JSON"
+                "the request is more than {room} bytes of JSON, the room the policy leaves"
             ));
         }
         // The first request makes the session the hand's, whether or not it
@@ -884,7 +891,7 @@ exit 1
     }
 
     fn policy() -> Value {
-        json!({"allow": ["com.android.settings"], "deny": ["com.android.vending"]})
+        json!({"deny": ["com.android.vending"]})
     }
 
     #[test]
@@ -910,8 +917,6 @@ exit 1
         assert_eq!(names, ["look", "tap", "hold"]);
         let tap = &declared.operations[1];
         assert_eq!(tap.description, "Tap.");
-        // A policy field stays the model's to narrow: harness-kit refuses
-        // a request that would loosen the policy.
         assert_eq!(tap.input, schema(true, None)["commands"][1]["input"]);
     }
 
@@ -1025,6 +1030,22 @@ exit 1
         let _ = harness.call("tap", json!({"x": 1})).await;
         let (_, _, line) = fake.calls().pop().unwrap();
         assert!(line.contains(" --json --policy {} request "), "{line}");
+    }
+
+    #[tokio::test]
+    async fn a_policy_takes_its_bytes_from_the_request_line() {
+        let fake = Fake::new(&schema(true, None));
+        let big = json!({"deny": ["a".repeat(MAX_REQUEST / 2)]});
+        let harness = fake.load(Some(big)).unwrap();
+        // Alone it would fit; beside the policy it does not.
+        let most = "a".repeat(MAX_REQUEST * 3 / 4);
+        let refused = error(harness.call("tap", json!({"x": 1, "y": most})).await);
+        assert!(refused.contains("the room the policy leaves"), "{refused}");
+        assert!(
+            fake.calls()
+                .iter()
+                .all(|(_, _, line)| !line.contains(" request "))
+        );
     }
 
     #[tokio::test]

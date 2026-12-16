@@ -1,17 +1,17 @@
 //! The smallest harness: it remembers what it was told to say and says it back. It shows the shape a harness takes
-//! on the kit, and the kit's tests run the conformance check against it. Its startup policy bounds what it says: the
-//! only words allowed, words denied, and the most times a line repeats; a `say` can only tighten each.
+//! on the kit, and the kit's tests run the conformance check against it. Its startup policy names words it never says.
 
 #![forbid(unsafe_code)]
 
 use std::path::Path;
 
-use harness_kit::{Args, Field, Harness, Known, Narrow, Reason, Reply, Sessions, Spec, Trace};
+use harness_kit::{Args, Field, Harness, Known, Reason, Reply, Sessions, Spec, Trace};
 use serde::Serialize;
 
 struct Echo {
     said: Known<String>,
     count: u64,
+    deny: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -44,8 +44,6 @@ impl Harness for Echo {
             Spec::new("say", "Say a line, up to `times` times.")
                 .field(Field::line("text", "What to say.", 1, 200).required())
                 .field(Field::int("times", "How many times, 1 to 5.", 1, 5))
-                .field(Field::texts("allow", "The only words to say.", 16, (1, 32)))
-                .field(Field::texts("deny", "Words never to say.", 16, (1, 32)))
                 .operand("text"),
         ];
         // For the kit's tests only: a command that never returns, so `stop` has a wedged daemon to kill.
@@ -56,23 +54,12 @@ impl Harness for Echo {
     }
 
     fn policy_spec() -> Spec {
-        Spec::new("policy", "What may be said.")
-            .field(
-                Field::texts(
-                    "allow",
-                    "The only words said; a say's narrows it.",
-                    16,
-                    (1, 32),
-                )
-                .narrows(Narrow::Within),
-            )
-            .field(
-                Field::texts("deny", "Words never said; a say's adds to it.", 16, (1, 32))
-                    .narrows(Narrow::Adds),
-            )
-            .field(
-                Field::int("times", "The most times a line repeats.", 1, 5).narrows(Narrow::AtMost),
-            )
+        Spec::new("policy", "What is never said.").field(Field::texts(
+            "deny",
+            "Words never said.",
+            16,
+            (1, 32),
+        ))
     }
 
     // Each daemon keeps its own lines; two sessions never touch each other.
@@ -80,10 +67,15 @@ impl Harness for Echo {
         Sessions::Independent
     }
 
-    fn open(_: &Path, _: &Args) -> Result<Echo, String> {
+    fn open(_: &Path, policy: &Args) -> Result<Echo, String> {
         Ok(Echo {
             said: Known::Unknown,
             count: 0,
+            deny: policy
+                .texts("deny")
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
         })
     }
 
@@ -97,10 +89,9 @@ impl Harness for Echo {
             },
             "say" => {
                 let text = args.text("text").unwrap_or_default().to_owned();
-                let (allow, deny) = (args.texts("allow"), args.texts("deny"));
                 let barred = text
                     .split_whitespace()
-                    .find(|w| deny.contains(w) || (args.has("allow") && !allow.contains(w)));
+                    .find(|w| self.deny.iter().any(|d| d == w));
                 if let Some(word) = barred {
                     return Reply::refused(format!("{word:?} may not be said"));
                 }

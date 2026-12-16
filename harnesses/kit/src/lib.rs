@@ -29,7 +29,7 @@ pub use bounded::{Bounds, Env, Outcome, Verdict};
 pub use guard::Guards;
 pub use known::Known;
 pub use reply::{Event, Media, Reason, Reply, Trace};
-pub use spec::{Args, Field, Kind, Narrow, Spec};
+pub use spec::{Args, Field, Kind, Spec};
 
 /// Longest any action may run, in milliseconds. A harness's own time bounds stay within it, so the client's wait
 /// for a reply covers every command.
@@ -48,8 +48,7 @@ pub trait Harness: Sized {
     fn commands() -> Vec<Spec>;
 
     /// The startup policy's fields: values from the caller's configuration, given with `--policy` when the daemon
-    /// starts and kept for its life. A field that `narrows` lets a request's field of its name tighten it. None by
-    /// default.
+    /// starts and kept for its life. None by default.
     fn policy_spec() -> Spec {
         Spec::new("policy", "No policy.")
     }
@@ -58,8 +57,7 @@ pub trait Harness: Sized {
     /// `policy` the startup policy, checked against `policy_spec`.
     fn open(dir: &Path, policy: &Args) -> Result<Self, String>;
 
-    /// Answers one request, whose input the kit has checked against the command's `Spec` and merged with the policy:
-    /// a field the policy narrows holds what applies.
+    /// Answers one request, whose input the kit has checked against the command's `Spec`.
     fn handle(&mut self, command: &str, args: &Args) -> Reply;
 
     /// Ends the session, once, before the daemon exits.
