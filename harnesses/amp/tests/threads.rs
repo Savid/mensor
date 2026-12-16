@@ -681,6 +681,19 @@ fn an_answer_past_its_bound_is_an_error_even_when_curl_passes_it_on() {
 }
 
 #[test]
+fn an_answer_too_long_to_read_is_asked_for_in_fewer_items_or_found_by_its_label() {
+    let fake = Fake::start();
+    let dir = Dir::new("huge");
+    let mut amp = open(&dir.0, &fake, allowed());
+    // The listing before the thread is made, then the thread's own answer.
+    fake.fail("GET /user/threads", Trouble::Huge);
+    fake.fail("POST /threads", Trouble::Huge);
+    let reply = start(&mut amp, "h");
+    assert_eq!(reason(&reply), "done", "{reply}");
+    assert!(view(&reply).contains("found by its label"), "{reply}");
+}
+
+#[test]
 fn a_wait_rides_out_amp_unreached_for_a_round_and_saves_only_what_changed() {
     let fake = Fake::start();
     let dir = Dir::new("flaky");

@@ -208,8 +208,12 @@ impl Api {
         cursor: Option<&str>,
         until: Instant,
     ) -> Result<Page<Value>, Failure> {
-        let path = listing(&format!("/threads/{thread}/messages"), 100, cursor);
-        let answer = self.call("GET", &path, None, until, RETRIES)?;
+        let answer = self.page(
+            &format!("/threads/{thread}/messages"),
+            &[100, 20, 1],
+            cursor,
+            until,
+        )?;
         let items = answer["messages"].as_array().cloned().unwrap_or_default();
         Ok(Page {
             items,
@@ -223,8 +227,7 @@ impl Api {
         cursor: Option<&str>,
         until: Instant,
     ) -> Result<Page<Meta>, Failure> {
-        let path = listing("/user/threads", 50, cursor);
-        let answer = self.call("GET", &path, None, until, RETRIES)?;
+        let answer = self.page("/user/threads", &[50, 10, 1], cursor, until)?;
         let items = answer["threads"]
             .as_array()
             .map(|t| t.iter().filter_map(Meta::from).collect())
@@ -233,6 +236,23 @@ impl Api {
             items,
             next: next(&answer),
         })
+    }
+
+    /// One page of a listing, asked again for fewer items while its answer runs past `ANSWER_MAX`.
+    fn page(
+        &self,
+        path: &str,
+        limits: &[u32],
+        cursor: Option<&str>,
+        until: Instant,
+    ) -> Result<Value, Failure> {
+        for &limit in limits {
+            match self.call("GET", &listing(path, limit, cursor), None, until, RETRIES) {
+                Err(Failure::TooLong) => {}
+                answer => return answer,
+            }
+        }
+        Err(Failure::TooLong)
     }
 
     /// One request, sent up to `retries` more times while it fails retriably and time is left. The retries are here
@@ -342,6 +362,10 @@ impl Api {
                 Failure::Unreached(self.scrub(harness_kit::reply::clip(why.trim(), 300)))
             }
         };
+        // 63: `--max-filesize` stopped it.
+        if out.status.code() == Some(63) {
+            return Err(Failure::TooLong);
+        }
         let text = String::from_utf8_lossy(&out.stdout);
         let Some((body, code)) = text.rsplit_once(STATUS_MARK) else {
             return Err(unreached());
