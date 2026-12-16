@@ -151,11 +151,9 @@ pub struct MindStatus {
     /// The children a `wait` of its turn waits for.
     pub watching: Vec<Name>,
     /// Its calls running in the background, oldest first.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background: Vec<Background>,
     /// How many returns are held past the mind's wake budget for the owner's
     /// next prompt.
-    #[serde(default, skip_serializing_if = "is_zero")]
     pub held: usize,
     /// How many items its history holds.
     pub length: u64,
@@ -219,15 +217,6 @@ impl<'a> History<'a> {
             next: after.saturating_add(read),
         }
     }
-}
-
-/// Whether a count is none, and left out of what the API writes.
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's skip_serializing_if passes a reference"
-)]
-fn is_zero(count: &usize) -> bool {
-    *count == 0
 }
 
 fn listed<S: Serializer>(items: &&[Item], serializer: S) -> Result<S::Ok, S::Error> {
@@ -455,7 +444,8 @@ mod tests {
         assert_eq!(
             serde_json::to_value(status).unwrap(),
             json!({"name": "m", "origin": "root", "state": "working", "hands": ["a1"],
-                   "waiting": ["b2"], "watching": ["m.d3342iuj"], "length": 3})
+                   "waiting": ["b2"], "watching": ["m.d3342iuj"], "background": [], "held": 0,
+                   "length": 3})
         );
         let reply = PromptReply {
             status: Prompted::Accepted,
@@ -671,7 +661,7 @@ mod tests {
             serde_json::to_value(&made).unwrap(),
             json!({"name": "r2", "origin": "from", "from": {"mind": "k", "at": 41, "hand": "vm"},
                    "model": "claude-haiku-5-5", "state": "ended", "hands": [], "waiting": [],
-                   "watching": [], "length": 44})
+                   "watching": [], "background": [], "held": 0, "length": 44})
         );
         // A switched mind says what it was made with, and what it asks now.
         let switched = MindStatus {

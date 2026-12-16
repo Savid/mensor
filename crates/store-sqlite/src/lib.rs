@@ -63,7 +63,7 @@ const SCHEMA: &str = "
     CREATE INDEX summaries ON items (mind, at) WHERE kind = 'summary';
     CREATE INDEX knowing ON items (mind, at)
         WHERE kind IN ('summary', 'attached', 'cloned', 'released', 'forked', 'parted',
-                       'branched', 'ended');
+                       'branched', 'ended', 'call', 'returned');
     CREATE INDEX keys ON items (mind, key) WHERE key IS NOT NULL;
     COMMIT;
 ";
@@ -616,7 +616,7 @@ impl Store for SqliteStore {
                 "SELECT name FROM minds WHERE NOT EXISTS (SELECT 1 FROM items INDEXED BY knowing \
                  WHERE items.mind = minds.name AND items.kind = 'ended' \
                  AND items.kind IN ('summary', 'attached', 'cloned', 'released', 'forked', \
-                 'parted', 'branched', 'ended')) ORDER BY made",
+                 'parted', 'branched', 'ended', 'call', 'returned')) ORDER BY made",
             )
             .map_err(backend)?;
         let rows = select
@@ -682,7 +682,7 @@ fn unsigned(index: i64) -> Result<u64, StoreError> {
 
 #[cfg(test)]
 mod tests {
-    use mensor_mind::{KNOWING, Origin, RUNNING};
+    use mensor_mind::{KNOWING, Origin};
 
     use super::*;
 
@@ -797,7 +797,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(kinds(SCHEMA), KNOWING);
-        assert_eq!(kinds(KNOWN), [KNOWING.as_slice(), &RUNNING].concat());
+        assert_eq!(kinds(KNOWN), KNOWING);
     }
 
     #[test]

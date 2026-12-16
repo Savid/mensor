@@ -39,30 +39,12 @@ forks, and the `Store` trait (`src/store.rs`).
   run, never run on a hand the model was not told of. `fork` and
   `clone_hand` without `hand` are checked the same.
 - A call in the background (`MindTool::Background`) is an `Item::Call`
-  with `background`, stored with the outcome that ends its tool use, before
-  it is sent: a host that stops between them never holds one whose turn
-  waits on it, and a mind made from a history split between them
-  (`Mind::branch`) stores that outcome as unknown. It outlives its round:
-  `background` finds those running from the items held and the last
-  summary's `background`, which are those running at the summary's `from`,
-  and nothing before a `Parted` or `Branched`. How one ends is an
-  `Item::Returned`, told among the prompts in the same words every time,
-  its result quoted, and the returns between two steps within
-  `max_results` together, counted once quoted. It wakes a mind at rest as
-  a prompt does, and joins the next request of one that is not. A return
-  is `quiet`, and wakes nothing, when the mind let the call go (an
-  interrupt, a release, a `cancel`, or a fork or branch that cannot follow
-  it: those store it as unknown) or when `Settings::max_wakes` returns have
-  woken it since the owner last wrote (`Quiet::Held`). Only a return that
-  woke the mind from rest counts (`woke`): one that joined a turn, or that
-  a pause or a failure holds for a prompt, does not. The count is the
-  owner's: a summary carries it (`woke`), a fork's child and a mind made
-  from another's history start from none, and a message from the parent
-  or a child renews nothing, since a model's word must not buy more of a
-  model's time. A hello settles it as any call, and cancels any call the
-  hand runs that the mind no longer waits on. Its hand runs nothing else
-  until it returns. A mind's status read from the store finds those made
-  before its last step among what a store `known` gives (`RUNNING`).
+  with `background`, stored together with the outcome that ends its tool
+  use, before it is sent. How it ends is an `Item::Returned`. A summary
+  carries the calls running at its `from` (`background`). The wake budget
+  (`Settings::max_wakes`) is the owner's: only the owner's prompt renews
+  it. A store's `known` gives `call` and `returned` items too, so a status
+  read from the store knows the calls running.
 - Child names and fork budgets are decided here (`src/fork.rs`), never in a
   host.
 - Minds talk only to their parent and children. `Output::Tell` is a prompt

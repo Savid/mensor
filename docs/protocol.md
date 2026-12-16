@@ -118,11 +118,11 @@ A hello settles each call the mind sent that hand with no outcome yet:
 | the `boot` differs from the last one stored for this hand | records every such call as unknown, and sends none again |
 | the call is in `held` | takes that result |
 | it is in `running` | waits for its result, or cancels it if the turn was interrupted meanwhile |
-| its id is above `lastId` | sends it again under the same id, or records it as not run if the turn was interrupted meanwhile |
+| its id is above `lastId` | sends it again under the same id, or records it as not run if, since it was made, the turn was interrupted or a prompt steered it |
 | otherwise: read, and gone | records it as unknown |
 
 The first row that matches decides. A call the mind ran in the background
-is settled the same way. Then the mind acks every id in `held`, and
+is settled the same way, but an interrupt ends it at once, as unknown. Then the mind acks every id in `held`, and
 cancels every id in `running` it no longer waits on, such as one it let
 go while the hand was away.
 The model is told an unknown call may have run, and to check before

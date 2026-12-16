@@ -60,7 +60,7 @@ const SCHEMA: &str = "
     CREATE INDEX summaries ON items (mind, at) WHERE kind = 'summary';
     CREATE INDEX knowing ON items (mind, at)
         WHERE kind IN ('summary', 'attached', 'cloned', 'released', 'forked', 'parted',
-                       'branched', 'ended');
+                       'branched', 'ended', 'call', 'returned');
     CREATE INDEX keys ON items (mind, key) WHERE key IS NOT NULL;
     CREATE TABLE hold (
         taken bigint NOT NULL -- one more each time a host takes the schema
@@ -660,7 +660,7 @@ fn unsigned(index: i64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use mensor_mind::{KNOWING, RUNNING};
+    use mensor_mind::KNOWING;
 
     use super::*;
 
@@ -675,7 +675,7 @@ mod tests {
 
     #[test]
     fn the_kinds_read_as_known_are_those_a_mind_knows_by() {
-        assert_eq!(kinds(KNOWN), [KNOWING.as_slice(), &RUNNING].concat());
+        assert_eq!(kinds(KNOWN), KNOWING);
         assert_eq!(kinds(SCHEMA), KNOWING);
     }
 }

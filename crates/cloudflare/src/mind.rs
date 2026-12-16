@@ -337,9 +337,8 @@ impl Mind {
         let object = self.known(name)?;
         self.wake(&object).await?;
         let object = object.borrow();
-        // A mind here is never a fork, its one hand is always with it, and
-        // so its turn waits for no hand. It has no tools of the mind's own,
-        // so no calls in the background.
+        // A mind here is never a fork, and its one hand is always with it,
+        // so its turn waits for no hand.
         let status = MindStatus {
             mind: MindRecord::root(object.name().clone()),
             state: object.state(),

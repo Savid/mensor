@@ -886,7 +886,7 @@ async fn the_api_prompts_a_mind_and_follows_its_history() {
     assert_eq!(
         minds,
         json!([{"name": "m", "origin": "root", "state": "idle", "hands": ["a1"],
-                "waiting": [], "watching": [], "length": 3}])
+                "waiting": [], "watching": [], "background": [], "held": 0, "length": 3}])
     );
 
     let history: Value = http

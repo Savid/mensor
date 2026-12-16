@@ -180,8 +180,8 @@ nothing: it joins the next request. Only an interrupt, or the model's
   request. A call ends when its hand says so: a harness's own timeout is
   its deadline.
 - The model is told how a call in the background ended as a note that
-  says it is not the owner's, with its result quoted. The returns between
-  two of its steps share what one step's results may hold, and their
+  says it is not the owner's, with its result quoted. The returns told
+  together after a step share what one step's results may hold, and their
   images are noted, not shown.
 - After each prompt of the owner's, `--max-wakes` returns may wake a mind
   at rest; one that joins a busy turn wakes nothing and spends none. A
@@ -271,7 +271,7 @@ as `--trim-keep 8`.
 | Request | Does |
 | --- | --- |
 | `GET /v1/minds` | Every mind you may reach that has not ended. |
-| `GET /v1/minds/{m}` | `state`, `hands`, `waiting`, `watching`, `background` (the calls it runs in the background: never on Cloudflare, which offers no mind tools), `held` (those that ended past `--max-wakes`), `length`, `origin` and its settings. |
+| `GET /v1/minds/{m}` | `state`, `hands`, `waiting`, `watching`, `background` (the calls it runs in the background), `held` (those that ended past `--max-wakes`), `length`, `origin` and its settings. |
 | `PUT /v1/minds/{m}` | Makes `m` with settings of its own: [below](#making-a-mind). |
 | `POST /v1/minds/{m}/prompt` | `{"text", "key"?}`: 202 stored, 409 if `m` ended. A `key` makes retries safe: 200 if stored already, 409 if with other text. Mid-turn, it [steers](#hands) the turn. |
 | `POST /v1/minds/{m}/interrupt` | Stops the turn, and every call in the background, at rest too. |
