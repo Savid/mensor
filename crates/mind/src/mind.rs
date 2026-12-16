@@ -3514,14 +3514,13 @@ fn note(hands: &mut BTreeMap<Name, Hand>, kin: &mut Kin, ended: &mut bool, item:
 /// it would run on `then` (or on no one hand), and it would now run on `now`.
 /// The calls running in the background in `items`, oldest first: those the
 /// last summary carries and those made since, but for those that have
-/// returned. A fork's child or a mind made from another's history has none
-/// of what came before it.
+/// returned. A fork's child or a mind made from another's history is told
+/// each one ended when it was made, so it has none of what came before it.
 fn background(items: &[Item]) -> Vec<Background> {
     let mut running: Vec<Background> = Vec::new();
     for item in items {
         match item {
             Item::Summary { background, .. } => running.clone_from(background),
-            Item::Parted { .. } | Item::Branched { .. } => running.clear(),
             Item::Call {
                 id,
                 hand,

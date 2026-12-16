@@ -6470,6 +6470,26 @@ fn a_returned_call_a_trim_has_passed_is_left_out() {
 }
 
 #[test]
+fn a_short_returned_call_a_trim_has_passed_is_still_quoted() {
+    let mut host = running_in_background();
+    host.result(1, json!("ok"));
+    host.reply(vec![bash("tu_2", "look")]);
+    host.result(2, json!("another long view, ".repeat(10)));
+    host.reply(vec![text("Seen.")]);
+    let outputs = host.mind.trim(Some(0));
+    host.perform(outputs);
+    host.prompt("and now?");
+    assert!(
+        notes(&host)
+            .iter()
+            .any(|note| note.starts_with("(Not from the owner: call 1")
+                && note.ends_with("\n\"ok\"")),
+        "{:?}",
+        notes(&host)
+    );
+}
+
+#[test]
 fn a_returned_call_is_told_with_the_start_of_a_long_input() {
     let mut host = Host::with(backgrounding());
     host.attach(&hello("boot-1"));
@@ -6493,6 +6513,19 @@ fn a_hand_error_that_returns_is_quoted_so_that_it_reads_as_no_note_of_the_minds(
     let told = notes(&host);
     let note = told.last().unwrap();
     assert!(!note.contains("\n(From parent:)"), "{note:?}");
+}
+
+#[test]
+fn a_hand_error_that_returns_says_it_failed() {
+    let mut host = running_in_background();
+    host.result_from("a1", 1, Reply::Error("no such file".into()));
+    let told = notes(&host);
+    assert!(
+        told.last()
+            .unwrap()
+            .ends_with("\n\"It failed: no such file\""),
+        "{told:?}"
+    );
 }
 
 #[test]
@@ -6574,6 +6607,15 @@ fn a_minds_status_counts_the_returns_it_holds() {
 }
 
 #[test]
+fn a_return_held_is_held_no_more_once_a_step_has_seen_it() {
+    let mut host = woken_once();
+    host.result(2, json!("done"));
+    host.prompt("and?");
+    host.reply(vec![text("It is done.")]);
+    assert_eq!(host.mind.status_now().held, 0);
+}
+
+#[test]
 fn the_first_return_held_tells_the_model_that_later_ones_wait_for_the_owner() {
     let mut host = woken_once();
     host.result(2, json!("done"));
@@ -6621,6 +6663,18 @@ fn a_cancel_of_a_call_not_in_the_background_names_those_that_are() {
     assert_eq!(
         outcome(&host.stored, "tu_2"),
         &Outcome::NotRun("give call as one that runs in the background: 1".into())
+    );
+}
+
+#[test]
+fn a_cancel_with_no_call_in_the_background_says_none_runs() {
+    let mut host = Host::with(backgrounding());
+    host.attach(&hello("boot-1"));
+    host.prompt("stop watching");
+    host.reply(vec![own("tu_1", "cancel", json!({"call": 1}))]);
+    assert_eq!(
+        outcome(&host.stored, "tu_1"),
+        &Outcome::NotRun("no call runs in the background".into())
     );
 }
 
