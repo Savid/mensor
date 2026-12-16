@@ -111,12 +111,6 @@ pub(crate) struct SetDownloadBehavior<'a> {
 }
 method!("Browser.setDownloadBehavior", SetDownloadBehavior<'_> => Empty);
 
-#[derive(Serialize)]
-pub(crate) struct CancelDownload<'a> {
-    pub(crate) guid: &'a str,
-}
-method!("Browser.cancelDownload", CancelDownload<'_> => Empty);
-
 /// `Browser.downloadWillBegin`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -131,8 +125,6 @@ pub(crate) struct DownloadWillBegin {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DownloadProgress {
     pub(crate) guid: String,
-    #[serde(default)]
-    pub(crate) received_bytes: f64,
     pub(crate) state: String,
 }
 
@@ -141,6 +133,11 @@ pub(crate) struct DownloadProgress {
 #[derive(Serialize)]
 pub(crate) struct RunIfWaitingForDebugger {}
 method!("Runtime.runIfWaitingForDebugger", RunIfWaitingForDebugger => Empty);
+
+/// Stops the script running in a target, such as an `eval` that ran out of time.
+#[derive(Serialize)]
+pub(crate) struct TerminateExecution {}
+method!("Runtime.terminateExecution", TerminateExecution => Empty);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -371,54 +368,6 @@ pub(crate) struct InsertText<'a> {
     pub(crate) text: &'a str,
 }
 method!("Input.insertText", InsertText<'_> => Empty);
-
-// Fetch
-
-#[derive(Serialize)]
-pub(crate) struct FetchEnable {
-    pub(crate) patterns: [RequestPattern; 1],
-}
-method!("Fetch.enable", FetchEnable => Empty);
-
-/// Requests to hold: every one, of every kind, unless `resource_type`.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct RequestPattern {
-    pub(crate) url_pattern: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) resource_type: Option<&'static str>,
-    pub(crate) request_stage: &'static str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ContinueRequest<'a> {
-    pub(crate) request_id: &'a str,
-}
-method!("Fetch.continueRequest", ContinueRequest<'_> => Empty);
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct FailRequest<'a> {
-    pub(crate) request_id: &'a str,
-    pub(crate) error_reason: &'static str,
-}
-method!("Fetch.failRequest", FailRequest<'_> => Empty);
-
-/// `Fetch.requestPaused`.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct RequestPaused {
-    pub(crate) request_id: String,
-    pub(crate) request: PausedRequest,
-    #[serde(default)]
-    pub(crate) resource_type: String,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct PausedRequest {
-    pub(crate) url: String,
-}
 
 #[derive(Serialize)]
 pub(crate) struct BrowserClose {}

@@ -1,29 +1,23 @@
 //! What the harness keeps up to date between requests, on the CDP reader thread as each event arrives: the tabs,
-//! every new target set up to be checked before it runs, every request held until its host is checked, dialogs and
-//! downloads. An action that sees an event knows the state already holds it.
-//!
-//! The reader thread is the one exception to "no idle wakeups": the browser asks about each request a page makes,
-//! whether or not a request of the caller is running, and a request no one answers never goes. It wakes only for
-//! the browser's events, and never waits for the browser: what needs answers runs in a thread of its own.
+//! every new target attached so what it starts is seen too, dialogs and downloads. An action that sees an event
+//! knows the state already holds it. The reader wakes only for the browser's events, and never waits for the
+//! browser: what needs answers runs in a thread of its own.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 
-use crate::allow::{self, Allow, Verdict};
 use serde::Deserialize;
 
 use crate::cdp::{Client, Event, Hook, lock};
-use crate::downloads::{Downloads, Step};
+use crate::downloads::Downloads;
 use crate::methods::{
-    AttachedToTarget, CancelDownload, CloseTarget, ContinueRequest, DetachedFromTarget,
-    DialogOpening, DownloadProgress, DownloadWillBegin, Enable, FailRequest, FetchEnable,
-    FrameNavigated, RequestPattern, RequestPaused, RunIfWaitingForDebugger, SetAutoAttach,
+    AttachedToTarget, DetachedFromTarget, DialogOpening, DownloadProgress, DownloadWillBegin,
+    Enable, FrameNavigated, RunIfWaitingForDebugger, SetAutoAttach,
 };
 
-/// The most refused documents, notes and hosts kept between two views.
+/// The most notes kept between two views.
 const KEPT: usize = 20;
-const HOSTS_KEPT: usize = 5;
 
 /// One tab the harness is attached to.
 #[derive(Clone, Debug)]
@@ -32,7 +26,7 @@ pub(crate) struct Tab {
     pub(crate) short: String,
     pub(crate) target: String,
     pub(crate) session: String,
-    /// Set up to be checked and running.
+    /// Set up and running.
     pub(crate) ready: bool,
     /// The loader of the document the tab shows: refs are of that document.
     pub(crate) loader: String,
@@ -41,26 +35,13 @@ pub(crate) struct Tab {
     pub(crate) dialog: Option<(String, String)>,
 }
 
-/// What was refused, or happened on its own, since the caller last read a page.
-#[derive(Debug, Default)]
-pub(crate) struct Blocked {
-    /// Documents: pages and frames, each with why.
-    pub(crate) documents: Vec<String>,
-    /// Every other request: how many, and some of their hosts.
-    pub(crate) others: usize,
-    pub(crate) hosts: BTreeSet<String>,
-    /// Anything else the caller should know, such as a download cancelled.
-    pub(crate) notes: Vec<String>,
-}
-
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) tabs: Vec<Tab>,
     next: u32,
-    pub(crate) blocked: Blocked,
+    /// What happened on its own since the caller last read a page, such as a download.
+    pub(crate) notes: Vec<String>,
     pub(crate) downloads: Downloads,
-    /// The allow list of the running request, which narrows the session's while it runs.
-    pub(crate) narrow: Option<Allow>,
 }
 
 impl State {
@@ -79,8 +60,8 @@ impl State {
     }
 
     pub(crate) fn note(&mut self, note: String) {
-        if self.blocked.notes.len() < KEPT {
-            self.blocked.notes.push(note);
+        if self.notes.len() < KEPT {
+            self.notes.push(note);
         }
     }
 }
@@ -132,16 +113,16 @@ impl Shared {
     }
 }
 
-/// The hook that keeps `shared` up to date and holds requests to `allow`.
-pub(crate) fn hook(shared: Arc<Shared>, allow: Allow) -> Arc<Hook> {
+/// The hook that keeps `shared` up to date.
+pub(crate) fn hook(shared: Arc<Shared>) -> Arc<Hook> {
     Arc::new(move |client: &Client, event: Option<&Event>| match event {
-        Some(event) => take(client, &shared, &allow, event),
+        Some(event) => take(client, &shared, event),
         // The browser is gone: whoever waits on the state sees it.
         None => shared.wake(),
     })
 }
 
-fn take(client: &Client, shared: &Arc<Shared>, allow: &Allow, event: &Event) {
+fn take(client: &Client, shared: &Arc<Shared>, event: &Event) {
     let session = event.session.as_deref();
     let params = &event.params;
     match event.method.as_str() {
@@ -186,56 +167,29 @@ fn take(client: &Client, shared: &Arc<Shared>, allow: &Allow, event: &Event) {
                 }
             });
         }
-        "Fetch.requestPaused" => {
-            if let Ok(paused) = RequestPaused::deserialize(params) {
-                pass(client, shared, allow, session, &paused);
-            }
-        }
         "Browser.downloadWillBegin" => {
             if let Ok(begun) = DownloadWillBegin::deserialize(params) {
-                let step = shared.change(|state| {
+                shared.change(|state| {
                     state
                         .downloads
-                        .begin(&begun.guid, &begun.suggested_filename)
+                        .begin(&begun.guid, &begun.suggested_filename);
                 });
-                download(client, shared, &begun.guid, step);
             }
         }
         "Browser.downloadProgress" => {
             if let Ok(progress) = DownloadProgress::deserialize(params) {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "a byte count, clamped at 0, well under 2^53"
-                )]
-                let received = progress.received_bytes.max(0.0) as u64;
-                let step = shared.change(|state| {
-                    state
-                        .downloads
-                        .progress(&progress.guid, received, &progress.state)
+                shared.change(|state| {
+                    if let Some(note) = state.downloads.progress(&progress.guid, &progress.state) {
+                        state.note(crate::field(&note, crate::MAX_FIELD));
+                    }
                 });
-                download(client, shared, &progress.guid, step);
             }
         }
         _ => {}
     }
 }
 
-/// Does what [`Downloads`] says for download `guid`.
-fn download(client: &Client, shared: &Shared, guid: &str, step: Step) {
-    match step {
-        Step::Go => {}
-        Step::Note(note) => {
-            shared.change(|state| state.note(crate::field(&note, crate::MAX_FIELD)));
-        }
-        Step::Cancel(note) => {
-            shared.change(|state| state.note(crate::field(&note, crate::MAX_FIELD)));
-            client.post(None, &CancelDownload { guid });
-        }
-    }
-}
-
-/// The kinds of target that load anything: each is checked before it runs.
+/// The kinds of target that load anything: each has what it starts attached too.
 const LOADS: [&str; 5] = [
     "page",
     "iframe",
@@ -244,8 +198,8 @@ const LOADS: [&str; 5] = [
     "service_worker",
 ];
 
-/// Takes a new target: a tab is listed; anything that loads is set up to be checked, and to have what it starts
-/// set up too, before it runs. The setup waits for the browser's answers, so it runs in a thread of its own.
+/// Takes a new target: a tab is listed; anything that loads has what it starts attached too, before it runs. The
+/// setup waits for the browser's answers, so it runs in a thread of its own.
 fn attach(client: &Client, shared: &Arc<Shared>, attached: AttachedToTarget) {
     let kind = attached.target_info.kind.clone();
     let page = kind == "page";
@@ -277,17 +231,7 @@ fn attach(client: &Client, shared: &Arc<Shared>, attached: AttachedToTarget) {
                 wait_for_debugger_on_start: true,
                 flatten: true,
             };
-            let fetch = FetchEnable {
-                patterns: [RequestPattern {
-                    url_pattern: "*",
-                    resource_type: None,
-                    request_stage: "Request",
-                }],
-            };
-            if client.send(session, &nested).is_err() || client.send(session, &fetch).is_err() {
-                refuse(&client, &attached);
-                return;
-            }
+            let _ = client.send(session, &nested);
         }
         if page {
             let _ = client.send(session, &Enable {});
@@ -305,73 +249,9 @@ fn attach(client: &Client, shared: &Arc<Shared>, attached: AttachedToTarget) {
             }
         });
     };
-    // A target whose setup cannot start is never set up, so never runs: it waits for the debugger.
     let _ = std::thread::Builder::new()
         .name("browser-attach".to_owned())
         .spawn(setup);
-}
-
-/// Never runs a target the harness could not set up to be checked: a tab is closed, and anything else is left
-/// waiting, so it never runs.
-fn refuse(client: &Client, attached: &AttachedToTarget) {
-    if attached.target_info.kind == "page" {
-        client.post(
-            None,
-            &CloseTarget {
-                target_id: &attached.target_info.target_id,
-            },
-        );
-    }
-}
-
-/// What the browser may do with a request for `url`: the session's allow list, narrowed by the running request's.
-pub(crate) fn verdict(allow: &Allow, narrow: Option<&Allow>, url: &str) -> Verdict {
-    match allow.verdict(url) {
-        Verdict::Pass => narrow.map_or(Verdict::Pass, |narrow| narrow.verdict(url)),
-        Verdict::NotAllowed => Verdict::NotAllowed,
-    }
-}
-
-/// Lets a held request go on if it may, and fails it otherwise. It answers without waiting for the browser.
-fn pass(
-    client: &Client,
-    shared: &Shared,
-    allow: &Allow,
-    session: Option<&str>,
-    paused: &RequestPaused,
-) {
-    let url = &paused.request.url;
-    let verdict = shared.change(|state| {
-        let verdict = verdict(allow, state.narrow.as_ref(), url);
-        if verdict != Verdict::Pass {
-            let blocked = &mut state.blocked;
-            if paused.resource_type == "Document" {
-                if blocked.documents.len() < KEPT {
-                    blocked.documents.push(url.clone());
-                }
-            } else {
-                blocked.others += 1;
-                if blocked.hosts.len() < HOSTS_KEPT
-                    && let Some(host) = allow::host(url)
-                {
-                    blocked.hosts.insert(host);
-                }
-            }
-        }
-        verdict
-    });
-    let id = paused.request_id.as_str();
-    if verdict == Verdict::Pass {
-        client.post(session, &ContinueRequest { request_id: id });
-    } else {
-        client.post(
-            session,
-            &FailRequest {
-                request_id: id,
-                error_reason: "BlockedByClient",
-            },
-        );
-    }
 }
 
 #[cfg(test)]
@@ -379,42 +259,6 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-
-    fn allow(patterns: &[&str]) -> Allow {
-        Allow::new(&patterns.iter().map(|&p| p.to_owned()).collect::<Vec<_>>()).unwrap()
-    }
-
-    #[test]
-    fn a_request_narrows_the_allow_list_and_never_widens_it() {
-        let session = allow(&["example.org", "*.example.com"]);
-        let narrow = allow(&["example.org", "evil.test"]);
-        assert_eq!(
-            verdict(&session, None, "https://a.example.com/"),
-            Verdict::Pass
-        );
-        assert_eq!(
-            verdict(&session, Some(&narrow), "https://example.org/"),
-            Verdict::Pass
-        );
-        assert_eq!(
-            verdict(&session, Some(&narrow), "https://a.example.com/"),
-            Verdict::NotAllowed
-        );
-        assert_eq!(
-            verdict(&session, Some(&narrow), "https://evil.test/"),
-            Verdict::NotAllowed
-        );
-        // Any host, narrowed to one.
-        let open = Allow::default();
-        assert_eq!(
-            verdict(&open, Some(&allow(&["example.org"])), "https://other.org/"),
-            Verdict::NotAllowed
-        );
-        assert_eq!(
-            verdict(&open, Some(&allow(&["10.0.0.1"])), "http://10.0.0.1/"),
-            Verdict::Pass
-        );
-    }
 
     #[test]
     fn a_change_wakes_a_waiter() {
@@ -426,7 +270,7 @@ mod tests {
             changing.change(|state| state.note("x".to_owned()));
         });
         let got = shared.wait_for(Instant::now() + Duration::from_secs(10), |state| {
-            state.blocked.notes.first().cloned()
+            state.notes.first().cloned()
         });
         assert_eq!(got.as_deref(), Some("x"));
         assert!(started.elapsed() < Duration::from_secs(5));

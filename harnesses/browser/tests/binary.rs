@@ -45,10 +45,14 @@ fn the_schema_offers_every_command_and_the_policy() {
         ]
     );
     let policy = &schema["policy"]["properties"];
-    for field in ["allow", "downloads", "download_max", "eval", "profile"] {
-        assert!(policy.get(field).is_some(), "the policy has no {field}");
-    }
-    assert_eq!(policy["allow"]["narrow"], "within");
+    let mut fields: Vec<&str> = policy
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(fields, ["downloads", "profile"]);
 }
 
 struct Session {
@@ -82,7 +86,7 @@ impl Drop for Session {
 }
 
 #[test]
-fn a_session_through_the_client_holds_to_its_policy() {
+fn a_session_through_the_client_keeps_its_policy() {
     assert!(
         std::env::var_os("CHROMIUM_BIN").is_some(),
         "this test needs CHROMIUM_BIN set to a Chromium or Chrome binary"
@@ -90,27 +94,8 @@ fn a_session_through_the_client_holds_to_its_policy() {
     let session = Session {
         dir: std::path::Path::new("/tmp")
             .join(format!("browser-harness-bin-{}", std::process::id())),
-        policy: r#"{"allow": ["example.org"]}"#.to_owned(),
+        policy: r#"{"downloads": "/tmp/browser-harness-bin-downloads"}"#.to_owned(),
     };
-    // Refused before anything starts: not on the allow list.
-    let (code, reply) = session.run(&["open", "http://127.0.0.1:9/"]);
-    assert_eq!(code, 64, "{reply}");
-    assert!(
-        reply["stopped"]["detail"]
-            .as_str()
-            .unwrap()
-            .contains("not on the allow list"),
-        "{reply}"
-    );
-    let (code, reply) = session.run(&["open", "--allow", "example.com", "about:blank"]);
-    assert_eq!(code, 64, "{reply}");
-    assert!(
-        reply["stopped"]["detail"]
-            .as_str()
-            .unwrap()
-            .contains("policy"),
-        "{reply}"
-    );
     let (code, reply) = session.run(&["open", "about:blank"]);
     assert_eq!(code, 0, "{reply}");
     assert!(
@@ -153,10 +138,7 @@ fn sessions_are_independent_unless_a_profile_is_kept() {
         schema["sessions"].as_str().unwrap().to_owned()
     };
     assert_eq!(sessions(None), "independent");
-    assert_eq!(
-        sessions(Some(r#"{"allow": ["example.org"]}"#)),
-        "independent"
-    );
+    assert_eq!(sessions(Some(r#"{"downloads": "/tmp/d"}"#)), "independent");
     assert_eq!(
         sessions(Some(r#"{"profile": "/tmp/browser-harness-profile"}"#)),
         "shared"

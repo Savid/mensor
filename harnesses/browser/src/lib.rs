@@ -4,13 +4,10 @@
 //! ref, and acts on refs: `click r15`, `type --ref r3 pear`. A screenshot is there for when the layout matters.
 //!
 //! The daemon owns the browser: started on the first command, in a process group of its own with CDP on a pipe, so
-//! it opens no port, and started again if it dies. Every request the browser makes, in any tab, frame or worker, of
-//! any kind, is held until its host is checked against the startup policy's allow list, and refused if it may not
-//! go; each new tab, frame and worker is set up to be checked before it runs.
+//! it opens no port, and started again if it dies.
 
 #![forbid(unsafe_code)]
 
-mod allow;
 mod cdp;
 mod downloads;
 mod keys;
@@ -28,27 +25,19 @@ mod watch;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use harness_kit::{Args, Field, Harness, Narrow, Reason, Reply, Sessions, Spec, Trace};
+use harness_kit::{Args, Field, Harness, Reason, Reply, Sessions, Spec, Trace};
 
-use crate::allow::Allow;
 use crate::outcome::{Fail, Outcome};
 use crate::session::{Session, Settings};
 
 /// The most characters of a title, URL or other line about the page that the page itself chooses.
 pub(crate) const MAX_FIELD: usize = 200;
 
-/// The most bytes downloads take unless the policy says otherwise.
-const DOWNLOAD_MAX: u64 = 200 * 1024 * 1024;
-
 /// Default and longest time bounds, in milliseconds.
 const LOAD_MS: u64 = 20_000;
 const WAIT_MS: u64 = 5_000;
 const TIMEOUT_MAX_MS: u64 = 120_000;
 const SCROLL_PX: u64 = 600;
-
-/// Most hosts an allow list holds, and the longest.
-const HOSTS_MAX: usize = 64;
-const HOST_MAX: usize = 255;
 
 const REF: &str = "A ref from the last snapshot, such as r15.";
 
@@ -70,30 +59,19 @@ pub struct Browser {
     dir: PathBuf,
     /// How the browser starts, or why it cannot.
     settings: Result<Settings, String>,
-    eval: bool,
     session: Option<Session>,
     started: Instant,
-}
-
-fn allow_field(about: &'static str) -> Field {
-    Field::texts("allow", about, HOSTS_MAX, (1, HOST_MAX))
 }
 
 fn timeout(about: &'static str) -> Field {
     Field::int("timeout_ms", about, 1, TIMEOUT_MAX_MS)
 }
 
-/// A command that may load pages: it takes an allow list that narrows the policy's while it runs, and a time bound.
-fn loads(spec: Spec, default_ms: u64) -> Spec {
-    let about = if default_ms == LOAD_MS {
-        "How long to wait for a page it loads, in ms (20000 unless set)."
-    } else {
-        "How long to wait, in ms (5000 unless set)."
-    };
-    spec.field(allow_field(
-        "Hosts it may load from while it runs: only some of the policy's allow list, or, with none there, any.",
+/// A command that may load pages: it takes a time bound.
+fn loads(spec: Spec) -> Spec {
+    spec.field(timeout(
+        "How long to wait for a page it loads, in ms (20000 unless set).",
     ))
-    .field(timeout(about))
 }
 
 /// The browser binary: `CHROMIUM_BIN`, or the first Chromium on `PATH`.
@@ -110,23 +88,16 @@ impl Browser {
     /// The browser for session directory `dir` under `policy`. The browser starts on the first command that needs
     /// it.
     pub fn with_policy(dir: &Path, policy: &Args) -> Result<Browser, String> {
-        let hosts: Vec<String> = policy
-            .texts("allow")
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let allow = Allow::new(&hosts)?;
         let settings = browser_bin().map(|bin| Settings {
             bin,
             profile: policy.text("profile").map(PathBuf::from),
-            allow,
-            downloads: policy.text("downloads").map(PathBuf::from),
-            download_max: policy.int("download_max").unwrap_or(DOWNLOAD_MAX),
+            downloads: policy
+                .text("downloads")
+                .map_or_else(|| dir.join("downloads"), PathBuf::from),
         });
         Ok(Browser {
             dir: dir.to_path_buf(),
             settings,
-            eval: policy.flag("eval"),
             session: None,
             started: Instant::now(),
         })
@@ -150,31 +121,18 @@ impl Browser {
     }
 
     fn act(&mut self, command: &str, args: &Args, trace: &mut Trace) -> Result<Outcome, Fail> {
-        if command == "eval" && !self.eval {
-            return Err(Fail(
-                Reason::Refused,
-                "eval is off: the policy's eval turns it on".to_owned(),
-            ));
-        }
         if command == "tabs" && self.session.as_ref().is_none_or(|s| s.gone().is_some()) {
             return Ok(Outcome {
                 view: "no browser is running: open starts one\n".to_owned(),
                 ..Outcome::default()
             });
         }
-        let narrow = if args.has("allow") {
-            let hosts: Vec<String> = args.texts("allow").into_iter().map(str::to_owned).collect();
-            Some(Allow::new(&hosts).map_err(|why| Fail(Reason::Refused, why))?)
-        } else {
-            None
-        };
         let default_ms = if command == "wait" { WAIT_MS } else { LOAD_MS };
         let until =
             Instant::now() + Duration::from_millis(args.int("timeout_ms").unwrap_or(default_ms));
         let session = self.session(trace)?;
-        session.narrow(narrow);
         let text = |name: &str| args.text(name);
-        let result = match command {
+        match command {
             "open" => session.open(
                 text("url").unwrap_or_default(),
                 args.flag("new_tab"),
@@ -221,9 +179,7 @@ impl Browser {
                 Reason::Refused,
                 format!("there is no command {other}"),
             )),
-        };
-        session.narrow(None);
-        result
+        }
     }
 }
 
@@ -231,20 +187,18 @@ impl Harness for Browser {
     const NAME: &'static str = "browser-harness";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const ABOUT: &'static str = "A headless Chromium the daemon owns: pages read as accessibility trees with refs to \
-                                 act on, screenshots, tabs and history, every request held to the policy's hosts.";
+                                 act on, screenshots, tabs and history.";
 
     fn commands() -> Vec<Spec> {
         vec![
             loads(
                 Spec::new(
                     "open",
-                    "Open a web page (http, https or about:blank) in the current tab, or a new one, wait for it to \
-                     load, and show its snapshot.",
+                    "Open a URL in the current tab, or a new one, wait for it to load, and show its snapshot.",
                 )
                 .field(Field::line("url", "The page's URL.", 1, 4096).required())
                 .field(Field::flag("new_tab", "Open it in a new tab."))
                 .operand("url"),
-                LOAD_MS,
             ),
             Spec::new("tabs", "The open tabs, and which is current. Starts no browser."),
             Spec::new("tab", "Make a tab current, by its id from tabs, and show its snapshot.")
@@ -263,7 +217,6 @@ impl Harness for Browser {
                 Spec::new("click", "Click an element, wait for any page it opens, and show the snapshot.")
                     .field(Field::line("ref", REF, 2, 24).required())
                     .operand("ref"),
-                LOAD_MS,
             ),
             loads(
                 Spec::new(
@@ -276,7 +229,6 @@ impl Harness for Browser {
                 .field(Field::flag("append", "Keep what the element holds and add to it."))
                 .field(Field::flag("submit", "Press Enter after typing."))
                 .operand("text"),
-                LOAD_MS,
             ),
             loads(
                 Spec::new(
@@ -287,7 +239,6 @@ impl Harness for Browser {
                 .field(Field::line("key", "The key.", 1, 16).required())
                 .field(Field::texts("modifiers", "Held while it is pressed: alt, ctrl, meta, shift.", 4, (3, 7)))
                 .operand("key"),
-                LOAD_MS,
             ),
             Spec::new("scroll", "Scroll the page, or the element with ref, and show the snapshot.")
                 .field(Field::int("px", "How far, in CSS pixels (600 unless set).", 1, 100_000))
@@ -300,8 +251,8 @@ impl Harness for Browser {
             )
             .field(Field::flag("full", "The whole page, not only what is in view."))
             .field(Field::line("ref", REF, 2, 24)),
-            loads(Spec::new("back", "Go back a page in the current tab, past pages refused, and show it."), LOAD_MS),
-            loads(Spec::new("forward", "Go forward a page in the current tab, past pages refused, and show it."), LOAD_MS),
+            loads(Spec::new("back", "Go back a page in the current tab, and show it.")),
+            loads(Spec::new("forward", "Go forward a page in the current tab, and show it.")),
             Spec::new(
                 "wait",
                 "Wait until text appears in, or gone disappears from, the page's text and title; with neither, until \
@@ -318,17 +269,15 @@ impl Harness for Browser {
                 )
                 .field(Field::flag("accept", "Accept it (OK), not dismiss it (Cancel)."))
                 .field(Field::line("text", "What to answer a prompt with.", 0, 2000)),
-                LOAD_MS,
             ),
             loads(
                 Spec::new(
                     "eval",
-                    "Run JavaScript in the current page and show its value as JSON. Refused unless the policy's eval \
-                     is on.",
+                    "Run JavaScript in the current page and show its value as JSON. A script still running when \
+                     time runs out is stopped.",
                 )
                 .field(Field::text("js", "The script: an expression, or a promise to wait for.", 1, 65_536).required())
                 .operand("js"),
-                LOAD_MS,
             ),
         ]
     }
@@ -336,28 +285,14 @@ impl Harness for Browser {
     fn policy_spec() -> Spec {
         Spec::new(
             "policy",
-            "What the browser may reach and keep. Each request is checked against it; a command's allow narrows it.",
-        )
-        .field(
-            allow_field(
-                "Hosts the browser may load anything from: example.org, or *.example.org for it and every host under \
-                 it. Without it, any.",
-            )
-            .narrows(Narrow::Within),
+            "Where the browser keeps what outlives it.",
         )
         .field(Field::line(
             "downloads",
-            "A directory downloads are saved to. Without it, downloads are refused.",
+            "A directory downloads are saved to. Without it, downloads in the session directory.",
             1,
             4096,
         ))
-        .field(Field::int(
-            "download_max",
-            "The most bytes the downloads directory may hold, those there already included (200 MiB unless set).",
-            1,
-            1 << 40,
-        ))
-        .field(Field::flag("eval", "eval may run JavaScript in the page."))
         .field(Field::line(
             "profile",
             "A profile directory kept between browsers: cookies and logins. Without it, each browser starts with a \

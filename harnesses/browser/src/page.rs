@@ -11,8 +11,8 @@ use crate::methods::{
     Clip, Evaluate, Evaluated, GetContentQuads, GetFullAxTree, GetLayoutMetrics, GetTargetInfo,
     ScrollIntoViewIfNeeded,
 };
-use crate::outcome::{Dialog, Fail, Outcome, blocked_lines, refusal, refused};
-use crate::session::{READ, Session, UNTRUSTED};
+use crate::outcome::{Dialog, Fail, Outcome, note_lines, refused};
+use crate::session::{READ, Session};
 use crate::settle::Settled;
 use crate::snapshot;
 use crate::watch::Tab;
@@ -21,7 +21,7 @@ use crate::{MAX_FIELD, field};
 impl Session {
     // Reading the page.
 
-    /// The page after an action, and why the action stopped: a dialog, a refused page, a new tab or the page
+    /// The page after an action, and why the action stopped: a dialog, a new tab or the page
     /// still loading. If the page cannot be read, the action still was done, and the reply says so, so it is not
     /// done again.
     pub(crate) fn finish(
@@ -67,10 +67,6 @@ impl Session {
                 "the page opened a dialog; answer it with dialog",
             );
         }
-        if let Some(blocked) = out.facts.blocked.last() {
-            let detail = refusal(&blocked.url);
-            out.unless_stopped(Reason::Guard, detail);
-        }
         if !opened.is_empty() {
             out.unless_stopped(Reason::Changed, format!("opened {}", opened.join(", ")));
         }
@@ -84,7 +80,7 @@ impl Session {
         out
     }
 
-    /// The header of a page: its tab, title and URL, and what was refused or happened since the last view.
+    /// The header of a page: its tab, title and URL, and what happened since the last view.
     pub(crate) fn header(
         &mut self,
         out: &mut Outcome,
@@ -109,8 +105,8 @@ impl Session {
         out.facts.tab = Some(tab.short.clone());
         out.facts.url = Known::Seen { value: url, at };
         out.facts.title = Known::Seen { value: title, at };
-        let blocked = std::mem::take(&mut self.shared.state().blocked);
-        blocked_lines(out, &blocked, trace);
+        let notes = std::mem::take(&mut self.shared.state().notes);
+        note_lines(out, &notes, trace);
         if let Some((kind, message)) = &tab.dialog {
             let _ = writeln!(
                 out.view,
@@ -160,7 +156,6 @@ impl Session {
                 };
             }
         });
-        out.view.push_str(UNTRUSTED);
         out.view.push_str(&snapshot.text);
         let title = out.facts.title.value().cloned().unwrap_or_default();
         Ok(format!("{title}\n{}", snapshot.whole))
