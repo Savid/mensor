@@ -67,9 +67,11 @@ While iterating, test the crate you touched: `cargo test -p mensor-mind`.
   Each is a program mensor runs through `--harness`, not a library it links.
 - Neither side depends on the other: `make boundary` checks both, over
   every dependency a crate reaches with every feature on, the relative
-  paths a tracked file names, and symlinks. A path built at compile time,
-  by `concat!` or a build script, is not caught: do not build one. A
-  package's side is its folder, `crates/` or `harnesses/`, never its name.
+  paths a tracked file names, and symlinks. `make boundary-isolated`, in
+  CI, builds each side without the other's folder, so it also catches a
+  path built at compile time, by `concat!` or a build script: do not build
+  one. A package's side is its folder, `crates/` or `harnesses/`, never
+  its name.
 - The two sides share one lock, toolchain and `deny.toml`, so a harness
   that adds a second version of a crate mensor uses fails `make deny`.
 - `test-tty`, in both `check-mensor` and `check-harnesses`, builds
