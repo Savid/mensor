@@ -13,6 +13,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rustix::process::{Pid, Signal, kill_process_group};
+
 use crate::cdp::{self, Client, lock};
 
 /// The script `sh` runs: the browser and its arguments are `$0` and `$@`.
@@ -44,13 +46,10 @@ impl Owned {
     /// Kills the browser and every process it started.
     pub(crate) fn kill(&mut self) {
         // The process group outlives its leader while any member runs, so it is killed whether or not the
-        // browser itself has exited. `kill` with a negative pid is the one way to signal a group without `unsafe`.
-        let _ = Command::new("kill")
-            .args(["-9", "--", &format!("-{}", self.group)])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        // browser itself has exited.
+        if let Some(group) = i32::try_from(self.group).ok().and_then(Pid::from_raw) {
+            let _ = kill_process_group(group, Signal::KILL);
+        }
         self.wait_exit(Duration::from_secs(2));
     }
 }
