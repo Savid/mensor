@@ -215,6 +215,41 @@ without `--policy` takes the daemon's. The harness has no list of its own.
 `schema` reports `"sessions": "shared"`, whatever the policy: a phone has one screen, so two daemons on one
 device tap, type and launch over each other. A caller runs one session per device at a time.
 
+## Phone setup
+
+What it needs, and why:
+
+- root (Magisk or the like): Chrome's DevTools socket and `setup.sh` need it; as the shell user it still reads and works
+  the screen;
+- Android 11 or later: the helper's floor (tested on LineageOS, which it does not need);
+- `uiautomator` in `/system/bin`: the fallback for reading elements when the helper cannot start;
+- Chrome's DevTools socket (`chrome_devtools_remote`, there while USB debugging is on): page text and `net`; without it,
+  Chrome is read from its elements only. Incognito (a secure window) is never read or recorded;
+- no PIN, pattern or password lock: with `wake` a swipe-only lock is taken away, a secure one never is.
+
+Setting it up:
+
+1. Root the phone, turn on USB debugging in the developer options, and install adb on the computer.
+2. Build and push the binary: `make build-android`, then `adb push` it and `su -c cp` it to a root-only place such as
+   `/data/adb/android-harness`.
+3. Speed it up with `setup.sh`, as root: animations off (the clear win), Chrome and Settings compiled with `speed`,
+   Wi-Fi low-latency mode. It prints what it changed; `--boot` keeps a root-only copy and a `service.d` hook that runs
+   it after every boot, since a boot or an app update undoes some of it; `--revert` puts it all back.
+
+   ```sh
+   adb push harnesses/android/setup.sh /data/local/tmp/
+   adb shell "su -c 'sh /data/local/tmp/setup.sh'"      # or --boot, or --revert
+   ```
+
+   Together with a top-app boost, these took a `look` from 254 to 208 ms and a screenshot from 380 to 342 ms on the
+   phone they were measured on. Some kernels take such a boost for the app in front or for touches (schedtune or
+   uclamp, in the vendor's power HAL configuration); where it lives differs by phone, so nothing here sets it.
+4. Start the daemon from the caller with `--dir` and `--policy`, as above.
+
+Yours to choose: which apps to `allow` and `deny` (deny the root manager, `com.topjohnwu.magisk`, and any app holding
+secrets; see [the policy](#the-policy)), whether to use `wake`, `dark` and `light`, whether to use `--boot`, and where
+the binary and its `--dir` live.
+
 ## Building
 
 From the repository's root:
