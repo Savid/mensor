@@ -834,6 +834,13 @@ fn only_what_input_text_can_type_is_typed() {
         let reply = call(&mut phone, "type", &[text]);
         assert_eq!(reply.reason(), Reason::Refused, "{text}");
     }
+    // Its length is in characters: what is wrong with 300 of them is that they cannot be typed.
+    let reply = call(&mut phone, "type", &["é".repeat(300).as_str()]);
+    assert!(
+        reply.stopped.detail.contains("cannot be typed"),
+        "{}",
+        reply.stopped.detail
+    );
     assert!(device(&mut phone).acts().is_empty());
 }
 
