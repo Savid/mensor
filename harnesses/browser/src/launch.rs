@@ -7,13 +7,14 @@
 //! its script.
 
 use std::io::Read;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 
 use crate::cdp::{self, Client, lock};
 
@@ -27,11 +28,16 @@ const STDERR_KEPT: usize = 4 * 1024;
 const LAST_WORDS: Duration = Duration::from_millis(200);
 
 /// The browser this harness started. Dropping it kills the browser's process group.
+///
+/// The browser is not reaped until its group has been killed: while it is unreaped its pid, the group's id, cannot be
+/// reused, so the signal cannot reach another group.
 pub(crate) struct Owned {
     group: u32,
     /// Says the browser has exited, once.
     exited: Receiver<()>,
     done: bool,
+    /// Dropped once the group has been killed, which lets the watching thread reap the browser.
+    reap: Option<Sender<()>>,
 }
 
 impl Owned {
@@ -46,9 +52,12 @@ impl Owned {
     /// Kills the browser and every process it started.
     pub(crate) fn kill(&mut self) {
         // The process group outlives its leader while any member runs, so it is killed whether or not the
-        // browser itself has exited.
-        if let Some(group) = i32::try_from(self.group).ok().and_then(Pid::from_raw) {
-            let _ = kill_process_group(group, Signal::KILL);
+        // browser itself has exited; but only once, before the browser may be reaped.
+        if let Some(reap) = self.reap.take() {
+            if let Some(group) = i32::try_from(self.group).ok().and_then(Pid::from_raw) {
+                let _ = kill_process_group(group, Signal::KILL);
+            }
+            drop(reap);
         }
         self.wait_exit(Duration::from_secs(2));
     }
@@ -145,22 +154,53 @@ pub(crate) fn launch(
         return Err("the browser's pipes could not be made".to_owned());
     };
     let (tell, exited) = mpsc::channel();
+    let (reap, killed) = mpsc::channel();
     let owned = Owned {
         group,
         exited,
         done: false,
+        reap: Some(reap),
     };
     cdp::over_pipe(client, requests, to, from)?;
-    watch_exit(child, stderr, client.clone(), tell)?;
+    watch_exit(child, stderr, client.clone(), tell, killed)?;
     Ok(owned)
 }
 
-/// Waits for the browser to exit, in a thread of its own, then fails the client with why.
+/// Waits until `pid` has exited, leaving it unreaped.
+fn exit_of(pid: u32) -> std::io::Result<ExitStatus> {
+    let pid = i32::try_from(pid)
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    loop {
+        match waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        ) {
+            // A wait status as `wait` gives it: the code in the second byte, or the signal and 0x80 for a core.
+            Ok(Some(status)) => {
+                return Ok(ExitStatus::from_raw(match status.exit_status() {
+                    Some(code) => code << 8,
+                    None => {
+                        status.terminating_signal().unwrap_or_default()
+                            | if status.dumped() { 0x80 } else { 0 }
+                    }
+                }));
+            }
+            Ok(None) | Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Waits for the browser to exit, in a thread of its own, then fails the client with why; reaps it once `killed`
+/// says its group has been killed, or its owner is gone.
 fn watch_exit(
     mut child: Child,
     mut stderr: std::process::ChildStderr,
     client: Client,
-    tell: mpsc::Sender<()>,
+    tell: Sender<()>,
+    killed: Receiver<()>,
 ) -> Result<(), String> {
     let said = Arc::new(Mutex::new(Vec::<u8>::new()));
     let (heard, last) = mpsc::channel::<()>();
@@ -186,7 +226,7 @@ fn watch_exit(
     std::thread::Builder::new()
         .name("browser-exit".to_owned())
         .spawn(move || {
-            let status = child.wait();
+            let status = exit_of(child.id());
             // Its last words, if they come soon: a process it started may hold its standard error open.
             let _ = last.recv_timeout(LAST_WORDS);
             let text = String::from_utf8_lossy(&lock(&said)).into_owned();
@@ -207,6 +247,8 @@ fn watch_exit(
                 format!("the browser exited ({how}): {}", crate::field(&line, 300))
             });
             let _ = tell.send(());
+            let _ = killed.recv();
+            let _ = child.wait();
         })
         .map_err(|e| format!("no thread to watch the browser: {e}"))?;
     Ok(())
