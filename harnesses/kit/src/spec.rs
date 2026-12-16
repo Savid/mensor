@@ -6,7 +6,8 @@ use serde_json::{Map, Value, json};
 /// What a field holds, with its bounds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// A string of `min` to `max` bytes. With `line`, it holds no control characters other than tab.
+    /// A string of `min` to `max` characters (Unicode scalar values, as JSON Schema's `minLength` and `maxLength`
+    /// count them). With `line`, it holds no control characters other than tab.
     Text { min: usize, max: usize, line: bool },
     /// An integer from `min` to `max`.
     Int { min: u64, max: u64 },
@@ -14,7 +15,7 @@ pub enum Kind {
     Flag,
     /// One of these words.
     Choice(&'static [&'static str]),
-    /// A list of `min` to `max` strings, each of `each.0` to `each.1` bytes, none with a control character.
+    /// A list of `min` to `max` strings, each of `each.0` to `each.1` characters, none with a control character.
     Texts {
         min: usize,
         max: usize,
@@ -190,8 +191,8 @@ impl Field {
         let control = |s: &str, tab: bool| s.chars().any(|c| c.is_control() && !(tab && c == '\t'));
         match (&self.kind, value) {
             (Kind::Text { min, max, line }, Value::String(s)) => {
-                if !(*min..=*max).contains(&s.len()) {
-                    return Err(format!("{name} takes {min} to {max} bytes"));
+                if !(*min..=*max).contains(&s.chars().count()) {
+                    return Err(format!("{name} takes {min} to {max} characters"));
                 }
                 if *line && control(s, true) {
                     return Err(format!("{name} takes one line, without control characters"));
@@ -207,14 +208,15 @@ impl Field {
             (Kind::Choice(words), _) => Err(format!("{name} takes one of {}", words.join(", "))),
             (Kind::Texts { min, max, each }, Value::Array(items)) => {
                 let fits = |v: &Value| {
-                    v.as_str()
-                        .is_some_and(|s| (each.0..=each.1).contains(&s.len()) && !control(s, false))
+                    v.as_str().is_some_and(|s| {
+                        (each.0..=each.1).contains(&s.chars().count()) && !control(s, false)
+                    })
                 };
                 if (*min..=*max).contains(&items.len()) && items.iter().all(fits) {
                     Ok(())
                 } else {
                     Err(format!(
-                        "{name} takes {min} to {max} texts, each of {} to {} bytes on one line",
+                        "{name} takes {min} to {max} texts, each of {} to {} characters on one line",
                         each.0, each.1
                     ))
                 }
@@ -517,15 +519,31 @@ mod tests {
         let bad = |v: Value| s.check(obj(v)).unwrap_err();
         assert!(bad(json!({})).contains("needs keys"));
         assert!(bad(json!({"keys": "ls", "colour": 1})).contains("takes only keys, guard"));
-        assert!(bad(json!({"keys": "123456789"})).contains("1 to 8 bytes"));
+        assert!(bad(json!({"keys": "123456789"})).contains("1 to 8 characters"));
         assert!(bad(json!({"keys": "a\nb"})).contains("one line"));
         assert!(bad(json!({"keys": "a", "quiet_ms": 101})).contains("10 to 100"));
         assert!(bad(json!({"keys": "a", "quiet_ms": -1})).contains("10 to 100"));
         assert!(bad(json!({"keys": "a", "guard": ["1", "2", "3"]})).contains("1 to 2 texts"));
-        assert!(bad(json!({"keys": "a", "guard": ["toolong"]})).contains("1 to 5 bytes"));
+        assert!(bad(json!({"keys": "a", "guard": ["toolong"]})).contains("1 to 5 characters"));
         assert!(bad(json!({"keys": "a", "mode": "c"})).contains("one of a, b"));
         assert!(bad(json!({"keys": "a", "enter": 1})).contains("true or false"));
         assert!(s.check(obj(json!({"keys": "a\tb"}))).is_ok());
+    }
+
+    #[test]
+    fn a_length_counts_characters_as_the_schema_does() {
+        let s = spec();
+        // Eight 'é' are 16 bytes, past the bound in bytes but within maxLength's 8 characters.
+        assert!(s.check(obj(json!({"keys": "é".repeat(8)}))).is_ok());
+        assert!(s.check(obj(json!({"keys": "é".repeat(9)}))).is_err());
+        assert!(
+            s.check(obj(json!({"keys": "a", "guard": ["ééééé"]})))
+                .is_ok()
+        );
+        assert!(
+            s.check(obj(json!({"keys": "a", "guard": ["éééééé"]})))
+                .is_err()
+        );
     }
 
     #[test]

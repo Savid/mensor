@@ -2,7 +2,7 @@
 //! goes to `curl` on its standard input as a config line, never in its arguments or environment, and is cut out of any
 //! text the API or `curl` answers with. Every request ends by a deadline.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,8 @@ pub enum Failure {
     Unreached(String),
     /// The API answered with an error status and its `error`.
     Status(u16, String),
+    /// The answer ran past `ANSWER_MAX` bytes, and was not read further.
+    TooLong,
 }
 
 impl Failure {
@@ -39,7 +41,7 @@ impl Failure {
         match self {
             Failure::Unreached(_) => true,
             Failure::Status(code, _) => matches!(code, 408 | 429) || *code >= 500,
-            Failure::NoKey | Failure::Late => false,
+            Failure::NoKey | Failure::Late | Failure::TooLong => false,
         }
     }
 
@@ -49,6 +51,7 @@ impl Failure {
             Failure::NoKey => "AMP_API_KEY is not set for the harness".to_owned(),
             Failure::Late => "Amp did not answer in the time given".to_owned(),
             Failure::Unreached(why) => format!("Amp was not reached: {why}"),
+            Failure::TooLong => format!("Amp answered more than {ANSWER_MAX} bytes"),
             Failure::Status(400, why) => {
                 format!("Amp refused the request as malformed (400: {why})")
             }
@@ -306,9 +309,26 @@ impl Api {
                 .write_all(config.as_bytes())
                 .map_err(|e| Failure::Unreached(format!("curl took no config: {e}")))?;
         }
-        let out = child
+        // `--max-filesize` misses an answer whose size is not given ahead, such as a chunked one, so the output is cut
+        // here too: the body at its bound, the status mark and a status, and one byte more to tell it went past.
+        let mut stdout = Vec::new();
+        let most = ANSWER_MAX + STATUS_MARK.len() as u64 + 3;
+        let read = match child.stdout.take() {
+            Some(pipe) => pipe.take(most + 1).read_to_end(&mut stdout).map(drop),
+            None => Ok(()),
+        };
+        if read.is_err() || stdout.len() as u64 > most {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(match read {
+                Err(e) => Failure::Unreached(format!("curl's output was not read: {e}")),
+                Ok(()) => Failure::TooLong,
+            });
+        }
+        let mut out = child
             .wait_with_output()
             .map_err(|e| Failure::Unreached(format!("curl failed: {e}")))?;
+        out.stdout = stdout;
         let unreached = || {
             if Instant::now() >= until {
                 Failure::Late

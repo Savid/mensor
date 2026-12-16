@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::daemon::{Paths, request, request_object, serve, serving};
-use crate::reply::{Reason, Reply, UNPRINTED, UNREACHED};
+use crate::reply::{REPLY_MAX, Reason, Reply, UNPRINTED, UNREACHED};
 use crate::session::{self, Record};
 use crate::spec::from_command_line;
 use crate::{ACTION_MAX_MS, Harness, policy, schema_for, specs};
@@ -295,13 +295,20 @@ fn exchange(
         .set_write_timeout(Some(wait.max(Duration::from_millis(1))))
         .and_then(|()| (&*stream).write_all(line.as_bytes()))
         .map_err(|e| Exchange::Failed(format!("cannot send the request: {e}")))?;
-    line.clear();
+    let mut reply = Vec::new();
+    // One more byte than a reply may hold, to tell a reply at the bound from one past it.
     let read = stream
         .set_read_timeout(Some(wait.max(Duration::from_millis(1))))
-        .and_then(|()| BufReader::new(stream).read_line(&mut line));
+        .and_then(|()| {
+            BufReader::new(stream.take(REPLY_MAX as u64 + 1)).read_until(b'\n', &mut reply)
+        });
     match read {
         Ok(0) => Err(Exchange::Closed),
-        Ok(_) => Ok(line),
+        Ok(_) if reply.len() > REPLY_MAX => Err(Exchange::Failed(format!(
+            "the reply is longer than {REPLY_MAX} bytes, the most a reply line may hold"
+        ))),
+        Ok(_) => String::from_utf8(reply)
+            .map_err(|e| Exchange::Failed(format!("cannot read the reply: {e}"))),
         Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
             Err(Exchange::Late)
         }
@@ -549,6 +556,37 @@ mod tests {
             } else {
                 crate::Sessions::Shared
             }
+        }
+    }
+
+    #[test]
+    fn a_reply_line_past_its_bound_fails_without_being_read_whole() {
+        let (client, mut daemon) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            let mut request = String::new();
+            BufReader::new(&daemon).read_line(&mut request).unwrap();
+            let chunk = vec![b'x'; 1 << 20];
+            // Twice the bound and more, so a client that read it all would hold it all; it stops when the client goes.
+            for _ in 0..=2 * REPLY_MAX / chunk.len() {
+                if daemon.write_all(&chunk).is_err() {
+                    return;
+                }
+            }
+            let _ = daemon.write_all(b"\n");
+        });
+        let args = parse(&["say", "hi"]).unwrap();
+        let read = exchange(
+            &client,
+            &args,
+            &json!({"cmd": "say"}),
+            Duration::from_secs(10),
+        );
+        drop(client);
+        writer.join().unwrap();
+        match read {
+            Err(Exchange::Failed(why)) => assert!(why.contains("longer than"), "{why}"),
+            Err(_) => panic!("the reply was not read"),
+            Ok(line) => panic!("a reply of {} bytes was taken", line.len()),
         }
     }
 

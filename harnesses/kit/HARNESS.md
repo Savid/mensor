@@ -138,6 +138,8 @@ with nothing done. The specification is the schema: what `schema` prints and wha
 value, so they cannot drift.
 
 Every input is bounded: integers by minimum and maximum, strings by length, lists by length and each item's length.
+A string's length counts characters (Unicode scalar values), as JSON Schema's `minLength` and `maxLength` do, not
+bytes; the whole request line is bounded in bytes, at 64 KiB.
 
 ## Reply
 
@@ -166,6 +168,8 @@ The client exits 6 when it cannot print a reply, and 1 when it cannot reach a da
   fit.
 - `media` holds at most 4 images, each `image/png`, `image/jpeg` or `image/webp` and at most 4 MiB of standard
   base64.
+- The reply line, newline included, is at most 32 MiB: the media at their bound and as much again for the rest. The
+  client reads no further, and exits 1 with an error that says the reply was too long.
 - `facts` is an object. A fact whose source matters is a `Known`: `{"source": "seen", "value": …, "at": …}`,
   `remembered` and `told` likewise, or `{"source": "unknown"}`. `at` is the harness's own clock: a turn, or
   milliseconds since the session began.
