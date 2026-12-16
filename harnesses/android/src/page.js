@@ -1,0 +1,105 @@
+// What a page shows in its visual viewport: the controls one can tap or type into, and the text runs, each with its
+// box in CSS pixels from the viewport's top left. Run by android-harness in an isolated world of its own, so the
+// page's scripts never see it; it reads and changes nothing. Bounded: at most MAX items of at most TEXT characters,
+// and NODES text nodes looked at.
+(() => {
+  const MAX = 150, TEXT = 300, NODES = 6000;
+  const vv = window.visualViewport;
+  const left = vv ? vv.offsetLeft : 0, top = vv ? vv.offsetTop : 0;
+  const width = vv ? vv.width : innerWidth, height = vv ? vv.height : innerHeight;
+  const out = { v: document.visibilityState, w: width, h: height, i: [] };
+  if (out.v !== 'visible' || !document.body) return out;
+  const CONTROL = 'a[href],button,input,textarea,select,summary,[role=button],[role=link],[role=tab],' +
+    '[role=menuitem],[role=checkbox],[role=switch],[role=searchbox],[role=textbox],[role=combobox],' +
+    '[contenteditable=""],[contenteditable=true]';
+  const shown = (e) => !e.checkVisibility ||
+    e.checkVisibility({ opacityProperty: true, visibilityProperty: true, checkOpacity: true, checkVisibilityCSS: true });
+  // A box clipped to the viewport, or null when none of it is on it.
+  const clip = (r) => {
+    const x1 = Math.max(r.left - left, 0), y1 = Math.max(r.top - top, 0);
+    const x2 = Math.min(r.right - left, width), y2 = Math.min(r.bottom - top, height);
+    return x2 - x1 >= 1 && y2 - y1 >= 1 ? [x1, y1, x2 - x1, y2 - y1] : null;
+  };
+  const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, TEXT);
+  // Whether a tap at the middle of `box` reaches `e`: not something drawn over it, such as a sticky header, nor a
+  // drawer kept out of sight under the page.
+  const reached = (e, box) => {
+    const at = document.elementFromPoint(left + box[0] + box[2] / 2, top + box[1] + box[3] / 2);
+    return !!at && (at === e || e.contains(at));
+  };
+  const items = [];
+  for (const e of document.querySelectorAll(CONTROL)) {
+    if (items.length >= MAX * 2) break;
+    const box = clip(e.getBoundingClientRect());
+    if (!box || e.disabled || !shown(e) || !reached(e, box)) continue;
+    const tag = e.tagName, role = e.getAttribute('role'), type = (e.getAttribute('type') || '').toLowerCase();
+    const aria = e.getAttribute('aria-label');
+    let kind = tag === 'A' || role === 'link' ? 'link' : 'button', text = '', hint = '', checked = false;
+    if (tag === 'INPUT' && type === 'hidden') continue;
+    if ((tag === 'INPUT' && (type === 'checkbox' || type === 'radio')) || role === 'checkbox' || role === 'switch') {
+      kind = 'check';
+      checked = e.checked === true || e.getAttribute('aria-checked') === 'true';
+      text = clean(aria || (e.labels && e.labels[0] && e.labels[0].innerText) || e.title);
+    } else if (tag === 'INPUT' && ['submit', 'button', 'reset', 'image'].includes(type)) {
+      text = clean(e.value || e.alt || aria || e.title);
+    } else if (tag === 'INPUT' || tag === 'TEXTAREA' || e.isContentEditable ||
+      ['searchbox', 'textbox', 'combobox'].includes(role)) {
+      kind = 'edit';
+      text = type === 'password' ? '' : clean(typeof e.value === 'string' ? e.value : e.innerText);
+      hint = clean(e.placeholder || aria || e.title);
+    } else if (tag === 'SELECT') {
+      text = clean(e.selectedOptions && e.selectedOptions[0] ? e.selectedOptions[0].text : aria);
+    } else {
+      const img = e.querySelector('img[alt]');
+      text = clean(e.innerText || aria || e.title || (img && img.alt));
+    }
+    if (text || hint || kind === 'edit') items.push([kind, text, box, hint, checked]);
+  }
+  // Text runs: the text of one block, links' text included, listed when some of it is outside any control.
+  const blocks = new Map(), runs = new Map();
+  const blockOf = (el) => {
+    const path = [];
+    let e = el, found = document.body;
+    while (e && e !== document.body) {
+      if (blocks.has(e)) { found = blocks.get(e); break; }
+      path.push(e);
+      const display = getComputedStyle(e).display;
+      if (display !== 'inline' && display !== 'contents') { found = e; break; }
+      e = e.parentElement;
+    }
+    for (const p of path) blocks.set(p, found);
+    return found;
+  };
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const range = document.createRange();
+  let looked = 0, n;
+  while ((n = walker.nextNode()) && looked++ < NODES) {
+    const p = n.parentElement;
+    if (!p || !n.data.trim()) continue;
+    range.selectNodeContents(n);
+    const box = clip(range.getBoundingClientRect());
+    if (!box || !shown(p)) continue;
+    const key = blockOf(p);
+    let run = runs.get(key);
+    if (!run) {
+      if (runs.size >= MAX * 2) break;
+      run = { t: '', box, own: false };
+      runs.set(key, run);
+    } else {
+      const r = run.box, x2 = Math.max(r[0] + r[2], box[0] + box[2]), y2 = Math.max(r[1] + r[3], box[1] + box[3]);
+      r[0] = Math.min(r[0], box[0]);
+      r[1] = Math.min(r[1], box[1]);
+      r[2] = x2 - r[0];
+      r[3] = y2 - r[1];
+    }
+    if (run.t.length < TEXT) run.t += n.data;
+    if (!p.closest(CONTROL)) run.own = true;
+  }
+  for (const [block, run] of runs) {
+    const text = clean(run.t);
+    if (run.own && text && reached(block, run.box)) items.push(['text', text, run.box, '', false]);
+  }
+  items.sort((a, b) => a[2][1] - b[2][1] || a[2][0] - b[2][0]);
+  out.i = items.slice(0, MAX).map(([k, t, b, h, c]) => [k, t, b.map(Math.round), h, c]);
+  return out;
+})()

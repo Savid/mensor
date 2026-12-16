@@ -1,0 +1,404 @@
+//! The daemon: one thread blocked in `accept` on `<dir>/sock`, answering one JSON request line with one JSON reply
+//! line per connection, in order. It holds the harness and all its memory, has no timers, and writes only its log,
+//! which is standard error, on errors.
+
+use std::fs::{File, OpenOptions, Permissions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value};
+
+use crate::session::Record;
+use crate::spec::Spec;
+use crate::{Harness, Reply, policy, specs};
+
+/// Longest request line accepted, in bytes.
+pub const REQUEST_MAX: usize = 65536;
+/// Longest the daemon waits on one client to send its whole request, and again to take its whole reply.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The paths of the socket, its lock, the start lock, the daemon's record and the log in a session directory.
+pub struct Paths {
+    pub socket: PathBuf,
+    pub socket_lock: PathBuf,
+    pub lock: PathBuf,
+    pub record: PathBuf,
+    pub log: PathBuf,
+}
+
+impl Paths {
+    pub fn new(dir: &Path) -> Paths {
+        Paths {
+            socket: dir.join("sock"),
+            socket_lock: dir.join("sock.lock"),
+            lock: dir.join("lock"),
+            record: dir.join("daemon.json"),
+            log: dir.join("log"),
+        }
+    }
+}
+
+/// What the daemon checks each request against: the commands, and the policy it started with.
+pub struct Rules {
+    pub specs: Vec<Spec>,
+    pub policy_spec: Spec,
+    /// The policy as given, which a request's `policy` must equal.
+    pub policy: Value,
+    /// The policy as checked.
+    pub policy_args: crate::Args,
+}
+
+impl Rules {
+    pub fn new<H: Harness>(policy: Value) -> Result<Rules, String> {
+        let policy_spec = H::policy_spec();
+        let policy_args = policy::check(&policy_spec, &policy)?;
+        Ok(Rules {
+            specs: specs::<H>(),
+            policy_spec,
+            policy,
+            policy_args,
+        })
+    }
+}
+
+/// Serves `H` in the session directory `dir`, with the startup `policy`, until a `stop` or a reply that closes the
+/// session. Writes `ready` and a newline to `ready` once listening.
+pub fn serve<H: Harness>(dir: &Path, policy: Value, ready: &mut dyn Write) -> std::io::Result<()> {
+    let rules = Rules::new::<H>(policy).map_err(std::io::Error::other)?;
+    let paths = Paths::new(dir);
+    let (listener, _held) = bind(&paths)?;
+    let record = Record::mine()?;
+    if let Err(e) = record.write(&paths) {
+        let _ = std::fs::remove_file(&paths.socket);
+        return Err(std::io::Error::new(
+            e.kind(),
+            format!("cannot write {}: {e}", paths.record.display()),
+        ));
+    }
+    let leave = |paths: &Paths| {
+        let _ = std::fs::remove_file(&paths.socket);
+        record.remove_if_mine(paths);
+    };
+    let mut harness = match H::open(dir, &rules.policy_args) {
+        Ok(h) => h,
+        Err(why) => {
+            leave(&paths);
+            return Err(std::io::Error::other(why));
+        }
+    };
+    if let Err(e) = ready.write_all(b"ready\n").and_then(|()| ready.flush()) {
+        leave(&paths);
+        return Err(e);
+    }
+    let mut line = Vec::with_capacity(1024);
+    let mut out = Vec::with_capacity(64 * 1024);
+    let result = loop {
+        match listener.accept() {
+            Ok((stream, _)) if answer(&stream, &mut harness, &rules, &mut line, &mut out) => {
+                break Ok(());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => break Err(e),
+        }
+    };
+    drop(harness);
+    leave(&paths);
+    result
+}
+
+/// Answers the one request on `stream`; true when the daemon is to exit.
+fn answer<H: Harness>(
+    stream: &UnixStream,
+    harness: &mut H,
+    rules: &Rules,
+    line: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) -> bool {
+    let reply = match read_line(stream, line) {
+        // A connection that sends nothing, such as a liveness probe, gets no reply.
+        Ok(0) => return false,
+        Ok(_) => match parse(line, rules) {
+            Ok((name, _)) if name == "stop" => guarded(|| harness.stop().closing()),
+            Ok((name, args)) => guarded(|| harness.handle(&name, &args)),
+            Err(why) => Reply::refused(why),
+        },
+        Err(e) => Reply::refused(format!("cannot read the request: {e}")),
+    };
+    out.clear();
+    if let Err(e) = serde_json::to_writer(&mut *out, &reply) {
+        log(format_args!("cannot encode a reply: {e}"));
+        return false;
+    }
+    out.push(b'\n');
+    if let Err(e) = write_all(stream, out) {
+        log(format_args!("cannot write a reply: {e}"));
+    }
+    reply.close
+}
+
+/// Decodes one request line, checks its policy, if it has one, is the daemon's, checks it against its command's spec,
+/// and merges in the policy. `stop` goes through with any policy, so a caller with a new one can end the old daemon.
+pub fn parse(line: &[u8], rules: &Rules) -> Result<(String, crate::Args), String> {
+    let end = line.iter().position(|&b| b == b'\n').unwrap_or(line.len());
+    if end >= REQUEST_MAX {
+        return Err(format!("a request line takes at most {REQUEST_MAX} bytes"));
+    }
+    let mut value: Value = serde_json::from_slice(line[..end].trim_ascii_end())
+        .map_err(|e| format!("invalid request: {e}"))?;
+    let given = value.as_object_mut().and_then(|o| o.remove("policy"));
+    let (name, args) = request(value, &rules.specs)?;
+    if name == "stop" {
+        return Ok((name, args));
+    }
+    if given.is_some_and(|given| given != rules.policy) {
+        return Err(policy::MISMATCH.to_owned());
+    }
+    let spec = rules
+        .specs
+        .iter()
+        .find(|s| s.name == name)
+        .ok_or_else(|| format!("no command {name:?}"))?;
+    let args = policy::narrow(&rules.policy_spec, &rules.policy_args, spec, args)?;
+    Ok((name, args))
+}
+
+/// Checks a request object against its command's spec.
+pub fn request(value: Value, specs: &[Spec]) -> Result<(String, crate::Args), String> {
+    let Value::Object(mut input) = value else {
+        return Err("a request is a JSON object".to_owned());
+    };
+    let name = match input.remove("cmd") {
+        Some(Value::String(name)) => name,
+        _ => return Err("a request needs \"cmd\", a command's name".to_owned()),
+    };
+    let spec = specs.iter().find(|s| s.name == name).ok_or_else(|| {
+        let names: Vec<&str> = specs.iter().map(|s| s.name).collect();
+        format!("no command {name:?}; the commands are {}", names.join(", "))
+    })?;
+    let args = spec.check(input)?;
+    Ok((name, args))
+}
+
+/// The request object for a command and its input.
+pub fn request_object(name: &str, mut input: Map<String, Value>) -> Value {
+    input.insert("cmd".to_owned(), Value::String(name.to_owned()));
+    Value::Object(input)
+}
+
+/// The last panic's message and place, as the panic hook records it.
+pub static PANICKED: Mutex<String> = Mutex::new(String::new());
+
+/// Records each panic's message and place for `guarded`, and in the log.
+pub fn panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let place = info
+            .location()
+            .map(|l| format!(" at {}:{}", l.file(), l.line()))
+            .unwrap_or_default();
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panicked".to_owned());
+        let text = format!("{message}{place}");
+        log(format_args!("panic: {text}"));
+        if let Ok(mut last) = PANICKED.lock() {
+            *last = text;
+        }
+    }));
+}
+
+/// Runs `answer`, turning a panic in it into an error reply that names the panic, so the client gets an answer and
+/// the daemon serves on.
+fn guarded(answer: impl FnOnce() -> Reply) -> Reply {
+    match std::panic::catch_unwind(AssertUnwindSafe(answer)) {
+        Ok(reply) => reply,
+        Err(_) => {
+            let why = PANICKED
+                .lock()
+                .map_or_else(|e| e.into_inner().clone(), |s| s.clone());
+            Reply::error(format!("the harness failed: {why}"))
+        }
+    }
+}
+
+/// The time left before `deadline`, or a timeout error once it has passed.
+fn left(deadline: Instant) -> std::io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| ErrorKind::TimedOut.into())
+}
+
+/// Reads one request line within `CLIENT_TIMEOUT` in all; returns the bytes read, 0 for a connection that sent
+/// nothing. A line over `REQUEST_MAX` bytes is cut there.
+fn read_line(mut stream: &UnixStream, line: &mut Vec<u8>) -> std::io::Result<usize> {
+    let deadline = Instant::now() + CLIENT_TIMEOUT;
+    line.clear();
+    let mut chunk = [0u8; 4096];
+    while !line.contains(&b'\n') && line.len() <= REQUEST_MAX {
+        stream.set_read_timeout(Some(left(deadline)?))?;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => line.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return Err(ErrorKind::TimedOut.into()),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(line.len())
+}
+
+/// Writes all of `out` to `stream` within `CLIENT_TIMEOUT` in all.
+fn write_all(mut stream: &UnixStream, mut out: &[u8]) -> std::io::Result<()> {
+    let deadline = Instant::now() + CLIENT_TIMEOUT;
+    while !out.is_empty() {
+        stream.set_write_timeout(Some(left(deadline)?))?;
+        match stream.write(out) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(n) => out = &out[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Writes one line to the log, which is standard error.
+pub fn log(message: std::fmt::Arguments) {
+    let _ = writeln!(std::io::stderr(), "harness: {message}");
+}
+
+/// Whether a daemon holds the socket's lock, so the socket is live.
+pub fn serving(paths: &Paths) -> bool {
+    OpenOptions::new()
+        .write(true)
+        .open(&paths.socket_lock)
+        .is_ok_and(|file| file.try_lock().is_err())
+}
+
+/// Binds the listening socket, readable and writable by its owner only, and returns it with the lock the daemon
+/// holds for as long as it serves. A socket file nobody holds the lock for is stale and replaced; while a daemon
+/// holds it, binding fails with `AddrInUse`.
+pub fn bind(paths: &Paths) -> std::io::Result<(UnixListener, File)> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&paths.socket_lock)?;
+    if lock.try_lock().is_err() {
+        return Err(std::io::Error::new(
+            ErrorKind::AddrInUse,
+            format!("a daemon already answers on {}", paths.socket.display()),
+        ));
+    }
+    match std::fs::remove_file(&paths.socket) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let listener = UnixListener::bind(&paths.socket)?;
+    std::fs::set_permissions(&paths.socket, Permissions::from_mode(0o600))?;
+    Ok((listener, lock))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::Field;
+
+    fn rules(policy: Value) -> Rules {
+        let policy_spec = Spec::new("policy", "Policy.")
+            .field(Field::int("ms", "Longest.", 1, 10).narrows(crate::Narrow::AtMost));
+        Rules {
+            specs: vec![
+                Spec::new("look", "Look."),
+                Spec::new("wait", "Wait.").field(Field::int("ms", "How long.", 1, 10).required()),
+                crate::stop_spec(),
+            ],
+            policy_args: crate::policy::check(&policy_spec, &policy).unwrap(),
+            policy_spec,
+            policy,
+        }
+    }
+
+    #[test]
+    fn requests_decode_and_are_checked() {
+        let (name, args) = parse(
+            b"{\"cmd\":\"wait\",\"ms\":3}\n{\"cmd\":\"stop\"}\n",
+            &rules(json!({})),
+        )
+        .unwrap();
+        assert_eq!((name.as_str(), args.int("ms")), ("wait", Some(3)));
+        let bad = |line: &str| parse(line.as_bytes(), &rules(json!({}))).unwrap_err();
+        assert!(bad("").contains("invalid request"));
+        assert!(bad("[1]").contains("JSON object"));
+        assert!(bad("{\"ms\":1}").contains("needs \"cmd\""));
+        assert!(bad("{\"cmd\":\"dance\"}").contains("the commands are look, wait, stop"));
+        assert!(bad("{\"cmd\":\"wait\",\"ms\":11}").contains("1 to 10"));
+        assert!(bad("{\"cmd\":\"look\",\"ms\":1}").contains("takes no input"));
+        let long = format!("{{\"cmd\":\"look\",\"x\":\"{}\"}}", "a".repeat(REQUEST_MAX));
+        assert!(bad(&long).contains("at most"));
+        assert_eq!(
+            request_object(
+                "wait",
+                json!({"ms": 2}).as_object().cloned().unwrap_or_default()
+            ),
+            json!({"cmd": "wait", "ms": 2})
+        );
+    }
+
+    #[test]
+    fn a_request_holds_to_the_daemons_policy() {
+        let rules = rules(json!({"ms": 5}));
+        let parse = |line: &str| parse(line.as_bytes(), &rules);
+        assert_eq!(
+            parse(r#"{"cmd":"wait","ms":4}"#).unwrap().1.int("ms"),
+            Some(4)
+        );
+        assert_eq!(
+            parse(r#"{"cmd":"wait","ms":5,"policy":{"ms":5}}"#)
+                .unwrap()
+                .1
+                .int("ms"),
+            Some(5)
+        );
+        assert!(
+            parse(r#"{"cmd":"wait","ms":6}"#)
+                .unwrap_err()
+                .contains("at most 5")
+        );
+        assert_eq!(
+            parse(r#"{"cmd":"look","policy":{"ms":6}}"#).unwrap_err(),
+            crate::policy::MISMATCH
+        );
+        assert_eq!(
+            parse(r#"{"cmd":"look","policy":{}}"#).unwrap_err(),
+            crate::policy::MISMATCH
+        );
+        assert_eq!(
+            parse(r#"{"cmd":"stop","policy":{"ms":1}}"#).unwrap().0,
+            "stop"
+        );
+    }
+
+    #[test]
+    fn a_panic_is_an_error_reply_that_names_it() {
+        panic_hook();
+        let reply = guarded(|| panic!("an unexpected screen"));
+        assert_eq!(reply.reason(), crate::Reason::Error);
+        assert!(
+            reply.stopped.detail.contains("an unexpected screen"),
+            "{}",
+            reply.stopped.detail
+        );
+    }
+}

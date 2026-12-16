@@ -1,0 +1,324 @@
+//! tty-harness end to end, against real bash (and zsh when installed): each test drives its own session through the
+//! client binary, as a caller would.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+
+const BIN: &str = env!("CARGO_BIN_EXE_tty-harness");
+
+/// A session with its own directory and a home whose startup files set a plain prompt.
+struct Session {
+    root: PathBuf,
+}
+
+impl Session {
+    fn new(name: &str) -> Session {
+        let root = std::path::Path::new("/tmp")
+            .join(format!("tty-harness-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::write(
+            root.join("home/.bashrc"),
+            "PS1='$ '\nunset PROMPT_COMMAND\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("home/.zshrc"), "PS1='$ '\n").unwrap();
+        Session { root }
+    }
+
+    /// Runs one client command with `--json`; returns its exit code and reply.
+    fn call(&self, args: &[&str]) -> (i32, Value) {
+        let out = Command::new(BIN)
+            .env("HOME", self.root.join("home"))
+            .arg("--dir")
+            .arg(self.root.join("s"))
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        let reply = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{args:?}: {e}: {}", String::from_utf8_lossy(&out.stdout)));
+        (out.status.code().unwrap_or(-1), reply)
+    }
+
+    fn start_bash(&self) {
+        let (code, reply) = self.call(&[
+            "start",
+            "--rows",
+            "8",
+            "--cols",
+            "40",
+            "bash",
+            "--noprofile",
+        ]);
+        assert_eq!(
+            (code, detail(&reply)),
+            (0, "ready at its prompt".to_owned()),
+            "{reply}"
+        );
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = Command::new(BIN)
+            .arg("--dir")
+            .arg(self.root.join("s"))
+            .arg("stop")
+            .output();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn detail(reply: &Value) -> String {
+    reply["stopped"]["detail"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn reason(reply: &Value) -> &str {
+    reply["stopped"]["reason"].as_str().unwrap_or_default()
+}
+
+fn view(reply: &Value) -> &str {
+    reply["view"].as_str().unwrap_or_default()
+}
+
+fn goldens() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens")
+}
+
+#[test]
+fn run_reports_exit_status_and_keeps_the_directory() {
+    let s = Session::new("run");
+    s.start_bash();
+    let (code, hi) = s.call(&["run", "echo", "hi"]);
+    assert_eq!((code, detail(&hi)), (0, "exit 0".to_owned()));
+    assert_eq!(hi["facts"]["last_exit"]["value"], 0);
+    assert_eq!(hi["facts"]["last_exit"]["source"], "seen");
+    let (code, no) = s.call(&["run", "false"]);
+    assert_eq!(
+        (
+            code,
+            detail(&no),
+            no["facts"]["last_exit"]["value"].as_i64()
+        ),
+        (0, "exit 1".to_owned(), Some(1))
+    );
+    s.call(&["run", "cd", "/tmp"]);
+    let (_, pwd) = s.call(&["run", "pwd"]);
+    assert!(view(&pwd).contains("\n/tmp\n"), "{}", view(&pwd));
+    assert_eq!(
+        pwd["facts"]["cwd"],
+        serde_json::json!({"source": "seen", "value": "/tmp", "at": pwd["facts"]["cwd"]["at"]})
+    );
+    // A later action that sees no new mark remembers the last one.
+    let (_, look) = s.call(&["look"]);
+    assert_eq!(look["facts"]["cwd"]["source"], "remembered");
+    harness_kit::golden::check(&goldens(), "run.view", view(&pwd)).unwrap();
+}
+
+#[test]
+fn a_guarded_prompt_stops_the_action_and_stays_open() {
+    let s = Session::new("guard");
+    s.start_bash();
+    let (code, r) = s.call(&[
+        "run",
+        "--guard",
+        "are you sure",
+        "read -p 'Are you sure? ' x",
+    ]);
+    assert_eq!((code, reason(&r)), (2, "guard"), "{r}");
+    assert_eq!(r["facts"]["at_prompt"], false);
+    // With the guard still given, nothing is typed into the prompt.
+    let (code, r) = s.call(&["send", "--guard", "Are you sure", "y\\r"]);
+    assert_eq!((code, reason(&r)), (2, "guard"));
+    assert!(detail(&r).contains("nothing was sent"));
+    // Without it, the caller answers.
+    let (code, r) = s.call(&["send", "y\\r"]);
+    assert_eq!(
+        (code, r["facts"]["at_prompt"].as_bool()),
+        (0, Some(true)),
+        "{r}"
+    );
+}
+
+#[test]
+fn the_policy_guards_every_request() {
+    let s = Session::new("policy");
+    let policy = r#"{"guard":["are you sure"]}"#;
+    let (code, r) = s.call(&["--policy", policy, "start", "bash", "--noprofile"]);
+    assert_eq!(code, 0, "{r}");
+    // No guard in the request: the policy's stops it.
+    let (code, r) = s.call(&["--policy", policy, "run", "read -p 'Are you sure? ' x"]);
+    assert_eq!((code, reason(&r)), (2, "guard"), "{r}");
+    let (code, r) = s.call(&["send", "y\\r"]);
+    assert_eq!((code, reason(&r)), (2, "guard"), "{r}");
+    assert!(detail(&r).contains("nothing was sent"));
+    // A request's guard adds to the policy's; another policy is refused.
+    let (code, r) = s.call(&["--policy", r#"{"guard":["x"]}"#, "look"]);
+    assert_eq!(
+        (code, detail(&r)),
+        (
+            64,
+            "the daemon runs with another policy; stop it first".to_owned()
+        )
+    );
+    s.call(&["send", "\\x03"]);
+}
+
+#[test]
+fn keys_after_a_guarded_prompt_are_not_sent() {
+    let s = Session::new("keys");
+    s.start_bash();
+    let (code, r) = s.call(&[
+        "send",
+        "--guard",
+        "password",
+        "read -s -p 'Password: ' p\\rhunter2\\recho typed\\r",
+    ]);
+    assert_eq!((code, reason(&r)), (2, "guard"), "{r}");
+    let sent: Vec<&str> = r["trace"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"] == "sent")
+        .filter_map(|e| e["text"].as_str())
+        .collect();
+    assert_eq!(sent, ["read -s -p 'Password: ' p\\r"]);
+    assert!(!view(&r).contains("typed"));
+    s.call(&["send", "\\x03"]);
+}
+
+#[test]
+fn a_long_command_stops_at_its_bound_and_keeps_running() {
+    let s = Session::new("bound");
+    s.start_bash();
+    let (code, r) = s.call(&["run", "--timeout_ms", "300", "sleep", "30"]);
+    assert_eq!((code, reason(&r)), (2, "bound"), "{r}");
+    assert!(detail(&r).contains("still runs"));
+    assert_eq!(
+        (
+            r["facts"]["running"].as_bool(),
+            r["facts"]["at_prompt"].as_bool()
+        ),
+        (Some(true), Some(false))
+    );
+    let (code, _) = s.call(&["run", "true"]);
+    assert_eq!(code, 64, "run while a command runs is refused");
+    let (code, r) = s.call(&["send", "\\x03"]);
+    assert_eq!(
+        (code, r["facts"]["at_prompt"].as_bool()),
+        (0, Some(true)),
+        "{r}"
+    );
+}
+
+#[test]
+fn wait_for_text_and_for_quiet() {
+    let s = Session::new("wait");
+    s.start_bash();
+    s.call(&["send", "sleep 0.4; echo READY\\r"]);
+    let (code, r) = s.call(&["wait", "--text", "READY", "--timeout_ms", "5000"]);
+    assert_eq!(
+        (code, detail(&r)),
+        (0, "\"READY\" is on the screen".to_owned()),
+        "{r}"
+    );
+    let (code, r) = s.call(&["wait", "--quiet_ms", "100"]);
+    assert_eq!((code, detail(&r)), (0, "quiet".to_owned()), "{r}");
+    let (code, r) = s.call(&["wait", "--text", "NEVER", "--timeout_ms", "200"]);
+    assert_eq!((code, reason(&r)), (2, "bound"));
+}
+
+#[test]
+fn output_that_scrolls_away_is_in_the_trace() {
+    let s = Session::new("scroll");
+    s.start_bash();
+    let (_, r) = s.call(&["run", "seq", "1", "12"]);
+    let scrolled: Vec<&str> = r["trace"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"] == "output")
+        .filter_map(|e| e["text"].as_str())
+        .collect();
+    assert!(
+        scrolled.contains(&"$ seq 1 12") && scrolled.contains(&"5"),
+        "{scrolled:?}"
+    );
+    harness_kit::golden::check(&goldens(), "scroll.view", view(&r)).unwrap();
+}
+
+#[test]
+fn any_program_and_its_end() {
+    let s = Session::new("plain");
+    let (code, r) = s.call(&["start", "--rows", "6", "--cols", "30", "cat"]);
+    assert_eq!((code, r["facts"]["shell"].is_null()), (0, true), "{r}");
+    let (_, r) = s.call(&["send", "abc\\r"]);
+    assert_eq!(view(&r), "abc\nabc\n");
+    let (code, _) = s.call(&["run", "ls"]);
+    assert_eq!(code, 64, "run needs an integrated shell");
+    let (code, r) = s.call(&["send", "\\x04"]);
+    assert_eq!(
+        (code, reason(&r), r["facts"]["exit_status"].as_i64()),
+        (3, "ended", Some(0)),
+        "{r}"
+    );
+    // An ended program may be replaced; one that ends on its own ends the start.
+    let (code, r) = s.call(&["start", "sh", "-c", "echo bye; exit 3"]);
+    assert_eq!(
+        (code, view(&r), r["facts"]["exit_status"].as_i64()),
+        (3, "bye\n", Some(3)),
+        "{r}"
+    );
+}
+
+#[test]
+fn stop_ends_the_whole_process_group_and_is_idempotent() {
+    let s = Session::new("stop");
+    s.start_bash();
+    let (_, r) = s.call(&["run", "sleep 100 & echo pid=$!"]);
+    let pid = view(&r)
+        .lines()
+        .find_map(|l| l.strip_prefix("pid="))
+        .unwrap_or_else(|| panic!("{}", view(&r)))
+        .to_owned();
+    assert!(Path::new("/proc").join(&pid).exists());
+    let (code, r) = s.call(&["stop"]);
+    assert_eq!(code, 0, "{r}");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let alive = std::fs::read_to_string(Path::new("/proc").join(&pid).join("stat"))
+        .is_ok_and(|stat| !stat.contains(") Z "));
+    assert!(!alive, "the background job outlived stop");
+    let (code, r) = s.call(&["stop"]);
+    assert_eq!((code, detail(&r)), (0, "no daemon is running".to_owned()));
+}
+
+#[test]
+fn zsh_is_integrated_too() {
+    if !Path::new("/usr/bin/zsh").exists() && !Path::new("/bin/zsh").exists() {
+        assert!(std::env::var_os("CI").is_none(), "CI must have zsh");
+        return;
+    }
+    let s = Session::new("zsh");
+    let (code, r) = s.call(&["start", "--rows", "8", "--cols", "40", "zsh"]);
+    assert_eq!(
+        (code, r["facts"]["shell"].as_str()),
+        (0, Some("zsh")),
+        "{r}"
+    );
+    let (_, r) = s.call(&["run", "false"]);
+    assert_eq!(detail(&r), "exit 1", "{r}");
+    let (_, r) = s.call(&["run", "echo", "hi"]);
+    assert_eq!(detail(&r), "exit 0", "{r}");
+}
+
+#[test]
+fn tty_harness_conforms() {
+    let report = harness_kit::conformance::check(Path::new(BIN));
+    assert!(report.passed(), "{:#?}", report.failures());
+}

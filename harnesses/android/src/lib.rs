@@ -1,0 +1,2051 @@
+//! android-harness: the screen of an Android device, behind the harness contract (`harness-kit`'s `HARNESS.md`). It
+//! runs on the device itself, as root or the shell user, and works the screen through the tools in `/system/bin`.
+//!
+//! `look` lists what is in front and its elements; `screenshot` gives a JPEG (a PNG without the fast reader); `tap`, `swipe`, `type`, `key` and
+//! `launch` act and then look; `wait` watches until a text shows, goes, or the screen changes. Each action is a bounded
+//! loop: act, observe, judge, stopping when another app comes in front or the policy refuses what is there. `steps`
+//! runs a list of these commands, each as its own request, until one does not end done. `net` lists and shows
+//! Chrome's traffic, recorded raw while Chrome is in front (`src/net.rs`). The
+//! element table and the last observation live in the daemon, so ids from one look are tapped in the next request.
+//! Coordinates are screen units: the pixels of a screenshot of the whole screen. A deny and an allow list of
+//! packages are the startup policy, fixed by the caller's configuration when the daemon starts; a request's own lists
+//! can only narrow them (its allow within the policy's, its deny added to it), and the guard enforces what applies on
+//! every read and act.
+
+#![forbid(unsafe_code)]
+
+pub mod deflate;
+pub mod device;
+#[cfg(test)]
+mod fake;
+pub mod guard;
+pub mod image;
+pub mod net;
+pub mod page;
+pub mod reader;
+pub mod run;
+pub mod tree;
+pub mod units;
+pub mod window;
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use harness_kit::bounded::Outcome;
+use harness_kit::{
+    ACTION_MAX_MS, Args, Bounds, Env, Field, Harness, Kind, Known, Media, Narrow, Reason, Reply,
+    Sessions, Spec, Trace, Verdict, bounded,
+};
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+use crate::device::{Act, Android, Key, UNSETTLED};
+use crate::guard::{Guard, Policy, Problem};
+use crate::image::Frame;
+use crate::run::{Run, System};
+use crate::units::{MAX_EDGE, Rect, Units};
+use crate::window::Window;
+
+/// Most packages in a deny or allow list, and the longest name.
+const LIST_MAX: usize = 64;
+const PACKAGE_MAX: usize = 255;
+/// Longest address `launch` opens.
+const URL_MAX: usize = 2048;
+/// The longest path the policy's `light` may be.
+const PATH_MAX: usize = 255;
+/// Most elements one look lists, and about the most bytes of them.
+const MAX_ELEMENTS: usize = 300;
+const MAX_BYTES: usize = 16 * 1024;
+/// How long an action waits for the screen to settle before it looks, by default and at most, in ms, when the fast
+/// reader cannot wait for the screen to answer: a fixed pause.
+const SETTLE_MS: u64 = 400;
+const LAUNCH_SETTLE_MS: u64 = 1500;
+const SETTLE_MAX_MS: u64 = 3000;
+/// The most an action waits for the screen to answer it, through the fast reader, in ms; and a launch, for its app.
+const ANSWER_MAX_MS: u64 = 1500;
+const LAUNCH_ANSWER_MAX_MS: u64 = 3000;
+/// The pause between the steps of one action, such as a tap and the text typed after it.
+const BETWEEN: Duration = Duration::from_millis(300);
+/// The most a step waits for the screen to answer the one before it, through the fast reader.
+const BETWEEN_MAX: Duration = Duration::from_millis(1000);
+/// The longest one action may take.
+const ACTION_MS: u64 = 60_000;
+/// How long a wait lasts, by default and at most, in ms.
+const WAIT_MS: u64 = 5000;
+const WAIT_MAX_MS: u64 = 15_000;
+/// The least pause between two views of a wait. Android tells nothing of a change to block on, so a wait views the
+/// screen again and again until its deadline.
+const SAMPLE: Duration = Duration::from_millis(250);
+/// How long a wait with no text to wait for watches a screen that does not change before it calls it settled. Actions
+/// already wait for their screen to answer, so such a wait mostly meets a settled one; a page still loading keeps
+/// sending accessibility events, and is not quiet.
+const STILL_MS: u64 = 1000;
+/// What a wait with no target says when it ends on a settled screen.
+const SETTLED: &str = "nothing changed; the screen is settled";
+/// How long a page in Chrome that has loaded must stay the same before a wait for a text it does not show ends:
+/// the page has said what it will, and only a scroll or a tap brings more.
+const PAGE_STILL: Duration = Duration::from_millis(800);
+const PAGE_STILL_SAYS: &str = "the page has loaded and stopped changing";
+/// The longest text typed, and the longest text waited for.
+const TEXT_MAX: usize = 500;
+const FIND_MAX: usize = 200;
+const SWIPE_MS: u64 = 300;
+const SWIPE_MAX_MS: u64 = 5000;
+/// Most steps one `steps` runs, and the longest it may take: a step that would start later is not run.
+const STEPS_MAX: usize = 12;
+/// `net`'s requests listed, and characters of a body shown, by default and at most.
+const NET_LIST: u64 = 30;
+const NET_LIST_MAX: u64 = 200;
+const NET_BODY: u64 = 32 * 1024;
+const NET_BODY_MAX: u64 = 1 << 20;
+const STEPS_MS: u64 = 120_000;
+/// How an action's error says the guard refused one of its steps.
+const REFUSED: &str = "refused: ";
+
+/// What one look listed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Table {
+    /// One line per element: `e12 button "Install" @279,939 click`.
+    lines: Vec<String>,
+    /// Where element `e<i+1>` is centred, in pixels.
+    centres: Vec<(u32, u32)>,
+    /// The labels, texts and descriptions of each element listed, to wait for and to tap by.
+    labels: Vec<Vec<String>>,
+    /// Each element's hint, which a tap by text finds too.
+    hints: Vec<String>,
+    /// Whether each element can be tapped, held or checked: what a tap by text prefers.
+    actionable: Vec<bool>,
+    left_out: usize,
+    hash: u64,
+    /// The window in focus and the activity in front when they were read.
+    focus: String,
+    /// Whether the elements hold a web page's own, and whether Chrome showed its progress bar.
+    page: bool,
+    loading: bool,
+}
+
+impl Table {
+    fn read(nodes: &[tree::Node], window: &Window, all: bool) -> Table {
+        let units = Units::new(window.size);
+        let shown = tree::shown(nodes, all, window.size);
+        let written = tree::write(&shown, units, MAX_ELEMENTS, MAX_BYTES);
+        let mut hasher = DefaultHasher::new();
+        written.lines.hash(&mut hasher);
+        let listed = &shown[..written.centres.len().min(shown.len())];
+        let labels = listed
+            .iter()
+            .map(|s| {
+                [
+                    s.label.clone(),
+                    s.node.text.clone(),
+                    s.node.description.clone(),
+                ]
+                .into_iter()
+                .filter(|label| !label.is_empty())
+                .collect()
+            })
+            .collect();
+        Table {
+            lines: written.lines.lines().map(str::to_owned).collect(),
+            centres: written.centres,
+            labels,
+            hints: listed.iter().map(|s| s.node.hint.clone()).collect(),
+            actionable: listed.iter().map(|s| tree::actionable(s.node)).collect(),
+            left_out: written.left_out,
+            hash: hasher.finish(),
+            focus: focus(window),
+            page: nodes.iter().any(|n| n.page),
+            loading: nodes.iter().any(|n| {
+                n.id == "com.android.chrome:id/toolbar_progress_bar" && n.bounds.height > 0
+            }),
+        }
+    }
+
+    /// Where element `id` is, in pixels.
+    fn point(&self, id: &str) -> Result<(u32, u32), String> {
+        let index = id
+            .strip_prefix('e')
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(|| format!("{id} is not an element id, such as e12"))?;
+        self.centres
+            .get(index - 1)
+            .copied()
+            .ok_or_else(|| format!("the last look listed no element {id}; look again"))
+    }
+
+    fn shows(&self, text: &str) -> bool {
+        let text = text.to_lowercase();
+        self.labels
+            .iter()
+            .flatten()
+            .any(|label| label.to_lowercase().contains(&text))
+    }
+
+    /// The element showing `text` (case ignored), and where it is: one whose label, text, description or hint is
+    /// the whole of it, else one that holds it; of several, the one that can be acted on. None, or several still,
+    /// is refused: which to tap is the caller's to say.
+    fn find(&self, text: &str) -> Result<(String, (u32, u32)), String> {
+        let lower = text.to_lowercase();
+        let named = |i: usize| self.labels[i].iter().chain(self.hints.get(i));
+        let matching = |hit: &dyn Fn(&str) -> bool| -> Vec<usize> {
+            (0..self.labels.len())
+                .filter(|&i| named(i).any(|name| hit(&name.to_lowercase())))
+                .collect()
+        };
+        let mut hits = matching(&|name| name == lower);
+        if hits.is_empty() {
+            hits = matching(&|name| name.contains(&lower));
+        }
+        if hits.len() > 1 {
+            let acting: Vec<usize> = hits
+                .iter()
+                .copied()
+                .filter(|&i| self.actionable[i])
+                .collect();
+            if acting.len() == 1 {
+                hits = acting;
+            }
+        }
+        match hits.as_slice() {
+            [i] => Ok((format!("e{}", i + 1), self.centres[*i])),
+            [] => Err(format!(
+                "no element listed shows {text:?}: look, then tap by element"
+            )),
+            many => {
+                let ids: Vec<String> = many.iter().map(|i| format!("e{}", i + 1)).collect();
+                Err(format!(
+                    "{} elements show {text:?} ({}): tap one by element",
+                    many.len(),
+                    ids.join(", ")
+                ))
+            }
+        }
+    }
+}
+
+/// The window in focus and the activity in front: what a table of elements belongs to.
+fn focus(window: &Window) -> String {
+    format!("{:?}|{:?}", window.focus, window.activity)
+}
+
+/// What a view saw, to tell whether the next one changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Signature {
+    /// The window in focus, the app in front and the visible packages.
+    front: String,
+    /// A hash of the elements, as last listed.
+    elements: Option<u64>,
+}
+
+impl Signature {
+    fn of(obs: &Obs, carried: Option<u64>) -> Signature {
+        let w = &obs.window;
+        Signature {
+            front: format!("{:?}|{:?}|{}", w.focus, w.activity, w.visible.join(",")),
+            elements: match &obs.look {
+                Look::Read(table) => Some(table.hash),
+                _ => carried,
+            },
+        }
+    }
+
+    /// Whether `self` differs from `before`: in what is in front, or in the elements when both listed them.
+    fn changed_from(&self, before: &Signature) -> bool {
+        self.front != before.front
+            || matches!((self.elements, before.elements), (Some(now), Some(then)) if now != then)
+    }
+}
+
+/// What came of reading the elements in one observation.
+#[derive(Clone, Debug)]
+enum Look {
+    /// Not asked for.
+    Skipped,
+    Read(Table),
+    Refused(String),
+    Failed(String),
+}
+
+/// One observation: what is in front, and the elements when they were read.
+#[derive(Clone, Debug)]
+struct Obs {
+    window: Window,
+    look: Look,
+    took: Duration,
+}
+
+/// The app in front, as `package/.Activity`, or the package alone.
+fn foreground(window: &Window) -> Option<String> {
+    window
+        .activity
+        .clone()
+        .or_else(|| window.package().map(str::to_owned))
+}
+
+/// One step of an action.
+#[derive(Clone, Debug)]
+enum Step {
+    Do(Act),
+    /// A tap on an element of the last look.
+    Element(String),
+    /// A tap on the element of the last look that shows this text.
+    Showing(String),
+    /// A tap at a point in screen units.
+    At(u32, u32),
+    /// A swipe between points in screen units.
+    Swipe((u32, u32), (u32, u32), u32),
+    /// Nothing: the next observation is all.
+    Idle,
+}
+
+/// Which app coming in front an action expects, rather than stopping at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Expect {
+    Same,
+    Package(String),
+    Any,
+}
+
+/// How the loop judges a change.
+#[derive(Clone, Debug)]
+enum Mode {
+    /// An action: stops when an app it does not expect comes in front.
+    Act(Expect),
+    /// A wait: with no target, stops when the screen differs from the baseline, or when it has stayed the same and
+    /// quiet for [`STILL_MS`].
+    Wait {
+        target: bool,
+        baseline: Option<Signature>,
+        /// When the wait began.
+        since: Instant,
+        /// Whether the screen went quiet, as the fast reader last said; `None` when it was not asked.
+        quiet: Option<bool>,
+        /// For a wait for a text: since when a page in Chrome has loaded and listed the same elements, with their hash.
+        still: Option<(u64, Instant)>,
+    },
+}
+
+/// How an action waits after acting, before it looks.
+#[derive(Clone, Copy, Debug)]
+enum Settle {
+    /// The caller's own pause.
+    Fixed(Duration),
+    /// Until the screen answers, at most `max`; `pause` when the fast reader cannot tell.
+    Answer { pause: Duration, max: Duration },
+}
+
+impl Settle {
+    const NONE: Settle = Settle::Fixed(Duration::ZERO);
+}
+
+/// The device as the bounded loop drives it.
+struct Session<'a, R: Run> {
+    device: &'a mut Android<R>,
+    guard: &'a mut Guard,
+    policy: &'a Policy,
+    /// The elements the caller last saw, for a step that taps one.
+    table: Option<&'a Table>,
+    mode: Mode,
+    look: bool,
+    all: bool,
+    settle: Settle,
+    steps: usize,
+    done: usize,
+    acted: bool,
+    last: Option<Obs>,
+    /// The elements' hash as last listed before this action, carried into views that do not list them.
+    carried: Option<u64>,
+}
+
+impl<R: Run> Session<'_, R> {
+    fn units(&self) -> Result<Units, String> {
+        self.last
+            .as_ref()
+            .map(|obs| Units::new(obs.window.size))
+            .ok_or_else(|| "the screen's size is not known".to_owned())
+    }
+
+    fn describe(&self, act: &Act, units: Units) -> String {
+        let at = |p: (u32, u32)| {
+            let (x, y) = units.from_native(p);
+            format!("{x},{y}")
+        };
+        match act {
+            Act::Tap { x, y } => format!("tap {}", at((*x, *y))),
+            Act::Swipe { from, to, ms } => format!("swipe {} to {} in {ms} ms", at(*from), at(*to)),
+            Act::Text(text) => format!("type {} characters", text.len()),
+            Act::Key(key) => format!("key {}", key.name()),
+            Act::Launch { package, .. } => format!("launch {package}"),
+            Act::Open { package, .. } => format!("open an address in {package}"),
+        }
+    }
+}
+
+impl<R: Run> Session<'_, R> {
+    /// Where `what`, picked from the last look's elements by `pick`, is: refused when there is no look since the
+    /// screen was last acted on, when `pick` finds nothing, or when what is in front changed since that look.
+    fn listed(
+        &self,
+        what: &str,
+        pick: impl FnOnce(&Table) -> Result<(u32, u32), String>,
+    ) -> Result<(u32, u32), String> {
+        let table = self.table.ok_or_else(|| {
+            format!(
+                "{REFUSED}no elements are listed since the screen was last acted on: look first"
+            )
+        })?;
+        let point = pick(table).map_err(|why| format!("{REFUSED}{why}"))?;
+        let now = self.last.as_ref().map(|obs| focus(&obs.window));
+        if now.as_deref() != Some(table.focus.as_str()) {
+            return Err(format!(
+                "{REFUSED}what is in front changed since the look that listed {what}: look again"
+            ));
+        }
+        Ok(point)
+    }
+}
+
+impl<R: Run> Env for Session<'_, R> {
+    type Obs = Obs;
+    type Action = Step;
+
+    fn observe(&mut self, trace: &mut Trace, until: Instant) -> Result<Obs, String> {
+        let last_step = self.done == self.steps;
+        if self.acted {
+            self.acted = false;
+            let left = until.saturating_duration_since(Instant::now());
+            let (pause, answer) = match (last_step, self.settle) {
+                (true, Settle::Fixed(pause)) => (pause, None),
+                (true, Settle::Answer { pause, max }) => (pause, Some(max)),
+                (false, Settle::Fixed(_)) => (BETWEEN, None),
+                (false, Settle::Answer { .. }) => (BETWEEN, Some(BETWEEN_MAX)),
+            };
+            // A launch waits for its app to be in front too.
+            let package = match (&self.mode, last_step) {
+                (Mode::Act(Expect::Package(package)), true) => Some(package.as_str()),
+                _ => None,
+            };
+            let started = Instant::now();
+            let answered = answer.and_then(|max| {
+                let ms = u64::try_from(max.min(left).as_millis()).unwrap_or(u64::MAX);
+                self.device.settle(ms, package)
+            });
+            match answered {
+                Some(settled) => trace.push(
+                    "settle",
+                    &format!(
+                        "{} in {} ms",
+                        if settled {
+                            "answered"
+                        } else {
+                            "still changing"
+                        },
+                        started.elapsed().as_millis()
+                    ),
+                ),
+                None => std::thread::sleep(pause.min(left)),
+            }
+        } else if let (Mode::Wait { target, .. }, Some(last)) = (&self.mode, &self.last) {
+            let left = until.saturating_duration_since(Instant::now());
+            // Another view would end past the deadline if it took as long as the last: the wait ends with that one.
+            if left < last.took {
+                std::thread::sleep(left);
+                trace.push("view", "no time is left for another view");
+                return Ok(last.clone());
+            }
+            let spare = left - last.took;
+            // With no text to wait for, the fast reader waits for the screen to go quiet, rather than a fixed pause.
+            let quiet = if *target {
+                None
+            } else {
+                let started = Instant::now();
+                let max = u64::try_from(spare.as_millis()).unwrap_or(u64::MAX);
+                let quiet = self.device.quiet(STILL_MS, max);
+                if let Some(quiet) = quiet {
+                    let ms = started.elapsed().as_millis();
+                    let said = if quiet {
+                        format!("quiet in {ms} ms")
+                    } else {
+                        format!("still changing after {ms} ms")
+                    };
+                    trace.push("quiet", &said);
+                }
+                quiet
+            };
+            match quiet {
+                Some(_) => {}
+                None => std::thread::sleep(SAMPLE.min(spare)),
+            }
+            if let Mode::Wait { quiet: was, .. } = &mut self.mode {
+                *was = quiet;
+            }
+        }
+        let started = Instant::now();
+        let window = self.device.window()?;
+        let look = if self.look && last_step {
+            match self.guard.tree(self.device, self.policy, self.all, &window) {
+                Ok(nodes) => Look::Read(Table::read(&nodes, &window, self.all)),
+                Err(Problem::Refused(why)) => Look::Refused(why),
+                Err(Problem::Failed(why)) => Look::Failed(why),
+            }
+        } else {
+            Look::Skipped
+        };
+        let obs = Obs {
+            window,
+            look,
+            took: started.elapsed(),
+        };
+        let ms = obs.took.as_millis();
+        match &obs.look {
+            Look::Read(table) => trace.push(
+                "look",
+                &format!("{} elements in {ms} ms", table.lines.len()),
+            ),
+            Look::Refused(why) => trace.push("refused", why),
+            Look::Failed(why) => trace.push("look failed", why),
+            Look::Skipped => {}
+        }
+        if let Mode::Wait { baseline, .. } = &mut self.mode
+            && baseline.is_none()
+        {
+            *baseline = Some(Signature::of(&obs, self.carried));
+        }
+        self.last = Some(obs.clone());
+        Ok(obs)
+    }
+
+    fn act(&mut self, step: Step, trace: &mut Trace) -> Result<(), String> {
+        let act = match step {
+            Step::Idle => return Ok(()),
+            Step::Do(act) => act,
+            Step::Element(id) => {
+                let (x, y) = self.listed(&id, |table| table.point(&id))?;
+                Act::Tap { x, y }
+            }
+            Step::Showing(text) => {
+                let mut found = String::new();
+                let (x, y) = self.listed(&format!("{text:?}"), |table| {
+                    table.find(&text).map(|(id, point)| {
+                        found = id;
+                        point
+                    })
+                })?;
+                trace.push("found", &format!("{text:?} is {found}"));
+                Act::Tap { x, y }
+            }
+            Step::At(x, y) => {
+                let (x, y) = self.units()?.to_native((x, y));
+                Act::Tap { x, y }
+            }
+            Step::Swipe(from, to, ms) => {
+                let units = self.units()?;
+                Act::Swipe {
+                    from: units.to_native(from),
+                    to: units.to_native(to),
+                    ms,
+                }
+            }
+        };
+        // What is in front was read by the view just before this step, with nothing done since.
+        let seen = self.last.as_ref().map(|obs| &obs.window);
+        match self.guard.act(self.device, self.policy, &act, seen) {
+            Ok(()) => {}
+            Err(Problem::Refused(why)) => return Err(format!("{REFUSED}{why}")),
+            Err(Problem::Failed(why)) => return Err(why),
+        }
+        self.done += 1;
+        self.acted = true;
+        let units = self.units()?;
+        trace.push("act", &self.describe(&act, units));
+        Ok(())
+    }
+
+    fn judge(&mut self, before: &Obs, after: &Obs, trace: &mut Trace) -> Verdict {
+        if let Look::Refused(why) = &after.look {
+            return Verdict::Stop(Reason::Guard, why.clone());
+        }
+        let (was, now) = (foreground(&before.window), foreground(&after.window));
+        if was != now {
+            trace.push("front", now.as_deref().unwrap_or("nothing"));
+        }
+        // A text not on a page that has loaded and stays the same will not come by waiting.
+        if let Mode::Wait {
+            target: true,
+            still,
+            ..
+        } = &mut self.mode
+        {
+            match &after.look {
+                Look::Read(table)
+                    if page::readable(&after.window) && table.page && !table.loading =>
+                {
+                    match still {
+                        Some((hash, at)) if *hash == table.hash => {
+                            if at.elapsed() >= PAGE_STILL {
+                                return Verdict::Stop(Reason::Bound, PAGE_STILL_SAYS.to_owned());
+                            }
+                        }
+                        _ => *still = Some((table.hash, Instant::now())),
+                    }
+                }
+                _ => *still = None,
+            }
+        }
+        match &self.mode {
+            Mode::Act(expect) => {
+                // What the action brought in front may not be worked: the steps left are not taken.
+                if let Err(Problem::Refused(why)) =
+                    self.guard.may_act(self.device, self.policy, &after.window)
+                {
+                    let why = match self.steps - self.done {
+                        0 => why,
+                        _ => format!("after {} of {} steps ran: {why}", self.done, self.steps),
+                    };
+                    return Verdict::Stop(Reason::Guard, why);
+                }
+                if after.window.shade() && !before.window.shade() {
+                    return Verdict::Stop(
+                        Reason::Changed,
+                        "the notification shade or lock screen came in front".to_owned(),
+                    );
+                }
+                let (was, now) = (before.window.package(), after.window.package());
+                let expected = match expect {
+                    Expect::Same => false,
+                    Expect::Any => true,
+                    Expect::Package(package) => now == Some(package.as_str()),
+                };
+                if was != now && !expected {
+                    return Verdict::Stop(
+                        Reason::Changed,
+                        format!(
+                            "{} is in front now, not {}",
+                            now.unwrap_or("nothing"),
+                            was.unwrap_or("nothing")
+                        ),
+                    );
+                }
+                Verdict::Same
+            }
+            Mode::Wait {
+                target: false,
+                baseline: Some(baseline),
+                ..
+            } if Signature::of(after, self.carried).changed_from(baseline) => {
+                Verdict::Stop(Reason::Changed, "the screen changed".to_owned())
+            }
+            // The same screen, quiet as the fast reader tells, or unchanged for a while as the views tell without it.
+            Mode::Wait {
+                target: false,
+                since,
+                quiet,
+                ..
+            } if *quiet == Some(true)
+                || (quiet.is_none() && since.elapsed() >= Duration::from_millis(STILL_MS)) =>
+            {
+                Verdict::Stop(Reason::Done, SETTLED.to_owned())
+            }
+            Mode::Wait { .. } => Verdict::Same,
+        }
+    }
+}
+
+/// How one action runs.
+struct Setup {
+    mode: Mode,
+    look: bool,
+    all: bool,
+    settle: Settle,
+    /// How many steps it takes; a wait takes as many as fit in its time.
+    steps: Option<usize>,
+    deadline: Instant,
+    /// Whether the action is a read, whose elements failing to be read is its failure.
+    reads: bool,
+}
+
+/// What a reply's facts hold.
+#[derive(Serialize)]
+struct Facts<'a> {
+    /// The app in front, as `package/.Activity`.
+    foreground: &'a Known<String>,
+    /// The window in focus, when it is not an app's: `NotificationShade`, say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<&'a str>,
+    locked: bool,
+    /// The screen's size in screen units.
+    screen: Option<(u32, u32)>,
+    /// Whether this view differs from the one before.
+    changed: bool,
+    elements: Known<&'a [String]>,
+    #[serde(skip_serializing_if = "is_zero")]
+    left_out: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    look_failed: Option<&'a str>,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// The screen of the device, and what the harness knows of it.
+pub struct Phone<R: Run = System> {
+    device: Android<R>,
+    guard: Guard,
+    started: Instant,
+    foreground: Known<String>,
+    /// What was in front at the last view.
+    window: Option<Window>,
+    elements: Known<Table>,
+    last: Option<Signature>,
+    frame: Frame,
+    /// The policy's `wake`: wake the screen and take a lock screen that is not secure away before a command.
+    pub wake: bool,
+    /// The policy's `dark`: keep the physical panel off before a command, unless the `light` file is there.
+    pub dark: bool,
+    /// The policy's `light`: a file whose presence keeps the panel lit despite `dark`.
+    pub light: Option<std::path::PathBuf>,
+    /// The panel was lit for the light file, and has not been turned off since.
+    lit: bool,
+    /// Chrome's traffic, recorded while Chrome is in front, for `net`; none when the policy keeps Chrome out.
+    pub net: Option<net::Net>,
+}
+
+/// The commands that read or work the screen, and so may wake it first.
+const COMMANDS: [&str; 8] = [
+    "look",
+    "screenshot",
+    "tap",
+    "swipe",
+    "type",
+    "key",
+    "launch",
+    "wait",
+];
+/// What a step of `steps` may be: the commands that read or work the screen, and `net`.
+const STEP_COMMANDS: [&str; 9] = [
+    "look",
+    "screenshot",
+    "tap",
+    "swipe",
+    "type",
+    "key",
+    "launch",
+    "wait",
+    "net",
+];
+/// How long waking and unlocking may take before the command is given up.
+const WAKE_MS: u64 = 2500;
+const WAKE_POLL_MS: u64 = 150;
+const SECURE: &str = "the device is locked with a PIN, pattern or password; unlock it by hand";
+
+/// Why the screen was not woken: a secure lock screen, refused untouched, or a tool that failed.
+enum Unwoken {
+    Secure,
+    Failed(String),
+}
+
+impl<R: Run> Phone<R> {
+    /// The screen of a device whose tools `run` runs.
+    pub fn with(run: R) -> Phone<R> {
+        Phone {
+            device: Android::new(run),
+            guard: Guard::default(),
+            started: Instant::now(),
+            foreground: Known::Unknown,
+            window: None,
+            elements: Known::Unknown,
+            last: None,
+            frame: Frame::default(),
+            wake: false,
+            dark: false,
+            light: None,
+            lit: false,
+            net: None,
+        }
+    }
+
+    fn at(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// What was seen by an earlier request is remembered by this one.
+    fn age(&mut self) {
+        self.foreground = std::mem::take(&mut self.foreground).aged();
+        self.elements = std::mem::take(&mut self.elements).aged();
+    }
+
+    /// Runs one command. `Harness::handle` for the device the harness runs on.
+    pub fn command(&mut self, command: &str, args: &Args) -> Reply {
+        // Each of its steps is a command of its own, through this same path.
+        if command == "steps" {
+            return self.steps(args);
+        }
+        // Reads only what the recorder kept: nothing on the screen is read or worked.
+        if command == "net" {
+            return self.net(args);
+        }
+        self.age();
+        let allow = args.has("allow").then(|| args.texts("allow"));
+        let policy = Policy::new(&args.texts("deny"), allow.as_deref());
+        // A launch the policy refuses is refused before the screen is woken for it: nothing is pressed.
+        if command == "launch"
+            && let Some(why) = args.text("package").and_then(|p| policy.launch_refused(p))
+        {
+            return Reply::refused(why);
+        }
+        // Chrome about to open: its new tab is recorded from its start.
+        if command == "launch"
+            && args.text("package") == Some(page::CHROME)
+            && let Some(net) = &self.net
+        {
+            net.expect();
+        }
+        let mut woken = Trace::new();
+        let woke = if self.wake && COMMANDS.contains(&command) {
+            match self.wake_up(&mut woken) {
+                Ok(woke) => woke,
+                Err(Unwoken::Secure) => return Reply::refused(SECURE).trace(woken),
+                Err(Unwoken::Failed(why)) => return Reply::error(why).trace(woken),
+            }
+        } else {
+            false
+        };
+        if self.dark && COMMANDS.contains(&command) {
+            self.keep_dark(woke, &mut woken);
+        }
+        let mut reply = self.run_command(command, &policy, args);
+        if woke {
+            reply
+                .facts
+                .insert("woke".to_owned(), serde_json::Value::Bool(true));
+        }
+        if !woken.events().is_empty() {
+            let mut events = woken.events().to_vec();
+            events.append(&mut reply.trace);
+            reply.trace = events;
+        }
+        reply
+    }
+
+    /// With the policy's `dark`: before a command that reads or works the screen, the physical panel is turned
+    /// off, which a wake or a press of the power button had lit; the screen still draws, so the command works as
+    /// on a lit one. A panel the owner lit by hand stays lit until then. While the `light` file is there the panel
+    /// is lit instead, once. The command goes on whatever the panel does.
+    fn keep_dark(&mut self, woke: bool, trace: &mut Trace) {
+        if self.light.as_deref().is_some_and(std::path::Path::exists) {
+            if !self.lit {
+                match self.device.panel(true) {
+                    Ok(()) => {
+                        self.lit = true;
+                        trace.push("panel", "the light file is there: the panel is lit");
+                    }
+                    Err(why) => trace.push("panel failed", &why),
+                }
+            }
+            return;
+        }
+        self.lit = false;
+        match self.device.panel(false) {
+            Ok(()) if woke => trace.push("panel", "the panel is off; the screen still draws"),
+            Ok(()) => {}
+            Err(why) => trace.push("panel failed", &why),
+        }
+    }
+
+    /// With the policy's `dark`, as the daemon starts: the panel is turned off once, unless the `light` file is
+    /// there, so a boot (which lights it) does not leave it lit until the first command. The daemon starts whatever
+    /// the panel does; a failure is said, not returned.
+    pub fn start_dark(&mut self) -> Option<String> {
+        if !self.dark || self.light.as_deref().is_some_and(std::path::Path::exists) {
+            return None;
+        }
+        self.device.panel(false).err()
+    }
+
+    /// With the policy's `wake`: a screen that is off, dozing or behind a lock screen that is not secure is woken
+    /// and the lock screen taken away, within `WAKE_MS`. A secure lock screen is refused before anything is
+    /// pressed: its credential is the owner's to give. `Ok(true)` when it woke the screen.
+    fn wake_up(&mut self, trace: &mut Trace) -> Result<bool, Unwoken> {
+        let lock = self.device.lock().map_err(Unwoken::Failed)?;
+        if lock.awake && !lock.showing {
+            return Ok(false);
+        }
+        if lock.secure {
+            return Err(Unwoken::Secure);
+        }
+        if !lock.awake {
+            self.device.wake().map_err(Unwoken::Failed)?;
+            trace.push("wake", "the screen was off: pressed wake");
+        }
+        let deadline = Instant::now() + Duration::from_millis(WAKE_MS);
+        let mut dismissed = false;
+        loop {
+            let now = self.device.lock().map_err(Unwoken::Failed)?;
+            if now.secure && now.showing {
+                return Err(Unwoken::Secure);
+            }
+            if now.awake && !now.showing {
+                // The keyguard says it is gone a moment before its window gives up focus: wait that out too, or
+                // the command meets the lock screen's window on its way out.
+                if self.shade_focused().map_err(Unwoken::Failed)? && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(WAKE_POLL_MS));
+                    continue;
+                }
+                trace.push("woke", "the screen is on and unlocked");
+                return Ok(true);
+            }
+            if now.awake && now.showing && !dismissed {
+                self.device.dismiss_keyguard().map_err(Unwoken::Failed)?;
+                trace.push("unlock", "the lock screen is not secure: dismissed it");
+                dismissed = true;
+            }
+            if Instant::now() >= deadline {
+                return Err(Unwoken::Failed(format!(
+                    "woke the screen, but it is still {} after {WAKE_MS} ms",
+                    if now.awake { "locked" } else { "off" }
+                )));
+            }
+            // The keyguard has nothing to block on: it is read again, a bounded number of times.
+            std::thread::sleep(Duration::from_millis(WAKE_POLL_MS));
+        }
+    }
+
+    /// Whether the notification shade, which the lock screen is drawn in, still has focus.
+    fn shade_focused(&mut self) -> Result<bool, String> {
+        Ok(self.device.window()?.focus.as_deref() == Some("NotificationShade"))
+    }
+
+    fn run_command(&mut self, command: &str, policy: &Policy, args: &Args) -> Reply {
+        match command {
+            "look" => self.look(policy, args),
+            "screenshot" => self.screenshot(policy, args),
+            "tap" => self.tap(policy, args),
+            "swipe" => self.swipe(policy, args),
+            "type" => self.type_text(policy, args),
+            "key" => self.key(policy, args),
+            "launch" => self.launch(policy, args),
+            "wait" => self.wait(policy, args),
+            other => Reply::refused(format!("no command {other:?}")),
+        }
+    }
+
+    /// Tells the recorder what was last seen: Chrome in front, readable and not incognito, keeps it on.
+    fn saw(&self) {
+        if let (Some(net), Some(window)) = (&self.net, &self.window) {
+            net.saw(page::readable(window));
+        }
+    }
+
+    /// `net`: the requests the recorder kept, or one of them in full.
+    fn net(&mut self, args: &Args) -> Reply {
+        let allow = args.has("allow").then(|| args.texts("allow"));
+        let policy = Policy::new(&args.texts("deny"), allow.as_deref());
+        if let Some(why) = policy.launch_refused(page::CHROME) {
+            return Reply::refused(format!("Chrome's traffic is not read: {why}"));
+        }
+        let Some(net) = self.net.as_ref() else {
+            return Reply::refused("Chrome's traffic is not recorded here");
+        };
+        let state = net.state();
+        let now = net::now();
+        let mut store = net.store();
+        if let Some(id) = args.int("id") {
+            let record = match store.get(id) {
+                Ok(record) => record,
+                Err(why) => return Reply::refused(why),
+            };
+            let from = usize::try_from(args.int("from").unwrap_or(0)).unwrap_or(usize::MAX);
+            let most = usize::try_from(args.int("bytes").unwrap_or(NET_BODY)).unwrap_or(usize::MAX);
+            let (view, truncated) = net::show(&record, from, most, now);
+            let facts = serde_json::json!({"id": id, "truncated": truncated, "recording": state});
+            return Reply::new(Reason::Done, format!("n{id} in full"))
+                .view(view)
+                .facts(&facts);
+        }
+        let kept = match store.list() {
+            Ok(kept) => kept,
+            Err(why) => return Reply::error(format!("the recorded traffic cannot be read: {why}")),
+        };
+        let has = args.text("url_has").map(str::to_lowercase);
+        let since = args.int("since_ms");
+        let matching: Vec<&net::Summary> = kept
+            .iter()
+            .filter(|s| {
+                has.as_ref()
+                    .is_none_or(|h| s.url.to_lowercase().contains(h))
+            })
+            .filter(|s| since.is_none_or(|ms| now.saturating_sub(s.at) <= ms))
+            .collect();
+        let limit = usize::try_from(args.int("limit").unwrap_or(NET_LIST)).unwrap_or(usize::MAX);
+        let shown = &matching[matching.len().saturating_sub(limit)..];
+        let view: Vec<String> = shown.iter().map(|s| net::line(s, now)).collect();
+        let facts = serde_json::json!({"listed": shown.len(), "matching": matching.len(), "kept": kept.len(),
+            "recording": state});
+        Reply::new(
+            Reason::Done,
+            format!("{} of {} requests kept", shown.len(), kept.len()),
+        )
+        .view(view.join("\n"))
+        .facts(&facts)
+    }
+
+    /// Runs `steps`' commands in turn, each as its own request, its fields checked by its command's spec and the
+    /// request's lists added, until one does not end done. Every step is checked before the first runs.
+    fn steps(&mut self, args: &Args) -> Reply {
+        let specs = screen_commands();
+        let lists = args.to_value();
+        let mut planned = Vec::new();
+        let mut inputs = args.objects("steps");
+        // A step whose elements no later step reads answers without them: the look is skipped, not the wait for
+        // the screen or the guard. One whose elements the next step reads looks, whatever it asked. The last step
+        // always looks, for the reply.
+        for i in 1..inputs.len() {
+            let (before, after) = inputs.split_at_mut(i);
+            let (this, next) = (&mut before[i - 1], &after[0]);
+            let cmd = |step: &Map<String, Value>, name: &str| {
+                step.get("cmd").and_then(Value::as_str) == Some(name)
+            };
+            let reads = cmd(next, "tap")
+                && (next.contains_key("element") || next.contains_key("text"))
+                || cmd(next, "type") && next.contains_key("element");
+            if reads {
+                this.remove("no_look");
+            } else if ["tap", "swipe", "type", "key", "launch"]
+                .iter()
+                .any(|c| cmd(this, c))
+            {
+                this.entry("no_look").or_insert(Value::Bool(true));
+            }
+        }
+        for (i, mut input) in inputs.into_iter().enumerate() {
+            let name = input
+                .remove("cmd")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let Some(spec) = specs.iter().find(|s| s.name == name) else {
+                return Reply::refused(format!("step {}: no command {name:?}", i + 1));
+            };
+            for list in ["deny", "allow"] {
+                if let Some(value) = lists.get(list) {
+                    input.insert(list.to_owned(), value.clone());
+                }
+            }
+            match spec.check(input) {
+                Ok(step) => planned.push((name, step)),
+                Err(why) => return Reply::refused(format!("step {}: {why}", i + 1)),
+            }
+        }
+        let total = planned.len();
+        let deadline = Instant::now() + Duration::from_millis(STEPS_MS);
+        let mut trace = Trace::new();
+        let mut media = Vec::new();
+        let mut last: Option<Reply> = None;
+        let mut ran = 0;
+        for (name, step) in &planned {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let started = Instant::now();
+            let mut reply = self.command(name, step);
+            ran += 1;
+            trace.push(
+                &format!("{ran} {name}"),
+                &format!(
+                    "{}: {} in {} ms",
+                    reply.reason().name(),
+                    reply.stopped.detail,
+                    started.elapsed().as_millis()
+                ),
+            );
+            media.append(&mut reply.media);
+            let done = reply.reason() == Reason::Done;
+            last = Some(reply);
+            if !done {
+                break;
+            }
+        }
+        let Some(last) = last else {
+            return Reply::error("no step ran");
+        };
+        let (reason, detail) = match last.reason() {
+            Reason::Done if ran == total => (Reason::Done, format!("ran {total} steps")),
+            Reason::Done => (
+                Reason::Bound,
+                format!("ran {ran} of {total} steps in {STEPS_MS} ms; the rest did not run"),
+            ),
+            // The steps before it did something: a refusal then stops the run, as the guard does.
+            Reason::Refused if ran > 1 => (
+                Reason::Guard,
+                format!(
+                    "after {} of {total} steps ran: step {ran} was refused: {}",
+                    ran - 1,
+                    last.stopped.detail
+                ),
+            ),
+            reason => (
+                reason,
+                format!("step {ran} of {total}: {}", last.stopped.detail),
+            ),
+        };
+        let mut reply = if reason == Reason::Refused {
+            Reply::refused(detail)
+        } else {
+            Reply::new(reason, detail)
+        };
+        reply.view = last.view;
+        reply.facts = last.facts;
+        reply.facts.insert(
+            "steps".to_owned(),
+            serde_json::json!({"ran": ran, "of": total}),
+        );
+        reply.trace(trace).media(media)
+    }
+
+    /// Whether the action looks after acting, and how it waits first: the caller's `settle_ms`, or until the screen
+    /// answers within `answer_ms`, `settle_ms` when that cannot be told.
+    fn then(args: &Args, settle_ms: u64, answer_ms: u64) -> (bool, Settle) {
+        let settle = match args.int("settle_ms") {
+            Some(ms) => Settle::Fixed(Duration::from_millis(ms.min(SETTLE_MAX_MS))),
+            None => Settle::Answer {
+                pause: Duration::from_millis(settle_ms),
+                max: Duration::from_millis(answer_ms),
+            },
+        };
+        (!args.flag("no_look"), settle)
+    }
+
+    fn action(
+        &mut self,
+        policy: &Policy,
+        args: &Args,
+        steps: Vec<Step>,
+        expect: Expect,
+        settle_ms: u64,
+        done: &str,
+    ) -> Reply {
+        let answer_ms = if matches!(expect, Expect::Package(_)) {
+            LAUNCH_ANSWER_MAX_MS
+        } else {
+            ANSWER_MAX_MS
+        };
+        let (look, settle) = Phone::<R>::then(args, settle_ms, answer_ms);
+        let setup = Setup {
+            mode: Mode::Act(expect),
+            look,
+            all: false,
+            settle,
+            steps: Some(steps.len()),
+            deadline: Instant::now() + Duration::from_millis(ACTION_MS),
+            reads: false,
+        };
+        let mut steps = steps.into_iter();
+        self.run(policy, setup, done, move |_| steps.next())
+    }
+
+    /// Runs one action through the kit's bounded loop, and answers with where it ended.
+    fn run(
+        &mut self,
+        policy: &Policy,
+        setup: Setup,
+        done: &str,
+        plan: impl FnMut(&Obs) -> Option<Step>,
+    ) -> Reply {
+        // Whether the screen had settled is said of this command's reads only.
+        self.device.settled = None;
+        let mut trace = Trace::new();
+        let carried = self.last.as_ref().and_then(|s| s.elements);
+        let mode = match setup.mode {
+            Mode::Wait { target, since, .. } => Mode::Wait {
+                target,
+                baseline: self.last.clone(),
+                since,
+                quiet: None,
+                still: None,
+            },
+            mode => mode,
+        };
+        let mut session = Session {
+            device: &mut self.device,
+            guard: &mut self.guard,
+            policy,
+            table: self.elements.value(),
+            mode,
+            look: setup.look,
+            all: setup.all,
+            settle: setup.settle,
+            steps: setup.steps.unwrap_or(0),
+            done: 0,
+            acted: false,
+            last: None,
+            carried,
+        };
+        let bounds = Bounds {
+            steps: setup
+                .steps
+                .map_or(u32::MAX, |n| u32::try_from(n).unwrap_or(u32::MAX)),
+            deadline: setup
+                .deadline
+                .min(Instant::now() + Duration::from_millis(ACTION_MAX_MS)),
+        };
+        let outcome = bounded::run(&mut session, &mut trace, bounds, plan);
+        let (ran, total) = (session.done, session.steps);
+        let unsettled = matches!(
+            outcome.last.as_ref().map(|o| &o.look),
+            Some(Look::Failed(why)) if why == UNSETTLED
+        );
+        let mut reply = self.finish(outcome, trace, done, ran, total, setup.reads);
+        if unsettled {
+            self.show_unsettled(policy, &mut reply);
+        } else if self.device.settled == Some(false) {
+            // The fast reader read a screen that was still changing: the elements are what was there then.
+            reply
+                .facts
+                .insert("settled".to_owned(), serde_json::Value::Bool(false));
+            reply.view.push_str(
+                "the screen was still changing when it was read: look again if it matters\n",
+            );
+        }
+        reply
+    }
+
+    /// A screen too busy for uiautomator is still shown: a screenshot goes with the reply, taken under the same
+    /// guard, so the caller sees what the elements would have said. `settled` says the elements were not read.
+    fn show_unsettled(&mut self, policy: &Policy, reply: &mut Reply) {
+        reply
+            .facts
+            .insert("settled".to_owned(), serde_json::Value::Bool(false));
+        let shot = self.screenshot(policy, &Args::default());
+        match shot.media.into_iter().next() {
+            Some(media) if shot.code == 0 => {
+                reply.view.push_str(&format!(
+                    "a screenshot {}x{} is attached instead\n",
+                    media.width, media.height
+                ));
+                reply.trace.extend(shot.trace);
+                reply.media.push(media);
+            }
+            _ => reply
+                .view
+                .push_str(&format!("no screenshot either: {}\n", shot.stopped.detail)),
+        }
+    }
+
+    fn finish(
+        &mut self,
+        outcome: Outcome<Obs>,
+        trace: Trace,
+        done: &str,
+        ran: usize,
+        total: usize,
+        reads: bool,
+    ) -> Reply {
+        let mut reason = outcome.reason;
+        let mut detail = match (reason, outcome.detail.is_empty()) {
+            (Reason::Done, true) => done.to_owned(),
+            _ => outcome.detail,
+        };
+        let mut refused = false;
+        if reason == Reason::Error
+            && let Some(why) = detail.strip_prefix(REFUSED)
+        {
+            (reason, detail, refused) = match ran {
+                0 => (Reason::Refused, why.to_owned(), true),
+                _ => (
+                    Reason::Guard,
+                    format!("after {ran} of {total} steps ran: {why}"),
+                    false,
+                ),
+            };
+        }
+        let mut changed = false;
+        let mut look_failed = None;
+        if let Some(obs) = &outcome.last {
+            let at = self.at();
+            self.foreground = match foreground(&obs.window) {
+                Some(value) => Known::Seen { value, at },
+                None => Known::Unknown,
+            };
+            match &obs.look {
+                Look::Read(table) => {
+                    self.elements = Known::Seen {
+                        value: table.clone(),
+                        at,
+                    };
+                }
+                Look::Refused(why) => {
+                    self.elements = Known::Unknown;
+                    if reason == Reason::Done {
+                        (reason, detail, refused) = match ran {
+                            0 => (Reason::Refused, why.clone(), true),
+                            _ => (Reason::Guard, why.clone(), false),
+                        };
+                    }
+                }
+                Look::Failed(why) => {
+                    if ran > 0 {
+                        self.elements = Known::Unknown;
+                    }
+                    if reads && reason == Reason::Done {
+                        (reason, detail) = if why == UNSETTLED {
+                            (
+                                Reason::Bound,
+                                "the screen kept changing, so its elements were not read: a screenshot is \
+                                 attached; look again later, or act by x and y"
+                                    .to_owned(),
+                            )
+                        } else {
+                            (Reason::Error, why.clone())
+                        };
+                    }
+                    look_failed = Some(why.clone());
+                }
+                Look::Skipped => {
+                    if ran > 0 {
+                        self.elements = Known::Unknown;
+                    }
+                }
+            }
+            let carried = self.last.as_ref().and_then(|s| s.elements);
+            let signature = Signature::of(obs, carried);
+            changed = self
+                .last
+                .as_ref()
+                .is_none_or(|before| signature.changed_from(before));
+            self.last = Some(signature);
+            self.window = Some(obs.window.clone());
+            self.saw();
+        } else if ran > 0 {
+            self.elements = Known::Unknown;
+        }
+        let listed = matches!(outcome.last.as_ref().map(|o| &o.look), Some(Look::Read(_)));
+        let view = self.view(listed, look_failed.as_deref());
+        let facts = self.facts(changed, look_failed.as_deref());
+        let reply = if refused {
+            Reply::refused(detail)
+        } else {
+            Reply::new(reason, detail)
+        };
+        reply.view(view).facts(&facts).trace(trace)
+    }
+
+    fn facts<'a>(&'a self, changed: bool, look_failed: Option<&'a str>) -> Facts<'a> {
+        let window = self.window.as_ref();
+        let elements = match &self.elements {
+            Known::Seen { value, at } => Known::Seen {
+                value: value.lines.as_slice(),
+                at: *at,
+            },
+            Known::Remembered { value, at } => Known::Remembered {
+                value: value.lines.as_slice(),
+                at: *at,
+            },
+            Known::Told { value, at } => Known::Told {
+                value: value.lines.as_slice(),
+                at: *at,
+            },
+            Known::Unknown => Known::Unknown,
+        };
+        Facts {
+            foreground: &self.foreground,
+            window: window
+                .and_then(|w| w.focus.as_deref())
+                .filter(|focus| !focus.contains('/')),
+            locked: window.is_some_and(|w| w.locked),
+            screen: window.map(|w| Units::new(w.size).size()),
+            changed,
+            elements,
+            left_out: self.elements.value().map_or(0, |t| t.left_out),
+            look_failed,
+        }
+    }
+
+    /// What is in front, and the elements when this request listed them.
+    fn view(&self, listed: bool, look_failed: Option<&str>) -> String {
+        let mut view = String::new();
+        if let Some(window) = &self.window {
+            view.push_str(foreground(window).as_deref().unwrap_or("nothing in front"));
+            if let Some(focus) = window.focus.as_deref().filter(|f| !f.contains('/')) {
+                view.push_str(&format!(", window {focus}"));
+            }
+            if window.locked {
+                view.push_str(", locked");
+            }
+            let (w, h) = Units::new(window.size).size();
+            view.push_str(&format!(", screen {w}x{h}\n"));
+        }
+        if let (true, Some(table)) = (listed, self.elements.value()) {
+            for line in &table.lines {
+                view.push_str(line);
+                view.push('\n');
+            }
+            if table.left_out > 0 {
+                view.push_str(&format!("({} more elements left out)\n", table.left_out));
+            }
+        }
+        if let Some(why) = look_failed {
+            view.push_str(&format!("elements not read: {why}\n"));
+        }
+        view
+    }
+
+    fn look(&mut self, policy: &Policy, args: &Args) -> Reply {
+        let setup = Setup {
+            mode: Mode::Act(Expect::Same),
+            look: true,
+            all: args.flag("all"),
+            settle: Settle::NONE,
+            steps: Some(0),
+            deadline: Instant::now() + Duration::from_millis(ACTION_MS),
+            reads: true,
+        };
+        self.run(policy, setup, "looked", |_| None)
+    }
+
+    fn screenshot(&mut self, policy: &Policy, args: &Args) -> Reply {
+        // Started first, so its event's ms is how long the capture and the image took.
+        let mut trace = Trace::new();
+        let region = ["x", "y", "width", "height"].map(|f| args.int(f));
+        let region = match region {
+            [None, None, None, None] => None,
+            [Some(x), Some(y), Some(w), Some(h)] => {
+                Some([x, y, w, h].map(|n| u32::try_from(n).unwrap_or(MAX_EDGE)))
+            }
+            _ => return Reply::refused("a region needs all of x, y, width and height"),
+        };
+        // The region in pixels, and the screenshot's size in screen units: the pixels of the whole screen shrunk to
+        // a longer edge of at most MAX_EDGE.
+        let crop_of = |size: (u32, u32)| {
+            let units = Units::new(size);
+            let crop = match region {
+                None => Rect::of(0, 0, size.0, size.1),
+                Some([x, y, width, height]) => {
+                    let (left, top) = units.to_native((x, y));
+                    let (right, bottom) =
+                        units.to_edge((x.saturating_add(width), y.saturating_add(height)));
+                    Rect::of(
+                        left,
+                        top,
+                        right.saturating_sub(left).max(1),
+                        bottom.saturating_sub(top).max(1),
+                    )
+                    .within(size.0, size.1)
+                }
+            };
+            let (width, height) =
+                Units::new((crop.width, crop.height)).from_native((crop.width, crop.height));
+            (units, crop, width, height)
+        };
+        let frame = &mut self.frame;
+        // A JPEG from the fast reader (a fifth of a second); else `screencap`'s frame, shrunk here into a PNG.
+        let taken = self
+            .guard
+            .capture(&mut self.device, policy, |device, window| {
+                let (units, crop, width, height) = crop_of(window.size);
+                let cut = region.map(|_| [crop.x, crop.y, crop.width, crop.height]);
+                if let Some(shot) = device.shot(width, height, cut) {
+                    return Ok((units, Some(shot)));
+                }
+                device.capture(frame)?;
+                Ok((Units::new((frame.width, frame.height)), None))
+            });
+        let ((units, shot), window) = match taken {
+            Ok(taken) => taken,
+            Err(Problem::Refused(why)) => return Reply::refused(why),
+            Err(Problem::Failed(why)) => return Reply::error(why),
+        };
+        let (media, kind, bytes) = match shot {
+            Some(shot) => (
+                Media {
+                    media_type: "image/jpeg".to_owned(),
+                    width: shot.width,
+                    height: shot.height,
+                    data: image::base64(&shot.jpeg),
+                },
+                "JPEG",
+                shot.jpeg.len(),
+            ),
+            None => {
+                let frame = &self.frame;
+                let (_, crop, width, height) = crop_of((frame.width, frame.height));
+                let shrunk = image::shrink(frame, crop, width, height);
+                let png = image::png(&shrunk);
+                (
+                    Media {
+                        media_type: "image/png".to_owned(),
+                        width: shrunk.width,
+                        height: shrunk.height,
+                        data: image::base64(&png),
+                    },
+                    "PNG",
+                    png.len(),
+                )
+            }
+        };
+        if let Some(problem) = media.problem() {
+            return Reply::error(format!("{problem}: take a region of the screen instead"));
+        }
+        let at = self.at();
+        self.foreground =
+            foreground(&window).map_or(Known::Unknown, |value| Known::Seen { value, at });
+        self.window = Some(window);
+        self.saw();
+        #[derive(Serialize)]
+        struct Shot<'a> {
+            foreground: &'a Known<String>,
+            screen: (u32, u32),
+            image: (u32, u32),
+            #[serde(skip_serializing_if = "Option::is_none")]
+            region: Option<[u32; 4]>,
+        }
+        let (sw, sh) = units.size();
+        trace.push(
+            "screenshot",
+            &format!("{}x{} {kind}, {bytes} bytes", media.width, media.height),
+        );
+        let mut view = self.view(false, None);
+        view.push_str(&format!("screenshot {}x{}", media.width, media.height));
+        if let Some([x, y, w, h]) = region {
+            view.push_str(&format!(" of the region {x},{y} {w}x{h}"));
+        }
+        view.push('\n');
+        let facts = Shot {
+            foreground: &self.foreground,
+            screen: (sw, sh),
+            image: (media.width, media.height),
+            region,
+        };
+        Reply::new(Reason::Done, "took a screenshot")
+            .view(view)
+            .facts(&facts)
+            .trace(trace)
+            .media(vec![media])
+    }
+
+    fn tap(&mut self, policy: &Policy, args: &Args) -> Reply {
+        let step = match (
+            args.text("element"),
+            args.text("text"),
+            args.int("x"),
+            args.int("y"),
+        ) {
+            (Some(id), None, None, None) => Step::Element(id.to_owned()),
+            (None, Some(text), None, None) => Step::Showing(text.to_owned()),
+            (None, None, Some(x), Some(y)) => Step::At(clamp(x), clamp(y)),
+            _ => return Reply::refused("give one of element, text, or both x and y"),
+        };
+        let done = match &step {
+            Step::Element(id) => format!("tapped {id}"),
+            Step::Showing(text) => format!("tapped {text:?}"),
+            Step::At(x, y) => format!("tapped {x},{y}"),
+            _ => String::new(),
+        };
+        self.action(policy, args, vec![step], Expect::Same, SETTLE_MS, &done)
+    }
+
+    fn swipe(&mut self, policy: &Policy, args: &Args) -> Reply {
+        let [Some(fx), Some(fy), Some(tx), Some(ty)] =
+            ["from_x", "from_y", "to_x", "to_y"].map(|f| args.int(f))
+        else {
+            return Reply::refused("a swipe needs from_x, from_y, to_x and to_y");
+        };
+        let ms = u32::try_from(args.int("ms").unwrap_or(SWIPE_MS)).unwrap_or(1);
+        let step = Step::Swipe((clamp(fx), clamp(fy)), (clamp(tx), clamp(ty)), ms);
+        self.action(policy, args, vec![step], Expect::Same, SETTLE_MS, "swiped")
+    }
+
+    fn type_text(&mut self, policy: &Policy, args: &Args) -> Reply {
+        let text = args.text("text").unwrap_or_default();
+        if let Err(why) = typeable(text) {
+            return Reply::refused(why);
+        }
+        let mut steps = Vec::new();
+        if let Some(id) = args.text("element") {
+            steps.push(Step::Element(id.to_owned()));
+        }
+        steps.push(Step::Do(Act::Text(text.to_owned())));
+        if args.flag("submit") {
+            steps.push(Step::Do(Act::Key(Key::Enter)));
+        }
+        let done = format!("typed {} characters", text.len());
+        self.action(policy, args, steps, Expect::Same, SETTLE_MS, &done)
+    }
+
+    fn key(&mut self, policy: &Policy, args: &Args) -> Reply {
+        let Some(key) = args.text("key").and_then(Key::named) else {
+            return Reply::refused(format!("key takes one of {}", Key::NAMES.join(", ")));
+        };
+        let expect = if key.leaves() {
+            Expect::Any
+        } else {
+            Expect::Same
+        };
+        let done = format!("pressed {}", key.name());
+        self.action(
+            policy,
+            args,
+            vec![Step::Do(Act::Key(key))],
+            expect,
+            SETTLE_MS,
+            &done,
+        )
+    }
+
+    fn launch(&mut self, policy: &Policy, args: &Args) -> Reply {
+        let package = args.text("package").unwrap_or_default();
+        if !valid_package(package) {
+            return Reply::refused(format!("{package:?} is not a package name"));
+        }
+        let fresh = args.flag("fresh");
+        let (done, act) = match args.text("url") {
+            Some(_) if fresh => return Reply::refused("fresh or url, not both"),
+            Some(url) if !valid_url(url) => {
+                return Reply::refused(format!("{url:?} is not an http or https address"));
+            }
+            Some(url) => (
+                format!("opened {url} in {package}"),
+                Act::Open {
+                    package: package.to_owned(),
+                    url: url.to_owned(),
+                },
+            ),
+            None => (
+                format!(
+                    "launched {package}{}",
+                    if fresh { " at its start" } else { "" }
+                ),
+                Act::Launch {
+                    package: package.to_owned(),
+                    fresh,
+                },
+            ),
+        };
+        let step = Step::Do(act);
+        let expect = Expect::Package(package.to_owned());
+        self.action(policy, args, vec![step], expect, LAUNCH_SETTLE_MS, &done)
+    }
+
+    fn wait(&mut self, policy: &Policy, args: &Args) -> Reply {
+        let look = !args.flag("no_look");
+        let text = args.text("text").map(str::to_owned);
+        let gone = args.text("gone").map(str::to_owned);
+        if text.is_some() && gone.is_some() {
+            return Reply::refused("wait for text or for gone, not both");
+        }
+        if !look && (text.is_some() || gone.is_some()) {
+            return Reply::refused("waiting for a text needs the elements: drop no_look");
+        }
+        let ms = args.int("timeout_ms").unwrap_or(WAIT_MS);
+        let target = text.is_some() || gone.is_some();
+        let done = match (&text, &gone) {
+            (Some(t), _) => format!("{t:?} is on the screen"),
+            (_, Some(g)) => format!("{g:?} is gone from the screen"),
+            _ => String::new(),
+        };
+        let setup = Setup {
+            mode: Mode::Wait {
+                target,
+                baseline: None,
+                since: Instant::now(),
+                quiet: None,
+                still: None,
+            },
+            look,
+            all: false,
+            settle: Settle::NONE,
+            steps: None,
+            deadline: Instant::now() + Duration::from_millis(ms),
+            reads: true,
+        };
+        let mut reply = self.run(policy, setup, &done, move |obs| {
+            let table = match &obs.look {
+                Look::Refused(_) => return None,
+                Look::Read(table) => Some(table),
+                _ => None,
+            };
+            let met = match (&text, &gone) {
+                (Some(t), _) => table.is_some_and(|table| table.shows(t)),
+                (_, Some(g)) => table.is_some_and(|table| !table.shows(g)),
+                _ => false,
+            };
+            (!met).then_some(Step::Idle)
+        });
+        if reply.reason() == Reason::Bound {
+            reply.stopped.detail = match (args.text("text"), args.text("gone")) {
+                (Some(t), _) if reply.stopped.detail == PAGE_STILL_SAYS => {
+                    format!(
+                        "{t:?} is not on the screen, and {PAGE_STILL_SAYS}: scroll, or look for it elsewhere"
+                    )
+                }
+                (Some(t), _) => format!("{t:?} did not show in {ms} ms"),
+                (_, Some(g)) => format!("{g:?} was still on the screen after {ms} ms"),
+                // The fast reader heard the screen the whole time, but what is in front and the elements stayed the same.
+                _ if reply
+                    .trace
+                    .iter()
+                    .rev()
+                    .find(|e| e.event == "quiet")
+                    .is_some_and(|e| e.text.starts_with("still changing")) =>
+                {
+                    format!(
+                        "nothing changed in {ms} ms, but the screen kept moving: still loading or animating"
+                    )
+                }
+                _ => format!("nothing changed in {ms} ms"),
+            };
+        }
+        reply
+    }
+}
+
+fn clamp(n: u64) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// Why `text` cannot be typed, if it cannot: `input text` takes printable ASCII, and reads `%s` as a space.
+fn typeable(text: &str) -> Result<(), String> {
+    if text.is_empty() || text.len() > TEXT_MAX {
+        return Err(format!("text is 1 to {TEXT_MAX} characters"));
+    }
+    if let Some(c) = text.chars().find(|c| !(' '..='~').contains(c)) {
+        return Err(format!(
+            "{c:?} cannot be typed: only printable ASCII can, without newlines (use key enter)"
+        ));
+    }
+    if text.contains("%s") {
+        return Err("%s cannot be typed: Android reads it as a space".to_owned());
+    }
+    Ok(())
+}
+
+fn valid_package(package: &str) -> bool {
+    !package.is_empty()
+        && package.len() <= PACKAGE_MAX
+        && package.contains('.')
+        && package
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+}
+
+/// An address `launch` may open: http or https, printable ASCII without spaces or quotes.
+fn valid_url(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && url.len() <= URL_MAX
+        && url
+            .chars()
+            .all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '\\' | '`'))
+}
+
+fn deny_field(about: &'static str) -> Field {
+    Field::texts("deny", about, LIST_MAX, (1, PACKAGE_MAX))
+}
+
+fn allow_field(about: &'static str) -> Field {
+    Field::texts("allow", about, LIST_MAX, (1, PACKAGE_MAX))
+}
+
+/// The fields every command but stop takes: lists that narrow the startup policy's.
+fn policy(spec: Spec) -> Spec {
+    spec.field(deny_field(
+        "Packages never read or worked, added to the policy's deny list.",
+    ))
+    .field(allow_field(
+        "The only packages read or worked, from among the policy's allow list when it has one: a package outside it is refused.",
+    ))
+}
+
+/// The fields every action takes, after its own.
+fn then(spec: Spec, settle: &'static str) -> Spec {
+    policy(
+        spec.field(Field::flag(
+            "no_look",
+            "Answer with what is in front only, without listing the elements (saves a tenth to a third of a second).",
+        ))
+        .field(Field::int("settle_ms", settle, 0, SETTLE_MAX_MS)),
+    )
+}
+
+fn unit(name: &'static str, about: &'static str) -> Field {
+    Field::int(name, about, 0, u64::from(MAX_EDGE))
+}
+
+const SETTLE: &str = "A fixed wait after acting before looking, in ms. Without it the screen is waited for: until it answers the act and goes quiet, at most 1.5 s (3 s for launch).";
+
+/// The commands a step may be: all but `steps`, which runs them.
+fn screen_commands() -> Vec<Spec> {
+    vec![
+        policy(
+            Spec::new(
+                "look",
+                "What is on the screen: the app in front and its elements, one a line, as `e12 button \"Install\" @x,y click`, centred at x,y in screen units. Ids stay until the screen is next acted on. Takes about a tenth of a second.",
+            )
+            .field(Field::flag("all", "List the elements that only lay out others too.")),
+        ),
+        policy(
+            Spec::new(
+                "screenshot",
+                "A JPEG of the screen, one pixel a screen unit, or of a region of it in more detail (a PNG when the fast reader is not running). look is text, and cheaper.",
+            )
+            .field(unit("x", "The region's left edge, in screen units."))
+            .field(unit("y", "The region's top edge, in screen units."))
+            .field(Field::int("width", "The region's width, in screen units.", 1, u64::from(MAX_EDGE)))
+            .field(Field::int("height", "The region's height, in screen units.", 1, u64::from(MAX_EDGE))),
+        ),
+        then(
+            Spec::new(
+                "tap",
+                "Tap an element of the last look, by its id or the text it shows, or a point; then look. Stops changed when another app comes in front.",
+            )
+            .field(Field::line("element", "An element id from the last look, such as e12.", 2, 8))
+            .field(Field::line("text", "Instead of an element: the element of the last look that shows this text (case ignored), whole, else within it; of several, the one that can be tapped. None, or several still, is refused.", 1, FIND_MAX))
+            .field(unit("x", "Across, in screen units."))
+            .field(unit("y", "Down, in screen units."))
+            .operand("element"),
+            SETTLE,
+        ),
+        then(
+            Spec::new(
+                "swipe",
+                "Swipe between two points in screen units, to scroll or drag; then look.",
+            )
+            .field(unit("from_x", "Where it starts, across.").required())
+            .field(unit("from_y", "Where it starts, down.").required())
+            .field(unit("to_x", "Where it ends, across.").required())
+            .field(unit("to_y", "Where it ends, down.").required())
+            .field(Field::int("ms", "How long the swipe takes (default 300).", 1, SWIPE_MAX_MS)),
+            SETTLE,
+        ),
+        then(
+            Spec::new(
+                "type",
+                "Type printable ASCII into the focused field, or into an element tapped first; then look. Each step checks what is in front before it runs.",
+            )
+            .field(Field::line("text", "The text: printable ASCII, without %s.", 1, TEXT_MAX).required())
+            .field(Field::line("element", "An element id to tap first.", 2, 8))
+            .field(Field::flag("submit", "Press enter after."))
+            .operand("text"),
+            SETTLE,
+        ),
+        then(
+            Spec::new(
+                "key",
+                "Press a key; then look. back, home and wake go through whatever is on the screen.",
+            )
+            .field(Field::choice("key", "The key.", &Key::NAMES).required())
+            .operand("key"),
+            SETTLE,
+        ),
+        then(
+            Spec::new(
+                "launch",
+                "Open an app by its package name, as the launcher does; then look. Stops changed when another app comes in front.",
+            )
+            .field(Field::line("package", "The package, such as com.android.settings.", 3, PACKAGE_MAX).required())
+            .field(Field::flag("fresh", "Open it at its start screen: its task is cleared first, so it does not reopen on the page it was left on. Its data stays."))
+            .field(Field::line("url", "Instead: open this http or https address in the app, as a link from another app would (a browser opens it in a tab).", 8, URL_MAX))
+            .operand("package"),
+            "A fixed wait after launching before looking, in ms. Without it the app is waited for: until it is in front and its screen goes quiet, at most 3 s.",
+        ),
+        policy(
+            Spec::new(
+                "wait",
+                "Wait until an element shows a text, or none does; at most timeout_ms. Actions already wait for their screen to answer: a wait with neither text nor gone returns once the screen is quiet, as changed when it differs from the last view, or as settled after about a second with no change. Wait for a text you expect instead of waiting blind.",
+            )
+            .field(Field::line("text", "Wait until an element shows this text (case ignored).", 1, FIND_MAX))
+            .field(Field::line("gone", "Wait until no element shows this text.", 1, FIND_MAX))
+            .field(Field::flag("no_look", "Watch only what is in front, not the elements: faster, and only for a change."))
+            .field(Field::int("timeout_ms", "Longest to wait (default 5000).", 1, WAIT_MAX_MS)),
+        ),
+        policy(
+            Spec::new(
+                "net",
+                "Chrome's network traffic, raw: every request and response of the tab in front, recorded while Chrome is in front (never an incognito tab), with their headers, cookies, post data and bodies. Without id: the latest requests, oldest first, one a line, as `n17 GET 200 fetch 42 B 3 s ago <address>`. With id: that request and its response in full. A tab is recorded from when it comes in front, and a tab opened by a launch from its first request, the page's own answer and body included.",
+            )
+            .field(Field::int("id", "A request to show in full: 17 for n17.", 1, 1 << 53))
+            .field(Field::line("url_has", "List only requests whose address contains this (case ignored).", 1, FIND_MAX))
+            .field(Field::int("since_ms", "List only requests made in the last this many ms.", 1, 86_400_000))
+            .field(Field::int("limit", "List at most this many, the latest (default 30).", 1, NET_LIST_MAX))
+            .field(Field::int("from", "With id: the body from this character on (default 0).", 0, net::BODY_MAX as u64))
+            .field(Field::int("bytes", "With id: at most this many characters of the body (default 32768).", 1, NET_BODY_MAX))
+            .operand("id"),
+        ),
+    ]
+}
+
+/// A step's fields: `cmd`, and every field of the screen commands but the lists, which the `steps` request carries
+/// for all its steps. A field several commands share takes what any of them takes; each step is checked by its own
+/// command's spec when it runs.
+fn step_fields(commands: &[Spec]) -> Vec<Field> {
+    let mut fields = vec![
+        Field::choice(
+            "cmd",
+            "The command: look, screenshot, tap, swipe, type, key, launch, wait or net.",
+            &STEP_COMMANDS,
+        )
+        .required(),
+    ];
+    for field in commands.iter().flat_map(|c| &c.fields) {
+        if matches!(field.name, "deny" | "allow") {
+            continue;
+        }
+        let Some(merged) = fields.iter_mut().find(|f| f.name == field.name) else {
+            let mut field = field.clone();
+            field.required = false;
+            fields.push(field);
+            continue;
+        };
+        if let (
+            Kind::Text { min, max, .. },
+            Kind::Text {
+                min: other_min,
+                max: other_max,
+                ..
+            },
+        ) = (&mut merged.kind, &field.kind)
+        {
+            *min = (*min).min(*other_min);
+            *max = (*max).max(*other_max);
+        }
+        merged.about = match field.name {
+            "text" => {
+                "tap: the element showing this text; type: the text to type; wait: the text to wait for."
+            }
+            "x" | "y" => {
+                "tap: the point, in screen units; screenshot: the region's left or top edge."
+            }
+            "no_look" => "Answer without listing the elements.",
+            _ => merged.about,
+        };
+    }
+    fields
+}
+
+impl Harness for Phone {
+    const NAME: &'static str = "android-harness";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+    const ABOUT: &'static str = "The screen of the Android device it runs on: look, screenshot, tap, swipe, type, keys, launch and wait, and steps of them in one request; and net, Chrome's traffic recorded while it is in front. Coordinates are screen units, the pixels of a full screenshot (longer edge at most 1568).";
+
+    fn commands() -> Vec<Spec> {
+        let mut commands = screen_commands();
+        let steps = Spec::new(
+            "steps",
+            "Run up to 12 of the other commands in turn, each as its own request would run (the policy, the guard, the wait for the screen), and stop at the first that does not end done: an app that left, a text that did not show, a refusal. Answers with a trace line per step run, the last step's view, and any screenshot taken. For a sequence you can foresee: tap by text, since ids come only from a look.",
+        )
+        .field(
+            Field::objects(
+                "steps",
+                "The steps in order, each a command's fields and its name as cmd: {\"cmd\": \"launch\", \"package\": \"com.android.settings\"}, {\"cmd\": \"tap\", \"text\": \"Battery\"}.",
+                STEPS_MAX,
+                step_fields(&commands),
+            )
+            .required(),
+        );
+        commands.push(policy(steps));
+        commands
+    }
+
+    fn policy_spec() -> Spec {
+        Spec::new(
+            "policy",
+            "The packages the screen may be read and worked with. A request's allow may only narrow the allow list, and its deny only adds to the deny list.",
+        )
+        .field(
+            deny_field(
+                "Packages never read or worked, nor any under them (a.b denies a.b.c): an action is refused while one is on the screen.",
+            )
+            .narrows(Narrow::Adds),
+        )
+        .field(
+            allow_field(
+                "When given, the only packages read or worked: anything else on the screen, but the system's bars, the keyboard and the home app's taskbar, is refused.",
+            )
+            .narrows(Narrow::Within),
+        )
+        .field(Field::flag(
+            "dark",
+            "Keep the physical panel off: before each command that reads or works the screen the panel's power is turned off, while the display stays on for everything else, so reads, screenshots and acts work on a dark panel. A press of the power button lights it until the next command. Not a command field.",
+        ))
+        .field(Field::text(
+            "light",
+            "With dark: an absolute path to a file whose presence keeps the panel lit, for when the owner wants to see the screen; remove it and the panel goes dark at the next command. Not a command field.",
+            2,
+            PATH_MAX,
+        ))
+        .field(Field::flag(
+            "wake",
+            "Before each command that reads or works the screen, wake a screen that is off or dozing and take away a lock screen that is not secure. A PIN, pattern or password is never got past: the command is refused. Not a command field: a request cannot turn it on.",
+        ))
+    }
+
+    // A device has one screen, whatever the policy: two daemons on one phone tap, type and launch over each other.
+    fn sessions(_: &Args) -> Sessions {
+        Sessions::Shared
+    }
+
+    fn open(dir: &Path, policy: &Args) -> Result<Phone, String> {
+        for list in ["deny", "allow"] {
+            if let Some(name) = policy
+                .texts(list)
+                .into_iter()
+                .find(|n| n.trim() != *n || n.is_empty())
+            {
+                return Err(format!(
+                    "the policy's {list} has {name:?}; give package names without spaces"
+                ));
+            }
+        }
+        // Off a device every command fails, saying which tool could not run.
+        let mut phone = Phone::with(System::default());
+        // The elements are read by the fast reader, its jar kept in the session's folder; uiautomator when it fails.
+        phone.device.reader = Some(Box::new(reader::Helper::app_process(dir)));
+        // The page in Chrome is read through its DevTools socket, read-only; nothing when there is none.
+        phone.device.pages = Some(page::Pages::new(Box::new(page::Chrome)));
+        // Its traffic is recorded, watch-only, while it is in front, unless the policy keeps Chrome out.
+        let allow = policy.has("allow").then(|| policy.texts("allow"));
+        if Policy::new(&policy.texts("deny"), allow.as_deref())
+            .launch_refused(page::CHROME)
+            .is_none()
+        {
+            phone.net = Some(net::Net::start(&dir.join("net")));
+        }
+        phone.wake = policy.flag("wake");
+        phone.dark = policy.flag("dark");
+        if let Some(light) = policy.text("light") {
+            if !light.starts_with('/') {
+                return Err(format!(
+                    "the policy's light is {light:?}; give an absolute path"
+                ));
+            }
+            phone.light = Some(light.into());
+        }
+        // Nothing else darkens the panel before the first command, and a boot lit it.
+        if let Some(why) = phone.start_dark() {
+            eprintln!("android-harness: the panel could not be turned off at start: {why}");
+        }
+        Ok(phone)
+    }
+
+    fn handle(&mut self, command: &str, args: &Args) -> Reply {
+        self.command(command, args)
+    }
+
+    fn stop(&mut self) -> Reply {
+        if let Some(reader) = self.device.reader.as_mut() {
+            reader.close();
+        }
+        if let Some(net) = &self.net {
+            net.stop();
+        }
+        Reply::new(Reason::Done, "stopped; the screen is left as it is")
+    }
+}
+
+#[cfg(test)]
+mod tests;
