@@ -32,6 +32,8 @@ pub(crate) enum Trouble {
     Status(u16, String),
     /// Done, then the connection closed with no answer.
     Lost,
+    /// Done, then answered chunked, past the harness's bound.
+    Huge,
 }
 
 #[derive(Default)]
@@ -198,6 +200,23 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
         Some(Trouble::Status(code, error)) => (code, json!({"error": error})),
         Some(Trouble::Lost) => {
             let _ = route(&mut s, &method, &path, query, &body);
+            return;
+        }
+        Some(Trouble::Huge) => {
+            let _ = route(&mut s, &method, &path, query, &body);
+            drop(s);
+            let mut stream = stream;
+            let chunk = vec![b' '; 1 << 20];
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            );
+            for _ in 0..9 {
+                let _ = write!(stream, "{:x}\r\n", chunk.len());
+                let _ = stream.write_all(&chunk);
+                let _ = write!(stream, "\r\n");
+            }
+            let _ = write!(stream, "2\r\n{{}}\r\n0\r\n\r\n");
             return;
         }
         None => route(&mut s, &method, &path, query, &body),

@@ -413,8 +413,8 @@ impl Amp {
                 };
                 self.record(entry, trace, "started")
             }
-            // The thread may have been made with its answer lost: then it carries the label.
-            Err(failure) if failure.retriable() => {
+            // The thread may have been made with its answer lost or too long to read: then it carries the label.
+            Err(failure) if failure.retriable() || matches!(failure, Failure::TooLong) => {
                 trace.push("lost", &self.api.scrub(&failure.describe()));
                 match self.find(&label, until) {
                     Ok(Some(meta)) => {
