@@ -158,6 +158,10 @@ pub fn clip(text: &str, max: usize) -> &str {
 pub const MEDIA_MAX: usize = 4;
 pub const MEDIA_BYTES: usize = 4 * 1024 * 1024;
 
+/// The longest reply line a client reads, newline included: every image at its bound, and as much again for the
+/// view, the facts, the trace and the JSON around them.
+pub const REPLY_MAX: usize = 2 * MEDIA_MAX * MEDIA_BYTES;
+
 /// One image of a reply's `media`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

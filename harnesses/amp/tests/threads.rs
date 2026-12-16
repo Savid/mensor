@@ -650,6 +650,34 @@ fn curl_reads_no_curlrc_globs_nothing_and_has_no_proxy_or_key_in_its_environment
 }
 
 #[test]
+fn an_answer_past_its_bound_is_an_error_even_when_curl_passes_it_on() {
+    // `curl --max-filesize` lets a chunked answer through; this `curl` answers 9 MB, past the 8 MiB bound, with a 200.
+    let fake = Fake::start();
+    let dir = Dir::new("long");
+    let script = dir.0.join("curl");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\ncat > /dev/null\nhead -c 9000000 /dev/zero | tr '\\0' a\nprintf '\\n@@amp-harness-status 200'\n",
+    )
+    .unwrap();
+    std::process::Command::new("chmod")
+        .arg("+x")
+        .arg(&script)
+        .status()
+        .unwrap();
+    let mut amp = open(&dir.0, &fake, allowed()).with_curl(script.to_str().unwrap());
+    let reply = start(&mut amp, "l");
+    assert_eq!(reason(&reply), "error", "{reply}");
+    assert!(
+        reply["stopped"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("more than 8388608 bytes"),
+        "{reply}"
+    );
+}
+
+#[test]
 fn a_wait_rides_out_amp_unreached_for_a_round_and_saves_only_what_changed() {
     let fake = Fake::start();
     let dir = Dir::new("flaky");

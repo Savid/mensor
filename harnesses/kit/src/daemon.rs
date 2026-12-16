@@ -2,13 +2,13 @@
 //! line per connection, in order. It holds the harness and all its memory, has no timers, and writes only its log,
 //! which is standard error, on errors.
 
+use std::cell::Cell;
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
@@ -191,10 +191,13 @@ pub fn request_object(name: &str, mut input: Map<String, Value>) -> Value {
     Value::Object(input)
 }
 
-/// The last panic's message and place, as the panic hook records it.
-pub static PANICKED: Mutex<String> = Mutex::new(String::new());
+thread_local! {
+    /// This thread's last panic's message and place, as the panic hook records it: a panic in another thread, such as
+    /// a harness's reader, is not the cause of the request this thread answers.
+    static PANICKED: Cell<Option<String>> = const { Cell::new(None) };
+}
 
-/// Records each panic's message and place for `guarded`, and in the log.
+/// Records each panic's message and place for `guarded`, in the panicking thread, and in the log.
 pub fn panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let place = info
@@ -209,21 +212,18 @@ pub fn panic_hook() {
             .unwrap_or_else(|| "panicked".to_owned());
         let text = format!("{message}{place}");
         log(format_args!("panic: {text}"));
-        if let Ok(mut last) = PANICKED.lock() {
-            *last = text;
-        }
+        let _ = PANICKED.try_with(|last| last.set(Some(text)));
     }));
 }
 
 /// Runs `answer`, turning a panic in it into an error reply that names the panic, so the client gets an answer and
 /// the daemon serves on.
 fn guarded(answer: impl FnOnce() -> Reply) -> Reply {
+    PANICKED.set(None);
     match std::panic::catch_unwind(AssertUnwindSafe(answer)) {
         Ok(reply) => reply,
         Err(_) => {
-            let why = PANICKED
-                .lock()
-                .map_or_else(|e| e.into_inner().clone(), |s| s.clone());
+            let why = PANICKED.take().unwrap_or_else(|| "panicked".to_owned());
             Reply::error(format!("the harness failed: {why}"))
         }
     }
@@ -395,6 +395,27 @@ mod tests {
         panic_hook();
         let reply = guarded(|| panic!("an unexpected screen"));
         assert_eq!(reply.reason(), crate::Reason::Error);
+        assert!(
+            reply.stopped.detail.contains("an unexpected screen"),
+            "{}",
+            reply.stopped.detail
+        );
+    }
+
+    #[test]
+    fn a_panic_in_another_thread_is_not_named_as_the_requests() {
+        struct Other;
+        impl Drop for Other {
+            fn drop(&mut self) {
+                let _ = std::thread::spawn(|| panic!("a reader thread")).join();
+            }
+        }
+        panic_hook();
+        // The other thread panics after the request's panic, while it unwinds.
+        let reply = guarded(|| {
+            let _other = Other;
+            panic!("an unexpected screen")
+        });
         assert!(
             reply.stopped.detail.contains("an unexpected screen"),
             "{}",
