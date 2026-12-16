@@ -17,7 +17,6 @@ const KEPT: usize = 200;
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Ledger {
     /// When the ledger was begun, ms since the epoch: the session's clock starts here.
-    #[serde(default)]
     pub began: u64,
     /// The threads started, oldest first.
     pub threads: Vec<Entry>,
@@ -35,10 +34,8 @@ pub struct Entry {
     /// The project it works on.
     pub project: String,
     /// The model it runs on, if the API said.
-    #[serde(default)]
     pub model: Option<String>,
     /// Its agent mode, if the API said.
-    #[serde(default)]
     pub mode: Option<String>,
     /// When it was started; ms since the epoch.
     pub started: u64,
@@ -51,12 +48,10 @@ pub struct Entry {
     /// The last state seen: `starting` until the agent first reports, then the API's.
     pub state: String,
     /// When `state` was seen.
-    #[serde(default)]
     pub seen: u64,
     /// Whether its turn on the last message sent is over: the thread is waiting for the caller.
     pub settled: bool,
     /// When the approval it last asked for, already told, was reported.
-    #[serde(default)]
     pub told: u64,
     /// The cursor of the page of its messages holding the last one sent, so a read pages from there.
     pub cursor: Option<String>,
@@ -120,12 +115,12 @@ impl Ledger {
         self.threads.iter().position(|e| e.thread == thread)
     }
 
-    /// Threads started on the UTC day of `now`.
+    /// Threads started on the UTC day of `now`, those since gone not counted.
     pub fn started_on_day_of(&self, now: u64) -> usize {
         let day = now / 86_400_000;
         self.threads
             .iter()
-            .filter(|e| e.started / 86_400_000 == day)
+            .filter(|e| e.started / 86_400_000 == day && e.state != crate::GONE)
             .count()
     }
 
