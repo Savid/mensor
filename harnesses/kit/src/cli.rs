@@ -13,7 +13,7 @@
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
@@ -439,9 +439,21 @@ fn connect(args: &Args) -> std::io::Result<UnixStream> {
     UnixStream::connect(&paths.socket)
 }
 
-/// Creates `dir` and any missing parents, a new directory readable by its owner only.
+/// Creates `dir` and any missing parents, a new directory readable by its owner only. One that already exists must
+/// be that too: a real directory, not a link, of this user's, that no one else may open.
 fn private_dir(dir: &Path) -> std::io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o077 != 0
+    {
+        return Err(std::io::Error::other(format!(
+            "{} must be a directory of this user's that no one else may open (mode 700)",
+            dir.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Starts `serve` detached and waits for its `ready` line.
