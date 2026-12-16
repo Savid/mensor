@@ -19,8 +19,8 @@ browser-harness schema                                        # every command, i
 With `--json` every reply is the contract's envelope. `view` is the page: a header with its tab, title and URL and
 anything refused since the last view, then a line that marks what follows as untrusted page content, then the
 snapshot. `facts` holds `tab`, `url` and `title` (`Known`: `seen`, or `remembered` when the page could not be read
-after an action), `status`, `loading`, `dialog`, `blocked` (pages and frames refused, each with `why`: `allow` or
-`private`), `blocked_requests` and `blocked_hosts`, `notes` (downloads), `opened` (tabs an action opened), and `refs`,
+after an action), `status`, `loading`, `dialog`, `blocked` (pages and frames refused, each with `why`:
+`allow`), `blocked_requests` and `blocked_hosts`, `notes` (downloads), `opened` (tabs an action opened), and `refs`,
 `lines`, `from` and `shown` of the snapshot. `trace` holds the navigations, inputs, refusals, tabs opened, dialogs,
 downloads and browser restarts on the way. Screenshots are in `media`.
 
@@ -38,7 +38,7 @@ A real reply, from `browser-harness --json open https://example.org`:
 
 | Command | Input | Stops with |
 |---|---|---|
-| `open` | `url` (operand), `new_tab`, `allow`, `timeout_ms` | done once loaded; refused (scheme, allow list, private host: nothing loaded); guard (a redirect refused); changed (a dialog); bound (still loading) |
+| `open` | `url` (operand), `new_tab`, `allow`, `timeout_ms` | done once loaded; refused (scheme, allow list: nothing loaded); guard (a redirect refused); changed (a dialog); bound (still loading) |
 | `tabs` | | done; starts no browser |
 | `tab` | `id` (operand) | done; refused (no such tab) |
 | `close` | `id` (operand, the current tab unless given) | done |
@@ -66,8 +66,7 @@ harness never answers one itself.
 
 | Field | Means |
 |---|---|
-| `allow` | Hosts any request may go to: `example.org`, or `*.example.org` for it and every host under it. Without it, any public host. A command's `allow` narrows it while that command runs (`within`: only some of the policy's). |
-| `private` | Private hosts may be loaded too. Without it they are refused unless `allow` names them: loopback, RFC 1918, link-local, CGNAT (Tailscale), benchmarking, multicast, IPv6 ULA and link-local, mapped and NAT64 IPv4, `localhost`, single-label names, `.local`, `.lan`, `.internal`, `.intranet`, `.home.arpa`, `.ts.net`. |
+| `allow` | Hosts any request may go to: `example.org`, or `*.example.org` for it and every host under it. Without it, any. A command's `allow` narrows it while that command runs (`within`: only some of the policy's). |
 | `downloads` | A directory downloads go to. Without it, downloads are refused. |
 | `download_max` | The most bytes that directory may hold, files already there included (200 MiB). At most 100 downloads a browser. |
 | `eval` | `eval` may run JavaScript in the page. |
@@ -102,8 +101,7 @@ browser, and they would share cookies and logins.
   that cannot be set up is closed; any other target is never resumed. Each held request is continued or failed
   (`BlockedByClient`) against the policy and the running command's `allow`.
 - **What `Fetch` never sees.** WebSockets and speculative connections. With an allow list the browser gets
-  `--proxy-server` pointed at an unreachable address with the allowed hosts and `<-loopback>` bypassing it; without
-  one, a PAC script sends private hosts there. Network prediction is turned off in the profile's preferences, and
+  `--proxy-server` pointed at an unreachable address with the allowed hosts and `<-loopback>` bypassing it. Network prediction is turned off in the profile's preferences, and
   `--dns-prefetch-disable`.
 - **Waiting** is on events, never on a timer: a load is the load of the navigation's own loader; a move within a
   document counts; history restored from the back-forward cache waits on a promise for `load`; `wait` waits on a
@@ -111,13 +109,8 @@ browser, and they would share cookies and logins.
 
 ### Known gaps
 
-- With no allow list, a WebSocket or a bare connection to a loopback or link-local address itself is not refused:
-  the browser never asks a PAC script about those, and `Fetch` never sees a WebSocket.
-- DNS rebinding: a public name that resolves to a private address is checked by name.
 - A command's `allow` narrows the requests made while it runs; a page's requests between commands are held to the
   policy's list.
-- `kill` must be on `PATH` to end the browser's process group. Without it, the browser ends when its CDP pipe closes,
-  and the processes it started are left to end with it.
 
 ## Building
 
@@ -132,7 +125,8 @@ cargo build --profile harness --locked -p browser-harness --target x86_64-unknow
 `--release` is the workspace's release profile, built for size (opt-level `"s"`); a harness's binary is built with
 `--profile harness` (opt-level 3), as `make build-harnesses` builds them all.
 
-Dependencies: std, serde and serde_json, and `harness-kit`. The browser end needs `sh` and `kill` at run time. The
+Dependencies: std, serde and serde_json, `harness-kit`, and `rustix` (`process`), to end the browser's process group
+without `unsafe`. The browser end needs `sh` at run time. The
 tests drive a real Chromium (`CHROMIUM_BIN`) against a site served on 127.0.0.1 and a host it must never reach on
 127.0.0.2, check the built binary with harness-kit's conformance checker, and compare the recorded form's snapshot
-with `tests/goldens` (`GOLDENS_WRITE=1` rewrites it). Without `CHROMIUM_BIN` the browser tests are skipped.
+with `tests/goldens` (`GOLDENS_WRITE=1` rewrites it). Without `CHROMIUM_BIN` the browser tests fail.

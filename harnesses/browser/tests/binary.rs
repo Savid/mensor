@@ -45,14 +45,7 @@ fn the_schema_offers_every_command_and_the_policy() {
         ]
     );
     let policy = &schema["policy"]["properties"];
-    for field in [
-        "allow",
-        "private",
-        "downloads",
-        "download_max",
-        "eval",
-        "profile",
-    ] {
+    for field in ["allow", "downloads", "download_max", "eval", "profile"] {
         assert!(policy.get(field).is_some(), "the policy has no {field}");
     }
     assert_eq!(policy["allow"]["narrow"], "within");
@@ -99,7 +92,7 @@ fn a_session_through_the_client_holds_to_its_policy() {
             .join(format!("browser-harness-bin-{}", std::process::id())),
         policy: r#"{"allow": ["example.org"]}"#.to_owned(),
     };
-    // Refused before anything starts: not on the allow list, and private.
+    // Refused before anything starts: not on the allow list.
     let (code, reply) = session.run(&["open", "http://127.0.0.1:9/"]);
     assert_eq!(code, 64, "{reply}");
     assert!(

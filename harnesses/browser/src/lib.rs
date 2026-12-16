@@ -5,8 +5,8 @@
 //!
 //! The daemon owns the browser: started on the first command, in a process group of its own with CDP on a pipe, so
 //! it opens no port, and started again if it dies. Every request the browser makes, in any tab, frame or worker, of
-//! any kind, is held until its host is checked against the startup policy's allow list and the private networks,
-//! and refused if it may not go; each new tab, frame and worker is set up to be checked before it runs.
+//! any kind, is held until its host is checked against the startup policy's allow list, and refused if it may not
+//! go; each new tab, frame and worker is set up to be checked before it runs.
 
 #![forbid(unsafe_code)]
 
@@ -70,7 +70,6 @@ pub struct Browser {
     dir: PathBuf,
     /// How the browser starts, or why it cannot.
     settings: Result<Settings, String>,
-    private: bool,
     eval: bool,
     session: Option<Session>,
     started: Instant,
@@ -111,13 +110,12 @@ impl Browser {
     /// The browser for session directory `dir` under `policy`. The browser starts on the first command that needs
     /// it.
     pub fn with_policy(dir: &Path, policy: &Args) -> Result<Browser, String> {
-        let private = policy.flag("private");
         let hosts: Vec<String> = policy
             .texts("allow")
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let allow = Allow::new(&hosts)?.private(private);
+        let allow = Allow::new(&hosts)?;
         let settings = browser_bin().map(|bin| Settings {
             bin,
             profile: policy.text("profile").map(PathBuf::from),
@@ -128,7 +126,6 @@ impl Browser {
         Ok(Browser {
             dir: dir.to_path_buf(),
             settings,
-            private,
             eval: policy.flag("eval"),
             session: None,
             started: Instant::now(),
@@ -167,11 +164,7 @@ impl Browser {
         }
         let narrow = if args.has("allow") {
             let hosts: Vec<String> = args.texts("allow").into_iter().map(str::to_owned).collect();
-            Some(
-                Allow::new(&hosts)
-                    .map_err(|why| Fail(Reason::Refused, why))?
-                    .private(self.private),
-            )
+            Some(Allow::new(&hosts).map_err(|why| Fail(Reason::Refused, why))?)
         } else {
             None
         };
@@ -211,7 +204,10 @@ impl Browser {
                 trace,
             ),
             "scroll" => {
-                #[allow(clippy::cast_precision_loss)]
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "a scroll is at most a few thousand pixels"
+                )]
                 let px = args.int("px").unwrap_or(SCROLL_PX) as f64;
                 session.scroll(if args.flag("up") { -px } else { px }, text("ref"), trace)
             }
@@ -345,16 +341,10 @@ impl Harness for Browser {
         .field(
             allow_field(
                 "Hosts the browser may load anything from: example.org, or *.example.org for it and every host under \
-                 it. Without it, any public host.",
+                 it. Without it, any.",
             )
             .narrows(Narrow::Within),
         )
-        .field(Field::flag(
-            "private",
-            "Private hosts may be loaded too: loopback, private, link-local and shared addresses, localhost, \
-             single-label names, .local, .lan, .internal, .home.arpa, .ts.net. Without it they are refused unless \
-             allow names them.",
-        ))
         .field(Field::line(
             "downloads",
             "A directory downloads are saved to. Without it, downloads are refused.",
