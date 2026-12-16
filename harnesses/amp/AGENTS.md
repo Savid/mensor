@@ -9,9 +9,9 @@ The policy is the caller's: the projects, orb sizes, models, sandbox, labels and
 many threads, arrive with `--policy` when the daemon starts; a request only picks among them. Never add a default
 project or preamble, and never let a thread be made visible to anyone but the key's owner.
 
-The key (from the file `AMP_API_KEY_FILE` names, else `AMP_API_KEY`) is read once when the daemon starts and goes to
-`curl` on its standard input, never in an argument, any child's environment, a reply, the ledger or the log;
-`Api::scrub` cuts it out of whatever Amp or `curl` answers. A test checks each.
+The key (`AMP_API_KEY`) is read once when the daemon starts and goes to `curl` on its standard input, never in an
+argument, any child's environment, a reply, the ledger or the log; `Api::scrub` cuts it out of whatever Amp or `curl`
+answers. A test checks each.
 
 | File | What |
 |---|---|
