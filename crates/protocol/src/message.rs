@@ -415,6 +415,15 @@ mod tests {
     }
 
     #[test]
+    fn a_message_longer_than_a_frame_is_not_read() {
+        let long = " ".repeat(MAX_FRAME_BYTES + 1);
+        assert!(matches!(
+            FromHand::decode(&long),
+            Err(DecodeError::TooLong(_))
+        ));
+    }
+
+    #[test]
     fn an_unknown_field_is_ignored() {
         let text = r#"{"type":"ack","ids":[1],"later":"field"}"#;
         assert_eq!(
