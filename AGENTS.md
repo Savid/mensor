@@ -11,17 +11,21 @@ what they say to each other.
 `make help` lists every target.
 
 ```bash
-make check    # fmt-check, lint, test and deny: a change is done when this exits 0
+make check    # fmt-check, lint, test, deny and boundary, over mensor and the harnesses: a change is done when this exits 0
+make check-mensor       # fmt-check, deny and boundary, with lint and test (test-tty too) over mensor's crates only
+make check-harnesses    # fmt-check, deny and boundary, with lint and test over the harnesses only (CHROMIUM_BIN runs the browser's real tests)
 make fmt      # rustfmt
 make lint     # clippy on every target and feature (the pure crates for wasm too), pedantic, and the docs: warnings refused
-make test     # every native test, the end-to-end ones included
+make test     # every native test, the end-to-end ones and the real tty-harness included
 make deny     # cargo-deny: advisories, licences, duplicate versions, sources
 make tools    # installs the pinned cargo-deny and worker-build
 make build    # target/release/mensor, mensor-mind and mensor-hand
 make image    # the image, from the root Dockerfile, for this machine's arch (needs Docker)
 make test-cloudflare    # builds the worker and runs it on workerd under wrangler (needs Node)
 make test-postgres      # the Postgres store, and the end-to-end tests over it, in Docker (needs Docker)
-make test-tty           # the hand against a real tty-harness (needs TTY_HARNESS_BIN)
+make test-tty           # the hand against the real tty-harness, built from harnesses/tty (in make check)
+make build-harnesses    # the harnesses' binaries, at target/harness
+make build-android      # android-harness, static aarch64, for the phone
 ```
 
 `make test-cloudflare` is not part of `make check`: run it after changing
@@ -56,6 +60,23 @@ While iterating, test the crate you touched: `cargo test -p mensor-mind`.
   `store-postgres`, `mensor` and `cloudflare` each have an `AGENTS.md` with
   their own rules. Read it before changing that crate.
 
+## Harnesses
+
+- `harnesses/` holds harness-kit (`kit`, with the contract in `HARNESS.md`)
+  and the harnesses built on it: `tty`, `android`, `browser` and `amp`.
+  Each is a program mensor runs through `--harness`, not a library it links.
+- Neither side depends on the other: `make boundary` checks both, over
+  every dependency a crate reaches, and the relative paths and symlinks
+  that could reach across. A package's side is its folder, `crates/` or
+  `harnesses/`, never its name.
+- `test-tty`, in `check-mensor` and `make test`, builds tty-harness to run
+  the hand against: the one use of a harness by mensor, at test time only.
+- A harness follows its own `AGENTS.md` and `README.md`, not this file's
+  Rust rules: the workspace lints do not apply to it, and it is built with
+  `--profile harness` (opt-level 3), not the size-built release profile.
+- A plain `cargo build` or `cargo test` covers mensor's crates only. Reach
+  a harness with `-p`, or `make check-harnesses`.
+
 ## Dependencies and CI
 
 - The release profile is built for size. Before adding a dependency, compare
@@ -65,7 +86,8 @@ While iterating, test the crate you touched: `cargo test -p mensor-mind`.
   older version joins `skip` with the reason.
 - `.github/workflows/ci.yml` runs `make check`, `make test-cloudflare`,
   `make test-postgres`, actionlint and zizmor, builds the static binaries
-  for amd64 and arm64, and builds the image from them without pushing it.
+  for amd64 and arm64 and android-harness for the phone, and builds the image
+  from them without pushing it.
   Actions are pinned by commit, tools by version, and the images a release
   is built from by digest.
 - A release is a `vX.Y.Z` tag on master. `.github/workflows/release.yml`

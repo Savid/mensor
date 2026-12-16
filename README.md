@@ -75,7 +75,7 @@ curl -sN $api/m/events
 | `files` | `read`, `write`, `edit`, `list` | A relative path starts at `--dir`; nothing confines it. `read` returns at most 256 KiB. |
 | `fetch` | `fetch` | An HTTP request. Cloudflare only. |
 | `clone` | | Copies the hand, for `fork` and `clone_hand`. |
-| a harness, `--harness NAME=PATH` | its commands | Drives one environment through a program that keeps [harness-kit](https://github.com/Savid/harness-kit)'s contract: a terminal, a phone's screen, a browser. |
+| a harness, `--harness NAME=PATH` | its commands | Drives one environment through a program that keeps [harness-kit](harnesses/kit/HARNESS.md)'s contract: a terminal, a phone's screen, a browser. |
 
 - Every hand tool takes `hand`, optional while only one of the mind's hands
   can do that tool. Calls to different hands run at once; calls to one hand,
@@ -90,6 +90,8 @@ curl -sN $api/m/events
   reply comes back with its images. Every run of it is in `--dir`, with
   `PATH`, `HOME`, the locale and a few more of the hand's variables
   (Android's own on Android), and those `--harness-env NAME=VAR` names.
+  Give a key, such as amp-harness's `--harness-env amp=AMP_API_KEY`, to a
+  hand with `--capabilities ''`, so that no shell beside it can read it.
 - `--harness-policy NAME=JSON|@FILE` sets what the harness may do, such as
   an allow list. It is passed as `--policy` every time: the daemon starts
   under it and keeps it, and a request may only narrow it. A harness that
@@ -103,7 +105,8 @@ curl -sN $api/m/events
   is made for it alone, so it owns its sessions from the start. A hand
   ends the sessions it owns as it ends, and a clone's before its copy is
   removed, with `PATH --dir D stop --timeout 5000`: harness-kit ends the
-  daemon. Mensor never deletes what it could not stop, and never forgets a
+  daemon, and the hand trusts its exit code, never signalling it itself.
+  Mensor never deletes what it could not stop, and never forgets a
   leftover until it is gone. A clone's copy and state are kept, the state
   marked `.left-over`, when a stop fails, or when the state holds a session
   of a harness the hand is no longer given (re-add that `--harness`, or
@@ -292,6 +295,9 @@ curl -fLO "https://github.com/Savid/mensor/releases/download/v$v/SHA256SUMS"
 sha256sum -c --ignore-missing SHA256SUMS && tar -xzf "$f" && "${f%.tar.gz}/mensor" --version
 ```
 
+Or from source, naming the package, as the repository holds the harnesses
+too: `cargo install --locked --git https://github.com/Savid/mensor mensor`.
+
 The image, for both, is `ghcr.io/savid/mensor` (`0.1.7`, `0.1`, `latest`):
 [examples/docker](examples/docker) runs a host and hands from it. Binaries
 and image are built with Postgres, and attested:
@@ -308,6 +314,17 @@ and image are built with Postgres, and attested:
 The pure crates do no I/O and read no clock, so their tests drive them
 directly and the Cloudflare worker reuses them unchanged.
 [AGENTS.md](AGENTS.md) has the commands and rules for working here.
+
+The harnesses are programs of their own, in `harnesses/`, built with
+`make build-harnesses` (at `target/harness`). None depends on mensor.
+
+| Harness | Drives |
+| --- | --- |
+| [harness-kit](harnesses/kit) | The contract, [HARNESS.md](harnesses/kit/HARNESS.md), and the daemon, CLI and conformance checker every harness shares |
+| [tty-harness](harnesses/tty) | Any program in a pseudo-terminal |
+| [android-harness](harnesses/android) | An Android device's screen, from the device itself: `make build-android` |
+| [browser-harness](harnesses/browser) | A headless Chromium it owns |
+| [amp-harness](harnesses/amp) | Amp threads, through the Threads API |
 
 ## Docs
 
