@@ -4,8 +4,9 @@ use serde_json::Value;
 
 use crate::Name;
 
-/// The largest message either end accepts, in bytes.
-pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// The largest message either end accepts, in bytes: a result's every image
+/// at its limit, and room for the rest.
+pub const MAX_FRAME_BYTES: usize = MAX_MEDIA * MAX_MEDIA_BYTES + 1024 * 1024;
 
 /// The id of a call. A mind numbers its calls from 1 and never reuses one.
 pub type CallId = u64;
@@ -583,6 +584,27 @@ mod media_tests {
         let text = FromHand::Result(CallResult { id: 1, reply }).encode();
         assert!(text.len() <= MAX_FRAME_BYTES);
         assert!(FromHand::decode(&text).is_ok());
+    }
+
+    #[test]
+    fn a_result_with_every_image_at_its_limit_fits_in_a_message() {
+        let mut bytes = png_stub(1, 1);
+        bytes.resize(MAX_MEDIA_BYTES / 4 * 3, 0);
+        let image = Media {
+            data: STANDARD.encode(bytes),
+            ..png_of(1, 1)
+        };
+        assert_eq!(image.problem(), None);
+        let result = FromHand::Result(CallResult {
+            id: 1,
+            reply: Reply::shown(
+                json!({"said": "x".repeat(64 * 1024)}),
+                vec![image; MAX_MEDIA],
+            ),
+        });
+        let text = result.encode();
+        assert!(text.len() <= MAX_FRAME_BYTES);
+        assert_eq!(FromHand::decode(&text).unwrap(), result);
     }
 
     #[test]
