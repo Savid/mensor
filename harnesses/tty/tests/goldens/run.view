@@ -1,0 +1,7 @@
+$ echo hi
+hi
+$ false
+$ cd /tmp
+$ pwd
+/tmp
+$

@@ -1,0 +1,29 @@
+[package]
+name = "android-harness"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "A harness for the screen of an Android device, run on the device itself as root"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "android-harness"
+path = "src/main.rs"
+
+[dependencies]
+harness-kit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rustix = { workspace = true, features = ["std", "process"] }
+
+[dev-dependencies]
+miniz_oxide = "0.9.1"
+tempfile.workspace = true
+
+[lints]
+workspace = true

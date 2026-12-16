@@ -1,0 +1,684 @@
+//! The command line every harness shares: `<harness> [--dir D] [--json] [--policy JSON|@FILE] COMMAND ...`, where
+//! COMMAND is one of the harness's commands with its `--field value` options and operands, `request JSON`, `schema`,
+//! `stop` or `serve`.
+//!
+//! `--policy` is the startup policy. A daemon started on demand gets it and keeps it; each request carries it, and a
+//! daemon running with another refuses the request. Without it, a client takes whatever policy the daemon runs with.
+//!
+//! A client command connects to `<dir>/sock`, sends one request line, prints the reply's view (or, with `--json`, the
+//! reply object) and exits with its code. When nothing answers it takes `flock(<dir>/lock)`, checks again, and starts
+//! `serve` detached, in its own session and process group, with its log at `<dir>/log`, waiting for the daemon's
+//! `ready` line. `stop` ends the daemon, killing it if it must (see `session`).
+
+use std::fs::{DirBuilder, OpenOptions};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command as Process, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use crate::daemon::{Paths, request, request_object, serve, serving};
+use crate::reply::{REPLY_MAX, Reason, Reply, UNPRINTED, UNREACHED};
+use crate::session::{self, Record};
+use crate::spec::from_command_line;
+use crate::{ACTION_MAX_MS, Harness, policy, schema_for, specs};
+
+/// Longest a client waits for a daemon it started, or for a busy one to accept it.
+const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest a client waits for its reply: the longest any action may run, with room to spare.
+const REPLY_TIMEOUT: Duration = Duration::from_millis(ACTION_MAX_MS + 30_000);
+/// Most bytes of the daemon log's end a client's failure quotes.
+const LOG_TAIL: u64 = 2048;
+
+/// A parsed command line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Args {
+    /// The session directory.
+    pub dir: PathBuf,
+    /// Whether to print the reply as JSON rather than as text.
+    pub json: bool,
+    /// The startup policy, checked against the harness's policy spec.
+    pub policy: Option<Value>,
+    /// What the command line asks for.
+    pub what: What,
+}
+
+/// What a command line asks for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum What {
+    /// A request for the daemon: a command's request object.
+    Request(Value),
+    /// The schema of every command and the policy.
+    Schema,
+    /// Run as the daemon.
+    Serve,
+}
+
+fn usage_line<H: Harness>() -> String {
+    let names: Vec<&str> = specs::<H>().iter().map(|s| s.name).collect();
+    format!(
+        "usage: {} [--dir D] [--json] [--policy JSON|@FILE] {} [--FIELD VALUE]... [OPERAND]... | request JSON | schema | serve",
+        H::NAME,
+        names.join("|")
+    )
+}
+
+/// Parses the arguments after the program name.
+pub fn parse<H: Harness>(args: &[String]) -> Result<Args, String> {
+    let mut dir = PathBuf::from(format!(".{}", H::NAME));
+    let mut json = false;
+    let mut policy = None;
+    let mut rest = args.iter();
+    let command = loop {
+        match rest.next().map(String::as_str) {
+            Some("--dir") => {
+                dir = rest
+                    .next()
+                    .map(PathBuf::from)
+                    .ok_or("--dir needs a directory")?;
+            }
+            Some("--json") => json = true,
+            Some("--policy") => {
+                let text = rest.next().ok_or("--policy needs a JSON object or @FILE")?;
+                let value = policy::read(text)?;
+                policy::check(&H::policy_spec(), &value)?;
+                policy = Some(value);
+            }
+            Some(option) if option.starts_with("--") => return Err(format!("no option {option}")),
+            Some(command) => break command,
+            None => return Err("no command".to_owned()),
+        }
+    };
+    let operands: Vec<String> = rest.cloned().collect();
+    let what = match command {
+        "schema" | "serve" if !operands.is_empty() => {
+            return Err(format!("{command} takes no arguments"));
+        }
+        "schema" => What::Schema,
+        "serve" => What::Serve,
+        "request" => match operands.as_slice() {
+            [object] => {
+                let value: Value = serde_json::from_str(object)
+                    .map_err(|e| format!("request takes a JSON object: {e}"))?;
+                if value.get("policy").is_some() {
+                    return Err("give the policy with --policy, not in the request".to_owned());
+                }
+                request(value.clone(), &specs::<H>())?;
+                What::Request(value)
+            }
+            _ => return Err("request takes one JSON object".to_owned()),
+        },
+        name => {
+            let all = specs::<H>();
+            let spec = all
+                .iter()
+                .find(|s| s.name == name)
+                .ok_or_else(|| format!("no command {name:?}"))?;
+            let input = from_command_line(spec, &operands)?;
+            let value = request_object(name, input);
+            request(value.clone(), &all)?;
+            What::Request(value)
+        }
+    };
+    Ok(Args {
+        dir,
+        json,
+        policy,
+        what,
+    })
+}
+
+/// The whole program for harness `H`: parses `std::env::args`, runs, and returns the exit code.
+pub fn main<H: Harness>() -> i32 {
+    let mut args = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        match arg.into_string() {
+            Ok(arg) => args.push(arg),
+            Err(_) => return usage::<H>("arguments must be UTF-8; write other bytes as \\xHH"),
+        }
+    }
+    match parse::<H>(&args) {
+        Ok(args) => run::<H>(&args),
+        Err(why) => usage::<H>(&why),
+    }
+}
+
+fn usage<H: Harness>(why: &str) -> i32 {
+    let _ = writeln!(
+        std::io::stderr(),
+        "{}: {why}\n{}",
+        H::NAME,
+        usage_line::<H>()
+    );
+    Reason::Refused.code()
+}
+
+/// Does what `args` asks, and returns the exit status.
+pub fn run<H: Harness>(args: &Args) -> i32 {
+    match &args.what {
+        What::Schema => {
+            // The policy was checked when parsed; without one, sessions are judged under the empty policy.
+            let policy = args
+                .policy
+                .as_ref()
+                .and_then(|p| policy::check(&H::policy_spec(), p).ok())
+                .unwrap_or_default();
+            let text = format!("{:#}\n", schema_for::<H>(&policy));
+            match write_out(&mut std::io::stdout().lock(), text.as_bytes()) {
+                Ok(()) => 0,
+                Err(_) => UNPRINTED,
+            }
+        }
+        What::Serve => {
+            crate::daemon::panic_hook();
+            // Its own session and process group, with no controlling terminal, so `stop` can kill all it started.
+            // A process that already leads a group, such as a shell's job, cannot, and stays the leader it is.
+            let _ = rustix::process::setsid();
+            if let Err(e) = private_dir(&args.dir) {
+                return fail::<H>(format_args!("cannot make {}: {e}", args.dir.display()));
+            }
+            let policy = args.policy.clone().unwrap_or_else(policy::none);
+            match serve::<H>(&args.dir, policy, &mut std::io::stdout()) {
+                Ok(()) => 0,
+                Err(e) => fail::<H>(format_args!("{e}")),
+            }
+        }
+        What::Request(request) => client::<H>(args, request),
+    }
+}
+
+fn fail<H: Harness>(message: std::fmt::Arguments) -> i32 {
+    let _ = writeln!(std::io::stderr(), "{}: {message}", H::NAME);
+    UNREACHED
+}
+
+fn absent(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)
+}
+
+fn client<H: Harness>(args: &Args, request: &Value) -> i32 {
+    if request.get("cmd").and_then(Value::as_str) == Some("stop") {
+        return stop::<H>(args, request);
+    }
+    let line = match ask(args, request) {
+        Ok(line) => line,
+        Err(why) => {
+            let code = fail::<H>(format_args!("{why}"));
+            if args.json {
+                let reply = Reply::error(why);
+                if let Ok(text) = serde_json::to_string(&reply) {
+                    let _ = write_out(
+                        &mut std::io::stdout().lock(),
+                        format!("{text}\n").as_bytes(),
+                    );
+                }
+            }
+            return code;
+        }
+    };
+    let reply: Reply = match serde_json::from_str(line.trim_end()) {
+        Ok(reply) => reply,
+        Err(e) => return fail::<H>(format_args!("the daemon sent a malformed reply: {e}")),
+    };
+    let text = if args.json { line } else { human(&reply) };
+    match write_out(&mut std::io::stdout().lock(), text.as_bytes()) {
+        Ok(()) if (0..=255).contains(&reply.code) => reply.code,
+        Ok(()) => fail::<H>(format_args!(
+            "the daemon answered code {}, which no exit status carries",
+            reply.code
+        )),
+        Err(e) => {
+            let _ = fail::<H>(format_args!(
+                "cannot print the reply (code {}): {e}",
+                reply.code
+            ));
+            UNPRINTED
+        }
+    }
+}
+
+/// The reply as a person reads it: the view, then `[reason: detail]` when there is a detail.
+pub fn human(reply: &Reply) -> String {
+    use std::fmt::Write as _;
+    let mut text = reply.view.clone();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    if !reply.stopped.detail.is_empty() {
+        let _ = writeln!(
+            text,
+            "[{}: {}]",
+            reply.stopped.reason.name(),
+            reply.stopped.detail
+        );
+    }
+    text
+}
+
+/// Sends one request and reads its reply line, starting a daemon if none answers.
+fn ask(args: &Args, request: &Value) -> Result<String, String> {
+    let paths = Paths::new(&args.dir);
+    let stream = connect(args).map_err(|e| format!("cannot reach the daemon: {e}"))?;
+    exchange(&stream, args, request, REPLY_TIMEOUT).map_err(|why| match why {
+        Exchange::Closed => format!(
+            "the daemon closed the connection without a reply; the end of {}: {}",
+            paths.log.display(),
+            log_tail(&paths.log)
+        ),
+        Exchange::Late => format!(
+            "the daemon did not answer within {} s; the end of {}: {}",
+            REPLY_TIMEOUT.as_secs(),
+            paths.log.display(),
+            log_tail(&paths.log)
+        ),
+        Exchange::Failed(why) => why,
+    })
+}
+
+/// Why an exchange gave no reply line.
+enum Exchange {
+    Closed,
+    Late,
+    Failed(String),
+}
+
+/// Sends `request`, with the client's policy, on `stream` and reads the reply line within `wait`.
+fn exchange(
+    stream: &UnixStream,
+    args: &Args,
+    request: &Value,
+    wait: Duration,
+) -> Result<String, Exchange> {
+    let mut request = request.clone();
+    if let (Some(policy), Value::Object(fields)) = (&args.policy, &mut request) {
+        fields.insert("policy".to_owned(), policy.clone());
+    }
+    let mut line = serde_json::to_string(&request)
+        .map_err(|e| Exchange::Failed(format!("cannot encode the request: {e}")))?;
+    line.push('\n');
+    stream
+        .set_write_timeout(Some(wait.max(Duration::from_millis(1))))
+        .and_then(|()| (&*stream).write_all(line.as_bytes()))
+        .map_err(|e| Exchange::Failed(format!("cannot send the request: {e}")))?;
+    let mut reply = Vec::new();
+    // One more byte than a reply may hold, to tell a reply at the bound from one past it.
+    let read = stream
+        .set_read_timeout(Some(wait.max(Duration::from_millis(1))))
+        .and_then(|()| {
+            BufReader::new(stream.take(REPLY_MAX as u64 + 1)).read_until(b'\n', &mut reply)
+        });
+    match read {
+        Ok(0) => Err(Exchange::Closed),
+        Ok(_) if reply.len() > REPLY_MAX => Err(Exchange::Failed(format!(
+            "the reply is longer than {REPLY_MAX} bytes, the most a reply line may hold"
+        ))),
+        Ok(_) => String::from_utf8(reply)
+            .map_err(|e| Exchange::Failed(format!("cannot read the reply: {e}"))),
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            Err(Exchange::Late)
+        }
+        Err(e) => Err(Exchange::Failed(format!("cannot read the reply: {e}"))),
+    }
+}
+
+/// `stop`: asks the daemon to end and waits up to the request's `timeout` for it to go; past that, kills its
+/// process group if its record checks out. Prints the outcome and exits 0 once no daemon remains, 1 when it cannot
+/// make sure.
+fn stop<H: Harness>(args: &Args, request: &Value) -> i32 {
+    let started = Instant::now();
+    let timeout = request
+        .get("timeout")
+        .and_then(Value::as_u64)
+        .unwrap_or(session::STOP_TIMEOUT_MS);
+    let deadline = started + Duration::from_millis(timeout);
+    let paths = Paths::new(&args.dir);
+    let record = Record::read(&paths);
+    let running = serving(&paths) || record.as_ref().is_some_and(|r| r.verify().is_ok());
+    let mut said = None;
+    if running && let Ok(stream) = UnixStream::connect(&paths.socket) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        said = exchange(&stream, args, request, left).ok();
+    }
+    let ended = if !running {
+        session::Ended::None
+    } else if session::wait_gone(&paths, record.as_ref(), deadline) {
+        session::Ended::Asked
+    } else {
+        match session::kill(&paths, record.as_ref(), timeout) {
+            Ok(()) => session::Ended::Killed,
+            Err(why) => {
+                let code = fail::<H>(format_args!("{why}"));
+                if args.json {
+                    let _ = write_out(
+                        &mut std::io::stdout().lock(),
+                        (serde_json::to_string(&Reply::error(why)).unwrap_or_default() + "\n")
+                            .as_bytes(),
+                    );
+                }
+                return code;
+            }
+        }
+    };
+    session::clean(&paths);
+    let none = ended == session::Ended::None;
+    let said: Option<Reply> = said.and_then(|line| serde_json::from_str(line.trim_end()).ok());
+    let reply = match (ended, said) {
+        (session::Ended::None, _) => Reply::new(Reason::Done, "no daemon is running"),
+        (session::Ended::Killed, _) => Reply::new(
+            Reason::Done,
+            format!("killed: the daemon had not ended {timeout} ms after it was asked"),
+        ),
+        (session::Ended::Asked, Some(reply)) if reply.code == 0 => reply,
+        (session::Ended::Asked, Some(reply)) => Reply::new(
+            Reason::Done,
+            format!("stopped; the harness's stop said: {}", reply.stopped.detail),
+        ),
+        (session::Ended::Asked, None) => Reply::new(Reason::Done, "stopped"),
+    };
+    let text = if args.json {
+        serde_json::to_string(&reply)
+            .map(|s| s + "\n")
+            .unwrap_or_default()
+    } else if none {
+        "no daemon is running\n".to_owned()
+    } else {
+        human(&reply)
+    };
+    match write_out(&mut std::io::stdout().lock(), text.as_bytes()) {
+        Ok(()) => 0,
+        Err(_) => UNPRINTED,
+    }
+}
+
+/// The daemon log's last lines, at most `LOG_TAIL` bytes of them joined with ` | `.
+fn log_tail(path: &Path) -> String {
+    let read = std::fs::File::open(path).and_then(|mut file| {
+        let len = file.seek(SeekFrom::End(0))?;
+        file.seek(SeekFrom::Start(len.saturating_sub(LOG_TAIL)))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    });
+    match read {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+            if lines.is_empty() {
+                "nothing".to_owned()
+            } else {
+                lines.join(" | ")
+            }
+        }
+        Err(e) => format!("unreadable ({e})"),
+    }
+}
+
+/// Connects to the daemon in `dir`, starting one under the directory lock if nothing answers. A refused connect while
+/// a daemon holds the socket's lock means its queue of waiting clients is full, so the client retries with growing
+/// pauses instead of starting another.
+fn connect(args: &Args) -> std::io::Result<UnixStream> {
+    let paths = Paths::new(&args.dir);
+    match UnixStream::connect(&paths.socket) {
+        Err(e) if absent(&e) => {}
+        other => return other,
+    }
+    private_dir(&args.dir)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&paths.lock)?;
+    lock.lock()?;
+    let deadline = Instant::now() + START_TIMEOUT;
+    let mut pause = Duration::from_millis(10);
+    loop {
+        match UnixStream::connect(&paths.socket) {
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused && serving(&paths) => {
+                if Instant::now() + pause >= deadline {
+                    return Err(e);
+                }
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(500));
+            }
+            Err(e) if absent(&e) => break,
+            other => return other,
+        }
+    }
+    start(args)?;
+    UnixStream::connect(&paths.socket)
+}
+
+/// Creates `dir` and any missing parents, a new directory readable by its owner only.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)
+}
+
+/// Starts `serve` detached and waits for its `ready` line.
+fn start(args: &Args) -> std::io::Result<()> {
+    let paths = Paths::new(&args.dir);
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&paths.log)?;
+    // The daemon's output is a socket, so its `ready` line can be awaited with a timeout.
+    let (ready, output) = UnixStream::pair()?;
+    ready.set_read_timeout(Some(START_TIMEOUT))?;
+    let mut serve = Process::new(std::env::current_exe()?);
+    // The daemon outlives this client's working directory, so it gets the session's real path.
+    serve.arg("--dir").arg(args.dir.canonicalize()?);
+    if let Some(policy) = &args.policy {
+        serve.arg("--policy").arg(policy.to_string());
+    }
+    let mut child = serve
+        .arg("serve")
+        .stdin(Stdio::null())
+        .stdout(OwnedFd::from(output))
+        .stderr(log)
+        .spawn()?;
+    let failed =
+        |why: &str| std::io::Error::other(format!("the daemon {why}; see {}", paths.log.display()));
+    let mut line = String::new();
+    match BufReader::new(&ready).read_line(&mut line) {
+        Ok(_) if line.trim_end() == "ready" => Ok(()),
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(failed(&format!(
+                "did not start within {} s",
+                START_TIMEOUT.as_secs()
+            )))
+        }
+        _ => {
+            let _ = child.wait();
+            Err(failed("did not start"))
+        }
+    }
+}
+
+/// Writes all of `bytes` to `out` and flushes it.
+fn write_out(out: &mut dyn Write, bytes: &[u8]) -> std::io::Result<()> {
+    out.write_all(bytes)?;
+    out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::{Field, Spec};
+
+    struct Fake;
+
+    impl Harness for Fake {
+        const NAME: &'static str = "fake-harness";
+        const VERSION: &'static str = "0";
+        const ABOUT: &'static str = "A fake.";
+
+        fn commands() -> Vec<Spec> {
+            vec![
+                Spec::new("say", "Say.")
+                    .field(Field::line("text", "What.", 1, 10).required())
+                    .operand("text"),
+            ]
+        }
+
+        fn policy_spec() -> Spec {
+            Spec::new("policy", "Policy.").field(Field::int("most", "Most.", 1, 9))
+        }
+
+        fn open(_: &Path, _: &crate::Args) -> Result<Fake, String> {
+            Ok(Fake)
+        }
+
+        fn handle(&mut self, _: &str, _: &crate::Args) -> Reply {
+            Reply::new(Reason::Done, "")
+        }
+
+        fn stop(&mut self) -> Reply {
+            Reply::new(Reason::Done, "stopped")
+        }
+
+        // Independent only under a policy that sets `most`, to show the policy decides.
+        fn sessions(policy: &crate::Args) -> crate::Sessions {
+            if policy.int("most").is_some() {
+                crate::Sessions::Independent
+            } else {
+                crate::Sessions::Shared
+            }
+        }
+    }
+
+    #[test]
+    fn a_reply_line_past_its_bound_fails_without_being_read_whole() {
+        let (client, mut daemon) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            let mut request = String::new();
+            BufReader::new(&daemon).read_line(&mut request).unwrap();
+            let chunk = vec![b'x'; 1 << 20];
+            // Twice the bound and more, so a client that read it all would hold it all; it stops when the client goes.
+            let mut written = 0;
+            for _ in 0..=2 * REPLY_MAX / chunk.len() {
+                if daemon.write_all(&chunk).is_err() {
+                    return written;
+                }
+                written += chunk.len();
+            }
+            let _ = daemon.write_all(b"\n");
+            written
+        });
+        let args = parse(&["say", "hi"]).unwrap();
+        let read = exchange(
+            &client,
+            &args,
+            &json!({"cmd": "say"}),
+            Duration::from_secs(10),
+        );
+        drop(client);
+        let written = writer.join().unwrap();
+        assert!(
+            written < REPLY_MAX + REPLY_MAX / 2,
+            "{written} bytes were read"
+        );
+        match read {
+            Err(Exchange::Failed(why)) => assert!(why.contains("longer than"), "{why}"),
+            Err(Exchange::Closed | Exchange::Late) => panic!("the reply was not read"),
+            Ok(line) => panic!("a reply of {} bytes was taken", line.len()),
+        }
+    }
+
+    #[test]
+    fn schema_says_what_sessions_share_under_the_policy() {
+        assert_eq!(crate::schema::<Fake>()["sessions"], "shared");
+        let policy = policy::check(&Fake::policy_spec(), &json!({"most": 3})).unwrap();
+        assert_eq!(
+            crate::schema_for::<Fake>(&policy)["sessions"],
+            "independent"
+        );
+    }
+
+    fn parse(a: &[&str]) -> Result<Args, String> {
+        super::parse::<Fake>(&a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn command_lines_parse_into_checked_requests() {
+        let args = parse(&["--dir", "/tmp/d", "--json", "say", "hello", "you"]).unwrap();
+        assert_eq!(args.dir, PathBuf::from("/tmp/d"));
+        assert!(args.json);
+        assert_eq!(
+            args.what,
+            What::Request(json!({"cmd": "say", "text": "hello you"}))
+        );
+        assert_eq!(
+            parse(&["stop"]).unwrap().what,
+            What::Request(json!({"cmd": "stop"}))
+        );
+        assert_eq!(
+            parse(&["schema"]).unwrap().dir,
+            PathBuf::from(".fake-harness")
+        );
+        assert!(parse(&["say"]).unwrap_err().contains("needs text"));
+        assert!(
+            parse(&["say", "far too long text"])
+                .unwrap_err()
+                .contains("1 to 10")
+        );
+        assert!(
+            parse(&["request", "{\"cmd\":\"say\",\"text\":\"\"}"])
+                .unwrap_err()
+                .contains("1 to 10")
+        );
+        assert!(parse(&["dance"]).unwrap_err().contains("no command"));
+        assert!(parse(&["--colour"]).unwrap_err().contains("no option"));
+        assert!(parse(&["schema", "x"]).is_err());
+    }
+
+    #[test]
+    fn the_policy_is_a_checked_json_object_or_file() {
+        let args = parse(&["--policy", r#"{"most": 3}"#, "say", "hi"]).unwrap();
+        assert_eq!(args.policy, Some(json!({"most": 3})));
+        assert_eq!(parse(&["say", "hi"]).unwrap().policy, None);
+        let file =
+            std::path::Path::new("/tmp").join(format!("harness-kit-policy-{}", std::process::id()));
+        std::fs::write(&file, r#"{"most": 9}"#).unwrap();
+        let at = format!("@{}", file.display());
+        assert_eq!(
+            parse(&["--policy", &at, "schema"]).unwrap().policy,
+            Some(json!({"most": 9}))
+        );
+        let _ = std::fs::remove_file(&file);
+        assert!(
+            parse(&["--policy", r#"{"most": 10}"#, "schema"])
+                .unwrap_err()
+                .contains("1 to 9")
+        );
+        assert!(
+            parse(&["--policy", r#"{"least": 1}"#, "schema"])
+                .unwrap_err()
+                .contains("least")
+        );
+        assert!(
+            parse(&["--policy", "[]", "schema"])
+                .unwrap_err()
+                .contains("JSON object")
+        );
+        assert!(parse(&["--policy"]).unwrap_err().contains("needs"));
+        assert!(
+            parse(&["request", r#"{"cmd":"say","text":"x","policy":{}}"#])
+                .unwrap_err()
+                .contains("--policy")
+        );
+    }
+
+    #[test]
+    fn a_person_reads_the_view_then_why_it_stopped() {
+        let reply = Reply::new(Reason::Guard, "a prompt").view("screen");
+        assert_eq!(human(&reply), "screen\n[guard: a prompt]\n");
+        assert_eq!(human(&Reply::new(Reason::Done, "").view("x\n")), "x\n");
+    }
+}

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mensor_hand::{CallFuture, Capability};
-use mensor_protocol::{CapabilityDecl, Media, OperationDecl, Reply};
+use mensor_protocol::{CapabilityDecl, MAX_FRAME_BYTES, Media, OperationDecl, Reply};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -23,20 +23,21 @@ const SCHEMA_TIMEOUT: Duration = Duration::from_secs(10);
 /// `--timeout`, in milliseconds.
 const STOP_TIMEOUT_MS: u64 = 5000;
 
-/// How long `stop` may run before it is killed: its timeout, and room to
+/// How long `stop` may run before it is killed: its timeout, the three
+/// seconds harness-kit then waits for a killed daemon to go, and room to
 /// start and answer.
-const STOP_DEADLINE: Duration = Duration::from_secs(8);
+const STOP_DEADLINE: Duration = Duration::from_secs(12);
 
 /// The most bytes read of a harness's schema.
 const MAX_SCHEMA: usize = 4 * 1024 * 1024;
 
-/// The most bytes of a request passed as one argument: Linux refuses an
-/// argument past 128 KiB.
-const MAX_REQUEST: usize = 100 * 1024;
+/// The most bytes of a request line harness-kit's daemon reads: the
+/// request, with the client's `,"policy":` and policy, and its newline.
+const MAX_REQUEST: usize = 64 * 1024;
 
-/// The most bytes of a reply read: four images at their limit, and room
-/// for the rest. Past it the call fails rather than return part of a reply.
-const MAX_REPLY: usize = 20 * 1024 * 1024;
+/// The most bytes of a reply read: as much as one message to the mind
+/// carries. Past it the call fails rather than return part of a reply.
+const MAX_REPLY: usize = MAX_FRAME_BYTES;
 
 /// The most bytes of the client's standard error kept for an error.
 const MAX_STDERR: usize = 4 * 1024;
@@ -156,6 +157,14 @@ impl Launch {
         Ok(self)
     }
 
+    /// The bytes the kit's client adds to a request line: `,"policy":`, the
+    /// policy, and the newline.
+    fn policy_len(&self) -> usize {
+        self.policy.as_ref().map_or(1, |policy| {
+            ",\"policy\":".len() + Value::Object(policy.clone()).to_string().len() + 1
+        })
+    }
+
     /// The program, asked to end its session: `stop --timeout MS`.
     fn stop_command(&self) -> std::process::Command {
         let mut command = self.std_command();
@@ -241,7 +250,7 @@ impl Launch {
 
     /// Asks harness-kit to end the session, with `stop --timeout 5000`,
     /// and says whether it made sure no daemon remains: exit 0. It is
-    /// killed past eight seconds. A failure is logged, never retried here:
+    /// killed past twelve seconds. A failure is logged, never retried here:
     /// the kit knows its daemon, the hand does not.
     pub async fn stop(&self) -> bool {
         let session = self.session.display();
@@ -307,10 +316,9 @@ fn blocking<T: Send>(work: impl Future<Output = T> + Send) -> Option<T> {
 /// starting it if none answers, and the reply comes back as the result:
 /// its `media` as the result's images, the rest as its output.
 ///
-/// The policy is the hand's: the daemon is started under it and keeps it,
-/// and a request can only narrow it, which harness-kit enforces. A field
-/// the model sends is passed on as it is, but for `cmd` and `policy`,
-/// which are the contract's.
+/// The policy is the hand's: the daemon is started under it and keeps it.
+/// A field the model sends is passed on as it is, but for `cmd` and
+/// `policy`, which are the contract's.
 ///
 /// A harness built is not yet its session's owner: a hand leaves alone a
 /// session it never drove, such as a daemon another run left, whether it
@@ -462,9 +470,10 @@ impl Harness {
             Ok(request) => request,
             Err(error) => return Reply::Error(error),
         };
-        if request.len() > MAX_REQUEST {
+        let room = MAX_REQUEST.saturating_sub(self.inner.launch.policy_len());
+        if request.len() >= room {
             return Reply::Error(format!(
-                "the request is more than {MAX_REQUEST} bytes of JSON"
+                "the request is more than {room} bytes of JSON, the room the policy leaves"
             ));
         }
         // The first request makes the session the hand's, whether or not it
@@ -882,7 +891,7 @@ exit 1
     }
 
     fn policy() -> Value {
-        json!({"allow": ["com.android.settings"], "deny": ["com.android.vending"]})
+        json!({"deny": ["com.android.vending"]})
     }
 
     #[test]
@@ -908,8 +917,6 @@ exit 1
         assert_eq!(names, ["look", "tap", "hold"]);
         let tap = &declared.operations[1];
         assert_eq!(tap.description, "Tap.");
-        // A policy field stays the model's to narrow: harness-kit refuses
-        // a request that would loosen the policy.
         assert_eq!(tap.input, schema(true, None)["commands"][1]["input"]);
     }
 
@@ -1023,6 +1030,22 @@ exit 1
         let _ = harness.call("tap", json!({"x": 1})).await;
         let (_, _, line) = fake.calls().pop().unwrap();
         assert!(line.contains(" --json --policy {} request "), "{line}");
+    }
+
+    #[tokio::test]
+    async fn a_policy_takes_its_bytes_from_the_request_line() {
+        let fake = Fake::new(&schema(true, None));
+        let big = json!({"deny": ["a".repeat(MAX_REQUEST / 2)]});
+        let harness = fake.load(Some(big)).unwrap();
+        // Alone it would fit; beside the policy it does not.
+        let most = "a".repeat(MAX_REQUEST * 3 / 4);
+        let refused = error(harness.call("tap", json!({"x": 1, "y": most})).await);
+        assert!(refused.contains("the room the policy leaves"), "{refused}");
+        assert!(
+            fake.calls()
+                .iter()
+                .all(|(_, _, line)| !line.contains(" request "))
+        );
     }
 
     #[tokio::test]
@@ -1176,7 +1199,8 @@ exit 1
     async fn a_real_tty_harness_runs_in_the_workspace_and_stops_serving() {
         let program =
             std::env::var_os("TTY_HARNESS_BIN").expect("TTY_HARNESS_BIN names a tty-harness");
-        let dir = tempfile::tempdir().unwrap();
+        // In /tmp, not TMPDIR: the session's socket must fit in 107 bytes.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let workspace = dir.path().join("work");
         std::fs::create_dir(&workspace).unwrap();
         let session = dir.path().join("state").join("tty");
