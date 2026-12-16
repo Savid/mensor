@@ -58,7 +58,7 @@ test-harnesses:
 
 # Neither side depends on the other, with any feature on (.cargo/boundary.jq), nor names a path
 # into it from a tracked file, nor links into it. A path built at compile time (concat!, build.rs)
-# is not caught.
+# is not caught: `boundary-isolated` catches it.
 .PHONY: boundary
 boundary: ## Fail if mensor's crates and the harnesses depend on or reach into each other
 	@metadata=$$(cargo metadata --format-version 1 --locked --all-features) && printf '%s' "$$metadata" | jq -r -f .cargo/boundary.jq
@@ -68,6 +68,12 @@ boundary: ## Fail if mensor's crates and the harnesses depend on or reach into e
 	@git ls-files -s | awk '$$1 == 120000 { print $$4 }' | while read -r l; do \
 	  t=$$(realpath -m --relative-to=. "$$l"); \
 	  case "$${l%%/*}:$${t%%/*}" in crates:harnesses|harnesses:crates) echo "$$l -> $$t crosses the boundary" >&2; exit 1;; esac; done
+
+# Slow, so in CI rather than `make check`: it catches what `boundary` cannot, a path built at
+# compile time included.
+.PHONY: boundary-isolated
+boundary-isolated: ## Build each side alone, the other's folder gone (.cargo/isolated.sh)
+	.cargo/isolated.sh
 
 .PHONY: deny
 deny: ## Advisories, licences, duplicates and sources of every dependency (needs cargo-deny)

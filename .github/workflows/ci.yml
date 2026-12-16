@@ -53,6 +53,18 @@ jobs:
       - run: make tools
       - run: make check
 
+  # Each side built alone, the other's folder gone: what `make boundary`
+  # misses, a path built at compile time included.
+  boundary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - run: make boundary-isolated
+
   # The worker, built for wasm and run on workerd under wrangler, with a
   # scripted model beside it. Nothing is deployed and no secret is read.
   cloudflare:
