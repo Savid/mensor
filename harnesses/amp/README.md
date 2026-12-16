@@ -3,7 +3,11 @@
 [Amp](https://ampcode.com) threads behind the [harness contract](../kit/HARNESS.md).
 A thread is an Amp agent working on its own in an orb, Amp's cloud sandbox, on one project, through Amp's
 [Threads HTTP API](https://ampcode.com/api/external#threads-create) (`/api/v2`, December 2026), as the owner of
-`AMP_API_KEY`, which must be a personal access token: the API refuses the CLI's own sign-in with 401.
+its key, which must be a personal access token: the API refuses the CLI's own sign-in with 401.
+
+The key is read from the file `AMP_API_KEY_FILE` names, which no one but its owner may open (mode 600), or else from
+`AMP_API_KEY`. Prefer the file: the daemon keeps running, and its environment can be read by every process of the
+same user, any shell beside it included; a key read from a file is only in its memory.
 
 The harness starts threads, sends them follow-ups, waits for them to settle and reads their answers. It keeps a ledger
 of what it started, so the same `key` never starts a second thread, not even after a restart.
@@ -12,7 +16,8 @@ It drives orbs only. To run Amp on this machine, drive the `amp` CLI interactive
 [tty-harness](../tty): its execute mode (`amp -x`) stalls part way through most turns.
 
 ```sh
-export AMP_API_KEY=…   # a personal access token: amp.api:threads:write, threads.meta:read, threads.contents:read
+export AMP_API_KEY_FILE=~/.config/amp-harness/key   # mode 600: a personal access token with
+                                                    # amp.api:threads:write, threads.meta:read, threads.contents:read
 P='{"projects": ["acme/web"], "sizes": ["a1.small"], "sandbox": "isolated", "max_threads": 3, "max_concurrent": 1,
     "labels": ["harness"], "preamble": "Do not push or open pull requests.\n\nThe task:\n\n"}'
 amp-harness --policy "$P" thread_start --project acme/web --key flaky-test 'Find why test_x is flaky and fix it'

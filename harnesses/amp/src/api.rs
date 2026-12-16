@@ -48,7 +48,9 @@ impl Failure {
     /// One line for the caller.
     pub fn describe(&self) -> String {
         match self {
-            Failure::NoKey => "AMP_API_KEY is not set for the harness".to_owned(),
+            Failure::NoKey => {
+                "neither AMP_API_KEY_FILE nor AMP_API_KEY is set for the harness".to_owned()
+            }
             Failure::Late => "Amp did not answer in the time given".to_owned(),
             Failure::Unreached(why) => format!("Amp was not reached: {why}"),
             Failure::TooLong => format!("Amp answered more than {ANSWER_MAX} bytes"),

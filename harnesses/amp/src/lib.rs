@@ -107,6 +107,41 @@ struct Seen<'a> {
     truncated: bool,
 }
 
+/// The most bytes of a key file read.
+const KEY_FILE_MAX: u64 = 4096;
+
+/// The key in the file at `path`, without its trailing newline. The file must be no one's but its owner's to read
+/// (mode 600 or 400), as a key in a file others can open is no better kept than one in the environment.
+pub fn read_key(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    let named = |why: String| format!("AMP_API_KEY_FILE {}: {why}", path.display());
+    let file = std::fs::File::open(path).map_err(|e| named(e.to_string()))?;
+    let mode = file
+        .metadata()
+        .map_err(|e| named(e.to_string()))?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        return Err(named(format!(
+            "others may open it (mode {:o}); make it 600",
+            mode & 0o777
+        )));
+    }
+    let mut key = String::new();
+    file.take(KEY_FILE_MAX + 1)
+        .read_to_string(&mut key)
+        .map_err(|e| named(e.to_string()))?;
+    if key.len() as u64 > KEY_FILE_MAX {
+        return Err(named(format!("longer than {KEY_FILE_MAX} bytes")));
+    }
+    let key = key.trim_end_matches(['\n', '\r']).to_owned();
+    if key.is_empty() {
+        return Err(named("it is empty".to_owned()));
+    }
+    Ok(key)
+}
+
 impl Harness for Amp {
     const NAME: &'static str = "amp-harness";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
@@ -189,7 +224,11 @@ has no cancel, so `thread_wait` for it to settle.",
     }
 
     fn open(dir: &Path, policy: &Args) -> Result<Amp, String> {
-        let key = std::env::var("AMP_API_KEY").ok().filter(|k| !k.is_empty());
+        // A key from a file is never in the daemon's environment, which any process of the same user can read.
+        let key = match std::env::var_os("AMP_API_KEY_FILE") {
+            Some(file) => Some(read_key(Path::new(&file))?),
+            None => std::env::var("AMP_API_KEY").ok().filter(|k| !k.is_empty()),
+        };
         Amp::connect(dir, policy, key)
     }
 
