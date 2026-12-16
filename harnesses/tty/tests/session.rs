@@ -149,30 +149,6 @@ fn a_guarded_prompt_stops_the_action_and_stays_open() {
 }
 
 #[test]
-fn the_policy_guards_every_request() {
-    let s = Session::new("policy");
-    let policy = r#"{"guard":["are you sure"]}"#;
-    let (code, r) = s.call(&["--policy", policy, "start", "bash", "--noprofile"]);
-    assert_eq!(code, 0, "{r}");
-    // No guard in the request: the policy's stops it.
-    let (code, r) = s.call(&["--policy", policy, "run", "read -p 'Are you sure? ' x"]);
-    assert_eq!((code, reason(&r)), (2, "guard"), "{r}");
-    let (code, r) = s.call(&["send", "y\\r"]);
-    assert_eq!((code, reason(&r)), (2, "guard"), "{r}");
-    assert!(detail(&r).contains("nothing was sent"));
-    // A request's guard adds to the policy's; another policy is refused.
-    let (code, r) = s.call(&["--policy", r#"{"guard":["x"]}"#, "look"]);
-    assert_eq!(
-        (code, detail(&r)),
-        (
-            64,
-            "the daemon runs with another policy; stop it first".to_owned()
-        )
-    );
-    s.call(&["send", "\\x03"]);
-}
-
-#[test]
 fn keys_after_a_guarded_prompt_are_not_sent() {
     let s = Session::new("keys");
     s.start_bash();
@@ -303,24 +279,59 @@ fn a_program_gets_the_signals_its_launcher_ignored_at_their_defaults() {
 }
 
 #[test]
-fn stop_ends_the_whole_process_group_and_is_idempotent() {
+fn stop_ends_the_whole_session_and_is_idempotent() {
     let s = Session::new("stop");
     s.start_bash();
-    let (_, r) = s.call(&["run", "sleep 100 & echo pid=$!"]);
-    let pid = view(&r)
+    // A plain job, a disowned one and a nohup one: bash passes its hangup to none but the first.
+    let (_, r) = s.call(&[
+        "run",
+        "sleep 100 & a=$!; sleep 101 & disown; b=$!; nohup sleep 102 >/dev/null 2>&1 & c=$!; echo pids=$a,$b,$c",
+    ]);
+    let pids: Vec<String> = view(&r)
         .lines()
-        .find_map(|l| l.strip_prefix("pid="))
+        .find_map(|l| l.strip_prefix("pids="))
         .unwrap_or_else(|| panic!("{}", view(&r)))
-        .to_owned();
-    assert!(Path::new("/proc").join(&pid).exists());
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(pids.len(), 3);
     let (code, r) = s.call(&["stop"]);
     assert_eq!(code, 0, "{r}");
     std::thread::sleep(std::time::Duration::from_millis(200));
-    let alive = std::fs::read_to_string(Path::new("/proc").join(&pid).join("stat"))
-        .is_ok_and(|stat| !stat.contains(") Z "));
-    assert!(!alive, "the background job outlived stop");
+    for pid in &pids {
+        let alive = std::fs::read_to_string(Path::new("/proc").join(pid).join("stat"))
+            .is_ok_and(|stat| !stat.contains(") Z "));
+        assert!(!alive, "job {pid} outlived stop");
+    }
     let (code, r) = s.call(&["stop"]);
     assert_eq!((code, detail(&r)), (0, "no daemon is running".to_owned()));
+}
+
+#[test]
+fn a_flood_of_output_is_bounded_and_leaves_the_session_working() {
+    let s = Session::new("flood");
+    s.start_bash();
+    let started = std::time::Instant::now();
+    let (code, r) = s.call(&["run", "--timeout_ms", "1000", "yes"]);
+    assert_eq!((code, reason(&r)), (2, "bound"), "{r}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    let started = std::time::Instant::now();
+    let (code, r) = s.call(&["send", "\\x03"]);
+    assert_eq!(code, 0, "{r}");
+    let (code, r) = s.call(&["look"]);
+    assert_eq!(code, 0, "{r}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    // Keys are counted as typed, not as bytes.
+    let (_, r) = s.call(&["send", "é"]);
+    assert!(detail(&r).contains("sent 1 key"), "{r}");
 }
 
 #[test]

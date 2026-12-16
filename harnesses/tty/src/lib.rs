@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use harness_kit::grid::{COLS_MAX, COLS_MIN, ROWS_MAX, ROWS_MIN};
 use harness_kit::vt::Vt;
 use harness_kit::{
-    ACTION_MAX_MS, Args, Bounds, Env, Field, Guards, Harness, Known, Narrow, Reason, Reply,
-    Sessions, Spec, Trace, Verdict, bounded, keys,
+    ACTION_MAX_MS, Args, Bounds, Env, Field, Guards, Harness, Known, Reason, Reply, Sessions, Spec,
+    Trace, Verdict, bounded, keys,
 };
 use serde::Serialize;
 
@@ -194,6 +194,9 @@ impl Session<'_> {
                         self.p.vt.feed(bytes);
                     }
                     self.absorb(obs, trace)?;
+                    if Instant::now() >= until {
+                        return Ok(());
+                    }
                     wait_until = (Instant::now() + quiet.unwrap_or(BURST)).min(until);
                 }
                 Got::Nothing => {
@@ -215,8 +218,12 @@ impl Env for Session<'_> {
         if until > Instant::now() {
             self.gather(&mut obs, trace, until)?;
         } else {
-            // What is there now, without waiting.
-            while let Got::Bytes(n) = self.p.pty.read(self.buf, Instant::now())? {
+            // What is there now, without waiting, for at most a burst: a program that never stops writing would
+            // otherwise keep this from ever returning.
+            let stop = Instant::now() + BURST;
+            while Instant::now() < stop
+                && let Got::Bytes(n) = self.p.pty.read(self.buf, Instant::now())?
+            {
                 obs.output = true;
                 if let Some(bytes) = self.buf.get(..n) {
                     self.p.vt.feed(bytes);
@@ -532,7 +539,7 @@ impl Tty {
             .collect();
         let total = lines.len();
         lines.reverse();
-        let sent = match keys.len() {
+        let sent = match String::from_utf8_lossy(&keys).chars().count() {
             1 => "sent 1 key".to_owned(),
             n => format!("sent {n} keys"),
         };
@@ -690,14 +697,6 @@ impl Harness for Tty {
             .field(guard_field())
             .field(timeout_field(WAIT_TIMEOUT_MS)),
         ]
-    }
-
-    fn policy_spec() -> Spec {
-        Spec::new(
-            "policy",
-            "Guards every send, run and wait holds to; a request's guard adds to them.",
-        )
-        .field(guard_field().narrows(Narrow::Adds))
     }
 
     // Each daemon starts its own shell on its own pseudo-terminal: two sessions never touch each other.
