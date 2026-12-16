@@ -556,7 +556,8 @@ struct Turn {
     cursor: u64,
     /// The prompt's index, once read.
     prompt: Option<u64>,
-    /// The last prompt read, from the turn's own on: a step that saw it has answered every one.
+    /// The last prompt, or return that wakes the mind, read from the turn's own on: a step that saw it has answered
+    /// every one.
     latest: Option<u64>,
     /// What the steps that saw the prompt said.
     said: Said,
@@ -602,9 +603,13 @@ impl Turn {
     /// The next item of the history: where a turn rests, as the mind itself tells it, or another prompt joins it.
     fn take(&mut self, entry: &Entry) {
         self.cursor = entry.index.saturating_add(1);
-        let prompt = matches!(entry.item, Item::Prompt { .. });
+        // A return that woke the mind from rest starts a turn, as a prompt does.
+        let starts = matches!(
+            entry.item,
+            Item::Prompt { .. } | Item::Returned { woke: true, .. }
+        );
         match &self.key {
-            None if prompt && entry.index < self.before => {
+            None if starts && entry.index < self.before => {
                 *self = Turn {
                     before: self.before,
                     cursor: self.cursor,
@@ -640,6 +645,8 @@ impl Turn {
                     self.joined.get_or_insert(entry.index);
                 }
             }
+            // A return that is not quiet has the mind asked again, as a prompt does.
+            Item::Returned { quiet: None, .. } => self.latest = Some(entry.index),
             Item::Step { seen, .. } => {
                 if saw_prompt(*seen) {
                     self.said.push(entry.index, entry.said());
