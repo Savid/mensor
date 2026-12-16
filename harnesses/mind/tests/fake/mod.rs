@@ -1,6 +1,7 @@
 //! A fake of mensor's minds API on a loopback port: the endpoints the harness uses, minds held in memory, every
 //! request recorded, and failures given on demand.
 
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -9,6 +10,7 @@ use serde_json::{Value, json};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Request {
+    pub path: String,
     pub auth: String,
 }
 
@@ -19,6 +21,8 @@ pub(crate) struct Mind {
     pub hands: Vec<String>,
     pub waiting: Vec<String>,
     pub history: Vec<Value>,
+    /// What the mind says as soon as a prompt is stored, its turn then over, if anything.
+    pub says: Option<String>,
 }
 
 /// What a request gets instead of its answer.
@@ -60,6 +64,7 @@ impl Fake {
                 hands: vec!["h".into()],
                 waiting: Vec::new(),
                 history: Vec::new(),
+                says: None,
             })
             .collect();
         let shared = Arc::clone(&state);
@@ -173,7 +178,10 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
     let mut s = state.lock().unwrap();
-    s.requests.push(Request { auth });
+    s.requests.push(Request {
+        path: path.to_owned(),
+        auth,
+    });
     let trouble = s
         .trouble
         .iter()
@@ -182,7 +190,7 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
     let (status, answer) = match trouble {
         Some(Trouble::Status(code, detail)) => (code, json!({"status": code, "detail": detail})),
         Some(Trouble::Lost) => {
-            let _ = route(&mut s, &method, path, query, &body);
+            let _ = route(&mut s, &method, path, &body);
             return;
         }
         Some(Trouble::Huge(size)) => {
@@ -192,8 +200,12 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
             let _ = stream.write_all(&vec![b'a'; size]);
             return;
         }
-        Some(Trouble::Garbled) => (200, json!("not a page")),
-        None => route(&mut s, &method, path, query, &body),
+        Some(Trouble::Garbled) => (200, json!("not a mind")),
+        None if method == "GET" && path.ends_with("/events") => {
+            drop(s);
+            return events(stream, state, path, query);
+        }
+        None => route(&mut s, &method, path, &body),
     };
     drop(s);
     let text = answer.to_string();
@@ -205,12 +217,53 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
     );
 }
 
+/// A mind's history from `after=` on as server-sent events, each new item as it is pushed, until the client goes.
+fn events(mut stream: TcpStream, state: &Mutex<State>, path: &str, query: &str) {
+    let name = path
+        .trim_end_matches("/events")
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    let mut next: usize = query
+        .strip_prefix("after=")
+        .map_or(0, |a| a.parse().unwrap());
+    if write!(
+        stream,
+        "HTTP/1.1 200 X\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+    )
+    .is_err()
+    {
+        return;
+    }
+    loop {
+        let items = {
+            let s = state.lock().unwrap();
+            let Some(m) = s.minds.iter().find(|m| m.name == name) else {
+                return;
+            };
+            m.history[next.min(m.history.len())..].to_vec()
+        };
+        let mut out = String::from(":\n\n");
+        for item in items {
+            let _ = write!(
+                out,
+                "event: writing\ndata: {{\"text\": \"…\"}}\n\nid: {next}\ndata: {item}\n\n"
+            );
+            next += 1;
+        }
+        if stream.write_all(out.as_bytes()).is_err() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 fn status(m: &Mind) -> Value {
     json!({"name": m.name, "origin": "root", "state": m.state, "hands": m.hands,
         "waiting": m.waiting, "watching": [], "length": m.history.len()})
 }
 
-fn route(s: &mut State, method: &str, path: &str, query: &str, body: &Value) -> (u16, Value) {
+fn route(s: &mut State, method: &str, path: &str, body: &Value) -> (u16, Value) {
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
     let missing = |name: &str| {
         (
@@ -222,18 +275,6 @@ fn route(s: &mut State, method: &str, path: &str, query: &str, body: &Value) -> 
         ("GET", ["v1", "minds"]) => (200, s.minds.iter().map(status).collect()),
         ("GET", ["v1", "minds", name]) => match s.minds.iter().find(|m| m.name == *name) {
             Some(m) => (200, status(m)),
-            None => missing(name),
-        },
-        ("GET", ["v1", "minds", name, "history"]) => match s.minds.iter().find(|m| m.name == *name)
-        {
-            Some(m) => {
-                let after: usize = query
-                    .strip_prefix("after=")
-                    .map_or(0, |a| a.parse().unwrap());
-                let to = (after + 512).min(m.history.len());
-                let items = m.history[after.min(to)..to].to_vec();
-                (200, json!({"items": items, "next": to}))
-            }
             None => missing(name),
         },
         ("POST", ["v1", "minds", name, "prompt"]) => {
@@ -263,6 +304,12 @@ fn route(s: &mut State, method: &str, path: &str, query: &str, body: &Value) -> 
             }
             m.history
                 .push(json!({"type": "prompt", "key": key, "text": body["text"]}));
+            if let Some(text) = &m.says {
+                let seen = m.history.len();
+                m.history
+                    .push(json!({"type": "step", "seen": seen, "stop": "end_turn",
+                    "content": [{"type": "text", "text": text}]}));
+            }
             (202, json!({"status": "accepted"}))
         }
         ("POST", ["v1", "minds", name, "interrupt"]) => {

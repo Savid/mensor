@@ -4,9 +4,6 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-/// The most characters one item's line holds.
-const LINE: usize = 2000;
-
 /// One item of a history, at its index.
 #[derive(Debug)]
 pub struct Entry {
@@ -142,8 +139,8 @@ impl Entry {
         }
     }
 
-    /// One line: what was said to the mind, what it said, the calls it made and how they ended, and the rest in a
-    /// word or two.
+    /// One item, whole: what was said to the mind, what it said, the calls it made and how they ended, and the rest in
+    /// a word or two. Its further lines are indented, so each item starts a line of its own.
     pub fn line(&self) -> String {
         let body = match &self.item {
             Item::Prompt {
@@ -157,7 +154,7 @@ impl Entry {
                 match (said.is_empty(), uses.is_empty()) {
                     (_, true) => format!("said: {said}"),
                     (true, false) => format!("asked for {}", uses.join(", ")),
-                    (false, false) => format!("said: {said}\n  and asked for {}", uses.join(", ")),
+                    (false, false) => format!("said: {said}\nand asked for {}", uses.join(", ")),
                 }
             }
             Item::Call {
@@ -183,7 +180,7 @@ impl Entry {
             },
             Item::Ended {} => self.kind.clone(),
         };
-        format!("#{} {}", self.index, clip(&body, LINE))
+        format!("#{} {}", self.index, body.replace('\n', "\n  "))
     }
 }
 

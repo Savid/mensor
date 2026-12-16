@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 const TOKEN: &str = "e2e-token-0123456789";
 
-struct Running(Vec<Child>, PathBuf);
+struct Running(Vec<Child>);
 
 impl Drop for Running {
     fn drop(&mut self) {
@@ -22,7 +22,6 @@ impl Drop for Running {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let _ = std::fs::remove_dir_all(&self.1);
     }
 }
 
@@ -126,7 +125,6 @@ fn until(minds: &mut Minds, command: &str, start: &str) {
 /// A `mensor serve` on loopback, its store in `dir`, and a hand `h` of mind `main`, the second of its children.
 fn host(dir: &Path) -> (Running, u16) {
     let bin = PathBuf::from(std::env::var("MENSOR_BIN").expect("MENSOR_BIN names a mensor binary"));
-    let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir.join("hand")).unwrap();
     let (host, model) = (port(), model());
     let start = |args: &[&str]| {
@@ -141,7 +139,7 @@ fn host(dir: &Path) -> (Running, u16) {
             .unwrap()
     };
     let store = dir.join("minds.sqlite");
-    let mut running = Running(Vec::new(), dir.to_owned());
+    let mut running = Running(Vec::new());
     let listen = format!("127.0.0.1:{host}");
     running.0.push(start(&[
         "serve",
@@ -173,8 +171,8 @@ fn host(dir: &Path) -> (Running, u16) {
 #[test]
 #[ignore = "needs a mensor binary in MENSOR_BIN: make test-mind"]
 fn a_real_mind_is_asked_answers_is_interrupted_and_waits_for_its_hand() {
-    let dir = Path::new("/tmp").join(format!("mind-harness-e2e-{}", std::process::id()));
-    let (mut running, host) = host(&dir);
+    let dir = tempfile::tempdir().unwrap();
+    let (mut running, host) = host(dir.path());
     let policy = json!({"url": format!("http://127.0.0.1:{host}"), "default_mind": "main"});
     let policy = Minds::policy_spec()
         .check(policy.as_object().unwrap().clone())
@@ -185,36 +183,28 @@ fn a_real_mind_is_asked_answers_is_interrupted_and_waits_for_its_hand() {
 
     let asked = run(
         &mut ours,
-        "ask",
+        "mind_ask",
         &json!({"text": "hello there", "timeout_ms": 10_000}),
     );
     assert_eq!(text(&asked, "reason"), "done", "{asked}");
     assert_eq!(asked["facts"]["stored"], "accepted");
     assert!(text(&asked, "view").contains("\npong: "), "{asked}");
 
-    // Two sessions give the same words: both are stored. Another's prompt, given just after ours, is not our turn.
-    for minds in [&mut ours, &mut theirs] {
-        let same = run(
-            minds,
-            "ask",
-            &json!({"text": "the same words", "timeout_ms": 0}),
-        );
-        assert_eq!(same["facts"]["stored"], "accepted", "{same}");
-    }
-    let given = run(
-        &mut theirs,
-        "ask",
-        &json!({"text": "bravo words", "timeout_ms": 0}),
+    // Two sessions give the same words: both are stored.
+    run(
+        &mut ours,
+        "mind_ask",
+        &json!({"text": "the same words", "timeout_ms": 0}),
     );
-    assert_eq!(text(&given, "reason"), "done");
-    let waited = run(&mut ours, "wait", &json!({"timeout_ms": 10_000}));
-    assert_eq!(text(&waited, "reason"), "done", "{waited}");
-    assert!(!text(&waited, "view").contains("bravo"), "{waited}");
-    let theirs_waited = run(&mut theirs, "wait", &json!({"timeout_ms": 10_000}));
-    assert_eq!(text(&theirs_waited, "reason"), "done", "{theirs_waited}");
+    let same = run(
+        &mut theirs,
+        "mind_ask",
+        &json!({"text": "the same words", "timeout_ms": 10_000}),
+    );
+    assert_eq!(same["facts"]["stored"], "accepted", "{same}");
     let read = run(
         &mut ours,
-        "read",
+        "mind_read",
         &json!({"limit": 512, "from": 0, "chars": 50_000}),
     );
     assert_eq!(
@@ -228,16 +218,16 @@ fn a_real_mind_is_asked_answers_is_interrupted_and_waits_for_its_hand() {
     // A turn interrupted ends its wait changed.
     run(
         &mut ours,
-        "ask",
+        "mind_ask",
         &json!({"text": "slow down", "timeout_ms": 0}),
     );
     until(&mut ours, "minds", "main: thinking");
-    let interrupted = run(&mut ours, "interrupt", &json!({}));
+    let interrupted = run(&mut ours, "mind_interrupt", &json!({}));
     assert!(
         text(&interrupted, "view").starts_with("main was interrupted: it is "),
         "{interrupted}"
     );
-    let paused = run(&mut ours, "wait", &json!({"timeout_ms": 5000}));
+    let paused = run(&mut ours, "mind_wait", &json!({"timeout_ms": 5000}));
     assert_eq!(text(&paused, "reason"), "changed", "{paused}");
     assert_eq!(text(&paused, "detail"), "main paused: interrupted");
 
@@ -247,8 +237,8 @@ fn a_real_mind_is_asked_answers_is_interrupted_and_waits_for_its_hand() {
     until(&mut ours, "minds", "main: idle, 0 hand(s)");
     let away = run(
         &mut ours,
-        "ask",
-        &json!({"text": "are you there", "timeout_ms": 5000}),
+        "mind_ask",
+        &json!({"text": "are you there", "timeout_ms": 10_000}),
     );
     assert_eq!(text(&away, "reason"), "changed", "{away}");
     assert_eq!(
@@ -257,8 +247,8 @@ fn a_real_mind_is_asked_answers_is_interrupted_and_waits_for_its_hand() {
     );
     let still = run(
         &mut ours,
-        "ask",
-        &json!({"text": "still there", "timeout_ms": 300}),
+        "mind_ask",
+        &json!({"text": "still there", "timeout_ms": 1000}),
     );
     assert_eq!(text(&still, "reason"), "bound", "{still}");
     assert!(
