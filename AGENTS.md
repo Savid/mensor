@@ -77,8 +77,8 @@ While iterating, test the crate you touched: `cargo test -p mensor-mind`.
 - `test-tty`, in both `check-mensor` and `check-harnesses`, builds
   tty-harness to run the hand against: the one use of a harness by mensor,
   at test time only.
-- The browser's tests need `CHROMIUM_BIN` and tty's need zsh, as CI has:
-  without them `make check` fails.
+- The browser's tests need `CHROMIUM_BIN`, tty's need zsh and `make lint`
+  needs shellcheck, as CI has: without them `make check` fails.
 - A harness follows its own `AGENTS.md` and `README.md` too. It takes the
   workspace lints, and is built with `--profile harness` (opt-level 3),
   not the size-built release profile.

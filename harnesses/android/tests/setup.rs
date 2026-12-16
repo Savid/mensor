@@ -4,7 +4,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/setup.sh");
 
@@ -32,16 +31,12 @@ esac"#,
     ("dumpsys", "exit 0"),
 ];
 
-struct Phone(PathBuf);
+struct Phone(tempfile::TempDir);
 
 impl Phone {
     fn new() -> Phone {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let root = PathBuf::from(format!(
-            "/tmp/android-setup-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         for dir in ["bin", "state", "service.d"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
@@ -50,21 +45,21 @@ impl Phone {
             fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        Phone(root)
+        Phone(dir)
     }
 
     /// Its exit code, what it printed, and what it said on stderr.
     fn run(&self, args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
         let path = format!(
             "{}:{}",
-            self.0.join("bin").display(),
+            self.0.path().join("bin").display(),
             std::env::var("PATH").unwrap()
         );
         let out = Command::new("sh")
             .arg(SCRIPT)
             .args(args)
             .env("PATH", path)
-            .env("STATE", self.0.join("state"))
+            .env("STATE", self.0.path().join("state"))
             .env("SETUP_HOOK", self.hook())
             .env("SETUP_COPY", self.copy())
             .envs(env.iter().copied())
@@ -79,14 +74,14 @@ impl Phone {
     }
 
     fn state(&self, key: &str) -> String {
-        fs::read_to_string(self.0.join("state").join(key))
+        fs::read_to_string(self.0.path().join("state").join(key))
             .unwrap_or_default()
             .trim()
             .to_owned()
     }
 
     fn set(&self, key: &str, value: &str) {
-        fs::write(self.0.join("state").join(key), value).unwrap();
+        fs::write(self.0.path().join("state").join(key), value).unwrap();
     }
 
     fn calls(&self, prefix: &str) -> usize {
@@ -97,17 +92,11 @@ impl Phone {
     }
 
     fn hook(&self) -> PathBuf {
-        self.0.join("service.d/setup-hook.sh")
+        self.0.path().join("service.d/setup-hook.sh")
     }
 
     fn copy(&self) -> PathBuf {
-        self.0.join("setup-copy.sh")
-    }
-}
-
-impl Drop for Phone {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.0.path().join("setup-copy.sh")
     }
 }
 
