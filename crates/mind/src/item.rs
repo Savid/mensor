@@ -597,6 +597,16 @@ mod tests {
                        "operation": "bash", "input": {"command": "ls"}}),
             ),
             (
+                Item::Returned {
+                    call: 4,
+                    hand: Name::new("a1").unwrap(),
+                    outcome: Outcome::Error("gone".into()),
+                    quiet: Some(Quiet::LetGo),
+                },
+                json!({"type": "returned", "call": 4, "hand": "a1", "outcome": {"error": "gone"},
+                       "quiet": "let_go"}),
+            ),
+            (
                 Item::Outcome {
                     tool_use: "tu_1".into(),
                     call: Some(3),
