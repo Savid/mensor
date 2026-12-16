@@ -15,9 +15,13 @@ fmt: ## Format every crate
 fmt-check: ## Fail if anything is not formatted
 	cargo fmt --all --check
 
+# The crates that build for wasm: the pure ones, and the worker.
+WASM_CRATES := -p mensor-protocol -p mensor-mind -p mensor-hand -p mensor-model -p mensor-api -p mensor-object -p mensor-cloudflare
+
 .PHONY: lint
-lint: ## Clippy on every target and feature, and the docs, warnings refused
+lint: ## Clippy on every target and feature, the pure crates for wasm too, and the docs, warnings refused
 	cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+	cargo clippy $(WASM_CRATES) --target wasm32-unknown-unknown --all-features --locked -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked --quiet
 
 .PHONY: test

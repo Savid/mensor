@@ -13,7 +13,7 @@ what they say to each other.
 ```bash
 make check    # fmt-check, lint, test and deny: a change is done when this exits 0
 make fmt      # rustfmt
-make lint     # clippy on every target and feature, pedantic, and the docs: warnings refused
+make lint     # clippy on every target and feature (the pure crates for wasm too), pedantic, and the docs: warnings refused
 make test     # every native test, the end-to-end ones included
 make deny     # cargo-deny: advisories, licences, duplicate versions, sources
 make tools    # installs the pinned cargo-deny and worker-build
