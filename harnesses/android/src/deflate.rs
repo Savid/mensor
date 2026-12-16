@@ -201,77 +201,9 @@ pub fn zlib(data: &[u8]) -> Vec<u8> {
 pub mod tests {
     use super::*;
 
-    /// Reads bits least significant first.
-    struct Reader<'a> {
-        data: &'a [u8],
-        at: usize,
-    }
-
-    impl Reader<'_> {
-        fn bit(&mut self) -> u32 {
-            let bit = (self.data[self.at / 8] >> (self.at % 8)) & 1;
-            self.at += 1;
-            u32::from(bit)
-        }
-
-        fn bits(&mut self, n: u8) -> u32 {
-            (0..n).fold(0, |acc, i| acc | self.bit() << i)
-        }
-
-        /// A Huffman code of `n` more bits after `code`.
-        fn more(&mut self, mut code: u32, n: u32) -> u32 {
-            for _ in 0..n {
-                code = code << 1 | self.bit();
-            }
-            code
-        }
-
-        fn symbol(&mut self) -> u32 {
-            let code = self.more(0, 7);
-            if code <= 0b001_0111 {
-                return code + 256;
-            }
-            let code = self.more(code, 1);
-            match code {
-                0x30..=0xbf => code - 0x30,
-                0xc0..=0xc7 => code - 0xc0 + 280,
-                _ => self.more(code, 1) - 0x190 + 144,
-            }
-        }
-    }
-
-    /// Inflates a zlib stream of fixed-Huffman blocks, as `zlib` writes, and checks its checksum.
+    /// Inflates a zlib stream with a decoder other than the harness's own, and checks its checksum.
     pub fn inflate(stream: &[u8]) -> Vec<u8> {
-        assert_eq!(&stream[..2], &[0x78, 0x01]);
-        let body = &stream[2..stream.len() - 4];
-        let mut r = Reader { data: body, at: 0 };
-        let mut out: Vec<u8> = Vec::new();
-        loop {
-            let last = r.bit();
-            assert_eq!(r.bits(2), 1, "a fixed-Huffman block");
-            loop {
-                let s = r.symbol();
-                match s {
-                    0..=255 => out.push(s as u8),
-                    256 => break,
-                    _ => {
-                        let i = (s - 257) as usize;
-                        let length = usize::from(LEN_BASE[i]) + r.bits(LEN_EXTRA[i]) as usize;
-                        let d = r.more(0, 5) as usize;
-                        let distance = usize::from(DIST_BASE[d]) + r.bits(DIST_EXTRA[d]) as usize;
-                        for _ in 0..length {
-                            out.push(out[out.len() - distance]);
-                        }
-                    }
-                }
-            }
-            if last == 1 {
-                break;
-            }
-        }
-        let sum = u32::from_be_bytes(stream[stream.len() - 4..].try_into().unwrap());
-        assert_eq!(sum, adler32(&out));
-        out
+        miniz_oxide::inflate::decompress_to_vec_zlib(stream).unwrap()
     }
 
     #[test]

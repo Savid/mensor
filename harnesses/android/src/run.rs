@@ -2,11 +2,14 @@
 //! writes. Its output lands in a buffer reused from one run to the next; a screen capture is tens of megabytes.
 
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal, kill_process_group};
 
 /// Where the tools are.
 pub const BIN: &str = "/system/bin";
@@ -66,6 +69,8 @@ impl Run for System {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            // Its own process group, so a timeout ends whatever it started too, and with it the pipes.
+            .process_group(0)
             .spawn()
             .map_err(|e| format!("{program} could not run: {e}"))?;
         // Each pipe is read on its own thread, so neither fills while the other is read; the threads say when
@@ -101,6 +106,10 @@ impl Run for System {
                 Ok((false, bytes, _)) => stderr = bytes,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // The group's leader is not yet reaped, so its pid, the group's id, is not anyone else's.
+                    if let Some(group) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+                        let _ = kill_process_group(group, Signal::KILL);
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!(
@@ -149,6 +158,28 @@ mod tests {
         }
         let error = system.run("no-such-tool", &[]).unwrap_err();
         assert!(error.contains("could not run"), "{error}");
+    }
+
+    #[test]
+    fn a_timeout_ends_what_the_tool_started_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("mark");
+        let script = format!("(sleep 0.5; echo x > '{}') & sleep 30", mark.display());
+        let mut system = System {
+            timeout: Duration::from_millis(200),
+            ..System::default()
+        };
+        let started = Instant::now();
+        // An absolute program replaces /system/bin in the join.
+        let error = system.run("/bin/sh", &["-c", &script]).unwrap_err();
+        assert!(error.contains("ran longer"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Sleeps only to show the background job, which held the pipes, never gets to write.
+        thread::sleep(Duration::from_secs(1));
+        assert!(
+            !mark.exists(),
+            "the tool's background job outlived the timeout"
+        );
     }
 
     #[test]

@@ -21,6 +21,8 @@ use crate::window::Window;
 pub const CHROME: &str = "com.android.chrome";
 /// Chrome's DevTools socket, in the abstract namespace.
 const SOCKET: &str = "chrome_devtools_remote";
+/// Chrome's data directory, owned by Chrome's uid.
+const DATA: &str = "/data/data/com.android.chrome";
 /// How long one read of the page may take.
 pub const BUDGET: std::time::Duration = std::time::Duration::from_millis(600);
 /// The script that reads the page.
@@ -60,9 +62,20 @@ pub struct Chrome;
 impl Dial for Chrome {
     fn dial(&mut self) -> io::Result<Box<dyn Stream>> {
         use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::fs::MetadataExt;
         use std::os::unix::net::{SocketAddr, UnixStream};
         let address = SocketAddr::from_abstract_name(SOCKET)?;
-        Ok(Box::new(UnixStream::connect_addr(&address)?))
+        let stream = UnixStream::connect_addr(&address)?;
+        // Any app may bind an abstract name first: only a socket held by Chrome's own uid is Chrome's.
+        let chrome = std::fs::metadata(DATA)?.uid();
+        let peer = rustix::net::sockopt::socket_peercred(&stream)?.uid.as_raw();
+        if peer != chrome {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{SOCKET} is held by uid {peer}, not Chrome's {chrome}"),
+            ));
+        }
+        Ok(Box::new(stream))
     }
 }
 
