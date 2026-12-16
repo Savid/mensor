@@ -5,10 +5,6 @@ use std::fmt::Write as _;
 use harness_kit::{Known, Media, Reason, Trace};
 use serde::Serialize;
 
-use crate::allow;
-use crate::watch::Blocked;
-use crate::{MAX_FIELD, field};
-
 /// How an action ended, and what the caller is shown.
 #[derive(Debug, Default)]
 pub(crate) struct Outcome {
@@ -56,11 +52,7 @@ pub(crate) struct Facts {
     pub(crate) loading: bool,
     /// A JavaScript dialog the page opened that no one has answered.
     pub(crate) dialog: Option<Dialog>,
-    /// Pages and frames refused since the last view.
-    pub(crate) blocked: Vec<BlockedDocument>,
-    /// Other requests refused since the last view, and some of their hosts.
-    pub(crate) blocked_requests: usize,
-    pub(crate) blocked_hosts: Vec<String>,
+    /// What happened on its own since the last view, such as a download.
     pub(crate) notes: Vec<String>,
     /// Tabs this action opened.
     pub(crate) opened: Vec<String>,
@@ -85,13 +77,6 @@ pub(crate) struct Dialog {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct BlockedDocument {
-    pub(crate) url: String,
-    /// `allow`: not on the allow list.
-    pub(crate) why: &'static str,
-}
-
-#[derive(Debug, Serialize)]
 pub(crate) struct Scroll {
     /// CSS pixels from the top of the page to the top of the view.
     pub(crate) y: f64,
@@ -106,43 +91,11 @@ pub(crate) struct TabFact {
     pub(crate) current: bool,
 }
 
-/// Says in `out` what was refused or happened since the last view.
-pub(crate) fn blocked_lines(out: &mut Outcome, blocked: &Blocked, trace: &mut Trace) {
-    for url in &blocked.documents {
-        let url = field(url, MAX_FIELD);
-        let _ = writeln!(out.view, "blocked by the allow list: {url}");
-        trace.push("blocked", &format!("allow: {url}"));
-        out.facts
-            .blocked
-            .push(BlockedDocument { url, why: "allow" });
-    }
-    if blocked.others > 0 {
-        let hosts: Vec<String> = blocked.hosts.iter().map(|host| field(host, 60)).collect();
-        let _ = writeln!(
-            out.view,
-            "blocked {} other requests of the page (images, scripts, fetches) to: {}",
-            blocked.others,
-            hosts.join(", ")
-        );
-        trace.push(
-            "blocked",
-            &format!("{} requests to {}", blocked.others, hosts.join(", ")),
-        );
-        out.facts.blocked_requests = blocked.others;
-        out.facts.blocked_hosts = hosts;
-    }
-    for note in &blocked.notes {
+/// Says in `out` what happened since the last view.
+pub(crate) fn note_lines(out: &mut Outcome, notes: &[String], trace: &mut Trace) {
+    for note in notes {
         let _ = writeln!(out.view, "note: {note}");
         trace.push("note", note);
         out.facts.notes.push(note.clone());
     }
-}
-
-/// Why the browser may not load `url`.
-pub(crate) fn refusal(url: &str) -> String {
-    let host = field(
-        &allow::host(url).unwrap_or_else(|| url.to_owned()),
-        MAX_FIELD,
-    );
-    format!("{host} is not on the allow list")
 }

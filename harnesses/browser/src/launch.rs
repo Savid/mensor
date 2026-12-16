@@ -73,19 +73,6 @@ impl Drop for Owned {
 pub(crate) struct Launch<'a> {
     pub(crate) bin: &'a Path,
     pub(crate) profile: &'a Path,
-    /// Arguments that hold what the browser connects to.
-    pub(crate) held: &'a [String],
-}
-
-/// Whether the browser gets the environment variable `name`: only what a browser needs to run and draw text, never
-/// the harness's own secrets.
-fn passed(name: &str) -> bool {
-    matches!(
-        name,
-        "PATH" | "HOME" | "USER" | "LOGNAME" | "LANG" | "LANGUAGE" | "TZ" | "TMPDIR"
-    ) || ["LC_", "XDG_", "FONTCONFIG_"]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
 }
 
 /// The arguments the browser always gets.
@@ -105,14 +92,11 @@ fn arguments(launch: &Launch<'_>) -> Vec<String> {
         "--window-size=1280,800",
         // A scroll is done when its input is: no animation to wait out.
         "--disable-smooth-scrolling",
-        // Connections the browser only expects to need are not made.
-        "--dns-prefetch-disable",
     ]
     .iter()
     .map(|&a| a.to_owned())
     .collect();
     args.push(format!("--user-data-dir={}", launch.profile.display()));
-    args.extend(launch.held.iter().cloned());
     args.push("about:blank".to_owned());
     args
 }
@@ -123,7 +107,6 @@ pub(crate) fn launch(
     client: &Client,
     requests: Receiver<Vec<u8>>,
 ) -> Result<Owned, String> {
-    unpredicting(launch.profile)?;
     let mut command = Command::new("sh");
     command
         .arg("-c")
@@ -134,12 +117,6 @@ pub(crate) fn launch(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    command.env_clear();
-    for (name, value) in std::env::vars_os() {
-        if name.to_str().is_some_and(passed) {
-            command.env(name, value);
-        }
-    }
     if let Some(dir) = launch.profile.parent() {
         command.current_dir(dir);
     }
@@ -254,33 +231,6 @@ fn watch_exit(
     Ok(())
 }
 
-/// Turns off the browser's network prediction in `profile`: with it, the browser opens connections to hosts it
-/// expects a page to load from, frames it will refuse included, before it is asked for the request.
-pub(crate) fn unpredicting(profile: &Path) -> Result<(), String> {
-    let default = profile.join("Default");
-    std::fs::create_dir_all(&default)
-        .map_err(|e| format!("{} could not be made: {e}", default.display()))?;
-    let path = default.join("Preferences");
-    let mut preferences = match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .filter(serde_json::Value::is_object)
-            .ok_or_else(|| format!("{} is not a browser's preferences", path.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(e) => return Err(format!("{} could not be read: {e}", path.display())),
-    };
-    if preferences["net"].as_object().is_none() {
-        preferences["net"] = serde_json::json!({});
-    }
-    // 2 is never.
-    if preferences["net"]["network_prediction_options"] == 2 {
-        return Ok(());
-    }
-    preferences["net"]["network_prediction_options"] = serde_json::json!(2);
-    std::fs::write(&path, preferences.to_string())
-        .map_err(|e| format!("{} could not be written: {e}", path.display()))
-}
-
 /// A directory only this user can open, made new: whatever was there, from a browser before, is removed.
 pub(crate) fn fresh_dir(dir: &Path) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
@@ -326,52 +276,6 @@ mod tests {
     use crate::testdir::TestDir;
 
     #[test]
-    fn prediction_is_turned_off_and_the_rest_of_a_profile_kept() {
-        let profile = TestDir::new("profile");
-        unpredicting(profile.path()).unwrap();
-        let path = profile.path().join("Default/Preferences");
-        let read = || -> serde_json::Value {
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
-        };
-        assert_eq!(read()["net"]["network_prediction_options"], 2);
-        std::fs::write(
-            &path,
-            r#"{"net":{"network_prediction_options":0,"x":1},"y":2}"#,
-        )
-        .unwrap();
-        unpredicting(profile.path()).unwrap();
-        let kept = read();
-        assert_eq!(kept["net"]["network_prediction_options"], 2);
-        assert_eq!(kept["net"]["x"], 1);
-        assert_eq!(kept["y"], 2);
-    }
-
-    #[test]
-    fn the_browser_gets_no_secret_from_the_environment() {
-        for name in [
-            "PATH",
-            "HOME",
-            "LANG",
-            "LC_ALL",
-            "XDG_RUNTIME_DIR",
-            "FONTCONFIG_PATH",
-            "TZ",
-        ] {
-            assert!(passed(name), "{name}");
-        }
-        for name in [
-            "CALLER_TOKEN",
-            "OPENAI_API_KEY",
-            "AWS_SECRET_ACCESS_KEY",
-            "GITHUB_TOKEN",
-            "SSH_AUTH_SOCK",
-            "LD_PRELOAD",
-        ] {
-            assert!(!passed(name), "{name}");
-        }
-    }
-
-    #[test]
     fn a_fresh_directory_replaces_what_was_there_and_follows_no_link() {
         use std::os::unix::fs::PermissionsExt;
         let root = TestDir::new("fresh");
@@ -399,7 +303,6 @@ mod tests {
         let args = arguments(&Launch {
             bin: Path::new("/bin/chromium"),
             profile: Path::new("/x/$(touch y)/profile"),
-            held: &["--proxy-server=http://255.255.255.255:9".to_owned()],
         });
         assert!(!SCRIPT.contains("profile"));
         assert_eq!(args.last().map(String::as_str), Some("about:blank"));
