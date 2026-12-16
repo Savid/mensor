@@ -457,7 +457,7 @@ impl<R: Run> Env for Session<'_, R> {
                 trace.push("view", "no time is left for another view");
                 return Ok(last.clone());
             }
-            let spare = left.checked_sub(last.took).unwrap();
+            let spare = left.saturating_sub(last.took);
             // With no text to wait for, the fast reader waits for the screen to go quiet, rather than a fixed pause.
             let quiet = if *target {
                 None
@@ -1720,7 +1720,7 @@ fn clamp(n: u64) -> u32 {
 
 /// Why `text` cannot be typed, if it cannot: `input text` takes printable ASCII, and reads `%s` as a space.
 fn typeable(text: &str) -> Result<(), String> {
-    if text.is_empty() || text.len() > TEXT_MAX {
+    if text.is_empty() || text.chars().count() > TEXT_MAX {
         return Err(format!("text is 1 to {TEXT_MAX} characters"));
     }
     if let Some(c) = text.chars().find(|c| !(' '..='~').contains(c)) {
