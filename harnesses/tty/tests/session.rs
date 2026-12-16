@@ -280,6 +280,29 @@ fn any_program_and_its_end() {
 }
 
 #[test]
+fn a_program_gets_the_signals_its_launcher_ignored_at_their_defaults() {
+    let s = Session::new("signals");
+    // As under nohup, or a shell that traps ^C: the daemon the client starts inherits both ignored.
+    let out = Command::new("sh")
+        .args(["-c", "trap '' HUP INT; exec \"$0\" \"$@\""])
+        .arg(BIN)
+        .env("HOME", s.root.join("home"))
+        .arg("--dir")
+        .arg(s.root.join("s"))
+        .args(["--json", "start", "grep", "SigIgn", "/proc/self/status"])
+        .output()
+        .unwrap();
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ignored = view(&r)
+        .trim()
+        .strip_prefix("SigIgn:")
+        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+        .unwrap_or_else(|| panic!("{r}"));
+    // Bit n-1 is signal n: SIGHUP is 1, SIGINT 2.
+    assert_eq!(ignored & 0b11, 0, "{r}");
+}
+
+#[test]
 fn stop_ends_the_whole_process_group_and_is_idempotent() {
     let s = Session::new("stop");
     s.start_bash();
