@@ -90,11 +90,16 @@ curl -sN $api/m/events
   reply comes back with its images. Every run of it is in `--dir`, with
   `PATH`, `HOME`, the locale and a few more of the hand's variables
   (Android's own on Android), and those `--harness-env NAME=VAR` names.
-  Give a key, such as amp-harness's `--harness-env amp=AMP_API_KEY`, to a
-  hand with `--capabilities ''`, so that no shell beside it can read it.
+  Give a harness a key as a file it reads, such as amp-harness's
+  `--harness-env amp=AMP_API_KEY_FILE`, not the key itself: a harness's
+  daemon keeps running, and its environment can be read by every process
+  of the same user, the hand's shells included. A shell beside it can
+  still read the file, so a hand that holds a key is best run with
+  `--capabilities ''`, or as a user of its own.
 - `--harness-policy NAME=JSON|@FILE` sets what the harness may do, such as
-  a deny list. It is passed as `--policy` every time: the daemon starts
-  under it and keeps it. A harness that declares no policy is refused one.
+  an allow list. It is passed as `--policy` every time: the daemon starts
+  under it and keeps it, and a request may only narrow it. A harness that
+  declares no policy is refused one.
 - The session lives in `--harness-dir NAME=DIR`, or by default in a
   private folder outside the hand's directory,
   `<clones>/.state/<ID>/NAME`, mode 0700, one per hand and per clone; a
@@ -315,7 +320,7 @@ directly and the Cloudflare worker reuses them unchanged.
 [AGENTS.md](AGENTS.md) has the commands and rules for working here.
 
 The harnesses are programs of their own, in `harnesses/`, built with
-`make build-harnesses` (at `target/harness`). None depends on mensor.
+`make build-harnesses` (at `target/harness`). None depends on mensor's crates.
 
 | Harness | Drives |
 | --- | --- |
@@ -324,6 +329,7 @@ The harnesses are programs of their own, in `harnesses/`, built with
 | [android-harness](harnesses/android) | An Android device's screen, from the device itself: `make build-android` |
 | [browser-harness](harnesses/browser) | A headless Chromium it owns |
 | [amp-harness](harnesses/amp) | Amp threads, through the Threads API |
+| [mind-harness](harnesses/mind) | Other mensor minds, through a host's API: ask one, wait for it, read it |
 
 ## Docs
 
