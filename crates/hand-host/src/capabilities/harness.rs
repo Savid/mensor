@@ -809,7 +809,8 @@ exit 1
 
     impl Fake {
         fn new(schema: &Value) -> Self {
-            let dir = tempfile::tempdir().unwrap();
+            // In /tmp, not TMPDIR: the session's socket must fit in 107 bytes.
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
             let program = dir.path().join("fake-harness");
             executable(&program, FAKE);
             std::fs::write(dir.path().join("schema.json"), schema.to_string()).unwrap();
@@ -882,6 +883,19 @@ exit 1
 
     fn policy() -> Value {
         json!({"allow": ["com.android.settings"], "deny": ["com.android.vending"]})
+    }
+
+    #[test]
+    fn a_session_too_long_a_path_for_its_socket_is_refused() {
+        let fake = Fake::new(&schema(false, None));
+        let fits = |session: &Path| {
+            let launch = Launch::with_env(&fake.program, session, &fake.workspace, &[], []);
+            Harness::new("phone", launch, &schema(false, None)).map(|_| ())
+        };
+        let socket_fits = Path::new("/").join("s".repeat(94));
+        assert_eq!(fits(&socket_fits), Ok(()));
+        let error = fits(&socket_fits.join("s")).unwrap_err();
+        assert!(error.contains("too long a path for a socket"), "{error}");
     }
 
     #[test]
