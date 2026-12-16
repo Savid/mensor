@@ -321,6 +321,15 @@ impl Session {
                 let last = self.shared.state().blocked.documents.last().cloned();
                 let (url, why) = last.unwrap_or((url.to_owned(), Verdict::NotAllowed));
                 out.unless_stopped(Reason::Guard, refusal(&url, why));
+            } else if error.contains("ERR_PROXY_CONNECTION_FAILED") {
+                // The proxy arguments send a host nowhere when it resolves to a private address.
+                out.unless_stopped(
+                    Reason::Guard,
+                    format!(
+                        "{} was not opened: its host resolves to a private network, or is not allowed",
+                        field(url, MAX_FIELD)
+                    ),
+                );
             } else {
                 out.unless_stopped(
                     Reason::Error,

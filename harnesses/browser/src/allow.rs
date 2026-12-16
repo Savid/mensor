@@ -152,10 +152,16 @@ impl Allow {
                 format!("--proxy-bypass-list={}", bypass.join(";")),
             ];
         }
+        // A public name can resolve to a private address (`7f000001.nip.io` is 127.0.0.1), so the addresses it
+        // resolves to are checked as well as the name.
         let pac = format!(
             "function FindProxyForURL(url, host) {{\n  \
+             var p = /^(?:{PRIVATE_HOSTS})$/;\n  \
              host = host.toLowerCase().replace(/^\\[|\\]$/g, '').replace(/\\.$/, '');\n  \
-             if (/^(?:{PRIVATE_HOSTS})$/.test(host)) return 'PROXY {NOWHERE}';\n  \
+             if (p.test(host)) return 'PROXY {NOWHERE}';\n  \
+             var ips = (typeof dnsResolveEx == 'function' ? dnsResolveEx(host) : dnsResolve(host)) || '';\n  \
+             var list = ips.toLowerCase().split(';');\n  \
+             for (var i = 0; i < list.length; i++) if (list[i] && p.test(list[i])) return 'PROXY {NOWHERE}';\n  \
              return 'DIRECT';\n}}\n"
         );
         vec![format!(
