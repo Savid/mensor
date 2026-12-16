@@ -90,8 +90,12 @@ curl -sN $api/m/events
   reply comes back with its images. Every run of it is in `--dir`, with
   `PATH`, `HOME`, the locale and a few more of the hand's variables
   (Android's own on Android), and those `--harness-env NAME=VAR` names.
-  Give a key, such as amp-harness's `--harness-env amp=AMP_API_KEY`, to a
-  hand with `--capabilities ''`, so that no shell beside it can read it.
+  Give a harness a key as a file it reads, such as amp-harness's
+  `--harness-env amp=AMP_API_KEY_FILE`, not the key itself: a harness's
+  daemon keeps running, and its environment can be read by every process
+  of the same user, the hand's shells included. A shell beside it can
+  still read the file, so a hand that holds a key is best run with
+  `--capabilities ''`, or as a user of its own.
 - `--harness-policy NAME=JSON|@FILE` sets what the harness may do, such as
   an allow list. It is passed as `--policy` every time: the daemon starts
   under it and keeps it, and a request may only narrow it. A harness that
