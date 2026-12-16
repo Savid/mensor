@@ -567,8 +567,11 @@ mod media_tests {
             broken.data = data.into();
             assert!(problem(broken).is_some(), "{data:?}");
         }
+        // An image whose only fault is its size.
+        let mut bytes = png_stub(2, 1);
+        bytes.resize(MAX_MEDIA_BYTES / 4 * 3 + 3, 0);
         let mut huge = png();
-        huge.data = "A".repeat(MAX_MEDIA_BYTES + 4);
+        huge.data = STANDARD.encode(bytes);
         assert!(problem(huge).is_some());
     }
 

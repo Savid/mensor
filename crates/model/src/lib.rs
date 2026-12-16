@@ -668,6 +668,8 @@ mod tests {
                             json!({"type": "thinking", "thinking": "", "signature": "s"}),
                         ),
                         Content::Other(reasoning()),
+                        Content::Text("Looking.".into()),
+                        Content::Text(String::new()),
                         Content::ToolUse {
                             id: "tu_1".into(),
                             name: "bash".into(),
@@ -845,6 +847,25 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_after_that_names_no_wait_leaves_the_backoff() {
+        let (config, request) = (config(), request());
+        for header in ["-1", "NaN"] {
+            let mut exchange = Exchange::new(&config, &request);
+            let busy = Answer::Response {
+                status: 529,
+                retry_after: Some(header.into()),
+                request_id: None,
+                body: error("overloaded_error", "busy").to_string(),
+            };
+            let waited = exchange.answered(busy);
+            assert!(
+                matches!(waited, Next::Again { wait, .. } if wait == Duration::from_secs(1)),
+                "{header}"
+            );
+        }
+    }
+
+    #[test]
     fn retries_back_off_and_then_stop() {
         let config = Config {
             max_retries: 2,
@@ -921,12 +942,28 @@ mod tests {
         ));
         let input = body_of(&exchange.post())["input"].clone();
         assert!(!input.as_array().unwrap().contains(&reasoning()));
-        assert_eq!(input[1]["call_id"], json!("tu_1"));
+        assert_eq!(input[2]["call_id"], json!("tu_1"));
         let replied = json!({"status": "completed", "output": []});
         assert!(matches!(
             exchange.answered(answer(200, &replied)),
             Next::Done(Ok(_))
         ));
+    }
+
+    #[test]
+    fn only_a_refusal_of_its_items_sends_a_responses_request_again_without_them() {
+        let (config, request) = (Config::responses("sk-test", "gpt"), request());
+        for (status, said) in [
+            (400, "Invalid model."),
+            (
+                401,
+                "The encrypted content for item rs_1 could not be verified.",
+            ),
+        ] {
+            let mut exchange = Exchange::new(&config, &request);
+            let answered = exchange.answered(answer(status, &error("invalid_request_error", said)));
+            assert!(matches!(answered, Next::Done(Err(_))), "{status}: {said}");
+        }
     }
 
     #[test]
@@ -1230,6 +1267,7 @@ mod tests {
             ]})),
             delta(json!({"reasoning_details": [
                 {"type": "reasoning.encrypted", "data": "abc", "index": 1},
+                {"type": "reasoning.encrypted", "data": "def", "index": 2},
             ]})),
             delta(json!({"content": "Loo"})),
             delta(json!({"content": "king."})),
@@ -1278,6 +1316,7 @@ mod tests {
                     value: json!({"type": "reasoning_details", "details": [
                         {"type": "reasoning.text", "text": "Let me see.", "signature": "sig", "index": 0},
                         {"type": "reasoning.encrypted", "data": "abc", "index": 1},
+                        {"type": "reasoning.encrypted", "data": "def", "index": 2},
                     ]})
                 },
                 Block::Text {
@@ -1414,6 +1453,14 @@ mod tests {
         let gap = events(&[done(0, &empty), done(2, &empty), ended]);
         let (_, gap) = read(&responses, &gap, 4096);
         assert_eq!(gap, Err(CUT_OFF.into()));
+        // So did one with fewer items ended than its response lists.
+        let listed = |output: Value| {
+            let ended = json!({"type": "response.completed",
+                               "response": {"status": "completed", "output": output}});
+            read(&responses, &events(&[done(0, &empty), ended]), 4096).1
+        };
+        assert_eq!(listed(json!([empty, empty])), Err(CUT_OFF.into()));
+        assert!(listed(json!([empty])).is_ok());
         for (event, said) in [
             (
                 json!({"type": "error", "error": {"type": "invalid_request_error",
@@ -1441,6 +1488,42 @@ mod tests {
         let mut exchange = Exchange::new(&config, &request);
         let lost = Answer::Unreachable(CUT_OFF.into());
         assert!(matches!(exchange.answered(lost), Next::Again { .. }));
+    }
+
+    #[test]
+    fn a_reply_has_begun_at_its_first_piece_not_at_the_events_that_open_its_stream() {
+        let began = |config: &Config, data: &[Value]| {
+            let request = request();
+            let mut reading = Exchange::new(config, &request).reading();
+            reading.read(events(data).as_bytes(), &mut |_, _| {});
+            reading.began()
+        };
+        let opened = json!({"type": "message_start", "message": {"content": []}});
+        let block = json!({"type": "content_block_start", "index": 0,
+                           "content_block": {"type": "text", "text": ""}});
+        assert!(!began(&config(), std::slice::from_ref(&opened)));
+        assert!(began(&config(), &[opened, block]));
+
+        let chat = Config::chat("sk-test", "gpt");
+        let delta = |delta: Value| json!({"choices": [{"index": 0, "delta": delta}]});
+        assert!(!began(
+            &chat,
+            &[delta(json!({"role": "assistant", "content": ""}))]
+        ));
+        for piece in [
+            json!({"content": "Hi"}),
+            json!({"refusal": "No"}),
+            json!({"reasoning_details": [{"type": "reasoning.text", "text": "Hm", "index": 0}]}),
+        ] {
+            assert!(began(&chat, &[delta(piece.clone())]), "{piece}");
+        }
+
+        let responses = Config::responses("sk-test", "gpt");
+        let created = json!({"type": "response.created", "response": {"status": "in_progress"}});
+        let added = json!({"type": "response.output_item.added", "output_index": 0,
+                           "item": {"type": "message"}});
+        assert!(!began(&responses, std::slice::from_ref(&created)));
+        assert!(began(&responses, &[created, added]));
     }
 
     #[test]

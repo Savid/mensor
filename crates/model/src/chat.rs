@@ -374,11 +374,9 @@ pub(crate) fn reply(body: &str) -> Result<ModelReply, String> {
     };
 
     let mut content = Vec::new();
-    let reasoned = message.reasoning_details.filter(|details| match details {
-        Value::Null => false,
-        Value::Array(details) => !details.is_empty(),
-        _ => true,
-    });
+    let reasoned = message
+        .reasoning_details
+        .filter(|details| details.as_array().is_none_or(|details| !details.is_empty()));
     if let Some(details) = reasoned {
         content.push(Block::Other {
             value: json!({"type": REASONING, "details": details}),
@@ -656,7 +654,7 @@ mod tests {
                 "messages": [
                     {"role": "system", "content": "Be brief."},
                     {"role": "user", "content": "list the files"},
-                    {"role": "assistant", "tool_calls": [{
+                    {"role": "assistant", "content": "Looking.", "tool_calls": [{
                         "id": "tu_1", "type": "function",
                         "function": {"name": "bash", "arguments": r#"{"command":"ls"}"#},
                     }, {
@@ -673,7 +671,7 @@ mod tests {
         );
 
         // Arguments that were not JSON go back as the model wrote them.
-        if let Content::ToolUse { input, .. } = &mut request.messages[1].content[3] {
+        if let Content::ToolUse { input, .. } = &mut request.messages[1].content[5] {
             *input = json!("cat x");
         }
         let body = body_of(&Exchange::new(&config, &request).post());
@@ -722,7 +720,10 @@ mod tests {
                     role: Role::Assistant,
                     content: vec![Content::Other(json!({"type": "thinking"}))],
                 },
-                said("two"),
+                Message {
+                    role: Role::User,
+                    content: vec![Content::Text("two".into()), Content::Text(String::new())],
+                },
             ],
             tools: Vec::new(),
             ..request()
@@ -732,6 +733,35 @@ mod tests {
             body["messages"],
             json!([{"role": "user", "content": "one\n\ntwo"}])
         );
+
+        // A turn of images takes the text that follows it as one more part.
+        let mut config = config();
+        config.tool_images = ToolImages::AfterResults;
+        let png = mensor_mind::Media {
+            media_type: "image/png".into(),
+            width: 1,
+            height: 1,
+            data: "iVBORw0KGgo=".into(),
+        };
+        let shown = Message {
+            role: Role::User,
+            content: vec![Content::ToolResult {
+                tool_use: "tu_1".into(),
+                text: "a".into(),
+                error: false,
+                images: vec![png],
+            }],
+        };
+        let request = ModelRequest {
+            messages: vec![shown, said("three")],
+            ..request
+        };
+        let body = body_of(&Exchange::new(&config, &request).post());
+        assert_eq!(
+            body["messages"][1]["content"][2],
+            json!({"type": "text", "text": "three"})
+        );
+        assert_eq!(body["messages"].as_array().map(Vec::len), Some(2));
     }
 
     #[test]
@@ -811,6 +841,11 @@ mod tests {
         let unkept = usage(json!({"prompt_tokens": 10, "completion_tokens": 1,
                                   "prompt_tokens_details": {"cached_tokens": null}}));
         assert_eq!((unkept.input, unkept.cache_read), (10, 0));
+        // Reasoning a server lists as empty is none.
+        let body = json!({"choices": [{"message": {"content": "hi", "reasoning_details": []},
+                                       "finish_reason": "stop"}]});
+        let content = reply(&body.to_string()).unwrap().content;
+        assert_eq!(content, vec![Block::Text { text: "hi".into() }]);
 
         // The reasoning goes back with the step it came with.
         let request = ModelRequest {
