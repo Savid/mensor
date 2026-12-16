@@ -35,7 +35,7 @@ the machine.
     `stop` first, even one started again that has not driven them since.
     Whoever runs the hand awaits
     `Harness::stop` as the hand ends, before removing its folders: `stop
-    --timeout 5000`, killed past eight seconds, whose exit says whether
+    --timeout 5000`, killed past twelve seconds, whose exit says whether
     harness-kit made sure the daemon is gone. Dropping the last copy of an
     owned, unstopped one only asks.
   - Never delete what could not be stopped, and never forget a leftover
