@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mensor_hand::{CallFuture, Capability};
-use mensor_protocol::{CapabilityDecl, Media, OperationDecl, Reply};
+use mensor_protocol::{CapabilityDecl, MAX_MEDIA, MAX_MEDIA_BYTES, Media, OperationDecl, Reply};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -34,9 +34,10 @@ const MAX_SCHEMA: usize = 4 * 1024 * 1024;
 /// argument past 128 KiB.
 const MAX_REQUEST: usize = 100 * 1024;
 
-/// The most bytes of a reply read: four images at their limit, and room
-/// for the rest. Past it the call fails rather than return part of a reply.
-const MAX_REPLY: usize = 20 * 1024 * 1024;
+/// The most bytes of a reply read: as many images as a result carries, each
+/// at its limit, and 4 MiB for the rest. Past it the call fails rather than
+/// return part of a reply.
+const MAX_REPLY: usize = MAX_MEDIA * MAX_MEDIA_BYTES + 4 * 1024 * 1024;
 
 /// The most bytes of the client's standard error kept for an error.
 const MAX_STDERR: usize = 4 * 1024;
@@ -1176,7 +1177,8 @@ exit 1
     async fn a_real_tty_harness_runs_in_the_workspace_and_stops_serving() {
         let program =
             std::env::var_os("TTY_HARNESS_BIN").expect("TTY_HARNESS_BIN names a tty-harness");
-        let dir = tempfile::tempdir().unwrap();
+        // In /tmp, not TMPDIR: the session's socket must fit in 107 bytes.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let workspace = dir.path().join("work");
         std::fs::create_dir(&workspace).unwrap();
         let session = dir.path().join("state").join("tty");
