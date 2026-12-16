@@ -1885,33 +1885,6 @@ fn the_policy_turns_dark_on_and_takes_an_absolute_light_path_only() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn chrome_s_traffic_is_recorded_only_when_the_policy_asks() {
-    let policy = |json: &str| {
-        let spec = <Phone as harness_kit::Harness>::policy_spec();
-        harness_kit::policy::check(&spec, &serde_json::from_str(json).unwrap()).unwrap()
-    };
-    let dir = std::path::Path::new("/tmp")
-        .join(format!("android-harness-net-off-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let open = |json: &str| <Phone as harness_kit::Harness>::open(&dir, &policy(json));
-    assert!(open("{}").unwrap().net.is_none());
-    assert!(open(r#"{"net": true}"#).unwrap().net.is_some());
-    assert!(
-        open(r#"{"net": true, "deny": ["com.android.chrome"]}"#)
-            .unwrap()
-            .net
-            .is_none()
-    );
-    assert!(
-        open(r#"{"net_secrets": true}"#)
-            .err()
-            .unwrap()
-            .contains("needs net")
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 const CHROME_TITLE: &str = "com.android.chrome/com.google.android.apps.chrome.Main";
 
 /// Chrome in front, as it shows a page on a phone: its view of the page under its toolbar and bottom bar, which
@@ -2117,7 +2090,7 @@ fn net_shows_what_was_recorded_while_chrome_was_in_front_and_runs_as_a_step() {
         vec![("chrome", chrome(false)), ("incognito", chrome(true))],
         "chrome",
     ));
-    let net = net::Net::new(&dir, net::STORE_MAX, false);
+    let net = net::Net::new(&dir, net::STORE_MAX);
     let kept = json!({"at": net::now(), "method": "GET", "url": "https://example.org/api", "kind": "fetch",
         "status": 200, "status_text": "OK", "body": "{\"answer\": 42}", "body_size": 14,
         "response_headers": {"Set-Cookie": "a=1"}});

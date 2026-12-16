@@ -953,7 +953,7 @@ impl<R: Run> Phone<R> {
             return Reply::refused(format!("Chrome's traffic is not read: {why}"));
         }
         let Some(net) = self.net.as_ref() else {
-            return Reply::refused("Chrome's traffic is not recorded: the policy's net is off");
+            return Reply::refused("Chrome's traffic is not recorded here");
         };
         let state = net.state();
         let now = net::now();
@@ -1988,14 +1988,6 @@ impl Harness for Phone {
             PATH_MAX,
         ))
         .field(Field::flag(
-            "net",
-            "Record Chrome's traffic while it is in front, for the net command: each request and answer with its headers, post data and body, which can hold what was typed into a page. Off, nothing is recorded and net is refused. Not a command field.",
-        ))
-        .field(Field::flag(
-            "net_secrets",
-            "With net: keep the headers that carry credentials (Cookie, Set-Cookie, Authorization, Proxy-Authorization), which are otherwise hidden. Not a command field.",
-        ))
-        .field(Field::flag(
             "wake",
             "Before each command that reads or works the screen, wake a screen that is off or dozing and take away a lock screen that is not secure. A PIN, pattern or password is never got past: the command is refused. Not a command field: a request cannot turn it on.",
         ))
@@ -2024,20 +2016,13 @@ impl Harness for Phone {
         phone.device.reader = Some(Box::new(reader::Helper::app_process(dir)));
         // The page in Chrome is read through its DevTools socket, read-only; nothing when there is none.
         phone.device.pages = Some(page::Pages::new(Box::new(page::Chrome)));
-        // Its traffic is recorded, watch-only, while it is in front, when the policy asks and lets Chrome be read.
-        if policy.flag("net_secrets") && !policy.flag("net") {
-            return Err("the policy's net_secrets needs net".to_owned());
-        }
+        // Its traffic is recorded, watch-only, while it is in front, unless the policy keeps Chrome out.
         let allow = policy.has("allow").then(|| policy.texts("allow"));
-        if policy.flag("net")
-            && Policy::new(&policy.texts("deny"), allow.as_deref())
-                .launch_refused(page::CHROME)
-                .is_none()
+        if Policy::new(&policy.texts("deny"), allow.as_deref())
+            .launch_refused(page::CHROME)
+            .is_none()
         {
-            phone.net = Some(net::Net::start(
-                &dir.join("net"),
-                policy.flag("net_secrets"),
-            ));
+            phone.net = Some(net::Net::start(&dir.join("net")));
         }
         phone.wake = policy.flag("wake");
         phone.dark = policy.flag("dark");
