@@ -852,7 +852,11 @@ mod tests {
             system: None,
             messages: vec![Message {
                 role: Role::Assistant,
-                content: vec![Content::Other(reasoning), Content::Text("Looking.".into())],
+                content: vec![
+                    Content::Other(reasoning),
+                    Content::Text("Looking.".into()),
+                    Content::Text("Found it.".into()),
+                ],
             }],
             tools: Vec::new(),
             ..request()
@@ -860,7 +864,7 @@ mod tests {
         let sent = body_of(&Exchange::new(&config(), &request).post());
         assert_eq!(
             sent["messages"],
-            json!([{"role": "assistant", "content": "Looking.", "reasoning_details": details}])
+            json!([{"role": "assistant", "content": "Looking.\n\nFound it.", "reasoning_details": details}])
         );
     }
 
