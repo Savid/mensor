@@ -14,8 +14,7 @@ const SUMMARISED: &str =
 /// What the model is shown in place of a result a trim left out.
 const LEFT_OUT: &str = "(An older result, left out to keep the conversation short.)";
 
-/// What the model is told once the calls in the background that end wake
-/// it no more until the owner writes.
+/// What the model is told once returns wake it no more until the owner writes.
 const HELD: &str = "(From this call on, a call that ends in the background does not wake you \
                     until the owner writes again.)";
 
@@ -32,8 +31,7 @@ const EXCERPT: usize = 80;
 /// a hand joining the mind, with what it can do, and a hand let go. A
 /// message from the mind's parent or one of its children says whose it is.
 /// How a call in the background ended is told as its result would be, in
-/// a note that says what it was and that it is not the owner's, and the
-/// first held past the wake budget since the owner wrote says so.
+/// a note that says what it was and that it is not the owner's.
 ///
 /// A history that holds a summary starts at its last one: the summary, the
 /// hands the mind has and the minds it is kin to, then every prompt no step
@@ -334,8 +332,7 @@ struct Notes<'a> {
     told: BTreeMap<&'a Name, &'a [CapabilityDecl]>,
     /// What each call in the background asked, by id.
     calls: BTreeMap<CallId, (&'a str, &'a Value)>,
-    /// Whether a return held past the wake budget was told since the owner
-    /// last wrote.
+    /// Whether a held return was told since the owner last wrote.
     held: bool,
     /// The most bytes of a result shown.
     max_results: usize,
@@ -373,16 +370,9 @@ impl<'a> Notes<'a> {
         }
     }
 
-    /// What `item`, at `index`, tells the model among the prompts, if
-    /// anything: a prompt, marked with the mind that said it when one did;
-    /// a pause; how a call in the background ended; a hand joining for the
-    /// first time, or able to do something other than it was told; and,
-    /// once it is `counted`, a hand let go.
-    ///
-    /// What an item says depends on it and the items before it, never on
-    /// what came after or who reads it: a child and its parent write the
-    /// history they share alike, so the child's request starts as its
-    /// parent's did.
+    /// What `item`, at `index`, tells the model among the prompts, if anything.
+    /// It depends only on `item` and those before it, so a child and its parent
+    /// write the history they share alike.
     fn of(&mut self, item: &'a Item, index: u64, counted: bool) -> Option<Cow<'a, str>> {
         let note = match item {
             Item::Prompt {
@@ -429,12 +419,10 @@ impl<'a> Notes<'a> {
     }
 }
 
-/// How call `id` on `hand`, which asked `what` in the background, ended, as
-/// the model is told it: always in the same words, then what it would be
-/// shown as the call's result, within `max` bytes, or as a note if `shows`
-/// says a trim left it out. The result is quoted as a JSON string, so that
-/// nothing in it reads as a note of the mind's own. One `held` past the
-/// wake budget, the first since the owner wrote, says so.
+/// How call `id` on `hand`, which asked `what` in the background, ended, as the
+/// model is told it: a fixed note, then its result within `max` bytes, quoted
+/// as a JSON string so nothing in it reads as the mind's own. The first `held`
+/// one since the owner wrote says so.
 fn returned(
     (id, hand, what): (CallId, &Name, Option<(&str, &Value)>),
     outcome: &Outcome,
@@ -463,14 +451,12 @@ fn returned(
     note
 }
 
-/// `text` as a JSON string.
 fn quoted(text: &str) -> String {
     Value::String(text.to_owned()).to_string()
 }
 
-/// Call `id`, which asked `operation` with `input` of `hand`, as the model
-/// is told of it: with the start of its input, as compact JSON, within
-/// [`EXCERPT`] bytes.
+/// Call `id`, as the model is told of it, with up to [`EXCERPT`] bytes of its
+/// input.
 fn called(id: CallId, operation: &str, input: &Value, hand: &Name) -> String {
     let input = input.to_string();
     let input = if input.len() <= EXCERPT {
@@ -615,10 +601,9 @@ fn result(tool_use: &str, outcome: &Outcome, max: usize, shows: Shows) -> Conten
     }
 }
 
-/// An outcome as the model is told it: its text, within `max` bytes, or a
-/// note if it is left out and longer than the note or has images; whether
-/// it is an error; and its images, or a line in the text for each that
-/// says it was left out.
+/// An outcome as the model is told it: its text within `max` bytes, or a note
+/// if left out; whether it is an error; and its images, or a line for each left
+/// out.
 fn told_of(outcome: &Outcome, max: usize, shows: Shows) -> (String, bool, Vec<Media>) {
     let media: &[Image] = match outcome {
         Outcome::Shown { media, .. } => media,

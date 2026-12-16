@@ -70,16 +70,14 @@ pub enum Item {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         background: bool,
     },
-    /// How a call that runs in the background ended. It is told the model
-    /// as a prompt is, and wakes a mind at rest unless it is `quiet`.
+    /// How a call in the background ended: told as a prompt is, and waking a
+    /// mind at rest unless `quiet`.
     Returned {
         /// The call.
         call: CallId,
         /// The hand it ran on.
         hand: Name,
-        /// What happened, as the hand said it, but for the data of the
-        /// images it returned, which is not kept: the model is told of
-        /// each in a line.
+        /// What happened, as the hand said it, less the data of its images.
         outcome: Outcome,
         /// Why it wakes nothing, when it does not.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -240,21 +238,20 @@ pub enum Item {
     },
 }
 
-/// Why how a call in the background ended wakes nothing: see
-/// [`Item::Returned`]. The model is told it at its next turn.
+/// Why a return from the background wakes nothing. The model is told it at its
+/// next turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Quiet {
-    /// The mind let it go: an interrupt, a release, a `cancel`, or a mind
-    /// made from this one, which cannot follow it.
+    /// The mind let it go: an interrupt, a release, a `cancel`, or a mind made
+    /// from this one.
     LetGo,
-    /// It ended past [`Settings::max_wakes`](crate::Settings::max_wakes):
-    /// it waits for the owner's next prompt.
+    /// It ended past [`Settings::max_wakes`](crate::Settings::max_wakes), and
+    /// waits for the owner's next prompt.
     Held,
 }
 
-/// A call that runs in the background and has not ended: see
-/// [`Item::Returned`].
+/// A call running in the background.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Background {

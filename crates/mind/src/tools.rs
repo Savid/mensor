@@ -10,9 +10,8 @@
 //! shown while a hand can clone itself, `tell` and `wait`, shown while
 //! a hand can clone itself or the mind has kin, and `background` and
 //! `cancel`, shown together while a hand has a tool. Forking needs the
-//! first, so
-//! a fork leaves its tools as they were, and its children start with the
-//! same. A host may offer only some of them
+//! first, so a fork leaves its tools as they were, and its children start
+//! with the same. A host may offer only some of them
 //! ([`Settings::tools`](crate::Settings::tools)).
 
 use std::str::FromStr;
@@ -55,8 +54,7 @@ pub enum MindTool {
     /// `background`: runs a hand tool without waiting for it, and wakes
     /// the mind when it ends.
     Background,
-    /// `cancel`: stops a call `background` runs. It comes with
-    /// `background`, and is offered whenever that is.
+    /// `cancel`: stops a call `background` runs, and comes with it.
     Cancel,
 }
 
@@ -79,9 +77,8 @@ impl MindTool {
         Self::Cancel,
     ];
 
-    /// Those a host offers unless it is told otherwise: all but
-    /// `background`, which changes how a mind's turns end, and `cancel`
-    /// with it.
+    /// Those a host offers unless told otherwise: all but `background` and
+    /// `cancel`.
     pub const DEFAULT: [Self; 5] = [
         Self::Fork,
         Self::CloneHand,
@@ -218,8 +215,8 @@ impl MindTool {
 impl FromStr for MindTool {
     type Err = NoMindTool;
 
-    /// A tool a host may be told to offer, by name: not `cancel`, which
-    /// comes with `background`.
+    /// A tool a host may be told to offer, by name: `cancel` comes with
+    /// `background`.
     fn from_str(name: &str) -> Result<Self, NoMindTool> {
         Self::ALL
             .into_iter()

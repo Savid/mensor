@@ -161,13 +161,11 @@ pub struct Status {
     pub waiting: Vec<Name>,
     /// The children a `wait` of its turn waits for.
     pub watching: Vec<Name>,
-    /// Its calls running in the background, oldest first. A mind read from
-    /// its store, and not loaded, knows only those made since its last
-    /// step.
+    /// Its calls running in the background, oldest first: read from its store,
+    /// only those since its last step.
     pub background: Vec<Background>,
-    /// How many calls in the background have ended past
-    /// [`Settings::max_wakes`] that no step has seen: they wait for the
-    /// owner's next prompt.
+    /// How many returns are held past [`Settings::max_wakes`] for the owner's
+    /// next prompt.
     pub held: usize,
     /// What it said when it came to rest, while it is at rest.
     pub report: Option<Report>,
@@ -195,8 +193,8 @@ impl Status {
 pub enum Report {
     /// It ended its turn, and said this last.
     Said(String),
-    /// It ended its turn, and said this last, but runs calls in the
-    /// background, and one that ends may wake it.
+    /// It ended its turn, said this last, and runs calls in the background that
+    /// may wake it.
     Resting {
         /// What it said last.
         said: String,
@@ -350,10 +348,8 @@ pub struct Settings {
     /// Which of the mind's own tools its model is offered, each while it
     /// applies.
     pub tools: Vec<MindTool>,
-    /// How many calls in the background may end and wake the mind after
-    /// the owner last wrote, or since the last summary. Those past it are
-    /// stored and wake nothing: the model is told them, and that later
-    /// ones are held, at its next turn. A return mid-turn counts too.
+    /// How many returns from the background may wake the mind after the owner
+    /// last wrote. Later ones are stored and told at the next prompt.
     pub max_wakes: usize,
 }
 
@@ -370,8 +366,7 @@ impl Default for Settings {
     /// pass 150,000 tokens, 96 KB of results a step (40,000 tokens at the
     /// most), images, the newest three of them and 24 MiB of them at the
     /// most, four clones, 64 forks, the [default](MindTool::DEFAULT) tools
-    /// of the mind's own, and five returns from the background that wake
-    /// it after each prompt of the owner's. The
+    /// of the mind's own, and five wakes from the background per prompt. The
     /// summary is asked for with the last step's results, so a model that
     /// reads 200,000 has room for it.
     fn default() -> Self {
@@ -496,7 +491,6 @@ struct Asking {
     under: String,
 }
 
-/// What a call asks of its hand.
 struct Asked {
     capability: String,
     operation: String,
@@ -513,8 +507,7 @@ impl Asked {
     }
 }
 
-/// A call the mind waits on from a hand that says hello: a tool use's, or
-/// one in the background, whose tool use has ended.
+/// A call a hello is checked against: a tool use's, or one in the background.
 enum Awaited {
     Use(String),
     Background,
@@ -534,8 +527,7 @@ enum Next {
         tool_use: String,
         why: String,
     },
-    /// A call, and whether it runs in the background: then its tool use
-    /// ends when it is sent.
+    /// A call; one in the background ends its tool use when it is sent.
     Issue {
         tool_use: String,
         hand: Name,
@@ -551,7 +543,6 @@ enum Next {
         tool_use: String,
         hand: Name,
     },
-    /// A `cancel` of a call in the background.
     Cancel {
         tool_use: String,
         call: Background,
@@ -922,9 +913,7 @@ impl Mind {
     ///
     /// A turn interrupted while the hand was away is stopped now: a call the
     /// hand never read does not run, and one it still runs is cancelled. So
-    /// is every other call the hand runs that the mind no longer waits on,
-    /// such as one in the background an interrupt stopped while it was
-    /// away.
+    /// is any other call it runs that the mind no longer waits on.
     ///
     /// What the hand says it can do replaces what it said before, and the
     /// tools follow from the mind's next step.
@@ -936,8 +925,6 @@ impl Mind {
             return Err(refusal);
         }
         let hand = hello.hand.clone();
-        // Each call it was sent with no outcome: a tool use's, or one in
-        // the background.
         let background = self
             .background()
             .into_iter()
@@ -1037,9 +1024,8 @@ impl Mind {
         Ok(outputs)
     }
 
-    /// Settles a call in the background as a hello says, and says whether
-    /// to send it again. It is never interrupted, as an interrupt ends it,
-    /// nor overtaken, as no prompt does.
+    /// Settles a call in the background as a hello says, and says whether to
+    /// send it again.
     fn settle_background(
         &mut self,
         id: CallId,
@@ -1306,9 +1292,8 @@ impl Mind {
     /// prompted. A hand that is away is told when it next says hello. A mind
     /// with nothing to stop does nothing.
     ///
-    /// Calls in the background stop too, whether or not a turn is under
-    /// way: each is stored as unknown, and wakes nothing. A mind at rest is
-    /// not paused, as it had no turn to stop.
+    /// Calls in the background stop too, stored as unknown and waking
+    /// nothing. A mind at rest is not paused.
     pub fn interrupt(&mut self) -> Vec<Output> {
         let mut outputs = Vec::new();
         let background = self.background();
@@ -1324,8 +1309,8 @@ impl Mind {
             "the turn was interrupted before this call started",
             &mut outputs,
         );
-        // A call in the background ends now, and wakes nothing; what its
-        // hand returns for it is only acked.
+        // It ends now and wakes nothing; a result its hand sends later is only
+        // acked.
         for call in &background {
             let why = Outcome::Unknown(STOPPED.into());
             self.returned(call.id, &call.hand, why, Some(Quiet::LetGo), &mut outputs);
@@ -1571,8 +1556,7 @@ impl Mind {
         for other in others {
             mind.release_hand(&other, &why, &mut outputs);
         }
-        // A call in the background on the hand kept stays with the other
-        // mind too: this one numbers its calls past it, and never hears it.
+        // It stays with the other mind; this one never hears how it ends.
         for call in mind.background() {
             let outcome = Outcome::Unknown(why.clone());
             mind.returned(
@@ -1801,10 +1785,9 @@ impl Mind {
         }
     }
 
-    /// Stores a call, then sends it. One in the background ends the tool
-    /// use that asked for it at once, stored with the call: a host that
-    /// stops between the two never holds a call in the background whose
-    /// tool use waits on it.
+    /// Stores a call, then sends it. A call in the background ends its tool use
+    /// in the same batch, so a host that stops between the two never holds one
+    /// its tool use waits on.
     fn issue(
         &mut self,
         tool_use: String,
@@ -1849,8 +1832,8 @@ impl Mind {
         });
     }
 
-    /// Stops `call` for the model's `cancel`, `tool_use`: how it ended is
-    /// unknown, which wakes nothing, and then its hand is told.
+    /// Stops a call in the background for the model's `cancel`: stored as
+    /// unknown, waking nothing, then its hand is told.
     fn cancel(&mut self, tool_use: String, call: Background, outputs: &mut Vec<Output>) {
         let outcome = Outcome::Unknown(CANCELLED.into());
         self.returned(call.id, &call.hand, outcome, Some(Quiet::LetGo), outputs);
@@ -1960,8 +1943,8 @@ impl Mind {
             .rposition(|item| matches!(item, Item::Call { id: of, .. } if *of == id));
         let shared = at.map_or(self.items.len(), |at| at + 1);
         let inherited = self.before + index(shared);
-        // The calls in the background the child shares the history of: none
-        // runs on the hand it is given a clone of, which was free to clone.
+        // None of the shared ones runs on the hand cloned: it was free to
+        // clone.
         let running = background(&self.items[..shared]);
         let (share, kept) = shares(self.kin.forks_left, index(children.len()));
         // The hands the child shares the history of, as they were at the
@@ -2075,7 +2058,7 @@ impl Mind {
                 self.unknown(id, tool_use, why, outputs);
             }
         }
-        // How one in the background ended wakes nothing: the mind let it go.
+        // The mind let it go, so it wakes nothing.
         for call in self.background() {
             if call.hand == *hand {
                 let why = Outcome::Unknown(why.into());
@@ -2137,9 +2120,8 @@ impl Mind {
             (None, Some((_, seen, ..))) => self.local(seen),
             (None, None) => 0,
         };
-        // How a call in the background ended is told as a prompt is, and
-        // wakes the mind unless it is quiet, or a pause or a failure holds
-        // the mind for a prompt.
+        // A return wakes the mind unless it is quiet, or a pause or a failure
+        // holds it.
         let prompted = self.items.iter().skip(unseen_from).any(|item| match item {
             Item::Prompt { .. } => true,
             Item::Returned { quiet: None, .. } => gate.is_none(),
@@ -2486,10 +2468,8 @@ impl Mind {
         }
     }
 
-    /// What `background`, used as `id` with `input` in the step at
-    /// `step_at`, does next: the hand tool it names, routed as a use of
-    /// that tool would be, runs in the background. One that names no hand
-    /// runs only where the tools `shown` the model would have sent it.
+    /// Routes `background` as a use of the tool it names would be: with no hand
+    /// named, only where the tools `shown` would have sent it.
     fn in_background(
         &self,
         id: &str,
@@ -3235,9 +3215,8 @@ impl Mind {
         })
     }
 
-    /// The calls whose tool use has no outcome yet, oldest first, each
-    /// with its hand and its tool use. One in the background is never
-    /// among them: its tool use ends as it is made.
+    /// The calls whose tool use has no outcome yet, oldest first: never one in
+    /// the background.
     fn pending(&self) -> Vec<(CallId, Name, String)> {
         self.round()
             .iter()
@@ -3256,14 +3235,11 @@ impl Mind {
             .collect()
     }
 
-    /// The calls running in the background, oldest first: see
-    /// [`background`].
     pub(crate) fn background(&self) -> Vec<Background> {
         background(&self.items)
     }
 
-    /// How many calls in the background have ended past the wake budget
-    /// since the last step's request was made: no step has seen them.
+    /// How many returns held past the wake budget no step has seen.
     fn held(&self) -> usize {
         let seen = self.items.iter().rev().find_map(|item| match item {
             Item::Step { seen, .. } => Some(self.local(*seen)),
@@ -3281,10 +3257,9 @@ impl Mind {
         self.items[seen.unwrap_or(0)..].iter().filter(held).count()
     }
 
-    /// Stores how a call in the background ended: `quiet` when the mind let
-    /// it go, or else held, and waking nothing, when as many as
-    /// [`Settings::max_wakes`] have ended since the owner last wrote. The
-    /// data of the images it returned is not kept.
+    /// Stores how a call in the background ended: `quiet` when the mind let it
+    /// go, or held past [`Settings::max_wakes`]. The data of its images is not
+    /// kept.
     fn returned(
         &mut self,
         call: CallId,
@@ -3512,10 +3487,8 @@ fn note(hands: &mut BTreeMap<Name, Hand>, kin: &mut Kin, ended: &mut bool, item:
 /// own.
 /// Why a use of `name` that names no hand is not run: the model was shown
 /// it would run on `then` (or on no one hand), and it would now run on `now`.
-/// The calls running in the background in `items`, oldest first: those the
-/// last summary carries and those made since, but for those that have
-/// returned. A fork's child or a mind made from another's history is told
-/// each one ended when it was made, so it has none of what came before it.
+/// The calls running in the background in `items`, oldest first: the last
+/// summary's and those since, less those that returned.
 fn background(items: &[Item]) -> Vec<Background> {
     let mut running: Vec<Background> = Vec::new();
     for item in items {
@@ -3543,8 +3516,7 @@ fn background(items: &[Item]) -> Vec<Background> {
     running
 }
 
-/// Why a tool use may not run on `hand`, when it runs one of `background`:
-/// a hand runs one call at a time.
+/// Why a tool use may not run on `hand`: it runs one of `background`.
 fn running_in_background(background: &[Background], hand: &Name) -> Option<String> {
     let call = background.iter().find(|call| call.hand == *hand)?;
     Some(format!(
@@ -3554,8 +3526,7 @@ fn running_in_background(background: &[Background], hand: &Name) -> Option<Strin
     ))
 }
 
-/// What `cancel`, used as `id` with `input`, does next: it stops one of
-/// `background`.
+/// What `cancel`, used as `id` with `input`, does next.
 fn cancel(id: &str, input: &Value, background: &[Background]) -> Next {
     let running: Vec<String> = background.iter().map(|call| call.id.to_string()).collect();
     let call = input["call"]

@@ -5098,10 +5098,9 @@ enum Step {
     /// A prompt from outside.
     Prompt,
     /// The model answers the newest request: with so many commands after
-    /// reading so many tokens, or cut off, one of them run in the
-    /// background, naming its hand or not. The host may stop once it has
-    /// stored what it made of the answer, before it sends anything, and
-    /// start again from its store.
+    /// reading so many tokens, or cut off, one of them maybe in the
+    /// background. The host may stop after storing the answer, before it
+    /// sends anything, and start again from its store.
     Reply {
         uses: usize,
         read: u64,
@@ -5109,8 +5108,8 @@ enum Step {
         background: Option<(prop::sample::Index, bool)>,
         crash: bool,
     },
-    /// The model answers the newest request with a `cancel` of one of the
-    /// calls in the background, or of one that is not.
+    /// The model answers the newest request with a `cancel` of a call in the
+    /// background, or of one that is not.
     Cancel(prop::sample::Index),
     /// The host releases the hand.
     Release,
@@ -5281,8 +5280,8 @@ struct Play {
     /// Whether a request failed and no prompt has come since.
     failed: bool,
     cancelled: Vec<CallId>,
-    /// The calls in the background an interrupt stopped while the hand was
-    /// away: it is to stop them once it is back.
+    /// Calls in the background an interrupt stopped while the hand was away:
+    /// cancelled once it is back.
     stopped_away: Vec<CallId>,
     trace: Vec<String>,
 }
@@ -5330,10 +5329,9 @@ impl Play {
         self.answer_then(answer, false)
     }
 
-    /// The same, and when the host `crash`es, it stops before it sends
-    /// anything of what it made of the answer, having stored all it was
-    /// given before that, as a host stores at each send; and starts again
-    /// from its store, with its hand away and the requests it made gone.
+    /// The same, and when the host `crash`es, it stops after storing the answer
+    /// and before sending anything, and starts again from its store with its
+    /// hand away.
     fn answer_then(
         &mut self,
         answer: impl FnOnce(&mut Mind, &ModelRequest) -> Vec<Output>,
@@ -5431,9 +5429,8 @@ impl Play {
                             sent == stored,
                             "call {id} sent as {sent:?}, stored as {stored:?}"
                         );
-                        // One in the background ended its tool use when it
-                        // was made, and runs on past a prompt: it is sent
-                        // until it returns.
+                        // It ended its tool use when made, and is sent until it
+                        // returns.
                         if background {
                             ensure!(
                                 self,
@@ -5592,8 +5589,6 @@ impl Play {
         self.answer_then(answer, crash)
     }
 
-    /// The model answers with a `cancel` of the call `at` picks of those in
-    /// the background, or of one that is not.
     fn cancel(&mut self, at: prop::sample::Index) -> Result<(), TestCaseError> {
         let mut running: Vec<CallId> = (self.host.mind.status_now().background.iter())
             .map(|call| call.id)
@@ -5618,8 +5613,8 @@ impl Play {
         Ok(())
     }
 
-    /// A mind made from the history as it is now keeps no call in the
-    /// background, and is told each stayed with this one, waking nothing.
+    /// A mind made from the history now keeps no call in the background, and is
+    /// told each stayed here, waking nothing.
     fn branch(&self) -> Result<(), TestCaseError> {
         let stored = &self.host.stored;
         let running = self.host.mind.status_now().background;
@@ -5959,10 +5954,8 @@ impl Play {
         );
         if matches!(host.mind.state(), State::Idle | State::Ended) {
             // A host tells the status of a resting mind it has not loaded
-            // from the store: but for the calls it runs in the background,
-            // which only a mind loaded knows of all of, and so what it says
-            // of them when it rests. Knowing them from the store would take
-            // a migration of every store's index of what a mind knows.
+            // from the store, which knows its calls in the background only
+            // while loaded: knowing them from the store needs a migration.
             let unknowing = |status: Status| Status {
                 background: Vec::new(),
                 report: status.report.map(|report| match report {
@@ -6070,9 +6063,8 @@ fn in_background(id: &str, command: &str) -> Block {
     }
 }
 
-/// What the model is told when call `id`, run in the background as `bash`
-/// of `command` on `a1`, ended: what it would be shown as the call's
-/// result, `text`, quoted.
+/// What the model is told when call `id`, run in the background as `bash` of
+/// `command` on `a1`, ended with `text`.
 fn returned(id: CallId, command: &str, text: &str) -> Content {
     let input = json!({ "command": command });
     Content::Text(format!(
@@ -6286,9 +6278,8 @@ fn a_call_in_the_background_its_hand_read_and_holds_nothing_for_is_told_as_unkno
     );
 }
 
-/// A host that stored what its mind did with the model's reply and
-/// stopped before it sent the call that reply ran in the background, as a
-/// host stores what it is given at each send, loaded again.
+/// A host that stored the call a reply ran in the background and stopped before
+/// sending it, loaded again.
 fn stopped_before_sending() -> Host {
     let mut host = Host::with(backgrounding());
     host.attach(&hello("boot-1"));
@@ -6350,8 +6341,8 @@ fn a_call_in_the_background_a_host_stopped_before_sending_holds_no_turn() {
     assert_eq!(host.mind.state(), State::Thinking);
 }
 
-/// [`stopped_before_sending`]'s, but from a history an older mind stored,
-/// which held a call in the background before the outcome of its tool use.
+/// [`stopped_before_sending`]'s, from a history an older mind stored with the
+/// call before its tool use's outcome.
 fn stored_before_its_outcome() -> Host {
     let host = stopped_before_sending();
     let stored: Vec<Item> = (host.stored.into_iter())
@@ -6562,8 +6553,8 @@ fn a_call_in_the_background_that_returns_images_keeps_what_they_are_not_their_da
     assert_eq!(kept, Some(vec![image]));
 }
 
-/// A host whose mind may be woken once by a return after each prompt of
-/// the owner's, and was, and ran `sleep 30` in the background then.
+/// A host whose mind may be woken once by a return after each prompt, was, and
+/// ran `sleep 30` in the background then.
 fn woken_once() -> Host {
     let mut host = Host::with(Settings {
         max_wakes: 1,
@@ -6782,8 +6773,7 @@ fn summed_up_while_running_in_background() -> Host {
     host.prompt("tell me when it is done");
     host.reply(vec![in_background("tu_1", "sleep 60")]);
     host.reply(vec![text("I will.")]);
-    // A later turn grows past what a request may hold, and is summed up:
-    // the mind lets go of the turn that started the call.
+    // A later turn is summed up, letting go of the turn that started the call.
     host.prompt("list the files");
     host.reply_costing(vec![on("tu_2", "b2", "ls")], costing(1900, 200));
     host.result_from("b2", 2, Reply::Output(json!("a b")));

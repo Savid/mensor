@@ -45,9 +45,8 @@ pub struct Hosting {
     /// lets a hand go whatever this says.
     #[arg(long, default_value_t = Tools(MindTool::DEFAULT.to_vec()), value_parser = tools)]
     mind_tools: Tools,
-    /// How many calls in the background may end and wake a mind at rest
-    /// after the owner last wrote. Those past it are stored, and told at
-    /// the owner's next prompt.
+    /// How many returns from the background may wake a mind after the owner
+    /// last wrote. Later ones are stored and told at the next prompt.
     #[arg(long, default_value_t = 5)]
     max_wakes: usize,
     /// The model every mind asks, unless it was made with its own. A name
