@@ -1,7 +1,5 @@
-//! Chrome's network traffic, when the policy's `net` asks for it: every request and response of the tab in front
-//! (headers, post data, bodies), recorded through Chrome's `DevTools` socket while Chrome is in front, for `net` to list
-//! and show. The headers that carry credentials (cookies and authorization) are kept only when the policy's
-//! `net_secrets` says so; otherwise each says it was hidden.
+//! Chrome's network traffic: every request and response of the tab in front, raw (headers with their cookies, post
+//! data, bodies), recorded through Chrome's `DevTools` socket while Chrome is in front, for `net` to list and show.
 //!
 //! Watch-only: the recorder sends nothing but what `page::allowed` passes, which only watches (the network events
 //! of one tab, its bodies and post data, a session on each page, each new tab held at its start and let go);
@@ -26,16 +24,6 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::page::{self, Dial, Stream};
-
-/// The headers that carry credentials, by name in lower case.
-const SECRET_HEADERS: [&str; 4] = [
-    "cookie",
-    "set-cookie",
-    "authorization",
-    "proxy-authorization",
-];
-/// What a hidden header says instead.
-const HIDDEN: &str = "(hidden: the policy's net_secrets is off)";
 
 /// The most bytes kept on disk, and of one segment of it.
 pub const STORE_MAX: u64 = 200 << 20;
@@ -89,8 +77,6 @@ pub struct Net {
     store: Arc<Mutex<Store>>,
     /// Rung when the gate opens or a stop is asked, to wake the recorder from its pause.
     bell: Arc<std::sync::Condvar>,
-    /// Keep the headers that carry credentials.
-    secrets: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -98,8 +84,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Net {
-    /// A store in `dir`, recorded into by no one yet, keeping the headers that carry credentials when `secrets`.
-    pub fn new(dir: &Path, max: u64, secrets: bool) -> Net {
+    /// A store in `dir`, recorded into by no one yet.
+    pub fn new(dir: &Path, max: u64) -> Net {
         Net {
             gate: Arc::new(Mutex::new(Gate {
                 state: "off: Chrome has not been seen in front".into(),
@@ -107,13 +93,12 @@ impl Net {
             })),
             store: Arc::new(Mutex::new(Store::new(dir, max))),
             bell: Arc::new(std::sync::Condvar::new()),
-            secrets,
         }
     }
 
     /// A store in `dir`, recorded into by a thread of its own from Chrome's socket on this device.
-    pub fn start(dir: &Path, secrets: bool) -> Net {
-        let net = Net::new(dir, STORE_MAX, secrets);
+    pub fn start(dir: &Path) -> Net {
+        let net = Net::new(dir, STORE_MAX);
         let shared = net.clone();
         let spawned = std::thread::Builder::new()
             .name("net".into())
@@ -730,19 +715,6 @@ impl Tab {
 }
 
 /// The largest index at most `at` that starts a character of `s`.
-/// Replaces the value of each header of `record` that carries credentials.
-fn hide_secrets(record: &mut Value) {
-    for key in ["request_headers", "response_headers"] {
-        if let Some(headers) = record.get_mut(key).and_then(Value::as_object_mut) {
-            for (name, value) in headers.iter_mut() {
-                if SECRET_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
-                    *value = json!(HIDDEN);
-                }
-            }
-        }
-    }
-}
-
 fn floor(s: &str, at: usize) -> usize {
     (0..=at.min(s.len()))
         .rev()
@@ -811,10 +783,7 @@ impl Recorder {
             return;
         }
         let mut store = lock(&self.net.store);
-        for mut record in records {
-            if !self.net.secrets {
-                hide_secrets(&mut record);
-            }
+        for record in records {
             if let Err(why) = store.add(record) {
                 lock(&self.net.gate).state = format!("recording, but the store failed: {why}");
                 break;
@@ -1441,7 +1410,7 @@ mod tests {
                 .insert("1".into(), ("{\"answer\": 42}".into(), false));
             s.posts.insert("1".into(), "name=tester".into());
         }
-        let net = Net::new(&dir("traffic"), STORE_MAX, true);
+        let net = Net::new(&dir("traffic"), STORE_MAX);
         let mut recorder = Recorder::new(Box::new(chrome.clone()), net.clone());
         net.saw(true);
         recorder.tick(Instant::now());
@@ -1535,7 +1504,7 @@ mod tests {
             s.targets
                 .insert("7".into(), ("H7".into(), "INCOGNITO".into()));
         }
-        let net = Net::new(&dir("incognito"), STORE_MAX, false);
+        let net = Net::new(&dir("incognito"), STORE_MAX);
         let mut recorder = Recorder::new(Box::new(chrome.clone()), net.clone());
         recorder.tick(Instant::now());
         assert_eq!(
@@ -1576,7 +1545,7 @@ mod tests {
                 ("<script id=__NEXT_DATA__>{}</script>".into(), false),
             );
         }
-        let net = Net::new(&dir("held"), STORE_MAX, false);
+        let net = Net::new(&dir("held"), STORE_MAX);
         let mut recorder = Recorder::new(Box::new(chrome.clone()), net.clone());
         net.saw(true);
         record(&mut recorder, &net, 1);
@@ -1621,7 +1590,7 @@ mod tests {
                     "response": {"url": "https://example.org/slow", "status": 200, "headers": {}}})),
             ]);
         }
-        let net = Net::new(&dir("stop"), STORE_MAX, false);
+        let net = Net::new(&dir("stop"), STORE_MAX);
         let mut recorder = Recorder::new(Box::new(chrome.clone()), net.clone());
         net.saw(true);
         for _ in 0..5 {
@@ -1692,21 +1661,5 @@ mod tests {
         assert_eq!(again.get(13).unwrap()["url"], "u");
         assert_eq!(again.get(12).unwrap()["body"], big);
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn headers_that_carry_credentials_are_hidden_whatever_their_case() {
-        let mut record = json!({
-            "request_headers": {"cookie": "session=s3cret", "Authorization": "Bearer t0ken", "Accept": "*/*"},
-            "response_headers": {"Set-Cookie": "a=1", "PROXY-AUTHORIZATION": "Basic x", "Content-Type": "text/html"},
-        });
-        hide_secrets(&mut record);
-        let text = record.to_string();
-        for secret in ["s3cret", "t0ken", "a=1", "Basic x"] {
-            assert!(!text.contains(secret), "{secret} in {text}");
-        }
-        assert_eq!(record["request_headers"]["cookie"], HIDDEN);
-        assert_eq!(record["request_headers"]["Accept"], "*/*");
-        assert_eq!(record["response_headers"]["Content-Type"], "text/html");
     }
 }

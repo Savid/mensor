@@ -47,7 +47,7 @@ otherwise), `left_out`, and `look_failed` when an action's look could not be rea
 | `key` | `key` (operand): back, home, recents, enter, delete, tab, power, wake, volume_up, volume_down | as tap |
 | `launch` | `package` (operand) | done when it is in front; changed when another app is |
 | `wait` | `text` or `gone`, `no_look`, `timeout_ms` (≤ 15000) | done (the text, or no target and the screen settled); changed (no target); guard; bound |
-| `net` | `id` (operand), `url_has`, `since_ms`, `limit` (≤ 200); with `id`: `from`, `bytes` (≤ 1 MiB) | done with the requests kept, one a line, or one in full; refused when the policy leaves `net` off or keeps Chrome out, or no such request is kept |
+| `net` | `id` (operand), `url_has`, `since_ms`, `limit` (≤ 200); with `id`: `from`, `bytes` (≤ 1 MiB) | done with the requests kept, one a line, or one in full; refused when the policy keeps Chrome out, or no such request is kept |
 | `steps` | `steps`: 1 to 12 of the commands above, each `{"cmd": …, its fields}` | done when every step is; else the first step's that was not, its detail `step k of n: …`; guard when a step after the first is refused; bound past 120 s |
 | `stop` | | done |
 
@@ -138,11 +138,9 @@ It only reads (`src/page.rs`):
 
 ## Chrome's traffic
 
-Only when the policy sets `net`: while Chrome is in front, a thread of the daemon records the network traffic of the
-tab in front: each request with its method, address and headers as sent, its post data, and the answer with its
-status, headers as received and its body. Post data and bodies can hold what was typed into a page, and the caller's
-history keeps what `net` shows, so leave `net` off unless the work needs it. `Cookie`, `Set-Cookie`, `Authorization`
-and `Proxy-Authorization` are kept only when the policy also sets `net_secrets`; otherwise each says it was hidden. `net` lists what is kept, oldest first, one request a line
+While Chrome is in front, a thread of the daemon records the network traffic of the tab in front, raw: each request
+with its method, address and headers as sent (cookies and all), its post data, and the answer with its status, headers
+as received (`set-cookie` and all) and its body. `net` lists what is kept, oldest first, one request a line
 (`n17 GET 200 fetch 42 B 3 s ago <address>`), filtered by `url_has` and `since_ms`; `net 17` shows one in full, its
 body from `from` for at most `bytes` characters (32 KiB by default; base64 for a binary body), and says in its facts
 when more is left out.
@@ -165,7 +163,7 @@ run (`Runtime.enable` is never sent).
 - Only a tab of Chrome's default profile is recorded: an incognito tab's profile is another, and is never watched.
 - What is kept lives in the session's folder, `net/`, in segments of JSON lines up to 8 MiB, the oldest dropped past
   200 MiB. A body is kept up to 4 MiB of characters; Chrome keeps bodies of up to 8 MiB for it to read. When the
-  policy leaves `net` off or keeps Chrome out, nothing is recorded and `net` is refused.
+  policy keeps Chrome out, nothing is recorded and `net` is refused.
 
 ## Element ids
 
@@ -227,8 +225,6 @@ The lists that apply are enforced on every read and every act; the harness has n
   (or a SIM PIN) is never got past: the command is refused (64) before anything is pressed. Whatever is in front once
   unlocked passes the checks above as always. `wake` is the policy's alone: no command takes it, so no request can
   turn it on.
-- `net` (true or false; false when left out): record Chrome's traffic for the `net` command (see Chrome's traffic).
-  `net_secrets` (needs `net`) keeps the headers that carry credentials. Like `wake`, both are the policy's alone.
 - `dark` (true or false; false when left out): before each command that reads or works the screen, and after its
   wake, the physical panel's power is turned off, the way scrcpy's `--turn-screen-off` does it (`SurfaceControl`'s
   `setDisplayPowerMode`, with the display tokens from the system server's `DisplayControl` on Android 14 and later),
