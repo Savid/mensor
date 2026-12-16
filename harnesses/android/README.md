@@ -115,10 +115,11 @@ android-34 platform; `ANDROID_HOME` defaults to `~/Android/Sdk`), then commit `h
 
 Chrome builds a page's accessibility tree only for an enabled accessibility service, which the helper is not, so its
 elements are Chrome's toolbar and an empty view of the page. When Chrome is in front, a look also reads the page
-through Chrome's DevTools socket (`@chrome_devtools_remote`, there while USB debugging is on; root and the shell user may connect) and
-lists what its visual viewport shows after Chrome's own elements: links, buttons, fields and boxes to check, and the
-text of each block, up to 300 characters a block, placed in screen units through the bounds of Chrome's view. A tap by
-`text`, a `wait` for a text and `steps` work on them as on any element. Typing goes to the field a tap focused.
+through Chrome's DevTools socket (`@chrome_devtools_remote`, there while USB debugging is on; root or the shell user
+may connect) and lists what its visual viewport shows after Chrome's own elements: links, buttons, fields and boxes to
+check, and the text of each block, up to 300 characters a block, placed in screen units through the bounds of Chrome's
+view. A tap by `text`, a `wait` for a text and `steps` work on them as on any element. Typing goes to the field a tap
+focused.
 
 How it reads (`src/page.rs`):
 
@@ -266,9 +267,9 @@ Setting it up:
    Keep `--dir` on `/data`, writable by root only and always used by the same user: it holds the socket, the helper's
    jar that root runs, and `net`'s cookies and bodies. Keep `light` where only you can create it.
 
-Yours to choose: which apps to `allow` and `deny` (deny the root manager, such as `com.topjohnwu.magisk`, and any app
-holding secrets; see [the policy](#the-policy)), whether to use `wake`, `dark` and `light`, whether to use `--boot`, and
-where the binary and its `--dir` live.
+Yours to choose: which apps to `deny` (the root manager, such as `com.topjohnwu.magisk`, at least; see
+[the policy](#the-policy)), whether to use `wake`, `dark` and `light`, whether to use `--boot`, and where the binary and
+its `--dir` live.
 
 ## Building
 
