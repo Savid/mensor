@@ -6350,6 +6350,41 @@ fn a_call_in_the_background_a_host_stopped_before_sending_holds_no_turn() {
     assert_eq!(host.mind.state(), State::Thinking);
 }
 
+/// [`stopped_before_sending`]'s, but from a history an older mind stored,
+/// which held a call in the background before the outcome of its tool use.
+fn stored_before_its_outcome() -> Host {
+    let host = stopped_before_sending();
+    let stored: Vec<Item> = (host.stored.into_iter())
+        .filter(|item| !matches!(item, Item::Outcome { tool_use, .. } if tool_use == "tu_1"))
+        .collect();
+    let mind = Mind::load(name("m"), 0, stored.clone(), backgrounding());
+    let mut again = Host::around(mind, stored);
+    let outputs = again.mind.start();
+    again.perform(outputs);
+    again
+}
+
+#[test]
+fn a_call_in_the_background_stored_before_its_outcome_is_sent_once() {
+    let mut host = stored_before_its_outcome();
+    host.attach(&hello("boot-1"));
+    assert_eq!(host.sent(), vec![call(1, "sleep 60")]);
+}
+
+#[test]
+fn a_call_in_the_background_stored_before_its_outcome_returns_once() {
+    let mut host = stored_before_its_outcome();
+    host.attach(&hello("boot-1"));
+    host.result(1, json!("done"));
+    let done = (host.stored.iter()).filter(|item| match item {
+        Item::Returned { outcome, .. } | Item::Outcome { outcome, .. } => {
+            *outcome == Outcome::Output(json!("done"))
+        }
+        _ => false,
+    });
+    assert_eq!(done.count(), 1);
+}
+
 #[test]
 fn a_call_in_the_background_that_names_no_hand_runs_only_where_the_model_was_shown() {
     let mut host = Host::with(backgrounding());
