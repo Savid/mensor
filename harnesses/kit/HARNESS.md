@@ -168,7 +168,7 @@ The client exits 6 when it cannot print a reply, and 1 when it cannot reach a da
   fit.
 - `media` holds at most 4 images, each `image/png`, `image/jpeg` or `image/webp` and at most 4 MiB of standard
   base64.
-- The reply line, newline included, is at most 32 MiB: the media at their bound and as much again for the rest. The
+- The reply line, newline included, is at most 20 MiB: the media at their bound and 4 MiB for the rest. The
   client reads no further, and exits 1 with an error that says the reply was too long.
 - `facts` is an object. A fact whose source matters is a `Known`: `{"source": "seen", "value": …, "at": …}`,
   `remembered` and `told` likewise, or `{"source": "unknown"}`. `at` is the harness's own clock: a turn, or

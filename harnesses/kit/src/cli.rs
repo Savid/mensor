@@ -561,12 +561,15 @@ mod tests {
             BufReader::new(&daemon).read_line(&mut request).unwrap();
             let chunk = vec![b'x'; 1 << 20];
             // Twice the bound and more, so a client that read it all would hold it all; it stops when the client goes.
+            let mut written = 0;
             for _ in 0..=2 * REPLY_MAX / chunk.len() {
                 if daemon.write_all(&chunk).is_err() {
-                    return;
+                    return written;
                 }
+                written += chunk.len();
             }
             let _ = daemon.write_all(b"\n");
+            written
         });
         let args = parse(&["say", "hi"]).unwrap();
         let read = exchange(
@@ -576,7 +579,11 @@ mod tests {
             Duration::from_secs(10),
         );
         drop(client);
-        writer.join().unwrap();
+        let written = writer.join().unwrap();
+        assert!(
+            written < REPLY_MAX + REPLY_MAX / 2,
+            "{written} bytes were read"
+        );
         match read {
             Err(Exchange::Failed(why)) => assert!(why.contains("longer than"), "{why}"),
             Err(Exchange::Closed | Exchange::Late) => panic!("the reply was not read"),
