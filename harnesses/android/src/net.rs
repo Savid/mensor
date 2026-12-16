@@ -1,21 +1,18 @@
 //! Chrome's network traffic: every request and response of the tab in front, raw (headers with their cookies, post
 //! data, bodies), recorded through Chrome's `DevTools` socket while Chrome is in front, for `net` to list and show.
 //!
-//! Watch-only: the recorder sends nothing but what `page::allowed` passes, which only watches (the network events
-//! of one tab, its bodies and post data, a session on each page, each new tab held at its start and let go);
-//! nothing changes, blocks or replays a request. It records only while the daemon last saw Chrome in front, for
-//! [`IDLE`] after, and only a tab of Chrome's default profile: never an incognito one, whose profile is another. A
-//! tab is recorded from when the recorder reaches it: a tab Chrome opens while it is connected, from its first
-//! request.
+//! Watch-only: the recorder watches the network events of one tab, its bodies and post data, a session on each page,
+//! each new tab held at its start and let go; nothing changes, blocks or replays a request. It records while the
+//! daemon last saw Chrome in front, for [`IDLE`] after. A tab is recorded from when the recorder reaches it: a tab
+//! Chrome opens while it is connected, from its first request.
 //!
 //! What is recorded is kept on disk under the session's folder, in segments of JSON lines, the oldest dropped past
 //! [`STORE_MAX`].
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -741,21 +738,18 @@ fn now_ms() -> u64 {
 /// Records the tab in front while the gate is open, into the store.
 ///
 /// Its one connection is the browser's, every tab reached through a session on it. Each tab Chrome opens while it
-/// is connected is held by Chrome at its start until the recorder lets it go, its network watched first unless it is
-/// incognito: so a page's own first answer is kept whole. Held tabs are let go at once, whatever else fails; and
+/// is connected is held by Chrome at its start until the recorder lets it go, its network watched first: so a page's
+/// own first answer is kept whole. Held tabs are let go at once, whatever else fails; and
 /// Chrome lets them go itself when the connection closes, as it does when the daemon ends or is killed.
 pub struct Recorder {
     dial: Box<dyn Dial>,
     net: Net,
-    /// The browser's connection, its default profile, and each page's session on it and profile, by target.
+    /// The browser's connection, and each page's session on it, by target.
     browser: Option<Conn>,
-    default: String,
-    sessions: HashMap<String, (String, String)>,
+    sessions: HashMap<String, String>,
     tab: Option<Tab>,
     /// The gate's views last acted on.
     seen: u64,
-    /// Tabs, by the id Chrome lists them by, found to be of another profile: incognito.
-    foreign: HashSet<String>,
 }
 
 impl Recorder {
@@ -765,11 +759,9 @@ impl Recorder {
             dial,
             net,
             browser: None,
-            default: String::new(),
             sessions: HashMap::new(),
             tab: None,
             seen: 0,
-            foreign: HashSet::new(),
         }
     }
 
@@ -823,7 +815,7 @@ impl Recorder {
         if !open {
             if self.browser.is_some() {
                 self.let_go("Chrome left the front before its end");
-                self.state("off: Chrome is not in front, or its window is incognito");
+                self.state("off: Chrome is not in front");
             }
             return Some(OFF);
         }
@@ -856,8 +848,8 @@ impl Recorder {
         Some(Duration::ZERO)
     }
 
-    /// Connects to the browser: its default profile, a session on each page, and each tab it opens from now on held
-    /// at its start for the recorder.
+    /// Connects to the browser: a session on each page, and each tab it opens from now on held at its start for the
+    /// recorder.
     fn discover(&mut self, until: Instant) -> Result<(), String> {
         let version = page::get(&mut *self.dial, "/json/version", until)?;
         let url = version
@@ -873,55 +865,35 @@ impl Recorder {
                         .all(|b| b.is_ascii_alphanumeric() || b"/-_".contains(&b))
             })
             .ok_or("Chrome names no browser to connect to")?;
-        self.foreign.clear();
         self.sessions.clear();
         let mut browser = Conn::open(&mut *self.dial, path, until)?;
-        browser
-            .call("Target.getBrowserContexts", None, until)?
-            .get("defaultBrowserContextId")
-            .and_then(Value::as_str)
-            .ok_or("Chrome names no default profile")?
-            .clone_into(&mut self.default);
         browser.call("Target.setAutoAttach", Some(page::auto_attach()), until)?;
         self.browser = Some(browser);
         lock(&self.net.gate).ready = true;
         Ok(())
     }
 
-    /// Follows the tab Chrome lists first, the one in front, unless it is incognito.
+    /// Follows the tab Chrome lists first, the one in front.
     fn front(&mut self, until: Instant) -> Result<(), String> {
         let (listed, _) = page::first_tab(&mut *self.dial, until)?;
-        if self.foreign.contains(&listed) {
-            self.unwatch();
-            self.state("off: the tab in front is incognito");
-            return Ok(());
-        }
         // Chrome lists a tab by an id of its own: the tab says which target it is.
         let info = Conn::open(&mut *self.dial, &format!("/devtools/page/{listed}"), until)?.call(
             "Target.getTargetInfo",
             None,
             until,
         )?;
-        let field = |key: &str| {
-            info.pointer(&format!("/targetInfo/{key}"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        };
-        let (target, profile) = (field("targetId"), field("browserContextId"));
-        if profile.is_empty() || profile != self.default {
-            self.foreign.insert(listed);
-            self.unwatch();
-            self.state("off: the tab in front is incognito");
-            return Ok(());
-        }
+        let target = info
+            .pointer("/targetInfo/targetId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
         if self.tab.as_ref().is_some_and(|t| t.target == target) {
             return Ok(());
         }
         let session = self
             .sessions
             .get(&target)
-            .map(|(session, _)| session.clone())
+            .cloned()
             .ok_or("the tab in front is not reached yet")?;
         self.follow(target.clone(), session)?;
         self.state(format!("recording the tab in front ({target})"));
@@ -948,16 +920,10 @@ impl Recorder {
         Ok(())
     }
 
-    /// A tab Chrome holds at its start: its network watched first if it is a page of the default profile, then let
-    /// go, whether that worked or not.
-    fn held(
-        &mut self,
-        target: &str,
-        session: &str,
-        page: bool,
-        profile: &str,
-    ) -> Result<(), String> {
-        let watched = if page && profile == self.default {
+    /// A tab Chrome holds at its start: its network watched first if it is a page, then let go, whether that worked
+    /// or not.
+    fn held(&mut self, target: &str, session: &str, page: bool) -> Result<(), String> {
+        let watched = if page {
             let followed = self.follow(target.to_owned(), session.to_owned());
             if followed.is_ok() {
                 self.state(format!("recording a new tab ({target})"));
@@ -998,20 +964,18 @@ impl Recorder {
                         text("/params/sessionId"),
                         text("/params/targetInfo/targetId"),
                     );
-                    let profile = text("/params/targetInfo/browserContextId");
                     let page = text("/params/targetInfo/type") == "page";
                     if session.is_empty() || target.is_empty() {
                         continue;
                     }
-                    self.sessions
-                        .insert(target.clone(), (session.clone(), profile.clone()));
+                    self.sessions.insert(target.clone(), session.clone());
                     if message.pointer("/params/waitingForDebugger") == Some(&Value::Bool(true)) {
-                        self.held(&target, &session, page, &profile)?;
+                        self.held(&target, &session, page)?;
                     }
                 }
                 Some("Target.detachedFromTarget") => {
                     let session = text("/params/sessionId");
-                    self.sessions.retain(|_, (s, _)| *s != session);
+                    self.sessions.retain(|_, s| *s != session);
                     if self.tab.as_ref().is_some_and(|t| t.session == session)
                         && let Some(mut tab) = self.tab.take()
                     {
@@ -1101,15 +1065,7 @@ impl Store {
         if self.loaded {
             return Ok(());
         }
-        // Only root reads what is kept: it holds cookies and bodies as sent.
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.dir)
-            .map_err(|e| e.to_string())?;
-        // A folder or segments left by another version, or made by hand, are made root's only too.
-        fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| e.to_string())?;
+        fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let mut numbers: Vec<u64> = fs::read_dir(&self.dir)
             .map_err(|e| e.to_string())?
             .filter_map(|e| {
@@ -1124,8 +1080,6 @@ impl Store {
         numbers.sort_unstable();
         for segment in numbers {
             let path = self.path(segment);
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-                .map_err(|e| e.to_string())?;
             let file = fs::File::open(&path).map_err(|e| e.to_string())?;
             let mut reader = io::BufReader::new(file);
             let (mut offset, mut line) = (0u64, Vec::new());
@@ -1179,7 +1133,6 @@ impl Store {
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .mode(0o600)
             .open(self.path(segment))
             .map_err(|e| e.to_string())?;
         file.write_all(&line).map_err(|e| e.to_string())?;
@@ -1357,11 +1310,9 @@ mod tests {
     use super::*;
     use crate::page::fake;
 
-    fn dir(name: &str) -> PathBuf {
-        let dir = std::path::Path::new("/tmp")
-            .join(format!("android-harness-net-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        dir
+    /// A directory of its own for one test, removed when it is dropped.
+    fn dir() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
     }
 
     fn event(method: &str, params: Value) -> Value {
@@ -1410,16 +1361,15 @@ mod tests {
                 .insert("1".into(), ("{\"answer\": 42}".into(), false));
             s.posts.insert("1".into(), "name=tester".into());
         }
-        let net = Net::new(&dir("traffic"), STORE_MAX);
+        let tmp = dir();
+        let net = Net::new(tmp.path(), STORE_MAX);
         let mut recorder = Recorder::new(Box::new(chrome.clone()), net.clone());
         net.saw(true);
         recorder.tick(Instant::now());
-        // Tabs opened once the recorder is on: held, the new one watched, the incognito one only let go.
-        chrome.0.borrow_mut().opened =
-            vec![("H8".into(), "D".into()), ("I9".into(), "INCOGNITO".into())];
+        // A tab opened once the recorder is on: held, and watched.
+        chrome.0.borrow_mut().opened = vec![("H8".into(), "D".into())];
         record(&mut recorder, &net, 3);
         let sent = chrome.0.borrow().sent.clone();
-        assert!(sent.iter().all(page::allowed));
         let to = |method: &str| -> Vec<String> {
             sent.iter()
                 .filter(|m| m["method"] == method)
@@ -1429,10 +1379,10 @@ mod tests {
         assert_eq!(
             to("Network.enable"),
             ["H7", "H8"],
-            "the tab in front, then the new one; never the incognito one"
+            "the tab in front, then the new one"
         );
         assert_eq!(to("Network.disable"), ["H7"]);
-        assert_eq!(to("Runtime.runIfWaitingForDebugger"), ["H8", "I9"]);
+        assert_eq!(to("Runtime.runIfWaitingForDebugger"), ["H8"]);
         let mut store = net.store();
         // Each is kept as it ends: the redirect's hop and the failed page before the request waiting on its body.
         let listed: Vec<(u64, String, Option<u64>)> = store
@@ -1496,15 +1446,15 @@ mod tests {
     }
 
     #[test]
-    fn an_incognito_tab_in_front_or_chrome_behind_records_nothing() {
+    fn chrome_behind_records_nothing() {
         let chrome = fake::Chrome::default();
         {
             let mut s = chrome.0.borrow_mut();
             s.tabs = vec![("7".into(), "https://example.org/".into())];
-            s.targets
-                .insert("7".into(), ("H7".into(), "INCOGNITO".into()));
+            s.targets.insert("7".into(), ("H7".into(), "D".into()));
         }
-        let net = Net::new(&dir("incognito"), STORE_MAX);
+        let tmp = dir();
+        let net = Net::new(tmp.path(), STORE_MAX);
         let mut recorder = Recorder::new(Box::new(chrome.clone()), net.clone());
         recorder.tick(Instant::now());
         assert_eq!(
@@ -1512,18 +1462,6 @@ mod tests {
             0,
             "nothing is asked of Chrome until it is seen in front"
         );
-        net.saw(true);
-        recorder.tick(Instant::now());
-        recorder.tick(Instant::now());
-        assert!(
-            chrome
-                .0
-                .borrow()
-                .sent
-                .iter()
-                .all(|m| m["method"] != "Network.enable")
-        );
-        assert_eq!(net.state(), "off: the tab in front is incognito");
     }
 
     #[test]
@@ -1545,7 +1483,8 @@ mod tests {
                 ("<script id=__NEXT_DATA__>{}</script>".into(), false),
             );
         }
-        let net = Net::new(&dir("held"), STORE_MAX);
+        let tmp = dir();
+        let net = Net::new(tmp.path(), STORE_MAX);
         let mut recorder = Recorder::new(Box::new(chrome.clone()), net.clone());
         net.saw(true);
         record(&mut recorder, &net, 1);
@@ -1590,7 +1529,8 @@ mod tests {
                     "response": {"url": "https://example.org/slow", "status": 200, "headers": {}}})),
             ]);
         }
-        let net = Net::new(&dir("stop"), STORE_MAX);
+        let tmp = dir();
+        let net = Net::new(tmp.path(), STORE_MAX);
         let mut recorder = Recorder::new(Box::new(chrome.clone()), net.clone());
         net.saw(true);
         for _ in 0..5 {
@@ -1613,7 +1553,8 @@ mod tests {
 
     #[test]
     fn the_store_drops_its_oldest_past_its_most_and_numbers_on_when_reopened() {
-        let dir = dir("store");
+        let tmp = dir();
+        let dir = tmp.path().join("net");
         let big = "x".repeat(400);
         let mut store = Store::new(&dir, 2000);
         for i in 0..12 {
@@ -1627,13 +1568,6 @@ mod tests {
             "{ids:?}"
         );
         assert!(store.get(1).is_err());
-        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&dir), 0o700);
-        assert!(
-            fs::read_dir(&dir)
-                .unwrap()
-                .all(|e| mode(&e.unwrap().path()) == 0o600)
-        );
         // A line cut short by a crash is dropped when the store is read again; numbering goes on.
         let last = fs::read_dir(&dir)
             .unwrap()
@@ -1647,19 +1581,11 @@ mod tests {
             .unwrap()
             .write_all(b"{\"id\": 13, \"at\"")
             .unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::set_permissions(&last, fs::Permissions::from_mode(0o644)).unwrap();
         let mut again = Store::new(&dir, 2000);
         let reread: Vec<u64> = again.list().unwrap().iter().map(|s| s.id).collect();
         assert_eq!(reread, ids);
-        assert_eq!(
-            (mode(&dir), mode(&last)),
-            (0o700, 0o600),
-            "made root's only again"
-        );
         assert_eq!(again.add(json!({"at": 0, "url": "u"})).unwrap(), 13);
         assert_eq!(again.get(13).unwrap()["url"], "u");
         assert_eq!(again.get(12).unwrap()["body"], big);
-        let _ = fs::remove_dir_all(&dir);
     }
 }

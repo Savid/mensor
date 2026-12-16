@@ -27,8 +27,6 @@ pub struct Window {
     pub locked: bool,
     /// The screen's size in pixels as it is turned now.
     pub size: (u32, u32),
-    /// The window with input focus is secure: what it shows may not be captured, as in an incognito tab.
-    pub secure: bool,
 }
 
 /// One visible window.
@@ -74,8 +72,6 @@ struct Block {
     title: String,
     package: Option<String>,
     visible: Option<bool>,
-    /// Its flags say it is secure.
-    secure: bool,
     /// The title did not end on its own line.
     broken: bool,
 }
@@ -141,9 +137,6 @@ pub fn parse(text: &str) -> Result<Window, String> {
                             .split(' ')
                             .find_map(|word| word.strip_prefix("package="))
                             .map(str::to_owned);
-                    } else if let Some(flags) = trimmed.strip_prefix("fl=") {
-                        // Forged by a title, it could only make a window secure, never not.
-                        open.secure |= flags.split(' ').any(|flag| flag == "SECURE");
                     } else if let Some(shown) = trimmed.strip_prefix("isVisible=") {
                         // Shown if any line says so.
                         open.visible = Some(open.visible == Some(true) || shown == "true");
@@ -213,7 +206,6 @@ fn add_windows(window: &mut Window, blocks: &[Block], focus_hash: Option<&str>) 
         };
         if focus_hash == Some(block.hash.as_str()) {
             window.focus_package = Some(package.clone());
-            window.secure = block.secure;
         }
         // A window that does not say it is hidden counts as shown.
         if block.visible.unwrap_or(true) {

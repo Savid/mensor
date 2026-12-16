@@ -56,8 +56,6 @@ pub(crate) struct Screen {
     pub window: String,
     /// What `uiautomator dump` says, or how it fails.
     pub xml: Result<String, String>,
-    /// What `dumpsys activity top` says.
-    pub top: String,
 }
 
 /// A window the window manager lists: its owner, its title, and whether it is visible.
@@ -113,8 +111,6 @@ pub(crate) struct Phone {
     /// Moved to by the next read of the elements, or the next capture: what changes while they run.
     pub after_tree: Option<&'static str>,
     pub after_capture: Option<&'static str>,
-    pub settings: Vec<(&'static str, &'static str)>,
-    pub home: &'static str,
     pub capture: Vec<u8>,
     /// The keyguard: whether the screen is awake, the lock screen shows, and it is secure. Wake and
     /// dismiss-keyguard change it as a phone does; a secure lock screen is never dismissed.
@@ -134,8 +130,6 @@ impl Phone {
             moves: Vec::new(),
             after_tree: None,
             after_capture: None,
-            settings: vec![("heads_up_notifications_enabled", "0"), ("zen_mode", "2")],
-            home: "priority=0 preferredOrder=0 match=0x108000\ncom.android.launcher3/.uioverrides.QuickstepLauncher\n",
             capture: Vec::new(),
             lock: (true, false, false),
             unlocks_to: None,
@@ -214,9 +208,6 @@ impl Run for Phone {
             }
             return Ok(self.out(""));
         }
-        if line == "dumpsys activity top" {
-            return Ok(self.out(&screen.top));
-        }
         if line.starts_with("uiautomator dump") {
             if let Some(next) = self.after_tree.take() {
                 self.now = next;
@@ -238,18 +229,6 @@ impl Run for Phone {
             }
             self.buf = self.capture.clone();
             return Ok(&self.buf);
-        }
-        if let Some(key) = line.strip_prefix("cmd settings get global ") {
-            let value = self
-                .settings
-                .iter()
-                .find(|(k, _)| *k == key)
-                .map_or("null", |(_, v)| v);
-            return Ok(self.out(&format!("{value}\n")));
-        }
-        if line.contains("android.intent.category.HOME") {
-            let home = self.home;
-            return Ok(self.out(home));
         }
         if line.starts_with("cmd package resolve-activity") {
             let package = line.rsplit(' ').next().unwrap_or_default().to_owned();

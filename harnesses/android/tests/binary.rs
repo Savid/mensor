@@ -39,16 +39,16 @@ fn the_schema_offers_every_command_and_the_policy() {
             "stop"
         ]
     );
-    for command in schema["commands"].as_array().unwrap() {
-        let properties = &command["input"]["properties"];
-        if command["name"] != "stop" {
-            assert!(properties.get("allow").is_some() && properties.get("deny").is_some());
-        }
-    }
     let policy = &schema["policy"];
     assert_eq!(policy["additionalProperties"], false);
-    assert_eq!(policy["properties"]["allow"]["narrow"], "within");
-    assert_eq!(policy["properties"]["deny"]["narrow"], "adds");
+    let mut fields: Vec<&str> = policy["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(fields, ["dark", "deny", "light", "wake"]);
 }
 
 #[test]
@@ -56,8 +56,8 @@ fn off_a_device_a_look_says_what_could_not_run() {
     if Path::new("/system/bin/screencap").exists() {
         return;
     }
-    let dir =
-        std::path::Path::new("/tmp").join(format!("android-harness-test-{}", std::process::id()));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("session");
     let run = |args: &[&str]| {
         Command::new(BIN)
             .arg("--dir")
@@ -67,7 +67,7 @@ fn off_a_device_a_look_says_what_could_not_run() {
             .output()
             .unwrap()
     };
-    let policy = r#"{"allow":["com.android.settings"]}"#;
+    let policy = r#"{"deny":["org.example.chat"]}"#;
     let out = run(&["--policy", policy, "look"]);
     let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(out.status.code(), Some(1), "{reply}");
@@ -79,9 +79,7 @@ fn off_a_device_a_look_says_what_could_not_run() {
             .contains("dumpsys could not run"),
         "{reply}"
     );
-    // The daemon keeps its policy: a wider allow, or another policy, is refused.
-    let out = run(&["look", "--allow", "org.example.app"]);
-    assert_eq!(out.status.code(), Some(64));
+    // The daemon keeps its policy: another is refused.
     let out = run(&["--policy", r#"{"deny":["org.example"]}"#, "look"]);
     let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(out.status.code(), Some(64));
@@ -90,5 +88,4 @@ fn off_a_device_a_look_says_what_could_not_run() {
         "the daemon runs with another policy; stop it first"
     );
     run(&["stop"]);
-    let _ = std::fs::remove_dir_all(&dir);
 }

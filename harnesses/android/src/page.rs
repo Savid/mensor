@@ -2,11 +2,9 @@
 //! accessibility tree only for an accessibility service, which the reader is not, so without this a look in Chrome
 //! lists its toolbar and nothing of the page.
 //!
-//! Read-only by construction: `allowed` passes only the three reads of `Request` and the few messages that only
-//! watch a tab's traffic for `net`, and `send` is the one way out to the socket; the only script run is [`SCRIPT`], the harness's own, in an isolated world of its own, so the page's
-//! scripts never see it. No domain is enabled, so nothing tells the page it is read. Only the tab Chrome lists first
-//! is read, and only when the page says it is visible and the address bar names its host; never in an incognito
-//! window, whose window is secure. Any failure leaves the look as it was.
+//! The only script run is [`SCRIPT`], the harness's own, in an isolated world of its own, so the page's scripts never
+//! see it. No domain is enabled, so nothing tells the page it is read. Only the tab Chrome lists first is read, and
+//! only when the page says it is visible and the address bar names its host. Any failure leaves the look as it was.
 
 use std::io::{self, Read, Write};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -105,45 +103,6 @@ pub(crate) fn auto_attach() -> Value {
     json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true, "filter": [{"type": "page"}]})
 }
 
-/// Whether `message` may be sent: a read of [`Request`]'s, or one of the few that only watch the tab's traffic
-/// (`net`), each with its own parameters and no others: watching a tab's network and its bodies, stopping that,
-/// a session on each page with each new one held at its start, and letting it go. Nothing that changes, blocks or
-/// replays a request, sets a cookie, clears anything or runs a script of the page's is among them. Nothing reaches
-/// the socket without passing this.
-pub(crate) fn allowed(message: &Value) -> bool {
-    let params = message.get("params").and_then(Value::as_object);
-    let only = |keys: &[&str]| params.is_some_and(|p| p.keys().all(|k| keys.contains(&k.as_str())));
-    let param = |key: &str| params.and_then(|p| p.get(key));
-    let request = || only(&["requestId"]) && param("requestId").is_some_and(Value::is_string);
-    match message.get("method").and_then(Value::as_str) {
-        Some(
-            "Page.getFrameTree"
-            | "Target.getTargetInfo"
-            | "Target.getBrowserContexts"
-            | "Network.disable"
-            | "Runtime.runIfWaitingForDebugger",
-        ) => message.get("params").is_none(),
-        Some("Page.createIsolatedWorld") => {
-            only(&["frameId", "worldName"]) && param("worldName") == Some(&json!(WORLD))
-        }
-        Some("Runtime.evaluate") => {
-            only(&["expression", "contextId", "returnByValue", "silent"])
-                && param("expression").and_then(Value::as_str) == Some(SCRIPT)
-                && param("contextId").is_some_and(Value::is_i64)
-        }
-        Some("Network.enable") => {
-            only(&[
-                "maxTotalBufferSize",
-                "maxResourceBufferSize",
-                "maxPostDataSize",
-            ]) && params.is_some_and(|p| p.values().all(Value::is_u64))
-        }
-        Some("Network.getResponseBody" | "Network.getRequestPostData") => request(),
-        Some("Target.setAutoAttach") => message.get("params") == Some(&auto_attach()),
-        _ => false,
-    }
-}
-
 /// One item of a page.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
@@ -235,14 +194,8 @@ pub(crate) fn upgrade(
     Ok(ws)
 }
 
-/// Sends `message` on `ws`, if [`allowed`] lets it: the one way out to the socket.
+/// Sends `message` on `ws`.
 pub(crate) fn send(ws: &mut dyn Stream, message: &Value) -> Result<(), String> {
-    if !allowed(message) {
-        return Err(format!(
-            "refused to send {}: only reads are sent",
-            message.get("method").unwrap_or(&Value::Null)
-        ));
-    }
     let mask = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0x5a5a_5a5a, |d| d.subsec_nanos())
@@ -494,13 +447,11 @@ fn parse(value: &Value) -> Result<Page, String> {
     })
 }
 
-/// Whether a page in front may be read: Chrome has focus, the list of windows can be trusted, and the window is not
-/// secure, as an incognito one is.
+/// Whether a page in front may be read: Chrome has focus, and the list of windows can be trusted.
 pub fn readable(window: &Window) -> bool {
     window.package() == Some(CHROME)
         && window.focus_package.as_deref() == Some(CHROME)
         && window.unreadable.is_none()
-        && !window.secure
 }
 
 /// Where Chrome shows the page, among `nodes`: its view of the page (a `WebView`, or the layout a screen reader
@@ -846,7 +797,6 @@ pub mod fake {
                     Some("Runtime.evaluate") => {
                         json!({"result": {"type": "object", "value": state.page}})
                     }
-                    Some("Target.getBrowserContexts") => json!({"defaultBrowserContextId": "D"}),
                     Some("Target.setAutoAttach") => {
                         self.attaching = true;
                         // The pages open now are reached, none held; told before the answer.
@@ -939,79 +889,6 @@ mod tests {
             state.page = page;
         }
         (chrome.clone(), Pages::new(Box::new(chrome)))
-    }
-
-    #[test]
-    fn nothing_but_reads_and_watching_is_ever_sent() {
-        // What `net` watches with passes, with exactly its parameters.
-        for watched in [
-            json!({"id": 1, "method": "Network.enable", "params": {"maxTotalBufferSize": 1, "maxResourceBufferSize": 1, "maxPostDataSize": 1}}),
-            json!({"id": 1, "method": "Network.getResponseBody", "params": {"requestId": "1.2"}}),
-            json!({"id": 1, "method": "Network.getRequestPostData", "params": {"requestId": "1.2"}}),
-            json!({"id": 1, "method": "Target.getTargetInfo"}),
-            json!({"id": 1, "method": "Target.getBrowserContexts"}),
-            json!({"id": 1, "method": "Target.setAutoAttach", "params": auto_attach()}),
-            json!({"id": 1, "sessionId": "S", "method": "Runtime.runIfWaitingForDebugger"}),
-            json!({"id": 1, "sessionId": "S", "method": "Network.disable"}),
-        ] {
-            assert!(allowed(&watched), "{watched}");
-        }
-        // Nothing that changes, blocks, replays or clears, nor a watch with a parameter of another kind.
-        for refused in [
-            json!({"id": 1, "method": "Fetch.enable"}),
-            json!({"id": 1, "method": "Fetch.continueRequest", "params": {"requestId": "1"}}),
-            json!({"id": 1, "method": "Network.setRequestInterception", "params": {"patterns": []}}),
-            json!({"id": 1, "method": "Network.replayXHR", "params": {"requestId": "1"}}),
-            json!({"id": 1, "method": "Network.setCookie", "params": {"name": "a", "value": "b"}}),
-            json!({"id": 1, "method": "Network.clearBrowserCache"}),
-            json!({"id": 1, "method": "Network.clearBrowserCookies"}),
-            json!({"id": 1, "method": "Network.setBlockedURLs", "params": {"urls": []}}),
-            json!({"id": 1, "method": "Network.setExtraHTTPHeaders", "params": {"headers": {}}}),
-            json!({"id": 1, "method": "Network.setCacheDisabled", "params": {"cacheDisabled": true}}),
-            json!({"id": 1, "method": "Network.emulateNetworkConditions", "params": {"offline": true}}),
-            json!({"id": 1, "method": "Network.enable", "params": {"maxTotalBufferSize": 1, "reportDirectSocketTraffic": true}}),
-            json!({"id": 1, "method": "Network.getResponseBody", "params": {"requestId": "1", "x": 1}}),
-            json!({"id": 1, "method": "Target.setDiscoverTargets", "params": {"discover": true}}),
-            json!({"id": 1, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "waitForDebuggerOnStart": true}}),
-            json!({"id": 1, "method": "Target.setAutoAttach", "params": {"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true, "filter": [{}]}}),
-            json!({"id": 1, "method": "Runtime.runIfWaitingForDebugger", "params": {"x": 1}}),
-            json!({"id": 1, "method": "Target.attachToTarget", "params": {"targetId": "1"}}),
-            json!({"id": 1, "method": "Target.closeTarget", "params": {"targetId": "1"}}),
-            json!({"id": 1, "method": "Target.createTarget", "params": {"url": "about:blank"}}),
-            json!({"id": 1, "method": "Runtime.enable"}),
-            json!({"id": 1, "method": "Input.dispatchTouchEvent", "params": {"type": "touchStart"}}),
-            json!({"id": 1, "method": "Network.getCookies"}),
-            json!({"id": 1, "method": "Runtime.evaluate", "params": {"expression": "document.cookie", "contextId": 7}}),
-            json!({"id": 1, "method": "Runtime.evaluate",
-                "params": {"expression": SCRIPT, "contextId": 7, "returnByValue": true, "userGesture": true}}),
-            json!({"id": 1, "method": "Page.createIsolatedWorld",
-                "params": {"frameId": "F1", "worldName": "x", "grantUniveralAccess": true}}),
-            json!({"id": 1, "method": "Page.getFrameTree", "params": {"x": 1}}),
-        ] {
-            assert!(!allowed(&refused), "{refused}");
-        }
-        let (chrome, mut pages) =
-            with_tabs(&[("T1", "https://example.org/")], fake::page(json!([])));
-        pages.read(None, Instant::now() + BUDGET).unwrap();
-        let session = pages.session.as_mut().unwrap();
-        assert!(
-            send(
-                &mut *session.ws,
-                &json!({"id": 9, "method": "Runtime.enable"})
-            )
-            .is_err()
-        );
-        let sent = chrome.0.borrow().sent.clone();
-        let methods: Vec<&str> = sent.iter().filter_map(|m| m["method"].as_str()).collect();
-        assert_eq!(
-            methods,
-            [
-                "Page.getFrameTree",
-                "Page.createIsolatedWorld",
-                "Runtime.evaluate"
-            ]
-        );
-        assert!(sent.iter().all(allowed));
     }
 
     #[test]

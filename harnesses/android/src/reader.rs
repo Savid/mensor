@@ -127,11 +127,6 @@ pub trait Reader: Send {
         let _ = (name, args);
         Err(Failed::Lost("this reader dumps no service".to_owned()))
     }
-    /// A setting from the settings provider; `None` when it is not set.
-    fn setting(&mut self, namespace: &str, key: &str) -> Result<Option<String>, Failed> {
-        let _ = (namespace, key);
-        Err(Failed::Lost("this reader reads no settings".to_owned()))
-    }
     /// The screen, or the `region` of it in pixels, scaled to `width` x `height`, as a JPEG.
     fn shot(&mut self, width: u32, height: u32, region: Option<[u32; 4]>) -> Result<Shot, Failed> {
         let _ = (width, height, region);
@@ -159,7 +154,6 @@ enum Said {
     Ok,
     Dump(Dump),
     Settled(bool),
-    Value(Option<String>),
     Text(String),
     Shot(Shot),
     Err(String),
@@ -429,20 +423,6 @@ impl Reader for Helper {
         }
     }
 
-    fn setting(&mut self, namespace: &str, key: &str) -> Result<Option<String>, Failed> {
-        let word =
-            |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        if !word(namespace) || !word(key) {
-            return Err(Failed::Said(format!(
-                "{namespace} {key} is not a setting's name"
-            )));
-        }
-        match self.ask(&format!("setting {namespace} {key}"), 0)? {
-            Said::Value(value) => Ok(value),
-            said => self.unexpected(&said),
-        }
-    }
-
     fn shot(&mut self, width: u32, height: u32, region: Option<[u32; 4]>) -> Result<Shot, Failed> {
         let mut request = format!("shot {width} {height} {JPEG_QUALITY}");
         if let Some([x, y, w, h]) = region {
@@ -496,12 +476,6 @@ fn next(out: &mut impl BufRead) -> Result<Option<Said>, String> {
         (Some("ready"), None) => Said::Ready,
         (Some("ok"), None) => Said::Ok,
         (Some("err"), why) => Said::Err(why.unwrap_or("").to_owned()),
-        (Some("unset"), None) => Said::Value(None),
-        (Some("value"), Some(data)) => {
-            let bytes =
-                crate::image::unbase64(data).ok_or_else(|| format!("the reader wrote {line:?}"))?;
-            Said::Value(Some(String::from_utf8_lossy(&bytes).into_owned()))
-        }
         (Some("text"), Some(rest)) => {
             let [bytes] = numbers(rest, line)?[..] else {
                 return Err(format!("the reader wrote {line:?}"));
@@ -597,14 +571,12 @@ mod tests {
 
     #[test]
     fn the_helper_s_other_answers_are_read() {
-        let text = "settled 1 20\nsettled 0 3\nvalue Mg==\nunset\njpeg 2 1 3\nabctext 5\nhello";
+        let text = "settled 1 20\nsettled 0 3\njpeg 2 1 3\nabctext 5\nhello";
         assert_eq!(
             said(text.as_bytes()),
             vec![
                 Said::Settled(true),
                 Said::Settled(false),
-                Said::Value(Some("2".to_owned())),
-                Said::Value(None),
                 Said::Shot(Shot {
                     width: 2,
                     height: 1,
@@ -613,7 +585,6 @@ mod tests {
                 Said::Text("hello".to_owned()),
             ]
         );
-        assert!(next(&mut &b"value !!\n"[..]).is_err());
         assert!(next(&mut &b"jpeg 2 1 99999999999\n"[..]).is_err());
         assert!(next(&mut &b"settled 1\n"[..]).is_err());
     }
@@ -627,7 +598,6 @@ while read -r what rest; do
   case "$what" in
     tap|swipe|key|text|mark) echo ok ;;
     settle) echo "settled 1 150" ;;
-    setting) if [ "$rest" = "global zen_mode" ]; then echo "value MQ=="; else echo unset; fi ;;
     dump-service) printf 'text 2\nhi' ;;
     shot) set -- $rest; printf 'jpeg %s %s 2\nAB' "$1" "$2" ;;
     *) echo "err unknown request" ;;
@@ -636,10 +606,9 @@ done
 "#;
 
     #[test]
-    fn the_helper_injects_waits_reads_settings_dumps_and_shoots() {
-        let log =
-            std::path::Path::new("/tmp").join(format!("reader-worker-{}", std::process::id()));
-        let _ = std::fs::remove_file(&log);
+    fn the_helper_injects_waits_dumps_and_shoots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("log");
         let mut helper = fake(WORKER);
         helper
             .env
@@ -651,29 +620,19 @@ done
         helper.mark().unwrap();
         assert!(helper.settle(1500, Some("com.android.settings")).unwrap());
         assert!(helper.quiet(1000, 3800).unwrap());
-        assert_eq!(
-            helper.setting("global", "zen_mode").unwrap(),
-            Some("1".to_owned())
-        );
-        assert_eq!(helper.setting("global", "other").unwrap(), None);
         assert_eq!(helper.dump_service("window", &["-a"]).unwrap(), "hi");
         let shot = helper.shot(743, 1568, Some([0, 0, 10, 10])).unwrap();
         assert_eq!(
             (shot.width, shot.height, shot.jpeg),
             (743, 1568, b"AB".to_vec())
         );
-        // Names that could smuggle a second request are refused before anything is asked.
-        assert!(matches!(
-            helper.setting("global", "a b"),
-            Err(Failed::Said(_))
-        ));
+        // A service that is not dumped is refused before anything is asked.
         assert!(matches!(
             helper.dump_service("package", &[]),
             Err(Failed::Said(_))
         ));
         helper.close();
         let lines = std::fs::read_to_string(&log).unwrap();
-        let _ = std::fs::remove_file(&log);
         assert_eq!(
             lines.lines().collect::<Vec<_>>(),
             [
@@ -685,8 +644,6 @@ done
                 "settle 100 450 1500 com.android.settings",
                 "mark ",
                 "settle 1000 1000 3800",
-                "setting global zen_mode",
-                "setting global other",
                 "dump-service window -a",
                 "shot 743 1568 80 0 0 10 10",
             ]
@@ -785,12 +742,11 @@ done
 
     #[test]
     fn the_jar_is_written_beside_the_session_once() {
-        let dir = std::path::Path::new("/tmp").join(format!("reader-jar-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let helper = Helper::app_process(&dir);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let helper = Helper::app_process(dir);
         helper.place_jar().unwrap();
         assert_eq!(std::fs::read(dir.join("reader.jar")).unwrap(), JAR);
         helper.place_jar().unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

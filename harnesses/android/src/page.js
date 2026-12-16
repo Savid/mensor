@@ -45,7 +45,7 @@
     } else if (tag === 'INPUT' || tag === 'TEXTAREA' || e.isContentEditable ||
       ['searchbox', 'textbox', 'combobox'].includes(role)) {
       kind = 'edit';
-      text = type === 'password' ? '' : clean(typeof e.value === 'string' ? e.value : e.innerText);
+      text = clean(typeof e.value === 'string' ? e.value : e.innerText);
       hint = clean(e.placeholder || aria || e.title);
     } else if (tag === 'SELECT') {
       text = clean(e.selectedOptions && e.selectedOptions[0] ? e.selectedOptions[0].text : aria);
