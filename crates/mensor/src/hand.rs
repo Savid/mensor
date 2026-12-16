@@ -56,8 +56,8 @@ pub struct Does {
     #[arg(long = "harness", value_name = "NAME=PATH")]
     harnesses: Vec<String>,
     /// The policy a harness's session runs under, as `NAME=JSON` or
-    /// `NAME=@FILE`: a JSON object, such as an allow list. Its daemon is
-    /// started under it and keeps it, and a request can only narrow it.
+    /// `NAME=@FILE`: a JSON object, such as a deny list. Its daemon is
+    /// started under it and keeps it.
     #[arg(long = "harness-policy", value_name = "NAME=JSON|@FILE")]
     harness_policies: Vec<String>,
     /// Where a harness keeps its session, as `NAME=DIR`, relative to
@@ -1189,7 +1189,8 @@ mod tests {
     /// A hand in a fresh directory with the harness `a`, whose schema
     /// says `sessions`, and `flags` besides.
     fn with_harness(sessions: &str, flags: &[(&str, &str)]) -> (tempfile::TempDir, Does) {
-        let root = tempfile::tempdir().unwrap();
+        // In /tmp, not TMPDIR: a session's socket must fit in 107 bytes.
+        let root = tempfile::tempdir_in("/tmp").unwrap();
         let program = root.path().join("harness");
         let schema = serde_json::json!({
             "commands": [{"name": "look"}],

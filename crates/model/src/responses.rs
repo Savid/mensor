@@ -701,6 +701,8 @@ mod tests {
                     // Its own items go back as they came, and Claude's
                     // thinking not at all.
                     reasoning(),
+                    {"type": "message", "role": "assistant",
+                     "content": [{"type": "output_text", "text": "Looking."}]},
                     written("tu_1", "{\"command\":\"ls\"}"),
                     written("tu_2", "{\"command\":\"cat x\"}"),
                     output("tu_1", "(no output)"),

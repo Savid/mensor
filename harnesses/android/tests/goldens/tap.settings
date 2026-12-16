@@ -1,0 +1,31 @@
+done: tapped e3
+--- view
+com.android.settings/.SubSettings, screen 743x1568
+e1 button "Text 21" @371,206 click
+e2 button "Text 22" @371,309 click
+--- facts
+{
+  "changed": true,
+  "elements": {
+    "at": 0,
+    "source": "seen",
+    "value": [
+      "e1 button \"Text 21\" @371,206 click",
+      "e2 button \"Text 22\" @371,309 click"
+    ]
+  },
+  "foreground": {
+    "at": 0,
+    "source": "seen",
+    "value": "com.android.settings/.SubSettings"
+  },
+  "locked": false,
+  "screen": [
+    743,
+    1568
+  ]
+}
+--- trace
+act: tap 371,295
+look: 2 elements
+front: com.android.settings/.SubSettings

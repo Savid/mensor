@@ -595,6 +595,7 @@ mod tests {
                                                   "cache_control": {"type": "ephemeral"}}]},
                     {"role": "assistant", "content": [
                         {"type": "thinking", "thinking": "", "signature": "s"},
+                        {"type": "text", "text": "Looking."},
                         {"type": "tool_use", "id": "tu_1", "name": "bash", "input": {"command": "ls"}},
                         {"type": "tool_use", "id": "tu_2", "name": "bash", "input": {"command": "cat x"}},
                     ]},
@@ -869,6 +870,7 @@ mod tests {
         assert_eq!(
             body["messages"][1]["content"],
             json!([
+                {"type": "text", "text": "Looking."},
                 {"type": "tool_use", "id": "tu_1", "name": "bash", "input": {"command": "ls"}},
                 {"type": "tool_use", "id": "tu_2", "name": "bash", "input": {"command": "cat x"}},
                 {"type": "tool_use", "id": "call_3", "name": "bash", "input": {}},

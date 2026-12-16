@@ -1,0 +1,571 @@
+//! A small client of CDP, the protocol Chrome's developer tools speak, over the pipe a browser started with
+//! `--remote-debugging-pipe` reads on fd 3 and writes on fd 4, each message ending in a NUL byte.
+//!
+//! Each request is a struct that names its method and the shape of its answer ([`Method`]). The client numbers the
+//! requests and matches each answer to its request. Every event goes first to the hook, on the reader thread, so what
+//! the hook keeps is up to date before anyone else sees the event, then to whoever subscribed. Two threads carry the pipe: a writer, fed by a channel so a request never blocks on a full
+//! pipe, and a reader, which blocks in `read`. Neither wakes while the browser is quiet.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// How long a request waits for its answer.
+pub(crate) const ANSWER: Duration = Duration::from_mins(1);
+
+/// The largest message read from the pipe. A full-page screenshot is the largest a browser sends.
+const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+
+/// Bytes read from the pipe at a time.
+const CHUNK: usize = 64 * 1024;
+
+/// One CDP request: its parameters, its method's name, and what it answers.
+pub(crate) trait Method: Serialize {
+    /// Such as `Page.navigate`.
+    const NAME: &'static str;
+    /// The answer's `result`.
+    type Response: DeserializeOwned;
+}
+
+/// Something the browser said of its own accord.
+#[derive(Clone, Debug)]
+pub(crate) struct Event {
+    pub(crate) method: String,
+    /// The session it came from, or `None` for the browser's own.
+    pub(crate) session: Option<String>,
+    pub(crate) params: Value,
+}
+
+pub(crate) type Answer = Result<Value, String>;
+
+/// Takes each event on the reader thread, before any subscriber sees it, and `None` once the browser is gone. It
+/// must not wait for the browser: it may send requests with [`Client::post`] only.
+pub(crate) type Hook = dyn Fn(&Client, Option<&Event>) + Send + Sync;
+
+/// What a subscription receives.
+#[derive(Debug)]
+pub(crate) enum Got {
+    Event(Event),
+    /// The answer to a request sent with [`Client::send_into`], by its id.
+    Answer(u64, Answer),
+    /// The browser is gone.
+    Gone,
+}
+
+struct Inner {
+    /// Requests for the writer thread; `None` once the browser is gone.
+    out: Mutex<Option<Sender<Vec<u8>>>>,
+    /// Where each request's answer goes.
+    waiting: Mutex<HashMap<u64, Sender<Got>>>,
+    next: AtomicU64,
+    /// What sees every event first; `None` once the browser is gone, when it is called once more with `None`.
+    hook: Mutex<Option<Arc<Hook>>>,
+    listeners: Mutex<Vec<(u64, Sender<Got>)>>,
+    gone: Mutex<Option<String>>,
+}
+
+/// A connection to one browser. Clones share it.
+#[derive(Clone)]
+pub(crate) struct Client {
+    inner: Arc<Inner>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Envelope<'a, P> {
+    id: u64,
+    method: &'static str,
+    params: &'a P,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Incoming {
+    id: Option<u64>,
+    result: Option<Value>,
+    error: Option<Failure>,
+    method: Option<String>,
+    params: Option<Value>,
+    session_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Failure {
+    message: String,
+    #[serde(default)]
+    data: Option<String>,
+}
+
+/// Events from the moment of subscribing, none dropped, until the subscription is dropped, and the answers to
+/// requests sent into it.
+pub(crate) struct Events {
+    id: u64,
+    sender: Sender<Got>,
+    receiver: Receiver<Got>,
+    client: Client,
+}
+
+impl Events {
+    /// The next event or answer, waiting until `until` at the latest. `None` when time is up or the browser is
+    /// gone.
+    pub(crate) fn next(&self, until: Instant) -> Option<Got> {
+        if self.client.gone().is_some() {
+            return self
+                .receiver
+                .try_recv()
+                .ok()
+                .filter(|got| !matches!(got, Got::Gone));
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        match self.receiver.recv_timeout(left) {
+            Ok(Got::Gone) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => None,
+            Ok(got) => Some(got),
+        }
+    }
+
+    /// The next event, passing over answers, waiting until `until` at the latest.
+    pub(crate) fn next_event(&self, until: Instant) -> Option<Event> {
+        loop {
+            match self.next(until)? {
+                Got::Event(event) => return Some(event),
+                Got::Answer(..) | Got::Gone => {}
+            }
+        }
+    }
+}
+
+impl Drop for Events {
+    fn drop(&mut self) {
+        lock(&self.client.inner.listeners).retain(|(id, _)| *id != self.id);
+    }
+}
+
+impl Client {
+    /// A client whose requests go to the returned receiver, as bytes without their NUL, and whose every event goes
+    /// first to `hook`.
+    pub(crate) fn new(hook: Arc<Hook>) -> (Client, Receiver<Vec<u8>>) {
+        let (out, requests) = mpsc::channel();
+        let client = Client {
+            inner: Arc::new(Inner {
+                out: Mutex::new(Some(out)),
+                waiting: Mutex::default(),
+                next: AtomicU64::new(1),
+                hook: Mutex::new(Some(hook)),
+                listeners: Mutex::default(),
+                gone: Mutex::default(),
+            }),
+        };
+        (client, requests)
+    }
+
+    fn write<M: Method>(&self, id: u64, session: Option<&str>, params: &M) -> Result<(), String> {
+        let bytes = serde_json::to_vec(&Envelope {
+            id,
+            method: M::NAME,
+            params,
+            session_id: session,
+        })
+        .map_err(|e| format!("{} could not be written: {e}", M::NAME))?;
+        let out = lock(&self.inner.out);
+        match out.as_ref().map(|out| out.send(bytes)) {
+            Some(Ok(())) => Ok(()),
+            _ => Err(self
+                .gone()
+                .unwrap_or_else(|| "the browser is gone".to_owned())),
+        }
+    }
+
+    /// Sends a request, to a session or to the browser, and waits for its answer.
+    pub(crate) fn send<M: Method>(
+        &self,
+        session: Option<&str>,
+        params: &M,
+    ) -> Result<M::Response, String> {
+        self.send_within(session, params, ANSWER)
+    }
+
+    /// [`Client::send`], waiting at most `wait` for the answer.
+    pub(crate) fn send_within<M: Method>(
+        &self,
+        session: Option<&str>,
+        params: &M,
+        wait: Duration,
+    ) -> Result<M::Response, String> {
+        let (tell, answer) = mpsc::channel();
+        let id = self.ask(session, params, tell)?;
+        match answer.recv_timeout(wait) {
+            Ok(Got::Answer(_, answer)) => decode::<M>(answer),
+            Ok(_) | Err(RecvTimeoutError::Disconnected) => Err(self
+                .gone()
+                .unwrap_or_else(|| "the browser is gone".to_owned())),
+            Err(RecvTimeoutError::Timeout) => {
+                lock(&self.inner.waiting).remove(&id);
+                Err(format!("the browser did not answer {} in time", M::NAME))
+            }
+        }
+    }
+
+    /// Sends a request whose answer comes to `events`, among the events, and gives its id.
+    pub(crate) fn send_into<M: Method>(
+        &self,
+        session: Option<&str>,
+        params: &M,
+        events: &Events,
+    ) -> Result<u64, String> {
+        self.ask(session, params, events.sender.clone())
+    }
+
+    /// Sends a request whose answer goes to `tell`.
+    fn ask<M: Method>(
+        &self,
+        session: Option<&str>,
+        params: &M,
+        tell: Sender<Got>,
+    ) -> Result<u64, String> {
+        let id = self.inner.next.fetch_add(1, Ordering::Relaxed);
+        lock(&self.inner.waiting).insert(id, tell);
+        if let Some(why) = self.gone() {
+            lock(&self.inner.waiting).remove(&id);
+            return Err(why);
+        }
+        if let Err(why) = self.write(id, session, params) {
+            lock(&self.inner.waiting).remove(&id);
+            return Err(why);
+        }
+        Ok(id)
+    }
+
+    /// Sends a request and does not wait for its answer, which is dropped when it comes.
+    pub(crate) fn post<M: Method>(&self, session: Option<&str>, params: &M) {
+        let id = self.inner.next.fetch_add(1, Ordering::Relaxed);
+        let _ = self.write(id, session, params);
+    }
+
+    /// Every event from now on.
+    pub(crate) fn subscribe(&self) -> Events {
+        let id = self.inner.next.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = mpsc::channel();
+        if self.gone().is_none() {
+            lock(&self.inner.listeners).push((id, sender.clone()));
+        }
+        Events {
+            id,
+            sender,
+            receiver,
+            client: self.clone(),
+        }
+    }
+
+    /// Why the browser can no longer be reached, if it cannot.
+    pub(crate) fn gone(&self) -> Option<String> {
+        lock(&self.inner.gone).clone()
+    }
+
+    /// Takes one message from the browser.
+    pub(crate) fn receive(&self, bytes: &[u8]) {
+        let Ok(incoming) = serde_json::from_slice::<Incoming>(bytes) else {
+            return;
+        };
+        if let Some(id) = incoming.id {
+            let Some(tell) = lock(&self.inner.waiting).remove(&id) else {
+                return;
+            };
+            let answer = match incoming.error {
+                Some(failure) => Err(match failure.data {
+                    Some(data) => format!("{} ({data})", failure.message),
+                    None => failure.message,
+                }),
+                None => Ok(incoming.result.unwrap_or(Value::Null)),
+            };
+            let _ = tell.send(Got::Answer(id, answer));
+        } else if let Some(method) = incoming.method {
+            let event = Event {
+                method,
+                session: incoming.session_id,
+                params: incoming.params.unwrap_or(Value::Null),
+            };
+            let hook = lock(&self.inner.hook).clone();
+            if let Some(hook) = hook {
+                hook(self, Some(&event));
+            }
+            lock(&self.inner.listeners)
+                .retain(|(_, listener)| listener.send(Got::Event(event.clone())).is_ok());
+        }
+    }
+
+    /// Fails every request still waiting, and every later one, with `why`; ends the writer, the hook and every
+    /// subscription.
+    pub(crate) fn close(&self, why: &str) {
+        {
+            let mut gone = lock(&self.inner.gone);
+            if gone.is_none() {
+                *gone = Some(why.to_owned());
+            }
+        }
+        lock(&self.inner.out).take();
+        let hook = lock(&self.inner.hook).take();
+        if let Some(hook) = hook {
+            hook(self, None);
+        }
+        for (_, listener) in lock(&self.inner.listeners).drain(..) {
+            let _ = listener.send(Got::Gone);
+        }
+        for (id, tell) in lock(&self.inner.waiting).drain() {
+            let _ = tell.send(Got::Answer(id, Err(why.to_owned())));
+        }
+    }
+}
+
+/// Splits a stream of bytes into NUL-ended messages. Each byte is looked at once, however the messages are cut
+/// into reads.
+#[derive(Default)]
+pub(crate) struct Framer {
+    buffer: Vec<u8>,
+}
+
+impl Framer {
+    /// Takes `bytes`, and gives each message they end to `each`. Errors when a message grows past the limit.
+    pub(crate) fn push(&mut self, bytes: &[u8], mut each: impl FnMut(&[u8])) -> Result<(), String> {
+        let mut start = 0;
+        let mut scan = self.buffer.len();
+        self.buffer.extend_from_slice(bytes);
+        while let Some(at) = self
+            .buffer
+            .get(scan..)
+            .and_then(|rest| rest.iter().position(|&b| b == 0))
+        {
+            let end = scan + at;
+            if let Some(message) = self.buffer.get(start..end) {
+                each(message);
+            }
+            start = end + 1;
+            scan = start;
+        }
+        self.buffer.drain(..start);
+        if self.buffer.len() > MAX_MESSAGE {
+            return Err("the browser sent a message too large to read".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// Carries CDP over a pipe: each request from `requests` is written to `to` with its NUL, and every message read
+/// from `from` goes to `client`. The reader closes the client when the pipe ends.
+pub(crate) fn over_pipe(
+    client: &Client,
+    requests: Receiver<Vec<u8>>,
+    mut to: impl Write + Send + 'static,
+    mut from: impl Read + Send + 'static,
+) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("cdp-writer".to_owned())
+        .spawn(move || {
+            for mut bytes in requests {
+                bytes.push(0);
+                if to.write_all(&bytes).and_then(|()| to.flush()).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| format!("no thread for the browser's pipe: {e}"))?;
+    let reading = client.clone();
+    std::thread::Builder::new()
+        .name("cdp-reader".to_owned())
+        .spawn(move || {
+            let mut framer = Framer::default();
+            let mut chunk = vec![0u8; CHUNK];
+            loop {
+                let read = match from.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => read,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                let bytes = chunk.get(..read).unwrap_or_default();
+                if let Err(why) = framer.push(bytes, |message| reading.receive(message)) {
+                    reading.close(&why);
+                    return;
+                }
+            }
+            reading.close("the browser closed its pipe");
+        })
+        .map_err(|e| format!("no thread for the browser's pipe: {e}"))?;
+    Ok(())
+}
+
+/// The typed answer to `M`, from its raw answer.
+pub(crate) fn decode<M: Method>(answer: Answer) -> Result<M::Response, String> {
+    let value = answer.map_err(|e| format!("{}: {e}", M::NAME))?;
+    serde_json::from_value(value)
+        .map_err(|e| format!("the answer to {} was not understood: {e}", M::NAME))
+}
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+
+    use super::*;
+    use crate::methods::{Empty, Enable, Navigate};
+
+    /// A client whose hook passes every event on, in order.
+    fn client() -> (Client, Receiver<Vec<u8>>, Receiver<Event>) {
+        let (tell, all) = mpsc::channel();
+        let hook = move |_: &Client, event: Option<&Event>| {
+            if let Some(event) = event {
+                let _ = tell.send(event.clone());
+            }
+        };
+        let (client, requests) = Client::new(Arc::new(hook));
+        (client, requests, all)
+    }
+
+    fn later(seconds: u64) -> Instant {
+        Instant::now() + Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn answers_find_their_requests_and_events_reach_every_listener() {
+        let (client, requests, all) = client();
+        let events = client.subscribe();
+        let asking = client.clone();
+        let asked = std::thread::spawn(move || {
+            asking.send(
+                Some("S1"),
+                &Navigate {
+                    url: "https://example.org/",
+                },
+            )
+        });
+        let request: Value = serde_json::from_slice(&requests.recv().unwrap()).unwrap();
+        assert_eq!(request["method"], "Page.navigate");
+        assert_eq!(request["sessionId"], "S1");
+        assert_eq!(request["params"]["url"], "https://example.org/");
+        let id = request["id"].as_u64().unwrap();
+        client.receive(
+            br#"{"method":"Page.loadEventFired","sessionId":"S1","params":{"timestamp":1}}"#,
+        );
+        client.receive(
+            format!(r#"{{"id":{id},"result":{{"frameId":"F","loaderId":"L"}}}}"#).as_bytes(),
+        );
+        let answer = asked.join().unwrap().unwrap();
+        assert_eq!(answer.loader_id.as_deref(), Some("L"));
+        assert_eq!(all.recv().unwrap().method, "Page.loadEventFired");
+        assert_eq!(
+            events.next_event(later(5)).unwrap().session.as_deref(),
+            Some("S1")
+        );
+        // An answer can come among the events.
+        let id = client.send_into(None, &Enable {}, &events).unwrap();
+        requests.recv().unwrap();
+        client.receive(format!(r#"{{"id":{id},"result":{{}}}}"#).as_bytes());
+        assert!(matches!(events.next(later(5)), Some(Got::Answer(got, Ok(_))) if got == id));
+    }
+
+    #[test]
+    fn an_error_answer_and_a_closed_browser_fail_their_requests() {
+        let (client, requests, _all) = client();
+        let asking = client.clone();
+        let asked = std::thread::spawn(move || asking.send(None, &Enable {}));
+        let request: Value = serde_json::from_slice(&requests.recv().unwrap()).unwrap();
+        let id = request["id"].as_u64().unwrap();
+        client.receive(
+            format!(r#"{{"id":{id},"error":{{"code":-32000,"message":"No"}}}}"#).as_bytes(),
+        );
+        assert_eq!(asked.join().unwrap().unwrap_err(), "Page.enable: No");
+
+        let asking = client.clone();
+        let asked = std::thread::spawn(move || asking.send(None, &Enable {}));
+        requests.recv().unwrap();
+        let events = client.subscribe();
+        client.close("the browser exited");
+        assert_eq!(
+            asked.join().unwrap().unwrap_err(),
+            "Page.enable: the browser exited"
+        );
+        let after: Result<Empty, String> = client.send(None, &Enable {});
+        assert_eq!(after.unwrap_err(), "the browser exited");
+        // A subscription ends at once, not at its deadline.
+        let started = Instant::now();
+        assert!(events.next(later(30)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn messages_are_split_on_nul_bytes_however_they_are_read() {
+        let mut framer = Framer::default();
+        let mut got = Vec::new();
+        framer
+            .push(b"{\"method\":\"A.b\"}\0{\"method\":\"C", |m| {
+                got.push(m.to_vec());
+            })
+            .unwrap();
+        framer.push(b".d\"}\0\0", |m| got.push(m.to_vec())).unwrap();
+        assert_eq!(
+            got,
+            [
+                b"{\"method\":\"A.b\"}".to_vec(),
+                b"{\"method\":\"C.d\"}".to_vec(),
+                Vec::new()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pipe_carries_requests_out_and_events_in() {
+        let (client, requests, all) = client();
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        over_pipe(&client, requests, ours.try_clone().unwrap(), ours).unwrap();
+        let mut their_write = theirs.try_clone().unwrap();
+        their_write
+            .write_all(b"{\"method\":\"A.b\",\"params\":{}}\0{\"method\":\"C.d\"")
+            .unwrap();
+        their_write.write_all(b",\"params\":{}}\0").unwrap();
+        assert_eq!(all.recv().unwrap().method, "A.b");
+        assert_eq!(all.recv().unwrap().method, "C.d");
+        client.post(None, &Enable {});
+        let mut line = Vec::new();
+        BufReader::new(theirs).read_until(0, &mut line).unwrap();
+        assert_eq!(line.last(), Some(&0));
+        assert!(String::from_utf8_lossy(&line).contains("\"Page.enable\""));
+        // The pipe ends: so does the client.
+        drop(their_write);
+        assert!(all.recv().is_err());
+        assert_eq!(
+            client.gone().as_deref(),
+            Some("the browser closed its pipe")
+        );
+    }
+
+    #[test]
+    fn a_large_message_and_many_small_ones_are_read_in_linear_time() {
+        let mut framer = Framer::default();
+        let started = Instant::now();
+        let big = format!("{{\"data\":\"{}\"}}\0", "x".repeat(24 * 1024 * 1024));
+        let small = "{\"method\":\"Small.one\"}\0".repeat(2000);
+        let mut count = 0;
+        for chunk in big
+            .as_bytes()
+            .chunks(4096)
+            .chain(small.as_bytes().chunks(4096))
+        {
+            framer.push(chunk, |_| count += 1).unwrap();
+        }
+        assert_eq!(count, 2001);
+        // Scanning the whole buffer on each read took minutes for this.
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+}

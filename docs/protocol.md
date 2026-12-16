@@ -103,8 +103,9 @@ at once without them. Other failures keep them.
   from the hand it sent the call to.
 - **Calls outlive connections.** A dropped connection stops nothing: the
   hand dials again. mensor's hands wait 100 ms, doubling to 5 s, jittered.
-- **Retention.** One message is at most 16 MiB. mensor's hands hold 16 MiB
-  less 64 KiB of results, images included, and drop the oldest past that,
+- **Retention.** One message is at most 17 MiB: four images at their 4 MiB
+  limit, and 1 MiB for the rest. mensor's hands hold 17 MiB less 64 KiB of
+  results, images included, and drop the oldest past that,
   which then settle as unknown. A result with images is held and sent
   again like any other, `media` and all.
 

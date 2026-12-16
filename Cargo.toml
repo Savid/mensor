@@ -1,5 +1,7 @@
 [workspace]
-members = ["crates/*"]
+members = ["crates/*", "harnesses/*"]
+# A plain `cargo build` or `cargo test` is mensor's; `--workspace` or `-p` reaches the harnesses.
+default-members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
@@ -21,6 +23,7 @@ mensor-object = { path = "crates/object" }
 mensor-protocol = { path = "crates/protocol" }
 mensor-store-postgres = { path = "crates/store-postgres" }
 mensor-store-sqlite = { path = "crates/store-sqlite" }
+harness-kit = { path = "harnesses/kit" }
 
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 # Tool images use the same base64 version as axum.
@@ -49,7 +52,8 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 rusqlite = { version = "0.42", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-native-certs = "0.8"
-serde = { version = "1", features = ["derive", "rc"] }
+rustix = { version = "1.1", default-features = false }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
@@ -83,3 +87,8 @@ opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# The harnesses' binaries, built for speed as they always were: `--profile harness`.
+[profile.harness]
+inherits = "release"
+opt-level = 3

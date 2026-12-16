@@ -607,7 +607,11 @@ impl From<Failure> for ModelError {
 /// The wait the API asks for in a `retry-after` header, at most two minutes.
 fn asked_wait(header: &str) -> Option<Duration> {
     let seconds: f64 = header.trim().parse().ok()?;
-    (seconds.is_finite() && seconds >= 0.0).then(|| Duration::from_secs_f64(seconds.min(120.0)))
+    Some(
+        Duration::try_from_secs_f64(seconds)
+            .ok()?
+            .min(Duration::from_mins(2)),
+    )
 }
 
 /// One second, doubling with each attempt up to thirty.
@@ -650,6 +654,7 @@ mod tests {
 
     use super::*;
 
+    // One conversation for every API, so it holds blocks of each on purpose.
     pub(crate) fn request() -> ModelRequest {
         ModelRequest {
             seen: 3,
@@ -668,6 +673,8 @@ mod tests {
                             json!({"type": "thinking", "thinking": "", "signature": "s"}),
                         ),
                         Content::Other(reasoning()),
+                        Content::Text("Looking.".into()),
+                        Content::Text(String::new()),
                         Content::ToolUse {
                             id: "tu_1".into(),
                             name: "bash".into(),
@@ -819,15 +826,21 @@ mod tests {
     fn a_busy_api_is_asked_again_after_the_wait_it_names() {
         let config = config();
         let request = request();
-        let mut exchange = Exchange::new(&config, &request);
-        let busy = Answer::Response {
+        let busy = |retry_after: Option<&str>| Answer::Response {
             status: 529,
-            retry_after: Some("7".into()),
+            retry_after: retry_after.map(Into::into),
             request_id: None,
             body: error("overloaded_error", "busy").to_string(),
         };
+        // A wait it cannot name, as a negative one, is the backoff's.
+        let wait = |header| match Exchange::new(&config, &request).answered(busy(header)) {
+            Next::Again { wait, .. } => wait,
+            Next::Done(done) => panic!("{done:?}"),
+        };
+        assert_eq!(wait(Some("-1")), wait(None));
+        let mut exchange = Exchange::new(&config, &request);
         assert_eq!(
-            exchange.answered(busy),
+            exchange.answered(busy(Some("7"))),
             Next::Again {
                 wait: Duration::from_secs(7),
                 why: ModelError::new("the model answered 529: overloaded_error: busy"),
@@ -903,8 +916,15 @@ mod tests {
         assert!(matches!(exchange.answered(unbound()), Next::Done(Err(_))));
 
         // The Responses API refuses an item it cannot read, such as another
-        // organization's reasoning: it is asked once more without them.
+        // organization's reasoning: it is asked once more without them. Any
+        // other refusal, or the same words with another status, is final.
         let config = Config::responses("sk-test", "gpt");
+        let verified = "The encrypted content for item rs_1 could not be verified.";
+        for (status, said) in [(400, "Invalid model."), (401, verified)] {
+            let refused = answer(status, &error("invalid_request_error", said));
+            let answered = Exchange::new(&config, &request).answered(refused);
+            assert!(matches!(answered, Next::Done(Err(_))), "{status}: {said}");
+        }
         let mut exchange = Exchange::new(&config, &request);
         assert_eq!(body_of(&exchange.post())["input"][1], reasoning());
         let refused = answer(
@@ -921,7 +941,7 @@ mod tests {
         ));
         let input = body_of(&exchange.post())["input"].clone();
         assert!(!input.as_array().unwrap().contains(&reasoning()));
-        assert_eq!(input[1]["call_id"], json!("tu_1"));
+        assert_eq!(input[2]["call_id"], json!("tu_1"));
         let replied = json!({"status": "completed", "output": []});
         assert!(matches!(
             exchange.answered(answer(200, &replied)),
@@ -1230,6 +1250,7 @@ mod tests {
             ]})),
             delta(json!({"reasoning_details": [
                 {"type": "reasoning.encrypted", "data": "abc", "index": 1},
+                {"type": "reasoning.encrypted", "data": "def", "index": 2},
             ]})),
             delta(json!({"content": "Loo"})),
             delta(json!({"content": "king."})),
@@ -1278,6 +1299,7 @@ mod tests {
                     value: json!({"type": "reasoning_details", "details": [
                         {"type": "reasoning.text", "text": "Let me see.", "signature": "sig", "index": 0},
                         {"type": "reasoning.encrypted", "data": "abc", "index": 1},
+                        {"type": "reasoning.encrypted", "data": "def", "index": 2},
                     ]})
                 },
                 Block::Text {
@@ -1414,6 +1436,14 @@ mod tests {
         let gap = events(&[done(0, &empty), done(2, &empty), ended]);
         let (_, gap) = read(&responses, &gap, 4096);
         assert_eq!(gap, Err(CUT_OFF.into()));
+        // So did one with fewer items ended than its response lists.
+        let listed = |output: Value| {
+            let ended = json!({"type": "response.completed",
+                               "response": {"status": "completed", "output": output}});
+            read(&responses, &events(&[done(0, &empty), ended]), 4096).1
+        };
+        assert_eq!(listed(json!([empty, empty])), Err(CUT_OFF.into()));
+        assert!(listed(json!([empty])).is_ok());
         for (event, said) in [
             (
                 json!({"type": "error", "error": {"type": "invalid_request_error",
@@ -1441,6 +1471,36 @@ mod tests {
         let mut exchange = Exchange::new(&config, &request);
         let lost = Answer::Unreachable(CUT_OFF.into());
         assert!(matches!(exchange.answered(lost), Next::Again { .. }));
+    }
+
+    #[test]
+    fn a_reply_has_begun_at_its_first_piece_not_at_the_events_that_open_its_stream() {
+        let began = |config: &Config, data: &[Value]| {
+            let request = request();
+            let mut reading = Exchange::new(config, &request).reading();
+            reading.read(events(data).as_bytes(), &mut |_, _| {});
+            reading.began()
+        };
+        let opened = json!({"type": "message_start", "message": {"content": []}});
+        let block = json!({"type": "content_block_start", "index": 0,
+                           "content_block": {"type": "text", "text": ""}});
+        assert!(!began(&config(), std::slice::from_ref(&opened)));
+        assert!(began(&config(), &[opened, block]));
+
+        let chat = Config::chat("sk-test", "gpt");
+        let delta = |delta: Value| json!({"choices": [{"index": 0, "delta": delta}]});
+        let role = delta(json!({"role": "assistant", "content": ""}));
+        assert!(!began(&chat, std::slice::from_ref(&role)));
+        let reasoned =
+            json!({"reasoning_details": [{"type": "reasoning.text", "text": "Hm", "index": 0}]});
+        assert!(began(&chat, &[role, delta(reasoned)]));
+
+        let responses = Config::responses("sk-test", "gpt");
+        let created = json!({"type": "response.created", "response": {"status": "in_progress"}});
+        let added = json!({"type": "response.output_item.added", "output_index": 0,
+                           "item": {"type": "message"}});
+        assert!(!began(&responses, std::slice::from_ref(&created)));
+        assert!(began(&responses, &[created, added]));
     }
 
     #[test]

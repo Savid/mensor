@@ -86,13 +86,8 @@ fn jpeg(bytes: &[u8]) -> Option<Header> {
                     be16(bytes, at + 3)?,
                 ));
             }
-            _ => {
-                let length = usize::try_from(be16(bytes, at)?).ok()?;
-                if length < 2 {
-                    return None;
-                }
-                at += length;
-            }
+            // A length under 2 lands on its own 0x00 or 0x01, which no marker starts with.
+            _ => at += usize::try_from(be16(bytes, at)?).ok()?,
         }
     }
 }
@@ -145,11 +140,13 @@ mod tests {
         bytes.extend_from_slice(&[0xFF, 0xFF, 0xD0, 0xFF, 0xC2, 0x00, 0x11, 0x08]);
         bytes.extend_from_slice(&[0x00, 0x64, 0x00, 0xC8, 0x03]);
         assert_eq!(header(&bytes), Some(header_of("image/jpeg", 200, 100)));
-        // A DHT is no frame; a scan before any frame, or a cut, is no JPEG.
-        assert_eq!(
-            header(&[0xFF, 0xD8, 0xFF, 0xC4, 0x00, 0x02, 0xFF, 0xDA]),
-            None
-        );
+        // A DHT is no frame.
+        let sof = [0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x64, 0x00, 0xC8, 0x03];
+        let dht = [&[0xFF, 0xD8, 0xFF, 0xC4, 0x00, 0x08][..], &[1; 6], &sof].concat();
+        assert_eq!(header(&dht), Some(header_of("image/jpeg", 200, 100)));
+        // A scan before any frame, or a cut, is no JPEG.
+        let scan = [&[0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02][..], &sof].concat();
+        assert_eq!(header(&scan), None);
         assert_eq!(header(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x01]), None);
         assert_eq!(header(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x40, 0, 0]), None);
         assert_eq!(header(&[0xFF, 0xD8, 0x00]), None);
@@ -177,6 +174,9 @@ mod tests {
         assert_eq!(header(&lossless), Some(header_of("image/webp", 800, 600)));
         let extended = riff(b"VP8X", &[0, 0, 0, 0, 0x1F, 0x03, 0, 0x57, 0x02, 0]);
         assert_eq!(header(&extended), Some(header_of("image/webp", 800, 600)));
+        let mut wave = lossy.clone();
+        wave[8..12].copy_from_slice(b"WAVE");
+        assert_eq!(header(&wave), None);
         assert_eq!(header(&riff(b"VP8 ", &[0; 10])), None);
         assert_eq!(header(&riff(b"ALPH", &[0; 10])), None);
     }
