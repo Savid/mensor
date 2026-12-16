@@ -176,7 +176,8 @@ The client exits 6 when it cannot print a reply, and 1 when it cannot reach a da
 
 ## Engineering
 
-- Rust 2024, the toolchain pinned in `rust-toolchain.toml`. `#![forbid(unsafe_code)]`, but for tty-harness's one reviewed exception. No `unwrap` or `expect`
+- Rust 2024, the toolchain pinned in `rust-toolchain.toml`, and the workspace's lints, pedantic clippy included.
+  `#![forbid(unsafe_code)]`, but for tty-harness's one reviewed exception. No `unwrap` or `expect`
   outside tests.
 - Dependencies: std, serde and serde_json, and in the kit `rustix` (`process` only), for `setsid`, `getpgid` and
   `kill` without `unsafe`. A harness that needs another crate lists it in its README with the reason

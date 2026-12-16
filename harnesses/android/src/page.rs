@@ -1,4 +1,4 @@
-//! Chrome's page: what its web content shows, read through Chrome's DevTools socket. Chrome builds a page's
+//! Chrome's page: what its web content shows, read through Chrome's `DevTools` socket. Chrome builds a page's
 //! accessibility tree only for an accessibility service, which the reader is not, so without this a look in Chrome
 //! lists its toolbar and nothing of the page.
 //!
@@ -19,7 +19,7 @@ use crate::window::Window;
 
 /// The package whose pages are read.
 pub const CHROME: &str = "com.android.chrome";
-/// Chrome's DevTools socket, in the abstract namespace.
+/// Chrome's `DevTools` socket, in the abstract namespace.
 const SOCKET: &str = "chrome_devtools_remote";
 /// Chrome's data directory, owned by Chrome's uid.
 const DATA: &str = "/data/data/com.android.chrome";
@@ -53,6 +53,7 @@ pub trait Stream: Read + Write {
 
 /// What connects to the socket.
 pub trait Dial {
+    /// A new connection to the socket.
     fn dial(&mut self) -> io::Result<Box<dyn Stream>>;
 }
 
@@ -128,9 +129,13 @@ pub(crate) fn allowed(message: &Value) -> bool {
     let param = |key: &str| params.and_then(|p| p.get(key));
     let request = || only(&["requestId"]) && param("requestId").is_some_and(Value::is_string);
     match message.get("method").and_then(Value::as_str) {
-        Some("Page.getFrameTree" | "Target.getTargetInfo" | "Target.getBrowserContexts") => {
-            message.get("params").is_none()
-        }
+        Some(
+            "Page.getFrameTree"
+            | "Target.getTargetInfo"
+            | "Target.getBrowserContexts"
+            | "Network.disable"
+            | "Runtime.runIfWaitingForDebugger",
+        ) => message.get("params").is_none(),
         Some("Page.createIsolatedWorld") => {
             only(&["frameId", "worldName"]) && param("worldName") == Some(&json!(WORLD))
         }
@@ -147,9 +152,6 @@ pub(crate) fn allowed(message: &Value) -> bool {
             ]) && params.is_some_and(|p| p.values().all(Value::is_u64))
         }
         Some("Network.getResponseBody" | "Network.getRequestPostData") => request(),
-        Some("Network.disable" | "Runtime.runIfWaitingForDebugger") => {
-            message.get("params").is_none()
-        }
         Some("Target.setAutoAttach") => message.get("params") == Some(&auto_attach()),
         _ => false,
     }
@@ -175,7 +177,7 @@ pub struct Page {
     items: Vec<Item>,
 }
 
-/// One open DevTools connection to a tab.
+/// One open `DevTools` connection to a tab.
 struct Session {
     target: String,
     ws: Box<dyn Stream>,
@@ -266,10 +268,11 @@ pub(crate) fn send(ws: &mut dyn Stream, message: &Value) -> Result<(), String> {
 fn frame(payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
     let mut out = vec![0x81];
     let len = payload.len();
-    if len < 126 {
-        out.push(0x80 | len as u8);
+    if let Ok(tiny @ 0..126) = u8::try_from(len) {
+        out.push(0x80 | tiny);
     } else if let Ok(short) = u16::try_from(len) {
-        out.push(0x80 | 126);
+        // 126: a 16-bit length follows.
+        out.push(0x80 | 0x7e);
         out.extend(short.to_be_bytes());
     } else {
         out.push(0x80 | 127);
@@ -407,6 +410,7 @@ pub struct Pages {
 }
 
 impl Pages {
+    /// Pages read through what `dial` connects to.
     pub fn new(dial: Box<dyn Dial>) -> Pages {
         Pages {
             dial,
@@ -575,6 +579,11 @@ fn place(page: &Page, web: Rect) -> Result<Vec<Node>, String> {
         if x2 - x1 < 1.0 || y2 - y1 < 1.0 {
             return None;
         }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "each is clamped to the view and at least 0, and `as` saturates"
+        )]
         let bounds = Rect::of(x1 as u32, y1 as u32, (x2 - x1) as u32, (y2 - y1) as u32);
         let (class, flags) = match item.kind.as_str() {
             "text" => ("android.widget.TextView", Flags::default()),
@@ -646,6 +655,7 @@ pub mod fake {
 
     use super::*;
 
+    /// What the fake Chrome holds and has been sent.
     #[derive(Default)]
     pub struct State {
         /// Each tab's id and address, first the one in front.
@@ -656,21 +666,25 @@ pub mod fake {
         pub sent: Vec<Value>,
         /// Connections made.
         pub dials: usize,
-        /// For `net`: each listed tab's target id and profile; the tabs (target, profile) Chrome opens once the
-        /// browser holds new tabs, each held until let go; each target's network events, told once it is watched;
-        /// bodies and post data, by request id.
+        /// For `net`: each listed tab's target id and profile.
         pub targets: std::collections::HashMap<String, (String, String)>,
+        /// The tabs (target, profile) Chrome opens once the browser holds new tabs, each held until let go.
         pub opened: Vec<(String, String)>,
+        /// Each target's network events, told once it is watched.
         pub events: std::collections::HashMap<String, Vec<Value>>,
-        /// Targets let go after being held; whether watching a tab's network fails.
+        /// Targets let go after being held.
         pub resumed: Vec<String>,
+        /// Whether watching a tab's network fails.
         pub refuse_watch: bool,
         /// Connections closed.
         pub closed: usize,
+        /// Response bodies, and whether each is base64, by request id.
         pub bodies: std::collections::HashMap<String, (String, bool)>,
+        /// Post data, by request id.
         pub posts: std::collections::HashMap<String, String>,
     }
 
+    /// The fake Chrome, shared with the test that reads its state.
     #[derive(Clone, Default)]
     pub struct Chrome(pub Rc<RefCell<State>>);
 
@@ -748,8 +762,8 @@ pub mod fake {
     /// A server's frame: not masked.
     fn server_frame(payload: &[u8]) -> Vec<u8> {
         let mut out = vec![0x81];
-        if payload.len() < 126 {
-            out.push(payload.len() as u8);
+        if let Ok(tiny @ 0..126) = u8::try_from(payload.len()) {
+            out.push(tiny);
         } else {
             out.push(127);
             out.extend((payload.len() as u64).to_be_bytes());
@@ -759,6 +773,10 @@ pub mod fake {
     }
 
     impl Write for Conn {
+        #[expect(
+            clippy::too_many_lines,
+            reason = "the fake Chrome's whole server: its HTTP requests, its frames, and an answer to each method"
+        )]
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             self.inbox.extend_from_slice(buf);
             let text = String::from_utf8_lossy(&self.inbox).into_owned();
@@ -913,7 +931,9 @@ pub mod fake {
 
     /// A page with these items, the viewport 480 by 840 CSS pixels.
     pub fn page(items: Value) -> Value {
-        json!({"v": "visible", "w": 480, "h": 840, "i": items})
+        let mut page = json!({"v": "visible", "w": 480, "h": 840});
+        page["i"] = items;
+        page
     }
 }
 
@@ -1107,14 +1127,6 @@ mod tests {
 
     #[test]
     fn long_and_fragmented_messages_are_read_whole() {
-        let big = "x".repeat(70_000);
-        let mut bytes = vec![0x01, 126];
-        bytes.extend(3u16.to_be_bytes());
-        bytes.extend(b"abc");
-        bytes.extend([0x89, 0]);
-        bytes.extend([0x80, 127]);
-        bytes.extend((big.len() as u64).to_be_bytes());
-        bytes.extend(big.as_bytes());
         struct Bytes(io::Cursor<Vec<u8>>);
         impl Read for Bytes {
             fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -1134,6 +1146,14 @@ mod tests {
                 Ok(())
             }
         }
+        let big = "x".repeat(70_000);
+        let mut bytes = vec![0x01, 126];
+        bytes.extend(3u16.to_be_bytes());
+        bytes.extend(b"abc");
+        bytes.extend([0x89, 0]);
+        bytes.extend([0x80, 127]);
+        bytes.extend((big.len() as u64).to_be_bytes());
+        bytes.extend(big.as_bytes());
         let message = read_message(&mut Bytes(io::Cursor::new(bytes))).unwrap();
         assert_eq!(message.len(), 70_003);
         assert!(message.starts_with(b"abcxx"));

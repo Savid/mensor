@@ -222,7 +222,7 @@ fn download(client: &Client, shared: &Shared, guid: &str, step: Step) {
     match step {
         Step::Go => {}
         Step::Note(note) => {
-            shared.change(|state| state.note(crate::field(&note, crate::MAX_FIELD)))
+            shared.change(|state| state.note(crate::field(&note, crate::MAX_FIELD)));
         }
         Step::Cancel(note) => {
             shared.change(|state| state.note(crate::field(&note, crate::MAX_FIELD)));

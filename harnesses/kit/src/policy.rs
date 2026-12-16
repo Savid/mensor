@@ -127,8 +127,8 @@ mod tests {
             .field(Field::int("least", "Least.", 1, 100))
     }
 
-    fn merged(policy: Value, request: Value) -> Result<Value, String> {
-        let policy = check(&policy_spec(), &policy)?;
+    fn merged(policy: &Value, request: Value) -> Result<Value, String> {
+        let policy = check(&policy_spec(), policy)?;
         let Value::Object(input) = request else {
             return Err("no".to_owned());
         };
@@ -140,19 +140,19 @@ mod tests {
     fn a_request_tightens_the_policy() {
         let policy = json!({"allow": ["a", "b"], "deny": ["x"], "most": 10, "least": 5});
         assert_eq!(
-            merged(policy.clone(), json!({})).unwrap(),
+            merged(&policy, json!({})).unwrap(),
             json!({"allow": ["a", "b"], "deny": ["x"], "most": 10, "least": 5})
         );
         assert_eq!(
             merged(
-                policy.clone(),
+                &policy,
                 json!({"allow": ["b"], "deny": ["y", "x"], "most": 3, "least": 9})
             )
             .unwrap(),
             json!({"allow": ["b"], "deny": ["x", "y"], "most": 3, "least": 9})
         );
         assert_eq!(
-            merged(json!({}), json!({"allow": ["c"]})).unwrap(),
+            merged(&json!({}), json!({"allow": ["c"]})).unwrap(),
             json!({"allow": ["c"]})
         );
     }
@@ -165,7 +165,7 @@ mod tests {
             json!({"most": 11}),
             json!({"least": 4}),
         ] {
-            let why = merged(policy.clone(), loose).unwrap_err();
+            let why = merged(&policy, loose).unwrap_err();
             assert!(why.contains("may only narrow the policy"), "{why}");
         }
     }

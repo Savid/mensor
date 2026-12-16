@@ -31,11 +31,13 @@ const KILL_WAIT: Duration = Duration::from_secs(3);
 /// What a daemon says about itself in `<dir>/daemon.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
+    /// The daemon's process ID.
     pub pid: u32,
     /// Clock ticks since boot when the process started, from `/proc/<pid>/stat`.
     pub start: u64,
     /// The binary the daemon runs.
     pub exe: PathBuf,
+    /// Random, kept in the daemon's memory, so it removes only its own record.
     pub nonce: String,
 }
 
@@ -176,6 +178,7 @@ pub fn start_time(pid: u32) -> Option<u64> {
 
 /// 128 random bits as hex, from the kernel, or from the time and pid where it has none to give.
 fn nonce() -> String {
+    use std::fmt::Write as _;
     let mut bytes = [0u8; 16];
     let random = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
     if random.is_err() {
@@ -185,7 +188,10 @@ fn nonce() -> String {
             .unwrap_or_default();
         bytes = (now ^ (u128::from(std::process::id()) << 64)).to_le_bytes();
     }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    bytes.iter().fold(String::with_capacity(32), |mut hex, b| {
+        let _ = write!(hex, "{b:02x}");
+        hex
+    })
 }
 
 /// How a stop ended.

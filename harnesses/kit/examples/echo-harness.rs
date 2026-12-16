@@ -93,7 +93,7 @@ impl Harness for Echo {
         match command {
             "look" => self.reply(Reason::Done, "", trace),
             "hang" => loop {
-                std::thread::sleep(std::time::Duration::from_secs(3600));
+                std::thread::sleep(std::time::Duration::from_hours(1));
             },
             "say" => {
                 let text = args.text("text").unwrap_or_default().to_owned();

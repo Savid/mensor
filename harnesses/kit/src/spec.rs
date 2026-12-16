@@ -8,24 +8,42 @@ use serde_json::{Map, Value, json};
 pub enum Kind {
     /// A string of `min` to `max` characters (Unicode scalar values, as JSON Schema's `minLength` and `maxLength`
     /// count them). With `line`, it holds no control characters other than tab.
-    Text { min: usize, max: usize, line: bool },
+    Text {
+        /// Fewest characters.
+        min: usize,
+        /// Most characters.
+        max: usize,
+        /// Whether it is one line.
+        line: bool,
+    },
     /// An integer from `min` to `max`.
-    Int { min: u64, max: u64 },
+    Int {
+        /// The least value.
+        min: u64,
+        /// The greatest value.
+        max: u64,
+    },
     /// True or false; on the command line, present or absent.
     Flag,
     /// One of these words.
     Choice(&'static [&'static str]),
     /// A list of `min` to `max` strings, each of `each.0` to `each.1` characters, none with a control character.
     Texts {
+        /// Fewest strings.
         min: usize,
+        /// Most strings.
         max: usize,
+        /// Fewest and most characters in each.
         each: (usize, usize),
     },
     /// A list of `min` to `max` closed objects, each holding only `fields`, its required ones always: a list of
     /// commands to run in turn, say, each checked again against its own command when it runs.
     Objects {
+        /// Fewest objects.
         min: usize,
+        /// Most objects.
         max: usize,
+        /// The fields each object may hold.
         fields: Vec<Field>,
     },
 }
@@ -45,6 +63,7 @@ pub enum Narrow {
 }
 
 impl Narrow {
+    /// The word `schema` reports for it.
     pub fn name(self) -> &'static str {
         match self {
             Narrow::Within => "within",
@@ -55,17 +74,23 @@ impl Narrow {
     }
 }
 
+/// One field of a request or the policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
+    /// The field's name, in JSON and as `--NAME` on the command line.
     pub name: &'static str,
+    /// What the field is for, for the schema.
     pub about: &'static str,
+    /// What values it takes.
     pub kind: Kind,
+    /// Whether a request must carry it.
     pub required: bool,
     /// On a policy field: how a request's field of the same name narrows it. Without one, no request may carry it.
     pub narrow: Option<Narrow>,
 }
 
 impl Field {
+    /// A text field of `min` to `max` characters, of any number of lines.
     pub fn text(name: &'static str, about: &'static str, min: usize, max: usize) -> Field {
         Field::new(
             name,
@@ -91,14 +116,17 @@ impl Field {
         )
     }
 
+    /// An integer field from `min` to `max`.
     pub fn int(name: &'static str, about: &'static str, min: u64, max: u64) -> Field {
         Field::new(name, about, Kind::Int { min, max })
     }
 
+    /// A flag field.
     pub fn flag(name: &'static str, about: &'static str) -> Field {
         Field::new(name, about, Kind::Flag)
     }
 
+    /// A field that takes one of `words`.
     pub fn choice(
         name: &'static str,
         about: &'static str,
@@ -107,6 +135,7 @@ impl Field {
         Field::new(name, about, Kind::Choice(words))
     }
 
+    /// A list of 1 to `max` strings of `each.0` to `each.1` characters.
     pub fn texts(
         name: &'static str,
         about: &'static str,
@@ -116,6 +145,7 @@ impl Field {
         Field::new(name, about, Kind::Texts { min: 1, max, each })
     }
 
+    /// A list of 1 to `max` objects holding `fields`.
     pub fn objects(
         name: &'static str,
         about: &'static str,
@@ -143,6 +173,7 @@ impl Field {
         }
     }
 
+    /// Makes the field required.
     #[must_use]
     pub fn required(mut self) -> Field {
         self.required = true;
@@ -247,13 +278,18 @@ impl Field {
 /// One command: its name, what it does, its fields, and which field, if any, takes the command line's operands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spec {
+    /// The command's name.
     pub name: &'static str,
+    /// What the command does, for the schema and usage.
     pub about: &'static str,
+    /// The fields a request may carry.
     pub fields: Vec<Field>,
+    /// The field that takes the command line's operands, if any.
     pub operand: Option<&'static str>,
 }
 
 impl Spec {
+    /// A command with no fields.
     pub fn new(name: &'static str, about: &'static str) -> Spec {
         Spec {
             name,
@@ -263,6 +299,7 @@ impl Spec {
         }
     }
 
+    /// The command with this field too.
     #[must_use]
     pub fn field(mut self, field: Field) -> Spec {
         self.fields.push(field);
@@ -276,6 +313,7 @@ impl Spec {
         self
     }
 
+    /// The field called `name`, if there is one.
     pub fn find(&self, name: &str) -> Option<&Field> {
         self.fields.iter().find(|f| f.name == name)
     }
@@ -352,14 +390,17 @@ impl Args {
         Value::Object(self.0.clone())
     }
 
+    /// A text field's value, if given.
     pub fn text(&self, name: &str) -> Option<&str> {
         self.0.get(name).and_then(Value::as_str)
     }
 
+    /// An integer field's value, if given.
     pub fn int(&self, name: &str) -> Option<u64> {
         self.0.get(name).and_then(Value::as_u64)
     }
 
+    /// Whether a flag is set; false when absent.
     pub fn flag(&self, name: &str) -> bool {
         self.0.get(name).and_then(Value::as_bool).unwrap_or(false)
     }
@@ -387,6 +428,7 @@ impl Args {
             .unwrap_or_default()
     }
 
+    /// Whether the field was given.
     pub fn has(&self, name: &str) -> bool {
         self.0.contains_key(name)
     }

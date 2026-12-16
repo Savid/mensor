@@ -286,6 +286,7 @@ pub fn shown(nodes: &[Node], all: bool, screen: (u32, u32)) -> Vec<Shown<'_>> {
         .collect()
 }
 
+/// Whether the element can be acted on: clicked, long-clicked, checked or edited.
 pub fn actionable(node: &Node) -> bool {
     node.flags.clickable || node.flags.long_clickable || node.flags.checkable || editable(node)
 }

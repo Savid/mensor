@@ -37,18 +37,24 @@ const LOG_TAIL: u64 = 2048;
 /// A parsed command line.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Args {
+    /// The session directory.
     pub dir: PathBuf,
+    /// Whether to print the reply as JSON rather than as text.
     pub json: bool,
     /// The startup policy, checked against the harness's policy spec.
     pub policy: Option<Value>,
+    /// What the command line asks for.
     pub what: What,
 }
 
+/// What a command line asks for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum What {
     /// A request for the daemon: a command's request object.
     Request(Value),
+    /// The schema of every command and the policy.
     Schema,
+    /// Run as the daemon.
     Serve,
 }
 
@@ -151,6 +157,7 @@ fn usage<H: Harness>(why: &str) -> i32 {
     Reason::Refused.code()
 }
 
+/// Does what `args` asks, and returns the exit status.
 pub fn run<H: Harness>(args: &Args) -> i32 {
     match &args.what {
         What::Schema => {
@@ -236,16 +243,18 @@ fn client<H: Harness>(args: &Args, request: &Value) -> i32 {
 
 /// The reply as a person reads it: the view, then `[reason: detail]` when there is a detail.
 pub fn human(reply: &Reply) -> String {
+    use std::fmt::Write as _;
     let mut text = reply.view.clone();
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
     if !reply.stopped.detail.is_empty() {
-        text.push_str(&format!(
-            "[{}: {}]\n",
+        let _ = writeln!(
+            text,
+            "[{}: {}]",
             reply.stopped.reason.name(),
             reply.stopped.detail
-        ));
+        );
     }
     text
 }
@@ -361,10 +370,7 @@ fn stop<H: Harness>(args: &Args, request: &Value) -> i32 {
         (session::Ended::None, _) => Reply::new(Reason::Done, "no daemon is running"),
         (session::Ended::Killed, _) => Reply::new(
             Reason::Done,
-            format!(
-                "killed: the daemon had not ended {} ms after it was asked",
-                timeout
-            ),
+            format!("killed: the daemon had not ended {timeout} ms after it was asked"),
         ),
         (session::Ended::Asked, Some(reply)) if reply.code == 0 => reply,
         (session::Ended::Asked, Some(reply)) => Reply::new(
@@ -585,7 +591,7 @@ mod tests {
         writer.join().unwrap();
         match read {
             Err(Exchange::Failed(why)) => assert!(why.contains("longer than"), "{why}"),
-            Err(_) => panic!("the reply was not read"),
+            Err(Exchange::Closed | Exchange::Late) => panic!("the reply was not read"),
             Ok(line) => panic!("a reply of {} bytes was taken", line.len()),
         }
     }

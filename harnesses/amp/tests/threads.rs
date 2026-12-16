@@ -32,7 +32,10 @@ impl Drop for Dir {
 }
 
 fn object(value: Value) -> Map<String, Value> {
-    value.as_object().unwrap().clone()
+    let Value::Object(map) = value else {
+        panic!("{value} is not an object")
+    };
+    map
 }
 
 fn open(dir: &Path, fake: &Fake, policy: Value) -> Amp {
@@ -316,7 +319,7 @@ fn a_wait_ends_when_the_first_thread_settles_with_its_answer_after_every_status(
         json!({"threads": [b, a], "timeout_ms": 1000}),
     );
     assert_eq!(reason(&reply), "bound", "{reply}");
-    assert!(started_at.elapsed() >= Duration::from_millis(1000));
+    assert!(started_at.elapsed() >= Duration::from_secs(1));
     let named = run(&mut amp, "thread_wait", json!({"threads": [b]}));
     assert_eq!(reason(&named), "refused", "{named}");
     let listed = run(&mut amp, "threads", json!({}));

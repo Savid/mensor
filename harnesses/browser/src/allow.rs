@@ -16,7 +16,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 /// local networks use (`.local`, `.lan`, `.internal`, `.home.arpa`,
 /// `.ts.net`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Allow {
+pub(crate) struct Allow {
     patterns: Vec<Pattern>,
     private: bool,
 }
@@ -40,7 +40,7 @@ pub(crate) enum Verdict {
 
 impl Allow {
     /// The hosts in `patterns`, with private hosts refused.
-    pub fn new(patterns: &[String]) -> Result<Self, String> {
+    pub(crate) fn new(patterns: &[String]) -> Result<Self, String> {
         let mut parsed = Vec::new();
         for pattern in patterns {
             let pattern = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -74,25 +74,25 @@ impl Allow {
 
     /// The same list, with private hosts allowed too when `private`.
     #[must_use]
-    pub fn private(mut self, private: bool) -> Self {
+    pub(crate) fn private(mut self, private: bool) -> Self {
         self.private = private;
         self
     }
 
     /// Whether any host is left out by name.
-    pub fn limits(&self) -> bool {
+    pub(crate) fn limits(&self) -> bool {
         !self.patterns.is_empty()
     }
 
     /// Whether the browser must hold its requests to check them: true unless
     /// it may load anything.
-    pub fn checks(&self) -> bool {
+    pub(crate) fn checks(&self) -> bool {
         self.limits() || !self.private
     }
 
     /// Whether the browser may load `url`.
     #[cfg(test)]
-    pub fn allows(&self, url: &str) -> bool {
+    pub(crate) fn allows(&self, url: &str) -> bool {
         self.verdict(url) == Verdict::Pass
     }
 

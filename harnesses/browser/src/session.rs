@@ -636,7 +636,7 @@ impl Session {
                 .client
                 .send(Some(&tab.session), &capture(clip, "jpeg", Some(quality)))?
                 .data;
-            media.media_type = "image/jpeg".to_owned();
+            "image/jpeg".clone_into(&mut media.media_type);
         }
         if media.data.len() > MEDIA_BYTES {
             return Err(Fail(
@@ -647,10 +647,11 @@ impl Session {
         }
         let mut out = Outcome::default();
         self.header(&mut out, &tab, trace)?;
-        out.view.push_str(&format!(
-            "screenshot of {what}, {}×{} px at {:.2} of CSS size\n",
+        let _ = writeln!(
+            out.view,
+            "screenshot of {what}, {}×{} px at {:.2} of CSS size",
             media.width, media.height, clip.scale
-        ));
+        );
         trace.push(
             "screenshot",
             &format!(
@@ -662,7 +663,7 @@ impl Session {
         Ok(out)
     }
 
-    pub(crate) fn tabs(&mut self, trace: &mut Trace) -> Result<Outcome, Fail> {
+    pub(crate) fn tabs(&mut self, trace: &mut Trace) -> Outcome {
         let tabs: Vec<Tab> = self.shared.state().tabs.clone();
         let mut out = Outcome::default();
         let mut listed = Vec::new();
@@ -705,7 +706,7 @@ impl Session {
             "tabs",
             &format!("{}", out.facts.tabs.as_ref().map_or(0, Vec::len)),
         );
-        Ok(out)
+        out
     }
 
     fn by_short(&self, id: &str) -> Result<Tab, Fail> {
@@ -761,7 +762,7 @@ impl Session {
                 (state.tab(&tab.target).is_none() || client.gone().is_some()).then_some(())
             });
         trace.push("closed", &tab.short);
-        let mut out = self.tabs(trace)?;
+        let mut out = self.tabs(trace);
         out.view.insert_str(0, &format!("closed {}\n", tab.short));
         Ok(out)
     }

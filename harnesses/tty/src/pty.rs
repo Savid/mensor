@@ -76,11 +76,13 @@ pub enum Got {
     Exited,
 }
 
+/// A program in a pseudo-terminal: the master side, the child, and its exit.
 pub struct Pty {
     master: File,
     child: Child,
     /// Readable once the program has exited (Linux 5.3 and later), so its end is waited for, not polled.
     pidfd: Option<OwnedFd>,
+    /// Whether the program has the terminal as its controlling terminal, as it does when started through `setsid -c`.
     pub ctty: bool,
     status: Option<i32>,
     /// Whether the program has been reaped. Until then its pid, which is its group's id, cannot be reused, so the
@@ -107,7 +109,7 @@ impl Pty {
         cwd: Option<&Path>,
         env: &[(&str, String)],
     ) -> Result<Pty, String> {
-        let (program, args) = argv.split_first().ok_or("no program to start")?;
+        let (program, rest) = argv.split_first().ok_or("no program to start")?;
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
             .map_err(|e| format!("cannot open a pseudo-terminal: {e}"))?;
         grantpt(&master).map_err(|e| format!("grantpt: {e}"))?;
@@ -127,7 +129,7 @@ impl Pty {
         let slave = OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(rustix::fs::OFlags::NOCTTY.bits() as i32)
+            .custom_flags(rustix::fs::OFlags::NOCTTY.bits().cast_signed())
             .open(&name)
             .map_err(|e| format!("cannot open {name}: {e}"))?;
         let stdio = || -> Result<Stdio, String> {
@@ -137,17 +139,14 @@ impl Pty {
                 .map_err(|e| format!("cannot share the terminal: {e}"))
         };
         let setsid = setsid();
-        let mut command = match &setsid {
-            Some(setsid) => {
-                let mut c = Command::new(setsid);
-                c.arg("-c").arg(program).args(args);
-                c
-            }
-            None => {
-                let mut c = Command::new(program);
-                c.args(args).process_group(0);
-                c
-            }
+        let mut command = if let Some(setsid) = &setsid {
+            let mut c = Command::new(setsid);
+            c.arg("-c").arg(program).args(rest);
+            c
+        } else {
+            let mut c = Command::new(program);
+            c.args(rest).process_group(0);
+            c
         };
         command
             .stdin(stdio()?)
@@ -179,6 +178,7 @@ impl Pty {
         })
     }
 
+    /// The program's process ID.
     pub fn pid(&self) -> u32 {
         self.child.id()
     }

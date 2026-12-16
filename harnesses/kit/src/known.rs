@@ -7,16 +7,33 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "source", rename_all = "lowercase")]
 pub enum Known<T> {
     /// Observed by the action that answers.
-    Seen { value: T, at: u64 },
+    Seen {
+        /// The fact.
+        value: T,
+        /// When it was observed.
+        at: u64,
+    },
     /// Observed by an earlier action, and not since.
-    Remembered { value: T, at: u64 },
+    Remembered {
+        /// The fact.
+        value: T,
+        /// When it was last observed.
+        at: u64,
+    },
     /// Said by the caller, not observed.
-    Told { value: T, at: u64 },
+    Told {
+        /// The fact.
+        value: T,
+        /// When the caller said it.
+        at: u64,
+    },
+    /// Not known.
     #[default]
     Unknown,
 }
 
 impl<T> Known<T> {
+    /// The value, unless it is unknown.
     pub fn value(&self) -> Option<&T> {
         match self {
             Known::Seen { value, .. }

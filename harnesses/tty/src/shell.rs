@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Shell {
+    /// GNU bash.
     Bash,
+    /// The Z shell.
     Zsh,
 }
 
@@ -62,15 +64,12 @@ fn percent_decoded(s: &str) -> String {
         let hex = s
             .get(i + 1..i + 3)
             .and_then(|h| u8::from_str_radix(h, 16).ok());
-        match (b, hex) {
-            (b'%', Some(byte)) => {
-                out.push(byte);
-                i += 3;
-            }
-            _ => {
-                out.push(b);
-                i += 1;
-            }
+        if let (b'%', Some(byte)) = (b, hex) {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
         }
     }
     String::from_utf8_lossy(&out).into_owned()
@@ -79,15 +78,18 @@ fn percent_decoded(s: &str) -> String {
 /// How to start an integrated shell: which it is, its arguments, and what to add to its environment.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Integrated {
+    /// Which shell it is.
     pub shell: Shell,
+    /// The command line that starts it integrated.
     pub argv: Vec<String>,
+    /// The variables to add to its environment.
     pub env: Vec<(&'static str, String)>,
 }
 
 /// The shell `argv` starts and the arguments that integrate it, or `None` when it is no interactive bash or zsh, or
 /// its arguments choose their own startup files or a script.
 pub fn integrate(argv: &[String], dir: &Path) -> Option<Integrated> {
-    let (program, args) = argv.split_first()?;
+    let (program, rest) = argv.split_first()?;
     let name = Path::new(program).file_name()?.to_str()?;
     let shell = match name {
         "bash" => Shell::Bash,
@@ -100,14 +102,14 @@ pub fn integrate(argv: &[String], dir: &Path) -> Option<Integrated> {
             "--rcfile" | "--init-file" | "--norc" | "--no-rcs" | "-f" | "-c" | "-s"
         ) || !a.starts_with('-')
     };
-    if args.iter().any(own) {
+    if rest.iter().any(own) {
         return None;
     }
     match shell {
         Shell::Bash => {
             let rc = dir.join("bashrc").to_string_lossy().into_owned();
             let mut argv = vec![program.clone(), "--rcfile".to_owned(), rc];
-            argv.extend(args.iter().cloned());
+            argv.extend(rest.iter().cloned());
             Some(Integrated {
                 shell,
                 argv,

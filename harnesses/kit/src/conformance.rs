@@ -15,11 +15,12 @@ use serde_json::{Map, Value, json};
 use crate::reply::{MEDIA_MAX, Reason, Reply, TRACE_EVENTS, TRACE_TEXT};
 
 /// Longest one run of the harness may take.
-const RUN_TIMEOUT: Duration = Duration::from_secs(60);
+const RUN_TIMEOUT: Duration = Duration::from_mins(1);
 
 /// What the check found: each check's name, with why it failed if it did.
 #[derive(Debug, Default)]
 pub struct Report {
+    /// Each check's name, and why it failed if it did.
     pub results: Vec<(String, Result<(), String>)>,
 }
 
@@ -28,10 +29,12 @@ impl Report {
         self.results.push((name.into(), result));
     }
 
+    /// Whether every check passed.
     pub fn passed(&self) -> bool {
         self.results.iter().all(|(_, r)| r.is_ok())
     }
 
+    /// Each failed check as `name: why`.
     pub fn failures(&self) -> Vec<String> {
         self.results
             .iter()
@@ -132,6 +135,7 @@ fn unbounded(name: &str, s: &Value) -> Option<String> {
 /// The smallest value a property's schema accepts.
 fn smallest(s: &Value) -> Value {
     let n = |k: &str| s.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let len = |k: &str| usize::try_from(n(k)).unwrap_or(usize::MAX);
     match s.get("type").and_then(Value::as_str) {
         Some("integer") => json!(n("minimum")),
         Some("string") => match s
@@ -140,11 +144,11 @@ fn smallest(s: &Value) -> Value {
             .and_then(|e| e.first())
         {
             Some(word) => word.clone(),
-            None => json!("a".repeat(n("minLength") as usize)),
+            None => json!("a".repeat(len("minLength"))),
         },
         Some("array") => json!(vec![
             smallest(s.get("items").unwrap_or(&Value::Null));
-            n("minItems").max(1) as usize
+            len("minItems").max(1)
         ]),
         Some("boolean") => json!(false),
         // Its required fields, each at its smallest.
@@ -170,14 +174,15 @@ fn smallest(s: &Value) -> Value {
 /// A value just past a property's bounds.
 fn past(s: &Value) -> Value {
     let n = |k: &str| s.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let len = |k: &str| usize::try_from(n(k)).unwrap_or(usize::MAX);
     match s.get("type").and_then(Value::as_str) {
         Some("integer") => json!(n("maximum").saturating_add(1)),
         Some("string") if s.get("enum").is_some() => json!("not-one-of-the-words"),
-        Some("string") => json!("a".repeat(n("maxLength") as usize + 1)),
+        Some("string") => json!("a".repeat(len("maxLength").saturating_add(1))),
         Some("array") => {
             json!(vec![
                 smallest(s.get("items").unwrap_or(&Value::Null));
-                n("maxItems") as usize + 1
+                len("maxItems").saturating_add(1)
             ])
         }
         _ => json!({"not": "a value"}),
@@ -255,8 +260,8 @@ fn loosening(rule: &str, field: &Value, base: &Value) -> Option<Value> {
             let len = items
                 .get("minLength")
                 .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .max(1) as usize;
+                .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX))
+                .max(1);
             Some(json!(["b".repeat(len)]))
         }
         ("atMost", Some(v)) => v
@@ -334,8 +339,8 @@ fn expect_refused(reply: Result<Value, String>) -> Result<(), String> {
 /// Checks the harness binary `bin`, with its sessions under a new directory in /tmp: not TMPDIR, which may be too long
 /// a path for a session's socket.
 pub fn check(bin: &Path) -> Report {
-    let mut report = Report::default();
     static RUNS: AtomicU64 = AtomicU64::new(0);
+    let mut report = Report::default();
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -349,6 +354,10 @@ pub fn check(bin: &Path) -> Report {
     report
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "a flat run of independent checks, one after another"
+)]
 fn check_in(bin: &Path, root: &Path, report: &mut Report) {
     let schema = match run(bin, &["schema"]).and_then(|ran| {
         if ran.code != 0 {
@@ -465,11 +474,7 @@ fn check_in(bin: &Path, root: &Path, report: &mut Report) {
         }
         Err(why) => return report.record(format!("{probe_name} runs"), Err(why)),
     }
-    let mode = |p: &Path| {
-        std::fs::metadata(p)
-            .map(|m| m.permissions().mode() & 0o777)
-            .unwrap_or(0)
-    };
+    let mode = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.permissions().mode() & 0o777);
     report.record(
         "the session directory is 0700, its socket and the daemon's record 0600",
         match (mode(&dir), mode(&socket), mode(&dir.join("daemon.json"))) {

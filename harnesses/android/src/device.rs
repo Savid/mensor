@@ -10,27 +10,38 @@ use crate::window::{self, Window};
 /// One thing done on the screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Act {
+    /// A tap at a point.
     Tap {
+        /// Pixels from the left.
         x: u32,
+        /// Pixels from the top.
         y: u32,
     },
     /// From one point to another over `ms` milliseconds.
     Swipe {
+        /// Where it starts, in pixels.
         from: (u32, u32),
+        /// Where it ends, in pixels.
         to: (u32, u32),
+        /// How long it takes.
         ms: u32,
     },
     /// Text typed into whatever has focus: printable ASCII, never `%s`.
     Text(String),
+    /// A key pressed.
     Key(Key),
     /// An app's launcher activity started; `fresh`, with its task cleared first.
     Launch {
+        /// The app's package name.
         package: String,
+        /// Whether its task is cleared first.
         fresh: bool,
     },
     /// An http or https address opened by the package's own activity for it.
     Open {
+        /// The package whose activity opens it.
         package: String,
+        /// The address.
         url: String,
     },
 }
@@ -38,20 +49,30 @@ pub enum Act {
 /// A key the screen can be sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
+    /// Back.
     Back,
+    /// Home.
     Home,
+    /// The recent apps.
     Recents,
+    /// Enter.
     Enter,
+    /// Delete the character before the cursor.
     Delete,
+    /// Tab.
     Tab,
+    /// The power button: turns the screen on or off.
     Power,
     /// Wakes the screen, and does nothing if it is on.
     Wake,
+    /// Volume up.
     VolumeUp,
+    /// Volume down.
     VolumeDown,
 }
 
 impl Key {
+    /// Each key's name, in the order of `ALL`.
     pub const NAMES: [&'static str; 10] = [
         "back",
         "home",
@@ -77,6 +98,7 @@ impl Key {
         Key::VolumeDown,
     ];
 
+    /// The key called `name`, if there is one.
     pub fn named(name: &str) -> Option<Key> {
         Key::NAMES
             .iter()
@@ -84,6 +106,7 @@ impl Key {
             .map(|at| Key::ALL[at])
     }
 
+    /// The key's name, as `NAMES` gives it.
     pub fn name(self) -> &'static str {
         Key::ALL
             .iter()
@@ -115,20 +138,21 @@ impl Key {
 
 /// The device, its tools run by `R`.
 pub struct Android<R> {
+    /// What runs the device's tools.
     pub run: R,
     /// The fast reader of the elements, when there is one; `uiautomator dump` otherwise, or when it fails.
     pub reader: Option<Box<dyn Reader>>,
     /// Reads in a row the reader failed; at [`READER_TRIES`] it is given up for the daemon's life.
     reader_failed: u32,
     /// When the fast reader was last given up: it is tried again [`READER_RETRY`] later, since what made it fail
-    /// (another UiAutomation connected for a while, say) may have passed.
+    /// (another `UiAutomation` connected for a while, say) may have passed.
     reader_given_up: Option<std::time::Instant>,
     /// Whether the screen had stopped changing at the last read of the elements: `None` when uiautomator read
     /// them, which reads only a screen that has stopped.
     pub settled: Option<bool>,
     /// The last act went through the fast reader (or was marked in it), so it can wait for the screen to answer.
     acted_fast: bool,
-    /// Chrome's pages, read through its DevTools socket, when they are read.
+    /// Chrome's pages, read through its `DevTools` socket, when they are read.
     pub pages: Option<crate::page::Pages>,
 }
 

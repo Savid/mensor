@@ -13,23 +13,31 @@ const FILE: &str = "ledger.json";
 /// The most threads kept; past it, the oldest settled ones go.
 const KEPT: usize = 200;
 
+/// What this session started, kept in its folder so a key never starts a second thread.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Ledger {
     /// When the ledger was begun, ms since the epoch: the session's clock starts here.
     #[serde(default)]
     pub began: u64,
+    /// The threads started, oldest first.
     pub threads: Vec<Entry>,
 }
 
+/// A thread this session started.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Entry {
     /// The caller's key the thread was started under.
     pub key: String,
+    /// Its id, `T-…`.
     pub thread: String,
+    /// Where a person opens it.
     pub url: String,
+    /// The project it works on.
     pub project: String,
+    /// The model it runs on, if the API said.
     #[serde(default)]
     pub model: Option<String>,
+    /// Its agent mode, if the API said.
     #[serde(default)]
     pub mode: Option<String>,
     /// When it was started; ms since the epoch.
@@ -102,10 +110,12 @@ impl Ledger {
         fs::rename(&tmp, Ledger::path(dir)).map_err(|e| format!("{FILE} cannot be written: {e}"))
     }
 
+    /// Where the thread started under `key` is.
     pub fn by_key(&self, key: &str) -> Option<usize> {
         self.threads.iter().position(|e| e.key == key)
     }
 
+    /// Where `thread` is.
     pub fn by_thread(&self, thread: &str) -> Option<usize> {
         self.threads.iter().position(|e| e.thread == thread)
     }

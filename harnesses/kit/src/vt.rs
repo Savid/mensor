@@ -91,6 +91,10 @@ enum Text {
 
 /// The emulator: a grid, a cursor and the parser state between `feed` calls.
 #[derive(Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a terminal mode or parser state that changes on its own"
+)]
 pub struct Vt {
     grid: Grid,
     cursor: Pos,
@@ -170,10 +174,12 @@ impl Vt {
         }
     }
 
+    /// The screen's cells.
     pub fn grid(&self) -> &Grid {
         &self.grid
     }
 
+    /// Where the cursor is.
     pub fn cursor(&self) -> Pos {
         self.cursor
     }
@@ -183,6 +189,7 @@ impl Vt {
         self.complete
     }
 
+    /// Marks every row untouched.
     pub fn clear_touched(&mut self) {
         self.touched.fill(0);
     }
@@ -346,9 +353,9 @@ impl Vt {
     }
 
     fn move_to(&mut self, y: usize, x: usize) {
-        let y = y.min(usize::from(self.last_row()));
-        let x = x.min(usize::from(self.last_col()));
-        self.cursor = Pos::new(y as u16, x as u16);
+        let y = u16::try_from(y).unwrap_or(u16::MAX).min(self.last_row());
+        let x = u16::try_from(x).unwrap_or(u16::MAX).min(self.last_col());
+        self.cursor = Pos::new(y, x);
     }
 
     fn put(&mut self, ch: char) {
@@ -423,7 +430,7 @@ impl Vt {
         let n = n.min(usize::from(bottom - top) + 1);
         if up && top == 0 {
             let mut row = String::new();
-            for y in 0..n as u16 {
+            for y in (0..=bottom).take(n) {
                 self.grid.row_text(y, &mut row);
                 if self.scrolled.len() == SCROLLED_MAX {
                     self.scrolled.pop_front();
@@ -492,7 +499,8 @@ impl Vt {
         if final_byte != b'm' {
             self.wrap = false;
         }
-        let (y, x) = (usize::from(self.cursor.y), usize::from(self.cursor.x));
+        let Pos { y: cy, x: cx } = self.cursor;
+        let (y, x) = (usize::from(cy), usize::from(cx));
         let rows = self.grid.rows();
         // A count or a 1-based coordinate, where 0 also means 1.
         let n = p.get(0).max(1) as usize;
@@ -509,12 +517,12 @@ impl Vt {
             // Erasing below from home clears the whole screen.
             (b'J', None) => match p.get(0) {
                 0 if (y, x) != (0, 0) => {
-                    self.blank(y as u16, x, usize::MAX);
-                    self.blank_rows(y as u16 + 1, rows);
+                    self.blank(cy, x, usize::MAX);
+                    self.blank_rows(cy + 1, rows);
                 }
                 1 => {
-                    self.blank_rows(0, y as u16);
-                    self.blank(y as u16, 0, x + 1);
+                    self.blank_rows(0, cy);
+                    self.blank(cy, 0, x + 1);
                 }
                 _ => {
                     self.blank_rows(0, rows);
@@ -522,36 +530,39 @@ impl Vt {
                 }
             },
             (b'K', None) => match p.get(0) {
-                0 => self.blank(y as u16, x, usize::MAX),
-                1 => self.blank(y as u16, 0, x + 1),
-                _ => self.blank(y as u16, 0, usize::MAX),
+                0 => self.blank(cy, x, usize::MAX),
+                1 => self.blank(cy, 0, x + 1),
+                _ => self.blank(cy, 0, usize::MAX),
             },
             (b'm', None) => self.sgr(p),
             (b'r', None) => {
                 let top = n - 1;
                 let bottom = match p.get(1) {
                     0 => usize::from(rows),
-                    b => b as usize,
+                    last => last as usize,
                 } - 1;
-                if top < bottom && bottom < usize::from(rows) {
-                    self.top = top as u16;
-                    self.bottom = bottom as u16;
+                if let (Ok(top), Ok(bottom)) = (u16::try_from(top), u16::try_from(bottom))
+                    && top < bottom
+                    && bottom < rows
+                {
+                    self.top = top;
+                    self.bottom = bottom;
                 }
                 self.cursor = Pos::new(0, 0);
             }
             (b'L' | b'M', None) if (self.top..=self.bottom).contains(&self.cursor.y) => {
-                self.scroll(y as u16, n, final_byte == b'M');
+                self.scroll(cy, n, final_byte == b'M');
                 self.cursor.x = 0;
             }
             (b'S' | b'T', None) => self.scroll(self.top, n, final_byte == b'S'),
             (b'P' | b'@', None) => {
-                self.touch(y as u16);
-                let row = self.grid.row_mut(y as u16);
+                self.touch(cy);
+                let row = self.grid.row_mut(cy);
                 if let Some(rest) = row.get_mut(x..) {
                     shift(rest, n, final_byte == b'P', Cell::BLANK);
                 }
             }
-            (b'X', None) => self.blank(y as u16, x, x.saturating_add(n)),
+            (b'X', None) => self.blank(cy, x, x.saturating_add(n)),
             // Entering or leaving the alternate screen shows a blank one.
             (b'h' | b'l', Some(b'?'))
                 if p.nums[..p.len]
@@ -649,7 +660,7 @@ mod tests {
         let mut vt = vt();
         let data = "\x1b[2J\x1b[1;1Hé\x1b[7mX\x1b[27m".as_bytes();
         for i in 0..data.len() {
-            vt.feed(&data[i..i + 1]);
+            vt.feed(&data[i..=i]);
         }
         assert!(line(&vt, 0).starts_with("éX"));
         assert!(cell(&vt, 0, 1).rev);

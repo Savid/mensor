@@ -7,13 +7,18 @@ pub const MAX_EDGE: u32 = 1568;
 /// A rectangle of pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
+    /// Pixels from the left.
     pub x: u32,
+    /// Pixels from the top.
     pub y: u32,
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
 }
 
 impl Rect {
+    /// The rectangle at `x`, `y` of `width` by `height`.
     pub fn of(x: u32, y: u32, width: u32, height: u32) -> Rect {
         Rect {
             x,
@@ -23,11 +28,13 @@ impl Rect {
         }
     }
 
+    /// Its centre.
     pub fn centre(self) -> (u32, u32) {
         (self.x + self.width / 2, self.y + self.height / 2)
     }
 
     /// The part of it inside a `width` by `height` screen.
+    #[must_use]
     pub fn within(self, width: u32, height: u32) -> Rect {
         let x = self.x.min(width.saturating_sub(1));
         let y = self.y.min(height.saturating_sub(1));
@@ -47,6 +54,7 @@ pub struct Units {
 }
 
 impl Units {
+    /// Units for a screen of `size` pixels, width then height.
     pub fn new(size: (u32, u32)) -> Units {
         Units { native: size }
     }
