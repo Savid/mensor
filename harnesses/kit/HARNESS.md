@@ -172,11 +172,12 @@ The client exits 6 when it cannot print a reply, and 1 when it cannot reach a da
 
 ## Engineering
 
-- Rust 2024, the toolchain pinned in `rust-toolchain.toml`. `#![forbid(unsafe_code)]`. No `unwrap` or `expect`
+- Rust 2024, the toolchain pinned in `rust-toolchain.toml`. `#![forbid(unsafe_code)]`, but for tty-harness's one reviewed exception. No `unwrap` or `expect`
   outside tests.
 - Dependencies: std, serde and serde_json, and in the kit `rustix` (`process` only), for `setsid`, `getpgid` and
   `kill` without `unsafe`. A harness that needs another crate lists it in its README with the reason
-  (`tty-harness`: `rustix`, for the pseudo-terminal without `unsafe`).
+  (`tty-harness`: `rustix`, for the pseudo-terminal, and `libc`, for its one `unsafe`: resetting the signals a
+  program inherits).
 - No async runtime. No polling and no idle wakeups: block in `accept`, and wait on file descriptors with a deadline.
   Time is measured on the monotonic clock.
 - Fixed buffers, reused across requests. No cache grows without bound.

@@ -4,6 +4,10 @@
 //! Making the terminal controlling needs `setsid()` and `TIOCSCTTY` in the child between fork and exec, which safe
 //! Rust cannot do. The `setsid -c` program does it (util-linux, and toybox on Android); without it the program runs in
 //! its own process group with no controlling terminal, which `ctty` reports.
+//!
+//! A signal ignored at exec stays ignored, and a shell cannot trap it back, so a harness started where ^C is ignored
+//! (under `nohup`, or as a background job of a script) would hand that on to every program it runs. The child sets
+//! the terminal's signals back to their defaults before exec: the crate's one `unsafe`, as no safe API does it.
 
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -27,6 +31,35 @@ const HANGUP_GRACE: Duration = Duration::from_millis(300);
 
 /// Longest the program is waited for once its terminal has closed.
 const EXIT_GRACE: Duration = Duration::from_millis(500);
+
+/// The signals a program in a terminal expects at their defaults: ^C, ^\, ^Z, background reads and writes, and a
+/// closed pipe.
+const TERMINAL_SIGNALS: [libc::c_int; 6] = [
+    libc::SIGINT,
+    libc::SIGQUIT,
+    libc::SIGTSTP,
+    libc::SIGTTIN,
+    libc::SIGTTOU,
+    libc::SIGPIPE,
+];
+
+/// Has the child set [`TERMINAL_SIGNALS`] to their defaults before it execs, whatever it inherited.
+#[expect(
+    unsafe_code,
+    reason = "a disposition is reset between fork and exec only through pre_exec, which is unsafe"
+)]
+fn default_signals(command: &mut Command) {
+    // SAFETY: after fork the closure only calls signal(2), which is async-signal-safe, with constant arguments: it
+    // allocates nothing and takes no lock.
+    unsafe {
+        command.pre_exec(|| {
+            for signal in TERMINAL_SIGNALS {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            Ok(())
+        });
+    }
+}
 
 /// What a read of the terminal found.
 #[derive(Debug, PartialEq, Eq)]
@@ -119,6 +152,7 @@ impl Pty {
         for (k, v) in env {
             command.env(k, v);
         }
+        default_signals(&mut command);
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }

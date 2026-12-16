@@ -2313,6 +2313,7 @@ name = "tty-harness"
 version = "0.1.0"
 dependencies = [
  "harness-kit",
+ "libc",
  "rustix",
  "serde",
  "serde_json",

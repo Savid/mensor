@@ -58,8 +58,10 @@ script, leave the shell as it is; `send` and `wait` still work.
 
 ## The pseudo-terminal
 
-The terminal comes from `rustix` (`openpt`, `grantpt`, `unlockpt`, `ptsname`), the one dependency past `std`, `serde`
-and `serde_json`, so the crate keeps `#![forbid(unsafe_code)]`. Making it the program's controlling terminal needs
+The terminal comes from `rustix` (`openpt`, `grantpt`, `unlockpt`, `ptsname`). The crate's one `unsafe`, through
+`libc`, resets SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU and SIGPIPE to their defaults between fork and exec: a signal
+ignored at exec stays ignored, so a harness started under `nohup` or as a script's background job would otherwise
+give every program a Ctrl-C that does nothing. Making it the program's controlling terminal needs
 `setsid()` and `TIOCSCTTY` between fork and exec, which safe Rust cannot do: the harness runs the program through
 `setsid -c` (util-linux; toybox on Android has it too). Without `setsid` the program runs in its own process group with
 no controlling terminal, and `facts.ctty` is false: Ctrl-C typed as `\x03` then reaches nothing.

@@ -4,7 +4,7 @@
 //! bash or zsh and waits for its exit status; `wait` waits for text, quiet or a change; `stop` ends the program's
 //! process group and the session. Guards stop an action at a prompt whose text contains one; the prompt is left open.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod pty;
 pub mod shell;
