@@ -34,9 +34,10 @@ const HANGUP_GRACE: Duration = Duration::from_millis(300);
 /// Longest the program is waited for once its terminal has closed.
 const EXIT_GRACE: Duration = Duration::from_millis(500);
 
-/// The signals a program in a terminal expects at their defaults: ^C, ^\, ^Z, background reads and writes, and a
-/// closed pipe.
-const TERMINAL_SIGNALS: [libc::c_int; 6] = [
+/// The signals a program in a terminal expects at their defaults: a hangup, ^C, ^\, ^Z, background reads and writes,
+/// and a closed pipe.
+const TERMINAL_SIGNALS: [libc::c_int; 7] = [
+    libc::SIGHUP,
     libc::SIGINT,
     libc::SIGQUIT,
     libc::SIGTSTP,
