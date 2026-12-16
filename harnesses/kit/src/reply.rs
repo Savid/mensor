@@ -170,9 +170,9 @@ pub const MEDIA_MAX: usize = 4;
 /// Most base64 bytes of each image.
 pub const MEDIA_BYTES: usize = 4 * 1024 * 1024;
 
-/// The longest reply line a client reads, newline included: every image at its bound, and 4 MiB for the view, the
-/// facts, the trace and the JSON around them.
-pub const REPLY_MAX: usize = MEDIA_MAX * MEDIA_BYTES + 4 * 1024 * 1024;
+/// The longest reply line a client reads, newline included: every image at its bound, and 1 MiB for the view, the
+/// facts, the trace and the JSON around them, as much as a caller passes on in one message.
+pub const REPLY_MAX: usize = MEDIA_MAX * MEDIA_BYTES + 1024 * 1024;
 
 /// One image of a reply's `media`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

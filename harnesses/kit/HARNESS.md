@@ -21,7 +21,7 @@ The harness names no caller, and depends on nothing that calls it.
 
 - **No policy of its own.** A harness never advises, ranks, vetoes or chooses. It holds no rules about what is good
   to do. Policy values, such as guards and deny lists, come from the caller's configuration when the daemon starts
-  (`--policy`), and a request can only tighten them. The harness enforces them mechanically. Decoding what the
+  (`--policy`). The harness enforces them mechanically. Decoding what the
   screen shows is mechanism, and belongs in the harness.
 - **No answers on the caller's behalf.** A prompt is reported with what answered it. A guarded prompt is left open
   and reported; it is never answered.
@@ -59,7 +59,7 @@ The harness names no caller, and depends on nothing that calls it.
 
 ## Policy
 
-Policy values come from the caller's configuration, once, when the daemon starts; requests can only tighten them.
+Policy values come from the caller's configuration, once, when the daemon starts.
 
 - A harness declares its policy's fields like a command's. `schema` prints them as a top-level `"policy"`: a closed
   JSON Schema object, every field bounded. A harness with no policy has no `"policy"`.
@@ -68,19 +68,6 @@ Policy values come from the caller's configuration, once, when the daemon starts
 - The client gives the same `--policy` on every call, and sends it in the request as `"policy"`. A daemon running
   with another refuses the request (64, `the daemon runs with another policy; stop it first`). Without `--policy`,
   a client takes whatever policy the daemon runs with. `stop` goes through with any policy.
-- A command may carry a field of a policy field's name only if the policy field says how a request narrows it, in
-  its schema's `"narrow"`:
-
-  | `narrow` | Type | The request's value |
-  | --- | --- | --- |
-  | `within` | list | Every item must be among the policy's; it replaces the policy's list. |
-  | `adds` | list | Its items are added to the policy's. |
-  | `atMost` | integer | May not exceed the policy's. |
-  | `atLeast` | integer | May not be below the policy's. |
-
-  The kit merges each such field before the harness sees the request, so the harness reads what applies: the
-  policy's value when the request has none. A request that would loosen the policy is refused (64) with nothing
-  done.
 
 ## Sessions
 
@@ -104,16 +91,14 @@ code. A session directory belongs to one caller, and stopping it ends whatever d
   P] serve`. The daemon calls `setsid`, so it leads its own session and process group with no controlling terminal,
   and everything it starts is in that group unless it moves itself out.
 - **Identity.** Once it holds `sock.lock`, the daemon writes `daemon.json`, mode 0600, created exclusively (a stale one
-  is removed first; holding the lock proves no daemon owns it): `{"pid", "start", "exe", "nonce"}`. `start` is the
-  process's start time in clock ticks since boot (`/proc/<pid>/stat` field 22), `exe` the binary it runs, `nonce`
-  128 random bits it keeps in memory. On exit it removes the record only if the nonce is still its own.
+  is removed first; holding the lock proves no daemon owns it): `{"pid", "start", "nonce"}`. `start` is the
+  process's start time in clock ticks since boot (`/proc/<pid>/stat` field 22), `nonce` 128 random bits it keeps in
+  memory. On exit it removes the record only if the nonce is still its own.
 - **Stop.** `stop [--timeout MS]`, 5000 by default, at most 600000, with any policy:
   1. Asks the daemon over the socket, and waits until no one holds `sock.lock` and the recorded process is gone.
-  2. Past the deadline, kills the daemon's process group (or the daemon alone, if it leads none) with `SIGKILL`, but
-     only when the record names a live process that is this session's daemon: the same pid **and** start time,
-     `/proc/<pid>/exe` the record's binary (or that path ` (deleted)`, after an upgrade), `serve` its last argument,
-     and this session's `sock.lock`, a plain file, among its open files. Anyone who can write the session directory
-     can write the record, so a record that fails any check is never acted on: `stop` says why and exits 1.
+  2. Past the deadline, kills the daemon's process group (or the daemon alone, if it leads none) with `SIGKILL`, when
+     the record's pid still runs with the record's start time, so a reused pid is never killed; otherwise `stop` says
+     why and exits 1.
   3. Under `lock`, removes `sock`, `sock.lock` and `daemon.json` once no daemon holds the lock. `lock` and `log`
      stay: removing a lock file others may be waiting on would let two clients start two daemons.
 
@@ -168,7 +153,7 @@ The client exits 6 when it cannot print a reply, and 1 when it cannot reach a da
   fit.
 - `media` holds at most 4 images, each `image/png`, `image/jpeg` or `image/webp` and at most 4 MiB of standard
   base64.
-- The reply line, newline included, is at most 20 MiB: the media at their bound and 4 MiB for the rest. The
+- The reply line, newline included, is at most 17 MiB: the media at their bound and 1 MiB for the rest. The
   client reads no further, and exits 1 with an error that says the reply was too long.
 - `facts` is an object. A fact whose source matters is a `Known`: `{"source": "seen", "value": …, "at": …}`,
   `remembered` and `told` likewise, or `{"source": "unknown"}`. `at` is the harness's own clock: a turn, or
@@ -196,8 +181,7 @@ The client exits 6 when it cannot print a reply, and 1 when it cannot reach a da
 - Fakes stand in for the environment where a real one is slow or unavailable; real ones run where they are cheap.
 - `harness-kit-conformance <binary>` checks any harness against this contract: the schema bounds every input and
   the policy, `sessions` is `independent` or `shared`, out-of-bounds requests are refused, the reply's shape and
-  codes, the session's permissions (the record's included), that `stop` exits 0, leaves no socket, lock or record
-  and is idempotent, that a request with another policy is refused, and that no request can loosen the policy.
+  codes, that `stop` exits 0, leaves no socket, lock or record and is idempotent, and that a request with another
+  policy is refused.
 - The kit's own tests wedge a daemon (the echo example's `hang`, offered only with `ECHO_HARNESS_HANG` set) and
-  check that `stop` kills it within its timeout, and that a forged record (another start time, or another live
-  process described exactly) is never acted on.
+  check that `stop` kills it within its timeout, and never kills a pid whose start time is not the record's.

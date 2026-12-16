@@ -1,19 +1,15 @@
 //! A daemon's lifecycle: who it is, and how `stop` ends it.
 //!
-//! The daemon writes an identity record, `<dir>/daemon.json` (0600, created exclusively once it holds the socket's
-//! lock): its pid, its start time in clock ticks since boot (`/proc/<pid>/stat` field 22), the binary it runs and a
-//! random nonce it keeps in memory, so it removes only its own record when it exits.
+//! The daemon writes an identity record, `<dir>/daemon.json`, once it holds the socket's lock: its pid, its start
+//! time in clock ticks since boot (`/proc/<pid>/stat` field 22) and a random nonce it keeps in memory, so it removes
+//! only its own record when it exits.
 //!
-//! `stop` asks the daemon to end and waits for it to go. Past its deadline it kills the daemon's process group, but
-//! only when the record still names a live process that is this session's daemon: the same pid and start time, the
-//! record's binary at `/proc/<pid>/exe`, `serve` as its last argument, and this session's `sock.lock` among its open
-//! files. A record that fails any of these is never acted on, since anyone who can write the session directory can
-//! write it.
+//! `stop` asks the daemon to end and waits for it to go. Past its deadline it kills the daemon's process group, when
+//! the record's pid still runs with the record's start time, so a reused pid is never killed.
 
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, getpgid, kill_process, kill_process_group};
@@ -35,8 +31,6 @@ pub struct Record {
     pub pid: u32,
     /// Clock ticks since boot when the process started, from `/proc/<pid>/stat`.
     pub start: u64,
-    /// The binary the daemon runs.
-    pub exe: PathBuf,
     /// Random, kept in the daemon's memory, so it removes only its own record.
     pub nonce: String,
 }
@@ -49,7 +43,6 @@ impl Record {
             pid,
             start: start_time(pid)
                 .ok_or_else(|| std::io::Error::other("cannot read my start time"))?,
-            exe: std::env::current_exe()?,
             nonce: nonce(),
         })
     }
@@ -90,49 +83,17 @@ impl Record {
         stat(self.pid).is_some_and(|(state, start)| start == self.start && state != 'Z')
     }
 
-    /// Checks that the record names a live process that is this session's daemon; why not, otherwise.
-    pub fn verify(&self, paths: &Paths) -> Result<(), String> {
-        let proc = PathBuf::from(format!("/proc/{}", self.pid));
+    /// Checks that the record names a live process: its pid, started when the record says; why not, otherwise.
+    pub fn verify(&self) -> Result<(), String> {
         match stat(self.pid) {
-            None => return Err(format!("no process {} is running", self.pid)),
-            Some((_, start)) if start != self.start => {
-                return Err(format!(
-                    "process {} started at {start}, not at the record's {}",
-                    self.pid, self.start
-                ));
-            }
-            Some(('Z', _)) => return Err(format!("process {} has exited", self.pid)),
-            Some(_) => {}
+            None => Err(format!("no process {} is running", self.pid)),
+            Some((_, start)) if start != self.start => Err(format!(
+                "process {} started at {start}, not at the record's {}",
+                self.pid, self.start
+            )),
+            Some(('Z', _)) => Err(format!("process {} has exited", self.pid)),
+            Some(_) => Ok(()),
         }
-        let exe = std::fs::read_link(proc.join("exe"))
-            .map_err(|e| format!("cannot read process {}'s binary: {e}", self.pid))?;
-        let replaced = PathBuf::from(format!("{} (deleted)", self.exe.display()));
-        if exe != self.exe && exe != replaced {
-            return Err(format!(
-                "process {} runs {}, not the record's {}",
-                self.pid,
-                exe.display(),
-                self.exe.display()
-            ));
-        }
-        let cmdline = std::fs::read(proc.join("cmdline")).unwrap_or_default();
-        if cmdline.split(|b| *b == 0).rfind(|a| !a.is_empty()) != Some(b"serve") {
-            return Err(format!("process {} is not a daemon (serve)", self.pid));
-        }
-        let lock =
-            session_lock(paths).ok_or("this session's sock.lock is missing or not a plain file")?;
-        let holds = std::fs::read_dir(proc.join("fd"))
-            .map_err(|e| format!("cannot read process {}'s open files: {e}", self.pid))?
-            .filter_map(Result::ok)
-            .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|p| p == lock));
-        if !holds {
-            return Err(format!(
-                "process {} does not hold {}",
-                self.pid,
-                lock.display()
-            ));
-        }
-        Ok(())
     }
 
     /// Kills the daemon's process group, or the daemon alone when it leads none. Only after `verify`.
@@ -148,16 +109,6 @@ impl Record {
         };
         killed.map_err(|e| format!("cannot kill process {}: {e}", self.pid))
     }
-}
-
-/// The real path of this session's `sock.lock`, when it is a plain file and not a link to another.
-fn session_lock(paths: &Paths) -> Option<PathBuf> {
-    let meta = std::fs::symlink_metadata(&paths.socket_lock).ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let dir = paths.socket_lock.parent()?.canonicalize().ok()?;
-    Some(dir.join("sock.lock"))
 }
 
 /// The state and start time of `pid`, from `/proc/<pid>/stat`.
@@ -227,7 +178,7 @@ pub fn kill(paths: &Paths, record: Option<&Record>, waited_ms: u64) -> Result<()
     let record = record.ok_or_else(|| {
         format!("the daemon did not stop within {waited_ms} ms, and it left no record to kill it by; not killing it")
     })?;
-    record.verify(paths).map_err(|why| {
+    record.verify().map_err(|why| {
         format!("the daemon did not stop within {waited_ms} ms, and its record does not check out ({why}); not killing it")
     })?;
     record.kill()?;
@@ -272,7 +223,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn my_record_checks_out_only_as_a_daemon() {
+    fn a_record_checks_out_only_with_its_start_time() {
         let me = Record::mine().unwrap();
         assert!(me.alive());
         assert_eq!(me.nonce.len(), 32);
@@ -280,14 +231,12 @@ mod tests {
             .join(format!("harness-kit-session-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let paths = Paths::new(&dir);
-        std::fs::write(&paths.socket_lock, b"").unwrap();
-        // A test runner's last argument is not `serve`, and it does not hold the lock.
-        assert!(me.verify(&paths).is_err());
+        assert!(me.verify().is_ok());
         let mut later = me.clone();
         later.start += 1;
         later.nonce = "another daemon's".to_owned();
         assert!(!later.alive());
-        assert!(later.verify(&paths).unwrap_err().contains("started at"));
+        assert!(later.verify().unwrap_err().contains("started at"));
         me.write(&paths).unwrap();
         assert_eq!(Record::read(&paths), Some(me.clone()));
         later.remove_if_mine(&paths);

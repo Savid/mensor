@@ -151,8 +151,8 @@ fn answer<H: Harness>(
     reply.close
 }
 
-/// Decodes one request line, checks its policy, if it has one, is the daemon's, checks it against its command's spec,
-/// and merges in the policy. `stop` goes through with any policy, so a caller with a new one can end the old daemon.
+/// Decodes one request line, checks its policy, if it has one, is the daemon's, and checks it against its command's
+/// spec. `stop` goes through with any policy, so a caller with a new one can end the old daemon.
 pub fn parse(line: &[u8], rules: &Rules) -> Result<(String, crate::Args), String> {
     let end = line.iter().position(|&b| b == b'\n').unwrap_or(line.len());
     if end >= REQUEST_MAX {
@@ -168,12 +168,6 @@ pub fn parse(line: &[u8], rules: &Rules) -> Result<(String, crate::Args), String
     if given.is_some_and(|given| given != rules.policy) {
         return Err(policy::MISMATCH.to_owned());
     }
-    let spec = rules
-        .specs
-        .iter()
-        .find(|s| s.name == name)
-        .ok_or_else(|| format!("no command {name:?}"))?;
-    let args = policy::narrow(&rules.policy_spec, &rules.policy_args, spec, args)?;
     Ok((name, args))
 }
 
@@ -323,8 +317,7 @@ mod tests {
     use crate::Field;
 
     fn rules(policy: Value) -> Rules {
-        let policy_spec = Spec::new("policy", "Policy.")
-            .field(Field::int("ms", "Longest.", 1, 10).narrows(crate::Narrow::AtMost));
+        let policy_spec = Spec::new("policy", "Policy.").field(Field::int("ms", "Longest.", 1, 10));
         Rules {
             specs: vec![
                 Spec::new("look", "Look."),
@@ -377,11 +370,6 @@ mod tests {
                 .1
                 .int("ms"),
             Some(5)
-        );
-        assert!(
-            parse(r#"{"cmd":"wait","ms":6}"#)
-                .unwrap_err()
-                .contains("at most 5")
         );
         assert_eq!(
             parse(r#"{"cmd":"look","policy":{"ms":6}}"#).unwrap_err(),

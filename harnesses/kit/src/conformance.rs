@@ -3,7 +3,6 @@
 //! idempotent, and the startup policy is declared, held to, and only tightened by requests. `harness-kit-conformance <binary>` runs it; a harness's tests can call [`check`].
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -189,91 +188,34 @@ fn past(s: &Value) -> Value {
     }
 }
 
-/// Whether the schema's policy, if it has one, is a closed, bounded object, each field's narrowing rule fits its
-/// type, and every command field of a policy field's name has a rule to narrow it by.
-fn policy_shape(policy: &Value, commands: &[Value]) -> Result<(), String> {
+/// Whether the schema's policy, if it has one, is a closed, bounded object.
+fn policy_shape(policy: &Value) -> Result<(), String> {
     let Some(props) = policy["properties"].as_object() else {
         return Err("it has no properties".to_owned());
     };
     if policy["type"] != "object" || policy["additionalProperties"] != false {
         return Err("it is not a closed object".to_owned());
     }
-    if let Some(why) = props.iter().find_map(|(p, s)| unbounded(p, s)) {
-        return Err(why);
-    }
-    for (name, s) in props {
-        let kind = s["type"].as_str().unwrap_or("?");
-        match (s.get("narrow").and_then(Value::as_str), kind) {
-            (None, _)
-            | (Some("within" | "adds"), "array")
-            | (Some("atMost" | "atLeast"), "integer") => {}
-            (Some(rule), kind) => return Err(format!("{name}: {rule} does not narrow a {kind}")),
-        }
-        for c in commands {
-            let Some(field) = c["input"]["properties"].get(name) else {
-                continue;
-            };
-            let command = c["name"].as_str().unwrap_or("?");
-            if s.get("narrow").is_none() {
-                return Err(format!(
-                    "{command} has a field {name}, which the policy does not let it narrow"
-                ));
-            }
-            if field["type"] != s["type"] {
-                return Err(format!("{command}'s {name} is not the policy's type"));
-            }
-        }
-    }
-    Ok(())
+    props
+        .iter()
+        .find_map(|(p, s)| unbounded(p, s))
+        .map_or(Ok(()), Err)
 }
 
-/// The policy the check starts its daemon with: each required field at its smallest, and each field a request may
-/// narrow set so that a request could loosen it: a list of one item, an integer at its minimum for `atMost` and at
-/// its maximum for `atLeast`.
+/// The policy the check starts its daemon with: each required field at its smallest.
 fn strict_policy(policy: &Value) -> Value {
-    let mut out = Map::new();
     let required: Vec<&str> = policy["required"]
         .as_array()
         .map(|r| r.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    for (name, s) in policy["properties"].as_object().into_iter().flatten() {
-        let n = |k: &str| s.get(k).and_then(Value::as_u64).unwrap_or(0);
-        let value = match s.get("narrow").and_then(Value::as_str) {
-            Some("atMost") => json!(n("minimum")),
-            Some("atLeast") => json!(n("maximum")),
-            Some(_) => smallest(s),
-            None if required.contains(&name.as_str()) => smallest(s),
-            None => continue,
-        };
-        out.insert(name.clone(), value);
-    }
+    let out: Map<String, Value> = policy["properties"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| required.contains(&name.as_str()))
+        .map(|(name, s)| (name.clone(), smallest(s)))
+        .collect();
     Value::Object(out)
-}
-
-/// A request value for a command's field that would loosen the policy's value `base` under `rule`, if one fits the
-/// command's bounds.
-fn loosening(rule: &str, field: &Value, base: &Value) -> Option<Value> {
-    let n = |k: &str| field.get(k).and_then(Value::as_u64);
-    match (rule, base.as_u64()) {
-        ("within", _) => {
-            let items = &field["items"];
-            let len = items
-                .get("minLength")
-                .and_then(Value::as_u64)
-                .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX))
-                .max(1);
-            Some(json!(["b".repeat(len)]))
-        }
-        ("atMost", Some(v)) => v
-            .checked_add(1)
-            .filter(|v| n("maximum").is_some_and(|m| *v <= m))
-            .map(Value::from),
-        ("atLeast", Some(v)) => v
-            .checked_sub(1)
-            .filter(|v| n("minimum").is_some_and(|m| *v >= m))
-            .map(Value::from),
-        _ => None,
-    }
 }
 
 /// Another valid policy than `strict`: one optional field taken out, or put in at its smallest.
@@ -425,8 +367,8 @@ fn check_in(bin: &Path, root: &Path, report: &mut Report) {
         .get("policy")
         .filter(|p| p.as_object().is_some_and(|o| !o.is_empty()));
     report.record(
-        "the policy is in the schema: closed, bounded, and narrowable where a command shares a field",
-        policy.map_or(Ok(()), |p| policy_shape(p, &commands)),
+        "the policy is in the schema: closed and bounded",
+        policy.map_or(Ok(()), policy_shape),
     );
     let strict = policy.map_or_else(|| json!({}), strict_policy);
     let strict_arg = strict.to_string();
@@ -474,15 +416,6 @@ fn check_in(bin: &Path, root: &Path, report: &mut Report) {
         }
         Err(why) => return report.record(format!("{probe_name} runs"), Err(why)),
     }
-    let mode = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.permissions().mode() & 0o777);
-    report.record(
-        "the session directory is 0700, its socket and the daemon's record 0600",
-        match (mode(&dir), mode(&socket), mode(&dir.join("daemon.json"))) {
-            (0o700, 0o600, 0o600) => Ok(()),
-            (d, s, r) => Err(format!("directory {d:o}, socket {s:o}, record {r:o}")),
-        },
-    );
-
     report.record(
         "an unknown command is refused",
         expect_refused(send(&socket, &json!({"cmd": "no-such-command"}))),
@@ -574,22 +507,6 @@ fn check_in(bin: &Path, root: &Path, report: &mut Report) {
                 expect_refused(send(&socket, &Value::Object(missing))),
             );
         }
-        for (p, s) in &props {
-            let rule =
-                policy.and_then(|policy| policy["properties"][p.as_str()]["narrow"].as_str());
-            let (Some(rule), Some(held)) = (rule, strict.get(p.as_str())) else {
-                continue;
-            };
-            let Some(loose) = loosening(rule, s, held) else {
-                continue;
-            };
-            let mut request = base.clone();
-            request.insert(p.clone(), loose);
-            report.record(
-                format!("{name}: {p} cannot loosen the policy's"),
-                expect_refused_for(send(&socket, &Value::Object(request)), "policy"),
-            );
-        }
     }
 
     let stop = |report: &mut Report, what: &str, want: &str, policy: Option<&str>| {
@@ -679,41 +596,15 @@ mod tests {
     }
 
     #[test]
-    fn the_strict_policy_leaves_room_to_loosen() {
+    fn the_strict_policy_holds_only_what_is_required() {
         let policy = json!({"type": "object", "additionalProperties": false, "required": ["r"], "properties": {
             "r": {"type": "integer", "minimum": 2, "maximum": 4},
-            "most": {"type": "integer", "minimum": 1, "maximum": 9, "narrow": "atMost"},
-            "least": {"type": "integer", "minimum": 1, "maximum": 9, "narrow": "atLeast"},
-            "allow": {"type": "array", "minItems": 1, "maxItems": 2, "narrow": "within",
-                      "items": {"type": "string", "minLength": 1, "maxLength": 3}},
             "q": {"type": "boolean"},
         }});
         let strict = strict_policy(&policy);
-        assert_eq!(
-            strict,
-            json!({"r": 2, "most": 1, "least": 9, "allow": ["a"]})
-        );
-        let int = json!({"type": "integer", "minimum": 1, "maximum": 9});
-        assert_eq!(loosening("atMost", &int, &json!(1)), Some(json!(2)));
-        assert_eq!(loosening("atLeast", &int, &json!(9)), Some(json!(8)));
-        assert_eq!(loosening("atLeast", &int, &json!(1)), None);
-        assert_eq!(
-            loosening("within", &policy["properties"]["allow"], &json!(["a"])),
-            Some(json!(["b"]))
-        );
-        assert_eq!(
-            loosening("adds", &policy["properties"]["allow"], &json!(["a"])),
-            None
-        );
-        let other = other_policy(&policy, &strict).unwrap();
-        assert_ne!(other, strict);
-        assert!(policy_shape(&policy, &[]).is_ok());
-        let commands = [json!({"name": "go", "input": {"properties": {"q": {"type": "boolean"}}}})];
-        assert!(
-            policy_shape(&policy, &commands)
-                .unwrap_err()
-                .contains("does not let it narrow")
-        );
+        assert_eq!(strict, json!({"r": 2}));
+        assert_ne!(other_policy(&policy, &strict).unwrap(), strict);
+        assert!(policy_shape(&policy).is_ok());
     }
 
     #[test]

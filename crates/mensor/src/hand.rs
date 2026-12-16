@@ -56,8 +56,8 @@ pub struct Does {
     #[arg(long = "harness", value_name = "NAME=PATH")]
     harnesses: Vec<String>,
     /// The policy a harness's session runs under, as `NAME=JSON` or
-    /// `NAME=@FILE`: a JSON object, such as an allow list. Its daemon is
-    /// started under it and keeps it, and a request can only narrow it.
+    /// `NAME=@FILE`: a JSON object, such as a deny list. Its daemon is
+    /// started under it and keeps it.
     #[arg(long = "harness-policy", value_name = "NAME=JSON|@FILE")]
     harness_policies: Vec<String>,
     /// Where a harness keeps its session, as `NAME=DIR`, relative to

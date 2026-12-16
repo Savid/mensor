@@ -10,7 +10,7 @@ A harness implements `Harness` (`commands`, optionally `policy_spec`, `open(dir,
 | Module | |
 | --- | --- |
 | `cli`, `daemon` | `<harness> [--dir D] [--json] [--policy JSON\|@FILE] COMMAND ...`, `request`, `schema`, `stop`, `serve`; a per-session daemon behind a 0600 socket |
-| `policy` | The startup policy: given when the daemon starts, kept, and only tightened by requests (`Narrow`) |
+| `policy` | The startup policy: given when the daemon starts and kept for its life |
 | `spec` | Each command's fields and bounds, described once: the request check and the JSON Schema both come from it |
 | `reply` | The envelope: `view`, `facts`, `stopped` (reason and detail), a bounded `trace`, and `media` |
 | `bounded` | The loop every action runs: act, observe, judge, stop on done, change, guard or bound |

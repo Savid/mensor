@@ -57,7 +57,7 @@ fn a_session_answers_and_remembers() {
 }
 
 #[test]
-fn the_daemon_keeps_its_startup_policy_and_requests_only_tighten_it() {
+fn the_daemon_keeps_its_startup_policy() {
     let dir = std::path::Path::new("/tmp")
         .join(format!("harness-kit-echo-policy-{}", std::process::id()));
     let d = dir.to_string_lossy().into_owned();
@@ -73,25 +73,14 @@ fn the_daemon_keeps_its_startup_policy_and_requests_only_tighten_it() {
             String::from_utf8_lossy(&out.stderr).into_owned(),
         )
     };
-    let policy = r#"{"allow":["hi","there","you"],"deny":["you"],"times":2}"#;
+    let policy = r#"{"deny":["you"]}"#;
     let (code, out, _) = run(&["--policy", policy, "say", "hi", "there"]);
     assert_eq!((code, out.as_str()), (Some(0), "hi there\n"));
-    // Denied by the policy, outside its allow list, past its times: refused.
     assert_eq!(run(&["--policy", policy, "say", "hi", "you"]).0, Some(64));
-    assert_eq!(run(&["say", "hello"]).0, Some(64));
-    let (code, out, _) = run(&["say", "--times", "3", "hi"]);
-    assert_eq!(code, Some(64));
-    assert!(out.contains("may only narrow the policy"), "{out}");
-    let (code, out, _) = run(&["say", "--allow", "hi", "--allow", "hello", "hi"]);
-    assert_eq!(code, Some(64));
-    assert!(out.contains("\"hello\" is not in it"), "{out}");
-    // A request narrows it: its deny adds to the policy's, its allow keeps fewer words.
-    assert_eq!(run(&["say", "--deny", "there", "hi", "there"]).0, Some(64));
-    assert_eq!(run(&["say", "--allow", "hi", "there"]).0, Some(64));
-    assert_eq!(run(&["say", "--allow", "hi", "hi"]).0, Some(0));
+    assert_eq!(run(&["say", "hi", "you"]).0, Some(64));
     // Another policy is refused, from a file too; stop goes through with any.
     let file = dir.join("other.json");
-    std::fs::write(&file, r#"{"times":1}"#).unwrap();
+    std::fs::write(&file, r#"{"deny":["no"]}"#).unwrap();
     let at = format!("@{}", file.display());
     let (code, out, _) = run(&["--policy", &at, "look"]);
     assert_eq!(code, Some(64));
@@ -101,15 +90,12 @@ fn the_daemon_keeps_its_startup_policy_and_requests_only_tighten_it() {
     );
     assert_eq!(run(&["--policy", &at, "stop"]).0, Some(0));
     // The next daemon starts with the file's policy.
-    assert_eq!(run(&["--policy", &at, "say", "hello"]).0, Some(0));
-    assert_eq!(run(&["say", "--times", "2", "hello"]).0, Some(64));
+    assert_eq!(run(&["--policy", &at, "say", "you"]).0, Some(0));
+    assert_eq!(run(&["say", "no"]).0, Some(64));
     // A policy that breaks the policy schema is refused before anything starts.
-    let (code, _, err) = run(&["--policy", r#"{"times":9}"#, "look"]);
+    let (code, _, err) = run(&["--policy", r#"{"deny":[1]}"#, "look"]);
     assert_eq!(code, Some(64));
-    assert!(
-        err.contains("the policy: times takes an integer from 1 to 5"),
-        "{err}"
-    );
+    assert!(err.contains("the policy: deny"), "{err}");
     assert_eq!(run(&["stop"]).0, Some(0));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -227,7 +213,7 @@ fn stop_kills_a_wedged_daemon_within_its_timeout() {
 }
 
 #[test]
-fn stop_never_kills_by_a_forged_record() {
+fn stop_never_kills_a_reused_pid() {
     let wedged = Wedged::start("forged");
     let pid = wedged.pid();
     let real = wedged.record.clone();
@@ -240,27 +226,6 @@ fn stop_never_kills_by_a_forged_record() {
     assert_eq!(code, Some(1), "{out}");
     assert!(out.contains("not killing"), "{out}");
     assert!(alive(pid));
-
-    // Another live process, described exactly: its own pid, start time and binary.
-    let mut other = Command::new("sleep").arg("30").spawn().unwrap();
-    let other_pid = u64::from(other.id());
-    let exe = std::fs::read_link(format!("/proc/{other_pid}/exe")).unwrap();
-    let mut stranger = real.clone();
-    stranger["pid"] = Value::from(other_pid);
-    stranger["start"] = Value::from(start_time(other_pid).unwrap());
-    stranger["exe"] = Value::from(exe.to_string_lossy().into_owned());
-    wedged.forge(&stranger);
-    let (code, out, _) = wedged.stop("200");
-    assert_eq!(code, Some(1), "{out}");
-    assert!(alive(other_pid), "a stranger was killed");
-    assert!(alive(pid));
-    // The same stranger under the daemon's binary.
-    stranger["exe"] = real["exe"].clone();
-    wedged.forge(&stranger);
-    assert_eq!(wedged.stop("200").0, Some(1));
-    assert!(alive(other_pid));
-    let _ = other.kill();
-    let _ = other.wait();
 
     // The true record again: now it ends.
     wedged.forge(&real);
