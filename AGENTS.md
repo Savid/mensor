@@ -107,8 +107,9 @@ While iterating, test the crate you touched: `cargo test -p mensor-mind`.
 
 ## Rust
 
-- No `unsafe`, except glibc's `malloc_trim` in `crates/mensor/src/host.rs`.
-  Add no other without asking.
+- No `unsafe`, except glibc's `malloc_trim` in `crates/mensor/src/host.rs`,
+  and tty-harness's reset of the signals a program inherits in
+  `harnesses/tty/src/pty.rs`. Add no other without asking.
 - Fix a lint rather than suppress it. A suppression is
   `#[expect(<lint>, reason = "why")]` on one item. The lints allowed
   everywhere are in the root `Cargo.toml`.

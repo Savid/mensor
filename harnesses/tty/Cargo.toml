@@ -19,8 +19,11 @@ path = "src/main.rs"
 harness-kit.workspace = true
 # The pseudo-terminal, poll, the window size and process-group signals, without `unsafe`.
 rustix = { workspace = true, features = ["std", "event", "fs", "process", "pty", "termios"] }
+# signal(2) between fork and exec, which rustix offers only as unstable runtime API.
+libc = "0.2.191"
 serde.workspace = true
 serde_json.workspace = true
 
 [lints.rust]
-unsafe_code = "forbid"
+# One `unsafe`, in src/pty.rs, resets the signals a program inherits.
+unsafe_code = "deny"

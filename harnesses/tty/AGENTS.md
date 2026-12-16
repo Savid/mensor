@@ -1,7 +1,7 @@
 # tty-harness
 
 Follow harness-kit's `HARNESS.md` and `AGENTS.md`: mechanism, not policy; stop when a decision might change; never
-answer a prompt; bound every input and every wait; no `unsafe`, no `unwrap` or `expect` outside tests; no polling.
+answer a prompt; bound every input and every wait; no `unsafe` but the one in `src/pty.rs` that resets the signals a program inherits, no `unwrap` or `expect` outside tests; no polling.
 
 | File | What |
 |---|---|
