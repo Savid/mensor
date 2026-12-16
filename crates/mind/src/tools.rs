@@ -195,7 +195,7 @@ impl MindTool {
                 }),
             ),
             Self::Cancel => (
-                "Stop a call you ran in the background, and free its hand.",
+                "Stop a call you ran in the background. Its hand is free from your next step on.",
                 json!({
                     "type": "object",
                     "properties": {"call": {"type": "integer", "description":

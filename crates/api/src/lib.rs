@@ -150,8 +150,7 @@ pub struct MindStatus {
     pub waiting: Vec<Name>,
     /// The children a `wait` of its turn waits for.
     pub watching: Vec<Name>,
-    /// Its calls running in the background, oldest first: read from its store,
-    /// only those since its last step.
+    /// Its calls running in the background, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background: Vec<Background>,
     /// How many returns are held past the mind's wake budget for the owner's

@@ -1095,6 +1095,7 @@ fn a_conversation_that_grew_too_long_is_summed_up_mid_turn() {
             children: Vec::new(),
             switched: None,
             background: Vec::new(),
+            woke: 0,
         })
     );
     // The mind has let go of what the summary replaced.
@@ -5294,6 +5295,7 @@ impl Play {
             Settings::default()
         };
         settings.tools.push(MindTool::Background);
+        settings.max_wakes = 2;
         let mut play = Self {
             host: Host::with(settings.clone()),
             hand: Hand::default(),
@@ -5591,7 +5593,7 @@ impl Play {
 
     fn cancel(&mut self, at: prop::sample::Index) -> Result<(), TestCaseError> {
         let mut running: Vec<CallId> = (self.host.mind.status_now().background.iter())
-            .map(|call| call.id)
+            .map(|call| call.call)
             .collect();
         running.push(1_000_000);
         let call = *at.get(&running);
@@ -5623,13 +5625,13 @@ impl Play {
         };
         for call in &running {
             let told = own.iter().any(|item| {
-                matches!(item, Item::Returned { call: of, quiet: Some(Quiet::LetGo), .. } if *of == call.id)
+                matches!(item, Item::Returned { call: of, quiet: Some(Quiet::LetGo), .. } if *of == call.call)
             });
             ensure!(
                 self,
                 told,
                 "a mind made from m is not told call {} stayed",
-                call.id
+                call.call
             );
         }
         let mut history = stored.clone();
@@ -5653,7 +5655,7 @@ impl Play {
             })
             .collect();
         let background: Vec<CallId> = (self.host.mind.status_now().background.iter())
-            .map(|call| call.id)
+            .map(|call| call.call)
             .collect();
         let stored = tool_uses(&self.host.stored);
         let outputs = self.host.mind.interrupt();
@@ -5874,17 +5876,9 @@ impl Play {
 
     /// What holds after any step. `Host::perform` has checked that a call
     /// is stored before it is sent, and that the mind holds what is stored.
-    fn check(&self, abandoned_before: usize) -> Result<(), TestCaseError> {
+    /// What holds of calls in the background, whatever happened.
+    fn check_background(&self) -> Result<(), TestCaseError> {
         let host = &self.host;
-        for item in &host.stored {
-            if let Item::Outcome { tool_use, .. } = item {
-                ensure!(
-                    self,
-                    outcomes(&host.stored, tool_use) == 1,
-                    "{tool_use} has two outcomes"
-                );
-            }
-        }
         for item in &host.stored {
             if let Item::Call {
                 tool_use,
@@ -5916,6 +5910,36 @@ impl Play {
                 );
             }
         }
+        // However many summaries came between, the owner's last prompt
+        // allows so many wakes.
+        let since = host
+            .stored
+            .iter()
+            .rposition(|item| matches!(item, Item::Prompt { from: None, .. }));
+        let woke = host.stored[since.unwrap_or(0)..]
+            .iter()
+            .filter(|item| matches!(item, Item::Returned { woke: true, .. }))
+            .count();
+        ensure!(
+            self,
+            woke <= self.settings.max_wakes,
+            "{woke} returns woke the mind since the owner last wrote"
+        );
+        Ok(())
+    }
+
+    fn check(&self, abandoned_before: usize) -> Result<(), TestCaseError> {
+        let host = &self.host;
+        for item in &host.stored {
+            if let Item::Outcome { tool_use, .. } = item {
+                ensure!(
+                    self,
+                    outcomes(&host.stored, tool_use) == 1,
+                    "{tool_use} has two outcomes"
+                );
+            }
+        }
+        self.check_background()?;
         let seen: Vec<u64> = host.asked.iter().map(|request| request.seen).collect();
         ensure!(
             self,
@@ -6154,7 +6178,7 @@ fn a_hand_running_a_call_in_the_background_runs_nothing_else_until_it_returns() 
     host.reply(vec![bash("tu_2", "ls"), look]);
     assert!(host.sent().is_empty());
     let why = "a1 runs call 1 (bash) in the background, and nothing else until it ends. \
-               Use another hand, or cancel it.";
+               Use another hand, or cancel it and use this one from your next step on.";
     for tool_use in ["tu_2", "tu_3"] {
         assert_eq!(
             outcome(&host.stored, tool_use),
@@ -6339,41 +6363,6 @@ fn a_call_in_the_background_a_host_stopped_before_sending_holds_no_turn() {
         ..hello("boot-1")
     });
     assert_eq!(host.mind.state(), State::Thinking);
-}
-
-/// [`stopped_before_sending`]'s, from a history an older mind stored with the
-/// call before its tool use's outcome.
-fn stored_before_its_outcome() -> Host {
-    let host = stopped_before_sending();
-    let stored: Vec<Item> = (host.stored.into_iter())
-        .filter(|item| !matches!(item, Item::Outcome { tool_use, .. } if tool_use == "tu_1"))
-        .collect();
-    let mind = Mind::load(name("m"), 0, stored.clone(), backgrounding());
-    let mut again = Host::around(mind, stored);
-    let outputs = again.mind.start();
-    again.perform(outputs);
-    again
-}
-
-#[test]
-fn a_call_in_the_background_stored_before_its_outcome_is_sent_once() {
-    let mut host = stored_before_its_outcome();
-    host.attach(&hello("boot-1"));
-    assert_eq!(host.sent(), vec![call(1, "sleep 60")]);
-}
-
-#[test]
-fn a_call_in_the_background_stored_before_its_outcome_returns_once() {
-    let mut host = stored_before_its_outcome();
-    host.attach(&hello("boot-1"));
-    host.result(1, json!("done"));
-    let done = (host.stored.iter()).filter(|item| match item {
-        Item::Returned { outcome, .. } | Item::Outcome { outcome, .. } => {
-            *outcome == Outcome::Output(json!("done"))
-        }
-        _ => false,
-    });
-    assert_eq!(done.count(), 1);
 }
 
 #[test]
@@ -6630,6 +6619,133 @@ fn the_owners_prompt_renews_the_wake_budget() {
 }
 
 #[test]
+fn a_summary_keeps_the_wake_budget() {
+    let mut host = Host::with(Settings {
+        compact_at: Some(2000),
+        max_wakes: 1,
+        ..backgrounding()
+    });
+    host.attach(&hello("boot-1"));
+    host.attach(&hand("b2", "boot-b"));
+    host.prompt("watch");
+    host.reply(vec![in_background("tu_1", "sleep 60")]);
+    host.reply(vec![text("Watching.")]);
+    host.result(1, json!("done"));
+    // The turn it woke for is summed up, the owner's prompt with it.
+    host.reply_costing(vec![on("tu_2", "b2", "ls")], costing(1900, 200));
+    host.result_from("b2", 2, Reply::Output(json!("a b")));
+    assert!(host.asked.last().unwrap().text_only);
+    host.reply(vec![text("Summed up.")]);
+    host.reply(vec![in_background("tu_3", "sleep 30")]);
+    host.reply(vec![text("Watching again.")]);
+    let asked = host.asked();
+    host.result(3, json!("done"));
+    assert_eq!(host.asked(), asked);
+}
+
+#[test]
+fn a_return_that_joins_a_turn_spends_no_wake() {
+    let mut host = Host::with(Settings {
+        max_wakes: 1,
+        ..backgrounding()
+    });
+    host.attach(&hello("boot-1"));
+    host.attach(&hand("b2", "boot-b"));
+    host.prompt("watch both");
+    host.reply(vec![
+        in_background("tu_1", "sleep 1"),
+        own(
+            "tu_2",
+            "background",
+            json!({"tool": "bash", "hand": "b2", "input": {"command": "sleep 60"}}),
+        ),
+    ]);
+    host.result(1, json!("done"));
+    host.reply(vec![text("Watching.")]);
+    host.reply(vec![text("One is done.")]);
+    assert_eq!(host.mind.state(), State::Idle);
+    let asked = host.asked();
+    host.result_from("b2", 2, Reply::Output(json!("done")));
+    assert_eq!(host.asked(), asked + 1);
+}
+
+#[test]
+fn a_forks_child_starts_with_a_wake_budget_of_its_own() {
+    let settings = Settings {
+        tools: vec![MindTool::Fork, MindTool::Background],
+        max_wakes: 1,
+        ..Settings::default()
+    };
+    let mut host = Host::with(settings.clone());
+    host.attach(&cloning("a1", "boot-a"));
+    host.attach(&hand("b2", "boot-b"));
+    host.prompt("watch, then try another way");
+    let input = json!({"tool": "bash", "hand": "b2", "input": {"command": "sleep 60"}});
+    host.reply(vec![own("tu_1", "background", input)]);
+    host.reply(vec![text("Watching.")]);
+    // The parent spends its one wake, then forks.
+    host.result_from("b2", 1, Reply::Output(json!("done")));
+    let prompts = json!({"hand": "a1", "prompts": ["the other way"]});
+    host.reply(vec![own("tu_2", "fork", prompts)]);
+    let (id, _) = clone_call(&mut host, "a1");
+    host.result_from("a1", id, Reply::Output(json!({})));
+    let fork = host.forks[0].clone();
+    let mut stored = host.stored[..usize::try_from(fork.inherited).unwrap()].to_vec();
+    stored.extend(fork.items);
+    let mind = Mind::load(fork.name.clone(), 0, stored.clone(), settings);
+    let mut child = Host::around(mind, stored);
+    child.attach(&Hello {
+        mind: fork.name,
+        ..cloning("a1", "boot-clone")
+    });
+    child.reply(vec![in_background("tu_c", "sleep 5")]);
+    let id = (child.sent().iter())
+        .find_map(|message| match message {
+            FromMind::Call(call) => Some(call.id),
+            _ => None,
+        })
+        .unwrap();
+    child.reply(vec![text("Watching.")]);
+    let asked = child.asked();
+    child.result(id, json!("done"));
+    assert_eq!(child.asked(), asked + 1);
+}
+
+#[test]
+fn the_returns_between_two_steps_share_what_one_steps_results_may_hold() {
+    let mut host = Host::with(Settings {
+        max_results: 1000,
+        max_wakes: 0,
+        ..backgrounding()
+    });
+    host.attach(&hello("boot-1"));
+    host.attach(&hand("b2", "boot-b"));
+    host.prompt("watch both");
+    host.reply(vec![
+        in_background("tu_1", "a"),
+        own(
+            "tu_2",
+            "background",
+            json!({"tool": "bash", "hand": "b2", "input": {"command": "b"}}),
+        ),
+    ]);
+    host.reply(vec![text("Watching.")]);
+    // A terminal's control characters, six bytes each once quoted.
+    host.result(1, json!("\u{1}".repeat(5000)));
+    host.result_from("b2", 2, Reply::Output(json!("x".repeat(5000))));
+    host.prompt("well?");
+    // What each note quotes, after its first line, with a line saying how
+    // much it left out, and once that later returns are held: each given the
+    // whole budget, they would quote about 7000 bytes.
+    let quoted: usize = (notes(&host).iter())
+        .filter(|note| note.starts_with("(Not from the owner"))
+        .filter_map(|note| note.split_once('\n'))
+        .map(|(_, quoted)| quoted.len())
+        .sum();
+    assert!(quoted < 1500, "{quoted}");
+}
+
+#[test]
 fn cancel_stops_a_call_in_the_background() {
     let mut host = running_in_background();
     host.prompt("stop watching");
@@ -6697,6 +6813,29 @@ fn a_mind_made_from_another_is_told_its_calls_in_the_background_stay_with_it() {
         )),
         "{own:?}"
     );
+}
+
+#[test]
+fn a_mind_made_between_a_call_in_the_background_and_its_outcome_carries_on() {
+    let host = running_in_background();
+    let call = (host.stored.iter())
+        .position(|item| {
+            matches!(
+                item,
+                Item::Call {
+                    background: true,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let (_, mut made) = loaded_from(&host.stored, call + 1, "a1", 1, &backgrounding());
+    made.attach(&Hello {
+        mind: name("r2"),
+        ..hand("a1", "boot-restored")
+    });
+    made.prompt("carry on");
+    assert!(made.asked() > 0);
 }
 
 #[test]
@@ -6797,6 +6936,29 @@ fn a_summary_carries_the_calls_in_the_background() {
         host.last_message().content.last(),
         Some(&returned(1, "sleep 60", "done"))
     );
+}
+
+#[test]
+fn a_call_that_returns_while_a_summary_is_written_is_told_as_any_other() {
+    let mut host = Host::with(Settings {
+        compact_at: Some(2000),
+        ..backgrounding()
+    });
+    host.attach(&hello("boot-1"));
+    host.attach(&hand("b2", "boot-b"));
+    host.prompt("tell me when it is done");
+    host.reply(vec![in_background("tu_1", "sleep 60")]);
+    host.reply(vec![text("I will.")]);
+    host.prompt("list the files");
+    host.reply_costing(vec![on("tu_2", "b2", "ls")], costing(1900, 200));
+    host.result_from("b2", 2, Reply::Output(json!("a b")));
+    assert!(host.asked.last().unwrap().text_only);
+    host.result(1, json!("done"));
+    host.reply(vec![text("We wait for sleep 60, and listed the files.")]);
+    let Content::Text(told) = returned(1, "sleep 60", "done") else {
+        unreachable!()
+    };
+    assert!(notes(&host).contains(&told), "{:?}", notes(&host));
 }
 
 #[test]

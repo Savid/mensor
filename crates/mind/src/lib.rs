@@ -54,7 +54,7 @@ pub use model::{
     image_tokens, tidy_error,
 };
 pub use store::{
-    KNOWING, Latest, MadeFrom, MemoryStore, MindRecord, MindSettings, Origin, Store, StoreError,
-    Trim, prompt_under, tail_from,
+    KNOWING, Latest, MadeFrom, MemoryStore, MindRecord, MindSettings, Origin, RUNNING, Store,
+    StoreError, Trim, prompt_under, tail_from,
 };
 pub use tools::{CLONE, MAX_CHILDREN, MindTool, NoMindTool};

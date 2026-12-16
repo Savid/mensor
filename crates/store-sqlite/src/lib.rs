@@ -69,10 +69,10 @@ const SCHEMA: &str = "
 ";
 
 /// The items of one mind's rows, `?2` to `?3`, that say what it knows of
-/// its hands, its kin and itself.
+/// its hands, its kin and itself, and which calls run in the background.
 const KNOWN: &str = "SELECT at, item FROM items WHERE mind = ?1 AND at >= ?2 AND at < ?3 \
      AND kind IN ('summary', 'attached', 'cloned', 'released', 'forked', 'parted', \
-     'branched', 'ended') ORDER BY at";
+     'branched', 'ended', 'call', 'returned') ORDER BY at";
 
 /// A [`Store`] in one `SQLite` database.
 #[derive(Debug)]
@@ -682,7 +682,7 @@ fn unsigned(index: i64) -> Result<u64, StoreError> {
 
 #[cfg(test)]
 mod tests {
-    use mensor_mind::{KNOWING, Origin};
+    use mensor_mind::{KNOWING, Origin, RUNNING};
 
     use super::*;
 
@@ -797,7 +797,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(kinds(SCHEMA), KNOWING);
-        assert_eq!(kinds(KNOWN), KNOWING);
+        assert_eq!(kinds(KNOWN), [KNOWING.as_slice(), &RUNNING].concat());
     }
 
     #[test]

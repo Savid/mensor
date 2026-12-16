@@ -57,7 +57,8 @@ first prompt to a name starts its mind, and `GET` is 404 until then. There
 is no `/v1/attach`, `release`, `PUT`, `end` or `GET /v1/minds`: the one hand
 is inside, every mind has the worker's settings, and each object knows only
 itself. A mind is offered none of its own tools: its hand cannot clone, and
-it has no parent or children.
+it has no parent or children. Nor does it run calls in the background,
+which the worker does not wake for.
 
 | Capability | Tools | Backed by |
 | --- | --- | --- |

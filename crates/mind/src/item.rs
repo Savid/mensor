@@ -82,6 +82,11 @@ pub enum Item {
         /// Why it wakes nothing, when it does not.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quiet: Option<Quiet>,
+        /// Whether it woke the mind from rest: one that joins a turn, or that
+        /// a pause or a failure holds, wakes nothing, and spends none of
+        /// [`Settings::max_wakes`](crate::Settings::max_wakes).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        woke: bool,
     },
     /// How one of the model's tool uses ended.
     Outcome {
@@ -232,9 +237,13 @@ pub enum Item {
         /// changed it from the one it was made with.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         switched: Option<Switch>,
-        /// The calls running in the background, oldest first.
+        /// The calls running in the background where the mind starts from,
+        /// oldest first: those that returned after it are told as they ended.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         background: Vec<Background>,
+        /// How many returns had woken the mind since the owner last wrote.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        woke: usize,
     },
 }
 
@@ -256,7 +265,7 @@ pub enum Quiet {
 #[serde(rename_all = "camelCase")]
 pub struct Background {
     /// The call's id, as the hand knows it.
-    pub id: CallId,
+    pub call: CallId,
     /// The hand it runs on.
     pub hand: Name,
     /// The capability asked.
@@ -602,6 +611,7 @@ mod tests {
                     hand: Name::new("a1").unwrap(),
                     outcome: Outcome::Error("gone".into()),
                     quiet: Some(Quiet::LetGo),
+                    woke: false,
                 },
                 json!({"type": "returned", "call": 4, "hand": "a1", "outcome": {"error": "gone"},
                        "quiet": "let_go"}),
@@ -637,6 +647,10 @@ mod tests {
                                  "firstTokenMs": 800, "tookMs": 2100},
                        "model": "claude-sonnet-5-5", "under": "0123456789abcdef"}),
             ),
+            (
+                Item::Trimmed { before: 52 },
+                json!({"type": "trimmed", "before": 52}),
+            ),
         ];
         round_trip(cases);
     }
@@ -669,10 +683,11 @@ mod tests {
                     children: vec![Name::new("m.d3342iuj").unwrap()],
                     switched: None,
                     background: Vec::new(),
+                    woke: 2,
                 },
                 json!({"type": "summary", "text": "So far.", "usage": {"input": 10, "output": 2},
                        "from": 4, "hands": {"a1": {"boot": "9f3c"}}, "lastCall": 3, "forksLeft": 20,
-                       "parent": "m", "children": ["m.d3342iuj"]}),
+                       "parent": "m", "children": ["m.d3342iuj"], "woke": 2}),
             ),
             (
                 Item::Released {
@@ -716,6 +731,7 @@ mod tests {
                     children: Vec::new(),
                     switched: None,
                     background: Vec::new(),
+                    woke: 0,
                 },
                 json!({"type": "summary", "text": "So far.", "usage": {"input": 0, "output": 0},
                        "from": 0, "lastCall": 0}),
@@ -728,10 +744,6 @@ mod tests {
                     last_call: 17,
                 },
                 json!({"type": "branched", "from": "k", "at": 40, "left": 64, "lastCall": 17}),
-            ),
-            (
-                Item::Trimmed { before: 52 },
-                json!({"type": "trimmed", "before": 52}),
             ),
             (
                 Item::Switched(Switch {

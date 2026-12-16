@@ -151,6 +151,10 @@ pub const KNOWING: [&str; 8] = [
     "summary", "attached", "cloned", "released", "forked", "parted", "branched", "ended",
 ];
 
+/// The kinds of item beside [`KNOWING`] that [`Store::known`] gives: those
+/// that say which calls run in the background.
+pub const RUNNING: [&str; 2] = ["call", "returned"];
+
 /// What a store says of a mind it is not asked to load, which
 /// [`Mind::status`](crate::Mind::status) is told from.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -281,14 +285,15 @@ pub trait Store: Send + Sync {
         })
     }
 
-    /// The items that say what a mind knows of its hands and its kin, each
-    /// with its index: its last summary and every item of the
-    /// [kinds](KNOWING) from the index that summary names, or from 0.
+    /// The items that say what a mind knows of its hands and its kin, and
+    /// which calls it runs in the background, each with its index: its last
+    /// summary and every item of the kinds [`KNOWING`] and [`RUNNING`] from
+    /// the index that summary names, or from 0.
     fn known(&self, name: &Name) -> Result<Vec<(u64, Item)>, StoreError> {
         let (from, items) = self.tail(name)?;
         let known = (from..).zip(items);
         Ok(known
-            .filter(|(_, item)| KNOWING.contains(&item.kind()))
+            .filter(|(_, item)| KNOWING.contains(&item.kind()) || RUNNING.contains(&item.kind()))
             .collect())
     }
 

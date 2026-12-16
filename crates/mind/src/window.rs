@@ -334,6 +334,8 @@ struct Notes<'a> {
     calls: BTreeMap<CallId, (&'a str, &'a Value)>,
     /// Whether a held return was told since the owner last wrote.
     held: bool,
+    /// How many bytes of results the returns since the last step showed.
+    returned: usize,
     /// The most bytes of a result shown.
     max_results: usize,
     /// The index before which no result is shown whole.
@@ -356,7 +358,7 @@ impl<'a> Notes<'a> {
                 }
                 Item::Summary { background, .. } => calls.extend(
                     (background.iter())
-                        .map(|call| (call.id, (call.operation.as_str(), &call.input))),
+                        .map(|call| (call.call, (call.operation.as_str(), &call.input))),
                 ),
                 _ => {}
             }
@@ -365,6 +367,7 @@ impl<'a> Notes<'a> {
             told: BTreeMap::new(),
             calls,
             held: false,
+            returned: 0,
             max_results,
             left_out,
         }
@@ -392,6 +395,7 @@ impl<'a> Notes<'a> {
                 hand,
                 outcome,
                 quiet,
+                ..
             } => {
                 let first = *quiet == Some(Quiet::Held) && !std::mem::replace(&mut self.held, true);
                 let what = self.calls.get(call).copied();
@@ -399,7 +403,20 @@ impl<'a> Notes<'a> {
                     left_out: index < self.left_out,
                     images: false,
                 };
-                returned((*call, hand, what), outcome, self.max_results, shows, first)
+                let max = self.max_results.saturating_sub(self.returned);
+                let (note, body) = returned((*call, hand, what), outcome, max, shows, first);
+                self.returned += body;
+                note
+            }
+            // The returns between two steps share one budget.
+            Item::Step { .. } => {
+                self.returned = 0;
+                return None;
+            }
+            // A mind made from this one starts afresh.
+            Item::Parted { .. } | Item::Branched { .. } => {
+                self.held = false;
+                return None;
             }
             Item::Attached {
                 hand, capabilities, ..
@@ -420,25 +437,25 @@ impl<'a> Notes<'a> {
 }
 
 /// How call `id` on `hand`, which asked `what` in the background, ended, as the
-/// model is told it: a fixed note, then its result within `max` bytes, quoted
-/// as a JSON string so nothing in it reads as the mind's own. The first `held`
-/// one since the owner wrote says so.
+/// model is told it: a fixed note, then its result quoted as a JSON string so
+/// nothing in it reads as the mind's own, and within `max` bytes once quoted,
+/// which it says it took. The first `held` one since the owner wrote says so.
 fn returned(
     (id, hand, what): (CallId, &Name, Option<(&str, &Value)>),
     outcome: &Outcome,
     max: usize,
     shows: Shows,
     held: bool,
-) -> String {
+) -> (String, usize) {
     let what = match what {
         Some((operation, input)) => called(id, operation, input, hand),
         None => format!("call {id} on {hand}"),
     };
-    let (text, _, _) = told_of(outcome, max, shows);
+    let (text, _, _) = told_of(outcome, usize::MAX, shows);
     let body = match outcome {
         _ if shows.left_out && text == LEFT_OUT => text,
-        Outcome::Error(_) => quoted(&format!("It failed: {text}")),
-        _ => quoted(&text),
+        Outcome::Error(_) => fitted(quoted(&format!("It failed: {text}")), max),
+        _ => fitted(quoted(&text), max),
     };
     let mut note = format!(
         "(Not from the owner: {what}, which you ran in the background, ended. \
@@ -448,7 +465,7 @@ fn returned(
         note.push('\n');
         note.push_str(HELD);
     }
-    note
+    (note, body.len())
 }
 
 fn quoted(text: &str) -> String {
@@ -504,7 +521,7 @@ fn summed_up(summary: &Item) -> Vec<Content> {
     if !background.is_empty() {
         let running: Vec<String> = background
             .iter()
-            .map(|call| called(call.id, &call.operation, &call.input, &call.hand))
+            .map(|call| called(call.call, &call.operation, &call.input, &call.hand))
             .collect();
         told.push(Content::Text(format!(
             "(Calls in the background then: {}.)",

@@ -121,7 +121,10 @@ A hello settles each call the mind sent that hand with no outcome yet:
 | its id is above `lastId` | sends it again under the same id, or records it as not run if the turn was interrupted meanwhile |
 | otherwise: read, and gone | records it as unknown |
 
-The first row that matches decides. Then the mind acks every id in `held`.
+The first row that matches decides. A call the mind ran in the background
+is settled the same way. Then the mind acks every id in `held`, and
+cancels every id in `running` it no longer waits on, such as one it let
+go while the hand was away.
 The model is told an unknown call may have run, and to check before
 running it again. A call to a hand that is away waits, unsent, for its
 hello.

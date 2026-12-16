@@ -146,7 +146,7 @@ const KNOWN: &str = lineage_rows!(
     "items.at, items.item::text",
     "items.at >= $4 \
      AND items.kind IN ('summary', 'attached', 'cloned', 'released', 'forked', 'parted', \
-     'branched', 'ended') ORDER BY items.at"
+     'branched', 'ended', 'call', 'returned') ORDER BY items.at"
 );
 
 const SETTINGS: &str = "SELECT digest, settings::text FROM settings";
@@ -660,7 +660,7 @@ fn unsigned(index: i64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use mensor_mind::KNOWING;
+    use mensor_mind::{KNOWING, RUNNING};
 
     use super::*;
 
@@ -675,7 +675,7 @@ mod tests {
 
     #[test]
     fn the_kinds_read_as_known_are_those_a_mind_knows_by() {
-        assert_eq!(kinds(KNOWN), KNOWING);
+        assert_eq!(kinds(KNOWN), [KNOWING.as_slice(), &RUNNING].concat());
         assert_eq!(kinds(SCHEMA), KNOWING);
     }
 }

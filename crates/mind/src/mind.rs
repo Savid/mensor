@@ -161,8 +161,7 @@ pub struct Status {
     pub waiting: Vec<Name>,
     /// The children a `wait` of its turn waits for.
     pub watching: Vec<Name>,
-    /// Its calls running in the background, oldest first: read from its store,
-    /// only those since its last step.
+    /// Its calls running in the background, oldest first.
     pub background: Vec<Background>,
     /// How many returns are held past [`Settings::max_wakes`] for the owner's
     /// next prompt.
@@ -595,19 +594,26 @@ impl Mind {
     /// connected.
     pub fn status(name: Name, latest: Latest) -> Status {
         let Latest { known, from, items } = latest;
-        Self::whole(name, &known, from, items, Settings::default()).status_now()
+        // A call in the background made before the last step is known only
+        // from what came before the items.
+        let background = background(known.iter().map(|(_, item)| item).chain(&items));
+        Self::whole(name, &known, from, items, Settings::default()).status_with(background)
     }
 
     /// What the mind is doing.
     pub fn status_now(&self) -> Status {
+        self.status_with(self.background())
+    }
+
+    fn status_with(&self, background: Vec<Background>) -> Status {
         Status {
             state: self.state(),
             length: self.length(),
             waiting: self.waiting(),
             watching: self.watching(),
-            background: self.background(),
             held: self.held(),
-            report: self.report(),
+            report: self.report_with(background.len()),
+            background,
             switched: self.switched.clone(),
         }
     }
@@ -712,6 +718,12 @@ impl Mind {
 
     /// What the mind said when it came to rest, while it is at rest.
     pub fn report(&self) -> Option<Report> {
+        self.report_with(self.background().len())
+    }
+
+    /// What it said when it came to rest, running `background` calls in the
+    /// background.
+    fn report_with(&self, background: usize) -> Option<Report> {
         match self.state() {
             State::Ended => return Some(Report::Ended),
             State::Thinking | State::Working | State::Waiting => return None,
@@ -727,7 +739,7 @@ impl Mind {
                     })
                     .collect();
                 let said = said.join("\n\n");
-                Some(match self.background().len() {
+                Some(match background {
                     0 => Report::Said(said),
                     background => Report::Resting { said, background },
                 })
@@ -930,7 +942,7 @@ impl Mind {
             .into_iter()
             .filter(|call| call.hand == hand);
         let mut pending: Vec<(CallId, Awaited)> = background
-            .map(|call| (call.id, Awaited::Background))
+            .map(|call| (call.call, Awaited::Background))
             .collect();
         let calls = self.pending().into_iter().filter(|(_, of, _)| *of == hand);
         pending.extend(calls.map(|(id, _, tool_use)| (id, Awaited::Use(tool_use))));
@@ -1078,7 +1090,7 @@ impl Mind {
         let background = self
             .background()
             .iter()
-            .any(|call| call.id == result.id && call.hand == *hand);
+            .any(|call| call.call == result.id && call.hand == *hand);
         let waiting = || {
             self.pending()
                 .into_iter()
@@ -1179,7 +1191,8 @@ impl Mind {
                     parent: self.kin.parent.clone(),
                     children: self.kin.children.clone(),
                     switched: self.switched.clone(),
-                    background: self.background(),
+                    background: background(&self.items[..self.local(from)]),
+                    woke: self.woke(),
                 }
             }
         } else {
@@ -1313,7 +1326,7 @@ impl Mind {
         // acked.
         for call in &background {
             let why = Outcome::Unknown(STOPPED.into());
-            self.returned(call.id, &call.hand, why, Some(Quiet::LetGo), &mut outputs);
+            self.returned(call.call, &call.hand, why, Some(Quiet::LetGo), &mut outputs);
         }
         // A mind at rest had no turn to stop: the returns say what was.
         if !rests {
@@ -1322,7 +1335,7 @@ impl Mind {
             };
             self.append(item, &mut outputs);
         }
-        let background = background.into_iter().map(|call| (call.id, call.hand));
+        let background = background.into_iter().map(|call| (call.call, call.hand));
         let pending = self.pending().into_iter().map(|(id, hand, _)| (id, hand));
         for (id, hand) in pending.chain(background) {
             outputs.push(Output::Send {
@@ -1480,7 +1493,8 @@ impl Mind {
     ///
     /// The new mind keeps `hand`, which says hello as it again. A clone in
     /// flight at `at` is `from.mind`'s: its outcome is unknown, on any
-    /// hand. Every other hand stays with `from.mind`: each is let go, and a
+    /// hand, and so is that of a call in the background `at` holds without
+    /// it. Every other hand stays with `from.mind`: each is let go, and a
     /// call it had not answered is unknown. Then the mind leaves
     /// `from.mind`'s kin: it has no parent and no children, forks from
     /// `settings` as one that starts from nothing, and numbers its calls
@@ -1520,7 +1534,9 @@ impl Mind {
             });
         }
         let mut outputs = Vec::new();
-        let clones: Vec<(CallId, String)> = mind
+        // A clone in flight is the other mind's, and so is a call in the
+        // background made at `at`, whose outcome had not yet ended its use.
+        let unended: Vec<(CallId, String, bool)> = mind
             .round()
             .iter()
             .filter_map(|item| match item {
@@ -1528,17 +1544,24 @@ impl Mind {
                     id,
                     tool_use,
                     capability,
+                    background,
                     ..
-                } if capability == CLONE && mind.outcome_of(tool_use).is_none() => {
-                    Some((*id, tool_use.clone()))
+                } if (capability == CLONE || *background)
+                    && mind.outcome_of(tool_use).is_none() =>
+                {
+                    Some((*id, tool_use.clone(), *background))
                 }
                 _ => None,
             })
             .collect();
-        for (id, tool_use) in clones {
-            let why = format!(
-                "{of} was cloning a hand when this mind was made from it: the clone is {of}'s"
-            );
+        for (id, tool_use, background) in unended {
+            let why = if background {
+                format!("{of} was starting it in the background when this mind was made from it")
+            } else {
+                format!(
+                    "{of} was cloning a hand when this mind was made from it: the clone is {of}'s"
+                )
+            };
             let item = Item::Outcome {
                 tool_use,
                 call: Some(id),
@@ -1560,7 +1583,7 @@ impl Mind {
         for call in mind.background() {
             let outcome = Outcome::Unknown(why.clone());
             mind.returned(
-                call.id,
+                call.call,
                 &call.hand,
                 outcome,
                 Some(Quiet::LetGo),
@@ -1836,16 +1859,16 @@ impl Mind {
     /// unknown, waking nothing, then its hand is told.
     fn cancel(&mut self, tool_use: String, call: Background, outputs: &mut Vec<Output>) {
         let outcome = Outcome::Unknown(CANCELLED.into());
-        self.returned(call.id, &call.hand, outcome, Some(Quiet::LetGo), outputs);
+        self.returned(call.call, &call.hand, outcome, Some(Quiet::LetGo), outputs);
         let item = Item::Outcome {
             tool_use,
             call: None,
-            outcome: Outcome::Output(json!({ "cancelled": call.id })),
+            outcome: Outcome::Output(json!({ "cancelled": call.call })),
         };
         self.append(item, outputs);
         outputs.push(Output::Send {
             hand: call.hand,
-            message: FromMind::Cancel { id: call.id },
+            message: FromMind::Cancel { id: call.call },
         });
     }
 
@@ -1974,10 +1997,11 @@ impl Mind {
                 reason: why.clone(),
             }));
             items.extend(running.iter().map(|call| Item::Returned {
-                call: call.id,
+                call: call.call,
                 hand: call.hand.clone(),
                 outcome: Outcome::Unknown(why.clone()),
                 quiet: Some(Quiet::LetGo),
+                woke: false,
             }));
             items.push(Item::Parted {
                 parent: self.name.clone(),
@@ -2062,7 +2086,7 @@ impl Mind {
         for call in self.background() {
             if call.hand == *hand {
                 let why = Outcome::Unknown(why.into());
-                self.returned(call.id, hand, why, Some(Quiet::LetGo), outputs);
+                self.returned(call.call, hand, why, Some(Quiet::LetGo), outputs);
             }
         }
         let item = Item::Released {
@@ -3189,7 +3213,7 @@ impl Mind {
     }
 
     fn call(&self, id: CallId) -> Option<Call> {
-        let background = self.background().into_iter().find(|call| call.id == id);
+        let background = self.background().into_iter().find(|call| call.call == id);
         if let Some(call) = background {
             return Some(Call {
                 id,
@@ -3275,22 +3299,44 @@ impl Mind {
             },
             outcome => outcome,
         };
-        let since = self
-            .items
-            .iter()
-            .rposition(|item| matches!(item, Item::Prompt { from: None, .. }));
-        let woke = self.items[since.unwrap_or(0)..]
-            .iter()
-            .filter(|item| matches!(item, Item::Returned { quiet: None, .. }))
-            .count();
-        let quiet = quiet.or((woke >= self.settings.max_wakes).then_some(Quiet::Held));
-        let item = Item::Returned {
+        let quiet = quiet.or((self.woke() >= self.settings.max_wakes).then_some(Quiet::Held));
+        let mut item = Item::Returned {
             call,
             hand: hand.clone(),
             outcome,
             quiet,
+            woke: false,
         };
+        // It wakes the mind if the mind was at rest and is not once it is
+        // told: never one a pause or a failure holds.
+        if quiet.is_none() && matches!(self.next(), Next::Idle) {
+            self.items.push(item);
+            let wakes = matches!(self.next(), Next::Ask);
+            item = self.items.pop().unwrap_or_else(|| unreachable!());
+            if let Item::Returned { woke, .. } = &mut item {
+                *woke = wakes;
+            }
+        }
         self.append(item, outputs);
+    }
+
+    /// How many returns have woken the mind since the owner last wrote: a
+    /// summary says how many before it, and a mind made by a fork or from
+    /// another's history starts from none. A message from the parent or a
+    /// child is a model's, and renews nothing.
+    fn woke(&self) -> usize {
+        let mut woke = 0;
+        for item in self.items.iter().rev() {
+            match item {
+                Item::Prompt { from: None, .. } | Item::Parted { .. } | Item::Branched { .. } => {
+                    break;
+                }
+                Item::Summary { woke: before, .. } => return woke + before,
+                Item::Returned { woke: true, .. } => woke += 1,
+                _ => {}
+            }
+        }
+        woke
     }
 
     /// Whether a prompt from outside arrived after call `id` was made, in
@@ -3482,18 +3528,23 @@ fn note(hands: &mut BTreeMap<Name, Hand>, kin: &mut Kin, ended: &mut bool, item:
     }
 }
 
-/// Why a use named `name` means no tool: no tool has the name, or hands
-/// coming and going have made it mean several, which have names of their
-/// own.
-/// Why a use of `name` that names no hand is not run: the model was shown
-/// it would run on `then` (or on no one hand), and it would now run on `now`.
-/// The calls running in the background in `items`, oldest first: the last
-/// summary's and those since, less those that returned.
-fn background(items: &[Item]) -> Vec<Background> {
+/// The calls running in the background in `items`, oldest first: those
+/// since the last summary and those it carries, less those that returned.
+fn background<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<Background> {
     let mut running: Vec<Background> = Vec::new();
+    let mut ended = BTreeSet::new();
     for item in items {
         match item {
-            Item::Summary { background, .. } => running.clone_from(background),
+            // A summary carries those running where the mind starts from,
+            // which come before any made since.
+            Item::Summary { background, .. } => {
+                let carried = background.iter().filter(|call| {
+                    !ended.contains(&call.call) && running.iter().all(|kept| kept.call != call.call)
+                });
+                let mut carried: Vec<Background> = carried.cloned().collect();
+                carried.append(&mut running);
+                running = carried;
+            }
             Item::Call {
                 id,
                 hand,
@@ -3503,13 +3554,16 @@ fn background(items: &[Item]) -> Vec<Background> {
                 background: true,
                 ..
             } => running.push(Background {
-                id: *id,
+                call: *id,
                 hand: hand.clone(),
                 capability: capability.clone(),
                 operation: operation.clone(),
                 input: input.clone(),
             }),
-            Item::Returned { call, .. } => running.retain(|running| running.id != *call),
+            Item::Returned { call, .. } => {
+                running.retain(|running| running.call != *call);
+                ended.insert(*call);
+            }
             _ => {}
         }
     }
@@ -3521,17 +3575,20 @@ fn running_in_background(background: &[Background], hand: &Name) -> Option<Strin
     let call = background.iter().find(|call| call.hand == *hand)?;
     Some(format!(
         "{hand} runs call {} ({}) in the background, and nothing else until it ends. \
-         Use another hand, or cancel it.",
-        call.id, call.operation
+         Use another hand, or cancel it and use this one from your next step on.",
+        call.call, call.operation
     ))
 }
 
 /// What `cancel`, used as `id` with `input`, does next.
 fn cancel(id: &str, input: &Value, background: &[Background]) -> Next {
-    let running: Vec<String> = background.iter().map(|call| call.id.to_string()).collect();
+    let running: Vec<String> = background
+        .iter()
+        .map(|call| call.call.to_string())
+        .collect();
     let call = input["call"]
         .as_u64()
-        .and_then(|call| background.iter().find(|running| running.id == call));
+        .and_then(|call| background.iter().find(|running| running.call == call));
     match call {
         Some(call) => Next::Cancel {
             tool_use: id.to_owned(),
@@ -3551,6 +3608,8 @@ fn cancel(id: &str, input: &Value, background: &[Background]) -> Next {
     }
 }
 
+/// Why a use of `name` that names no hand is not run: the model was shown
+/// it would run on `then` (or on no one hand), and it would now run on `now`.
 fn moved(name: &str, then: Option<Name>, now: &Name) -> String {
     let then = then.map_or_else(
         || "no one hand did it".to_owned(),
@@ -3562,6 +3621,9 @@ fn moved(name: &str, then: Option<Name>, now: &Name) -> String {
     )
 }
 
+/// Why a use named `name` means no tool: no tool has the name, or hands
+/// coming and going have made it mean several, which have names of their
+/// own.
 fn not_meant(table: &Table, name: &str) -> String {
     let tools: Vec<String> = table
         .named(name)
