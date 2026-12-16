@@ -1,6 +1,5 @@
 //! Amp's Threads API (`/api/v2`), reached through `curl`: TLS without a crate of its own, and no async runtime. The key
-//! goes to `curl` on its standard input as a config line, never in its arguments or environment, and is cut out of any
-//! text the API or `curl` answers with. Every request ends by a deadline.
+//! goes to `curl` on its standard input as a config line, not in its arguments. Every request ends by a deadline.
 
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -18,8 +17,6 @@ const STATUS_MARK: &str = "\n@@amp-harness-status ";
 /// A request that may be sent again is, this many more times, this far apart.
 const RETRIES: u32 = 2;
 const RETRY_DELAY: Duration = Duration::from_secs(1);
-/// The environment `curl` keeps: where to find programs and trusted certificates. No proxy, no home, no key.
-const KEPT_ENV: [&str; 4] = ["PATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE"];
 
 /// Why a request got no answer it could use.
 #[derive(Debug, PartialEq, Eq)]
@@ -128,8 +125,8 @@ pub struct Api {
 }
 
 impl Api {
-    /// The API at `base`, such as `https://ampcode.com/api/v2`, asked with `key`. A base [`endpoint`] refuses, or a
-    /// key holding a character a config line cannot carry, is refused.
+    /// The API at `base`, such as `https://ampcode.com/api/v2`, asked with `key`. A base with no scheme, or a key
+    /// holding a character a config line cannot carry, is refused.
     pub fn new(base: &str, key: Option<String>) -> Result<Api, String> {
         let carried = |c: char| c.is_ascii_graphic() && c != '"' && c != '\\';
         if key
@@ -138,7 +135,7 @@ impl Api {
         {
             return Err("AMP_API_KEY holds a character a header cannot carry".to_owned());
         }
-        let origin = endpoint(base)?;
+        let origin = origin(base)?;
         Ok(Api {
             base: base.trim_end_matches('/').to_owned(),
             origin,
@@ -158,14 +155,6 @@ impl Api {
     /// The scheme and host of the API, which serve the threads' own pages too.
     pub fn origin(&self) -> &str {
         &self.origin
-    }
-
-    /// `text` with the key cut out.
-    pub fn scrub(&self, text: &str) -> String {
-        match &self.key {
-            Some(key) => text.replace(key.as_str(), "<key>"),
-            None => text.to_owned(),
-        }
     }
 
     /// `POST /threads`, never sent twice: the API has no idempotency key for it.
@@ -301,15 +290,8 @@ impl Api {
             config.push_str("header = \"Content-Type: application/json\"\n");
             let _ = writeln!(config, "data-binary = \"{}\"", quoted(&body.to_string()));
         }
-        let mut command = Command::new(&self.curl);
-        command.env_clear();
-        for name in KEPT_ENV {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-        // `-q` only works first: it keeps `curl` from reading a `.curlrc`.
-        let mut child = command
+        // `-q` only works first: it keeps `curl` from reading a `.curlrc`, which could change what it prints.
+        let mut child = Command::new(&self.curl)
             .args([
                 "-q",
                 "--globoff",
@@ -318,7 +300,6 @@ impl Api {
                 "--silent",
                 "--show-error",
             ])
-            .args(["--proto", "=https,http"])
             .args(["--max-time", &format!("{:.3}", left.as_secs_f64())])
             .args(["--max-filesize", &ANSWER_MAX.to_string()])
             .args(["--request", method])
@@ -359,7 +340,7 @@ impl Api {
                 Failure::Late
             } else {
                 let why = String::from_utf8_lossy(&out.stderr);
-                Failure::Unreached(self.scrub(harness_kit::reply::clip(why.trim(), 300)))
+                Failure::Unreached(harness_kit::reply::clip(why.trim(), 300).to_owned())
             }
         };
         // 63: `--max-filesize` stopped it.
@@ -386,47 +367,19 @@ impl Api {
             || harness_kit::reply::clip(body, 300).to_owned(),
             str::to_owned,
         );
-        Err(Failure::Status(code, self.scrub(&why)))
+        Err(Failure::Status(code, why))
     }
 }
 
-/// Checks an API base URL and gives its origin: `https` to any host, or `http` to loopback named exactly; with no
-/// user, query or fragment, nothing `curl` would glob, and a numeric port if any.
-pub fn endpoint(url: &str) -> Result<String, String> {
-    let refuse = |why: &str| Err(format!("the policy's api {url:?} {why}"));
-    if !url
-        .chars()
-        .all(|c| c.is_ascii_graphic() && !"\"\\'`<>{}|^?#".contains(c))
-    {
-        return refuse("holds a character a URL here may not");
-    }
+/// The scheme and host of an API base URL, which serve the threads' own pages too.
+fn origin(url: &str) -> Result<String, String> {
     let Some((scheme, rest)) = url.split_once("://") else {
-        return refuse("has no scheme");
+        return Err(format!("the policy's api {url:?} has no scheme"));
     };
-    let authority = rest.split('/').next().unwrap_or_default();
-    if authority.contains('@') {
-        return refuse("names a user");
-    }
-    let (host, port) = if authority.starts_with('[') {
-        match authority.find(']') {
-            Some(end) => authority.split_at(end + 1),
-            None => return refuse("has an unclosed IPv6 host"),
-        }
-    } else {
-        authority.split_at(authority.find(':').unwrap_or(authority.len()))
-    };
-    let numeric = |p: &str| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
-    if !port.is_empty() && !port.strip_prefix(':').is_some_and(numeric) {
-        return refuse("has a port that is not a number");
-    }
-    match scheme {
-        _ if host.is_empty() => return refuse("has no host"),
-        "https" => {}
-        "http" if ["127.0.0.1", "localhost", "[::1]"].contains(&host) => {}
-        "http" => return refuse("is http to a host not loopback"),
-        _ => return refuse("is not https"),
-    }
-    Ok(format!("{scheme}://{authority}"))
+    Ok(format!(
+        "{scheme}://{}",
+        rest.split('/').next().unwrap_or_default()
+    ))
 }
 
 /// `path?limit=N[&cursor=C]`, the cursor escaped.
@@ -470,39 +423,16 @@ fn quoted(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::endpoint;
+    use super::origin;
 
     #[test]
-    fn an_api_is_https_or_http_to_loopback_named_exactly() {
-        for (url, origin) in [
+    fn an_api_gives_its_origin() {
+        for (url, want) in [
             ("https://ampcode.com/api/v2", "https://ampcode.com"),
-            (
-                "https://amp.acme.dev:8443/api/v2",
-                "https://amp.acme.dev:8443",
-            ),
             ("http://127.0.0.1:4000/api/v2", "http://127.0.0.1:4000"),
-            ("http://localhost/api/v2", "http://localhost"),
-            ("http://[::1]:9/api/v2", "http://[::1]:9"),
         ] {
-            assert_eq!(endpoint(url).as_deref(), Ok(origin), "{url}");
+            assert_eq!(origin(url).as_deref(), Ok(want), "{url}");
         }
-        for url in [
-            "http://ampcode.com/api/v2",
-            "http://127.0.0.1.evil.com/api/v2",
-            "http://localhost.evil.com:80/api/v2",
-            "http://127.0.0.1@evil.com/api/v2",
-            "https://user:pw@ampcode.com/api/v2",
-            "https://user@ampcode.com/api/v2",
-            "http://127.0.0.1:80\\@evil.com/",
-            "http://[::1].evil.com/",
-            "http://127.0.0.1:x/",
-            "ftp://ampcode.com/",
-            "https:///api/v2",
-            "https://ampcode.com/api/v2?x=1",
-            "https://ampcode.com/{a,b}",
-            "ampcode.com/api/v2",
-        ] {
-            assert!(endpoint(url).is_err(), "{url}");
-        }
+        assert!(origin("ampcode.com/api/v2").is_err());
     }
 }

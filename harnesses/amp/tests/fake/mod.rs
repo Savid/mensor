@@ -34,6 +34,8 @@ pub(crate) enum Trouble {
     Lost,
     /// Done, then answered chunked, past the harness's bound.
     Huge,
+    /// Answered with a length past the harness's bound, which `curl` refuses before reading it.
+    Big,
 }
 
 #[derive(Default)]
@@ -219,6 +221,15 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
             let _ = write!(stream, "2\r\n{{}}\r\n0\r\n\r\n");
             return;
         }
+        Some(Trouble::Big) => {
+            drop(s);
+            let mut stream = stream;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nContent-Length: 9000000\r\nConnection: close\r\n\r\n"
+            );
+            return;
+        }
         None => route(&mut s, &method, &path, query, &body),
     };
     drop(s);
@@ -258,7 +269,13 @@ fn route(s: &mut State, method: &str, path: &str, query: &str, body: &Value) -> 
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
     match (method, segments.as_slice()) {
         ("POST", ["threads"]) => {
-            let id = format!("T-fake{}", s.threads.len() + 1);
+            // Counted by creates, so a thread removed never frees its id.
+            let made = s
+                .requests
+                .iter()
+                .filter(|r| r.method == "POST" && r.path == "/threads")
+                .count();
+            let id = format!("T-fake{made}");
             let labels = body["labels"]
                 .as_array()
                 .unwrap()
