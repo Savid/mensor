@@ -315,7 +315,7 @@ directly and the Cloudflare worker reuses them unchanged.
 [AGENTS.md](AGENTS.md) has the commands and rules for working here.
 
 The harnesses are programs of their own, in `harnesses/`, built with
-`make build-harnesses` (at `target/harness`). None depends on mensor.
+`make build-harnesses` (at `target/harness`). None depends on mensor's crates.
 
 | Harness | Drives |
 | --- | --- |
@@ -324,6 +324,7 @@ The harnesses are programs of their own, in `harnesses/`, built with
 | [android-harness](harnesses/android) | An Android device's screen, from the device itself: `make build-android` |
 | [browser-harness](harnesses/browser) | A headless Chromium it owns |
 | [amp-harness](harnesses/amp) | Amp threads, through the Threads API |
+| [mind-harness](harnesses/mind) | Other mensor minds, through a host's API: ask one, wait for it, read it |
 
 ## Docs
 
