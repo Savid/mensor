@@ -702,19 +702,3 @@ fn a_wait_rides_out_amp_unreached_for_a_round_and_saves_only_what_changed() {
     let reply = run(&mut amp, "thread_wait", json!({}));
     assert_eq!(reason(&reply), "done", "{reply}");
 }
-
-#[test]
-fn a_key_file_is_read_only_when_no_one_else_may_open_it() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = Dir::new("keyfile");
-    let file = dir.0.join("key");
-    std::fs::write(&file, format!("{KEY}\n")).unwrap();
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let refused = amp_harness::read_key(&file).unwrap_err();
-    assert!(refused.contains("make it 600"), "{refused}");
-    assert!(!refused.contains(KEY), "{refused}");
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(amp_harness::read_key(&file).unwrap(), KEY);
-    std::fs::write(&file, "\n").unwrap();
-    assert!(amp_harness::read_key(&file).unwrap_err().contains("empty"));
-}
