@@ -76,7 +76,7 @@ browser, and they would share cookies and logins.
 ## How it works
 
 - **The browser.** `CHROMIUM_BIN`, or the first `chromium`, `chromium-browser`, `google-chrome-stable`,
-  `google-chrome` or `chrome` on `PATH`. It starts on the first command that needs it, `--headless=new
+  `google-chrome` or `chrome` on `PATH`. It starts on the first command that needs it, `--headless
   --remote-debugging-pipe`, in a process group of its own, and starts again on the next command if it dies (the
   reply's trace says so). Giving a child fds 3 and 4 takes `unsafe` in Rust, so the pipes are `sh`'s standard input
   and output and `sh` moves them: `exec "$0" "$@" 3<&0 4>&1 </dev/null >/dev/null`; paths reach it only as positional

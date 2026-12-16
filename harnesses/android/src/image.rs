@@ -18,8 +18,11 @@ pub struct Frame {
     pub rgb: Vec<u8>,
 }
 
+/// The bytes of `screencap`'s header.
+const HEADER: usize = 16;
+
 /// Reads the frame `screencap` writes without `-p` into `frame`, whose buffer is reused: width, height and pixel
-/// format as little-endian `u32`s, on newer Androids a fourth for the colour space, then the pixels with no padding.
+/// format and colour space as little-endian `u32`s, then the pixels with no padding.
 pub fn decode(raw: &[u8], frame: &mut Frame) -> Result<(), String> {
     let word = |at: usize| {
         raw.get(at..at + 4)
@@ -47,13 +50,13 @@ pub fn decode(raw: &[u8], frame: &mut Frame) -> Result<(), String> {
         return Err("a screen capture has no pixels".into());
     }
     let body = pixels * bytes_per_pixel;
-    let Some(header @ (12 | 16)) = raw.len().checked_sub(body) else {
+    if raw.len().checked_sub(body) != Some(HEADER) {
         return Err(format!(
             "a {width}x{height} screen capture should be {body} bytes and a header, not {}",
             raw.len()
         ));
-    };
-    let body = &raw[header..];
+    }
+    let body = &raw[HEADER..];
     let rgb = &mut frame.rgb;
     rgb.clear();
     rgb.reserve(pixels * 3);
@@ -278,9 +281,9 @@ mod tests {
         decode(raw, &mut frame).map(|()| frame)
     }
 
-    fn raw(width: u32, height: u32, format: u32, header: usize, pixel: &[u8]) -> Vec<u8> {
+    fn raw(width: u32, height: u32, format: u32, pixel: &[u8]) -> Vec<u8> {
         let mut raw = Vec::new();
-        for word in &[width, height, format, 0][..header / 4] {
+        for word in [width, height, format, 0] {
             raw.extend_from_slice(&word.to_le_bytes());
         }
         for _ in 0..width * height {
@@ -290,30 +293,28 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_is_read_with_either_header_and_any_common_format() {
-        for header in [12, 16] {
-            let frame = read(&raw(3, 2, 1, header, &[10, 20, 30, 255])).unwrap();
-            assert_eq!((frame.width, frame.height), (3, 2));
-            assert_eq!(&frame.rgb[..3], &[10, 20, 30]);
-            assert_eq!(frame.rgb.len(), 18);
-        }
-        let rgb888 = read(&raw(1, 1, 3, 16, &[1, 2, 3])).unwrap();
+    fn a_capture_is_read_in_any_common_format() {
+        let frame = read(&raw(3, 2, 1, &[10, 20, 30, 255])).unwrap();
+        assert_eq!((frame.width, frame.height), (3, 2));
+        assert_eq!(&frame.rgb[..3], &[10, 20, 30]);
+        assert_eq!(frame.rgb.len(), 18);
+        let rgb888 = read(&raw(1, 1, 3, &[1, 2, 3])).unwrap();
         assert_eq!(rgb888.rgb, vec![1, 2, 3]);
         // Pure red, green and blue in 5-6-5 widen to 255 in their channel.
-        let red = read(&raw(1, 1, 4, 16, &0xf800u16.to_le_bytes())).unwrap();
+        let red = read(&raw(1, 1, 4, &0xf800u16.to_le_bytes())).unwrap();
         assert_eq!(red.rgb, vec![255, 0, 0]);
-        let green = read(&raw(1, 1, 4, 16, &0x07e0u16.to_le_bytes())).unwrap();
+        let green = read(&raw(1, 1, 4, &0x07e0u16.to_le_bytes())).unwrap();
         assert_eq!(green.rgb, vec![0, 255, 0]);
     }
 
     #[test]
     fn a_capture_that_does_not_add_up_is_refused() {
         assert!(read(&[1, 2, 3]).is_err());
-        let mut short = raw(2, 2, 1, 16, &[0, 0, 0, 0]);
+        let mut short = raw(2, 2, 1, &[0, 0, 0, 0]);
         short.pop();
         assert!(read(&short).unwrap_err().contains("should be 16 bytes"));
         assert!(
-            read(&raw(1, 1, 9, 16, &[0, 0, 0, 0]))
+            read(&raw(1, 1, 9, &[0, 0, 0, 0]))
                 .unwrap_err()
                 .contains("format 9")
         );

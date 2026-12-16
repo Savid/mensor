@@ -1006,22 +1006,16 @@ pub struct Summary {
     /// When it was sent, in milliseconds since the Unix epoch.
     pub at: u64,
     /// The HTTP method.
-    #[serde(default)]
     pub method: String,
     /// The address requested.
-    #[serde(default)]
     pub url: String,
     /// The response's status, if one came.
-    #[serde(default)]
     pub status: Option<u64>,
     /// What Chrome says it is for, such as `Document` or `XHR`.
-    #[serde(default)]
     pub kind: String,
     /// Bytes of the body as Chrome gave it, before any was cut.
-    #[serde(default)]
     pub body_size: u64,
     /// Why it failed, if it did.
-    #[serde(default)]
     pub error: Option<String>,
     #[serde(skip)]
     segment: u64,
@@ -1556,10 +1550,14 @@ mod tests {
         let tmp = dir();
         let dir = tmp.path().join("net");
         let big = "x".repeat(400);
+        let record = |at: u64, url: &str, body: &str| {
+            json!({"at": at, "method": "GET", "url": url, "kind": "Document",
+                   "body_size": body.len(), "body": body})
+        };
         let mut store = Store::new(&dir, 2000);
         for i in 0..12 {
             store
-                .add(json!({"at": i, "url": format!("https://example.org/{i}"), "body": big}))
+                .add(record(i, &format!("https://example.org/{i}"), &big))
                 .unwrap();
         }
         let ids: Vec<u64> = store.list().unwrap().iter().map(|s| s.id).collect();
@@ -1584,7 +1582,7 @@ mod tests {
         let mut again = Store::new(&dir, 2000);
         let reread: Vec<u64> = again.list().unwrap().iter().map(|s| s.id).collect();
         assert_eq!(reread, ids);
-        assert_eq!(again.add(json!({"at": 0, "url": "u"})).unwrap(), 13);
+        assert_eq!(again.add(record(0, "u", "")).unwrap(), 13);
         assert_eq!(again.get(13).unwrap()["url"], "u");
         assert_eq!(again.get(12).unwrap()["body"], big);
     }
