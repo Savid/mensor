@@ -106,7 +106,7 @@ can prompt them. A token for `m`:
   release their hands, read their histories, and connect as any of their
   hands, replacing it;
 - gets 403 for any other mind, and a hand that uses it for one is closed
-  with 4006. `GET /v1/minds` lists only `m`'s, and `PUT` may make a mind `from` only one it reaches;
+  with 4005. `GET /v1/minds` lists only `m`'s, and `PUT` may make a mind `from` only one it reaches;
 - is stored nowhere: a new `MENSOR_TOKEN` ends them all;
 - separates only hands run as another user or machine: a hand of the
   host's user can read its store;

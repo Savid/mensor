@@ -27,7 +27,7 @@ use crate::Tool;
 pub const CLONE: &str = "clone";
 
 /// The most children one `fork` makes.
-pub const MAX_CHILDREN: usize = 8;
+pub(crate) const MAX_CHILDREN: usize = 8;
 
 /// The argument every hand tool takes.
 pub(crate) const HAND: &str = "hand";

@@ -95,7 +95,7 @@ impl ModelError {
 }
 
 /// The longest error, in characters, [`tidy_error`] leaves.
-pub const LONGEST_ERROR: usize = 2000;
+pub(crate) const LONGEST_ERROR: usize = 2000;
 
 /// What replaces what [`tidy_error`] leaves out.
 const ELIDED: &str = "[base64 elided]";
@@ -120,7 +120,7 @@ const LONGEST_RUN: usize = 200;
 /// - any run of base64 of 200 characters or more, wrapped in lines or with
 ///   escaped slashes, which are all one run.
 ///
-/// No more than [`LONGEST_ERROR`] characters are kept.
+/// No more than 2000 characters are kept.
 pub fn tidy_error(error: &str, images: &[&str]) -> String {
     let images: Vec<&str> = images
         .iter()
@@ -251,7 +251,7 @@ pub enum Content {
 /// Claude counts one no larger than it reads, of the image scaled down to
 /// 1568 pixels on its longer side if it is larger, as models scale what
 /// they read. Other models count fewer.
-pub fn image_tokens(image: &Media) -> u64 {
+pub(crate) fn image_tokens(image: &Media) -> u64 {
     const LONGEST: u64 = 1568;
     let (width, height) = (u64::from(image.width), u64::from(image.height));
     let long = width.max(height).max(LONGEST);

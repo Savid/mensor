@@ -157,9 +157,9 @@ as new.
 
 | Code | Why | The hand |
 | --- | --- | --- |
-| 4000 | It broke the protocol: no hello in 10 s, a second hello, a `refused`, an `input` with `hand`, an unknown message, or a message that is not the JSON shown here. That includes a result with neither `output` nor `error` (`{"id"}` alone), and one with `output` beside an `error` that is not `null`, which earlier hosts read as the output | ends |
-| 4002 | Its mind is a fork's child not made yet | dials again, for up to 2 minutes |
-| 4003 | A newer connection has this mind and hand | ends |
-| 4004 | Its mind released it, or ended | ends |
-| 4005 | A new mind's name is over 55 bytes | ends |
-| 4006 | Its token was made for another mind | ends |
+| 4000 | It broke the protocol: no hello in 10 s, a second hello, a `refused`, an `input` with `hand`, an unknown message, or a message that is not the JSON shown here. That includes a result with neither `output` nor `error` (`{"id"}` alone), and one with `output` beside an `error` that is not `null` | ends |
+| 4001 | Its mind is a fork's child not made yet | dials again, for up to 2 minutes |
+| 4002 | A newer connection has this mind and hand | ends |
+| 4003 | Its mind released it, or ended | ends |
+| 4004 | A new mind's name is over 55 bytes | ends |
+| 4005 | Its token was made for another mind | ends |

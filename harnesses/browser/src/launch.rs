@@ -78,7 +78,7 @@ pub(crate) struct Launch<'a> {
 /// The arguments the browser always gets.
 fn arguments(launch: &Launch<'_>) -> Vec<String> {
     let mut args: Vec<String> = [
-        "--headless=new",
+        "--headless",
         "--remote-debugging-pipe",
         "--no-first-run",
         "--no-default-browser-check",

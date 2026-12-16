@@ -20,8 +20,7 @@ use worker::{
 /// its row holds when it was stored, its type, and the key of a prompt
 /// that has one. The data of the images an item carries is kept apart, in
 /// `media`, as a JSON array with one string for each: a history page or an
-/// event reads `items` alone. An item stored before `media` was made holds
-/// its images whole, and is read as it is.
+/// event reads `items` alone.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS items (
     at INTEGER PRIMARY KEY, time INTEGER NOT NULL, kind TEXT NOT NULL, key TEXT, item TEXT NOT NULL
@@ -60,26 +59,27 @@ fn text(value: Option<SqlStorageValue>) -> Result<String, String> {
     }
 }
 
-/// Whether `item` shows images whose data it does not hold.
-fn lacks_image_data(item: &Item) -> bool {
+/// Whether `item` is a result that shows images, whose data `media` holds.
+fn shows_images(item: &Item) -> bool {
     matches!(
         item,
-        Item::Outcome { outcome: Outcome::Shown { media, .. }, .. }
-            if media.iter().any(|image| image.media.data.is_empty())
+        Item::Outcome {
+            outcome: Outcome::Shown { .. },
+            ..
+        }
     )
 }
 
 /// One item, from the first column of a row, with the data of its images
 /// from the second when the query selects one. A null there is an item with
-/// no `media` row: one with no images, or one stored before `media` was
-/// made, which holds its images whole.
+/// no `media` row: one with no images.
 fn item(row: Vec<SqlStorageValue>) -> Result<Item, StorageError> {
     let mut columns = row.into_iter();
     let item = text(columns.next()).map_err(StorageError)?;
     let item: Item = serde_json::from_str(&item)
         .map_err(|error| StorageError(format!("a stored item is not one: {error}")))?;
     match columns.next() {
-        Some(SqlStorageValue::Null) if lacks_image_data(&item) => Err(StorageError(
+        Some(SqlStorageValue::Null) if shows_images(&item) => Err(StorageError(
             "the data of a stored item's images is missing".into(),
         )),
         None | Some(SqlStorageValue::Null) => Ok(item),
@@ -269,13 +269,10 @@ impl<D: Database> Storage for SqlStore<D> {
     fn listed(&self, from: u64, limit: usize) -> Result<Vec<Item>, StorageError> {
         let from = i64::try_from(from).unwrap_or(i64::MAX);
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let mut items = self.items(
+        self.items(
             "SELECT item FROM items WHERE at >= ? ORDER BY at LIMIT ?",
             vec![from.into(), limit.into()],
-        )?;
-        // Only an item stored before `media` was made still holds its data.
-        items.iter_mut().for_each(Item::shed_image_data);
-        Ok(items)
+        )
     }
 
     fn prompt(&self, key: &str) -> Result<Option<String>, StorageError> {
@@ -324,7 +321,6 @@ impl SqlFiles {
         .next();
         match row.and_then(|row| row.into_iter().next()) {
             Some(SqlStorageValue::Blob(bytes)) => Ok(bytes),
-            Some(SqlStorageValue::String(text)) => Ok(text.into_bytes()),
             Some(other) => Err(format!("its row holds {other:?}")),
             None => Err("no such file".into()),
         }
@@ -491,12 +487,6 @@ mod tests {
         );
         // Listed alone, with no column for the data, it is read as it is.
         assert!(item(vec![bare.into()]).is_ok());
-        // An item stored before `media` was made holds its images whole.
-        let whole = serde_json::to_string(&shown("AAAA")).unwrap();
-        assert_eq!(
-            item(vec![whole.into(), SqlStorageValue::Null]),
-            Ok(shown("AAAA"))
-        );
         let none = serde_json::to_string(&Item::Trimmed { before: 0 }).unwrap();
         assert!(item(vec![none.into(), SqlStorageValue::Null]).is_ok());
     }

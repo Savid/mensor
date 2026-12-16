@@ -281,15 +281,9 @@ public final class Reader {
             c.setAccessible(true);
             made = c.newInstance(context, connection);
         }
-        try {
-            Method m = UiAutomation.class.getDeclaredMethod("connect", int.class);
-            m.setAccessible(true);
-            m.invoke(made, FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES);
-        } catch (NoSuchMethodException e) {
-            Method m = UiAutomation.class.getDeclaredMethod("connect");
-            m.setAccessible(true);
-            m.invoke(made);
-        }
+        Method connect = UiAutomation.class.getDeclaredMethod("connect", int.class);
+        connect.setAccessible(true);
+        connect.invoke(made, FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES);
         flags(made, false);
         return made;
     }

@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, VecDeque};
 use mensor_protocol::{CallId, CapabilityDecl, Name};
 use serde_json::Value;
 
+use crate::model::image_tokens;
 use crate::tools::abilities;
-use crate::{Block, Content, Image, Item, Media, Message, Outcome, Quiet, Role, image_tokens};
+use crate::{Block, Content, Image, Item, Media, Message, Outcome, Quiet, Role};
 
 /// What stands before a summary when the model is shown one.
 const SUMMARISED: &str =
@@ -281,7 +282,7 @@ fn conversation(
                 user.extend(told(seen_by, max_results));
                 push_user(&mut messages, std::mem::take(&mut user));
 
-                let said = spoken(content, was.as_deref() == Some(under));
+                let said = spoken(content, was == under);
                 if !said.is_empty() {
                     messages.push(Message {
                         role: Role::Assistant,
@@ -727,7 +728,7 @@ mod tests {
             stop,
             usage: Usage::default(),
             model: None,
-            under: None,
+            under: String::new(),
         }
     }
 

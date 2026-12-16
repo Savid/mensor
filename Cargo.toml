@@ -28,7 +28,7 @@ harness-kit = { path = "harnesses/kit" }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 # Tool images use the same base64 version as axum.
 base64 = { version = "0.22", default-features = false, features = ["alloc"] }
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", features = ["derive"] }
 futures-channel = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.3"

@@ -117,7 +117,7 @@ enum Part<'a> {
     InputImage { image_url: String },
 }
 
-/// A call's output: text, as it always was, or text and images.
+/// A call's output: plain text, or parts when it shows images.
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Output<'a> {

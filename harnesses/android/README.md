@@ -62,8 +62,7 @@ Exit codes: 0 done, 2 changed, guard or bound, 64 refused (nothing was done), 1 
 The elements are read by a small helper, `helper/src/harness/Reader.java`, built into `helper/reader.jar` by
 `helper/build.sh` and carried inside the binary. The daemon writes the jar into its session folder and starts it
 once with `app_process`; the helper connects one UiAutomation (without suppressing the device's own accessibility
-services) and keeps it, so a read takes tens of milliseconds where `uiautomator dump` takes about 2.5 s: that one
-starts a Java runtime and connects every time, then waits up to 10 s for the screen to stop.
+services) and keeps it, so a read takes tens of milliseconds.
 
 The helper waits at most 1.5 s for a 200 ms spell without accessibility events, then reads what is there either
 way. A read of a screen that had not gone quiet says `"settled": false` in its facts, with the elements it read.
@@ -76,8 +75,8 @@ The helper works the screen too, all in the one process:
 - **Waiting for the screen to answer.** After an act the helper waits for the screen to answer it: when no accessibility
   event comes within 450 ms the act changed nothing; when one does, until 100 ms pass without another (the read that
   follows waits out the rest of its 200 ms while the window and the guard are read). A launch waits for its app's window
-  to be active too. This replaces a fixed pause: with animations off, a tap that opens a page in Settings is answered
-  in 170 to 360 ms. A caller's `settle_ms` is still a fixed pause.
+  to be active too. With animations off, a tap that opens a page in Settings is answered in 170 to 360 ms. A caller's
+  `settle_ms` is a fixed pause instead.
 - **Waiting with no target.** Since every action already waits for its screen, a `wait` with neither `text` nor `gone`
   mostly meets a settled screen, where "until it changes" would only run out its timeout. So it views the screen, then
   has the helper wait from then for 1 s without accessibility events (a page still loading keeps sending them), then
@@ -87,15 +86,15 @@ The helper works the screen too, all in the one process:
 - **Reads.** `dumpsys window` and `dumpsys activity` come from the services' own dumps, in-process (about half the
   time).
 - **Screenshots.** `UiAutomation.takeScreenshot`, scaled to screen units and sent as a JPEG of quality 80: about 0.2 s and
-  90 KB for a full screen, where `screencap` and the harness's own PNG took 0.6 s and several times the bytes.
+  90 KB for a full screen.
 
 Each falls back to the shell's tools (`cmd input`, `dumpsys`, `screencap`) when the helper is not
 there; an injection the helper refuses is not tried again another way.
 
 One UiAutomation can be connected at a time. If the helper fails, it is killed and waited for before
 `uiautomator dump` reads instead; after three failures in a row the daemon uses `uiautomator dump` alone for 30 s, then
-tries the helper again (another UiAutomation held for a while, by a test or a second harness, no longer costs the
-helper for the daemon's life). The helper is the daemon's child, in its process group, and ends with it, at the end of
+tries the helper again, so a UiAutomation held for a while by a test or a second harness costs the helper only
+that long. The helper is the daemon's child, in its process group, and ends with it, at the end of
 its stdin, or after thirty idle minutes (the next read starts it again): while it is connected the system says
 accessibility is on, and Chrome builds its tree of a page only then, seconds after it is told. While it runs, a
 `uiautomator dump` started by anything else is the one that loses:

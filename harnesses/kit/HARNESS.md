@@ -12,7 +12,7 @@ environment shows, **remembers** what it observed, **routes** over what it knows
 | Tier | Holds | Example |
 | --- | --- | --- |
 | Harness | Mechanism: decoding, memory, inner loops, bounds | `tty-harness run` waits for the command's exit code |
-| Caller's configuration | Policy values, given to the daemon when it starts | `guard: ["password", "[Y/n]"]`, a deny list |
+| Caller's configuration | Policy values, given to the daemon when it starts | `deny: ["com.example.bank"]` |
 | Caller | Judgment: goals, choices, the outer loop | an LLM, a script, a person at a shell |
 
 The harness names no caller, and depends on nothing that calls it.
@@ -20,7 +20,7 @@ The harness names no caller, and depends on nothing that calls it.
 ## Rules
 
 - **No policy of its own.** A harness never advises, ranks, vetoes or chooses. It holds no rules about what is good
-  to do. Policy values, such as guards and deny lists, come from the caller's configuration when the daemon starts
+  to do. Policy values, such as deny lists, come from the caller's configuration when the daemon starts
   (`--policy`). The harness enforces them mechanically. Decoding what the
   screen shows is mechanism, and belongs in the harness.
 - **No answers on the caller's behalf.** A prompt is reported with what answered it. A guarded prompt is left open

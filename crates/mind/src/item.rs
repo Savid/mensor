@@ -39,7 +39,6 @@ pub enum Item {
         /// Why the model stopped.
         stop: Stop,
         /// What the step cost.
-        #[serde(default)]
         usage: Usage,
         /// The model that answered, when the API named it: a request one
         /// model declined may be answered by another.
@@ -48,8 +47,7 @@ pub enum Item {
         /// What the model was asked under: a fingerprint of the model, the
         /// system prompt and the tools. The step's reasoning goes back to
         /// the model only under the same.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        under: Option<String>,
+        under: String,
     },
     /// A call to a hand, stored before it is sent.
     Call {
@@ -175,11 +173,10 @@ pub enum Item {
     Failed {
         /// What went wrong.
         error: String,
-        /// The `seen` of the request that failed, when it is known: a prompt
-        /// stored from there on was not in it, as one that came while a
-        /// summary was written, and the mind asks once more for it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        seen: Option<u64>,
+        /// The `seen` of the request that failed: a prompt stored from there
+        /// on was not in it, as one that came while a summary was written,
+        /// and the mind asks once more for it.
+        seen: u64,
     },
     /// Older results were left out to keep requests short: from here on,
     /// each result of an outcome before `before` is shown to the model as
@@ -211,7 +208,6 @@ pub enum Item {
         /// The summary.
         text: String,
         /// What writing it cost.
-        #[serde(default)]
         usage: Usage,
         /// The model that wrote it, when the API named it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -530,7 +526,6 @@ impl Image {
 #[serde(rename_all = "camelCase")]
 pub struct Usage {
     /// Tokens neither read from nor written to the cache.
-    #[serde(default)]
     pub input: u64,
     /// Tokens read from the cache.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -539,7 +534,6 @@ pub struct Usage {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_written: u64,
     /// Tokens written.
-    #[serde(default)]
     pub output: u64,
     /// Milliseconds from sending the request that was answered to the
     /// first of the reply in its streamed answer: when the model began to
@@ -638,7 +632,7 @@ mod tests {
                         took_ms: Some(2100),
                     },
                     model: Some("claude-sonnet-5-5".into()),
-                    under: Some("0123456789abcdef".into()),
+                    under: "0123456789abcdef".into(),
                 },
                 json!({"type": "step", "seen": 1, "content": [{"type": "text", "text": "ok"}],
                        "stop": "end_turn",
