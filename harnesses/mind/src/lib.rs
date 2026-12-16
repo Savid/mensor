@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Read;
 use std::path::Path;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use harness_kit::{Args, Field, Harness, Known, Reason, Reply, Sessions, Spec, Trace};
 use serde_json::{Value, json};
@@ -44,8 +44,6 @@ pub struct Minds {
     mind: Option<String>,
     /// For each mind, the last prompt this daemon gave it.
     asked: HashMap<String, Asked>,
-    /// For each mind, the turn a wait that ran out of time followed, and the last of its words that wait gave.
-    shown: HashMap<String, (u64, u64)>,
 }
 
 #[derive(Clone)]
@@ -174,15 +172,11 @@ impl Minds {
     /// The harness for `policy`, asking with `token`.
     pub fn connect(policy: &Args, token: Option<String>) -> Result<Minds, String> {
         let mind = policy.text("default_mind").map(str::to_owned);
-        if let Some(bad) = mind.as_deref().filter(|m| !named(m)) {
-            return Err(format!("the policy's mind {bad:?} is not a mind's name"));
-        }
         Ok(Minds {
             began: Instant::now(),
             api: Api::new(policy.text("url").unwrap_or(URL), token)?,
             mind,
             asked: HashMap::new(),
-            shown: HashMap::new(),
         })
     }
 
@@ -196,21 +190,10 @@ impl Minds {
 
     /// The mind a request names, or the policy's.
     fn mind(&self, args: &Args) -> Result<String, String> {
-        let Some(mind) = args.text("mind").or(self.mind.as_deref()) else {
-            let names = match self.api.minds(Instant::now() + CALL) {
-                Ok(minds) if minds.is_empty() => "the host has no mind running".to_owned(),
-                Ok(minds) => {
-                    let names: Vec<&str> = minds.iter().map(|m| m.name.as_str()).collect();
-                    format!("the host has {}", names.join(", "))
-                }
-                Err(failure) => failure.describe(),
-            };
-            return Err(format!("name the mind: {names}"));
-        };
-        if !named(mind) {
-            return Err(format!("{mind:?} is not a mind's name"));
-        }
-        Ok(mind.to_owned())
+        args.text("mind")
+            .or(self.mind.as_deref())
+            .map(str::to_owned)
+            .ok_or_else(|| "name the mind, or give the policy a default_mind".to_owned())
     }
 
     /// Ms since this daemon began.
@@ -276,8 +259,12 @@ impl Minds {
             Err(Failure::Status(404, _)) => None,
             Err(failure) => return Self::failed(&failure),
         };
+        let key = match random() {
+            Ok(hex) => format!("mh-{hex}"),
+            Err(why) => return Reply::error(why),
+        };
         let asked = Asked {
-            key: format!("mh-{}", random()),
+            key,
             from: before.as_ref().map_or(0, |s| s.length),
         };
         let stored = match self.api.prompt(mind, text, &asked.key, until) {
@@ -295,10 +282,13 @@ impl Minds {
                 _ => {}
             }
         }
-        let extra = json!({"key": asked.key, "stored": stored});
+        let key = asked.key.clone();
         if args.int("timeout_ms") == Some(0) {
-            let mut facts = extra;
-            facts["mind"] = before.as_ref().map_or(Value::Null, |s| self.fact(s));
+            let facts = json!({
+                "key": key,
+                "stored": stored,
+                "mind": before.as_ref().map_or(Value::Null, |s| self.fact(s)),
+            });
             return Reply::new(Reason::Done, "")
                 .view(format!(
                     "{mind} has the prompt{note}; `wait` for its answer"
@@ -314,10 +304,8 @@ impl Minds {
         if !note.is_empty() {
             reply.view = format!("{mind} has the prompt{note}\n{}", reply.view);
         }
-        reply.facts.insert("key".to_owned(), extra["key"].clone());
-        reply
-            .facts
-            .insert("stored".to_owned(), extra["stored"].clone());
+        reply.facts.insert("key".to_owned(), json!(key));
+        reply.facts.insert("stored".to_owned(), json!(stored));
         reply
     }
 
@@ -409,7 +397,7 @@ impl Minds {
             _ => String::new(),
         };
         let mut view = format!("{mind} is {}", status.state);
-        let mut said: Vec<&(u64, String)> = turn.said.iter().collect();
+        let said: Vec<&(u64, String)> = turn.said.iter().collect();
         if reason == Reason::Bound {
             match (turn.prompt, turn.items) {
                 (None, _) if turn.key.is_some() => {
@@ -419,15 +407,6 @@ impl Minds {
                 (_, n) => {
                     let _ = write!(view, "; {n} items since its prompt, the last {}", turn.last);
                 }
-            }
-            let prompt = turn.prompt.unwrap_or(0);
-            if let Some(&(p, shown)) = self.shown.get(mind)
-                && p == prompt
-            {
-                said.retain(|(at, _)| *at > shown);
-            }
-            if let Some((at, _)) = turn.said.last() {
-                self.shown.insert(mind.to_owned(), (prompt, *at));
             }
         }
         if let Some(joined) = turn.joined {
@@ -502,17 +481,7 @@ impl Minds {
     }
 
     fn interrupt(&self, mind: &str) -> Reply {
-        let until = Instant::now() + CALL;
-        let status = match self.api.mind(mind, until) {
-            Ok(status) if status.state == "idle" => {
-                return Reply::new(Reason::Done, "")
-                    .view(format!("{mind} had no turn to stop: it is idle"))
-                    .facts(&json!({"mind": self.fact(&status)}));
-            }
-            Ok(_) => self.api.interrupt(mind, until),
-            Err(failure) => Err(failure),
-        };
-        match status {
+        match self.api.interrupt(mind, Instant::now() + CALL) {
             Ok(status) => Reply::new(Reason::Done, "")
                 .view(format!("{mind} was interrupted: it is {}", status.state))
                 .facts(&json!({"mind": self.fact(&status)})),
@@ -531,7 +500,7 @@ struct Turn {
     begun: bool,
     /// The prompt's index, once read.
     prompt: Option<u64>,
-    /// The prompts, and the returns that start a turn as a prompt does, from the turn's own on.
+    /// The prompts, from the turn's own on.
     prompts: Vec<u64>,
     /// The steps that said something, with what, before another prompt came into the turn.
     said: Vec<(u64, String)>,
@@ -574,7 +543,7 @@ impl Turn {
             let all = entries;
             let start = all
                 .iter()
-                .rposition(|e| matches!(e.item, Item::Prompt { .. } | Item::Returned {}));
+                .rposition(|e| matches!(e.item, Item::Prompt { .. }));
             let mut all = all.into_iter();
             if let Some(start) = start {
                 let prompt = all.nth(start).map(|e| e.index);
@@ -610,7 +579,7 @@ impl Turn {
             _ => true,
         };
         match &entry.item {
-            Item::Prompt { .. } | Item::Returned {} => {
+            Item::Prompt { .. } => {
                 self.prompts.push(entry.index);
                 self.joined.get_or_insert(entry.index);
             }
@@ -627,7 +596,7 @@ impl Turn {
                     self.end = Some(End::Rest);
                 }
             }
-            Item::Paused { reason, seen } if past(*seen) => {
+            Item::Paused { reason } => {
                 self.end = Some(End::Paused(reason.clone()));
             }
             Item::Failed { error, seen } if past(*seen) => {
@@ -734,19 +703,6 @@ fn pause(began: Instant) -> Duration {
     }
 }
 
-/// Whether `name` is a mind's name: ASCII letters, digits, `-`, `_` and `.`, starting with a letter or digit, and at
-/// most 64 bytes, so it is safe in a URL's path as it is.
-fn named(name: &str) -> bool {
-    name.len() <= 64
-        && name
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphanumeric())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
 fn chars(args: &Args) -> usize {
     usize::try_from(args.int("chars").unwrap_or(CHARS)).unwrap_or(usize::MAX)
 }
@@ -766,17 +722,13 @@ fn spoken(mind: &str, text: &str) -> String {
 }
 
 /// 16 hex digits no one can guess, from the system's random source.
-fn random() -> String {
+fn random() -> Result<String, String> {
     let mut bytes = [0u8; 8];
-    if std::fs::File::open("/dev/urandom")
+    std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
-        .is_err()
-    {
-        let state = std::collections::hash_map::RandomState::new();
-        bytes = std::hash::BuildHasher::hash_one(&state, SystemTime::now()).to_le_bytes();
-    }
-    bytes.iter().fold(String::new(), |mut hex, b| {
+        .map_err(|e| format!("cannot read /dev/urandom for a prompt's key: {e}"))?;
+    Ok(bytes.iter().fold(String::new(), |mut hex, b| {
         let _ = write!(hex, "{b:02x}");
         hex
-    })
+    }))
 }

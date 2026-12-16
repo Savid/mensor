@@ -106,9 +106,6 @@ impl Api {
         if token.as_ref().is_some_and(|t| !t.chars().all(carried)) {
             return Err("MIND_TOKEN holds a character a header cannot carry".to_owned());
         }
-        if !base.contains("://") {
-            return Err(format!("the policy's url {base:?} has no scheme"));
-        }
         Ok(Api {
             base: base.trim_end_matches('/').to_owned(),
             token,

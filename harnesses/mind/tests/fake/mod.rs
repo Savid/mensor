@@ -39,8 +39,6 @@ pub(crate) struct State {
     pub requests: Vec<Request>,
     /// For a route, `METHOD path-suffix` such as `POST /prompt`, what its next request gets.
     pub trouble: Vec<(&'static str, Trouble)>,
-    /// Items that land in a mind's history just before the next prompt it stores, as another caller's would.
-    pub ahead: Vec<Value>,
 }
 
 pub(crate) struct Fake {
@@ -263,7 +261,6 @@ fn route(s: &mut State, method: &str, path: &str, query: &str, body: &Value) -> 
                     )
                 };
             }
-            m.history.append(&mut s.ahead);
             m.history
                 .push(json!({"type": "prompt", "key": key, "text": body["text"]}));
             (202, json!({"status": "accepted"}))

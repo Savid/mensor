@@ -123,8 +123,6 @@ fn a_turn_ends_where_its_prompt_is_answered_and_not_at_another_prompt() {
         "{bound}"
     );
     assert!(view(&bound).ends_with("\nlooking"), "{bound}");
-    // Asked again, a wait that runs out gives only the words it has not given.
-    assert!(!view(&wait(&mut minds)).contains("looking"));
     let outcome = run(&mut minds, "read", json!({"from": 5, "limit": 1}));
     assert!(
         view(&outcome).ends_with("\n#5 outcome: not run: no hand"),
@@ -216,43 +214,11 @@ fn a_wait_ends_changed_when_the_mind_needs_something_and_ended_when_it_has_ended
     );
     assert_eq!(detail(&wait(&mut minds)), "main paused: interrupted");
 
-    // A mind that waits for a hand before the wait is waited on; one that comes to wait during it is not.
-    fake.waits("main", "h2");
-    let asked = run(&mut minds, "ask", json!({"text": "c", "timeout_ms": 300}));
-    assert_eq!(reason(&asked), "bound", "{asked}");
-    assert!(
-        view(&asked).starts_with("main has the prompt; main waits for its hand h2;"),
-        "{asked}"
-    );
-    fake.with("main", |m| m.state = "idle".into());
-    run(&mut minds, "ask", json!({"text": "e", "timeout_ms": 0}));
-    fake.with("main", |m| m.state = "waiting".into());
-    let needs = run(&mut minds, "wait", json!({"timeout_ms": 300}));
-    assert_eq!(reason(&needs), "bound", "{needs}");
-
+    run(&mut minds, "ask", json!({"text": "c", "timeout_ms": 0}));
     fake.push("main", json!({"type": "ended"}), "ended");
     let ended = wait(&mut minds);
     assert_eq!(reason(&ended), "ended", "{ended}");
     assert_eq!(ended["code"], 3);
-}
-
-#[test]
-fn a_mind_that_comes_to_wait_for_a_hand_during_a_wait_ends_it_changed() {
-    let fake = Fake::start(&["main"]);
-    let mut minds = open(&fake, Some("main"));
-    run(&mut minds, "ask", json!({"text": "a", "timeout_ms": 0}));
-    fake.with("main", |m| m.state = "thinking".into());
-    let waited = std::thread::scope(|scope| {
-        let waiter = scope.spawn(|| run(&mut minds, "wait", json!({"timeout_ms": 5000})));
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        fake.waits("main", "h");
-        waiter.join().unwrap()
-    });
-    assert_eq!(reason(&waited), "changed", "{waited}");
-    assert_eq!(
-        detail(&waited),
-        "main waits for its hand h; it goes on when that attaches"
-    );
 }
 
 #[test]
@@ -290,10 +256,13 @@ fn a_read_gives_whole_items_the_newest_first_kept_and_the_next_to_read() {
     );
 
     let unnamed = run(&mut minds, "read", json!({}));
-    assert_eq!(detail(&unnamed), "name the mind: the host has main, other");
+    assert_eq!(
+        detail(&unnamed),
+        "name the mind, or give the policy a default_mind"
+    );
     assert_eq!(
         view(&run(&mut minds, "interrupt", json!({"mind": "main"}))),
-        "main had no turn to stop: it is idle"
+        "main was interrupted: it is idle"
     );
     fake.waits("other", "h2");
     fake.with("main", |m| m.state = "busy".into());
@@ -372,10 +341,6 @@ fn a_host_that_fails_is_said_to_and_the_token_goes_only_in_a_header() {
     refused(
         run(&mut minds, "read", json!({})),
         "does not reach that mind",
-    );
-    refused(
-        run(&mut minds, "read", json!({"mind": "../v1"})),
-        "not a mind's name",
     );
     fake.with("main", |m| m.state = "ended".into());
     fake.fail(

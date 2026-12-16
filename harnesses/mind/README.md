@@ -30,7 +30,7 @@ session serves one call at a time: a wait holds its session until it ends.
 | `ask` | `text` (operand), `mind`, `timeout_ms` (90000, at most 600000; 0 gives the prompt and does not wait), `chars` (4000) | as `wait`, for the turn the prompt starts; done at once with `timeout_ms` 0 |
 | `wait` | `mind`, `timeout_ms`, `chars` | done when the turn rests; changed when it paused or could not ask its model, or the mind came to wait for a hand; ended when the mind has; bound at `timeout_ms`, with how far it got |
 | `read` | `mind`, `from`, `limit` (20, at most 512), `chars` | done: its items from `from`, or its newest, as many whole as `chars` holds, and `next` |
-| `interrupt` | `mind` | done: its state after, or that it had no turn to stop |
+| `interrupt` | `mind` | done: its state after |
 | `stop` | | done: the daemon ends; the minds carry on |
 
 `mind` may be left out when the policy names a `default_mind`. Exit codes: 0 done, 2 changed or bound, 3 ended,
@@ -40,8 +40,7 @@ session serves one call at a time: a wait holds its session until it ends.
 turn ends where the mind rests after its prompt: a step that asks for no tool, with no prompt after what it saw; or a
 pause, or a failure of a request that saw the prompt. It shows the turn's last words whole and the earlier ones cut,
 and nothing after another prompt comes into the turn: `read` gives the rest. A wait that runs out says how far the
-turn got, and shows only the words an earlier wait did not. A mind already waiting for a hand is waited on, as the
-hand may come.
+turn got. A mind already waiting for a hand is waited on, as the hand may come.
 
 A mind's words follow its name at the end of the view. `facts` holds the mind's status as `mind` (`name`, `state` as
 a `Known`, `hands`, `waiting`, `length`), or every mind's as `minds`; `ask` adds its `key` and `stored`; `ask` and
@@ -52,7 +51,7 @@ a `Known`, `hands`, `waiting`, `length`), or every mind's as `minds`; `ask` adds
 
 | Field | |
 |---|---|
-| `url` | The host, `http` or `https`. `http://127.0.0.1:7878` if not given. |
+| `url` | The host. `http://127.0.0.1:7878` if not given. |
 | `default_mind` | The mind a command acts on when it names none. |
 
 ## Hosts

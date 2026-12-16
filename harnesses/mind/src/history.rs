@@ -21,7 +21,10 @@ pub struct Entry {
 /// The kinds of item this harness reads. Any other, or one it cannot read, is `Other`.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[allow(missing_docs)]
+#[expect(
+    missing_docs,
+    reason = "the items and their fields are mensor's own, as its API names them"
+)]
 pub enum Item {
     Prompt {
         #[serde(default)]
@@ -51,13 +54,9 @@ pub enum Item {
         #[serde(default)]
         outcome: Value,
     },
-    /// What a mind waited on came back to it: like a prompt, it starts a turn.
-    Returned {},
     Paused {
         #[serde(default)]
         reason: String,
-        #[serde(default)]
-        seen: Option<u64>,
     },
     Failed {
         #[serde(default)]
@@ -73,7 +72,7 @@ pub enum Item {
 /// One block of a step.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[allow(missing_docs)]
+#[expect(missing_docs, reason = "a step's blocks as mensor's API names them")]
 pub enum Block {
     Text {
         #[serde(default)]
@@ -182,7 +181,7 @@ impl Entry {
                 "branched" => format!("branched from {} at {}", text(value, "from"), value["at"]),
                 kind => kind.to_owned(),
             },
-            Item::Returned {} | Item::Ended {} => self.kind.clone(),
+            Item::Ended {} => self.kind.clone(),
         };
         format!("#{} {}", self.index, clip(&body, LINE))
     }
