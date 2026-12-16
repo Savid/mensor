@@ -115,10 +115,11 @@ android-34 platform; `ANDROID_HOME` defaults to `~/Android/Sdk`), then commit `h
 
 Chrome builds a page's accessibility tree only for an enabled accessibility service, which the helper is not, so its
 elements are Chrome's toolbar and an empty view of the page. When Chrome is in front, a look also reads the page
-through Chrome's DevTools socket (`@chrome_devtools_remote`, there while USB debugging is on; root may connect) and
-lists what its visual viewport shows after Chrome's own elements: links, buttons, fields and boxes to check, and the
-text of each block, up to 300 characters a block, placed in screen units through the bounds of Chrome's view. A tap by
-`text`, a `wait` for a text and `steps` work on them as on any element. Typing goes to the field a tap focused.
+through Chrome's DevTools socket (`@chrome_devtools_remote`, there while USB debugging is on; root or the shell user
+may connect) and lists what its visual viewport shows after Chrome's own elements: links, buttons, fields and boxes to
+check, and the text of each block, up to 300 characters a block, placed in screen units through the bounds of Chrome's
+view. A tap by `text`, a `wait` for a text and `steps` work on them as on any element. Typing goes to the field a tap
+focused.
 
 How it reads (`src/page.rs`):
 
@@ -214,6 +215,54 @@ without `--policy` takes the daemon's. The harness has no list of its own.
 
 `schema` reports `"sessions": "shared"`, whatever the policy: a phone has one screen, so two daemons on one
 device tap, type and launch over each other. A caller runs one session per device at a time.
+
+## Phone setup
+
+What it needs:
+
+- an arm64 phone: the binary is static aarch64;
+- Android 11 or later, the helper's floor (API 30);
+- root through `su`, from Magisk, KernelSU or APatch, granted to Shell: Magisk asks on the phone the first time; in
+  KernelSU or APatch, turn Shell on in the manager's superuser list first, or `su` is not found. The harness also runs
+  as the shell user from `adb shell`; root is for `setup.sh` and its `--boot` hook (in the root manager's
+  `/data/adb/service.d`), and to keep its `--dir` out of the shell user's reach;
+- USB debugging left on, for Chrome's page text and `net` (above);
+- no PIN, pattern or password, if `wake` is to get past the lock screen.
+
+Setting it up:
+
+1. Root the phone, turn on USB debugging, and install adb on the computer.
+2. Build it (see [Building](#building)), push it, and copy it as root to a place only root can write: root runs it. It
+   is one file; the helper's jar is built in.
+
+   ```sh
+   adb push target/aarch64-unknown-linux-musl/harness/android-harness /data/local/tmp/
+   adb shell "su -c 'cp /data/local/tmp/android-harness /data/adb/ && chmod 700 /data/adb/android-harness && rm /data/local/tmp/android-harness'"
+   ```
+
+3. Optional, `setup.sh` for speed: animations off, since the helper waits for accessibility events to go quiet after
+   each act; Chrome and Settings compiled with `speed`; and Wi-Fi low-latency mode, for pages and the caller's link, at
+   some battery cost while the screen is off. It prints the scales and compiles it changed, and a step that fails on
+   stderr, then exits 1. A reboot drops the Wi-Fi mode, and an app update or OTA drops `speed`: `--boot` adds a
+   `service.d` hook that reruns a root-only copy at every boot (logging beside it); between boots, rerun it by hand
+   after a Chrome update. `--revert` resets rather than restores: animations to 1, either app compiled with `speed`
+   back to how it was installed (`speed-profile` before Android 14), low latency off, and the hook removed.
+
+   ```sh
+   adb push harnesses/android/setup.sh /data/local/tmp/
+   adb shell "su -c 'sh /data/local/tmp/setup.sh --boot'"
+   ```
+
+4. Call it as root, with the same `--dir` and `--policy` every time. The first call starts the daemon; a reboot ends
+   it, and the next call starts it again. A policy in a root-only file saves quoting it over adb. To update the binary
+   or change the policy, `stop` it first.
+
+   ```sh
+   adb shell "su -c '/data/adb/android-harness --dir /data/adb/android-harness.d --policy @/data/adb/android-harness.json look'"
+   ```
+
+   Keep `--dir` on `/data`, writable by root only and always used by the same user: it holds the socket, the helper's
+   jar that root runs, and `net`'s cookies and bodies. Keep `light` where only you can create it.
 
 ## Building
 
