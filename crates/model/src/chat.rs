@@ -77,7 +77,7 @@ struct Said<'a> {
     reasoning_details: Option<&'a Value>,
 }
 
-/// What a message says: text, as it always was, or text and images.
+/// What a message says: plain text, or parts when it shows images.
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Text {

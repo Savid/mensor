@@ -113,8 +113,8 @@ enum Part<'a> {
     Other(&'a Value),
 }
 
-/// What a tool's result says: its text alone, as it always was, or its
-/// text and then its images.
+/// What a tool's result says: its text alone, or its text and then the
+/// images it shows.
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Told<'a> {

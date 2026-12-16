@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, VecDeque};
 use mensor_protocol::{CallId, CapabilityDecl, Name};
 use serde_json::Value;
 
+use crate::model::image_tokens;
 use crate::tools::abilities;
-use crate::{Block, Content, Image, Item, Media, Message, Outcome, Quiet, Role, image_tokens};
+use crate::{Block, Content, Image, Item, Media, Message, Outcome, Quiet, Role};
 
 /// What stands before a summary when the model is shown one.
 const SUMMARISED: &str =
