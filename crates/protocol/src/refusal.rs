@@ -33,15 +33,15 @@ impl Refusal {
         Self::Forbidden,
     ];
 
-    /// The WebSocket close code. 4001 is not used.
+    /// The WebSocket close code.
     pub const fn code(self) -> u16 {
         match self {
             Self::Protocol => 4000,
-            Self::UnknownMind => 4002,
-            Self::Replaced => 4003,
-            Self::Released => 4004,
-            Self::Name => 4005,
-            Self::Forbidden => 4006,
+            Self::UnknownMind => 4001,
+            Self::Replaced => 4002,
+            Self::Released => 4003,
+            Self::Name => 4004,
+            Self::Forbidden => 4005,
         }
     }
 
@@ -75,7 +75,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn refusals_close_with_the_codes_the_protocol_names_and_only_4002_is_worth_another_try() {
+    fn refusals_close_with_the_codes_the_protocol_names_and_only_4001_is_worth_another_try() {
         let codes: Vec<(u16, bool)> = Refusal::ALL
             .into_iter()
             .map(|refusal| {
@@ -87,11 +87,11 @@ mod tests {
             codes,
             [
                 (4000, true),
-                (4002, false),
+                (4001, false),
+                (4002, true),
                 (4003, true),
                 (4004, true),
-                (4005, true),
-                (4006, true)
+                (4005, true)
             ]
         );
     }
