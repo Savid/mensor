@@ -31,18 +31,6 @@ With `--json` every reply is the contract's envelope: `view` is the screen; `fac
 
 Exit codes: 0 done, 2 changed, guard or bound, 3 ended, 64 refused, 1 error.
 
-## Policy
-
-The caller's configuration may fix guards for the whole session when the daemon starts, given on every call:
-
-```sh
-tty-harness --policy '{"guard":["password","[Y/n]"]}' run 'apt upgrade'
-```
-
-Every `send`, `run` and `wait` then holds to those guards; a request's `guard` adds to them and cannot take one
-away. A call with another `--policy` is refused (64) until the session is stopped. Without `--policy`, a call takes
-whatever the running daemon has.
-
 ## Sessions
 
 `schema` reports `"sessions": "independent"`: each daemon starts its own shell on its own pseudo-terminal, so
