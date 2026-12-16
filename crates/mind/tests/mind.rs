@@ -5977,19 +5977,8 @@ impl Play {
             "a loaded mind holds something else"
         );
         if matches!(host.mind.state(), State::Idle | State::Ended) {
-            // A host tells the status of a resting mind it has not loaded
-            // from the store, which knows its calls in the background only
-            // while loaded: knowing them from the store needs a migration.
-            let unknowing = |status: Status| Status {
-                background: Vec::new(),
-                report: status.report.map(|report| match report {
-                    Report::Resting { said, .. } => Report::Said(said),
-                    report => report,
-                }),
-                ..status
-            };
-            let now = unknowing(host.mind.status_now());
-            let told = unknowing(told_from_store(&host.stored));
+            let now = host.mind.status_now();
+            let told = told_from_store(&host.stored);
             ensure!(
                 self,
                 told == now,
@@ -6263,6 +6252,26 @@ fn back_as(hello: &Hello) -> Host {
 fn a_call_in_the_background_its_hand_never_read_is_sent_again() {
     let mut host = back_as(&hello("boot-1"));
     assert_eq!(host.sent(), vec![call(1, "sleep 60")]);
+}
+
+#[test]
+fn a_call_in_the_background_its_hand_never_read_does_not_run_once_a_prompt_steered_the_turn() {
+    let mut host = Host::with(backgrounding());
+    host.attach(&hello("boot-1"));
+    host.prompt("tell me when it is done");
+    host.reply(vec![in_background("tu_1", "sleep 60")]);
+    // The hand drops before it reads the call, and the owner changes course
+    // while the model is asked.
+    host.mind.detach(&name("a1"));
+    host.sent();
+    host.prompt("no, leave it");
+    host.attach(&hello("boot-1"));
+    assert!(
+        !host
+            .sent()
+            .iter()
+            .any(|message| matches!(message, FromMind::Call(_)))
+    );
 }
 
 #[test]
@@ -6734,14 +6743,47 @@ fn the_returns_between_two_steps_share_what_one_steps_results_may_hold() {
     host.result(1, json!("\u{1}".repeat(5000)));
     host.result_from("b2", 2, Reply::Output(json!("x".repeat(5000))));
     host.prompt("well?");
-    // What each note quotes, after its first line, with a line saying how
-    // much it left out, and once that later returns are held: each given the
-    // whole budget, they would quote about 7000 bytes.
-    let quoted: usize = (notes(&host).iter())
+    // Each given the whole budget, they would quote about 7000 bytes.
+    let quoted = quoted_by_returns(&host);
+    assert!(quoted < 1500, "{quoted}");
+}
+
+/// How many bytes the notes of returns in the last request quote, after
+/// each one's first line, with a line saying how much it left out, and once
+/// that later returns are held.
+fn quoted_by_returns(host: &Host) -> usize {
+    (notes(host).iter())
         .filter(|note| note.starts_with("(Not from the owner"))
         .filter_map(|note| note.split_once('\n'))
         .map(|(_, quoted)| quoted.len())
-        .sum();
+        .sum()
+}
+
+#[test]
+fn returns_on_either_side_of_a_step_told_in_one_message_share_what_one_steps_results_may_hold() {
+    let mut host = Host::with(Settings {
+        max_results: 1000,
+        ..backgrounding()
+    });
+    host.attach(&hello("boot-1"));
+    host.attach(&hand("b2", "boot-b"));
+    host.attach(&hand("c3", "boot-c"));
+    host.prompt("watch both, and build");
+    host.reply(vec![
+        in_background("tu_1", "a"),
+        own(
+            "tu_2",
+            "background",
+            json!({"tool": "bash", "hand": "b2", "input": {"command": "b"}}),
+        ),
+    ]);
+    // One returns while the model is asked, the other after its step: both
+    // are told after that step.
+    host.result(1, json!("x".repeat(5000)));
+    host.reply(vec![on("tu_3", "c3", "make")]);
+    host.result_from("b2", 2, Reply::Output(json!("y".repeat(5000))));
+    host.result_from("c3", 3, Reply::Output(json!("built")));
+    let quoted = quoted_by_returns(&host);
     assert!(quoted < 1500, "{quoted}");
 }
 
@@ -6760,6 +6802,17 @@ fn a_cancelled_call_frees_its_hand() {
     host.reply(vec![own("tu_2", "cancel", json!({"call": 1}))]);
     host.reply(vec![bash("tu_3", "ls")]);
     assert_eq!(host.sent(), vec![FromMind::Cancel { id: 1 }, call(2, "ls")]);
+}
+
+#[test]
+fn a_hand_cancelled_in_a_step_runs_nothing_else_in_that_step() {
+    let mut host = running_in_background();
+    host.prompt("stop watching that, and watch this");
+    host.reply(vec![
+        own("tu_2", "cancel", json!({"call": 1})),
+        in_background("tu_3", "sleep 5"),
+    ]);
+    assert_eq!(host.sent(), vec![FromMind::Cancel { id: 1 }]);
 }
 
 #[test]

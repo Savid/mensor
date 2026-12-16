@@ -1037,7 +1037,8 @@ impl Mind {
     }
 
     /// Settles a call in the background as a hello says, and says whether to
-    /// send it again.
+    /// send it again: not one a prompt from outside overtook, which does not
+    /// run and wakes nothing.
     fn settle_background(
         &mut self,
         id: CallId,
@@ -1046,14 +1047,17 @@ impl Mind {
         new_boot: bool,
         outputs: &mut Vec<Output>,
     ) -> bool {
-        let outcome = match settled {
-            Settled::Take(reply) => Outcome::from(reply),
-            Settled::Unknown if new_boot => Outcome::Unknown(RESTARTED.into()),
-            Settled::Unknown => Outcome::Unknown(UNHELD.into()),
+        let (outcome, quiet) = match settled {
+            Settled::Take(reply) => (Outcome::from(reply), None),
+            Settled::Unknown if new_boot => (Outcome::Unknown(RESTARTED.into()), None),
+            Settled::Unknown => (Outcome::Unknown(UNHELD.into()), None),
             Settled::Wait => return false,
+            Settled::Resend if self.overtaken(id) => {
+                (Outcome::NotRun(STEERED.into()), Some(Quiet::LetGo))
+            }
             Settled::Resend => return true,
         };
-        self.returned(id, hand, outcome, None, outputs);
+        self.returned(id, hand, outcome, quiet, outputs);
         false
     }
 
@@ -2251,7 +2255,7 @@ impl Mind {
                     {
                         return skip(why);
                     }
-                    if let Some(why) = running_in_background(background, &hand) {
+                    if let Some(why) = self.occupied(background, &hand) {
                         return skip(why);
                     }
                     if busy.contains(&hand) || !self.is_attached(&hand) {
@@ -2389,7 +2393,7 @@ impl Mind {
                 None => return skip("that cannot name a hand".into()),
             }
         };
-        if let Some(why) = running_in_background(background, &hand) {
+        if let Some(why) = self.occupied(background, &hand) {
             return skip(why);
         }
         if !self.is_attached(&hand) {
@@ -2545,7 +2549,7 @@ impl Mind {
         if implicit && let Some(why) = self.moved_since(shown, tool, &hand, capability, operation) {
             return skip(why);
         }
-        if let Some(why) = running_in_background(background, &hand) {
+        if let Some(why) = self.occupied(background, &hand) {
             return skip(why);
         }
         if !self.is_attached(&hand) {
@@ -3259,8 +3263,33 @@ impl Mind {
             .collect()
     }
 
-    pub(crate) fn background(&self) -> Vec<Background> {
+    fn background(&self) -> Vec<Background> {
         background(&self.items)
+    }
+
+    /// Why a tool use may not run on `hand`: it runs one of `background`, or
+    /// one the model cancelled this round, which it may still be stopping.
+    fn occupied(&self, background: &[Background], hand: &Name) -> Option<String> {
+        if let Some(call) = background.iter().find(|call| call.hand == *hand) {
+            return Some(format!(
+                "{hand} runs call {} ({}) in the background, and nothing else until it ends. \
+                 Use another hand, or cancel it and use this one from your next step on.",
+                call.call, call.operation
+            ));
+        }
+        let cancelled = self.round().iter().find_map(|item| match item {
+            Item::Returned {
+                call,
+                hand: of,
+                outcome: Outcome::Unknown(why),
+                ..
+            } if of == hand && why == CANCELLED => Some(call),
+            _ => None,
+        })?;
+        Some(format!(
+            "{hand} may still be stopping call {cancelled}, which you cancelled: \
+             use it from your next step on."
+        ))
     }
 
     /// How many returns held past the wake budget no step has seen.
@@ -3568,16 +3597,6 @@ fn background<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<Background> 
         }
     }
     running
-}
-
-/// Why a tool use may not run on `hand`: it runs one of `background`.
-fn running_in_background(background: &[Background], hand: &Name) -> Option<String> {
-    let call = background.iter().find(|call| call.hand == *hand)?;
-    Some(format!(
-        "{hand} runs call {} ({}) in the background, and nothing else until it ends. \
-         Use another hand, or cancel it and use this one from your next step on.",
-        call.call, call.operation
-    ))
 }
 
 /// What `cancel`, used as `id` with `input`, does next.

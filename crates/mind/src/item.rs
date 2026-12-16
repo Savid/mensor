@@ -252,8 +252,8 @@ pub enum Item {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Quiet {
-    /// The mind let it go: an interrupt, a release, a `cancel`, or a mind made
-    /// from this one.
+    /// The mind let it go: an interrupt, a release, a `cancel`, a prompt from
+    /// outside before its hand read it, or a mind made from this one.
     LetGo,
     /// It ended past [`Settings::max_wakes`](crate::Settings::max_wakes), and
     /// waits for the owner's next prompt.
@@ -262,7 +262,6 @@ pub enum Quiet {
 
 /// A call running in the background.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Background {
     /// The call's id, as the hand knows it.
     pub call: CallId,
