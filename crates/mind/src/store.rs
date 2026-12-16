@@ -146,9 +146,11 @@ impl MindRecord {
 }
 
 /// The kinds of item that say what a mind knows of its hands, its kin and
-/// itself.
-pub const KNOWING: [&str; 8] = [
-    "summary", "attached", "cloned", "released", "forked", "parted", "branched", "ended",
+/// itself, and which calls run in the background: those [`Store::known`]
+/// gives.
+pub const KNOWING: [&str; 10] = [
+    "summary", "attached", "cloned", "released", "forked", "parted", "branched", "ended", "call",
+    "returned",
 ];
 
 /// What a store says of a mind it is not asked to load, which
@@ -281,9 +283,10 @@ pub trait Store: Send + Sync {
         })
     }
 
-    /// The items that say what a mind knows of its hands and its kin, each
-    /// with its index: its last summary and every item of the
-    /// [kinds](KNOWING) from the index that summary names, or from 0.
+    /// The items that say what a mind knows of its hands and its kin, and
+    /// which calls it runs in the background, each with its index: its last
+    /// summary and every item of the kinds [`KNOWING`] from
+    /// the index that summary names, or from 0.
     fn known(&self, name: &Name) -> Result<Vec<(u64, Item)>, StoreError> {
         let (from, items) = self.tail(name)?;
         let known = (from..).zip(items);

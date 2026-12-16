@@ -63,16 +63,16 @@ const SCHEMA: &str = "
     CREATE INDEX summaries ON items (mind, at) WHERE kind = 'summary';
     CREATE INDEX knowing ON items (mind, at)
         WHERE kind IN ('summary', 'attached', 'cloned', 'released', 'forked', 'parted',
-                       'branched', 'ended');
+                       'branched', 'ended', 'call', 'returned');
     CREATE INDEX keys ON items (mind, key) WHERE key IS NOT NULL;
     COMMIT;
 ";
 
 /// The items of one mind's rows, `?2` to `?3`, that say what it knows of
-/// its hands, its kin and itself.
+/// its hands, its kin and itself, and which calls run in the background.
 const KNOWN: &str = "SELECT at, item FROM items WHERE mind = ?1 AND at >= ?2 AND at < ?3 \
      AND kind IN ('summary', 'attached', 'cloned', 'released', 'forked', 'parted', \
-     'branched', 'ended') ORDER BY at";
+     'branched', 'ended', 'call', 'returned') ORDER BY at";
 
 /// A [`Store`] in one `SQLite` database.
 #[derive(Debug)]
@@ -616,7 +616,7 @@ impl Store for SqliteStore {
                 "SELECT name FROM minds WHERE NOT EXISTS (SELECT 1 FROM items INDEXED BY knowing \
                  WHERE items.mind = minds.name AND items.kind = 'ended' \
                  AND items.kind IN ('summary', 'attached', 'cloned', 'released', 'forked', \
-                 'parted', 'branched', 'ended')) ORDER BY made",
+                 'parted', 'branched', 'ended', 'call', 'returned')) ORDER BY made",
             )
             .map_err(backend)?;
         let rows = select

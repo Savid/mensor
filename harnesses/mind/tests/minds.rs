@@ -178,6 +178,55 @@ fn a_wait_without_a_prompt_of_its_own_follows_the_last_prompt_in_the_history() {
 }
 
 #[test]
+fn a_return_that_comes_into_the_turn_is_answered_before_it_ends() {
+    let fake = Fake::start(&["main"]);
+    let mut minds = open(&fake, Some("main"));
+    ask(&mut minds, "watch it");
+    fake.use_tool("main");
+    fake.push(
+        "main",
+        json!({"type": "outcome", "toolUse": "t", "outcome": {"output": "running"}}),
+        "thinking",
+    );
+    // It returns while the model is asked: the step that did not see it is not the end.
+    fake.push(
+        "main",
+        json!({"type": "returned", "call": 1, "hand": "a1", "outcome": {"output": "done"}}),
+        "thinking",
+    );
+    fake.push(
+        "main",
+        json!({"type": "step", "seen": 3, "stop": "end_turn", "content": [{"type": "text", "text": "Still running."}]}),
+        "thinking",
+    );
+    fake.say("main", "It is done.");
+    let done = wait(&mut minds);
+    assert_eq!(
+        view(&done),
+        "main is idle\n\nmain:\nlooking\n\nStill running.\n\nIt is done."
+    );
+}
+
+#[test]
+fn a_wait_without_a_prompt_of_its_own_follows_the_turn_a_return_woke() {
+    let fake = Fake::start(&["main"]);
+    fake.push(
+        "main",
+        json!({"type": "prompt", "text": "watch it"}),
+        "idle",
+    );
+    fake.say("main", "I will.");
+    fake.push(
+        "main",
+        json!({"type": "returned", "call": 1, "hand": "a1", "outcome": {"output": "done"}, "woke": true}),
+        "thinking",
+    );
+    fake.say("main", "It is done.");
+    let done = wait(&mut open(&fake, Some("main")));
+    assert_eq!(view(&done), "main is idle\n\nmain:\nIt is done.");
+}
+
+#[test]
 fn a_prompt_not_yet_taken_up_is_not_answered_because_the_mind_looks_idle() {
     let fake = Fake::start(&["main"]);
     fake.push("main", json!({"type": "prompt", "text": "a"}), "idle");

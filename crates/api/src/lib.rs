@@ -12,7 +12,9 @@ pub mod access;
 
 pub use access::{Access, NotRoot, Token, authorized, cross_site, local, mind_token};
 
-use mensor_mind::{Image, Item, MadeFrom, MindRecord, MindSettings, Outcome, State, Switch, Trim};
+use mensor_mind::{
+    Background, Image, Item, MadeFrom, MindRecord, MindSettings, Outcome, State, Switch, Trim,
+};
 use mensor_protocol::{CallId, Name};
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -148,6 +150,11 @@ pub struct MindStatus {
     pub waiting: Vec<Name>,
     /// The children a `wait` of its turn waits for.
     pub watching: Vec<Name>,
+    /// Its calls running in the background, oldest first.
+    pub background: Vec<Background>,
+    /// How many returns are held past the mind's wake budget for the owner's
+    /// next prompt.
+    pub held: usize,
     /// How many items its history holds.
     pub length: u64,
     /// The model it asks, and how hard, when a switch changed it from the
@@ -429,13 +436,16 @@ mod tests {
             hands: vec![Name::new("a1").unwrap()],
             waiting: vec![Name::new("b2").unwrap()],
             watching: vec![Name::new("m.d3342iuj").unwrap()],
+            background: Vec::new(),
+            held: 0,
             length: 3,
             switched: None,
         };
         assert_eq!(
             serde_json::to_value(status).unwrap(),
             json!({"name": "m", "origin": "root", "state": "working", "hands": ["a1"],
-                   "waiting": ["b2"], "watching": ["m.d3342iuj"], "length": 3})
+                   "waiting": ["b2"], "watching": ["m.d3342iuj"], "background": [], "held": 0,
+                   "length": 3})
         );
         let reply = PromptReply {
             status: Prompted::Accepted,
@@ -642,6 +652,8 @@ mod tests {
             hands: Vec::new(),
             waiting: Vec::new(),
             watching: Vec::new(),
+            background: Vec::new(),
+            held: 0,
             length: 44,
             switched: None,
         };
@@ -649,7 +661,7 @@ mod tests {
             serde_json::to_value(&made).unwrap(),
             json!({"name": "r2", "origin": "from", "from": {"mind": "k", "at": 41, "hand": "vm"},
                    "model": "claude-haiku-5-5", "state": "ended", "hands": [], "waiting": [],
-                   "watching": [], "length": 44})
+                   "watching": [], "background": [], "held": 0, "length": 44})
         );
         // A switched mind says what it was made with, and what it asks now.
         let switched = MindStatus {

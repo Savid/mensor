@@ -412,6 +412,8 @@ impl Host {
             hands,
             waiting: status.waiting,
             watching: status.watching,
+            background: status.background,
+            held: status.held,
             length: status.length,
             switched: status.switched,
         })

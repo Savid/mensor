@@ -16,8 +16,8 @@ use mensor_hand_host::{
     Backoff, BoxFuture, Dial, DialError, Ended, Error, Handle, Link, WebSocket, boot, start,
 };
 use mensor_mind::{
-    Block, Content, Item, MemoryStore, MindRecord, MindSettings, ModelReply, ModelRequest, Origin,
-    Outcome, Role, Settings, State, Stop, Store, StoreError, Trim, Usage,
+    Block, Content, Item, MemoryStore, MindRecord, MindSettings, MindTool, ModelReply,
+    ModelRequest, Origin, Outcome, Role, Settings, State, Stop, Store, StoreError, Trim, Usage,
 };
 use mensor_mind_host::{
     Config, Host, HostError, MindStatus, Model, Prompted, Scripted, Token, mind_token,
@@ -412,6 +412,47 @@ async fn a_prompt_runs_a_command_on_the_hand_and_is_answered() {
     let minds = server.host.minds().await.unwrap();
     assert_eq!(minds.len(), 1);
     assert_eq!(minds[0].mind.origin, Origin::Root);
+}
+
+#[tokio::test]
+async fn a_call_in_the_background_wakes_its_mind_at_rest_when_it_returns() {
+    let server = Server::start(Config {
+        mind: Settings {
+            tools: vec![MindTool::Background],
+            ..Settings::default()
+        },
+        ..Config::default()
+    })
+    .await;
+    let watch = "until [ -f go ]; do sleep 0.05; done; echo seen";
+    server
+        .model
+        .then(vec![own(
+            "tu_1",
+            "background",
+            json!({"tool": "bash", "input": {"command": watch}}),
+        )])
+        .then(vec![text("I will say when it is there.")])
+        .then(vec![text("It is there.")]);
+    let dir = tempfile::tempdir().unwrap();
+    let (_hand, _task) = server.hand(fresh("m", "a1"), dir.path());
+    server.settled("m").await;
+
+    server.prompt("m", "tell me when go is there").await;
+    server.settled("m").await;
+    let status = server.status("m").await.unwrap();
+    assert_eq!(status.background.len(), 1);
+    assert_eq!(said(&server.history("m")), ["I will say when it is there."]);
+
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    eventually("the mind wakes and answers", || async {
+        said(&server.history("m")).len() == 2
+    })
+    .await;
+    server.settled("m").await;
+    assert!(server.status("m").await.unwrap().background.is_empty());
+    let told = told(server.model.requests().last().unwrap());
+    assert!(told.contains("(Not from the owner: call 1, bash"), "{told}");
 }
 
 #[tokio::test]
@@ -845,7 +886,7 @@ async fn the_api_prompts_a_mind_and_follows_its_history() {
     assert_eq!(
         minds,
         json!([{"name": "m", "origin": "root", "state": "idle", "hands": ["a1"],
-                "waiting": [], "watching": [], "length": 3}])
+                "waiting": [], "watching": [], "background": [], "held": 0, "length": 3}])
     );
 
     let history: Value = http

@@ -37,6 +37,16 @@ pub enum Item {
         capability: String,
         operation: String,
         input: Value,
+        #[serde(default)]
+        background: bool,
+    },
+    Returned {
+        call: u64,
+        hand: String,
+        outcome: Value,
+        quiet: Option<String>,
+        #[serde(default)]
+        woke: bool,
     },
     Outcome {
         outcome: Value,
@@ -117,6 +127,9 @@ impl Entry {
                 operation,
                 ..
             } => line_of(&format!("call to {hand}: {capability}.{operation}"), 120),
+            Item::Returned { call, hand, .. } => {
+                line_of(&format!("call {call} on {hand} returned"), 120)
+            }
             Item::Step { .. } if !self.uses().is_empty() => {
                 line_of(&format!("step asking for {}", self.uses().join(", ")), 120)
             }
@@ -147,7 +160,30 @@ impl Entry {
                 capability,
                 operation,
                 input,
-            } => format!("call to {hand}: {capability}.{operation} {input}"),
+                background,
+            } => {
+                let how = if *background {
+                    " in the background"
+                } else {
+                    ""
+                };
+                format!("call{how} to {hand}: {capability}.{operation} {input}")
+            }
+            Item::Returned {
+                call,
+                hand,
+                outcome,
+                quiet,
+                ..
+            } => {
+                let quiet = quiet
+                    .as_ref()
+                    .map_or_else(String::new, |why| format!(" ({})", why.replace('_', " ")));
+                format!(
+                    "call {call} on {hand} returned{quiet}: {}",
+                    outcome_of(outcome)
+                )
+            }
             Item::Outcome { outcome } => format!("outcome: {}", outcome_of(outcome)),
             Item::Paused { reason, .. } => format!("paused: {reason}"),
             Item::Failed { error, .. } => format!("failed: {error}"),

@@ -337,7 +337,7 @@ impl Mind {
         let object = self.known(name)?;
         self.wake(&object).await?;
         let object = object.borrow();
-        // A mind here is never a fork, its one hand is always with it, and
+        // A mind here is never a fork, and its one hand is always with it,
         // so its turn waits for no hand.
         let status = MindStatus {
             mind: MindRecord::root(object.name().clone()),
@@ -345,6 +345,8 @@ impl Mind {
             hands: vec![Name::new(LOCAL).map_err(|error| Problem::new(500, error.to_string()))?],
             waiting: Vec::new(),
             watching: Vec::new(),
+            background: Vec::new(),
+            held: 0,
             length: object.length(),
             switched: None,
         };

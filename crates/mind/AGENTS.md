@@ -38,6 +38,13 @@ forks, and the `Store` trait (`src/store.rs`).
   Hands that come, go or rename a tool while the model answers make it not
   run, never run on a hand the model was not told of. `fork` and
   `clone_hand` without `hand` are checked the same.
+- A call in the background (`MindTool::Background`) is an `Item::Call`
+  with `background`, stored together with the outcome that ends its tool
+  use, before it is sent. How it ends is an `Item::Returned`. A summary
+  carries the calls running at its `from` (`background`). The wake budget
+  (`Settings::max_wakes`) is the owner's: only the owner's prompt renews
+  it. A store's `known` gives `call` and `returned` items too, so a status
+  read from the store knows the calls running.
 - Child names and fork budgets are decided here (`src/fork.rs`), never in a
   host.
 - Minds talk only to their parent and children. `Output::Tell` is a prompt
@@ -46,7 +53,8 @@ forks, and the `Store` trait (`src/store.rs`).
   again when it loads (`Mind::start`).
 - A mind holds only the end of its history: everything after its last
   summary, which carries what it needs from before (`from`, `hands`,
-  `lastCall`, `forksLeft`, `parent`, `children`, `switched`). What reaches further back
+  `lastCall`, `forksLeft`, `parent`, `children`, `switched`, `background`,
+  `woke`). What reaches further back
   asks the store, a page at a time.
 - What a mind looks up (a call, an outcome, the last step) is in the round
   in progress. Only a prompt's key and the last call's id are looked for

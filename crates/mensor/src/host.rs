@@ -39,11 +39,17 @@ pub struct Hosting {
     #[arg(long, default_value = "64", value_parser = forks)]
     max_forks: Forks,
     /// A comma list of the mind's own tools a model is offered, from
-    /// `fork`, `clone_hand`, `release_hand`, `tell` and `wait`; `''` offers
-    /// none. Each is still shown only while it applies. `POST
-    /// /v1/minds/{m}/release` lets a hand go whatever this says.
-    #[arg(long, default_value = "fork,clone_hand,release_hand,tell,wait", value_parser = tools)]
+    /// `fork`, `clone_hand`, `release_hand`, `tell`, `wait` and
+    /// `background`, which brings `cancel` with it; `''` offers none. Each
+    /// is still shown only while it applies. `POST /v1/minds/{m}/release`
+    /// lets a hand go whatever this says.
+    #[arg(long, default_value_t = Tools(MindTool::DEFAULT.to_vec()), value_parser = tools)]
     mind_tools: Tools,
+    /// How many returns from the background may wake a mind at rest after
+    /// the owner last wrote; one that joins a busy turn spends none. Later
+    /// ones are stored and told at the owner's next prompt.
+    #[arg(long, default_value_t = 5)]
+    max_wakes: usize,
     /// The model every mind asks, unless it was made with its own. A name
     /// may start with the API it is asked through: `messages:`, `chat:` or
     /// `responses:`. Without one it is the Messages API if
@@ -176,6 +182,14 @@ fn model_name(said: &str) -> Result<String, String> {
 #[derive(Clone, Debug)]
 struct Tools(Vec<MindTool>);
 
+impl std::fmt::Display for Tools {
+    /// As they are named on the command line.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = self.0.iter().map(|tool| tool.name()).collect();
+        f.write_str(&names.join(","))
+    }
+}
+
 /// The tools named, each once, split at commas. None is none of them.
 fn tools(said: &str) -> Result<Tools, String> {
     let mut tools = Vec::new();
@@ -228,6 +242,7 @@ pub async fn open(hosting: Hosting) -> Result<(Host, TcpListener), String> {
             max_clones: hosting.max_clones,
             max_forks: hosting.max_forks.0,
             tools: hosting.mind_tools.0,
+            max_wakes: hosting.max_wakes,
             ..Settings::default()
         },
         models,

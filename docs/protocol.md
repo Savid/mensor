@@ -27,7 +27,7 @@ results it holds.
 | hand | `hello` | First on every connection: who it is, and where it stands. |
 | hand | `result` `{"id", "output"}`, `{"id", "output", "media"}` or `{"id", "error"}` | A call finished. `output` is any JSON; `media`, images it returned, below; `error` a string. `"media": null` is no media, and `"output": null` beside an `error` is that error. |
 | hand | `refused` `{"id", "reason"}` | A call not above `lastId`, not started. The mind never sends such a call, so the host closes with 4000. |
-| mind | `call` `{"id", "capability", "operation", "input"}` | Do one thing. A hand gets one call at a time. |
+| mind | `call` `{"id", "capability", "operation", "input"}` | Do one thing. A hand gets one call at a time: one a mind runs in the background holds its hand until it ends. |
 | mind | `cancel` `{"id"}` | Stop a running call. Its result follows, as an error. |
 | mind | `ack` `{"ids"}` | These results are stored: forget them. |
 
@@ -118,10 +118,13 @@ A hello settles each call the mind sent that hand with no outcome yet:
 | the `boot` differs from the last one stored for this hand | records every such call as unknown, and sends none again |
 | the call is in `held` | takes that result |
 | it is in `running` | waits for its result, or cancels it if the turn was interrupted meanwhile |
-| its id is above `lastId` | sends it again under the same id, or records it as not run if the turn was interrupted meanwhile |
+| its id is above `lastId` | sends it again under the same id, or records it as not run if, since it was made, the turn was interrupted or a prompt steered it |
 | otherwise: read, and gone | records it as unknown |
 
-The first row that matches decides. Then the mind acks every id in `held`.
+The first row that matches decides. A call the mind ran in the background
+is settled the same way, but an interrupt ends it at once, as unknown. Then the mind acks every id in `held`, and
+cancels every id in `running` it no longer waits on, such as one it let
+go while the hand was away.
 The model is told an unknown call may have run, and to check before
 running it again. A call to a hand that is away waits, unsent, for its
 hello.

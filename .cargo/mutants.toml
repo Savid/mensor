@@ -33,7 +33,7 @@ exclude_re = [
     '^crates/mind/src/window\.rs:.*: replace match guard !media\.is_empty\(\) with true in with_images$',
     # A boundary nobody relies on: a result exactly as long as the note
     # that leaves it out is shown whole, or as the note.
-    '^crates/mind/src/window\.rs:.*: replace > with >= in result$',
+    '^crates/mind/src/window\.rs:.*: replace > with >= in told_of$',
     # A known item at a step's own index is read among the items too, and
     # what is known twice is known once.
     '^crates/mind/src/store\.rs:.*: replace < with <= in Store::recent$',

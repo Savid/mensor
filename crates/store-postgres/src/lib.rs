@@ -60,7 +60,7 @@ const SCHEMA: &str = "
     CREATE INDEX summaries ON items (mind, at) WHERE kind = 'summary';
     CREATE INDEX knowing ON items (mind, at)
         WHERE kind IN ('summary', 'attached', 'cloned', 'released', 'forked', 'parted',
-                       'branched', 'ended');
+                       'branched', 'ended', 'call', 'returned');
     CREATE INDEX keys ON items (mind, key) WHERE key IS NOT NULL;
     CREATE TABLE hold (
         taken bigint NOT NULL -- one more each time a host takes the schema
@@ -146,7 +146,7 @@ const KNOWN: &str = lineage_rows!(
     "items.at, items.item::text",
     "items.at >= $4 \
      AND items.kind IN ('summary', 'attached', 'cloned', 'released', 'forked', 'parted', \
-     'branched', 'ended') ORDER BY items.at"
+     'branched', 'ended', 'call', 'returned') ORDER BY items.at"
 );
 
 const SETTINGS: &str = "SELECT digest, settings::text FROM settings";

@@ -43,7 +43,7 @@ mod tools;
 mod window;
 
 pub use fork::Fork;
-pub use item::{Block, HandRecord, Image, Item, Outcome, Stop, Switch, Usage};
+pub use item::{Background, Block, HandRecord, Image, Item, Outcome, Quiet, Stop, Switch, Usage};
 pub use mensor_protocol::Media;
 pub use mind::{
     AllThinking, Conflict, MAX_IMAGE_BYTES, MIN_IMAGE_BYTES, Mind, NoHand, Output, Prompted,

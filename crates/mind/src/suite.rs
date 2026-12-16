@@ -36,6 +36,7 @@ macro_rules! store_suite {
             a_lineage_tens_of_generations_deep_reads_whole,
             an_outcome_with_images_reads_back_whole,
             images_are_listed_and_loaded_without_the_data_no_window_shows,
+            a_status_knows_the_calls_in_the_background_made_before_the_last_step,
         );
     };
     (@each $attributes:tt $make:expr; $($test:ident),* $(,)?) => {
@@ -159,6 +160,72 @@ pub fn images_are_listed_and_loaded_without_the_data_no_window_shows(store: &dyn
         let recent = store.recent(&name(mind)).unwrap();
         assert_eq!(recent.items, bare, "{mind}");
     }
+}
+
+/// A mind's status, told from what the store gives, knows the calls it runs
+/// in the background, made before its last step and through its parent's
+/// items, and not those that returned.
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "a test: panicking is how it fails"
+)]
+pub fn a_status_knows_the_calls_in_the_background_made_before_the_last_step(store: &dyn Store) {
+    let in_background = |tool_use: &str, id| {
+        let step = Item::Step {
+            seen: 0,
+            content: vec![crate::Block::ToolUse {
+                id: tool_use.into(),
+                name: "background".into(),
+                input: json!({"tool": "bash", "input": {"command": "sleep 60"}}),
+            }],
+            stop: Stop::ToolUse,
+            usage: Usage::default(),
+            model: None,
+            under: None,
+        };
+        let call = Item::Call {
+            id,
+            hand: name("a1"),
+            tool_use: tool_use.into(),
+            capability: "commands".into(),
+            operation: "bash".into(),
+            input: json!({"command": "sleep 60"}),
+            background: true,
+        };
+        let running = Item::Outcome {
+            tool_use: tool_use.into(),
+            call: Some(id),
+            outcome: Outcome::Output(json!({"call": id})),
+        };
+        [step, call, running]
+    };
+    root(store, "a1", &["watch"]);
+    store
+        .append(&name("a1"), &in_background("tu_1", 1))
+        .unwrap();
+    fork(store, "b7", "a1", 4);
+    store
+        .append(&name("b7"), &in_background("tu_2", 2))
+        .unwrap();
+    let returned = Item::Returned {
+        call: 2,
+        hand: name("a1"),
+        outcome: Outcome::Output(json!("done")),
+        quiet: None,
+        woke: false,
+    };
+    let rest = Item::Step {
+        seen: 8,
+        content: Vec::new(),
+        stop: Stop::EndTurn,
+        usage: Usage::default(),
+        model: None,
+        under: None,
+    };
+    store.append(&name("b7"), &[returned, rest]).unwrap();
+    let status = crate::Mind::status(name("b7"), store.recent(&name("b7")).unwrap());
+    let running: Vec<_> = status.background.iter().map(|call| call.call).collect();
+    assert_eq!(running, [1]);
 }
 
 /// A history reads back whole, or from any index.
@@ -742,6 +809,8 @@ fn summary(from: u64) -> Item {
         parent: None,
         children: Vec::new(),
         switched: None,
+        background: Vec::new(),
+        woke: 0,
     }
 }
 
