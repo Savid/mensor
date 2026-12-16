@@ -16,7 +16,7 @@ check: fmt-check lint test deny boundary ## Everything a change must pass: menso
 check-mensor: fmt-check lint-mensor test-mensor test-tty deny boundary ## What a change to mensor must pass
 
 .PHONY: check-harnesses
-check-harnesses: fmt-check lint-harnesses test-harnesses test-tty deny boundary ## What a change to a harness must pass (the browser's tests need CHROMIUM_BIN, tty's zsh)
+check-harnesses: fmt-check lint-harnesses test-harnesses test-tty deny boundary ## What a change to a harness must pass (the browser's tests need CHROMIUM_BIN, tty's zsh, lint shellcheck)
 
 .PHONY: fmt
 fmt: ## Format every crate
@@ -30,19 +30,21 @@ fmt-check: ## Fail if anything is not formatted
 WASM_CRATES := -p mensor-protocol -p mensor-mind -p mensor-hand -p mensor-model -p mensor-api -p mensor-object -p mensor-cloudflare
 
 .PHONY: lint
-lint: lint-mensor lint-harnesses ## Clippy on every target and feature, the pure crates for wasm too, and the docs, warnings refused
+lint: lint-mensor lint-harnesses ## Clippy on every target and feature, the pure crates for wasm too, the docs, and shellcheck on every script, warnings refused
 
 .PHONY: lint-mensor
 lint-mensor:
 	cargo clippy --all-targets --all-features --locked -- -D warnings
 	cargo clippy $(WASM_CRATES) --target wasm32-unknown-unknown --all-features --locked -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps --locked --quiet
+	shellcheck $$(git ls-files '*.sh' ':!:harnesses/')
 
 .PHONY: lint-harnesses
 lint-harnesses:
 	$(NEED_HARNESSES)
 	cargo clippy $(HARNESSES) --all-targets --all-features --locked -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc $(HARNESSES) --all-features --no-deps --locked --quiet
+	shellcheck $$(git ls-files 'harnesses/*.sh')
 
 .PHONY: test
 test: test-mensor test-harnesses test-tty ## Every test, the end-to-end ones and the real tty-harness included
