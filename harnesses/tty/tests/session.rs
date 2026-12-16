@@ -25,6 +25,8 @@ impl Session {
         )
         .unwrap();
         std::fs::write(root.join("home/.zshrc"), "PS1='$ '\n").unwrap();
+        // Ubuntu's /etc/zsh/zshrc runs compinit, which stops at a prompt about insecure directories.
+        std::fs::write(root.join("home/.zshenv"), "skip_global_compinit=1\n").unwrap();
         Session { root }
     }
 
@@ -300,10 +302,10 @@ fn stop_ends_the_whole_process_group_and_is_idempotent() {
 
 #[test]
 fn zsh_is_integrated_too() {
-    if !Path::new("/usr/bin/zsh").exists() && !Path::new("/bin/zsh").exists() {
-        assert!(std::env::var_os("CI").is_none(), "CI must have zsh");
-        return;
-    }
+    assert!(
+        Path::new("/usr/bin/zsh").exists() || Path::new("/bin/zsh").exists(),
+        "this test needs zsh"
+    );
     let s = Session::new("zsh");
     let (code, r) = s.call(&["start", "--rows", "8", "--cols", "40", "zsh"]);
     assert_eq!(

@@ -1,7 +1,7 @@
 //! The harness against a real Chromium and a site served here, each request checked and merged with the policy as
 //! the daemon does.
 //!
-//! Runs only with `CHROMIUM_BIN` set to a Chromium or Chrome binary:
+//! Needs `CHROMIUM_BIN` set to a Chromium or Chrome binary:
 //! `CHROMIUM_BIN=$(which chromium) cargo test -p browser-harness --test browser`.
 
 use std::io::{Read, Write};
@@ -15,16 +15,11 @@ use harness_kit::daemon::{Rules, parse};
 use harness_kit::{Harness, Reason, Reply};
 use serde_json::{Value, json};
 
-fn chromium() -> bool {
-    let set = std::env::var_os("CHROMIUM_BIN").is_some();
+fn needs_chromium() {
     assert!(
-        set || std::env::var_os("CI").is_none(),
-        "CI must set CHROMIUM_BIN"
+        std::env::var_os("CHROMIUM_BIN").is_some(),
+        "these tests need CHROMIUM_BIN set to a Chromium or Chrome binary"
     );
-    if !set {
-        eprintln!("CHROMIUM_BIN is not set: skipped");
-    }
-    set
 }
 
 /// A directory for one test, removed when it ends.
@@ -320,9 +315,7 @@ fn start(name: &str, policy: Value) -> (Harnessed, u16, Arc<Mutex<Vec<String>>>)
 
 #[test]
 fn a_page_is_read_filled_in_and_shown() {
-    if !chromium() {
-        return;
-    }
+    needs_chromium();
     let (mut h, port, _) = start("form", json!({"allow": ["127.0.0.1"]}));
     let site = format!("http://127.0.0.1:{port}");
 
@@ -389,9 +382,7 @@ fn a_page_is_read_filled_in_and_shown() {
 
 #[test]
 fn the_allow_list_refuses_other_hosts_however_the_page_gets_there() {
-    if !chromium() {
-        return;
-    }
+    needs_chromium();
     let (mut h, port, _) = start("allow", json!({"allow": ["127.0.0.1"]}));
     let site = format!("http://127.0.0.1:{port}");
 
@@ -469,9 +460,7 @@ fn the_allow_list_refuses_other_hosts_however_the_page_gets_there() {
 
 #[test]
 fn a_request_narrows_the_hosts_while_it_runs() {
-    if !chromium() {
-        return;
-    }
+    needs_chromium();
     let (mut h, port, _) = start("narrow", json!({"allow": ["127.0.0.1", "localhost"]}));
     let site = format!("http://127.0.0.1:{port}");
     let page = h.ok(
@@ -499,9 +488,7 @@ fn a_request_narrows_the_hosts_while_it_runs() {
 
 #[test]
 fn tabs_keys_and_waiting_and_the_browser_goes_with_its_harness() {
-    if !chromium() {
-        return;
-    }
+    needs_chromium();
     let profile = TestDir::new("profile-tabs");
     let needle = profile.path().display().to_string();
     let (mut h, port, _) = start("tabs", json!({"allow": ["127.0.0.1"], "profile": needle}));
@@ -553,9 +540,7 @@ fn tabs_keys_and_waiting_and_the_browser_goes_with_its_harness() {
 
 #[test]
 fn eval_is_there_only_when_turned_on_and_a_dead_browser_starts_again() {
-    if !chromium() {
-        return;
-    }
+    needs_chromium();
     let profile = TestDir::new("profile-eval");
     let needle = profile.path().display().to_string();
     let mut h = Harnessed::new("eval", json!({"eval": true, "profile": needle}));
@@ -602,9 +587,7 @@ fn eval_is_there_only_when_turned_on_and_a_dead_browser_starts_again() {
 
 #[test]
 fn a_frame_of_another_site_is_checked_too_and_what_it_starts() {
-    if !chromium() {
-        return;
-    }
+    needs_chromium();
     // 127.0.0.1 and localhost are allowed and are different sites, so the inner frame runs in a process, and a
     // target, of its own.
     let (mut h, port, hits) = start("frames", json!({"allow": ["127.0.0.1", "localhost"]}));
@@ -634,9 +617,7 @@ fn a_frame_of_another_site_is_checked_too_and_what_it_starts() {
 
 #[test]
 fn a_page_reaches_no_other_host_by_any_request_and_no_websocket() {
-    if !chromium() {
-        return;
-    }
+    needs_chromium();
     let (mut h, port, hits) = start("leaks", json!({"allow": ["127.0.0.1"]}));
     let page = h.call(
         "open",
@@ -652,9 +633,7 @@ fn a_page_reaches_no_other_host_by_any_request_and_no_websocket() {
 
 #[test]
 fn private_networks_are_refused_unless_allowed() {
-    if !chromium() {
-        return;
-    }
+    needs_chromium();
     let (mut h, port, hits) = start("private", json!({}));
     for url in [
         format!("http://127.0.0.1:{port}/"),
@@ -679,9 +658,7 @@ fn private_networks_are_refused_unless_allowed() {
 
 #[test]
 fn refs_of_a_page_that_went_away_act_on_nothing() {
-    if !chromium() {
-        return;
-    }
+    needs_chromium();
     let (mut h, port, _) = start("stale", json!({"allow": ["127.0.0.1", "localhost"]}));
     let page = h.ok(
         "open",
@@ -704,9 +681,7 @@ fn refs_of_a_page_that_went_away_act_on_nothing() {
 
 #[test]
 fn moving_within_a_page_is_quick_and_wait_reads_all_of_it() {
-    if !chromium() {
-        return;
-    }
+    needs_chromium();
     let (mut h, port, _) = start("anchors", json!({"allow": ["127.0.0.1"]}));
     let site = format!("http://127.0.0.1:{port}");
     let page = h.ok("open", json!({"url": format!("{site}/anchors")}));
@@ -754,9 +729,7 @@ fn moving_within_a_page_is_quick_and_wait_reads_all_of_it() {
 
 #[test]
 fn shift_types_a_capital() {
-    if !chromium() {
-        return;
-    }
+    needs_chromium();
     let (mut h, port, _) = start("shift", json!({"allow": ["127.0.0.1"]}));
     let page = h.ok("open", json!({"url": format!("http://127.0.0.1:{port}/")}));
     let field = ref_of(&page, "textbox \"Fruit\"");
@@ -769,9 +742,7 @@ fn shift_types_a_capital() {
 
 #[test]
 fn a_dialog_stops_the_action_and_waits_for_the_caller() {
-    if !chromium() {
-        return;
-    }
+    needs_chromium();
     let (mut h, port, _) = start("dialog", json!({"allow": ["127.0.0.1"]}));
     let page = h.ok(
         "open",
@@ -806,9 +777,7 @@ fn a_dialog_stops_the_action_and_waits_for_the_caller() {
 
 #[test]
 fn downloads_stop_at_their_cap() {
-    if !chromium() {
-        return;
-    }
+    needs_chromium();
     let port = serve(1);
     let downloads = TestDir::new("downloads");
     let mut h = Harnessed::new(
