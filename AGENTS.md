@@ -13,9 +13,9 @@ what they say to each other.
 ```bash
 make check    # fmt-check, lint, test, deny and boundary, over mensor and the harnesses: a change is done when this exits 0
 make check-mensor       # fmt-check, deny and boundary, with lint and test (test-tty too) over mensor's crates only
-make check-harnesses    # fmt-check, deny and boundary, with lint and test over the harnesses only (CHROMIUM_BIN runs the browser's real tests)
+make check-harnesses    # fmt-check, deny and boundary, with lint and test over the harnesses only, test-tty too
 make fmt      # rustfmt
-make lint     # clippy on every target and feature (the pure crates for wasm too), pedantic, and the docs: warnings refused
+make lint     # clippy on every target and feature (the pure crates for wasm too), pedantic for mensor's crates, and the docs: warnings refused
 make test     # every native test, the end-to-end ones and the real tty-harness included
 make deny     # cargo-deny: advisories, licences, duplicate versions, sources
 make tools    # installs the pinned cargo-deny and worker-build
@@ -66,11 +66,17 @@ While iterating, test the crate you touched: `cargo test -p mensor-mind`.
   and the harnesses built on it: `tty`, `android`, `browser` and `amp`.
   Each is a program mensor runs through `--harness`, not a library it links.
 - Neither side depends on the other: `make boundary` checks both, over
-  every dependency a crate reaches, and the relative paths and symlinks
-  that could reach across. A package's side is its folder, `crates/` or
-  `harnesses/`, never its name.
-- `test-tty`, in `check-mensor` and `make test`, builds tty-harness to run
-  the hand against: the one use of a harness by mensor, at test time only.
+  every dependency a crate reaches with every feature on, the relative
+  paths a tracked file names, and symlinks. A path built at compile time,
+  by `concat!` or a build script, is not caught: do not build one. A
+  package's side is its folder, `crates/` or `harnesses/`, never its name.
+- The two sides share one lock, toolchain and `deny.toml`, so a harness
+  that adds a second version of a crate mensor uses fails `make deny`.
+- `test-tty`, in both `check-mensor` and `check-harnesses`, builds
+  tty-harness to run the hand against: the one use of a harness by mensor,
+  at test time only.
+- The browser's tests need `CHROMIUM_BIN` and tty's need zsh, as CI has:
+  without them `make check` fails.
 - A harness follows its own `AGENTS.md` and `README.md`, not this file's
   Rust rules: the workspace lints do not apply to it, and it is built with
   `--profile harness` (opt-level 3), not the size-built release profile.
