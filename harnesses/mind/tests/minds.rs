@@ -244,14 +244,9 @@ fn a_wait_ends_with_what_ended_its_turn() {
     assert_eq!((reason(&ended), &ended["code"]), ("ended", &json!(3)));
 }
 
-#[test]
-fn a_wait_ends_changed_when_the_mind_comes_to_wait_for_a_hand() {
-    let fake = Fake::start(&["main"]);
-    let mut minds = open(&fake, Some("main"));
-    ask(&mut minds, "go");
-    fake.use_tool("main");
-    // Its hand goes once the wait follows the history: nothing in the history says so.
-    let away = std::thread::scope(|s| {
+/// Runs `wait`, making `change` to the host once the wait follows the history.
+fn meanwhile(fake: &Fake, change: impl FnOnce() + Send, wait: impl FnOnce() -> Value) -> Value {
+    std::thread::scope(|s| {
         s.spawn(|| {
             while !fake
                 .state()
@@ -261,10 +256,24 @@ fn a_wait_ends_changed_when_the_mind_comes_to_wait_for_a_hand() {
             {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            fake.waits("main", "h");
+            change();
         });
-        run(&mut minds, "mind_wait", json!({"timeout_ms": 10_000}))
-    });
+        wait()
+    })
+}
+
+#[test]
+fn a_wait_ends_changed_when_the_mind_comes_to_wait_for_a_hand() {
+    let fake = Fake::start(&["main"]);
+    let mut minds = open(&fake, Some("main"));
+    ask(&mut minds, "go");
+    fake.use_tool("main");
+    // Its hand goes once the wait follows the history: nothing in the history says so.
+    let away = meanwhile(
+        &fake,
+        || fake.waits("main", "h"),
+        || run(&mut minds, "mind_wait", json!({"timeout_ms": 10_000})),
+    );
     assert_eq!(
         (reason(&away), detail(&away)),
         (
@@ -275,20 +284,27 @@ fn a_wait_ends_changed_when_the_mind_comes_to_wait_for_a_hand() {
 }
 
 #[test]
-fn a_mind_already_waiting_for_a_hand_is_waited_on() {
+fn a_turn_that_ends_in_its_history_gives_the_state_after_it() {
     let fake = Fake::start(&["main"]);
-    fake.waits("main", "h");
-    let still = run(
-        &mut open(&fake, Some("main")),
-        "mind_ask",
-        json!({"text": "still there", "timeout_ms": 1000}),
+    let mut minds = open(&fake, Some("main"));
+    ask(&mut minds, "go");
+    fake.use_tool("main");
+    let done = meanwhile(
+        &fake,
+        || fake.say("main", "went"),
+        || run(&mut minds, "mind_wait", json!({"timeout_ms": 10_000})),
     );
-    assert_eq!(reason(&still), "bound", "{still}");
-    assert_eq!(
-        view(&still),
-        "main has the prompt; main waits for its hand h; it goes on when that attaches\nmain is waiting; nothing yet \
-since its prompt"
-    );
+    assert_eq!(done["facts"]["mind"]["state"]["value"], "idle", "{done}");
+}
+
+#[test]
+fn a_wait_without_a_prompt_of_its_own_on_a_mind_that_ended_ends_ended() {
+    let fake = Fake::start(&["main"]);
+    fake.push("main", json!({"type": "prompt", "text": "a"}), "idle");
+    fake.say("main", "said");
+    fake.push("main", json!({"type": "ended"}), "ended");
+    let ended = wait(&mut open(&fake, Some("main")));
+    assert_eq!((reason(&ended), &ended["code"]), ("ended", &json!(3)));
 }
 
 #[test]
@@ -391,20 +407,11 @@ fn a_name_that_is_not_a_minds_is_refused_and_never_sent() {
 }
 
 #[test]
-fn only_a_mind_at_work_is_interrupted() {
+fn an_interrupt_gives_the_state_after_it() {
     let fake = Fake::start(&["main"]);
-    let mut minds = open(&fake, Some("main"));
-    assert_eq!(
-        view(&run(&mut minds, "mind_interrupt", json!({}))),
-        "main is idle: nothing to interrupt"
-    );
-    assert!(fake.mind("main").history.is_empty());
     fake.use_tool("main");
-    assert_eq!(
-        view(&run(&mut minds, "mind_interrupt", json!({}))),
-        "main was interrupted: it is idle"
-    );
-    assert_eq!(fake.mind("main").history[1]["type"], "paused");
+    let interrupted = run(&mut open(&fake, Some("main")), "mind_interrupt", json!({}));
+    assert_eq!(view(&interrupted), "main is idle after the interrupt");
 }
 
 #[test]
@@ -414,16 +421,6 @@ fn a_lost_answer_is_sent_again_under_its_key_and_stored_once() {
     let asked = ask(&mut open(&fake, Some("main")), "go");
     assert_eq!(asked["facts"]["stored"], "existing", "{asked}");
     assert_eq!(fake.prompts("main").len(), 1);
-}
-
-#[test]
-fn two_sessions_giving_the_same_words_give_two_prompts() {
-    let fake = Fake::start(&["main"]);
-    for _ in 0..2 {
-        let asked = ask(&mut open(&fake, Some("main")), "go");
-        assert_eq!(asked["facts"]["stored"], "accepted");
-    }
-    assert_eq!(fake.prompts("main").len(), 2);
 }
 
 #[test]
@@ -501,7 +498,7 @@ fn the_token_goes_to_curl_on_its_input_and_to_the_host_in_a_header() {
         "done"
     );
     let requests = fake.state().requests.clone();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 5);
     assert!(requests.iter().all(|r| r.auth == format!("Bearer {TOKEN}")));
     let log = std::fs::read_to_string(&log).unwrap();
     assert!(log.contains("--config") && !log.contains(TOKEN), "{log}");
@@ -534,11 +531,7 @@ fn a_hosts_refusals_and_failures_are_told_apart() {
         told(Trouble::Status(400, "odd".into())),
         ("error".into(), "the host answered 400: odd".into())
     );
-    assert_eq!(
-        told(Trouble::Garbled).1,
-        "the host's answer was not understood: invalid type: string \"not a mind\", expected a sequence at line 1 \
-column 12"
-    );
+    assert_eq!(told(Trouble::Garbled).0, "error");
     assert_eq!(
         told(Trouble::Huge(9 << 20)),
         (

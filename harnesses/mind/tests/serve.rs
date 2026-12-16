@@ -224,7 +224,7 @@ fn a_real_mind_is_asked_answers_is_interrupted_and_waits_for_its_hand() {
     until(&mut ours, "minds", "main: thinking");
     let interrupted = run(&mut ours, "mind_interrupt", &json!({}));
     assert!(
-        text(&interrupted, "view").starts_with("main was interrupted: it is "),
+        text(&interrupted, "view").ends_with(" after the interrupt"),
         "{interrupted}"
     );
     let paused = run(&mut ours, "mind_wait", &json!({"timeout_ms": 5000}));

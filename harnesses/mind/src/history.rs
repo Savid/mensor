@@ -24,41 +24,28 @@ pub struct Entry {
 )]
 pub enum Item {
     Prompt {
-        #[serde(default)]
         key: Option<String>,
-        #[serde(default)]
         text: String,
-        #[serde(default)]
         from: Option<String>,
     },
     Step {
-        #[serde(default)]
         seen: u64,
-        #[serde(default)]
         content: Vec<Block>,
     },
     Call {
-        #[serde(default)]
         hand: String,
-        #[serde(default)]
         capability: String,
-        #[serde(default)]
         operation: String,
-        #[serde(default)]
         input: Value,
     },
     Outcome {
-        #[serde(default)]
         outcome: Value,
     },
     Paused {
-        #[serde(default)]
         reason: String,
     },
     Failed {
-        #[serde(default)]
         error: String,
-        #[serde(default)]
         seen: Option<u64>,
     },
     Ended {},
@@ -72,11 +59,9 @@ pub enum Item {
 #[expect(missing_docs, reason = "a step's blocks as mensor's API names them")]
 pub enum Block {
     Text {
-        #[serde(default)]
         text: String,
     },
     ToolUse {
-        #[serde(default)]
         name: String,
     },
     #[serde(other)]

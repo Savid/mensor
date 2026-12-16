@@ -12,7 +12,7 @@ use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use harness_kit::{Args, Field, Harness, Known, Reason, Reply, Sessions, Spec, Trace};
+use harness_kit::{Args, Field, Harness, Known, Reason, Reply, Sessions, Spec};
 use serde_json::{Value, json};
 
 use api::{Api, Events, Failure, RETRY_DELAY, Status};
@@ -331,9 +331,9 @@ impl Minds {
     }
 
     /// Follows `turn` on the mind's history as it is stored until the turn ends, the mind needs something or ends, or
-    /// the time runs out. The mind's state is read first, whatever the time given, and again only once the history
-    /// has been quiet a while. `was_waiting` says whether the mind waited for a hand before, when known: one that did
-    /// is waited on, as the hand may come.
+    /// the time runs out. The mind's state is read first, whatever the time given, and again once the history has
+    /// been quiet a while or the turn ends in it. `was_waiting` says whether the mind waited for a hand before, when
+    /// known: one that did is waited on, as the hand may come.
     fn follow(
         &mut self,
         mind: &str,
@@ -352,7 +352,6 @@ impl Minds {
         turn.begin(status.length);
         let mut waiting = was_waiting.unwrap_or(status.state == "waiting");
         let mut events = None;
-        let mut looks = 1u32;
         let reason = loop {
             let needs = status.state == "waiting" && !waiting;
             waiting = status.state == "waiting";
@@ -360,7 +359,14 @@ impl Minds {
                 break reason;
             }
             match self.read_on(mind, &mut turn, &mut events, &status, until) {
-                Ok(Some(reason)) => break reason,
+                // The state read before the items that ended the turn may be past.
+                Ok(Some(reason)) => match self.api.mind(mind, Instant::now() + CALL) {
+                    Ok(now) => {
+                        status = now;
+                        break reason;
+                    }
+                    Err(failure) => return Self::failed(&failure),
+                },
                 Ok(None) => {}
                 Err(Failure::Late) => break Reason::Bound,
                 // The host may be back in a moment: the history is read again from where it stopped.
@@ -374,7 +380,6 @@ impl Minds {
             if Instant::now() >= until {
                 break Reason::Bound;
             }
-            looks += 1;
             match self.api.mind(mind, until) {
                 Ok(now) => status = now,
                 Err(Failure::Late) => break Reason::Bound,
@@ -382,17 +387,7 @@ impl Minds {
                 Err(failure) => return Self::failed(&failure),
             }
         };
-        let mut trace = Trace::new();
-        trace.push(
-            "followed",
-            &format!(
-                "{} items, its state read {looks} times, in {} ms",
-                turn.read,
-                began.elapsed().as_millis()
-            ),
-        );
         self.answer(mind, &turn, &status, reason, chars)
-            .trace(trace)
     }
 
     /// Reads `turn`'s history on, from where it stopped, until the turn ends, the history is quiet for `QUIET`, or
@@ -542,19 +537,9 @@ impl Minds {
     }
 
     fn interrupt(&self, mind: &str) -> Reply {
-        let until = Instant::now() + CALL;
-        let status = match self.api.mind(mind, until) {
-            Ok(status) => status,
-            Err(failure) => return Self::failed(&failure),
-        };
-        if matches!(status.state.as_str(), "idle" | "ended") {
-            return Reply::new(Reason::Done, "")
-                .view(format!("{mind} is {}: nothing to interrupt", status.state))
-                .facts(&json!({"mind": self.fact(&status)}));
-        }
-        match self.api.interrupt(mind, until) {
+        match self.api.interrupt(mind, Instant::now() + CALL) {
             Ok(status) => Reply::new(Reason::Done, "")
-                .view(format!("{mind} was interrupted: it is {}", status.state))
+                .view(format!("{mind} is {} after the interrupt", status.state))
                 .facts(&json!({"mind": self.fact(&status)})),
             Err(failure) => Self::failed(&failure),
         }
@@ -569,8 +554,6 @@ struct Turn {
     before: u64,
     /// The next index to read.
     cursor: u64,
-    /// How many items were read.
-    read: u64,
     /// The prompt's index, once read.
     prompt: Option<u64>,
     /// The last prompt read, from the turn's own on: a step that saw it has answered every one.
@@ -598,7 +581,6 @@ impl Turn {
             key: asked.map(|a| a.key.clone()),
             before: 0,
             cursor: asked.map_or(0, |a| a.from),
-            read: 0,
             prompt: None,
             latest: None,
             said: Said::default(),
@@ -620,14 +602,12 @@ impl Turn {
     /// The next item of the history: where a turn rests, as the mind itself tells it, or another prompt joins it.
     fn take(&mut self, entry: &Entry) {
         self.cursor = entry.index.saturating_add(1);
-        self.read += 1;
         let prompt = matches!(entry.item, Item::Prompt { .. });
         match &self.key {
             None if prompt && entry.index < self.before => {
                 *self = Turn {
                     before: self.before,
                     cursor: self.cursor,
-                    read: self.read,
                     prompt: Some(entry.index),
                     latest: Some(entry.index),
                     ..Turn::new(None)
@@ -646,6 +626,9 @@ impl Turn {
             _ => {}
         }
         if self.end.is_some() {
+            if matches!(entry.item, Item::Ended {}) {
+                self.end = Some(End::Ended);
+            }
             return;
         }
         let saw_prompt = |seen: u64| self.prompt.is_none_or(|p| seen > p);
@@ -685,14 +668,15 @@ impl Turn {
         if self.key.is_none() && self.cursor < self.before {
             return None;
         }
+        if matches!(self.end, Some(End::Ended)) || status.state == "ended" {
+            return Some(Reason::Ended);
+        }
         match &self.end {
-            Some(End::Ended) => return Some(Reason::Ended),
             Some(End::Rest) if self.joined.is_none() => return Some(Reason::Done),
             Some(_) => return Some(Reason::Changed),
             None => {}
         }
         match status.state.as_str() {
-            "ended" => Some(Reason::Ended),
             _ if needs => Some(Reason::Changed),
             // Following no prompt, nothing under way and the history read to its end is the end. A prompt's turn ends
             // only where the history says it did: an idle state may come before the mind takes it up.

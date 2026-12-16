@@ -83,10 +83,8 @@ pub struct Status {
     /// `idle`, `thinking`, `working`, `waiting` or `ended`.
     pub state: String,
     /// Its hands that are connected.
-    #[serde(default)]
     pub hands: Vec<String>,
     /// The hands its turn waits for.
-    #[serde(default)]
     pub waiting: Vec<String>,
     /// How many items its history holds.
     pub length: u64,
@@ -303,7 +301,7 @@ impl Api {
                 Failure::Late
             } else {
                 let why = String::from_utf8_lossy(&out.stderr);
-                Failure::Unreached(harness_kit::reply::clip(why.trim(), 300).to_owned())
+                Failure::Unreached(crate::history::line_of(&why, 300))
             }
         };
         let Some(at) = stdout
@@ -454,10 +452,8 @@ fn problem(code: u16, body: &[u8], tokened: bool) -> Failure {
     if code == 401 && !tokened {
         return Failure::NoToken;
     }
-    let why = serde_json::from_slice::<Problem>(body).map_or_else(
-        |_| harness_kit::reply::clip(&String::from_utf8_lossy(body), 300).to_owned(),
-        |p| p.detail,
-    );
+    let why = serde_json::from_slice::<Problem>(body)
+        .map_or_else(|_| String::from_utf8_lossy(body).into_owned(), |p| p.detail);
     Failure::Status(code, crate::history::line_of(&why, 300))
 }
 

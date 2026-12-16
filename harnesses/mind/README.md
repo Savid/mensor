@@ -20,10 +20,10 @@ mind-harness stop
 ```
 
 A mind drives another through a hand that runs this harness. The hand runs it with a cleared environment, so the
-token is passed by name, and a hand with no `commands` keeps it from any shell the driving mind could read it with:
+token is passed by name:
 
 ```sh
-MIND_TOKEN=$(mensor token --mind main) mensor hand --mind boss --hand minds --capabilities '' \
+MIND_TOKEN=$(mensor token --mind main) mensor hand --mind boss --hand minds \
   --harness mind=/usr/local/bin/mind-harness \
   --harness-policy mind='{"url": "http://127.0.0.1:7878", "default_mind": "main"}' \
   --harness-env mind=MIND_TOKEN
@@ -40,12 +40,12 @@ session serves one call at a time: a wait holds its session until it ends, even 
 | `mind_ask` | `text` (operand), `mind`, `timeout_ms` (90000, at least 1000 and at most 600000; 0 gives the prompt and does not wait), `chars` (4000) | as `mind_wait`, for the turn the prompt starts; done at once with `timeout_ms` 0; ended, with no prompt given, when the mind has |
 | `mind_wait` | `mind`, `timeout_ms` (90000, at least 1000), `chars` | done when the turn rests; changed when it paused, could not ask its model, rested with another caller's prompt in it, or the mind came to wait for a hand; ended when the mind has; bound at `timeout_ms`, with how far it got |
 | `mind_read` | `mind`, `from`, `limit` (20, at most 512), `chars` | done: its items from `from`, or its newest, as many whole as `chars` holds, or the first cut, and `next` |
-| `mind_interrupt` | `mind` | done: its state after, or that it was at rest and nothing was interrupted |
+| `mind_interrupt` | `mind` | done: its state after |
 | `stop` | | done: the daemon ends; the minds carry on |
 
 `mind` may be left out when the policy names a `default_mind`. Exit codes: 0 done, 2 changed or bound, 3 ended,
 1 error, 64 refused (a name that is not a mind's, no token where the host wants one, a token that is wrong or does
-not reach the mind, no such mind).
+not reach the mind, no such mind, a prompt refused with 409, as when the mind ended first).
 
 `mind_wait` follows the turn of the last prompt this session gave the mind, or else of the last prompt in its
 history. A turn ends where the mind rests after its prompt: a step that asks for no tool, with no prompt after what
@@ -55,11 +55,9 @@ answer may cover both, and the wait says so. It shows the words of the steps tha
 the earlier cut. A wait that runs out says how far the turn got. A mind already waiting for a hand is waited on, as
 the hand may come.
 
-A wait blocks on the mind's history as it is stored (`/events`), and reads the mind's state again only after 2 s
-without an item: a hand that leaves is in no item. A history the host stops sending is followed again from where it
+A wait blocks on the mind's history as it is stored (`/events`), and reads the mind's state again after 2 s without
+an item, as a hand that leaves is in no item, and once the turn ends. A history the host stops sending is followed again from where it
 stopped while time is left.
-
-`mind_read` gives an item a line, its further lines indented, each whole unless `chars` cannot hold even the first.
 
 A mind's words follow its name at the end of a wait's view. `facts` holds the mind's status as `mind` (`name`,
 `state` as a `Known`, `hands`, `waiting`, `length`), or every mind's as `minds`; `mind_ask` adds its `key` and
