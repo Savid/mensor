@@ -15,7 +15,7 @@ no `unsafe`, no `unwrap` or `expect` outside tests; no polling.
 | `src/cdp.rs` | The CDP client over the pipe: writer and reader threads, framing, answers, subscriptions |
 | `src/methods.rs` | The CDP methods used, and their answers |
 | `src/launch.rs` | Starting the browser through `sh` with fds 3 and 4, its environment, its process group |
-| `src/allow.rs` | Allow lists, private hosts, the proxy arguments |
+| `src/allow.rs` | Allow lists and the proxy arguments |
 | `src/snapshot.rs` | The accessibility tree as lines with refs |
 | `src/keys.rs`, `src/downloads.rs` | Keys by name, PNG size; downloads under their cap |
 | `tests/browser.rs` | Against a real Chromium (`CHROMIUM_BIN`), requests checked as the daemon checks them |

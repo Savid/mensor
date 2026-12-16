@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use harness_kit::{Known, Media, Reason, Trace};
 use serde::Serialize;
 
-use crate::allow::{self, Verdict};
+use crate::allow;
 use crate::watch::Blocked;
 use crate::{MAX_FIELD, field};
 
@@ -87,7 +87,7 @@ pub(crate) struct Dialog {
 #[derive(Debug, Serialize)]
 pub(crate) struct BlockedDocument {
     pub(crate) url: String,
-    /// `allow`: not on the allow list; `private`: on a private network.
+    /// `allow`: not on the allow list.
     pub(crate) why: &'static str,
 }
 
@@ -108,16 +108,13 @@ pub(crate) struct TabFact {
 
 /// Says in `out` what was refused or happened since the last view.
 pub(crate) fn blocked_lines(out: &mut Outcome, blocked: &Blocked, trace: &mut Trace) {
-    for (url, why) in &blocked.documents {
-        let (how, word) = if *why == Verdict::Private {
-            ("as a private address", "private")
-        } else {
-            ("by the allow list", "allow")
-        };
+    for url in &blocked.documents {
         let url = field(url, MAX_FIELD);
-        let _ = writeln!(out.view, "blocked {how}: {url}");
-        trace.push("blocked", &format!("{word}: {url}"));
-        out.facts.blocked.push(BlockedDocument { url, why: word });
+        let _ = writeln!(out.view, "blocked by the allow list: {url}");
+        trace.push("blocked", &format!("allow: {url}"));
+        out.facts
+            .blocked
+            .push(BlockedDocument { url, why: "allow" });
     }
     if blocked.others > 0 {
         let hosts: Vec<String> = blocked.hosts.iter().map(|host| field(host, 60)).collect();
@@ -142,15 +139,10 @@ pub(crate) fn blocked_lines(out: &mut Outcome, blocked: &Blocked, trace: &mut Tr
 }
 
 /// Why the browser may not load `url`.
-pub(crate) fn refusal(url: &str, why: Verdict) -> String {
+pub(crate) fn refusal(url: &str) -> String {
     let host = field(
         &allow::host(url).unwrap_or_else(|| url.to_owned()),
         MAX_FIELD,
     );
-    match why {
-        Verdict::Private => {
-            format!("{host} is on a private network, which this browser may not reach")
-        }
-        _ => format!("{host} is not on the allow list"),
-    }
+    format!("{host} is not on the allow list")
 }

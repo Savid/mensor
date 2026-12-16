@@ -302,7 +302,7 @@ impl Session {
         let narrow = self.shared.state().narrow.clone();
         let verdict = watch::verdict(&self.allow, narrow.as_ref(), url);
         if verdict != Verdict::Pass {
-            return Err(refused(refusal(url, verdict)));
+            return Err(refused(refusal(url)));
         }
         if new_tab {
             self.new_tab()?;
@@ -319,8 +319,8 @@ impl Session {
         if let Some(error) = navigated.error_text {
             if error.contains("ERR_BLOCKED_BY_CLIENT") {
                 let last = self.shared.state().blocked.documents.last().cloned();
-                let (url, why) = last.unwrap_or((url.to_owned(), Verdict::NotAllowed));
-                out.unless_stopped(Reason::Guard, refusal(&url, why));
+                let url = last.unwrap_or_else(|| url.to_owned());
+                out.unless_stopped(Reason::Guard, refusal(&url));
             } else {
                 out.unless_stopped(
                     Reason::Error,

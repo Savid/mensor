@@ -7,7 +7,6 @@ use std::time::Duration;
 use harness_kit::{Known, Reason, Trace};
 use serde_json::Value;
 
-use crate::allow::Verdict;
 use crate::methods::{
     Clip, Evaluate, Evaluated, GetContentQuads, GetFullAxTree, GetLayoutMetrics, GetTargetInfo,
     ScrollIntoViewIfNeeded,
@@ -69,12 +68,7 @@ impl Session {
             );
         }
         if let Some(blocked) = out.facts.blocked.last() {
-            let verdict = if blocked.why == "private" {
-                Verdict::Private
-            } else {
-                Verdict::NotAllowed
-            };
-            let detail = refusal(&blocked.url, verdict);
+            let detail = refusal(&blocked.url);
             out.unless_stopped(Reason::Guard, detail);
         }
         if !opened.is_empty() {

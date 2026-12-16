@@ -45,7 +45,7 @@ pub(crate) struct Tab {
 #[derive(Debug, Default)]
 pub(crate) struct Blocked {
     /// Documents: pages and frames, each with why.
-    pub(crate) documents: Vec<(String, Verdict)>,
+    pub(crate) documents: Vec<String>,
     /// Every other request: how many, and some of their hosts.
     pub(crate) others: usize,
     pub(crate) hosts: BTreeSet<String>,
@@ -203,7 +203,11 @@ fn take(client: &Client, shared: &Arc<Shared>, allow: &Allow, event: &Event) {
         }
         "Browser.downloadProgress" => {
             if let Ok(progress) = DownloadProgress::deserialize(params) {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "a byte count, clamped at 0, well under 2^53"
+                )]
                 let received = progress.received_bytes.max(0.0) as u64;
                 let step = shared.change(|state| {
                     state
@@ -324,7 +328,7 @@ fn refuse(client: &Client, attached: &AttachedToTarget) {
 pub(crate) fn verdict(allow: &Allow, narrow: Option<&Allow>, url: &str) -> Verdict {
     match allow.verdict(url) {
         Verdict::Pass => narrow.map_or(Verdict::Pass, |narrow| narrow.verdict(url)),
-        refused => refused,
+        Verdict::NotAllowed => Verdict::NotAllowed,
     }
 }
 
@@ -343,7 +347,7 @@ fn pass(
             let blocked = &mut state.blocked;
             if paused.resource_type == "Document" {
                 if blocked.documents.len() < KEPT {
-                    blocked.documents.push((url.clone(), verdict));
+                    blocked.documents.push(url.clone());
                 }
             } else {
                 blocked.others += 1;
@@ -400,7 +404,7 @@ mod tests {
             verdict(&session, Some(&narrow), "https://evil.test/"),
             Verdict::NotAllowed
         );
-        // Any public host, narrowed to one; private hosts stay refused.
+        // Any host, narrowed to one.
         let open = Allow::default();
         assert_eq!(
             verdict(&open, Some(&allow(&["example.org"])), "https://other.org/"),
@@ -408,7 +412,7 @@ mod tests {
         );
         assert_eq!(
             verdict(&open, Some(&allow(&["10.0.0.1"])), "http://10.0.0.1/"),
-            Verdict::Private
+            Verdict::Pass
         );
     }
 

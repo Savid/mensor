@@ -636,31 +636,6 @@ fn a_page_reaches_no_other_host_by_any_request_and_no_websocket() {
 }
 
 #[test]
-fn private_networks_are_refused_unless_allowed() {
-    needs_chromium();
-    let (mut h, port, hits) = start("private", json!({}));
-    for url in [
-        format!("http://127.0.0.1:{port}/"),
-        format!("http://localhost:{port}/"),
-        "http://100.100.0.1:8080/".to_owned(),
-        "http://192.168.1.1/".to_owned(),
-        "http://[::1]/".to_owned(),
-    ] {
-        let refused = h.expect(Reason::Refused, "open", json!({"url": url}));
-        assert!(
-            refused.stopped.detail.contains("private network"),
-            "{url}: {:?}",
-            refused.stopped
-        );
-    }
-    assert!(reached(&hits).is_empty());
-
-    let mut open = Harnessed::new("private-open", json!({"private": true}));
-    let page = open.ok("open", json!({"url": format!("http://127.0.0.1:{port}/")}));
-    assert!(page.contains("Find a fruit"), "{page}");
-}
-
-#[test]
 fn refs_of_a_page_that_went_away_act_on_nothing() {
     needs_chromium();
     let (mut h, port, _) = start("stale", json!({"allow": ["127.0.0.1", "localhost"]}));
