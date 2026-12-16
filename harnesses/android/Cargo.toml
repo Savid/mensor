@@ -19,6 +19,11 @@ path = "src/main.rs"
 harness-kit.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+rustix = { workspace = true, features = ["std", "process", "net"] }
+
+[dev-dependencies]
+miniz_oxide = "0.9.1"
+tempfile.workspace = true
 
 [lints.rust]
 unsafe_code = "forbid"
