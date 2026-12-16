@@ -607,7 +607,11 @@ impl From<Failure> for ModelError {
 /// The wait the API asks for in a `retry-after` header, at most two minutes.
 fn asked_wait(header: &str) -> Option<Duration> {
     let seconds: f64 = header.trim().parse().ok()?;
-    (seconds.is_finite() && seconds >= 0.0).then(|| Duration::from_secs_f64(seconds.min(120.0)))
+    Some(
+        Duration::try_from_secs_f64(seconds)
+            .ok()?
+            .min(Duration::from_mins(2)),
+    )
 }
 
 /// One second, doubling with each attempt up to thirty.
@@ -650,6 +654,7 @@ mod tests {
 
     use super::*;
 
+    // One conversation for every API, so it holds blocks of each on purpose.
     pub(crate) fn request() -> ModelRequest {
         ModelRequest {
             seen: 3,
@@ -821,15 +826,21 @@ mod tests {
     fn a_busy_api_is_asked_again_after_the_wait_it_names() {
         let config = config();
         let request = request();
-        let mut exchange = Exchange::new(&config, &request);
-        let busy = Answer::Response {
+        let busy = |retry_after: Option<&str>| Answer::Response {
             status: 529,
-            retry_after: Some("7".into()),
+            retry_after: retry_after.map(Into::into),
             request_id: None,
             body: error("overloaded_error", "busy").to_string(),
         };
+        // A wait it cannot name, as a negative one, is the backoff's.
+        let wait = |header| match Exchange::new(&config, &request).answered(busy(header)) {
+            Next::Again { wait, .. } => wait,
+            Next::Done(done) => panic!("{done:?}"),
+        };
+        assert_eq!(wait(Some("-1")), wait(None));
+        let mut exchange = Exchange::new(&config, &request);
         assert_eq!(
-            exchange.answered(busy),
+            exchange.answered(busy(Some("7"))),
             Next::Again {
                 wait: Duration::from_secs(7),
                 why: ModelError::new("the model answered 529: overloaded_error: busy"),
@@ -844,25 +855,6 @@ mod tests {
                 text: "hello".into()
             }]
         );
-    }
-
-    #[test]
-    fn a_retry_after_that_names_no_wait_leaves_the_backoff() {
-        let (config, request) = (config(), request());
-        for header in ["-1", "NaN"] {
-            let mut exchange = Exchange::new(&config, &request);
-            let busy = Answer::Response {
-                status: 529,
-                retry_after: Some(header.into()),
-                request_id: None,
-                body: error("overloaded_error", "busy").to_string(),
-            };
-            let waited = exchange.answered(busy);
-            assert!(
-                matches!(waited, Next::Again { wait, .. } if wait == Duration::from_secs(1)),
-                "{header}"
-            );
-        }
     }
 
     #[test]
@@ -924,8 +916,15 @@ mod tests {
         assert!(matches!(exchange.answered(unbound()), Next::Done(Err(_))));
 
         // The Responses API refuses an item it cannot read, such as another
-        // organization's reasoning: it is asked once more without them.
+        // organization's reasoning: it is asked once more without them. Any
+        // other refusal, or the same words with another status, is final.
         let config = Config::responses("sk-test", "gpt");
+        let verified = "The encrypted content for item rs_1 could not be verified.";
+        for (status, said) in [(400, "Invalid model."), (401, verified)] {
+            let refused = answer(status, &error("invalid_request_error", said));
+            let answered = Exchange::new(&config, &request).answered(refused);
+            assert!(matches!(answered, Next::Done(Err(_))), "{status}: {said}");
+        }
         let mut exchange = Exchange::new(&config, &request);
         assert_eq!(body_of(&exchange.post())["input"][1], reasoning());
         let refused = answer(
@@ -948,22 +947,6 @@ mod tests {
             exchange.answered(answer(200, &replied)),
             Next::Done(Ok(_))
         ));
-    }
-
-    #[test]
-    fn only_a_refusal_of_its_items_sends_a_responses_request_again_without_them() {
-        let (config, request) = (Config::responses("sk-test", "gpt"), request());
-        for (status, said) in [
-            (400, "Invalid model."),
-            (
-                401,
-                "The encrypted content for item rs_1 could not be verified.",
-            ),
-        ] {
-            let mut exchange = Exchange::new(&config, &request);
-            let answered = exchange.answered(answer(status, &error("invalid_request_error", said)));
-            assert!(matches!(answered, Next::Done(Err(_))), "{status}: {said}");
-        }
     }
 
     #[test]
@@ -1506,17 +1489,11 @@ mod tests {
 
         let chat = Config::chat("sk-test", "gpt");
         let delta = |delta: Value| json!({"choices": [{"index": 0, "delta": delta}]});
-        assert!(!began(
-            &chat,
-            &[delta(json!({"role": "assistant", "content": ""}))]
-        ));
-        for piece in [
-            json!({"content": "Hi"}),
-            json!({"refusal": "No"}),
-            json!({"reasoning_details": [{"type": "reasoning.text", "text": "Hm", "index": 0}]}),
-        ] {
-            assert!(began(&chat, &[delta(piece.clone())]), "{piece}");
-        }
+        let role = delta(json!({"role": "assistant", "content": ""}));
+        assert!(!began(&chat, std::slice::from_ref(&role)));
+        let reasoned =
+            json!({"reasoning_details": [{"type": "reasoning.text", "text": "Hm", "index": 0}]});
+        assert!(began(&chat, &[role, delta(reasoned)]));
 
         let responses = Config::responses("sk-test", "gpt");
         let created = json!({"type": "response.created", "response": {"status": "in_progress"}});

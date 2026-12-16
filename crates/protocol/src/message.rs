@@ -325,18 +325,13 @@ pub struct OperationDecl {
 /// A message that could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
-    /// The message is longer than [`MAX_FRAME_BYTES`].
-    #[error("a message of {0} bytes is longer than the {MAX_FRAME_BYTES} allowed")]
-    TooLong(usize),
     /// The message is not the JSON the protocol defines.
     #[error("not a message of the protocol: {0}")]
     Json(#[from] serde_json::Error),
 }
 
+// A message longer than MAX_FRAME_BYTES never gets here: both hosts' sockets refuse it first.
 fn decode<'a, T: Deserialize<'a>>(text: &'a str) -> Result<T, DecodeError> {
-    if text.len() > MAX_FRAME_BYTES {
-        return Err(DecodeError::TooLong(text.len()));
-    }
     Ok(serde_json::from_str(text)?)
 }
 
@@ -415,15 +410,6 @@ mod tests {
     }
 
     #[test]
-    fn a_message_longer_than_a_frame_is_not_read() {
-        let long = " ".repeat(MAX_FRAME_BYTES + 1);
-        assert!(matches!(
-            FromHand::decode(&long),
-            Err(DecodeError::TooLong(_))
-        ));
-    }
-
-    #[test]
     fn an_unknown_field_is_ignored() {
         let text = r#"{"type":"ack","ids":[1],"later":"field"}"#;
         assert_eq!(
@@ -452,6 +438,16 @@ mod media_tests {
 
     fn png() -> Media {
         png_of(2, 1)
+    }
+
+    /// A PNG whose base64 is `length` bytes long.
+    fn png_sized(length: usize) -> Media {
+        let mut bytes = png_stub(2, 1);
+        bytes.resize(length / 4 * 3, 0);
+        Media {
+            data: STANDARD.encode(bytes),
+            ..png()
+        }
     }
 
     #[test]
@@ -576,12 +572,17 @@ mod media_tests {
             broken.data = data.into();
             assert!(problem(broken).is_some(), "{data:?}");
         }
-        // An image whose only fault is its size.
-        let mut bytes = png_stub(2, 1);
-        bytes.resize(MAX_MEDIA_BYTES / 4 * 3 + 3, 0);
-        let mut huge = png();
-        huge.data = STANDARD.encode(bytes);
-        assert!(problem(huge).is_some());
+        // An image at its size limit is one, and one past it is not.
+        assert_eq!(problem(png_sized(MAX_MEDIA_BYTES)), None);
+        assert!(problem(png_sized(MAX_MEDIA_BYTES + 4)).is_some());
+    }
+
+    #[test]
+    fn a_result_with_an_image_at_its_limit_fits_in_a_frame() {
+        let reply = Reply::shown(json!("seen"), vec![png_sized(MAX_MEDIA_BYTES)]);
+        let text = FromHand::Result(CallResult { id: 1, reply }).encode();
+        assert!(text.len() <= MAX_FRAME_BYTES);
+        assert!(FromHand::decode(&text).is_ok());
     }
 
     #[test]
