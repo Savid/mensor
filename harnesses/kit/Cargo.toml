@@ -1,0 +1,26 @@
+[package]
+name = "harness-kit"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "The harness contract, and the daemon, CLI, envelope, bounded loop and terminal emulator every harness shares"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "harness-kit-conformance"
+path = "src/bin/conformance.rs"
+
+[dependencies]
+# Process groups: setsid for the daemon, and getpgid and kill for `stop`, without unsafe or a `kill` binary whose
+# options differ between toybox, busybox and util-linux.
+rustix = { workspace = true, features = ["std", "process"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

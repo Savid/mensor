@@ -1,0 +1,24 @@
+[package]
+name = "browser-harness"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "A harness for a headless Chromium the daemon owns, driven over CDP on a pipe"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "browser-harness"
+path = "src/main.rs"
+
+[dependencies]
+harness-kit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

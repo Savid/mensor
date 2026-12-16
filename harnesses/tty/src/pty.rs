@@ -1,0 +1,249 @@
+//! One program in a pseudo-terminal: spawned as the leader of its own session with the terminal as its controlling
+//! terminal, read and written through the master side, and ended with its whole process group.
+//!
+//! Making the terminal controlling needs `setsid()` and `TIOCSCTTY` in the child between fork and exec, which safe
+//! Rust cannot do. The `setsid -c` program does it (util-linux, and toybox on Android); without it the program runs in
+//! its own process group with no controlling terminal, which `ctty` reports.
+
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::process::{Pid, PidfdFlags, Signal, kill_process_group, pidfd_open};
+use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+use rustix::termios::{Winsize, tcsetwinsize};
+
+/// Where `setsid` may be when it is not on `PATH`.
+const SETSID: [&str; 3] = ["/usr/bin/setsid", "/bin/setsid", "/system/bin/setsid"];
+
+/// Longest a program is given to end after SIGHUP before its group is killed.
+const HANGUP_GRACE: Duration = Duration::from_millis(300);
+
+/// Longest the program is waited for once its terminal has closed.
+const EXIT_GRACE: Duration = Duration::from_millis(500);
+
+/// What a read of the terminal found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Got {
+    /// This many bytes, now in the buffer.
+    Bytes(usize),
+    /// Nothing arrived before the deadline.
+    Nothing,
+    /// The terminal closed: every process holding it has gone.
+    Closed,
+    /// The program has exited; something it started may still hold the terminal.
+    Exited,
+}
+
+pub struct Pty {
+    master: File,
+    child: Child,
+    /// Readable once the program has exited (Linux 5.3 and later), so its end is waited for, not polled.
+    pidfd: Option<OwnedFd>,
+    pub ctty: bool,
+    status: Option<i32>,
+}
+
+/// The `setsid` program, if one exists.
+fn setsid() -> Option<PathBuf> {
+    let on_path = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("setsid"))
+            .find(|p| p.is_file())
+    });
+    on_path.or_else(|| SETSID.iter().map(PathBuf::from).find(|p| p.is_file()))
+}
+
+impl Pty {
+    /// Starts `argv` in a new terminal of `rows` by `cols`, in `cwd` if given, with `env` added to the environment.
+    pub fn spawn(
+        argv: &[String],
+        rows: u16,
+        cols: u16,
+        cwd: Option<&Path>,
+        env: &[(&str, String)],
+    ) -> Result<Pty, String> {
+        let (program, args) = argv.split_first().ok_or("no program to start")?;
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+            .map_err(|e| format!("cannot open a pseudo-terminal: {e}"))?;
+        grantpt(&master).map_err(|e| format!("grantpt: {e}"))?;
+        unlockpt(&master).map_err(|e| format!("unlockpt: {e}"))?;
+        let name = ptsname(&master, Vec::new()).map_err(|e| format!("ptsname: {e}"))?;
+        let name = name
+            .to_str()
+            .map_err(|_| "the terminal's name is not UTF-8".to_owned())?
+            .to_owned();
+        let size = Winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        tcsetwinsize(&master, size).map_err(|e| format!("cannot size the terminal: {e}"))?;
+        let slave = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(rustix::fs::OFlags::NOCTTY.bits() as i32)
+            .open(&name)
+            .map_err(|e| format!("cannot open {name}: {e}"))?;
+        let stdio = || -> Result<Stdio, String> {
+            slave
+                .try_clone()
+                .map(Stdio::from)
+                .map_err(|e| format!("cannot share the terminal: {e}"))
+        };
+        let setsid = setsid();
+        let mut command = match &setsid {
+            Some(setsid) => {
+                let mut c = Command::new(setsid);
+                c.arg("-c").arg(program).args(args);
+                c
+            }
+            None => {
+                let mut c = Command::new(program);
+                c.args(args).process_group(0);
+                c
+            }
+        };
+        command
+            .stdin(stdio()?)
+            .stdout(stdio()?)
+            .stderr(stdio()?)
+            .env("TERM", "xterm");
+        for (k, v) in env {
+            command.env(k, v);
+        }
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        let child = command
+            .spawn()
+            .map_err(|e| format!("cannot start {program}: {e}"))?;
+        drop(slave);
+        let pidfd = i32::try_from(child.id())
+            .ok()
+            .and_then(Pid::from_raw)
+            .and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok());
+        Ok(Pty {
+            master: File::from(master),
+            child,
+            pidfd,
+            ctty: setsid.is_some(),
+            status: None,
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// The program's exit status once it has ended: its code, or 128 and the signal that ended it.
+    pub fn status(&mut self) -> Option<i32> {
+        if self.status.is_none()
+            && let Ok(Some(status)) = self.child.try_wait()
+        {
+            self.status = status.code().or_else(|| status.signal().map(|s| 128 + s));
+        }
+        self.status
+    }
+
+    /// Writes all of `bytes` to the program.
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.master
+            .write_all(bytes)
+            .map_err(|e| format!("cannot write to the terminal: {e}"))
+    }
+
+    /// Reads what the program wrote into `buf`, waiting until `until` at the latest for something to arrive or for
+    /// the program to exit.
+    pub fn read(&mut self, buf: &mut [u8], until: Instant) -> Result<Got, String> {
+        let wait = until.saturating_duration_since(Instant::now());
+        let timeout = Timespec::try_from(wait).unwrap_or(Timespec {
+            tv_sec: i64::MAX,
+            tv_nsec: 0,
+        });
+        let (output, exited) = {
+            let mut fds = vec![PollFd::new(&self.master, PollFlags::IN)];
+            if let Some(pidfd) = self.pidfd.as_ref().filter(|_| self.status.is_none()) {
+                fds.push(PollFd::new(pidfd, PollFlags::IN));
+            }
+            loop {
+                match poll(&mut fds, Some(&timeout)) {
+                    Ok(_) => break,
+                    Err(rustix::io::Errno::INTR) => {}
+                    Err(e) => return Err(format!("cannot wait on the terminal: {e}")),
+                }
+            }
+            let ready = |fd: Option<&PollFd<'_>>| fd.is_some_and(|fd| !fd.revents().is_empty());
+            (ready(fds.first()), ready(fds.get(1)))
+        };
+        if !output {
+            if exited {
+                self.status();
+                return Ok(Got::Exited);
+            }
+            return Ok(Got::Nothing);
+        }
+        let got = match self.master.read(buf) {
+            Ok(0) => Got::Closed,
+            Ok(n) => Got::Bytes(n),
+            // Linux answers EIO once the last process holding the terminal has closed it.
+            Err(e) if e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) => Got::Closed,
+            Err(e) if e.kind() == ErrorKind::Interrupted => Got::Nothing,
+            Err(e) => return Err(format!("cannot read the terminal: {e}")),
+        };
+        if got == Got::Closed {
+            // The terminal can hang up a moment before its last holder can be reaped.
+            self.wait_exit(Instant::now() + EXIT_GRACE);
+        }
+        Ok(got)
+    }
+
+    /// Waits until the program has exited, or until `until`; then its status, if it has.
+    pub fn wait_exit(&mut self, until: Instant) -> Option<i32> {
+        while self.status().is_none() && Instant::now() < until {
+            match &self.pidfd {
+                Some(pidfd) => {
+                    let wait = until.saturating_duration_since(Instant::now());
+                    let timeout = Timespec::try_from(wait).unwrap_or_default();
+                    let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
+                    if poll(&mut fds, Some(&timeout)).is_err() {
+                        break;
+                    }
+                }
+                // Before Linux 5.3 there is no descriptor to wait on, only a short bounded retry.
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        self.status
+    }
+
+    /// Ends the program's process group: SIGHUP, then SIGKILL to what is left after a short grace.
+    pub fn end(&mut self) {
+        let Some(pid) = Pid::from_raw(i32::try_from(self.child.id()).unwrap_or(0)) else {
+            return;
+        };
+        if self.status().is_none() {
+            let _ = kill_process_group(pid, Signal::HUP);
+            self.wait_exit(Instant::now() + HANGUP_GRACE);
+        }
+        // Whatever else the group started may outlive its leader.
+        let _ = kill_process_group(pid, Signal::KILL);
+        if self.status.is_none() {
+            let _ = self.child.wait();
+            self.status();
+        }
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        self.end();
+    }
+}

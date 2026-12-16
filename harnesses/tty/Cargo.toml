@@ -1,0 +1,26 @@
+[package]
+name = "tty-harness"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "A harness for any program in a pseudo-terminal: a shell, a REPL, an installer, a full-screen program"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "tty-harness"
+path = "src/main.rs"
+
+[dependencies]
+harness-kit.workspace = true
+# The pseudo-terminal, poll, the window size and process-group signals, without `unsafe`.
+rustix = { workspace = true, features = ["std", "event", "fs", "process", "pty", "termios"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
