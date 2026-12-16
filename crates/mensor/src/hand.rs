@@ -1189,7 +1189,8 @@ mod tests {
     /// A hand in a fresh directory with the harness `a`, whose schema
     /// says `sessions`, and `flags` besides.
     fn with_harness(sessions: &str, flags: &[(&str, &str)]) -> (tempfile::TempDir, Does) {
-        let root = tempfile::tempdir().unwrap();
+        // In /tmp, not TMPDIR: a session's socket must fit in 107 bytes.
+        let root = tempfile::tempdir_in("/tmp").unwrap();
         let program = root.path().join("harness");
         let schema = serde_json::json!({
             "commands": [{"name": "look"}],

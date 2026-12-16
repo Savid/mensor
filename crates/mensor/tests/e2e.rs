@@ -3261,7 +3261,7 @@ async fn a_harness_the_hand_offers_runs_under_its_policy_and_stops_with_it() {
         .model
         .then(vec![own("tu_1", "tap", json!({"x": 3, "allow": ["*"]}))])
         .then(vec![text("Tapped.")]);
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_dir();
     let program = fake_harness(root.path());
     let policy = root.path().join("policy.json");
     std::fs::write(&policy, r#"{"allow": ["com.android.settings"]}"#).unwrap();
@@ -3344,6 +3344,12 @@ async fn a_harness_the_hand_offers_runs_under_its_policy_and_stops_with_it() {
     }
 }
 
+/// A directory for a hand whose harness keeps a socket in it: in /tmp, not
+/// TMPDIR, so that the socket's path fits in 107 bytes.
+fn socket_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in("/tmp").unwrap()
+}
+
 /// The fake harness, executable, in `root`.
 fn fake_harness(root: &std::path::Path) -> std::path::PathBuf {
     let program = root.join("fake-harness");
@@ -3357,7 +3363,7 @@ async fn a_hand_with_a_shared_harness_is_not_offered_for_fork_or_clone_hand() {
     for (share, offered) in [(false, false), (true, true)] {
         let server = guarded().await;
         server.model.then(vec![text("Hi.")]);
-        let root = tempfile::tempdir().unwrap();
+        let root = socket_dir();
         let program = fake_harness(root.path());
         let dir = root.path().join("work");
         std::fs::create_dir(&dir).unwrap();
@@ -3617,7 +3623,7 @@ async fn a_clone_started_again_and_let_go_at_once_stops_its_session_before_its_c
     for _ in 0..3 {
         server.model.then_with(cloning_and_tapping);
     }
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_dir();
     let program = root.path().join("harness");
     executable(&program, STUBBORN_HARNESS);
     let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
@@ -3720,7 +3726,7 @@ async fn a_clone_whose_harness_is_no_longer_given_is_kept_when_let_go() {
     for _ in 0..3 {
         server.model.then_with(cloning_and_tapping);
     }
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_dir();
     let program = root.path().join("harness");
     executable(&program, STUBBORN_HARNESS);
     let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
@@ -3809,7 +3815,7 @@ async fn a_clone_let_go_whose_state_cannot_be_read_is_kept_and_says_why() {
     for _ in 0..3 {
         server.model.then_with(cloning_and_tapping);
     }
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_dir();
     let program = root.path().join("harness");
     executable(&program, STUBBORN_HARNESS);
     let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
