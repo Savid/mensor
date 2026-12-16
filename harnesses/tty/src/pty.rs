@@ -19,7 +19,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::process::{Pid, PidfdFlags, Signal, kill_process_group, pidfd_open};
+use rustix::process::{
+    Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, kill_process_group, pidfd_open, waitid,
+};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Winsize, tcsetwinsize};
 
@@ -81,6 +83,9 @@ pub struct Pty {
     pidfd: Option<OwnedFd>,
     pub ctty: bool,
     status: Option<i32>,
+    /// Whether the program has been reaped. Until then its pid, which is its group's id, cannot be reused, so the
+    /// group is signalled only before.
+    reaped: bool,
 }
 
 /// The `setsid` program, if one exists.
@@ -170,6 +175,7 @@ impl Pty {
             pidfd,
             ctty: setsid.is_some(),
             status: None,
+            reaped: false,
         })
     }
 
@@ -177,12 +183,20 @@ impl Pty {
         self.child.id()
     }
 
-    /// The program's exit status once it has ended: its code, or 128 and the signal that ended it.
+    /// The program's exit status once it has ended: its code, or 128 and the signal that ended it. It is left
+    /// unreaped, so its group's id stays its own until [`Pty::end`].
     pub fn status(&mut self) -> Option<i32> {
         if self.status.is_none()
-            && let Ok(Some(status)) = self.child.try_wait()
+            && !self.reaped
+            && let Some(pid) = Pid::from_raw(i32::try_from(self.child.id()).unwrap_or(0))
+            && let Ok(Some(status)) = waitid(
+                WaitId::Pid(pid),
+                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+            )
         {
-            self.status = status.code().or_else(|| status.signal().map(|s| 128 + s));
+            self.status = status
+                .exit_status()
+                .or_else(|| status.terminating_signal().map(|s| 128 + s));
         }
         self.status
     }
@@ -258,8 +272,12 @@ impl Pty {
         self.status
     }
 
-    /// Ends the program's process group: SIGHUP, then SIGKILL to what is left after a short grace.
+    /// Ends the program's process group: SIGHUP, then SIGKILL to what is left after a short grace; then reaps the
+    /// program. The group is signalled only while the program is unreaped, so its id cannot name another group.
     pub fn end(&mut self) {
+        if self.reaped {
+            return;
+        }
         let Some(pid) = Pid::from_raw(i32::try_from(self.child.id()).unwrap_or(0)) else {
             return;
         };
@@ -269,9 +287,12 @@ impl Pty {
         }
         // Whatever else the group started may outlive its leader.
         let _ = kill_process_group(pid, Signal::KILL);
-        if self.status.is_none() {
-            let _ = self.child.wait();
-            self.status();
+        let waited = self.child.wait();
+        self.reaped = true;
+        if self.status.is_none()
+            && let Ok(status) = waited
+        {
+            self.status = status.code().or_else(|| status.signal().map(|s| 128 + s));
         }
     }
 }
