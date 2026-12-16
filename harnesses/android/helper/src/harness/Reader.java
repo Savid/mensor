@@ -23,8 +23,6 @@
 //                                          QUIET ms pass without another. With PACKAGE, until the active window
 //                                          is that package's too. MAX ms after the act it stops either way.
 //   -> settled SETTLED AGE_MS              SETTLED 1 when all of that held.
-//   setting NAMESPACE KEY                  a setting from the settings provider: global, secure or system.
-//   -> value BASE64 | unset                the value's UTF-8 in base64, or unset when it is not set.
 //   dump-service NAME ARG...               what `dumpsys NAME ARG...` writes, from the service's own dump.
 //   -> text BYTES \n TEXT
 //   shot WIDTH HEIGHT QUALITY [X Y W H]    the screen, or the region X,Y WxH of it in pixels, scaled to
@@ -38,16 +36,12 @@ package harness;
 
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.UiAutomation;
-import android.content.AttributionSource;
 import android.graphics.Bitmap;
 import android.graphics.Rect;
-import android.os.Binder;
-import android.os.Bundle;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
-import android.os.Process;
 import android.os.SystemClock;
 import android.util.Base64;
 import android.view.InputDevice;
@@ -85,10 +79,6 @@ public final class Reader {
     /** InputManagerGlobal (or InputManager before Android 14) and its injectInputEvent. */
     private static Object inputManager;
     private static Method injectMethod;
-    /** The settings provider, and who this helper is to it. */
-    private static Object settingsProvider;
-    private static Method settingsCall;
-    private static Object attribution;
     /** The injection mode that waits until the event is handed to its window's input channel. */
     private static final int WAIT_FOR_RESULT = 1;
     /** The injection mode that only queues the event. */
@@ -192,10 +182,6 @@ public final class Reader {
                     } else if (words[0].equals("settle") && (words.length == 4 || words.length == 5)) {
                         settle(out, Long.parseLong(words[1]), Long.parseLong(words[2]), Long.parseLong(words[3]),
                                 words.length == 5 ? words[4] : null);
-                    } else if (words[0].equals("setting") && words.length == 3) {
-                        String value = setting(words[1], words[2]);
-                        write(out, value == null ? "unset\n" : "value " + Base64.encodeToString(
-                                value.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP) + "\n");
                     } else if (words[0].equals("panel") && words.length == 2
                             && (words[1].equals("0") || words[1].equals("2"))) {
                         panel(Integer.parseInt(words[1]));
@@ -476,35 +462,6 @@ public final class Reader {
         }
         CharSequence pkg = root.getPackageName();
         return pkg == null ? null : pkg.toString();
-    }
-
-    // ---- settings ----
-
-    private static String setting(String namespace, String key) throws Exception {
-        if (!namespace.equals("global") && !namespace.equals("secure") && !namespace.equals("system")) {
-            throw new IllegalArgumentException("no settings namespace " + namespace);
-        }
-        if (settingsProvider == null) {
-            Object am = Class.forName("android.app.ActivityManager").getMethod("getService").invoke(null);
-            Method get = am.getClass().getMethod("getContentProviderExternal", String.class, int.class,
-                    IBinder.class, String.class);
-            Object holder = get.invoke(am, "settings", 0, new Binder(), "android-harness");
-            if (holder == null) {
-                throw new IllegalStateException("the settings provider was not found");
-            }
-            Object provider = holder.getClass().getField("provider").get(holder);
-            settingsCall = provider.getClass().getMethod("call", AttributionSource.class, String.class,
-                    String.class, String.class, Bundle.class);
-            int uid = Process.myUid();
-            attribution = new AttributionSource.Builder(uid)
-                    .setPackageName(uid == 0 ? "root" : "com.android.shell").build();
-            settingsProvider = provider;
-        }
-        Bundle extras = new Bundle();
-        extras.putInt("_user", 0);
-        Bundle got = (Bundle) settingsCall.invoke(settingsProvider, attribution, "settings",
-                "GET_" + namespace, key, extras);
-        return got == null ? null : got.getString("value");
     }
 
     // ---- services' dumps ----

@@ -7,10 +7,9 @@
 //! runs a list of these commands, each as its own request, until one does not end done. `net` lists and shows
 //! Chrome's traffic, recorded raw while Chrome is in front (`src/net.rs`). The
 //! element table and the last observation live in the daemon, so ids from one look are tapped in the next request.
-//! Coordinates are screen units: the pixels of a screenshot of the whole screen. A deny and an allow list of
-//! packages are the startup policy, fixed by the caller's configuration when the daemon starts; a request's own lists
-//! can only narrow them (its allow within the policy's, its deny added to it), and the guard enforces what applies on
-//! every read and act.
+//! Coordinates are screen units: the pixels of a screenshot of the whole screen. A deny list of packages is the
+//! startup policy, fixed by the caller's configuration when the daemon starts, and the guard enforces it on every
+//! read and act.
 
 #![forbid(unsafe_code)]
 
@@ -36,8 +35,8 @@ use std::time::{Duration, Instant};
 
 use harness_kit::bounded::Outcome;
 use harness_kit::{
-    ACTION_MAX_MS, Args, Bounds, Env, Field, Harness, Kind, Known, Media, Narrow, Reason, Reply,
-    Sessions, Spec, Trace, Verdict, bounded,
+    ACTION_MAX_MS, Args, Bounds, Env, Field, Harness, Kind, Known, Media, Reason, Reply, Sessions,
+    Spec, Trace, Verdict, bounded,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -49,7 +48,7 @@ use crate::run::{Run, System};
 use crate::units::{MAX_EDGE, Rect, Units};
 use crate::window::Window;
 
-/// Most packages in a deny or allow list, and the longest name.
+/// Most packages in the deny list, and the longest name.
 const LIST_MAX: usize = 64;
 const PACKAGE_MAX: usize = 255;
 /// Longest address `launch` opens.
@@ -599,9 +598,7 @@ impl<R: Run> Env for Session<'_, R> {
         match &self.mode {
             Mode::Act(expect) => {
                 // What the action brought in front may not be worked: the steps left are not taken.
-                if let Err(Problem::Refused(why)) =
-                    self.guard.may_act(self.device, self.policy, &after.window)
-                {
+                if let Err(Problem::Refused(why)) = self.guard.may_act(self.policy, &after.window) {
                     let why = match self.steps - self.done {
                         0 => why,
                         _ => format!("after {} of {} steps ran: {why}", self.done, self.steps),
@@ -700,6 +697,8 @@ fn is_zero(n: &usize) -> bool {
 pub struct Phone<R: Run = System> {
     device: Android<R>,
     guard: Guard,
+    /// The policy's deny list.
+    pub policy: Policy,
     started: Instant,
     foreground: Known<String>,
     /// What was in front at the last view.
@@ -715,7 +714,7 @@ pub struct Phone<R: Run = System> {
     pub light: Option<std::path::PathBuf>,
     /// The panel was lit for the light file, and has not been turned off since.
     lit: bool,
-    /// Chrome's traffic, recorded while Chrome is in front, for `net`; none when the policy keeps Chrome out.
+    /// Chrome's traffic, recorded while Chrome is in front, for `net`.
     pub net: Option<net::Net>,
 }
 
@@ -758,7 +757,8 @@ impl<R: Run> Phone<R> {
     pub fn with(run: R) -> Phone<R> {
         Phone {
             device: Android::new(run),
-            guard: Guard::default(),
+            guard: Guard,
+            policy: Policy::default(),
             started: Instant::now(),
             foreground: Known::Unknown,
             window: None,
@@ -794,8 +794,7 @@ impl<R: Run> Phone<R> {
             return self.net(args);
         }
         self.age();
-        let allow = args.has("allow").then(|| args.texts("allow"));
-        let policy = Policy::new(&args.texts("deny"), allow.as_deref());
+        let policy = self.policy.clone();
         // A launch the policy refuses is refused before the screen is woken for it: nothing is pressed.
         if command == "launch"
             && let Some(why) = args.text("package").and_then(|p| policy.launch_refused(p))
@@ -938,7 +937,7 @@ impl<R: Run> Phone<R> {
         }
     }
 
-    /// Tells the recorder what was last seen: Chrome in front, readable and not incognito, keeps it on.
+    /// Tells the recorder what was last seen: Chrome in front and readable keeps it on.
     fn saw(&self) {
         if let (Some(net), Some(window)) = (&self.net, &self.window) {
             net.saw(page::readable(window));
@@ -947,9 +946,7 @@ impl<R: Run> Phone<R> {
 
     /// `net`: the requests the recorder kept, or one of them in full.
     fn net(&mut self, args: &Args) -> Reply {
-        let allow = args.has("allow").then(|| args.texts("allow"));
-        let policy = Policy::new(&args.texts("deny"), allow.as_deref());
-        if let Some(why) = policy.launch_refused(page::CHROME) {
+        if let Some(why) = self.policy.launch_refused(page::CHROME) {
             return Reply::refused(format!("Chrome's traffic is not read: {why}"));
         }
         let Some(net) = self.net.as_ref() else {
@@ -998,15 +995,10 @@ impl<R: Run> Phone<R> {
         .facts(&facts)
     }
 
-    /// Runs `steps`' commands in turn, each as its own request, its fields checked by its command's spec and the
-    /// request's lists added, until one does not end done. Every step is checked before the first runs.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "checks every step, then runs them in turn: one sequence"
-    )]
+    /// Runs `steps`' commands in turn, each as its own request, its fields checked by its command's spec, until one
+    /// does not end done. Every step is checked before the first runs.
     fn steps(&mut self, args: &Args) -> Reply {
         let specs = screen_commands();
-        let lists = args.to_value();
         let mut planned = Vec::new();
         let mut inputs = args.objects("steps");
         // A step whose elements no later step reads answers without them: the look is skipped, not the wait for
@@ -1038,11 +1030,6 @@ impl<R: Run> Phone<R> {
             let Some(spec) = specs.iter().find(|s| s.name == name) else {
                 return Reply::refused(format!("step {}: no command {name:?}", i + 1));
             };
-            for list in ["deny", "allow"] {
-                if let Some(value) = lists.get(list) {
-                    input.insert(list.to_owned(), value.clone());
-                }
-            }
             match spec.check(input) {
                 Ok(step) => planned.push((name, step)),
                 Err(why) => return Reply::refused(format!("step {}: {why}", i + 1)),
@@ -1752,33 +1739,13 @@ fn valid_url(url: &str) -> bool {
             .all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '\\' | '`'))
 }
 
-fn deny_field(about: &'static str) -> Field {
-    Field::texts("deny", about, LIST_MAX, (1, PACKAGE_MAX))
-}
-
-fn allow_field(about: &'static str) -> Field {
-    Field::texts("allow", about, LIST_MAX, (1, PACKAGE_MAX))
-}
-
-/// The fields every command but stop takes: lists that narrow the startup policy's.
-fn policy(spec: Spec) -> Spec {
-    spec.field(deny_field(
-        "Packages never read or worked, added to the policy's deny list.",
-    ))
-    .field(allow_field(
-        "The only packages read or worked, from among the policy's allow list when it has one: a package outside it is refused.",
-    ))
-}
-
 /// The fields every action takes, after its own.
 fn then(spec: Spec, settle: &'static str) -> Spec {
-    policy(
-        spec.field(Field::flag(
-            "no_look",
-            "Answer with what is in front only, without listing the elements (saves a tenth to a third of a second).",
-        ))
-        .field(Field::int("settle_ms", settle, 0, SETTLE_MAX_MS)),
-    )
+    spec.field(Field::flag(
+        "no_look",
+        "Answer with what is in front only, without listing the elements (saves a tenth to a third of a second).",
+    ))
+    .field(Field::int("settle_ms", settle, 0, SETTLE_MAX_MS))
 }
 
 fn unit(name: &'static str, about: &'static str) -> Field {
@@ -1790,23 +1757,19 @@ const SETTLE: &str = "A fixed wait after acting before looking, in ms. Without i
 /// The commands a step may be: all but `steps`, which runs them.
 fn screen_commands() -> Vec<Spec> {
     vec![
-        policy(
-            Spec::new(
-                "look",
-                "What is on the screen: the app in front and its elements, one a line, as `e12 button \"Install\" @x,y click`, centred at x,y in screen units. Ids stay until the screen is next acted on. Takes about a tenth of a second.",
-            )
-            .field(Field::flag("all", "List the elements that only lay out others too.")),
-        ),
-        policy(
-            Spec::new(
-                "screenshot",
-                "A JPEG of the screen, one pixel a screen unit, or of a region of it in more detail (a PNG when the fast reader is not running). look is text, and cheaper.",
-            )
-            .field(unit("x", "The region's left edge, in screen units."))
-            .field(unit("y", "The region's top edge, in screen units."))
-            .field(Field::int("width", "The region's width, in screen units.", 1, u64::from(MAX_EDGE)))
-            .field(Field::int("height", "The region's height, in screen units.", 1, u64::from(MAX_EDGE))),
-        ),
+        Spec::new(
+            "look",
+            "What is on the screen: the app in front and its elements, one a line, as `e12 button \"Install\" @x,y click`, centred at x,y in screen units. Ids stay until the screen is next acted on. Takes about a tenth of a second.",
+        )
+        .field(Field::flag("all", "List the elements that only lay out others too.")),
+        Spec::new(
+            "screenshot",
+            "A JPEG of the screen, one pixel a screen unit, or of a region of it in more detail (a PNG when the fast reader is not running). look is text, and cheaper.",
+        )
+        .field(unit("x", "The region's left edge, in screen units."))
+        .field(unit("y", "The region's top edge, in screen units."))
+        .field(Field::int("width", "The region's width, in screen units.", 1, u64::from(MAX_EDGE)))
+        .field(Field::int("height", "The region's height, in screen units.", 1, u64::from(MAX_EDGE))),
         then(
             Spec::new(
                 "tap",
@@ -1862,34 +1825,29 @@ fn screen_commands() -> Vec<Spec> {
             .operand("package"),
             "A fixed wait after launching before looking, in ms. Without it the app is waited for: until it is in front and its screen goes quiet, at most 3 s.",
         ),
-        policy(
-            Spec::new(
-                "wait",
-                "Wait until an element shows a text, or none does; at most timeout_ms. Actions already wait for their screen to answer: a wait with neither text nor gone returns once the screen is quiet, as changed when it differs from the last view, or as settled after about a second with no change. Wait for a text you expect instead of waiting blind.",
-            )
-            .field(Field::line("text", "Wait until an element shows this text (case ignored).", 1, FIND_MAX))
-            .field(Field::line("gone", "Wait until no element shows this text.", 1, FIND_MAX))
-            .field(Field::flag("no_look", "Watch only what is in front, not the elements: faster, and only for a change."))
-            .field(Field::int("timeout_ms", "Longest to wait (default 5000).", 1, WAIT_MAX_MS)),
-        ),
-        policy(
-            Spec::new(
-                "net",
-                "Chrome's network traffic, raw: every request and response of the tab in front, recorded while Chrome is in front (never an incognito tab), with their headers, cookies, post data and bodies. Without id: the latest requests, oldest first, one a line, as `n17 GET 200 fetch 42 B 3 s ago <address>`. With id: that request and its response in full. A tab is recorded from when it comes in front, and a tab opened by a launch from its first request, the page's own answer and body included.",
-            )
-            .field(Field::int("id", "A request to show in full: 17 for n17.", 1, 1 << 53))
-            .field(Field::line("url_has", "List only requests whose address contains this (case ignored).", 1, FIND_MAX))
-            .field(Field::int("since_ms", "List only requests made in the last this many ms.", 1, 86_400_000))
-            .field(Field::int("limit", "List at most this many, the latest (default 30).", 1, NET_LIST_MAX))
-            .field(Field::int("from", "With id: the body from this character on (default 0).", 0, net::BODY_MAX as u64))
-            .field(Field::int("bytes", "With id: at most this many characters of the body (default 32768).", 1, NET_BODY_MAX))
-            .operand("id"),
-        ),
+        Spec::new(
+            "wait",
+            "Wait until an element shows a text, or none does; at most timeout_ms. Actions already wait for their screen to answer: a wait with neither text nor gone returns once the screen is quiet, as changed when it differs from the last view, or as settled after about a second with no change. Wait for a text you expect instead of waiting blind.",
+        )
+        .field(Field::line("text", "Wait until an element shows this text (case ignored).", 1, FIND_MAX))
+        .field(Field::line("gone", "Wait until no element shows this text.", 1, FIND_MAX))
+        .field(Field::flag("no_look", "Watch only what is in front, not the elements: faster, and only for a change."))
+        .field(Field::int("timeout_ms", "Longest to wait (default 5000).", 1, WAIT_MAX_MS)),
+        Spec::new(
+            "net",
+            "Chrome's network traffic, raw: every request and response of the tab in front, recorded while Chrome is in front, with their headers, cookies, post data and bodies. Without id: the latest requests, oldest first, one a line, as `n17 GET 200 fetch 42 B 3 s ago <address>`. With id: that request and its response in full. A tab is recorded from when it comes in front, and a tab opened by a launch from its first request, the page's own answer and body included.",
+        )
+        .field(Field::int("id", "A request to show in full: 17 for n17.", 1, 1 << 53))
+        .field(Field::line("url_has", "List only requests whose address contains this (case ignored).", 1, FIND_MAX))
+        .field(Field::int("since_ms", "List only requests made in the last this many ms.", 1, 86_400_000))
+        .field(Field::int("limit", "List at most this many, the latest (default 30).", 1, NET_LIST_MAX))
+        .field(Field::int("from", "With id: the body from this character on (default 0).", 0, net::BODY_MAX as u64))
+        .field(Field::int("bytes", "With id: at most this many characters of the body (default 32768).", 1, NET_BODY_MAX))
+        .operand("id"),
     ]
 }
 
-/// A step's fields: `cmd`, and every field of the screen commands but the lists, which the `steps` request carries
-/// for all its steps. A field several commands share takes what any of them takes; each step is checked by its own
+/// A step's fields: `cmd`, and every field of the screen commands. A field several commands share takes what any of them takes; each step is checked by its own
 /// command's spec when it runs.
 fn step_fields(commands: &[Spec]) -> Vec<Field> {
     let mut fields = vec![
@@ -1901,9 +1859,6 @@ fn step_fields(commands: &[Spec]) -> Vec<Field> {
         .required(),
     ];
     for field in commands.iter().flat_map(|c| &c.fields) {
-        if matches!(field.name, "deny" | "allow") {
-            continue;
-        }
         let Some(merged) = fields.iter_mut().find(|f| f.name == field.name) else {
             let mut field = field.clone();
             field.required = false;
@@ -1956,27 +1911,21 @@ impl Harness for Phone {
             )
             .required(),
         );
-        commands.push(policy(steps));
+        commands.push(steps);
         commands
     }
 
     fn policy_spec() -> Spec {
         Spec::new(
             "policy",
-            "The packages the screen may be read and worked with. A request's allow may only narrow the allow list, and its deny only adds to the deny list.",
+            "The packages the screen may not be read and worked with, and how the screen is kept.",
         )
-        .field(
-            deny_field(
-                "Packages never read or worked, nor any under them (a.b denies a.b.c): an action is refused while one is on the screen.",
-            )
-            .narrows(Narrow::Adds),
-        )
-        .field(
-            allow_field(
-                "When given, the only packages read or worked: anything else on the screen, but the system's bars, the keyboard and the home app's taskbar, is refused.",
-            )
-            .narrows(Narrow::Within),
-        )
+        .field(Field::texts(
+            "deny",
+            "Packages never read or worked, nor any under them (a.b denies a.b.c): an action is refused while one is on the screen.",
+            LIST_MAX,
+            (1, PACKAGE_MAX),
+        ))
         .field(Field::flag(
             "dark",
             "Keep the physical panel off: before each command that reads or works the screen the panel's power is turned off, while the display stays on for everything else, so reads, screenshots and acts work on a dark panel. A press of the power button lights it until the next command. Not a command field.",
@@ -1999,16 +1948,14 @@ impl Harness for Phone {
     }
 
     fn open(dir: &Path, policy: &Args) -> Result<Phone, String> {
-        for list in ["deny", "allow"] {
-            if let Some(name) = policy
-                .texts(list)
-                .into_iter()
-                .find(|n| n.trim() != *n || n.is_empty())
-            {
-                return Err(format!(
-                    "the policy's {list} has {name:?}; give package names without spaces"
-                ));
-            }
+        if let Some(name) = policy
+            .texts("deny")
+            .into_iter()
+            .find(|n| n.trim() != *n || n.is_empty())
+        {
+            return Err(format!(
+                "the policy's deny has {name:?}; give package names without spaces"
+            ));
         }
         // Off a device every command fails, saying which tool could not run.
         let mut phone = Phone::with(System::default());
@@ -2016,14 +1963,9 @@ impl Harness for Phone {
         phone.device.reader = Some(Box::new(reader::Helper::app_process(dir)));
         // The page in Chrome is read through its DevTools socket, read-only; nothing when there is none.
         phone.device.pages = Some(page::Pages::new(Box::new(page::Chrome)));
-        // Its traffic is recorded, watch-only, while it is in front, unless the policy keeps Chrome out.
-        let allow = policy.has("allow").then(|| policy.texts("allow"));
-        if Policy::new(&policy.texts("deny"), allow.as_deref())
-            .launch_refused(page::CHROME)
-            .is_none()
-        {
-            phone.net = Some(net::Net::start(&dir.join("net")));
-        }
+        // Its traffic is recorded, watch-only, while it is in front.
+        phone.net = Some(net::Net::start(&dir.join("net")));
+        phone.policy = Policy::new(&policy.texts("deny"));
         phone.wake = policy.flag("wake");
         phone.dark = policy.flag("dark");
         if let Some(light) = policy.text("light") {

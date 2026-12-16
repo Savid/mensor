@@ -2,12 +2,12 @@
 
 The screen of an Android device, behind the [harness contract](../kit/HARNESS.md).
 It runs on the device itself, as root (or the shell user), a static aarch64 binary that works the screen through the
-tools in `/system/bin`: `dumpsys window`, a UiAutomation helper run by `app_process` (or `uiautomator dump`), `screencap`, `cmd input`, `cmd activity` and
-`cmd settings`. It is the mechanism: it reads what is in front, acts, and stops when something a caller would decide
+tools in `/system/bin`: `dumpsys window`, a UiAutomation helper run by `app_process` (or `uiautomator dump`), `screencap`, `cmd input`, and `cmd activity`.
+It is the mechanism: it reads what is in front, acts, and stops when something a caller would decide
 on might have changed. Which apps it may read and work is the caller's policy, fixed when its daemon starts.
 
 ```sh
-P='{"allow":["com.android.settings"],"deny":["org.example.chat"]}'
+P='{"deny":["org.example.chat"]}'
 android-harness --policy "$P" look                     # what is in front, and its elements as e1, e2, ...
 android-harness --policy "$P" tap e3                   # tap element e3 of the last look, then look
 android-harness --policy "$P" key back                 # back; then look
@@ -25,7 +25,7 @@ A caller runs it with its own session directory, the policy from its configurati
 ```sh
 /data/adb/android-harness schema
 /data/adb/android-harness --dir /data/adb/android-harness.d --json \
-    --policy '{"allow":["com.android.settings","com.android.chrome"]}' request '{"cmd":"look"}'
+    --policy '{"wake":true}' request '{"cmd":"look"}'
 /data/adb/android-harness --dir /data/adb/android-harness.d --json stop
 ```
 
@@ -47,12 +47,11 @@ otherwise), `left_out`, and `look_failed` when an action's look could not be rea
 | `key` | `key` (operand): back, home, recents, enter, delete, tab, power, wake, volume_up, volume_down | as tap |
 | `launch` | `package` (operand) | done when it is in front; changed when another app is |
 | `wait` | `text` or `gone`, `no_look`, `timeout_ms` (≤ 15000) | done (the text, or no target and the screen settled); changed (no target); guard; bound |
-| `net` | `id` (operand), `url_has`, `since_ms`, `limit` (≤ 200); with `id`: `from`, `bytes` (≤ 1 MiB) | done with the requests kept, one a line, or one in full; refused when the policy keeps Chrome out, or no such request is kept |
+| `net` | `id` (operand), `url_has`, `since_ms`, `limit` (≤ 200); with `id`: `from`, `bytes` (≤ 1 MiB) | done with the requests kept, one a line, or one in full; refused when the policy denies Chrome, or no such request is kept |
 | `steps` | `steps`: 1 to 12 of the commands above, each `{"cmd": …, its fields}` | done when every step is; else the first step's that was not, its detail `step k of n: …`; guard when a step after the first is refused; bound past 120 s |
 | `stop` | | done |
 
-Every command but `stop` takes `deny` and `allow`, which only narrow the policy's; every action takes `no_look` (answer
-without listing the elements) and `settle_ms` (≤ 3000), a fixed wait after acting. Without `settle_ms` the action waits
+Every action takes `no_look` (answer without listing the elements) and `settle_ms` (≤ 3000), a fixed wait after acting. Without `settle_ms` the action waits
 for the screen to answer it (see below), at most 1.5 s, 3 s for `launch`. Coordinates are screen units: the pixels of a
 screenshot of the whole screen, whose longer edge is at most 1568 (a 1440x3040 screen is 743x1568).
 
@@ -85,12 +84,12 @@ The helper works the screen too, all in the one process:
   views it again: changed when it differs from the view before the wait, done with "nothing changed; the screen is
   settled" when not. A screen that is never quiet runs to the timeout, and says it kept moving. Without the helper it
   views every 250 ms, and an unchanged second is settled.
-- **Reads.** `dumpsys window` and `dumpsys activity` come from the services' own dumps, in-process (about half the time),
-  and the guard's quiet settings from the settings provider (2 ms where `cmd settings` takes 50).
+- **Reads.** `dumpsys window` and `dumpsys activity` come from the services' own dumps, in-process (about half the
+  time).
 - **Screenshots.** `UiAutomation.takeScreenshot`, scaled to screen units and sent as a JPEG of quality 80: about 0.2 s and
   90 KB for a full screen, where `screencap` and the harness's own PNG took 0.6 s and several times the bytes.
 
-Each falls back to the shell's tools (`cmd input`, `dumpsys`, `cmd settings`, `screencap`) when the helper is not
+Each falls back to the shell's tools (`cmd input`, `dumpsys`, `screencap`) when the helper is not
 there; an injection the helper refuses is not tried again another way.
 
 One UiAutomation can be connected at a time. If the helper fails, it is killed and waited for before
@@ -121,18 +120,17 @@ lists what its visual viewport shows after Chrome's own elements: links, buttons
 text of each block, up to 300 characters a block, placed in screen units through the bounds of Chrome's view. A tap by
 `text`, a `wait` for a text and `steps` work on them as on any element. Typing goes to the field a tap focused.
 
-It only reads (`src/page.rs`):
+How it reads (`src/page.rs`):
 
-- Three messages are ever sent to read it, and one check in front of the socket refuses any other but `net`'s, which
-  only watch (below): `Page.getFrameTree`, `Page.createIsolatedWorld` (a world named `android-harness`), and
-  `Runtime.evaluate` of the harness's own script, `src/page.js`, in that world, where the page's scripts never see it.
-  Nothing is enabled on the read's connection (no Runtime, Console, Network, Input), so no event tells the page it is
-  read, and the caller never supplies a script or a message.
+- Three messages are sent to read it: `Page.getFrameTree`, `Page.createIsolatedWorld` (a world named
+  `android-harness`), and `Runtime.evaluate` of the harness's own script, `src/page.js`, in that world, where the
+  page's scripts never see it. Nothing is enabled on the read's connection (no Runtime, Console, Network, Input), so
+  no event tells the page it is read.
 - Only the tab Chrome lists first is read, and only when the page says it is visible and the address bar, when it
-  shows a host, shows that tab's. An incognito window is secure, and is never read.
+  shows a host, shows that tab's.
 - The connection to the tab last read stays open, so a read is a few round trips over the socket: tens of
   milliseconds on a long article. A read takes at most 600 ms; any failure, or no socket, leaves the look as it was.
-- Password fields give no value. At most 150 items are taken from a page.
+- At most 150 items are taken from a page.
 
 ## Chrome's traffic
 
@@ -143,25 +141,21 @@ as received (`set-cookie` and all) and its body. `net` lists what is kept, oldes
 body from `from` for at most `bytes` characters (32 KiB by default; base64 for a binary body), and says in its facts
 when more is left out.
 
-It only watches (`src/net.rs`), through the same check in front of the socket, on one connection to the browser:
-`Target.getBrowserContexts` for Chrome's default profile, `Target.setAutoAttach` for a session on each page with each
-new one held at its start, `Network.enable` and `Network.disable` on the tab followed, `Network.getResponseBody` and
-`Network.getRequestPostData` for what it reports, and `Runtime.runIfWaitingForDebugger` to let a held tab go. Nothing
-that changes, blocks, replays or clears a request, a cookie or the cache can be sent, and no script of the page's is
-run (`Runtime.enable` is never sent).
+It watches (`src/net.rs`) on one connection to the browser: `Target.setAutoAttach` for a session on each page with
+each new one held at its start, `Network.enable` and `Network.disable` on the tab followed, `Network.getResponseBody`
+and `Network.getRequestPostData` for what it reports, and `Runtime.runIfWaitingForDebugger` to let a held tab go.
 
-- It records only while the daemon last saw Chrome in front, readable and not secure, and for two minutes after;
-  another app or an incognito window in front stops it at once. A launch of Chrome connects it first (up to 1.5 s;
+- It records only while the daemon last saw Chrome in front, and for two minutes after; another app in front stops it
+  at once. A launch of Chrome connects it first (up to 1.5 s;
   at once when Chrome is not running), so the tab the launch opens is recorded from its first request, the page's
   own answer and body included.
 - A tab Chrome opens while the recorder is connected is held at its start until its network is watched, then let go
-  at once, whether watching it worked or not; an incognito one is let go unwatched. Chrome lets held tabs go itself
+  at once, whether watching it worked or not. Chrome lets held tabs go itself
   when the connection closes: on a stop, an exit or a kill of the daemon (tested with `kill -9`).
 - A stop keeps what was answered of the requests under way, saying their end was not seen, and closes the connection.
-- Only a tab of Chrome's default profile is recorded: an incognito tab's profile is another, and is never watched.
 - What is kept lives in the session's folder, `net/`, in segments of JSON lines up to 8 MiB, the oldest dropped past
   200 MiB. A body is kept up to 4 MiB of characters; Chrome keeps bodies of up to 8 MiB for it to read. When the
-  policy keeps Chrome out, nothing is recorded and `net` is refused.
+  policy denies Chrome, `net` is refused.
 
 ## Element ids
 
@@ -174,8 +168,7 @@ window in focus or the activity in front is not the one the look saw.
 
 `steps` runs a list of the other commands in one request, for a sequence the caller can foresee, and saves a model step
 per command. It is a list, not a script: no branches, no loops. Every step is checked against its command's spec before
-the first runs, and each runs as its own request would, through the same wake, panel, policy and guard, with the
-request's `deny` and `allow` (a step carries none of its own). The run stops at the first step that does not end done,
+the first runs, and each runs as its own request would, through the same wake, panel, policy and guard. The run stops at the first step that does not end done,
 and the reply is that step's reason, the last step's view and facts with `steps: {ran, of}`, one trace line per step
 run, and the image of any `screenshot` step. Ids exist only after a look, so a step taps by `text`: the element whose
 label, text, description or hint is the whole text (case ignored), else the one that holds it; of several, the one
@@ -187,41 +180,21 @@ android-harness --policy "$P" steps --steps '[{"cmd":"launch","package":"com.and
 ```
 ## The policy
 
-The startup policy holds a `deny` and an `allow` list: `--policy JSON` (or `@FILE`), from the caller's configuration,
-when the daemon starts. The daemon keeps it; a call with another policy is refused (64, `the daemon runs with another
-policy; stop it first`), and a call without `--policy` takes the daemon's. A request's own lists only narrow it:
-
-- a request's `allow` must be within the policy's (each package in it; one outside is refused, nothing done), and
-  then is the allow list; with no `allow`, the policy's applies;
-- a request's `deny` is added to the policy's.
-
-The lists that apply are enforced on every read and every act; the harness has no list of its own.
+The startup policy: `--policy JSON` (or `@FILE`), from the caller's configuration, when the daemon starts. The daemon
+keeps it; a call with another policy is refused (64, `the daemon runs with another policy; stop it first`), and a call
+without `--policy` takes the daemon's. The harness has no list of its own.
 
 - `deny`: packages never read or worked, nor any under them by prefix: `a.b` denies `a.b` and `a.b.c`, not `a.bc`.
-  Refused while one owns the app in front, the focused window, or any visible window, or any element read.
-- `allow`: when given, the only packages read or worked; given and empty, none. The app in front, the focused window and every visible window
-  must be allowed, but for those around any app: the system's (`android`, and `com.android.systemui` but its
-  notification shade), the keyboard, and the home app's taskbar. `launch` opens only allowed packages.
-- With either list, the screen is not read while what is in front can show other apps' content:
-  - the notification shade or the lock screen has focus;
-  - the recent apps (`RecentsActivity`), or the home app's overview, shortcut menus or notification dots, by element
-    id; `key recents` is refused;
-  - Settings' notification history and conversation pages, by activity or by the fragment in the focused task;
-  - pop-up notifications (`heads_up_notifications_enabled`) or Do Not Disturb (`zen_mode`) turned back from how they
-    were when the session first checked;
-  - a list of windows that cannot be trusted: none, one with no owner, or a title that forges lines.
-- A screenshot is refused while the home screen is in front, unless the home app is allowed, and when what is in
-  front changed while it was taken.
-- While the shade or lock screen has focus only back, home, wake and a swipe up go through. Back, home and wake always
-  go through, so the caller can leave.
-- An action re-checks before each step, and stops with `guard` when what it led to is refused; that view is not
-  listed.
+  Refused while one owns the app in front, the focused window, or any visible window, or any element read; and while
+  the list of windows cannot be trusted: none, one with no owner, or a title that forges lines. `launch` of a denied
+  package is refused before anything is pressed. Back, home and wake always go through, so the caller can leave. An
+  action re-checks before each step, and stops with `guard` when what it led to is denied; that view is not listed.
 - `wake` (true or false; false when left out): before each command that reads or works the screen, a screen that is
   off or dozing is woken (`KEYCODE_WAKEUP`) and a lock screen that is not secure is taken away
   (`cmd window dismiss-keyguard`), within 2.5 s, read from the keyguard's part of `dumpsys window policy`. The reply
   then says `woke: true`, and its trace starts with what was pressed. A lock screen with a PIN, pattern or password
   (or a SIM PIN) is never got past: the command is refused (64) before anything is pressed. Whatever is in front once
-  unlocked passes the checks above as always. `wake` is the policy's alone: no command takes it, so no request can
+  unlocked passes `deny` as always. `wake` is the policy's alone: no command takes it, so no request can
   turn it on.
 - `dark` (true or false; false when left out): before each command that reads or works the screen, and after its
   wake, the physical panel's power is turned off, the way scrcpy's `--turn-screen-off` does it (`SurfaceControl`'s
