@@ -13,10 +13,10 @@ NEED_HARNESSES = $(if $(strip $(HARNESSES)),,$(error no harnesses found: are car
 check: fmt-check lint test deny boundary ## Everything a change must pass: mensor and the harnesses
 
 .PHONY: check-mensor
-check-mensor: fmt-check lint-mensor test-mensor test-tty deny boundary ## What a change to mensor must pass
+check-mensor: fmt-check lint-mensor test-mensor test-tty test-mind deny boundary ## What a change to mensor must pass
 
 .PHONY: check-harnesses
-check-harnesses: fmt-check lint-harnesses test-harnesses test-tty deny boundary ## What a change to a harness must pass (the browser's tests need CHROMIUM_BIN, tty's zsh)
+check-harnesses: fmt-check lint-harnesses test-harnesses test-tty test-mind deny boundary ## What a change to a harness must pass (the browser's tests need CHROMIUM_BIN, tty's zsh, lint shellcheck)
 
 .PHONY: fmt
 fmt: ## Format every crate
@@ -30,22 +30,24 @@ fmt-check: ## Fail if anything is not formatted
 WASM_CRATES := -p mensor-protocol -p mensor-mind -p mensor-hand -p mensor-model -p mensor-api -p mensor-object -p mensor-cloudflare
 
 .PHONY: lint
-lint: lint-mensor lint-harnesses ## Clippy on every target and feature, the pure crates for wasm too, and the docs, warnings refused
+lint: lint-mensor lint-harnesses ## Clippy on every target and feature, the pure crates for wasm too, the docs, and shellcheck on every script, warnings refused
 
 .PHONY: lint-mensor
 lint-mensor:
 	cargo clippy --all-targets --all-features --locked -- -D warnings
 	cargo clippy $(WASM_CRATES) --target wasm32-unknown-unknown --all-features --locked -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps --locked --quiet
+	shellcheck $$(git ls-files '*.sh' ':!:harnesses/')
 
 .PHONY: lint-harnesses
 lint-harnesses:
 	$(NEED_HARNESSES)
 	cargo clippy $(HARNESSES) --all-targets --all-features --locked -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc $(HARNESSES) --all-features --no-deps --locked --quiet
+	shellcheck $$(git ls-files 'harnesses/*.sh')
 
 .PHONY: test
-test: test-mensor test-harnesses test-tty ## Every test, the end-to-end ones and the real tty-harness included
+test: test-mensor test-harnesses test-tty test-mind ## Every test, the end-to-end ones, the real tty-harness and mind-harness against a real mensor included
 
 .PHONY: test-mensor
 test-mensor:
@@ -114,6 +116,12 @@ build-cloudflare: ## The Cloudflare worker, at crates/cloudflare/build (needs wo
 .PHONY: test-cloudflare
 test-cloudflare: build-cloudflare ## The worker on workerd, run by wrangler (needs Node)
 	cargo test --locked -p mensor-cloudflare --test workerd -- --ignored
+
+.PHONY: test-mind
+test-mind: ## mind-harness against a real mensor serve, built from crates/mensor unless MENSOR_BIN names one
+	[ -n "$$MENSOR_BIN" ] || cargo build --locked -p mensor
+	export MENSOR_BIN="$${MENSOR_BIN:-$$(cargo metadata --format-version 1 --no-deps --locked | jq -r .target_directory)/debug/mensor}"; \
+	cargo test --locked -p mind-harness --test serve -- --ignored
 
 .PHONY: test-tty
 test-tty: ## The hand against the real tty-harness, built from harnesses/tty unless TTY_HARNESS_BIN names one
