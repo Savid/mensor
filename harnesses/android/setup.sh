@@ -46,6 +46,7 @@ apps() {
 # Android neither keeps this across a boot nor shows it while disconnected, so it is set every run.
 wifi() {
   out=$(cmd wifi force-low-latency-mode "$1" 2>&1)
+  # Exits 0 anyway.
   case $out in *ailed* | *xception*) fail "wifi low-latency mode not $1: $out" ;; esac
 }
 

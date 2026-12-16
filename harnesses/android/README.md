@@ -221,35 +221,30 @@ device tap, type and launch over each other. A caller runs one session per devic
 What it needs:
 
 - an arm64 phone: the binary is static aarch64;
-- Android 11 or later, the helper's floor (API 30); tested on Android 16 (LineageOS);
+- Android 11 or later, the helper's floor (API 30);
 - root through `su`, from Magisk or KernelSU, granted to Shell when the root manager asks. The harness also runs as the
   shell user from `adb shell`; root is for `setup.sh`, for `--boot` (their `/data/adb/service.d`), and to keep its
   `--dir` out of the shell user's reach;
 - USB debugging left on, for Chrome's page text and `net` (above);
-- optionally `uiautomator`, the fallback when the helper cannot start;
 - no PIN, pattern or password, if `wake` is to get past the lock screen.
 
 Setting it up:
 
 1. Root the phone, turn on USB debugging, and install adb on the computer.
-2. Build it, push it, and copy it as root to a place only root can write: root runs it. It is one file; the helper's
-   jar is built in.
+2. Build it (see [Building](#building)), push it, and copy it as root to a place only root can write: root runs it. It
+   is one file; the helper's jar is built in.
 
    ```sh
-   rustup target add aarch64-unknown-linux-musl
-   make build-android   # target/aarch64-unknown-linux-musl/harness/android-harness
    adb push target/aarch64-unknown-linux-musl/harness/android-harness /data/local/tmp/
    adb shell "su -c 'cp /data/local/tmp/android-harness /data/adb/ && chmod 700 /data/adb/android-harness && rm /data/local/tmp/android-harness'"
    ```
 
 3. Optional, `setup.sh` for speed: animations off, since the helper waits for accessibility events to go quiet after
-   each act; Chrome and Settings compiled with `speed`, the apps it drives most; and Wi-Fi low-latency mode, for pages
-   and the caller's link, at some battery cost while the screen is off. It prints what it changed, and a step that fails
-   on stderr. A reboot drops the Wi-Fi mode, and an app update or OTA drops `speed`: `--boot` adds a `service.d` hook
-   that reruns a root-only copy at every boot (logging beside it), so rerun it by hand after a Chrome update.
-   `--revert` sets animations to 1, puts the two apps back on `speed-profile` (`verify` until the phone's idle
-   compile has their profiles), stops low latency and removes the hook.
-   Some kernels also take a boost for the app in front, set differently on every phone, so nothing here sets it.
+   each act; Chrome and Settings compiled with `speed`; and Wi-Fi low-latency mode, for pages and the caller's link, at
+   some battery cost while the screen is off. It prints the scales and compiles it changed, and a step that fails on
+   stderr. A reboot drops the Wi-Fi mode, and an app update or OTA drops `speed`: `--boot` adds a `service.d` hook that
+   reruns a root-only copy at every boot (logging beside it), so rerun it by hand after a Chrome update. `--revert` sets
+   animations to 1, puts the two apps back on `speed-profile`, stops low latency and removes the hook.
 
    ```sh
    adb push harnesses/android/setup.sh /data/local/tmp/
@@ -266,10 +261,6 @@ Setting it up:
 
    Keep `--dir` on `/data`, writable by root only and always used by the same user: it holds the socket, the helper's
    jar that root runs, and `net`'s cookies and bodies. Keep `light` where only you can create it.
-
-Yours to choose: which apps to `deny` (the root manager, such as `com.topjohnwu.magisk`, at least; see
-[the policy](#the-policy)), whether to use `wake`, `dark` and `light`, whether to use `--boot`, and where the binary and
-its `--dir` live.
 
 ## Building
 
