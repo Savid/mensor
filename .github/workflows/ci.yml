@@ -17,15 +17,19 @@ permissions:
 
 jobs:
   # What a change must pass: rustfmt, clippy, the docs, every native test,
-  # and cargo-deny over the dependencies.
+  # cargo-deny over the dependencies, and the harnesses' gates and boundary.
+  # The runner's Chrome and zsh are for tests that fail in CI without them.
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      CHROMIUM_BIN: /usr/bin/google-chrome
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zsh
       - run: make tools
       - run: make check
 
@@ -57,6 +61,23 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
       - run: make test-postgres
+
+  # The phone's harness, cross-built static for aarch64 as `make
+  # build-android` builds it, with rust-lld. A release does not publish it.
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - run: rustup target add aarch64-unknown-linux-musl
+      - run: make build-android
+      - name: Check it is static
+        run: |
+          dynamic=$(readelf -d target/aarch64-unknown-linux-musl/harness/android-harness)
+          if [[ $dynamic == *NEEDED* ]]; then echo "::error::android-harness is not static"; exit 1; fi
 
   # Static (musl) binaries for amd64 and arm64, each built on its own
   # architecture in the Dockerfile's build image, with no cache: a release

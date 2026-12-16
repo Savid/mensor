@@ -3429,7 +3429,7 @@ impl TtySession {
         let tty = std::path::PathBuf::from(tty);
         let session = Self {
             tty,
-            root: tempfile::tempdir().unwrap(),
+            root: socket_dir(),
         };
         std::fs::create_dir(session.work()).unwrap();
         assert!(
