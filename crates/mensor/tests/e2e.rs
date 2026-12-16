@@ -452,7 +452,7 @@ async fn a_call_in_the_background_wakes_its_mind_at_rest_when_it_returns() {
     server.settled("m").await;
     assert!(server.status("m").await.unwrap().background.is_empty());
     let told = told(server.model.requests().last().unwrap());
-    assert!(told.contains("run in the background, returned"), "{told}");
+    assert!(told.contains("(Not from the owner: call 1, bash"), "{told}");
 }
 
 #[tokio::test]

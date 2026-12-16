@@ -39,15 +39,23 @@ forks, and the `Store` trait (`src/store.rs`).
   run, never run on a hand the model was not told of. `fork` and
   `clone_hand` without `hand` are checked the same.
 - A call in the background (`MindTool::Background`) is an `Item::Call`
-  with `background`, whose tool use ends as it is sent. It outlives its
-  round: `Mind::background` finds those running from the items held and
-  the last summary's `background`, and nothing before a `Parted` or
-  `Branched`. How one ends is an `Item::Returned`, told among the prompts,
-  which wakes a mind at rest as a prompt does, and joins the next request
-  of one that is not. A hello settles it as any call. An interrupt or a
-  release stores it as unknown before the pause, so it wakes nothing. Its
-  hand runs nothing else until it returns. A mind's status read from the
-  store does not know of those made before its last step.
+  with `background`, stored with the outcome that ends its tool use, before
+  it is sent: a host that stops between them never holds one whose turn
+  waits on it. It outlives its round: `background` finds those running
+  from the items held and the last summary's `background`, and nothing
+  before a `Parted` or `Branched`. How one ends is an `Item::Returned`,
+  told among the prompts in the same words every time, its result quoted
+  and within `max_results`, which wakes a mind at rest as a prompt does,
+  and joins the next request of one that is not. A return is `quiet`, and
+  wakes nothing, when the mind let the call go (an interrupt, a release, a
+  `cancel`, or a fork or branch that cannot follow it: those store it as
+  unknown) or when `Settings::max_wakes` returns have come since the owner
+  last wrote (`Quiet::Held`). A pause or a failure holds every return for
+  a prompt. A hello settles it as any call, and cancels any call the hand
+  runs that the mind no longer waits on. Its hand runs nothing else until
+  it returns. A mind's status read from the store does not know of those
+  made before its last step: `background`, and so a `Report::Resting`,
+  are told only while the mind is awake.
 - Child names and fork budgets are decided here (`src/fork.rs`), never in a
   host.
 - Minds talk only to their parent and children. `Output::Tell` is a prompt

@@ -141,7 +141,8 @@ for a hand that is away, nor one a hand was sent and never read, once that
 is known: a hand reads a call already on its way and runs it. A summary
 being written is not dropped: the prompt follows it, and is answered even
 if the summary fails. A message from the parent or a child steers
-nothing: it joins the next request. Only an interrupt cancels what runs.
+nothing: it joins the next request. Only an interrupt, or the model's
+`cancel` of a call in the background, cancels what runs.
 
 ## The mind's own tools
 
@@ -153,6 +154,7 @@ nothing: it joins the next request. Only an interrupt cancels what runs.
 | `clone_hand` | Clones a hand into the same mind, as another hand. |
 | `release_hand` | Releases a hand. A clone's copy is deleted. |
 | `background` | Runs one of a hand's tools without waiting for it, as `{"tool", "input", "hand"}`: the turn goes on, or ends. When the call returns, the mind is told how, as a prompt is told, and wakes if it was at rest. Offered only when `--mind-tools` names it. |
+| `cancel` | Stops a call `background` runs, as `{"call"}`, and frees its hand. Offered with `background`. |
 
 ![fork branches the history into a child mind per prompt, each with a hand on a copy of the directory. clone_hand gives the same mind a second hand on a copy, until release_hand releases it and deletes the copy.](docs/images/fork.svg)
 
@@ -160,14 +162,19 @@ nothing: it joins the next request. Only an interrupt cancels what runs.
 
 - They are offered while they apply: `fork`, `clone_hand` and
   `release_hand` while a hand can clone, `tell` and `wait` while a hand can
-  clone or the mind has a parent or children, and `background` while a
-  hand has a tool.
+  clone or the mind has a parent or children, and `background` and
+  `cancel` while a hand has a tool.
 - A call in the background is for one that waits for something to happen,
   such as a harness's `wait` for text on a screen: the mind spends nothing
   until it returns. Its hand runs nothing else until then, so give it a
-  hand of its own that only looks. A prompt leaves it running; an
-  interrupt or the mind's end stops it, and then how it ends is not told.
-  It ends when its hand says so: a harness's own timeout is its deadline.
+  hand of its own that only looks. A prompt leaves it running; `cancel`
+  stops one, and an interrupt, a release or the mind's end stops them all,
+  without waking it. It ends when its hand says so: a harness's own
+  timeout is its deadline. The model is told how it ended as a note that
+  says it is not the owner's, with its result quoted.
+- `--max-wakes` returns after each prompt of the owner's wake a mind at
+  rest. Later ones are stored, shown as `held` in its status, and told at
+  the owner's next prompt.
 - A child is `<root>.<code>`, such as `m.d3342iuj`, where the root is the
   mind it descends from, and has its parent's settings. A waiting parent
   needs no hand, and survives a host restart.
@@ -185,7 +192,8 @@ nothing: it joins the next request. Only an interrupt cancels what runs.
 | `--compact-at` | `150000` | Tokens before the mind summarises the conversation and carries on, unless a [trim](#making-a-mind) is enough. `0` never does. |
 | `--trim-keep`, `--trim-at` | none | The [trim](#making-a-mind) of a mind made without one: `--trim-keep` results stay whole, from `--trim-at` tokens, or `--compact-at`'s. See [Long conversations](#long-conversations). |
 | `--no-fallbacks` | off | Turns off the API's fallback model for a request Claude declines. |
-| `--mind-tools` | `fork,clone_hand,release_hand,tell,wait` | A comma list of the mind's own tools to offer, of those and `background`. `''` offers none. |
+| `--mind-tools` | `fork,clone_hand,release_hand,tell,wait` | A comma list of the mind's own tools to offer, of those and `background`, which brings `cancel`. `''` offers none. |
+| `--max-wakes` | `5` | How many calls in the background may end and wake a mind at rest after the owner last wrote. Those past it wait for the owner's next prompt. |
 | `--max-forks` | `64` | Total forks under one root; each fork splits what's left between parent and children. `0` none; `unlimited` leaves it to the hand's `clone`. |
 | `--max-clones` | `4` | A mind's `clone_hand` clones not yet released. |
 | `--tool-images` | the API's | Where the model is shown the images a tool returned: `tool`, in its result, or `user`, in the user's turn after the step's results. By default `tool` for the Messages and Responses APIs, and `user` for Chat Completions, which refuses an image in a tool message. |
@@ -248,7 +256,7 @@ as `--trim-keep 8`.
 | Request | Does |
 | --- | --- |
 | `GET /v1/minds` | Every mind you may reach that has not ended. |
-| `GET /v1/minds/{m}` | `state`, `hands`, `waiting`, `watching`, `background` (the calls it runs in the background), `length`, `origin` and its settings. |
+| `GET /v1/minds/{m}` | `state`, `hands`, `waiting`, `watching`, `background` (the calls it runs in the background, known in full only while the mind is awake, and never on Cloudflare, which offers no mind tools), `held` (those that ended past `--max-wakes`), `length`, `origin` and its settings. |
 | `PUT /v1/minds/{m}` | Makes `m` with settings of its own: [below](#making-a-mind). |
 | `POST /v1/minds/{m}/prompt` | `{"text", "key"?}`: 202 stored, 409 if `m` ended. A `key` makes retries safe: 200 if stored already, 409 if with other text. Mid-turn, it [steers](#hands) the turn. |
 | `POST /v1/minds/{m}/interrupt` | Stops the turn. |

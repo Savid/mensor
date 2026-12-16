@@ -150,9 +150,15 @@ pub struct MindStatus {
     pub waiting: Vec<Name>,
     /// The children a `wait` of its turn waits for.
     pub watching: Vec<Name>,
-    /// Its calls running in the background, oldest first.
+    /// Its calls running in the background, oldest first. Only a mind
+    /// that is awake knows of every one: one read from its store knows of
+    /// those made since its last step.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background: Vec<Background>,
+    /// How many calls in the background ended past the mind's wake budget,
+    /// and wait for the owner's next prompt.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub held: usize,
     /// How many items its history holds.
     pub length: u64,
     /// The model it asks, and how hard, when a switch changed it from the
@@ -215,6 +221,15 @@ impl<'a> History<'a> {
             next: after.saturating_add(read),
         }
     }
+}
+
+/// Whether a count is none, and left out of what the API writes.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 fn listed<S: Serializer>(items: &&[Item], serializer: S) -> Result<S::Ok, S::Error> {
@@ -435,6 +450,7 @@ mod tests {
             waiting: vec![Name::new("b2").unwrap()],
             watching: vec![Name::new("m.d3342iuj").unwrap()],
             background: Vec::new(),
+            held: 0,
             length: 3,
             switched: None,
         };
@@ -649,6 +665,7 @@ mod tests {
             waiting: Vec::new(),
             watching: Vec::new(),
             background: Vec::new(),
+            held: 0,
             length: 44,
             switched: None,
         };

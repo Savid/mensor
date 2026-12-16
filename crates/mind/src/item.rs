@@ -71,15 +71,19 @@ pub enum Item {
         background: bool,
     },
     /// How a call that runs in the background ended. It is told the model
-    /// as a prompt is, and wakes a mind at rest.
+    /// as a prompt is, and wakes a mind at rest unless it is `quiet`.
     Returned {
         /// The call.
         call: CallId,
         /// The hand it ran on.
         hand: Name,
-        /// What happened. Images it returned are not kept: a note in its
-        /// output says how many there were.
+        /// What happened, as the hand said it, but for the data of the
+        /// images it returned, which is not kept: the model is told of
+        /// each in a line.
         outcome: Outcome,
+        /// Why it wakes nothing, when it does not.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quiet: Option<Quiet>,
     },
     /// How one of the model's tool uses ended.
     Outcome {
@@ -234,6 +238,19 @@ pub enum Item {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         background: Vec<Background>,
     },
+}
+
+/// Why how a call in the background ended wakes nothing: see
+/// [`Item::Returned`]. The model is told it at its next turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Quiet {
+    /// The mind let it go: an interrupt, a release, a `cancel`, or a mind
+    /// made from this one, which cannot follow it.
+    LetGo,
+    /// It ended past [`Settings::max_wakes`](crate::Settings::max_wakes):
+    /// it waits for the owner's next prompt.
+    Held,
 }
 
 /// A call that runs in the background and has not ended: see
