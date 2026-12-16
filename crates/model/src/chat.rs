@@ -212,15 +212,11 @@ fn user<'a>(messages: &mut Vec<Said<'a>>, message: &'a Message, placed: ToolImag
         }
     }
     if !after.is_empty() {
-        if !text.is_empty() {
-            after.push(Piece::Text { text });
-        }
         messages.push(Said {
             role: "user",
             content: Some(Text::Parts(after)),
             ..Said::default()
         });
-        return;
     }
     if text.is_empty() {
         return;
@@ -670,13 +666,24 @@ mod tests {
             })
         );
 
-        // Arguments that were not JSON go back as the model wrote them.
-        if let Content::ToolUse { input, .. } = &mut request.messages[1].content[5] {
+        // A turn of calls alone has no content; arguments that were not
+        // JSON go back as the model wrote them.
+        let turn = &mut request.messages[1].content;
+        turn.retain(|content| !matches!(content, Content::Text(_)));
+        if let Content::ToolUse { input, .. } = &mut turn[3] {
             *input = json!("cat x");
         }
         let body = body_of(&Exchange::new(&config, &request).post());
-        let called = &body["messages"][2]["tool_calls"][1]["function"]["arguments"];
-        assert_eq!(called, &json!("cat x"));
+        assert_eq!(
+            body["messages"][2],
+            json!({"role": "assistant", "tool_calls": [{
+                "id": "tu_1", "type": "function",
+                "function": {"name": "bash", "arguments": r#"{"command":"ls"}"#},
+            }, {
+                "id": "tu_2", "type": "function",
+                "function": {"name": "bash", "arguments": "cat x"},
+            }]})
+        );
     }
 
     #[test]
@@ -733,35 +740,6 @@ mod tests {
             body["messages"],
             json!([{"role": "user", "content": "one\n\ntwo"}])
         );
-
-        // A turn of images takes the text that follows it as one more part.
-        let mut config = config();
-        config.tool_images = ToolImages::AfterResults;
-        let png = mensor_mind::Media {
-            media_type: "image/png".into(),
-            width: 1,
-            height: 1,
-            data: "iVBORw0KGgo=".into(),
-        };
-        let shown = Message {
-            role: Role::User,
-            content: vec![Content::ToolResult {
-                tool_use: "tu_1".into(),
-                text: "a".into(),
-                error: false,
-                images: vec![png],
-            }],
-        };
-        let request = ModelRequest {
-            messages: vec![shown, said("three")],
-            ..request
-        };
-        let body = body_of(&Exchange::new(&config, &request).post());
-        assert_eq!(
-            body["messages"][1]["content"][2],
-            json!({"type": "text", "text": "three"})
-        );
-        assert_eq!(body["messages"].as_array().map(Vec::len), Some(2));
     }
 
     #[test]
@@ -854,6 +832,7 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![
                     Content::Other(reasoning),
+                    Content::Other(json!({"type": "thinking", "thinking": "", "signature": "s"})),
                     Content::Text("Looking.".into()),
                     Content::Text("Found it.".into()),
                 ],

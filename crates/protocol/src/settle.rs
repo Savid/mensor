@@ -114,6 +114,28 @@ mod tests {
         assert!(!plan.new_boot);
     }
 
+    proptest::proptest! {
+        #![proptest_config(crate::tests::config())]
+
+        /// A call is sent again only if the hand never read it: same boot,
+        /// above its `lastId`, and neither running nor held.
+        #[test]
+        fn only_a_call_the_hand_never_read_is_sent_again(
+            same_boot in proptest::bool::ANY,
+            last_id in 0..8u64,
+            pending in proptest::collection::vec(0..10u64, 0..6),
+            running in proptest::collection::vec(0..10u64, 0..3),
+            held in proptest::collection::vec(0..10u64, 0..3),
+        ) {
+            let boot = if same_boot { "b1" } else { "b0" };
+            let plan = settle(Some(boot), &pending, &hello("b1", last_id, &running, &held));
+            for (id, settled) in plan.calls {
+                let unread = same_boot && id > last_id && !running.contains(&id) && !held.contains(&id);
+                proptest::prop_assert_eq!(settled == Settled::Resend, unread);
+            }
+        }
+    }
+
     #[test]
     fn a_new_boot_knows_no_pending_call_and_its_results_are_acked_but_not_taken() {
         let first = settle(None, &[], &hello("b1", 0, &[], &[]));
