@@ -12,11 +12,11 @@ what they say to each other.
 
 ```bash
 make check    # fmt-check, lint, test, deny and boundary, over mensor and the harnesses: a change is done when this exits 0
-make check-mensor       # fmt-check, deny and boundary, with lint and test (test-tty too) over mensor's crates only
-make check-harnesses    # fmt-check, deny and boundary, with lint and test over the harnesses only, test-tty too
+make check-mensor       # fmt-check, deny and boundary, with lint and test (test-tty and test-mind too) over mensor's crates only
+make check-harnesses    # fmt-check, deny and boundary, with lint and test over the harnesses only, test-tty and test-mind too
 make fmt      # rustfmt
 make lint     # clippy on every target and feature (the pure crates for wasm too), pedantic, the docs, and shellcheck on every script: warnings refused
-make test     # every native test, the end-to-end ones and the real tty-harness included
+make test     # every native test, the end-to-end ones, the real tty-harness and mind-harness against a real mensor included
 make deny     # cargo-deny: advisories, licences, duplicate versions, sources
 make tools    # installs the pinned cargo-deny and worker-build
 make build    # target/release/mensor, mensor-mind and mensor-hand
@@ -24,6 +24,7 @@ make image    # the image, from the root Dockerfile, for this machine's arch (ne
 make test-cloudflare    # builds the worker and runs it on workerd under wrangler (needs Node)
 make test-postgres      # the Postgres store, and the end-to-end tests over it, in Docker (needs Docker)
 make test-tty           # the hand against the real tty-harness, built from harnesses/tty (in make check)
+make test-mind          # mind-harness against a real mensor serve, built from crates/mensor (in make check)
 make build-harnesses    # the harnesses' binaries, at target/harness
 make build-android      # android-harness, static aarch64, for the phone
 ```
@@ -63,7 +64,7 @@ While iterating, test the crate you touched: `cargo test -p mensor-mind`.
 ## Harnesses
 
 - `harnesses/` holds harness-kit (`kit`, with the contract in `HARNESS.md`)
-  and the harnesses built on it: `tty`, `android`, `browser` and `amp`.
+  and the harnesses built on it: `tty`, `android`, `browser`, `amp` and `mind`.
   Each is a program mensor runs through `--harness`, not a library it links.
 - Neither side depends on the other: `make boundary` checks both, over
   every dependency a crate reaches with every feature on, the relative
@@ -76,7 +77,9 @@ While iterating, test the crate you touched: `cargo test -p mensor-mind`.
   that adds a second version of a crate mensor uses fails `make deny`.
 - `test-tty`, in both `check-mensor` and `check-harnesses`, builds
   tty-harness to run the hand against: the one use of a harness by mensor,
-  at test time only.
+  at test time only. `test-mind`, in both too, builds mensor to run
+  mind-harness against a real host: the one use of mensor by a harness,
+  likewise.
 - The browser's tests need `CHROMIUM_BIN`, tty's need zsh and `make lint`
   needs shellcheck, as CI has: without them `make check` fails.
 - A harness follows its own `AGENTS.md` and `README.md` too. It takes the
