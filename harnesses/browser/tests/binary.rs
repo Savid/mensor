@@ -90,11 +90,10 @@ impl Drop for Session {
 
 #[test]
 fn a_session_through_the_client_holds_to_its_policy() {
-    if std::env::var_os("CHROMIUM_BIN").is_none() {
-        assert!(std::env::var_os("CI").is_none(), "CI must set CHROMIUM_BIN");
-        eprintln!("CHROMIUM_BIN is not set: skipped");
-        return;
-    }
+    assert!(
+        std::env::var_os("CHROMIUM_BIN").is_some(),
+        "this test needs CHROMIUM_BIN set to a Chromium or Chrome binary"
+    );
     let session = Session {
         dir: std::path::Path::new("/tmp")
             .join(format!("browser-harness-bin-{}", std::process::id())),
