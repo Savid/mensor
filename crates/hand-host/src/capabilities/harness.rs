@@ -23,16 +23,17 @@ const SCHEMA_TIMEOUT: Duration = Duration::from_secs(10);
 /// `--timeout`, in milliseconds.
 const STOP_TIMEOUT_MS: u64 = 5000;
 
-/// How long `stop` may run before it is killed: its timeout, and room to
+/// How long `stop` may run before it is killed: its timeout, the three
+/// seconds harness-kit then waits for a killed daemon to go, and room to
 /// start and answer.
-const STOP_DEADLINE: Duration = Duration::from_secs(8);
+const STOP_DEADLINE: Duration = Duration::from_secs(12);
 
 /// The most bytes read of a harness's schema.
 const MAX_SCHEMA: usize = 4 * 1024 * 1024;
 
-/// The most bytes of a request passed as one argument: Linux refuses an
-/// argument past 128 KiB.
-const MAX_REQUEST: usize = 100 * 1024;
+/// The most bytes of a request passed as one argument: harness-kit's
+/// daemon reads no longer request line.
+const MAX_REQUEST: usize = 64 * 1024;
 
 /// The most bytes of a reply read: as many images as a result carries, each
 /// at its limit, and 4 MiB for the rest. Past it the call fails rather than
@@ -242,7 +243,7 @@ impl Launch {
 
     /// Asks harness-kit to end the session, with `stop --timeout 5000`,
     /// and says whether it made sure no daemon remains: exit 0. It is
-    /// killed past eight seconds. A failure is logged, never retried here:
+    /// killed past twelve seconds. A failure is logged, never retried here:
     /// the kit knows its daemon, the hand does not.
     pub async fn stop(&self) -> bool {
         let session = self.session.display();
