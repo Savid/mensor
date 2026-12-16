@@ -15,7 +15,7 @@ make check    # fmt-check, lint, test, deny and boundary, over mensor and the ha
 make check-mensor       # fmt-check, deny and boundary, with lint and test (test-tty too) over mensor's crates only
 make check-harnesses    # fmt-check, deny and boundary, with lint and test over the harnesses only, test-tty too
 make fmt      # rustfmt
-make lint     # clippy on every target and feature (the pure crates for wasm too), pedantic, the docs, and shellcheck: warnings refused
+make lint     # clippy on every target and feature (the pure crates for wasm too), pedantic, the docs, and shellcheck on every script: warnings refused
 make test     # every native test, the end-to-end ones and the real tty-harness included
 make deny     # cargo-deny: advisories, licences, duplicate versions, sources
 make tools    # installs the pinned cargo-deny and worker-build
