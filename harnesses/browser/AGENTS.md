@@ -21,4 +21,4 @@ no `unsafe`, no `unwrap` or `expect` outside tests; no polling.
 | `tests/browser.rs` | Against a real Chromium (`CHROMIUM_BIN`), requests checked as the daemon checks them |
 | `tests/binary.rs` | Conformance, the schema, a session through the client |
 
-Gates: `make check-harnesses` from the repository's root with `CHROMIUM_BIN=/usr/bin/google-chrome-stable`.
+Gates: `make check-harnesses` from the repository's root with `CHROMIUM_BIN` set to a Chrome or Chromium binary.

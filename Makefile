@@ -6,6 +6,8 @@ help: ## List the targets
 
 # Every package under harnesses/, which a plain cargo command leaves out.
 HARNESSES = $(shell cargo metadata --format-version 1 --no-deps --locked | jq -r '.workspace_root as $$root | .packages[] | select(.manifest_path | startswith($$root + "/harnesses/")) | "-p \(.name)"')
+# Without it, a harness target would run its cargo command over mensor's crates instead.
+NEED_HARNESSES = $(if $(strip $(HARNESSES)),,$(error no harnesses found: are cargo and jq on PATH?))
 
 .PHONY: check
 check: fmt-check lint test deny boundary ## Everything a change must pass: mensor and the harnesses
@@ -14,7 +16,7 @@ check: fmt-check lint test deny boundary ## Everything a change must pass: menso
 check-mensor: fmt-check lint-mensor test-mensor test-tty deny boundary ## What a change to mensor must pass
 
 .PHONY: check-harnesses
-check-harnesses: fmt-check lint-harnesses test-harnesses deny boundary ## What a change to a harness must pass (the browser's tests run with CHROMIUM_BIN)
+check-harnesses: fmt-check lint-harnesses test-harnesses test-tty deny boundary ## What a change to a harness must pass (the browser's tests need CHROMIUM_BIN, tty's zsh)
 
 .PHONY: fmt
 fmt: ## Format every crate
@@ -38,6 +40,7 @@ lint-mensor:
 
 .PHONY: lint-harnesses
 lint-harnesses:
+	$(NEED_HARNESSES)
 	cargo clippy $(HARNESSES) --all-targets --all-features --locked -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc $(HARNESSES) --all-features --no-deps --locked --quiet
 
@@ -50,15 +53,18 @@ test-mensor:
 
 .PHONY: test-harnesses
 test-harnesses:
+	$(NEED_HARNESSES)
 	cargo test $(HARNESSES) --locked
 
-# Neither side depends on the other, by any path (.cargo/boundary.jq), nor reaches into it from
-# its sources or through a symlink.
+# Neither side depends on the other, with any feature on (.cargo/boundary.jq), nor names a path
+# into it from a tracked file, nor links into it. A path built at compile time (concat!, build.rs)
+# is not caught.
 .PHONY: boundary
 boundary: ## Fail if mensor's crates and the harnesses depend on or reach into each other
-	@metadata=$$(cargo metadata --format-version 1 --locked) && printf '%s' "$$metadata" | jq -r -f .cargo/boundary.jq
-	@! git grep -nE '\.\./harnesses/' -- 'crates/*.rs' && ! git grep -nE '\.\./crates/' -- 'harnesses/*.rs' \
-	  || { echo "a source file reaches across the boundary" >&2; exit 1; }
+	@metadata=$$(cargo metadata --format-version 1 --locked --all-features) && printf '%s' "$$metadata" | jq -r -f .cargo/boundary.jq
+	@git rev-parse --is-inside-work-tree >/dev/null
+	@! git grep -nE '\.\./+harnesses\b' -- crates && ! git grep -nE '\.\./+crates\b' -- harnesses \
+	  || { echo "a file reaches across the boundary" >&2; exit 1; }
 	@git ls-files -s | awk '$$1 == 120000 { print $$4 }' | while read -r l; do \
 	  t=$$(realpath -m --relative-to=. "$$l"); \
 	  case "$${l%%/*}:$${t%%/*}" in crates:harnesses|harnesses:crates) echo "$$l -> $$t crosses the boundary" >&2; exit 1;; esac; done
@@ -77,6 +83,7 @@ build: ## The release binaries, at target/release: mensor, mensor-mind and menso
 
 .PHONY: build-harnesses
 build-harnesses: ## The harnesses' binaries, at target/harness
+	$(NEED_HARNESSES)
 	cargo build --profile harness --locked $(HARNESSES)
 
 .PHONY: build-android
@@ -104,7 +111,7 @@ test-cloudflare: build-cloudflare ## The worker on workerd, run by wrangler (nee
 
 .PHONY: test-tty
 test-tty: ## The hand against the real tty-harness, built from harnesses/tty unless TTY_HARNESS_BIN names one
-	cargo build --locked -p tty-harness
+	[ -n "$$TTY_HARNESS_BIN" ] || cargo build --locked -p tty-harness
 	export TTY_HARNESS_BIN="$${TTY_HARNESS_BIN:-$$(cargo metadata --format-version 1 --no-deps --locked | jq -r .target_directory)/debug/tty-harness}"; \
-	cargo test --locked -p mensor-hand-host --lib -- --ignored --exact capabilities::harness::tests::a_real_tty_harness_runs_in_the_workspace_and_stops_serving && \
-	cargo test --locked -p mensor --test e2e -- --ignored --exact a_hand_that_never_drives_an_existing_session_leaves_it_be a_hand_that_drove_a_session_ends_it
+	cargo test --locked -- --ignored --exact capabilities::harness::tests::a_real_tty_harness_runs_in_the_workspace_and_stops_serving \
+	  a_hand_that_never_drives_an_existing_session_leaves_it_be a_hand_that_drove_a_session_ends_it

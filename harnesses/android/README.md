@@ -108,8 +108,9 @@ a forged list of windows and refuses. Elements are clipped to their window's roo
 connected, the system's `accessibility_enabled` reads 1; it goes back when the helper ends. It suppresses no
 accessibility service the device runs.
 
-Rebuild the jar after changing the Java: `helper/build.sh` (a JDK and the Android SDK's build-tools and a platform;
-`ANDROID_HOME` defaults to `~/Android/Sdk`), then commit `helper/reader.jar`.
+Rebuild the jar after changing the Java: `helper/build.sh` (JDK 17, and the Android SDK's build-tools 34.0.0 and
+android-34 platform; `ANDROID_HOME` defaults to `~/Android/Sdk`), then commit `helper/reader.jar`. CI rebuilds it with
+`helper/build.sh --check` and fails unless it is the committed jar byte for byte.
 
 ## Chrome's page
 

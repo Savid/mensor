@@ -18,17 +18,28 @@ permissions:
 jobs:
   # What a change must pass: rustfmt, clippy, the docs, every native test,
   # cargo-deny over the dependencies, and the harnesses' gates and boundary.
-  # The runner's Chrome and zsh are for tests that fail in CI without them.
+  # The browser's tests need Chrome, and tty's zsh. The runner's image has
+  # Chrome's libraries.
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      CHROMIUM_BIN: /usr/bin/google-chrome
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
+      # This pinned, checksummed Chrome for Testing.
+      - name: Chrome
+        env:
+          CHROME_VERSION: 159.0.8154.107
+          CHROME_SHA256: 76051ef38b0273029d6593f9a6667e626dc7b7ae1651d036c62986782777bc6c
+        run: |
+          archive="$RUNNER_TEMP/chrome.zip"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/linux64/chrome-linux64.zip"
+          echo "$CHROME_SHA256  $archive" | sha256sum --check --quiet
+          unzip -q "$archive" -d "$RUNNER_TEMP"
+          echo "CHROMIUM_BIN=$RUNNER_TEMP/chrome-linux64/chrome" >> "$GITHUB_ENV"
       # The runner leaves zsh's function dirs group-writable, and compinit stops to ask.
       - run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends zsh
@@ -81,6 +92,13 @@ jobs:
         run: |
           dynamic=$(readelf -d target/aarch64-unknown-linux-musl/harness/android-harness)
           if [[ $dynamic == *NEEDED* ]]; then echo "::error::android-harness is not static"; exit 1; fi
+      # The helper the binary carries, and runs as root on the phone, is
+      # rebuilt with the runner's JDK 17 and Android SDK, and must be the
+      # committed jar byte for byte.
+      - name: Check reader.jar is what its source builds
+        run: |
+          (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0" "platforms;android-34" >/dev/null
+          PATH="$JAVA_HOME_17_X64/bin:$PATH" harnesses/android/helper/build.sh --check
 
   # Static (musl) binaries for amd64 and arm64, each built on its own
   # architecture in the Dockerfile's build image, with no cache: a release
