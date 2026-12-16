@@ -43,6 +43,7 @@ lint-harnesses:
 	$(NEED_HARNESSES)
 	cargo clippy $(HARNESSES) --all-targets --all-features --locked -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc $(HARNESSES) --all-features --no-deps --locked --quiet
+	shellcheck -s sh harnesses/android/setup.sh
 
 .PHONY: test
 test: test-mensor test-harnesses test-tty ## Every test, the end-to-end ones and the real tty-harness included
