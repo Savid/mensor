@@ -1,3 +1,5 @@
+//! The tty-harness program: harness-kit's command line over [`tty_harness`].
+
 #![forbid(unsafe_code)]
 
 fn main() {

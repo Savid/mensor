@@ -1,5 +1,5 @@
 //! Chrome's network traffic, when the policy's `net` asks for it: every request and response of the tab in front
-//! (headers, post data, bodies), recorded through Chrome's DevTools socket while Chrome is in front, for `net` to list
+//! (headers, post data, bodies), recorded through Chrome's `DevTools` socket while Chrome is in front, for `net` to list
 //! and show. The headers that carry credentials (cookies and authorization) are kept only when the policy's
 //! `net_secrets` says so; otherwise each says it was hidden.
 //!
@@ -14,6 +14,7 @@
 //! [`STORE_MAX`].
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -50,7 +51,7 @@ const POST_MAX: u64 = 1 << 20;
 /// The most requests of a tab followed at once; past it the oldest is let go.
 const PENDING_MAX: usize = 1000;
 /// How long after the daemon last saw Chrome in front the recorder goes on.
-pub const IDLE: Duration = Duration::from_secs(120);
+pub const IDLE: Duration = Duration::from_mins(2);
 /// How long a call to Chrome may take; how long each socket is waited on in a round; the pause while off.
 const CALL: Duration = Duration::from_secs(2);
 const ROUND: Duration = Duration::from_millis(100);
@@ -187,10 +188,12 @@ impl Net {
             .is_some_and(|until| Instant::now() < until)
     }
 
+    /// What the recorder is doing, or why it is off.
     pub fn state(&self) -> String {
         lock(&self.gate).state.clone()
     }
 
+    /// The store, locked.
     pub fn store(&self) -> MutexGuard<'_, Store> {
         lock(&self.store)
     }
@@ -301,6 +304,10 @@ impl Conn {
                     other => return Err(format!("a frame of kind {other}")),
                 }
             }
+            #[expect(
+                clippy::large_stack_arrays,
+                reason = "64 KiB on the recorder thread's stack, which holds far more, for one read"
+            )]
             let mut chunk = [0u8; 64 * 1024];
             match self.ws.read(&mut chunk) {
                 Ok(0) => return Err("Chrome closed the connection".into()),
@@ -493,6 +500,10 @@ impl Tab {
 
     /// Takes in one message of its session: an answer to a call, or an event of the network. What it completes is
     /// returned, to keep. Calls for bodies go out on `conn`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "an answer to a call, or one arm per network event the recorder follows"
+    )]
     fn take(&mut self, conn: &mut Conn, message: &Value) -> Result<Vec<Value>, String> {
         let mut done = Vec::new();
         if let Some(id) = message.get("id").and_then(Value::as_u64) {
@@ -567,10 +578,10 @@ impl Tab {
                 p.at = params
                     .get("wallTime")
                     .and_then(Value::as_f64)
-                    .map(|s| (s * 1000.0) as u64);
+                    .map(|s| whole(s * 1000.0));
             }
             "Network.requestWillBeSentExtraInfo" => {
-                self.entry(id).sent = params.get("headers").cloned()
+                self.entry(id).sent = params.get("headers").cloned();
             }
             "Network.responseReceived" => {
                 let p = self.entry(id);
@@ -584,7 +595,7 @@ impl Tab {
                 }
             }
             "Network.responseReceivedExtraInfo" => {
-                self.entry(id).received = params.get("headers").cloned()
+                self.entry(id).received = params.get("headers").cloned();
             }
             "Network.loadingFinished" => {
                 let length = params
@@ -598,7 +609,7 @@ impl Tab {
                 )?;
                 self.calls.insert(body, (Want::Body, id.to_owned()));
                 let p = self.entry(id);
-                p.finished = Some(length as u64);
+                p.finished = Some(whole(length));
                 p.waiting += 1;
                 let post = p.request.get("hasPostData") == Some(&Value::Bool(true))
                     && !p.request.contains_key("postData");
@@ -739,6 +750,16 @@ fn floor(s: &str, at: usize) -> usize {
         .unwrap_or(0)
 }
 
+/// `n` as a whole number: its fraction dropped, 0 if it is negative or NaN, and at most `u64::MAX`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "`as` saturates, which is what is meant"
+)]
+fn whole(n: f64) -> u64 {
+    n as u64
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -766,6 +787,7 @@ pub struct Recorder {
 }
 
 impl Recorder {
+    /// A recorder that reaches Chrome through `dial` and records under `net`'s gate.
     pub fn new(dial: Box<dyn Dial>, net: Net) -> Recorder {
         Recorder {
             dial,
@@ -885,12 +907,12 @@ impl Recorder {
         self.foreign.clear();
         self.sessions.clear();
         let mut browser = Conn::open(&mut *self.dial, path, until)?;
-        self.default = browser
+        browser
             .call("Target.getBrowserContexts", None, until)?
             .get("defaultBrowserContextId")
             .and_then(Value::as_str)
             .ok_or("Chrome names no default profile")?
-            .to_owned();
+            .clone_into(&mut self.default);
         browser.call("Target.setAutoAttach", Some(page::auto_attach()), until)?;
         self.browser = Some(browser);
         lock(&self.net.gate).ready = true;
@@ -961,13 +983,13 @@ impl Recorder {
     /// go, whether that worked or not.
     fn held(
         &mut self,
-        target: String,
-        session: String,
+        target: &str,
+        session: &str,
         page: bool,
         profile: &str,
     ) -> Result<(), String> {
         let watched = if page && profile == self.default {
-            let followed = self.follow(target.clone(), session.clone());
+            let followed = self.follow(target.to_owned(), session.to_owned());
             if followed.is_ok() {
                 self.state(format!("recording a new tab ({target})"));
             }
@@ -976,7 +998,7 @@ impl Recorder {
             Ok(())
         };
         let browser = self.browser.as_mut().ok_or("not connected")?;
-        browser.send(Some(&session), "Runtime.runIfWaitingForDebugger", None)?;
+        browser.send(Some(session), "Runtime.runIfWaitingForDebugger", None)?;
         watched
     }
 
@@ -1015,7 +1037,7 @@ impl Recorder {
                     self.sessions
                         .insert(target.clone(), (session.clone(), profile.clone()));
                     if message.pointer("/params/waitingForDebugger") == Some(&Value::Bool(true)) {
-                        self.held(target, session, page, &profile)?;
+                        self.held(&target, &session, page, &profile)?;
                     }
                 }
                 Some("Target.detachedFromTarget") => {
@@ -1046,18 +1068,26 @@ impl Recorder {
 /// One request kept, as listed.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Summary {
+    /// Its number in the store, counting up.
     pub id: u64,
+    /// When it was sent, in milliseconds since the Unix epoch.
     pub at: u64,
+    /// The HTTP method.
     #[serde(default)]
     pub method: String,
+    /// The address requested.
     #[serde(default)]
     pub url: String,
+    /// The response's status, if one came.
     #[serde(default)]
     pub status: Option<u64>,
+    /// What Chrome says it is for, such as `Document` or `XHR`.
     #[serde(default)]
     pub kind: String,
+    /// Bytes of the body as Chrome gave it, before any was cut.
     #[serde(default)]
     pub body_size: u64,
+    /// Why it failed, if it did.
     #[serde(default)]
     pub error: Option<String>,
     #[serde(skip)]
@@ -1081,6 +1111,7 @@ pub struct Store {
 }
 
 impl Store {
+    /// A store in `dir`, keeping at most `max` bytes.
     pub fn new(dir: &Path, max: u64) -> Store {
         Store {
             dir: dir.to_owned(),
@@ -1240,6 +1271,10 @@ fn ago(at: u64, now: u64) -> String {
     }
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a size shown to one decimal place"
+)]
 fn bytes(n: u64) -> String {
     match n {
         0..1024 => format!("{n} B"),
@@ -1261,7 +1296,7 @@ pub fn line(s: &Summary, now: u64) -> String {
         ago(s.at, now)
     );
     if let Some(error) = &s.error {
-        line.push_str(&format!(" ({error})"));
+        let _ = write!(line, " ({error})");
     }
     line
 }
@@ -1287,14 +1322,14 @@ pub fn show(record: &Value, from: usize, most: usize, now: u64) -> (String, bool
         if let Some(map) = record.get(key).and_then(Value::as_object) {
             for (name, value) in map {
                 for v in value.as_str().unwrap_or_default().split('\n') {
-                    out.push_str(&format!("{mark} {name}: {v}\n"));
+                    let _ = writeln!(out, "{mark} {name}: {v}");
                 }
             }
         }
     };
     headers(&mut out, "request_headers", ">");
     if let Some(post) = record.get("post_data").and_then(Value::as_str) {
-        out.push_str(&format!("\n{post}\n"));
+        let _ = writeln!(out, "\n{post}");
     }
     out.push('\n');
     match record.get("status").and_then(Value::as_u64) {
@@ -1309,17 +1344,18 @@ pub fn show(record: &Value, from: usize, most: usize, now: u64) -> (String, bool
                 bytes(record.get("body_size").and_then(Value::as_u64).unwrap_or(0))
             );
             about.push(&size);
-            out.push_str(&format!(
-                "< {status} {} ({})\n",
+            let _ = writeln!(
+                out,
+                "< {status} {} ({})",
                 text("status_text"),
                 about.join(", ")
-            ));
+            );
         }
         None => out.push_str("< no answer\n"),
     }
     headers(&mut out, "response_headers", "<");
     if let Some(error) = record.get("error").and_then(Value::as_str) {
-        out.push_str(&format!("! {error}\n"));
+        let _ = writeln!(out, "! {error}");
     }
     let body = text("body");
     let start = floor(body, from);
@@ -1331,10 +1367,11 @@ pub fn show(record: &Value, from: usize, most: usize, now: u64) -> (String, bool
         } else {
             ""
         };
-        out.push_str(&format!(
-            "\nbody{base64}, characters {start} to {end} of {}:\n",
+        let _ = writeln!(
+            out,
+            "\nbody{base64}, characters {start} to {end} of {}:",
             body.len()
-        ));
+        );
         out.push_str(&body[start..end]);
         out.push('\n');
     }
@@ -1359,7 +1396,9 @@ mod tests {
     }
 
     fn event(method: &str, params: Value) -> Value {
-        json!({"method": method, "params": params})
+        let mut event = json!({ "method": method });
+        event["params"] = params;
+        event
     }
 
     /// Rounds of the recorder until the store keeps `n` requests, or 50 rounds.
@@ -1629,7 +1668,7 @@ mod tests {
         // A line cut short by a crash is dropped when the store is read again; numbering goes on.
         let last = fs::read_dir(&dir)
             .unwrap()
-            .filter_map(|e| e.ok())
+            .filter_map(std::result::Result::ok)
             .map(|e| e.path())
             .max()
             .unwrap();

@@ -3,29 +3,50 @@
 /// A foreground colour as the emulator stores it: the default, SGR 30–37 or SGR 90–97.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Colour {
+    /// The terminal's own colour.
     #[default]
     Default,
+    /// SGR 30.
     Black,
+    /// SGR 31.
     Red,
+    /// SGR 32.
     Green,
+    /// SGR 33, yellow on most terminals.
     Brown,
+    /// SGR 34.
     Blue,
+    /// SGR 35.
     Magenta,
+    /// SGR 36.
     Cyan,
+    /// SGR 37.
     White,
+    /// SGR 90.
     BrightBlack,
+    /// SGR 91.
     BrightRed,
+    /// SGR 92.
     BrightGreen,
+    /// SGR 93.
     BrightBrown,
+    /// SGR 94.
     BrightBlue,
+    /// SGR 95.
     BrightMagenta,
+    /// SGR 96.
     BrightCyan,
+    /// SGR 97.
     BrightWhite,
 }
 
 impl Colour {
+    /// The colour SGR parameter `n` sets, if it sets one: 30–37 or 90–97.
     pub fn from_sgr(n: u16) -> Option<Colour> {
-        use Colour::*;
+        use Colour::{
+            Black, Blue, BrightBlack, BrightBlue, BrightBrown, BrightCyan, BrightGreen,
+            BrightMagenta, BrightRed, BrightWhite, Brown, Cyan, Green, Magenta, Red, White,
+        };
         #[rustfmt::skip]
         const SGR: [Colour; 16] = [
             Black, Red, Green, Brown, Blue, Magenta, Cyan, White,
@@ -39,16 +60,21 @@ impl Colour {
     }
 }
 
+/// One cell: its character and how it is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell {
+    /// The character shown.
     pub ch: char,
+    /// The foreground colour.
     pub fg: Colour,
+    /// Bold, SGR 1.
     pub bold: bool,
     /// Reverse video.
     pub rev: bool,
 }
 
 impl Cell {
+    /// A space in the default colour, with no attributes.
     pub const BLANK: Cell = Cell {
         ch: ' ',
         fg: Colour::Default,
@@ -60,20 +86,26 @@ impl Cell {
 /// A position on the screen, row then column, from 0.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Pos {
+    /// The row, from 0.
     pub y: u16,
+    /// The column, from 0.
     pub x: u16,
 }
 
 impl Pos {
+    /// The position at row `y`, column `x`.
     pub const fn new(y: u16, x: u16) -> Pos {
         Pos { y, x }
     }
 }
 
-/// Fewest and most rows and columns a screen may have.
+/// Fewest rows a screen may have.
 pub const ROWS_MIN: u16 = 2;
+/// Most rows a screen may have.
 pub const ROWS_MAX: u16 = 200;
+/// Fewest columns a screen may have.
 pub const COLS_MIN: u16 = 10;
+/// Most columns a screen may have.
 pub const COLS_MAX: u16 = 500;
 
 /// The cells of one screen, by row, then column, allocated once.
@@ -108,10 +140,12 @@ impl Grid {
         }
     }
 
+    /// The number of rows.
     pub fn rows(&self) -> u16 {
         self.rows
     }
 
+    /// The number of columns.
     pub fn cols(&self) -> u16 {
         self.cols
     }

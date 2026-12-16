@@ -24,14 +24,20 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The paths of the socket, its lock, the start lock, the daemon's record and the log in a session directory.
 pub struct Paths {
+    /// The daemon's Unix socket.
     pub socket: PathBuf,
+    /// The lock held by the daemon that owns the socket.
     pub socket_lock: PathBuf,
+    /// The lock a client holds while it starts a daemon.
     pub lock: PathBuf,
+    /// The daemon's record, `daemon.json`.
     pub record: PathBuf,
+    /// The daemon's log.
     pub log: PathBuf,
 }
 
 impl Paths {
+    /// The paths in session directory `dir`.
     pub fn new(dir: &Path) -> Paths {
         Paths {
             socket: dir.join("sock"),
@@ -45,7 +51,9 @@ impl Paths {
 
 /// What the daemon checks each request against: the commands, and the policy it started with.
 pub struct Rules {
+    /// The harness's commands, `stop` included.
     pub specs: Vec<Spec>,
+    /// The startup policy's fields.
     pub policy_spec: Spec,
     /// The policy as given, which a request's `policy` must equal.
     pub policy: Value,
@@ -54,6 +62,7 @@ pub struct Rules {
 }
 
 impl Rules {
+    /// The rules for harness `H` under `policy`, which must pass its policy spec.
     pub fn new<H: Harness>(policy: Value) -> Result<Rules, String> {
         let policy_spec = H::policy_spec();
         let policy_args = policy::check(&policy_spec, &policy)?;
@@ -173,9 +182,8 @@ pub fn request(value: Value, specs: &[Spec]) -> Result<(String, crate::Args), St
     let Value::Object(mut input) = value else {
         return Err("a request is a JSON object".to_owned());
     };
-    let name = match input.remove("cmd") {
-        Some(Value::String(name)) => name,
-        _ => return Err("a request needs \"cmd\", a command's name".to_owned()),
+    let Some(Value::String(name)) = input.remove("cmd") else {
+        return Err("a request needs \"cmd\", a command's name".to_owned());
     };
     let spec = specs.iter().find(|s| s.name == name).ok_or_else(|| {
         let names: Vec<&str> = specs.iter().map(|s| s.name).collect();
@@ -220,12 +228,11 @@ pub fn panic_hook() {
 /// the daemon serves on.
 fn guarded(answer: impl FnOnce() -> Reply) -> Reply {
     PANICKED.set(None);
-    match std::panic::catch_unwind(AssertUnwindSafe(answer)) {
-        Ok(reply) => reply,
-        Err(_) => {
-            let why = PANICKED.take().unwrap_or_else(|| "panicked".to_owned());
-            Reply::error(format!("the harness failed: {why}"))
-        }
+    if let Ok(reply) = std::panic::catch_unwind(AssertUnwindSafe(answer)) {
+        reply
+    } else {
+        let why = PANICKED.take().unwrap_or_else(|| "panicked".to_owned());
+        Reply::error(format!("the harness failed: {why}"))
     }
 }
 

@@ -25,5 +25,5 @@ rustix = { workspace = true, features = ["std", "process", "net"] }
 miniz_oxide = "0.9.1"
 tempfile.workspace = true
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

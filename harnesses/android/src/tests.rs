@@ -1,5 +1,6 @@
 //! The harness against a fake phone: each command's reply, the guard on every path, and goldens of what a look sees.
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use harness_kit::{Reason, Reply};
@@ -33,9 +34,10 @@ type Button<'a> = (&'a str, &'a str, &'a str, (u32, u32, u32, u32));
 fn xml(nodes: &[Button<'_>]) -> String {
     let mut out = String::from("<?xml version='1.0' ?><hierarchy rotation=\"0\">");
     for (package, id, text, (x1, y1, x2, y2)) in nodes {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "<node text=\"{text}\" resource-id=\"{id}\" class=\"android.widget.Button\" package=\"{package}\" content-desc=\"\" clickable=\"true\" enabled=\"true\" bounds=\"[{x1},{y1}][{x2},{y2}]\" />"
-        ));
+        );
     }
     out.push_str("</hierarchy>");
     out
@@ -880,7 +882,7 @@ fn a_wait_for_nothing_on_a_settled_screen_ends_without_its_timeout() {
     );
     // About a second of an unchanged screen, viewed again and again with no fast reader to say it is quiet.
     let took = started.elapsed();
-    assert!(took >= std::time::Duration::from_millis(1000), "{took:?}");
+    assert!(took >= std::time::Duration::from_secs(1), "{took:?}");
     assert!(took < std::time::Duration::from_millis(2500), "{took:?}");
 }
 
@@ -889,7 +891,7 @@ fn a_wait_for_nothing_asks_the_reader_for_a_quiet_screen() {
     let reads = (0..5)
         .map(|_| Ok((SETTINGS_XML.to_owned(), true)))
         .collect();
-    let (mut phone, fake) = with_working_reader(reads, settles());
+    let (mut phone, fake) = with_working_reader(reads, Some(settles()));
     let started = std::time::Instant::now();
     let wait = allowed(&mut phone, "wait", &["--no_look", "--timeout_ms", "4000"]);
     assert_eq!(wait.reason(), Reason::Done, "{}", wait.stopped.detail);
@@ -994,7 +996,7 @@ fn raw(width: u32, height: u32) -> Vec<u8> {
         raw.extend_from_slice(&word.to_le_bytes());
     }
     for i in 0..width * height {
-        raw.extend_from_slice(&[(i * 7) as u8, 100, 200, 255]);
+        raw.extend_from_slice(&[(i * 7).to_le_bytes()[0], 100, 200, 255]);
     }
     raw
 }
@@ -1420,11 +1422,11 @@ fn ran(phone: &mut Phone<fake::Phone>, prefix: &str) -> usize {
         .count()
 }
 
-fn settles() -> Option<Works> {
-    Some(Works {
+fn settles() -> Works {
+    Works {
         settles: true,
         ..Works::default()
-    })
+    }
 }
 
 #[test]
@@ -1434,7 +1436,7 @@ fn a_reader_that_works_the_screen_injects_and_waits_for_the_screen_to_answer() {
             Ok((SETTINGS_XML.to_owned(), true)),
             Ok((SETTINGS_XML.to_owned(), true)),
         ],
-        settles(),
+        Some(settles()),
     );
     allowed(&mut phone, "look", &[]);
     let started = std::time::Instant::now();
@@ -1567,7 +1569,7 @@ fn steps_look_only_where_a_later_step_reads_the_elements() {
 #[test]
 fn a_launch_is_marked_in_the_reader_and_waits_for_its_app() {
     let (mut phone, fake) =
-        with_working_reader(vec![Ok((SETTINGS_XML.to_owned(), true))], settles());
+        with_working_reader(vec![Ok((SETTINGS_XML.to_owned(), true))], Some(settles()));
     allowed(&mut phone, "key", &["--key", "home", "--no_look"]);
     fake.asked.lock().unwrap().clear();
     let reply = allowed(&mut phone, "launch", &["com.android.settings"]);
@@ -1584,7 +1586,7 @@ fn a_launch_is_marked_in_the_reader_and_waits_for_its_app() {
 
 #[test]
 fn a_settle_given_by_the_caller_is_a_fixed_pause() {
-    let (mut phone, fake) = with_working_reader(vec![], settles());
+    let (mut phone, fake) = with_working_reader(vec![], Some(settles()));
     let started = std::time::Instant::now();
     let reply = allowed(
         &mut phone,
@@ -1645,7 +1647,7 @@ fn an_injection_with_the_reader_lost_is_done_by_cmd_input_after_a_pause() {
 
 #[test]
 fn a_screenshot_from_the_reader_is_a_jpeg_of_the_screen_in_units() {
-    let (mut phone, fake) = with_working_reader(vec![], settles());
+    let (mut phone, fake) = with_working_reader(vec![], Some(settles()));
     let shot = allowed(&mut phone, "screenshot", &[]);
     assert_eq!(shot.reason(), Reason::Done, "{}", shot.stopped.detail);
     assert_eq!(shot.media[0].media_type, "image/jpeg");
@@ -1769,7 +1771,7 @@ fn a_dark_phone_turns_the_panel_off_before_each_command_and_the_command_still_wo
             Ok((SETTINGS_XML.to_owned(), true)),
             Ok((SETTINGS_XML.to_owned(), true)),
         ],
-        settles(),
+        Some(settles()),
     );
     phone.dark = true;
     let look = allowed(&mut phone, "look", &[]);
@@ -1790,7 +1792,7 @@ fn a_dark_phone_turns_the_panel_off_before_each_command_and_the_command_still_wo
 #[test]
 fn a_phone_that_is_not_dark_leaves_the_panel_alone() {
     let (mut phone, fake) =
-        with_working_reader(vec![Ok((SETTINGS_XML.to_owned(), true))], settles());
+        with_working_reader(vec![Ok((SETTINGS_XML.to_owned(), true))], Some(settles()));
     let reply = allowed(&mut phone, "look", &[]);
     assert_eq!(reply.reason(), Reason::Done, "{}", reply.stopped.detail);
     assert!(panel_asks(&fake).is_empty());
@@ -1804,7 +1806,7 @@ fn the_light_file_lights_the_panel_once_and_its_removal_darkens_it_at_the_next_c
             Ok((SETTINGS_XML.to_owned(), true)),
             Ok((SETTINGS_XML.to_owned(), true)),
         ],
-        settles(),
+        Some(settles()),
     );
     let light =
         std::path::Path::new("/tmp").join(format!("android-harness-light-{}", std::process::id()));
@@ -1825,7 +1827,7 @@ fn the_light_file_lights_the_panel_once_and_its_removal_darkens_it_at_the_next_c
 
 #[test]
 fn a_dark_daemon_turns_the_panel_off_as_it_starts_unless_the_light_file_is_there() {
-    let (mut phone, fake) = with_working_reader(Vec::new(), settles());
+    let (mut phone, fake) = with_working_reader(Vec::new(), Some(settles()));
     assert_eq!(phone.start_dark(), None);
     assert!(panel_asks(&fake).is_empty(), "not dark: left alone");
     phone.dark = true;
@@ -2023,7 +2025,7 @@ fn a_wait_for_a_text_a_loaded_page_does_not_show_ends_once_the_page_is_still() {
         "{}",
         wait.stopped.detail
     );
-    assert!(started.elapsed() < Duration::from_millis(4000));
+    assert!(started.elapsed() < Duration::from_secs(4));
 }
 
 #[test]

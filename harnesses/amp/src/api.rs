@@ -2,6 +2,7 @@
 //! goes to `curl` on its standard input as a config line, never in its arguments or environment, and is cut out of any
 //! text the API or `curl` answers with. Every request ends by a deadline.
 
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -70,6 +71,7 @@ impl Failure {
 /// A thread as the API describes it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Meta {
+    /// Its id, `T-…`.
     pub id: String,
     /// `working`, `idle`, `awaiting_approval` or `error`; `None` until the agent first reports.
     pub state: Option<String>,
@@ -77,6 +79,7 @@ pub struct Meta {
     pub state_at: Option<u64>,
     /// When the thread was created, in ms since the epoch.
     pub created: Option<u64>,
+    /// Its labels, as Amp keeps them.
     pub labels: Vec<String>,
 }
 
@@ -102,9 +105,13 @@ impl Meta {
 
 /// A thread just created.
 pub struct Created {
+    /// Its id, `T-…`.
     pub id: String,
+    /// Where a person opens it.
     pub url: String,
+    /// The model it runs on, if the API says.
     pub model: Option<String>,
+    /// Its agent mode, if the API says.
     pub mode: Option<String>,
 }
 
@@ -114,6 +121,7 @@ pub(crate) struct Page<T> {
     pub next: Option<String>,
 }
 
+/// Amp's API at one base URL, asked with one key, through `curl`.
 pub struct Api {
     base: String,
     origin: String,
@@ -273,10 +281,7 @@ impl Api {
         );
         if let Some(body) = body {
             config.push_str("header = \"Content-Type: application/json\"\n");
-            config.push_str(&format!(
-                "data-binary = \"{}\"\n",
-                quoted(&body.to_string())
-            ));
+            let _ = writeln!(config, "data-binary = \"{}\"", quoted(&body.to_string()));
         }
         let mut command = Command::new(&self.curl);
         command.env_clear();
@@ -411,7 +416,7 @@ fn listing(path: &str, limit: u32, cursor: Option<&str>) -> String {
             if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
                 url.push(b as char);
             } else {
-                url.push_str(&format!("%{b:02X}"));
+                let _ = write!(url, "%{b:02X}");
             }
         }
     }

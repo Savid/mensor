@@ -21,5 +21,5 @@ fn main() {
             Err(why) => writeln!(out, "FAIL {name}: {why}"),
         };
     }
-    std::process::exit(if report.passed() { 0 } else { 1 });
+    std::process::exit(i32::from(!report.passed()));
 }

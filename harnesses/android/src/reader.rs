@@ -1,16 +1,17 @@
 //! The fast reader: a helper, `helper/src/harness/Reader.java`, run once with `app_process` and kept running. It
-//! connects one UiAutomation and writes the screen's elements as `uiautomator dump`'s XML whenever asked, in tens of
+//! connects one `UiAutomation` and writes the screen's elements as `uiautomator dump`'s XML whenever asked, in tens of
 //! milliseconds where `uiautomator dump` takes seconds: that one starts a Java runtime and connects every time, and
 //! then waits for the screen to stop for up to 10 s.
 //!
 //! The helper does not wait for the screen to stop forever. It waits a short while for a quiet spell without
 //! accessibility events, and reads what is there either way, saying whether the screen had settled.
 //!
-//! One UiAutomation can be connected at a time: a `uiautomator dump` started while the helper runs would take its
+//! One `UiAutomation` can be connected at a time: a `uiautomator dump` started while the helper runs would take its
 //! connection, or lose its own. So the helper is closed, and waited for, before the harness falls back to
 //! `uiautomator dump`. The helper is a child of the daemon, in the daemon's process group: it ends with the daemon,
 //! at the end of its stdin, or after thirty idle minutes, when the next read starts it again.
 
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -56,17 +57,24 @@ pub struct Dump {
 /// What the helper injects: pixels, a key's Android name, or text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Inject<'a> {
+    /// A tap at a point, in pixels.
     Tap(u32, u32),
+    /// A swipe from one point to another, in pixels, over milliseconds.
     Swipe((u32, u32), (u32, u32), u32),
+    /// A key, by its `KEYCODE_` name.
     Key(&'a str),
+    /// Text typed into whatever has focus.
     Text(&'a str),
 }
 
 /// A JPEG of the screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shot {
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
+    /// The JPEG's bytes.
     pub jpeg: Vec<u8>,
 }
 
@@ -74,7 +82,9 @@ pub struct Shot {
 /// answered that it could not (`Said`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failed {
+    /// The helper is not there or broke.
     Lost(String),
+    /// The helper answered that it could not, saying why.
     Said(String),
 }
 
@@ -257,7 +267,7 @@ impl Helper {
 }
 
 impl Running {
-    /// Kills the helper and waits for it, so its UiAutomation is let go before anything else connects one.
+    /// Kills the helper and waits for it, so its `UiAutomation` is let go before anything else connects one.
     fn end(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -303,15 +313,11 @@ impl Helper {
         match answer {
             // An answer of its own, such as no window in front: the helper is fine.
             Ok(Said::Err(why)) => Err(Failed::Said(format!("the reader said: {why}"))),
-            Ok(Said::Broken(why)) => {
+            Ok(Said::Broken(why)) | Err(why) => {
                 self.close();
                 Err(Failed::Lost(why))
             }
             Ok(said) => Ok(said),
-            Err(why) => {
-                self.close();
-                Err(Failed::Lost(why))
-            }
         }
     }
 
@@ -440,7 +446,7 @@ impl Reader for Helper {
     fn shot(&mut self, width: u32, height: u32, region: Option<[u32; 4]>) -> Result<Shot, Failed> {
         let mut request = format!("shot {width} {height} {JPEG_QUALITY}");
         if let Some([x, y, w, h]) = region {
-            request.push_str(&format!(" {x} {y} {w} {h}"));
+            let _ = write!(request, " {x} {y} {w} {h}");
         }
         match self.ask(&request, 0)? {
             Said::Shot(shot) if shot.width == width && shot.height == height => Ok(shot),

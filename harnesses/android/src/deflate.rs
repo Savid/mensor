@@ -197,11 +197,16 @@ pub fn zlib(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A zlib decoder other than the harness's own, for other modules' tests.
 #[cfg(test)]
 pub mod tests {
     use super::*;
 
     /// Inflates a zlib stream with a decoder other than the harness's own, and checks its checksum.
+    ///
+    /// # Panics
+    ///
+    /// If the stream is not zlib, or its checksum is wrong.
     pub fn inflate(stream: &[u8]) -> Vec<u8> {
         miniz_oxide::inflate::decompress_to_vec_zlib(stream).unwrap()
     }
@@ -212,7 +217,7 @@ pub mod tests {
         let mut x = 12345u32;
         for _ in 0..70_000 {
             x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
-            noise.push((x >> 16) as u8);
+            noise.push(x.to_le_bytes()[2]);
         }
         let mut runs = vec![0u8; 100_000];
         runs.extend((0..=255u8).cycle().take(40_000));
@@ -223,7 +228,7 @@ pub mod tests {
             assert_eq!(inflate(&z), data);
         }
         // Runs shrink to almost nothing.
-        assert!(zlib(&[0u8; 1_000_000]).len() < 10_000);
+        assert!(zlib(&vec![0u8; 1_000_000]).len() < 10_000);
     }
 
     #[test]

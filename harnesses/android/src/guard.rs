@@ -32,7 +32,9 @@ impl From<String> for Problem {
 /// The packages a request passes: denied, and when set, the only ones allowed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
+    /// Packages refused.
     pub deny: Vec<String>,
+    /// When set, the only packages passed.
     pub allow: Option<Vec<String>>,
 }
 
@@ -51,6 +53,7 @@ impl Policy {
         }
     }
 
+    /// Whether it passes every package: nothing denied, and no allow list.
     pub fn open(&self) -> bool {
         self.deny.is_empty() && self.allow.is_none()
     }

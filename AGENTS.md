@@ -15,7 +15,7 @@ make check    # fmt-check, lint, test, deny and boundary, over mensor and the ha
 make check-mensor       # fmt-check, deny and boundary, with lint and test (test-tty too) over mensor's crates only
 make check-harnesses    # fmt-check, deny and boundary, with lint and test over the harnesses only, test-tty too
 make fmt      # rustfmt
-make lint     # clippy on every target and feature (the pure crates for wasm too), pedantic for mensor's crates, and the docs: warnings refused
+make lint     # clippy on every target and feature (the pure crates for wasm too), pedantic, and the docs: warnings refused
 make test     # every native test, the end-to-end ones and the real tty-harness included
 make deny     # cargo-deny: advisories, licences, duplicate versions, sources
 make tools    # installs the pinned cargo-deny and worker-build
@@ -79,9 +79,9 @@ While iterating, test the crate you touched: `cargo test -p mensor-mind`.
   at test time only.
 - The browser's tests need `CHROMIUM_BIN` and tty's need zsh, as CI has:
   without them `make check` fails.
-- A harness follows its own `AGENTS.md` and `README.md`, not this file's
-  Rust rules: the workspace lints do not apply to it, and it is built with
-  `--profile harness` (opt-level 3), not the size-built release profile.
+- A harness follows its own `AGENTS.md` and `README.md` too. It takes the
+  workspace lints, and is built with `--profile harness` (opt-level 3),
+  not the size-built release profile.
 - A plain `cargo build` or `cargo test` covers mensor's crates only. Reach
   a harness with `-p`, or `make check-harnesses`.
 

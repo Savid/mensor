@@ -7,10 +7,12 @@ pub struct Guards<'a> {
 }
 
 impl<'a> Guards<'a> {
+    /// Guards for these texts.
     pub fn new(texts: Vec<&'a str>) -> Guards<'a> {
         Guards { texts }
     }
 
+    /// Whether there are no guards.
     pub fn is_empty(&self) -> bool {
         self.texts.is_empty()
     }

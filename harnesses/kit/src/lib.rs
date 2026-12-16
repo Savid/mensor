@@ -39,6 +39,7 @@ pub const ACTION_MAX_MS: u64 = 600_000;
 pub trait Harness: Sized {
     /// The program's name, such as `tty-harness`. The default session directory is `.<NAME>`.
     const NAME: &'static str;
+    /// The program's version, reported by `schema`.
     const VERSION: &'static str;
     /// One sentence on what the harness drives.
     const ABOUT: &'static str;
@@ -85,6 +86,7 @@ pub enum Sessions {
 }
 
 impl Sessions {
+    /// The word `schema` reports under `sessions`.
     pub fn name(self) -> &'static str {
         match self {
             Sessions::Independent => "independent",

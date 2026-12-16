@@ -29,6 +29,7 @@ pub mod units;
 pub mod window;
 
 use std::collections::hash_map::DefaultHasher;
+use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -69,7 +70,7 @@ const LAUNCH_ANSWER_MAX_MS: u64 = 3000;
 /// The pause between the steps of one action, such as a tap and the text typed after it.
 const BETWEEN: Duration = Duration::from_millis(300);
 /// The most a step waits for the screen to answer the one before it, through the fast reader.
-const BETWEEN_MAX: Duration = Duration::from_millis(1000);
+const BETWEEN_MAX: Duration = Duration::from_secs(1);
 /// The longest one action may take.
 const ACTION_MS: u64 = 60_000;
 /// How long a wait lasts, by default and at most, in ms.
@@ -368,7 +369,7 @@ impl<R: Run> Session<'_, R> {
             .ok_or_else(|| "the screen's size is not known".to_owned())
     }
 
-    fn describe(&self, act: &Act, units: Units) -> String {
+    fn describe(act: &Act, units: Units) -> String {
         let at = |p: (u32, u32)| {
             let (x, y) = units.from_native(p);
             format!("{x},{y}")
@@ -456,7 +457,7 @@ impl<R: Run> Env for Session<'_, R> {
                 trace.push("view", "no time is left for another view");
                 return Ok(last.clone());
             }
-            let spare = left - last.took;
+            let spare = left.checked_sub(last.took).unwrap();
             // With no text to wait for, the fast reader waits for the screen to go quiet, rather than a fixed pause.
             let quiet = if *target {
                 None
@@ -560,7 +561,7 @@ impl<R: Run> Env for Session<'_, R> {
         self.done += 1;
         self.acted = true;
         let units = self.units()?;
-        trace.push("act", &self.describe(&act, units));
+        trace.push("act", &Self::describe(&act, units));
         Ok(())
     }
 
@@ -999,6 +1000,10 @@ impl<R: Run> Phone<R> {
 
     /// Runs `steps`' commands in turn, each as its own request, its fields checked by its command's spec and the
     /// request's lists added, until one does not end done. Every step is checked before the first runs.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "checks every step, then runs them in turn: one sequence"
+    )]
     fn steps(&mut self, args: &Args) -> Reply {
         let specs = screen_commands();
         let lists = args.to_value();
@@ -1170,7 +1175,7 @@ impl<R: Run> Phone<R> {
                 quiet: None,
                 still: None,
             },
-            mode => mode,
+            mode @ Mode::Act(_) => mode,
         };
         let mut session = Session {
             device: &mut self.device,
@@ -1225,16 +1230,17 @@ impl<R: Run> Phone<R> {
         let shot = self.screenshot(policy, &Args::default());
         match shot.media.into_iter().next() {
             Some(media) if shot.code == 0 => {
-                reply.view.push_str(&format!(
-                    "a screenshot {}x{} is attached instead\n",
+                let _ = writeln!(
+                    reply.view,
+                    "a screenshot {}x{} is attached instead",
                     media.width, media.height
-                ));
+                );
                 reply.trace.extend(shot.trace);
                 reply.media.push(media);
             }
-            _ => reply
-                .view
-                .push_str(&format!("no screenshot either: {}\n", shot.stopped.detail)),
+            _ => {
+                let _ = writeln!(reply.view, "no screenshot either: {}", shot.stopped.detail);
+            }
         }
     }
 
@@ -1373,13 +1379,13 @@ impl<R: Run> Phone<R> {
         if let Some(window) = &self.window {
             view.push_str(foreground(window).as_deref().unwrap_or("nothing in front"));
             if let Some(focus) = window.focus.as_deref().filter(|f| !f.contains('/')) {
-                view.push_str(&format!(", window {focus}"));
+                let _ = write!(view, ", window {focus}");
             }
             if window.locked {
                 view.push_str(", locked");
             }
             let (w, h) = Units::new(window.size).size();
-            view.push_str(&format!(", screen {w}x{h}\n"));
+            let _ = writeln!(view, ", screen {w}x{h}");
         }
         if let (true, Some(table)) = (listed, self.elements.value()) {
             for line in &table.lines {
@@ -1387,11 +1393,11 @@ impl<R: Run> Phone<R> {
                 view.push('\n');
             }
             if table.left_out > 0 {
-                view.push_str(&format!("({} more elements left out)\n", table.left_out));
+                let _ = writeln!(view, "({} more elements left out)", table.left_out);
             }
         }
         if let Some(why) = look_failed {
-            view.push_str(&format!("elements not read: {why}\n"));
+            let _ = writeln!(view, "elements not read: {why}");
         }
         view
     }
@@ -1409,7 +1415,19 @@ impl<R: Run> Phone<R> {
         self.run(policy, setup, "looked", |_| None)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "capture, shrink and report one screenshot: one sequence"
+    )]
     fn screenshot(&mut self, policy: &Policy, args: &Args) -> Reply {
+        #[derive(Serialize)]
+        struct Shot<'a> {
+            foreground: &'a Known<String>,
+            screen: (u32, u32),
+            image: (u32, u32),
+            #[serde(skip_serializing_if = "Option::is_none")]
+            region: Option<[u32; 4]>,
+        }
         // Started first, so its event's ms is how long the capture and the image took.
         let mut trace = Trace::new();
         let region = ["x", "y", "width", "height"].map(|f| args.int(f));
@@ -1461,8 +1479,8 @@ impl<R: Run> Phone<R> {
             Err(Problem::Refused(why)) => return Reply::refused(why),
             Err(Problem::Failed(why)) => return Reply::error(why),
         };
-        let (media, kind, bytes) = match shot {
-            Some(shot) => (
+        let (media, kind, bytes) = if let Some(shot) = shot {
+            (
                 Media {
                     media_type: "image/jpeg".to_owned(),
                     width: shot.width,
@@ -1471,23 +1489,22 @@ impl<R: Run> Phone<R> {
                 },
                 "JPEG",
                 shot.jpeg.len(),
-            ),
-            None => {
-                let frame = &self.frame;
-                let (_, crop, width, height) = crop_of((frame.width, frame.height));
-                let shrunk = image::shrink(frame, crop, width, height);
-                let png = image::png(&shrunk);
-                (
-                    Media {
-                        media_type: "image/png".to_owned(),
-                        width: shrunk.width,
-                        height: shrunk.height,
-                        data: image::base64(&png),
-                    },
-                    "PNG",
-                    png.len(),
-                )
-            }
+            )
+        } else {
+            let frame = &self.frame;
+            let (_, crop, width, height) = crop_of((frame.width, frame.height));
+            let shrunk = image::shrink(frame, crop, width, height);
+            let png = image::png(&shrunk);
+            (
+                Media {
+                    media_type: "image/png".to_owned(),
+                    width: shrunk.width,
+                    height: shrunk.height,
+                    data: image::base64(&png),
+                },
+                "PNG",
+                png.len(),
+            )
         };
         if let Some(problem) = media.problem() {
             return Reply::error(format!("{problem}: take a region of the screen instead"));
@@ -1497,23 +1514,15 @@ impl<R: Run> Phone<R> {
             foreground(&window).map_or(Known::Unknown, |value| Known::Seen { value, at });
         self.window = Some(window);
         self.saw();
-        #[derive(Serialize)]
-        struct Shot<'a> {
-            foreground: &'a Known<String>,
-            screen: (u32, u32),
-            image: (u32, u32),
-            #[serde(skip_serializing_if = "Option::is_none")]
-            region: Option<[u32; 4]>,
-        }
         let (sw, sh) = units.size();
         trace.push(
             "screenshot",
             &format!("{}x{} {kind}, {bytes} bytes", media.width, media.height),
         );
         let mut view = self.view(false, None);
-        view.push_str(&format!("screenshot {}x{}", media.width, media.height));
+        let _ = write!(view, "screenshot {}x{}", media.width, media.height);
         if let Some([x, y, w, h]) = region {
-            view.push_str(&format!(" of the region {x},{y} {w}x{h}"));
+            let _ = write!(view, " of the region {x},{y} {w}x{h}");
         }
         view.push('\n');
         let facts = Shot {

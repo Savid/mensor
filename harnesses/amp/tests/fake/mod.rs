@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone)]
-pub struct Request {
+pub(crate) struct Request {
     pub method: String,
     pub path: String,
     pub auth: String,
@@ -17,7 +17,7 @@ pub struct Request {
 }
 
 #[derive(Debug, Clone)]
-pub struct Thread {
+pub(crate) struct Thread {
     pub id: String,
     pub labels: Vec<String>,
     pub state: Option<(String, String)>,
@@ -27,7 +27,7 @@ pub struct Thread {
 }
 
 /// What a request gets instead of its answer.
-pub enum Trouble {
+pub(crate) enum Trouble {
     /// This status and error, with nothing done.
     Status(u16, String),
     /// Done, then the connection closed with no answer.
@@ -35,7 +35,7 @@ pub enum Trouble {
 }
 
 #[derive(Default)]
-pub struct State {
+pub(crate) struct State {
     pub threads: Vec<Thread>,
     pub requests: Vec<Request>,
     /// For a route, `METHOD path-suffix` such as `POST /threads`, what its next request gets.
@@ -52,13 +52,13 @@ fn matches(route: &str, method: &str, path: &str) -> bool {
         .is_some_and(|(m, suffix)| m == method && path.ends_with(suffix))
 }
 
-pub struct Fake {
+pub(crate) struct Fake {
     pub url: String,
     state: Arc<Mutex<State>>,
 }
 
 impl Fake {
-    pub fn start() -> Fake {
+    pub(crate) fn start() -> Fake {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!(
             "http://127.0.0.1:{}/api/v2",
@@ -75,20 +75,20 @@ impl Fake {
         Fake { url, state }
     }
 
-    pub fn state(&self) -> MutexGuard<'_, State> {
+    pub(crate) fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap()
     }
 
     /// The next request on `route` gets `trouble`.
-    pub fn fail(&self, route: &'static str, trouble: Trouble) {
+    pub(crate) fn fail(&self, route: &'static str, trouble: Trouble) {
         self.state().trouble.push((route, trouble));
     }
 
-    pub fn origin(&self) -> &str {
+    pub(crate) fn origin(&self) -> &str {
         self.url.strip_suffix("/api/v2").unwrap()
     }
 
-    pub fn creates(&self) -> usize {
+    pub(crate) fn creates(&self) -> usize {
         self.state()
             .requests
             .iter()
@@ -97,7 +97,7 @@ impl Fake {
     }
 
     /// The agent answers `thread`'s last message with `text` and goes idle, reporting now.
-    pub fn answer(&self, thread: &str, text: &str) {
+    pub(crate) fn answer(&self, thread: &str, text: &str) {
         let mut state = self.state();
         let t = state.threads.iter_mut().find(|t| t.id == thread).unwrap();
         let n = t.messages.len();
@@ -109,7 +109,7 @@ impl Fake {
     }
 
     /// The agent is mid-turn: it said something and ran a tool, and someone else wrote to the thread meanwhile.
-    pub fn progress(&self, thread: &str) {
+    pub(crate) fn progress(&self, thread: &str) {
         let mut state = self.state();
         let t = state.threads.iter_mut().find(|t| t.id == thread).unwrap();
         let n = t.messages.len();
@@ -122,13 +122,13 @@ impl Fake {
     }
 
     /// `thread` reports `state` as of `at`.
-    pub fn report(&self, thread: &str, state: &str, at: &str) {
+    pub(crate) fn report(&self, thread: &str, state: &str, at: &str) {
         let mut s = self.state();
         let t = s.threads.iter_mut().find(|t| t.id == thread).unwrap();
         t.state = Some((state.into(), at.into()));
     }
 
-    pub fn messages(&self, thread: &str) -> Vec<Value> {
+    pub(crate) fn messages(&self, thread: &str) -> Vec<Value> {
         self.state()
             .threads
             .iter()
@@ -139,7 +139,7 @@ impl Fake {
     }
 }
 
-pub fn now() -> String {
+pub(crate) fn now() -> String {
     let out = std::process::Command::new("date")
         .args(["-u", "+%Y-%m-%dT%H:%M:%S.%3NZ"])
         .output()
@@ -165,7 +165,7 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
         let (name, value) = header.split_once(':').unwrap();
         match name.to_ascii_lowercase().as_str() {
             "content-length" => length = value.trim().parse().unwrap(),
-            "authorization" => auth = value.trim().to_owned(),
+            "authorization" => value.trim().clone_into(&mut auth),
             _ => {}
         }
     }
@@ -221,7 +221,7 @@ fn meta(t: &Thread) -> Value {
     m
 }
 
-fn page(items: Vec<Value>, query: &str, cap: Option<usize>) -> (Vec<Value>, Option<String>) {
+fn page(items: &[Value], query: &str, cap: Option<usize>) -> (Vec<Value>, Option<String>) {
     let param = |name: &str| {
         query
             .split('&')
@@ -283,14 +283,14 @@ fn route(s: &mut State, method: &str, path: &str, query: &str, body: &Value) -> 
         },
         ("GET", ["threads", id, "messages"]) => match s.threads.iter().find(|t| t.id == *id) {
             Some(t) => {
-                let (items, next) = page(t.messages.clone(), query, s.page);
+                let (items, next) = page(&t.messages, query, s.page);
                 (200, json!({"messages": items, "nextCursor": next}))
             }
             None => (404, json!({"error": "no thread"})),
         },
         ("GET", ["user", "threads"]) => {
             let all: Vec<Value> = s.threads.iter().rev().map(meta).collect();
-            let (items, next) = page(all, query, s.page);
+            let (items, next) = page(&all, query, s.page);
             (200, json!({"threads": items, "nextCursor": next}))
         }
         _ => (404, json!({"error": "no route"})),

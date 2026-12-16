@@ -64,6 +64,7 @@ struct Program {
     title: Known<String>,
 }
 
+/// The harness: its session directory, and the program it runs, if any.
 pub struct Tty {
     dir: PathBuf,
     started: Instant,
@@ -79,7 +80,14 @@ enum Mode {
     /// Stop when an integrated shell shows its prompt.
     Prompt,
     /// Stop when the command line just typed has ended and the prompt is back.
-    Command { ended: Option<Option<i32>> },
+    Command {
+        /// `None` until the command ends, then the exit status its mark gave, if any.
+        #[expect(
+            clippy::option_option,
+            reason = "whether the command has ended, and then whether its status is known"
+        )]
+        ended: Option<Option<i32>>,
+    },
     /// Stop at any output.
     Change,
     /// Watch output; the plan decides.
@@ -219,7 +227,7 @@ impl Env for Session<'_> {
         obs.ended = self.p.pty.status();
         let mut row = String::new();
         self.p.vt.grid().row_text(self.p.vt.cursor().y, &mut row);
-        obs.cursor_row = row.trim_end().to_owned();
+        row.trim_end().clone_into(&mut obs.cursor_row);
         obs.screen = self.p.vt.grid().text();
         Ok(obs)
     }
@@ -406,16 +414,16 @@ impl Tty {
         self.reply(outcome.reason, detail, trace)
     }
 
-    fn start(&mut self, args: &Args) -> Reply {
+    fn start(&mut self, input: &Args) -> Reply {
         if let Some(p) = self.program.as_mut()
             && p.pty.status().is_none()
         {
             return Reply::refused("a program is running; stop the session first");
         }
-        let argv: Vec<String> = args.texts("argv").into_iter().map(str::to_owned).collect();
-        let rows = u16::try_from(args.int("rows").unwrap_or(ROWS_DEFAULT)).unwrap_or(ROWS_MAX);
-        let cols = u16::try_from(args.int("cols").unwrap_or(COLS_DEFAULT)).unwrap_or(COLS_MAX);
-        let integrated = if args.flag("plain") {
+        let argv: Vec<String> = input.texts("argv").into_iter().map(str::to_owned).collect();
+        let rows = u16::try_from(input.int("rows").unwrap_or(ROWS_DEFAULT)).unwrap_or(ROWS_MAX);
+        let cols = u16::try_from(input.int("cols").unwrap_or(COLS_DEFAULT)).unwrap_or(COLS_MAX);
+        let integrated = if input.flag("plain") {
             None
         } else {
             shell::integrate(&argv, &self.dir)
@@ -429,7 +437,7 @@ impl Tty {
         {
             return Reply::error(why);
         }
-        let cwd = args.text("cwd").map(Path::new);
+        let cwd = input.text("cwd").map(Path::new);
         let pty = match Pty::spawn(&spawn_argv, rows, cols, cwd, &env) {
             Ok(pty) => pty,
             Err(why) => return Reply::error(why),
@@ -444,7 +452,7 @@ impl Tty {
             cwd: Known::Unknown,
             title: Known::Unknown,
         });
-        let timeout = args.int("timeout_ms").unwrap_or(START_TIMEOUT_MS);
+        let timeout = input.int("timeout_ms").unwrap_or(START_TIMEOUT_MS);
         let deadline = Instant::now() + Duration::from_millis(timeout);
         match shell {
             Some(_) => self.act(

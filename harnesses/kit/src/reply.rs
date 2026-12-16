@@ -27,6 +27,7 @@ pub enum Reason {
 }
 
 impl Reason {
+    /// Every reason, in the order of their exit codes.
     pub const ALL: [Reason; 7] = [
         Reason::Done,
         Reason::Changed,
@@ -37,6 +38,7 @@ impl Reason {
         Reason::Refused,
     ];
 
+    /// The client's exit status for this reason.
     pub fn code(self) -> i32 {
         match self {
             Reason::Done => 0,
@@ -47,6 +49,7 @@ impl Reason {
         }
     }
 
+    /// The reason's name in a reply.
     pub fn name(self) -> &'static str {
         match self {
             Reason::Done => "done",
@@ -65,14 +68,18 @@ pub const UNPRINTED: i32 = 6;
 /// The exit status of a client that could not reach a daemon, which `Reason::Error` shares.
 pub const UNREACHED: i32 = 1;
 
+/// Why an action stopped.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stopped {
+    /// The reason.
     pub reason: Reason,
+    /// What the reason is about, for a person.
     pub detail: String,
 }
 
-/// Most trace events one reply carries, and the most bytes of text each.
+/// Most trace events one reply carries.
 pub const TRACE_EVENTS: usize = 200;
+/// Most bytes of text each trace event carries.
 pub const TRACE_TEXT: usize = 400;
 
 /// One thing that happened during an action.
@@ -80,7 +87,9 @@ pub const TRACE_TEXT: usize = 400;
 pub struct Event {
     /// Milliseconds since the action began.
     pub ms: u64,
+    /// What kind of event it is.
     pub event: String,
+    /// What happened, at most `TRACE_TEXT` bytes.
     pub text: String,
 }
 
@@ -100,6 +109,7 @@ impl Default for Trace {
 }
 
 impl Trace {
+    /// An empty trace whose clock starts now.
     pub fn new() -> Trace {
         Trace {
             start: Instant::now(),
@@ -126,6 +136,7 @@ impl Trace {
         self.dropped += n;
     }
 
+    /// The events recorded so far.
     pub fn events(&self) -> &[Event] {
         &self.events
     }
@@ -154,8 +165,9 @@ pub fn clip(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
-/// Most images one reply carries, and the most base64 bytes of each.
+/// Most images one reply carries.
 pub const MEDIA_MAX: usize = 4;
+/// Most base64 bytes of each image.
 pub const MEDIA_BYTES: usize = 4 * 1024 * 1024;
 
 /// The longest reply line a client reads, newline included: every image at its bound, and as much again for the
@@ -168,7 +180,9 @@ pub const REPLY_MAX: usize = 2 * MEDIA_MAX * MEDIA_BYTES;
 pub struct Media {
     /// `image/png`, `image/jpeg` or `image/webp`.
     pub media_type: String,
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
     /// Standard base64 with padding.
     pub data: String,
@@ -207,11 +221,17 @@ impl Media {
 /// The answer to one request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Reply {
+    /// The client's exit status, as `stopped.reason` gives it.
     pub code: i32,
+    /// What the environment shows, as text.
     pub view: String,
+    /// What the harness knows, by name.
     pub facts: Map<String, Value>,
+    /// Why the action stopped.
     pub stopped: Stopped,
+    /// What happened during the action.
     pub trace: Vec<Event>,
+    /// Images, at most `MEDIA_MAX`.
     pub media: Vec<Media>,
     /// Whether the daemon exits once this reply reaches its client.
     #[serde(skip)]
@@ -235,14 +255,17 @@ impl Reply {
         }
     }
 
+    /// A refusal of the request, saying why.
     pub fn refused(detail: impl Into<String>) -> Reply {
         Reply::new(Reason::Refused, detail)
     }
 
+    /// An error, saying what failed.
     pub fn error(detail: impl Into<String>) -> Reply {
         Reply::new(Reason::Error, detail)
     }
 
+    /// The reply with this view.
     #[must_use]
     pub fn view(mut self, view: impl Into<String>) -> Reply {
         self.view = view.into();
@@ -262,6 +285,7 @@ impl Reply {
         }
     }
 
+    /// The reply with this trace, bounded.
     #[must_use]
     pub fn trace(mut self, trace: Trace) -> Reply {
         self.trace = trace.finish();
@@ -288,6 +312,7 @@ impl Reply {
         self
     }
 
+    /// Why the action stopped.
     pub fn reason(&self) -> Reason {
         self.stopped.reason
     }

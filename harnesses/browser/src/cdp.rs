@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// How long a request waits for its answer.
-pub(crate) const ANSWER: Duration = Duration::from_secs(60);
+pub(crate) const ANSWER: Duration = Duration::from_mins(1);
 
 /// The largest message read from the pipe. A full-page screenshot is the largest a browser sends.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
@@ -510,7 +510,7 @@ mod tests {
         let mut got = Vec::new();
         framer
             .push(b"{\"method\":\"A.b\"}\0{\"method\":\"C", |m| {
-                got.push(m.to_vec())
+                got.push(m.to_vec());
             })
             .unwrap();
         framer.push(b".d\"}\0\0", |m| got.push(m.to_vec())).unwrap();

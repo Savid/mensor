@@ -47,6 +47,7 @@ pub fn unescape(keys: &str) -> Result<Vec<u8>, String> {
 
 /// Writes `bytes` in escape syntax: the inverse of `unescape` for printable text and the named controls.
 pub fn escape(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
         for ch in chunk.valid().chars() {
@@ -58,12 +59,14 @@ pub fn escape(bytes: &[u8]) -> String {
                     out.push('\\');
                     out.push(char::from(name));
                 }
-                None if ch.is_control() => out.push_str(&format!("\\x{:02x}", u32::from(ch))),
+                None if ch.is_control() => {
+                    let _ = write!(out, "\\x{:02x}", u32::from(ch));
+                }
                 None => out.push(ch),
             }
         }
         for b in chunk.invalid() {
-            out.push_str(&format!("\\x{b:02x}"));
+            let _ = write!(out, "\\x{b:02x}");
         }
     }
     out

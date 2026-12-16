@@ -22,5 +22,5 @@ rustix = { workspace = true, features = ["std", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

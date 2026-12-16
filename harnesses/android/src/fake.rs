@@ -1,22 +1,24 @@
 //! Fake devices for the tests: a script of canned answers, and a phone that moves between screens as it is worked.
 
+use std::fmt::Write as _;
+
 use crate::run::Run;
 
 /// Answers each program by the first prefix of its command line that matches, and keeps what was run.
 #[derive(Default)]
-pub struct Script {
+pub(crate) struct Script {
     answers: Vec<(&'static str, Result<Vec<u8>, String>)>,
     pub ran: Vec<String>,
     buf: Vec<u8>,
 }
 
 impl Script {
-    pub fn answer(mut self, prefix: &'static str, out: &str) -> Script {
+    pub(crate) fn answer(mut self, prefix: &'static str, out: &str) -> Script {
         self.answers.push((prefix, Ok(out.as_bytes().to_vec())));
         self
     }
 
-    pub fn fail(mut self, prefix: &'static str, why: &str) -> Script {
+    pub(crate) fn fail(mut self, prefix: &'static str, why: &str) -> Script {
         self.answers.push((prefix, Err(why.to_owned())));
         self
     }
@@ -49,7 +51,7 @@ impl Run for Script {
 
 /// One screen the fake phone can show.
 #[derive(Clone, Debug)]
-pub struct Screen {
+pub(crate) struct Screen {
     /// What `dumpsys window -a` says.
     pub window: String,
     /// What `uiautomator dump` says, or how it fails.
@@ -59,11 +61,11 @@ pub struct Screen {
 }
 
 /// A window the window manager lists: its owner, its title, and whether it is visible.
-pub type Listed<'a> = (&'a str, &'a str, bool);
+pub(crate) type Listed<'a> = (&'a str, &'a str, bool);
 
 /// `dumpsys window -a` as the parser reads it, cut down: the keyguard, the size, the focus and the app in front, and
 /// the windows, numbered from 0.
-pub fn dumpsys(
+pub(crate) fn dumpsys(
     focus: &str,
     activity: Option<(&str, u32)>,
     windows: &[Listed<'_>],
@@ -82,24 +84,28 @@ pub fn dumpsys(
         hash(focus)
     );
     match activity {
-        Some((activity, task)) => out.push_str(&format!(
-            "  mFocusedApp=ActivityRecord{{b2 u0 {activity} t{task}}}\n"
-        )),
+        Some((activity, task)) => {
+            let _ = writeln!(
+                out,
+                "  mFocusedApp=ActivityRecord{{b2 u0 {activity} t{task}}}"
+            );
+        }
         None => out.push_str("  mFocusedApp=null\n"),
     }
     out.push_str("WINDOW MANAGER WINDOWS (dumpsys window windows)\n");
     for (at, (package, title, visible)) in windows.iter().enumerate() {
-        out.push_str(&format!(
+        let _ = writeln!(
+            out,
             "  Window #{at} Window{{a{at} u0 {title}}}:\n    mDisplayId=0\n    \
-             mOwnerUid=10{at:03} showForAllUsers=false package={package} appop=NONE\n    isVisible={visible}\n"
-        ));
+             mOwnerUid=10{at:03} showForAllUsers=false package={package} appop=NONE\n    isVisible={visible}"
+        );
     }
     out.push_str("---------------------------------------------------------------------\nWINDOW MANAGER TRACE\n");
     out
 }
 
 /// A phone in memory: it shows one of its screens, and moves to another when a command it knows is run.
-pub struct Phone {
+pub(crate) struct Phone {
     pub screens: Vec<(&'static str, Screen)>,
     pub now: &'static str,
     /// A command line's prefix, the screen it applies on (`*` for any), and the screen it moves to.
@@ -121,7 +127,7 @@ pub struct Phone {
 }
 
 impl Phone {
-    pub fn new(screens: Vec<(&'static str, Screen)>, now: &'static str) -> Phone {
+    pub(crate) fn new(screens: Vec<(&'static str, Screen)>, now: &'static str) -> Phone {
         Phone {
             screens,
             now,
@@ -142,17 +148,19 @@ impl Phone {
         self.screens
             .iter()
             .find(|(name, _)| *name == self.now)
-            .map(|(_, screen)| screen.clone())
-            .unwrap_or_else(|| panic!("no screen {}", self.now))
+            .map_or_else(
+                || panic!("no screen {}", self.now),
+                |(_, screen)| screen.clone(),
+            )
     }
 
-    fn out(&mut self, text: &str) -> Result<&[u8], String> {
+    fn out(&mut self, text: &str) -> &[u8] {
         self.buf = text.as_bytes().to_vec();
-        Ok(&self.buf)
+        &self.buf
     }
 
     /// The commands run that act on the screen.
-    pub fn acts(&self) -> Vec<&str> {
+    pub(crate) fn acts(&self) -> Vec<&str> {
         self.ran
             .iter()
             .filter(|line| line.starts_with("cmd input") || line.starts_with("cmd activity"))
@@ -176,11 +184,11 @@ impl Run for Phone {
                     self.now = next;
                     self.unlocks_to = None;
                     let screen = self.screen();
-                    return self.out(&screen.window);
+                    return Ok(self.out(&screen.window));
                 }
                 self.unlocks_to = Some((next, reads - 1));
             }
-            return self.out(&screen.window);
+            return Ok(self.out(&screen.window));
         }
         if line == "dumpsys window policy" {
             let (awake, showing, secure) = self.lock;
@@ -189,25 +197,25 @@ impl Run for Phone {
             } else {
                 "INTERACTIVE_STATE_SLEEP"
             };
-            return self.out(&format!(
+            return Ok(self.out(&format!(
                 "WINDOW MANAGER POLICY STATE (dumpsys window policy)\n    KeyguardServiceDelegate\n      \
                  showing={showing}\n      occluded=false\n      secure={secure}\n      \
                  interactiveState={state}\n      KeyguardStateMonitor\n        mSimSecure=false\n    \
                  Looper state:\n"
-            ));
+            )));
         }
         if line == "cmd input keyevent KEYCODE_WAKEUP" {
             self.lock.0 = true;
-            return self.out("");
+            return Ok(self.out(""));
         }
         if line == "cmd window dismiss-keyguard" {
             if self.lock.0 && !self.lock.2 {
                 self.lock.1 = false;
             }
-            return self.out("");
+            return Ok(self.out(""));
         }
         if line == "dumpsys activity top" {
-            return self.out(&screen.top);
+            return Ok(self.out(&screen.top));
         }
         if line.starts_with("uiautomator dump") {
             if let Some(next) = self.after_tree.take() {
@@ -220,7 +228,7 @@ impl Run for Phone {
                 self.now = to;
             }
             return match screen.xml {
-                Ok(xml) => self.out(&xml),
+                Ok(xml) => Ok(self.out(&xml)),
                 Err(why) => Err(why),
             };
         }
@@ -237,21 +245,21 @@ impl Run for Phone {
                 .iter()
                 .find(|(k, _)| *k == key)
                 .map_or("null", |(_, v)| v);
-            return self.out(&format!("{value}\n"));
+            return Ok(self.out(&format!("{value}\n")));
         }
         if line.contains("android.intent.category.HOME") {
             let home = self.home;
-            return self.out(home);
+            return Ok(self.out(home));
         }
         if line.starts_with("cmd package resolve-activity") {
             let package = line.rsplit(' ').next().unwrap_or_default().to_owned();
-            return self.out(&format!("priority=0\n{package}/.Main\n"));
+            return Ok(self.out(&format!("priority=0\n{package}/.Main\n")));
         }
         if let Some((_, _, to)) = self.moves.iter().find(|(prefix, from, _)| {
             line.starts_with(prefix) && (*from == "*" || *from == self.now)
         }) {
             self.now = to;
         }
-        self.out("")
+        Ok(self.out(""))
     }
 }

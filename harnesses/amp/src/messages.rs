@@ -90,13 +90,17 @@ fn since(
 /// What a thread whose ledger entry was lost has taken: the follow-ups this harness sent it, known by their ids.
 #[derive(Debug, Default)]
 pub struct Taken {
+    /// How many follow-ups it took.
     pub sends: u32,
+    /// The id of the last of them.
     pub after: Option<String>,
     /// When the last of them was sent, if the API says.
     pub sent: Option<u64>,
+    /// The cursor of the page the last of them is on.
     pub cursor: Option<String>,
 }
 
+/// The follow-ups this harness sent `thread`, found among its messages.
 pub fn taken(api: &Api, thread: &str, until: Instant) -> Result<Taken, Failure> {
     let mut taken = Taken::default();
     let mut cursor: Option<String> = None;

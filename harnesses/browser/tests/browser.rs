@@ -243,7 +243,10 @@ impl Harnessed {
     }
 
     fn call(&mut self, cmd: &str, input: Value) -> Reply {
-        let mut request = input.as_object().cloned().unwrap();
+        let shown = input.to_string();
+        let Value::Object(mut request) = input else {
+            panic!("a request is an object: {shown}");
+        };
         request.insert("cmd".to_owned(), json!(cmd));
         let line = Value::Object(request).to_string();
         let started = Instant::now();
@@ -251,17 +254,18 @@ impl Harnessed {
             Ok((name, args)) => self.browser.as_mut().unwrap().handle(&name, &args),
             Err(why) => Reply::refused(why),
         };
-        eprintln!("{cmd} {input}: {:?} {:?}", started.elapsed(), reply.stopped);
+        eprintln!("{cmd} {shown}: {:?} {:?}", started.elapsed(), reply.stopped);
         reply
     }
 
     /// The view of a reply that stopped for `reason`.
     fn expect(&mut self, reason: Reason, cmd: &str, input: Value) -> Reply {
-        let reply = self.call(cmd, input.clone());
+        let shown = input.to_string();
+        let reply = self.call(cmd, input);
         assert_eq!(
             reply.reason(),
             reason,
-            "{cmd} {input}: {:?}\n{}",
+            "{cmd} {shown}: {:?}\n{}",
             reply.stopped,
             reply.view
         );

@@ -188,7 +188,7 @@ impl Browser {
                 until,
                 trace,
             ),
-            "tabs" => session.tabs(trace),
+            "tabs" => Ok(session.tabs(trace)),
             "tab" => session.switch(text("id").unwrap_or_default(), trace),
             "close" => session.close_tab(text("id"), trace),
             "snapshot" => {

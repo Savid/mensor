@@ -34,7 +34,7 @@ pub(crate) enum Asked<T> {
 }
 
 /// How a navigation an action may have started ended.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Settled {
     Done,
     Loading,

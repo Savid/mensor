@@ -45,8 +45,11 @@ pub struct Bounds {
 /// How an action ended: why, and the last observation.
 #[derive(Debug)]
 pub struct Outcome<O> {
+    /// Why the action stopped.
     pub reason: Reason,
+    /// What the reason is about, for a person.
     pub detail: String,
+    /// The last observation, if any was made.
     pub last: Option<O>,
 }
 

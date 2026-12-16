@@ -1,3 +1,5 @@
+//! The android-harness program: harness-kit's command line over [`android_harness`].
+
 #![forbid(unsafe_code)]
 
 fn main() {
