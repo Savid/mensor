@@ -222,9 +222,10 @@ What it needs:
 
 - an arm64 phone: the binary is static aarch64;
 - Android 11 or later, the helper's floor (API 30);
-- root through `su`, from Magisk or KernelSU, granted to Shell when the root manager asks. The harness also runs as the
-  shell user from `adb shell`; root is for `setup.sh`, for `--boot` (their `/data/adb/service.d`), and to keep its
-  `--dir` out of the shell user's reach;
+- root through `su`, from Magisk, KernelSU or APatch, granted to Shell: Magisk asks on the phone the first time; in
+  KernelSU or APatch, turn Shell on in the manager's superuser list first, or `su` is not found. The harness also runs
+  as the shell user from `adb shell`; root is for `setup.sh` and its `--boot` hook (in the root manager's
+  `/data/adb/service.d`), and to keep its `--dir` out of the shell user's reach;
 - USB debugging left on, for Chrome's page text and `net` (above);
 - no PIN, pattern or password, if `wake` is to get past the lock screen.
 
@@ -242,9 +243,10 @@ Setting it up:
 3. Optional, `setup.sh` for speed: animations off, since the helper waits for accessibility events to go quiet after
    each act; Chrome and Settings compiled with `speed`; and Wi-Fi low-latency mode, for pages and the caller's link, at
    some battery cost while the screen is off. It prints the scales and compiles it changed, and a step that fails on
-   stderr. A reboot drops the Wi-Fi mode, and an app update or OTA drops `speed`: `--boot` adds a `service.d` hook that
-   reruns a root-only copy at every boot (logging beside it), so rerun it by hand after a Chrome update. `--revert` sets
-   animations to 1, puts the two apps back on `speed-profile`, stops low latency and removes the hook.
+   stderr, then exits 1. A reboot drops the Wi-Fi mode, and an app update or OTA drops `speed`: `--boot` adds a
+   `service.d` hook that reruns a root-only copy at every boot (logging beside it); between boots, rerun it by hand
+   after a Chrome update. `--revert` resets rather than restores: animations to 1, either app compiled with `speed`
+   back to how it was installed (`speed-profile` before Android 14), low latency off, and the hook removed.
 
    ```sh
    adb push harnesses/android/setup.sh /data/local/tmp/
