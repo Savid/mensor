@@ -25,6 +25,6 @@ goldens hold no real screen text: every text, description and hint is a placehol
 | `src/units.rs` | Screen units: the pixels of a full screenshot, longer edge at most 1568 |
 | `src/fake.rs`, `src/tests.rs` | A fake phone that moves between screens, and the harness against it; goldens in `tests/goldens` |
 | `tests/binary.rs` | The built binary: conformance, and a request off a device |
-| `setup.sh` | The phone's speed settings, as root: apply, `--boot`, `--revert`; shellcheck in `lint-harnesses` |
+| `setup.sh` | The phone's speed settings, as root: apply, `--boot`, `--revert`; `tests/setup.rs` runs it on fake commands |
 
 Gates: `make check-harnesses` from the repository's root.

@@ -115,7 +115,7 @@ android-34 platform; `ANDROID_HOME` defaults to `~/Android/Sdk`), then commit `h
 
 Chrome builds a page's accessibility tree only for an enabled accessibility service, which the helper is not, so its
 elements are Chrome's toolbar and an empty view of the page. When Chrome is in front, a look also reads the page
-through Chrome's DevTools socket (`@chrome_devtools_remote`, there while USB debugging is on; root may connect) and
+through Chrome's DevTools socket (`@chrome_devtools_remote`, there while USB debugging is on; root and the shell user may connect) and
 lists what its visual viewport shows after Chrome's own elements: links, buttons, fields and boxes to check, and the
 text of each block, up to 300 characters a block, placed in screen units through the bounds of Chrome's view. A tap by
 `text`, a `wait` for a text and `steps` work on them as on any element. Typing goes to the field a tap focused.
@@ -217,38 +217,58 @@ device tap, type and launch over each other. A caller runs one session per devic
 
 ## Phone setup
 
-What it needs, and why:
+What it needs:
 
-- root (Magisk or the like): Chrome's DevTools socket and `setup.sh` need it; as the shell user it still reads and works
-  the screen;
-- Android 11 or later: the helper's floor (tested on LineageOS, which it does not need);
-- `uiautomator` in `/system/bin`: the fallback for reading elements when the helper cannot start;
-- Chrome's DevTools socket (`chrome_devtools_remote`, there while USB debugging is on): page text and `net`; without it,
-  Chrome is read from its elements only. Incognito (a secure window) is never read or recorded;
-- no PIN, pattern or password lock: with `wake` a swipe-only lock is taken away, a secure one never is.
+- an arm64 phone: the binary is static aarch64;
+- Android 11 or later, the helper's floor (API 30); tested on Android 16 (LineageOS);
+- root through `su`, from Magisk or KernelSU, granted to Shell when the root manager asks. The harness also runs as the
+  shell user from `adb shell`; root is for `setup.sh`, for `--boot` (their `/data/adb/service.d`), and to keep its
+  `--dir` out of the shell user's reach;
+- USB debugging left on, for Chrome's page text and `net` (above);
+- optionally `uiautomator`, the fallback when the helper cannot start;
+- no PIN, pattern or password, if `wake` is to get past the lock screen.
 
 Setting it up:
 
-1. Root the phone, turn on USB debugging in the developer options, and install adb on the computer.
-2. Build and push the binary: `make build-android`, then `adb push` it and `su -c cp` it to a root-only place such as
-   `/data/adb/android-harness`.
-3. Speed it up with `setup.sh`, as root: animations off (the clear win), Chrome and Settings compiled with `speed`,
-   Wi-Fi low-latency mode. It prints what it changed; `--boot` keeps a root-only copy and a `service.d` hook that runs
-   it after every boot, since a boot or an app update undoes some of it; `--revert` puts it all back.
+1. Root the phone, turn on USB debugging, and install adb on the computer.
+2. Build it, push it, and copy it as root to a place only root can write: root runs it. It is one file; the helper's
+   jar is built in.
+
+   ```sh
+   rustup target add aarch64-unknown-linux-musl
+   make build-android   # target/aarch64-unknown-linux-musl/harness/android-harness
+   adb push target/aarch64-unknown-linux-musl/harness/android-harness /data/local/tmp/
+   adb shell "su -c 'cp /data/local/tmp/android-harness /data/adb/ && chmod 700 /data/adb/android-harness && rm /data/local/tmp/android-harness'"
+   ```
+
+3. Optional, `setup.sh` for speed: animations off, since the helper waits for accessibility events to go quiet after
+   each act; Chrome and Settings compiled with `speed`, the apps it drives most; and Wi-Fi low-latency mode, for pages
+   and the caller's link, at some battery cost while the screen is off. It prints what it changed, and a step that fails
+   on stderr. A reboot drops the Wi-Fi mode, and an app update or OTA drops `speed`: `--boot` adds a `service.d` hook
+   that reruns a root-only copy at every boot (logging beside it), so rerun it by hand after a Chrome update.
+   `--revert` sets animations to 1, puts the two apps back on `speed-profile` (`verify` until the phone's idle
+   compile has their profiles), stops low latency and removes the hook.
+   Some kernels also take a boost for the app in front, set differently on every phone, so nothing here sets it.
 
    ```sh
    adb push harnesses/android/setup.sh /data/local/tmp/
-   adb shell "su -c 'sh /data/local/tmp/setup.sh'"      # or --boot, or --revert
+   adb shell "su -c 'sh /data/local/tmp/setup.sh --boot'"
    ```
 
-   Together with a top-app boost, these took a `look` from 254 to 208 ms and a screenshot from 380 to 342 ms on the
-   phone they were measured on. Some kernels take such a boost for the app in front or for touches (schedtune or
-   uclamp, in the vendor's power HAL configuration); where it lives differs by phone, so nothing here sets it.
-4. Start the daemon from the caller with `--dir` and `--policy`, as above.
+4. Call it as root, with the same `--dir` and `--policy` every time. The first call starts the daemon; a reboot ends
+   it, and the next call starts it again. A policy in a root-only file saves quoting it over adb. To update the binary
+   or change the policy, `stop` it first.
 
-Yours to choose: which apps to `allow` and `deny` (deny the root manager, `com.topjohnwu.magisk`, and any app holding
-secrets; see [the policy](#the-policy)), whether to use `wake`, `dark` and `light`, whether to use `--boot`, and where
-the binary and its `--dir` live.
+   ```sh
+   adb shell "su -c '/data/adb/android-harness --dir /data/adb/android-harness.d --policy @/data/adb/android-harness.json look'"
+   ```
+
+   Keep `--dir` on `/data`, writable by root only and always used by the same user: it holds the socket, the helper's
+   jar that root runs, and `net`'s cookies and bodies. Keep `light` where only you can create it.
+
+Yours to choose: which apps to `allow` and `deny` (deny the root manager, such as `com.topjohnwu.magisk`, and any app
+holding secrets; see [the policy](#the-policy)), whether to use `wake`, `dark` and `light`, whether to use `--boot`, and
+where the binary and its `--dir` live.
 
 ## Building
 
