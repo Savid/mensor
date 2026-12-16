@@ -4,8 +4,19 @@
 help: ## List the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-17s %s\n", $$1, $$2}'
 
+# Every package under harnesses/, which a plain cargo command leaves out.
+HARNESSES = $(shell cargo metadata --format-version 1 --no-deps --locked | jq -r '.workspace_root as $$root | .packages[] | select(.manifest_path | startswith($$root + "/harnesses/")) | "-p \(.name)"')
+# Without it, a harness target would run its cargo command over mensor's crates instead.
+NEED_HARNESSES = $(if $(strip $(HARNESSES)),,$(error no harnesses found: are cargo and jq on PATH?))
+
 .PHONY: check
-check: fmt-check lint test deny ## Everything a change must pass
+check: fmt-check lint test deny boundary ## Everything a change must pass: mensor and the harnesses
+
+.PHONY: check-mensor
+check-mensor: fmt-check lint-mensor test-mensor test-tty deny boundary ## What a change to mensor must pass
+
+.PHONY: check-harnesses
+check-harnesses: fmt-check lint-harnesses test-harnesses test-tty deny boundary ## What a change to a harness must pass (the browser's tests need CHROMIUM_BIN, tty's zsh)
 
 .PHONY: fmt
 fmt: ## Format every crate
@@ -19,14 +30,50 @@ fmt-check: ## Fail if anything is not formatted
 WASM_CRATES := -p mensor-protocol -p mensor-mind -p mensor-hand -p mensor-model -p mensor-api -p mensor-object -p mensor-cloudflare
 
 .PHONY: lint
-lint: ## Clippy on every target and feature, the pure crates for wasm too, and the docs, warnings refused
-	cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+lint: lint-mensor lint-harnesses ## Clippy on every target and feature, the pure crates for wasm too, and the docs, warnings refused
+
+.PHONY: lint-mensor
+lint-mensor:
+	cargo clippy --all-targets --all-features --locked -- -D warnings
 	cargo clippy $(WASM_CRATES) --target wasm32-unknown-unknown --all-features --locked -- -D warnings
-	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked --quiet
+	RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps --locked --quiet
+
+.PHONY: lint-harnesses
+lint-harnesses:
+	$(NEED_HARNESSES)
+	cargo clippy $(HARNESSES) --all-targets --all-features --locked -- -D warnings
+	RUSTDOCFLAGS="-D warnings" cargo doc $(HARNESSES) --all-features --no-deps --locked --quiet
 
 .PHONY: test
-test: ## Every test, the end-to-end ones included
-	cargo test --workspace --locked
+test: test-mensor test-harnesses test-tty ## Every test, the end-to-end ones and the real tty-harness included
+
+.PHONY: test-mensor
+test-mensor:
+	cargo test --locked
+
+.PHONY: test-harnesses
+test-harnesses:
+	$(NEED_HARNESSES)
+	cargo test $(HARNESSES) --locked
+
+# Neither side depends on the other, with any feature on (.cargo/boundary.jq), nor names a path
+# into it from a tracked file, nor links into it. A path built at compile time (concat!, build.rs)
+# is not caught: `boundary-isolated` catches it.
+.PHONY: boundary
+boundary: ## Fail if mensor's crates and the harnesses depend on or reach into each other
+	@metadata=$$(cargo metadata --format-version 1 --locked --all-features) && printf '%s' "$$metadata" | jq -r -f .cargo/boundary.jq
+	@git rev-parse --is-inside-work-tree >/dev/null
+	@! git grep -nE '\.\./+harnesses\b' -- crates && ! git grep -nE '\.\./+crates\b' -- harnesses \
+	  || { echo "a file reaches across the boundary" >&2; exit 1; }
+	@git ls-files -s | awk '$$1 == 120000 { print $$4 }' | while read -r l; do \
+	  t=$$(realpath -m --relative-to=. "$$l"); \
+	  case "$${l%%/*}:$${t%%/*}" in crates:harnesses|harnesses:crates) echo "$$l -> $$t crosses the boundary" >&2; exit 1;; esac; done
+
+# Slow, so in CI rather than `make check`: it catches what `boundary` cannot, a path built at
+# compile time included.
+.PHONY: boundary-isolated
+boundary-isolated: ## Build each side alone, the other's folder gone (.cargo/isolated.sh)
+	.cargo/isolated.sh
 
 .PHONY: deny
 deny: ## Advisories, licences, duplicates and sources of every dependency (needs cargo-deny)
@@ -39,6 +86,16 @@ tools: ## Install the pinned cargo-deny and worker-build
 .PHONY: build
 build: ## The release binaries, at target/release: mensor, mensor-mind and mensor-hand
 	cargo build --release --locked -p mensor
+
+.PHONY: build-harnesses
+build-harnesses: ## The harnesses' binaries, at target/harness
+	$(NEED_HARNESSES)
+	cargo build --profile harness --locked $(HARNESSES)
+
+.PHONY: build-android
+build-android: ## android-harness for the phone, static aarch64, at target/aarch64-unknown-linux-musl/harness (needs rustup's aarch64-unknown-linux-musl)
+	CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+		cargo build --profile harness --locked --target aarch64-unknown-linux-musl -p android-harness
 
 IMAGE ?= mensor
 
@@ -59,7 +116,8 @@ test-cloudflare: build-cloudflare ## The worker on workerd, run by wrangler (nee
 	cargo test --locked -p mensor-cloudflare --test workerd -- --ignored
 
 .PHONY: test-tty
-test-tty: ## The hand against a real tty-harness (needs TTY_HARNESS_BIN)
-	@[ -n "$$TTY_HARNESS_BIN" ] || { echo "set TTY_HARNESS_BIN to a tty-harness" >&2; exit 1; }
-	cargo test --locked -p mensor-hand-host --lib -- --ignored --exact capabilities::harness::tests::a_real_tty_harness_runs_in_the_workspace_and_stops_serving
-	cargo test --locked -p mensor --test e2e -- --ignored --exact a_hand_that_never_drives_an_existing_session_leaves_it_be a_hand_that_drove_a_session_ends_it
+test-tty: ## The hand against the real tty-harness, built from harnesses/tty unless TTY_HARNESS_BIN names one
+	[ -n "$$TTY_HARNESS_BIN" ] || cargo build --locked -p tty-harness
+	export TTY_HARNESS_BIN="$${TTY_HARNESS_BIN:-$$(cargo metadata --format-version 1 --no-deps --locked | jq -r .target_directory)/debug/tty-harness}"; \
+	cargo test --locked -- --ignored --exact capabilities::harness::tests::a_real_tty_harness_runs_in_the_workspace_and_stops_serving \
+	  a_hand_that_never_drives_an_existing_session_leaves_it_be a_hand_that_drove_a_session_ends_it

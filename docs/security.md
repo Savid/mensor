@@ -38,12 +38,9 @@ only what `--harness-env` names besides. The hand's token and model keys
 are never among them, for `schema`, requests or `stop`, and so never in
 the daemon it starts.
 
-Its policy, such as which apps or sites it may reach, is the hand's. It
+Its policy, such as which apps it may not reach, is the hand's. It
 is given with `--policy` on every run, the daemon starts under it and
-keeps it, and a client with another is refused. A request may carry a
-policy field, which the model sees and may set, but harness-kit lets it
-only narrow the policy: a request that would loosen it is refused, and
-harness-kit's conformance checks each harness for that. A harness that
+keeps it, and a client with another is refused. A harness that
 declares no policy is refused one, rather than run without it. A harness
 enforces its policy itself, so a policy is only as strong as that harness:
 give a hand that holds a harness for confinement no `commands` or

@@ -1,0 +1,280 @@
+//! What the harness keeps up to date between requests, on the CDP reader thread as each event arrives: the tabs,
+//! every new target attached so what it starts is seen too, dialogs and downloads. An action that sees an event
+//! knows the state already holds it. The reader wakes only for the browser's events, and never waits for the
+//! browser: what needs answers runs in a thread of its own.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Instant;
+
+use serde::Deserialize;
+
+use crate::cdp::{Client, Event, Hook, lock};
+use crate::downloads::Downloads;
+use crate::methods::{
+    AttachedToTarget, DetachedFromTarget, DialogOpening, DownloadProgress, DownloadWillBegin,
+    Enable, FrameNavigated, RunIfWaitingForDebugger, SetAutoAttach,
+};
+
+/// The most notes kept between two views.
+const KEPT: usize = 20;
+
+/// One tab the harness is attached to.
+#[derive(Clone, Debug)]
+pub(crate) struct Tab {
+    /// What the caller calls it: `t1`, `t2`, ...
+    pub(crate) short: String,
+    pub(crate) target: String,
+    pub(crate) session: String,
+    /// Set up and running.
+    pub(crate) ready: bool,
+    /// The loader of the document the tab shows: refs are of that document.
+    pub(crate) loader: String,
+    pub(crate) refs: HashSet<i64>,
+    /// A JavaScript dialog the page opened and no one has answered: its kind and message.
+    pub(crate) dialog: Option<(String, String)>,
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    pub(crate) tabs: Vec<Tab>,
+    next: u32,
+    /// What happened on its own since the caller last read a page, such as a download.
+    pub(crate) notes: Vec<String>,
+    pub(crate) downloads: Downloads,
+}
+
+impl State {
+    pub(crate) fn tab(&self, target: &str) -> Option<&Tab> {
+        self.tabs.iter().find(|tab| tab.target == target)
+    }
+
+    pub(crate) fn tab_mut(&mut self, target: &str) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|tab| tab.target == target)
+    }
+
+    fn by_session(&mut self, session: Option<&str>) -> Option<&mut Tab> {
+        self.tabs
+            .iter_mut()
+            .find(|tab| Some(tab.session.as_str()) == session)
+    }
+
+    pub(crate) fn note(&mut self, note: String) {
+        if self.notes.len() < KEPT {
+            self.notes.push(note);
+        }
+    }
+}
+
+/// The state, and a condition every change to it is announced on.
+#[derive(Default)]
+pub(crate) struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Shared {
+    pub(crate) fn state(&self) -> MutexGuard<'_, State> {
+        lock(&self.state)
+    }
+
+    /// Changes the state and wakes whoever waits on it.
+    pub(crate) fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
+        let out = change(&mut self.state());
+        self.changed.notify_all();
+        out
+    }
+
+    /// Waits until `done` holds of the state, or `until`. Gives what `done` gave last.
+    pub(crate) fn wait_for<T>(
+        &self,
+        until: Instant,
+        mut done: impl FnMut(&State) -> Option<T>,
+    ) -> Option<T> {
+        let mut state = self.state();
+        loop {
+            if let Some(out) = done(&state) {
+                return Some(out);
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .map_or_else(|poisoned| poisoned.into_inner().0, |(state, _)| state);
+        }
+    }
+
+    /// Wakes every waiter, so it can see that the browser is gone.
+    pub(crate) fn wake(&self) {
+        self.changed.notify_all();
+    }
+}
+
+/// The hook that keeps `shared` up to date.
+pub(crate) fn hook(shared: Arc<Shared>) -> Arc<Hook> {
+    Arc::new(move |client: &Client, event: Option<&Event>| match event {
+        Some(event) => take(client, &shared, event),
+        // The browser is gone: whoever waits on the state sees it.
+        None => shared.wake(),
+    })
+}
+
+fn take(client: &Client, shared: &Arc<Shared>, event: &Event) {
+    let session = event.session.as_deref();
+    let params = &event.params;
+    match event.method.as_str() {
+        "Target.attachedToTarget" => {
+            if let Ok(attached) = AttachedToTarget::deserialize(params) {
+                attach(client, shared, attached);
+            }
+        }
+        "Target.detachedFromTarget" => {
+            if let Ok(detached) = DetachedFromTarget::deserialize(params) {
+                shared.change(|state| state.tabs.retain(|tab| tab.session != detached.session_id));
+            }
+        }
+        "Page.frameNavigated" => {
+            if let Ok(navigated) = FrameNavigated::deserialize(params) {
+                // A new document in a tab: the refs of the old one name nothing in it.
+                shared.change(|state| {
+                    if let Some(tab) = state.by_session(session)
+                        && tab.target == navigated.frame.id
+                        && tab.loader != navigated.frame.loader_id
+                    {
+                        tab.loader = navigated.frame.loader_id;
+                        tab.refs.clear();
+                    }
+                });
+            }
+        }
+        "Page.javascriptDialogOpening" => {
+            if let Ok(dialog) = DialogOpening::deserialize(params) {
+                shared.change(|state| {
+                    if let Some(tab) = state.by_session(session) {
+                        tab.dialog =
+                            Some((dialog.kind, crate::field(&dialog.message, crate::MAX_FIELD)));
+                    }
+                });
+            }
+        }
+        "Page.javascriptDialogClosed" => {
+            shared.change(|state| {
+                if let Some(tab) = state.by_session(session) {
+                    tab.dialog = None;
+                }
+            });
+        }
+        "Browser.downloadWillBegin" => {
+            if let Ok(begun) = DownloadWillBegin::deserialize(params) {
+                shared.change(|state| {
+                    state
+                        .downloads
+                        .begin(&begun.guid, &begun.suggested_filename);
+                });
+            }
+        }
+        "Browser.downloadProgress" => {
+            if let Ok(progress) = DownloadProgress::deserialize(params) {
+                shared.change(|state| {
+                    if let Some(note) = state.downloads.progress(&progress.guid, &progress.state) {
+                        state.note(crate::field(&note, crate::MAX_FIELD));
+                    }
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The kinds of target that load anything: each has what it starts attached too.
+const LOADS: [&str; 5] = [
+    "page",
+    "iframe",
+    "worker",
+    "shared_worker",
+    "service_worker",
+];
+
+/// Takes a new target: a tab is listed; anything that loads has what it starts attached too, before it runs. The
+/// setup waits for the browser's answers, so it runs in a thread of its own.
+fn attach(client: &Client, shared: &Arc<Shared>, attached: AttachedToTarget) {
+    let kind = attached.target_info.kind.clone();
+    let page = kind == "page";
+    if page {
+        shared.change(|state| {
+            state.next += 1;
+            let short = format!("t{}", state.next);
+            state.tabs.push(Tab {
+                short,
+                target: attached.target_info.target_id.clone(),
+                session: attached.session_id.clone(),
+                ready: false,
+                loader: String::new(),
+                refs: HashSet::new(),
+                dialog: None,
+            });
+        });
+    }
+    let client = client.clone();
+    let shared = Arc::clone(shared);
+    let setup = move || {
+        let session = Some(attached.session_id.as_str());
+        let loads = LOADS.contains(&kind.as_str());
+        if loads {
+            // Frames of other sites and workers are targets of their own: they wait, as this one did, until they
+            // are set up.
+            let nested = SetAutoAttach {
+                auto_attach: true,
+                wait_for_debugger_on_start: true,
+                flatten: true,
+            };
+            let _ = client.send(session, &nested);
+        }
+        if page {
+            let _ = client.send(session, &Enable {});
+        }
+        if attached.waiting_for_debugger {
+            let _ = client.send(session, &RunIfWaitingForDebugger {});
+        }
+        shared.change(|state| {
+            if let Some(tab) = state
+                .tabs
+                .iter_mut()
+                .find(|tab| tab.session == attached.session_id)
+            {
+                tab.ready = true;
+            }
+        });
+    };
+    let _ = std::thread::Builder::new()
+        .name("browser-attach".to_owned())
+        .spawn(setup);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn a_change_wakes_a_waiter() {
+        let shared = Arc::new(Shared::default());
+        let changing = Arc::clone(&shared);
+        let started = Instant::now();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            changing.change(|state| state.note("x".to_owned()));
+        });
+        let got = shared.wait_for(Instant::now() + Duration::from_secs(10), |state| {
+            state.notes.first().cloned()
+        });
+        assert_eq!(got.as_deref(), Some("x"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        thread.join().unwrap();
+        assert_eq!(shared.wait_for(Instant::now(), |_| None::<()>), None);
+    }
+}

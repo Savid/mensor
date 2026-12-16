@@ -1,0 +1,73 @@
+# tty-harness
+
+Any program in a pseudo-terminal, behind the [harness contract](../kit/HARNESS.md):
+a shell, a REPL, an installer, a full-screen program. The harness is the mechanism: it starts the program, types,
+watches the screen and stops when something a caller would decide on might have changed. It never answers a prompt.
+
+```sh
+tty-harness start bash                       # a bash at its prompt, integrated
+tty-harness run 'make test'                  # [done: exit 0] or [done: exit 2]
+tty-harness run --guard 'Are you sure' 'rm -ri build'   # [guard: …] at that prompt; it is left open
+tty-harness send 'y\r'                       # the caller answers
+tty-harness run --timeout_ms 5000 'sleep 60' # [bound: the command still runs after 5000 ms]
+tty-harness wait --text READY                # until READY is on the screen
+tty-harness look                             # the screen and facts, without waiting
+tty-harness stop                             # ends the program's process group and the session
+tty-harness schema                           # every command and its bounded input, as JSON Schema
+```
+
+With `--json` every reply is the contract's envelope: `view` is the screen; `facts` holds `running`, `pid`,
+`exit_status`, `ctty`, `size`, `cursor`, `shell`, `at_prompt`, and the `Known` values `last_exit`, `cwd` and `title`;
+`trace` holds what was sent, each command's start and exit, and the rows that scrolled off the screen.
+
+| Command | Input | Stops with |
+|---|---|---|
+| `start` | `argv` (operand), `rows` 2–200, `cols` 10–500, `cwd`, `plain`, `timeout_ms` | done at the prompt (integrated shells) or once output is quiet; ended; bound |
+| `look` | | done |
+| `send` | `keys` (operand, escapes `\e \r \n \t \\ \xHH`), `guard`, `quiet_ms`, `timeout_ms` | done; guard (keys after the prompt are not sent); ended; bound |
+| `run` | `line` (operand), `guard`, `timeout_ms` | done with `exit N`; guard; bound (still running); ended |
+| `wait` | `text`, `gone`, `quiet_ms`, `guard`, `timeout_ms` | done; changed (with no target); guard; ended; bound |
+| `stop` | | done |
+
+Exit codes: 0 done, 2 changed, guard or bound, 3 ended, 64 refused, 1 error.
+
+## Sessions
+
+`schema` reports `"sessions": "independent"`: each daemon starts its own shell on its own pseudo-terminal, so
+two sessions never touch each other.
+
+## Shell integration
+
+`start bash` and `start zsh` load the user's own startup files and then add the semantic-prompt marks (OSC 133:
+prompt start and end, command start, command end with its status) and the working directory (OSC 7). bash gets
+`--rcfile <session>/bashrc`; zsh gets `ZDOTDIR=<session>/zsh`. `run` needs them: it waits for the command's end mark,
+not for a guess at quiet. `--plain`, or arguments that choose other startup files (`--norc`, `--rcfile`, `-f`) or a
+script, leave the shell as it is; `send` and `wait` still work.
+
+## The pseudo-terminal
+
+The terminal comes from `rustix` (`openpt`, `grantpt`, `unlockpt`, `ptsname`). The crate's one `unsafe`, through
+`libc`, resets SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU and SIGPIPE to their defaults between fork and exec: a signal
+ignored at exec stays ignored, so a harness started under `nohup` or as a script's background job would otherwise
+give every program a Ctrl-C that does nothing. Making it the program's controlling terminal needs
+`setsid()` and `TIOCSCTTY` between fork and exec, which safe Rust cannot do: the harness runs the program through
+`setsid -c` (util-linux; toybox on Android has it too). Without `setsid` the program runs in its own process group with
+no controlling terminal, and `facts.ctty` is false: Ctrl-C typed as `\x03` then reaches nothing.
+
+The program's exit is waited for on a pidfd (Linux 5.3 and later), with a short bounded retry on older kernels.
+`stop` sends SIGHUP to the program's process group, then SIGKILL to what is left, so background jobs end with it.
+
+## Building
+
+From the repository's root:
+
+```sh
+cargo build --profile harness --locked -p tty-harness   # target/harness/tty-harness
+make check-harnesses
+```
+
+`--release` is the workspace's release profile, built for size (opt-level `"s"`); a harness's binary is built with
+`--profile harness` (opt-level 3), as `make build-harnesses` builds them all.
+
+The tests drive real bash (and zsh when installed) through the built binary, check the contract with harness-kit's
+conformance checker, and compare screens against `tests/goldens` (`GOLDENS_WRITE=1` rewrites them).
