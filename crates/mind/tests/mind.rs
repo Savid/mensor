@@ -832,7 +832,7 @@ fn a_model_that_fails_stops_the_turn_until_the_next_prompt() {
         host.stored.last(),
         Some(&Item::Failed {
             error: "the model is down".into(),
-            seen: Some(seen),
+            seen,
         })
     );
     assert_eq!(host.mind.state(), State::Idle);
@@ -1343,7 +1343,7 @@ fn a_request_with_images_that_is_refused_is_asked_again_once_without_them() {
         host.stored.last(),
         Some(&Item::Failed {
             error: "400: could not read [base64 elided]".into(),
-            seen: Some(seen),
+            seen,
         })
     );
     assert_eq!(host.asked.len(), asked + 1);
@@ -5068,26 +5068,6 @@ fn messages_from_a_child_mid_request_give_up_nothing() {
     }
     assert!(host.abandoned.is_empty());
     assert_eq!(host.asked(), asked, "they join the next request");
-}
-
-#[test]
-fn a_failure_stored_before_it_said_what_it_saw_still_loads() {
-    let item: Item = serde_json::from_value(json!({"type": "failed", "error": "down"})).unwrap();
-    assert_eq!(
-        item,
-        Item::Failed {
-            error: "down".into(),
-            seen: None,
-        }
-    );
-    let failed = Item::Failed {
-        error: "down".into(),
-        seen: Some(4),
-    };
-    assert_eq!(
-        serde_json::to_value(&failed).unwrap(),
-        json!({"type": "failed", "error": "down", "seen": 4})
-    );
 }
 
 /// What a host, a model and a hand may do to a mind, in any order. The

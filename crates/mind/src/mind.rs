@@ -1171,7 +1171,7 @@ impl Mind {
             if text.trim().is_empty() {
                 Item::Failed {
                     error: "the model wrote no summary of the conversation".into(),
-                    seen: Some(seen),
+                    seen,
                 }
             } else {
                 // A mind carries on from the last step's prompts, the hands
@@ -1206,7 +1206,7 @@ impl Mind {
                 stop,
                 usage,
                 model,
-                under: Some(asking.under),
+                under: asking.under,
             }
         };
         let mut outputs = Vec::new();
@@ -1244,13 +1244,7 @@ impl Mind {
             return outputs;
         }
         let error = self.tidy_error(&error.message);
-        self.append(
-            Item::Failed {
-                error,
-                seen: Some(seen),
-            },
-            &mut outputs,
-        );
+        self.append(Item::Failed { error, seen }, &mut outputs);
         // A prompt the request did not see is owed an answer.
         self.drive(&mut outputs);
         outputs
@@ -2140,9 +2134,7 @@ impl Mind {
             .map(|gate| round_at + gate);
         let unseen_from = match (gate, step) {
             (Some(gate), _) => match &self.items[gate] {
-                Item::Failed {
-                    seen: Some(seen), ..
-                } => self.local(*seen).clamp(round_at, gate + 1),
+                Item::Failed { seen, .. } => self.local(*seen).clamp(round_at, gate + 1),
                 _ => gate,
             },
             (None, Some((_, seen, ..))) => self.local(seen),

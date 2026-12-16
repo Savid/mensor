@@ -281,7 +281,7 @@ fn conversation(
                 user.extend(told(seen_by, max_results));
                 push_user(&mut messages, std::mem::take(&mut user));
 
-                let said = spoken(content, was.as_deref() == Some(under));
+                let said = spoken(content, was == under);
                 if !said.is_empty() {
                     messages.push(Message {
                         role: Role::Assistant,
@@ -727,7 +727,7 @@ mod tests {
             stop,
             usage: Usage::default(),
             model: None,
-            under: None,
+            under: String::new(),
         }
     }
 

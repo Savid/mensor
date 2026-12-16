@@ -56,7 +56,7 @@ pub enum Item {
     },
     Failed {
         error: String,
-        seen: Option<u64>,
+        seen: u64,
     },
     Ended {},
     #[serde(skip)]

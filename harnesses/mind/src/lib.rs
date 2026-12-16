@@ -659,7 +659,7 @@ impl Turn {
             Item::Paused { reason } => {
                 self.end = Some(End::Paused(reason.clone()));
             }
-            Item::Failed { error, seen } if seen.is_none_or(saw_prompt) => {
+            Item::Failed { error, seen } if saw_prompt(*seen) => {
                 self.end = Some(End::Failed(error.clone()));
             }
             Item::Ended {} => self.end = Some(End::Ended),
