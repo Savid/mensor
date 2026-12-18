@@ -203,7 +203,7 @@ without `--policy` takes the daemon's. The harness has no list of its own.
 - `screen_idle_ms` keeps that lock between requests for up to 300000 ms after completion (default 0).
   A busy request instead reserves a retry for the same duration with a shared lock on the path plus
   `.intent`. Background users can yield by taking that file exclusively while acquiring the display.
-  Stop and process exit release ownership. Keep both files in place.
+  A fresh acquisition stamps the file modification time. Use the kernel lock to check current ownership.\n  Stop and process exit release ownership. Keep both files in place.
 - `dark` (true or false; false when left out): before each command that reads or works the screen, and after its
   wake, the physical panel's power is turned off, the way scrcpy's `--turn-screen-off` does it (`SurfaceControl`'s
   `setDisplayPowerMode`, with the display tokens from the system server's `DisplayControl` on Android 14 and later),

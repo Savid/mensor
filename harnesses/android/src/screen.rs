@@ -101,13 +101,19 @@ impl Screen {
         let failed = |e: io::Error| Reply::error(format!("screen lock failed: {e}"));
         let file = open(&self.path).map_err(failed)?;
         match file.try_lock() {
-            Ok(()) => Ok((file, true)),
+            Ok(()) => {
+                // Observers can date a live lock without inferring ownership from file existence.
+                // Renewals keep the original acquisition time.
+                let _ = file.set_modified(std::time::SystemTime::now());
+                Ok((file, true))
+            }
             Err(TryLockError::WouldBlock) => {
                 // Give a retry priority over another background session. Never queue an act
                 // against a screen that may have changed by the time the lock is free.
                 if !self.idle.is_zero() {
                     let intent = open(&self.path.with_added_extension("intent")).map_err(failed)?;
                     if intent.try_lock_shared().is_ok() {
+                        let _ = intent.set_modified(std::time::SystemTime::now());
                         self.hold(intent, true, None);
                     }
                 }
