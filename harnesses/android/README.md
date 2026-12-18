@@ -196,10 +196,18 @@ without `--policy` takes the daemon's. The harness has no list of its own.
   (or a SIM PIN) is never got past: the command is refused (64) before anything is pressed. Whatever is in front once
   unlocked passes `deny` as always. `wake` is the policy's alone: no command takes it, so no request can
   turn it on.
+- `screen_lock` takes an absolute file path in a trusted directory shared by display users. Each screen
+  request takes an exclusive advisory flock before any display access, including wake and darkening.
+  A busy display refuses the entire request immediately. The daemon discards old observations on
+  reacquisition and closes the accessibility helper before releasing the display. Reading recorded traffic with `net` is independent.
+- `screen_idle_ms` keeps that lock between requests for up to 300000 ms after completion (default 0).
+  A busy request instead reserves a retry for the same duration with a shared lock on the path plus
+  `.intent`. Background users can yield by taking that file exclusively while acquiring the display.
+  Stop and process exit release ownership. Keep both files in place.
 - `dark` (true or false; false when left out): before each command that reads or works the screen, and after its
   wake, the physical panel's power is turned off, the way scrcpy's `--turn-screen-off` does it (`SurfaceControl`'s
   `setDisplayPowerMode`, with the display tokens from the system server's `DisplayControl` on Android 14 and later),
-  and once as the daemon starts (unless the `light` file is there), so a boot does not leave it lit until the first
+  and once as the daemon starts (unless `light` is present or `screen_lock` is configured), so a boot does not leave it lit until the first
   command.
   The display stays on for everything else: apps draw, and reads, screenshots, screen recording and acts work as on a
   lit panel, while the phone shows black. About a millisecond when the panel is already off, about a quarter of a

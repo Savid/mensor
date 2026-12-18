@@ -23,6 +23,7 @@ pub mod net;
 pub mod page;
 pub mod reader;
 pub mod run;
+mod screen;
 pub mod tree;
 pub mod units;
 pub mod window;
@@ -714,6 +715,8 @@ pub struct Phone<R: Run = System> {
     pub light: Option<std::path::PathBuf>,
     /// The panel was lit for the light file, and has not been turned off since.
     lit: bool,
+    screen: Option<screen::Screen>,
+    reader_dir: std::path::PathBuf,
     /// Chrome's traffic, recorded while Chrome is in front, for `net`.
     pub net: Option<net::Net>,
 }
@@ -769,6 +772,8 @@ impl<R: Run> Phone<R> {
             dark: false,
             light: None,
             lit: false,
+            screen: None,
+            reader_dir: std::path::PathBuf::new(),
             net: None,
         }
     }
@@ -1926,6 +1931,8 @@ impl Harness for Phone {
             LIST_MAX,
             (1, PACKAGE_MAX),
         ))
+        .field(Field::text("screen_lock", "Absolute path of an advisory file lock for this display. A busy screen refuses the entire request.", 2, PATH_MAX))
+        .field(Field::int("screen_idle_ms", "With screen_lock, keep ownership between requests for this long after each reply (default 0).", 0, 300_000))
         .field(Field::flag(
             "dark",
             "Keep the physical panel off: before each command that reads or works the screen the panel's power is turned off, while the display stays on for everything else, so reads, screenshots and acts work on a dark panel. A press of the power button lights it until the next command. Not a command field.",
@@ -1976,15 +1983,42 @@ impl Harness for Phone {
             }
             phone.light = Some(light.into());
         }
-        // Nothing else darkens the panel before the first command, and a boot lit it.
-        if let Some(why) = phone.start_dark() {
+        // With a shared display even darkening the panel must wait for ownership.
+        if let Some(path) = policy.text("screen_lock") {
+            let idle = Duration::from_millis(policy.int("screen_idle_ms").unwrap_or_default());
+            dir.clone_into(&mut phone.reader_dir);
+            phone.screen = Some(screen::Screen::new(Path::new(path), idle)?);
+        } else if policy.int("screen_idle_ms").is_some() {
+            return Err("screen_idle_ms requires screen_lock".into());
+        } else if let Some(why) = phone.start_dark() {
             eprintln!("android-harness: the panel could not be turned off at start: {why}");
         }
         Ok(phone)
     }
 
     fn handle(&mut self, command: &str, args: &Args) -> Reply {
-        self.command(command, args)
+        let Some(screen) = self.screen.as_ref().filter(|_| command != "net") else {
+            return self.command(command, args);
+        };
+        let (file, fresh) = match screen.acquire(&mut self.device.reader) {
+            Ok(lease) => lease,
+            Err(reply) => return *reply,
+        };
+        if self.device.reader.is_none() {
+            self.device.reader = Some(Box::new(reader::Helper::app_process(&self.reader_dir)));
+        }
+        if fresh {
+            self.elements = Known::Unknown;
+            self.foreground = Known::Unknown;
+            self.window = None;
+            self.last = None;
+            self.lit = false;
+        }
+        let reply = self.command(command, args);
+        if let Some(screen) = &self.screen {
+            screen.hold(file, false, self.device.reader.take());
+        }
+        reply
     }
 
     fn stop(&mut self) -> Reply {
@@ -1994,6 +2028,7 @@ impl Harness for Phone {
         if let Some(net) = &self.net {
             net.stop();
         }
+        self.screen = None;
         Reply::new(Reason::Done, "stopped; the screen is left as it is")
     }
 }
