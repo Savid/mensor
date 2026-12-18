@@ -1931,6 +1931,7 @@ impl Harness for Phone {
             LIST_MAX,
             (1, PACKAGE_MAX),
         ))
+        .field(Field::flag("no_browser", "Disable browser page inspection and network recording for this session."))
         .field(Field::text("screen_lock", "Absolute path of an advisory file lock for this display. A busy screen refuses the entire request.", 2, PATH_MAX))
         .field(Field::int("screen_idle_ms", "With screen_lock, keep ownership between requests for this long after each reply (default 0).", 0, 300_000))
         .field(Field::flag(
@@ -1968,10 +1969,11 @@ impl Harness for Phone {
         let mut phone = Phone::with(System::default());
         // The elements are read by the fast reader, its jar kept in the session's folder; uiautomator when it fails.
         phone.device.reader = Some(Box::new(reader::Helper::app_process(dir)));
-        // The page in Chrome is read through its DevTools socket, read-only; nothing when there is none.
-        phone.device.pages = Some(page::Pages::new(Box::new(page::Chrome)));
-        // Its traffic is recorded, watch-only, while it is in front.
-        phone.net = Some(net::Net::start(&dir.join("net")));
+        // A UI-only caller must never start a DevTools connection or network recorder.
+        if !policy.flag("no_browser") {
+            phone.device.pages = Some(page::Pages::new(Box::new(page::Chrome)));
+            phone.net = Some(net::Net::start(&dir.join("net")));
+        }
         phone.policy = Policy::new(&policy.texts("deny"));
         phone.wake = policy.flag("wake");
         phone.dark = policy.flag("dark");

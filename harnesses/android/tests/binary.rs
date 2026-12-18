@@ -54,6 +54,7 @@ fn the_schema_offers_every_command_and_the_policy() {
             "dark",
             "deny",
             "light",
+            "no_browser",
             "screen_idle_ms",
             "screen_lock",
             "wake"
@@ -121,9 +122,32 @@ fn contention_refuses_before_darkening_or_wake_and_stop_releases_the_reservation
     let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(out.status.code(), Some(64), "{reply}");
     assert_eq!(reply["stopped"]["reason"], "refused");
+    assert!(
+        reply["stopped"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("locked by another session")
+    );
     assert!(!dir.join("reader.jar").exists());
     let gate = std::fs::File::open(path.with_added_extension("intent")).unwrap();
     assert!(gate.try_lock().is_err());
     assert!(run("stop").status.success());
     gate.try_lock().unwrap();
+}
+
+#[test]
+fn ui_only_sessions_cannot_record_browser_requests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |cmd: &str| {
+        Command::new(BIN)
+            .arg("--dir")
+            .arg(tmp.path())
+            .args(["--json", "--policy", r#"{"no_browser":true}"#, cmd])
+            .output()
+            .unwrap()
+    };
+    let result = run("net");
+    assert!(run("stop").status.success());
+    assert_eq!(result.status.code(), Some(64));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("not recorded here"));
 }

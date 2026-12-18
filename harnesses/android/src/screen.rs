@@ -18,6 +18,15 @@ struct Idle {
     reservation: bool,
 }
 
+impl Idle {
+    fn release(self) {
+        // Close the automation connection first. Explicit unlock also handles a
+        // simultaneous fork that has yet to exec and close its copied descriptor.
+        drop(self.reader);
+        let _ = self.file.unlock();
+    }
+}
+
 type Slot = Arc<Mutex<Option<Idle>>>;
 
 pub(super) struct Screen {
@@ -54,8 +63,9 @@ impl Screen {
                         if held
                             .as_ref()
                             .is_some_and(|lease| lease.end <= Instant::now())
+                            && let Some(expired) = held.take()
                         {
-                            *held = None;
+                            expired.release();
                         }
                         held.as_ref()
                             .map(|lease| lease.end.saturating_duration_since(Instant::now()))
@@ -105,6 +115,9 @@ impl Screen {
                 // Observers can date a live lock without inferring ownership from file existence.
                 // Renewals keep the original acquisition time.
                 let _ = file.set_modified(std::time::SystemTime::now());
+                if let Some(reservation) = held {
+                    reservation.release();
+                }
                 Ok((file, true))
             }
             Err(TryLockError::WouldBlock) => {
@@ -118,7 +131,7 @@ impl Screen {
                     }
                 }
                 Err(Box::new(Reply::refused(
-                    "screen is busy, nothing ran. Look again when it is free",
+                    "Screen locked by another session. No action ran. Wait for that session to release control, then look again.",
                 )))
             }
             Err(TryLockError::Error(e)) => Err(Box::new(failed(e))),
@@ -147,10 +160,14 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        *self
+        if let Some(held) = self
             .slot
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            held.release();
+        }
     }
 }
 

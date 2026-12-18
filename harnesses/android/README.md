@@ -196,6 +196,8 @@ without `--policy` takes the daemon's. The harness has no list of its own.
   (or a SIM PIN) is never got past: the command is refused (64) before anything is pressed. Whatever is in front once
   unlocked passes `deny` as always. `wake` is the policy's alone: no command takes it, so no request can
   turn it on.
+- Set `no_browser` to true for UI-only sessions. This disables DevTools page access and
+  network recording for the lifetime of the session.
 - `screen_lock` takes an absolute file path in a trusted directory shared by display users. Each screen
   request takes an exclusive advisory flock before any display access, including wake and darkening.
   A busy display refuses the entire request immediately. The daemon discards old observations on
