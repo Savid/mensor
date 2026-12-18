@@ -44,6 +44,12 @@ prompt start and end, command start, command end with its status) and the workin
 not for a guess at quiet. `--plain`, or arguments that choose other startup files (`--norc`, `--rcfile`, `-f`) or a
 script, leave the shell as it is; `send` and `wait` still work.
 
+Set `TTY_HARNESS_CLEAN=1` before creating a session to skip sourcing the user's
+`.bashrc` or `.zshrc` in an integrated shell. This keeps the semantic marks intact when
+a prompt plugin would rewrite the prompt on every command. The shell still has the
+user's home directory and a normal terminal. The daemon inherits this setting when
+it starts, so stop an existing session before changing it.
+
 ## The pseudo-terminal
 
 The terminal comes from `rustix` (`openpt`, `grantpt`, `unlockpt`, `ptsname`). The crate's one `unsafe`, through

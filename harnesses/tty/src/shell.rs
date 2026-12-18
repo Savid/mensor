@@ -128,7 +128,12 @@ pub fn integrate(argv: &[String], dir: &Path) -> Option<Integrated> {
 }
 
 const BASHRC: &str = r#"# tty-harness: the user's own startup file, then the semantic-prompt marks (OSC 133) and the working directory (OSC 7).
-if [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
+if [ "${TTY_HARNESS_CLEAN:-}" = 1 ]; then
+    PS1='$ '
+    unset PS0 PROMPT_COMMAND
+elif [ -f "$HOME/.bashrc" ]; then
+    . "$HOME/.bashrc"
+fi
 __tty_harness_mark() { local s=$?; printf '\033]133;D;%s\007\033]7;file://%s%s\007' "$s" "${HOSTNAME:-}" "$PWD"; return $s; }
 PROMPT_COMMAND="__tty_harness_mark${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
 PS1="\[\033]133;A\007\]${PS1}\[\033]133;B\007\]"
@@ -137,7 +142,11 @@ PS0="\033]133;C\007${PS0:-}"
 
 const ZSHRC: &str = r#"# tty-harness: the user's own startup file, then the semantic-prompt marks (OSC 133) and the working directory (OSC 7).
 __tty_harness_zdotdir="$ZDOTDIR"
-if [[ -f "$HOME/.zshrc" ]]; then ZDOTDIR="$HOME"; source "$HOME/.zshrc"; ZDOTDIR="$__tty_harness_zdotdir"; fi
+if [[ ${TTY_HARNESS_CLEAN:-} == 1 ]]; then
+    PS1='$ '
+elif [[ -f "$HOME/.zshrc" ]]; then
+    ZDOTDIR="$HOME"; source "$HOME/.zshrc"; ZDOTDIR="$__tty_harness_zdotdir"
+fi
 __tty_harness_precmd() { local s=$?; print -n "\e]133;D;${s}\a\e]7;file://${HOST}${PWD}\a"; }
 __tty_harness_preexec() { print -n "\e]133;C\a"; }
 typeset -ga precmd_functions preexec_functions

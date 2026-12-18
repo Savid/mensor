@@ -32,7 +32,12 @@ impl Session {
 
     /// Runs one client command with `--json`; returns its exit code and reply.
     fn call(&self, args: &[&str]) -> (i32, Value) {
+        self.call_with_clean(args, "0")
+    }
+
+    fn call_with_clean(&self, args: &[&str], clean: &str) -> (i32, Value) {
         let out = Command::new(BIN)
+            .env("TTY_HARNESS_CLEAN", clean)
             .env("HOME", self.root.join("home"))
             .arg("--dir")
             .arg(self.root.join("s"))
@@ -351,6 +356,25 @@ fn zsh_is_integrated_too() {
     assert_eq!(detail(&r), "exit 1", "{r}");
     let (_, r) = s.call(&["run", "echo", "hi"]);
     assert_eq!(detail(&r), "exit 0", "{r}");
+}
+
+#[test]
+fn clean_shells_skip_user_prompt_hooks_and_keep_command_tracking() {
+    for shell in ["bash", "zsh"] {
+        let s = Session::new(&format!("clean-{shell}"));
+        let home = s.root.join("home");
+        std::fs::write(home.join(format!(".{shell}rc")), "exit 33\n").unwrap();
+        let start = ["start", shell];
+        let (_, reply) = s.call(&start);
+        assert_eq!(reason(&reply), "ended", "{reply}");
+        s.call(&["stop"]);
+
+        let (code, reply) = s.call_with_clean(&start, "1");
+        assert_eq!((code, reason(&reply)), (0, "done"), "{reply}");
+        let (_, reply) = s.call(&["run", r#"echo "$HOME"; false"#]);
+        assert_eq!(detail(&reply), "exit 1", "{reply}");
+        assert!(view(&reply).contains(home.to_str().unwrap()), "{reply}");
+    }
 }
 
 #[test]
