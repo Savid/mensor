@@ -132,19 +132,20 @@ impl MindTool {
     const fn description(self) -> &'static str {
         match self {
             Self::Fork => {
-                "Fork into copies of yourself that carry on your work, one per prompt. Each \
-                 copy is given this conversation as it is now, a clone of one of your hands (a \
-                 copy of it, its files included), and its own prompt, and then works on its own: \
-                 this call only starts them. Use wait to read what they answer, and tell to say \
-                 more to one."
+                "Fork into child minds that are copies of yourself and carry on as you would, \
+                 one per prompt. Each child is given this conversation as it is now, a clone of \
+                 one of your hands (a copy of it, its files included), and its own prompt, and \
+                 then works on its own: this call only starts them. Use wait to read what they \
+                 answer, and tell to say more to one."
             }
             Self::Spawn => {
-                "Make new child minds for work other than yours, one per prompt. Each child \
-                 starts from only its prompt, none of this conversation, so say there all it \
-                 needs to know. It is given a clone of one of your hands (a copy of it, its files \
-                 included), and then works on its own: this call only starts them. Use wait to \
-                 read what they answer, and tell to say more to one. Spawned children count \
-                 against the same limit as forked ones."
+                "Make new child minds, one per prompt, each with a role or task of its own that \
+                 should not take on yours. Each child starts from only its prompt, none of this \
+                 conversation, so its prompt must say all it needs. It is given a clone of one \
+                 of your hands (a copy of it, its files included), and then works on its own: \
+                 this call only starts them. Use wait to read what they answer, and tell to say \
+                 more to one. Spawned and forked children share one budget: a call that asks for \
+                 more than is left is refused."
             }
             Self::CloneHand => {
                 "Clone one of your hands. The clone is a copy of it, its files included, and \

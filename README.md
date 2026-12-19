@@ -14,7 +14,7 @@ runs the calls the mind sends it. One mind drives several hands at once.
   workspace: a fork with the history so far, a spawn with only its prompt.
 - **A hand in any language**, over a small JSON protocol.
 
-![You prompt a mind over HTTP. The mind holds the history and calls the model. Its hand tools are whatever its hands say they can do, and run on those hands, which dial in from where they run. Of its own tools, tell and wait reach its parent or children and need no hand, fork and clone_hand have a hand clone itself, and release_hand releases one.](docs/images/overview.svg)
+![You prompt a mind over HTTP. The mind holds the history and calls the model. Its hand tools are whatever its hands say they can do, and run on those hands, which dial in from where they run. Of its own tools, tell and wait reach its parent or children and need no hand, fork, spawn and clone_hand have a hand clone itself, and release_hand releases one.](docs/images/overview.svg)
 
 ## Quick start
 
@@ -150,8 +150,8 @@ nothing: it joins the next request. Only an interrupt, or the model's
 
 | Tool | Does |
 | --- | --- |
-| `fork` | Takes 1 to 8 prompts. Clones a hand per prompt, and starts a child mind on each copy with the history so far and its prompt: copies of the mind that carry on its work. |
-| `spawn` | Takes what `fork` does. Starts each child with only its prompt and a note naming its parent, for a job other than the parent's, which its history would only lead astray. It draws on the same `--max-forks` budget. |
+| `fork` | Takes 1 to 8 prompts. Clones a hand per prompt, and starts a child mind on each copy with the history so far and its prompt: copies of the mind that carry on as it would. |
+| `spawn` | Takes what `fork` does. Starts each child with only its prompt and a note naming its parent: a mind with a role or task of its own, which the parent's history would only lead to take on the parent's. It draws on the same `--max-forks` budget. |
 | `wait` | Waits up to `seconds` (600, at most 3600) for children to end their turns, and returns what each said or is doing. |
 | `tell` | Prompts the parent or a child, marked "(From m:)". It joins that mind's next request, and steers nothing. |
 | `clone_hand` | Clones a hand into the same mind, as another hand. |

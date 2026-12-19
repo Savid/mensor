@@ -146,10 +146,10 @@ The hand copies itself once per target, all or none, and each copy says
 hello to its mind. On success the host makes each child, sharing the
 history up to the call, and only then stores the fork. A `spawn` makes
 children the same way, but they share none of it: each starts with its
-prompt alone. Either way a child numbers its calls above the clone call, so a copy that remembers
-what its original read reads them as new. A child's name is its root's, a
-`.` and a code: 64 bytes at most. A `clone` into the hand's own mind is
-`clone_hand`.
+prompt alone. Either way a child numbers its calls above the clone call,
+so a copy that remembers what its original read reads them as new. A
+child's name is its root's, a `.` and a code: 64 bytes at most. A `clone`
+into the hand's own mind is `clone_hand`.
 
 **Made `from`.** A mind made with `PUT` and `from` keeps one of the other
 mind's hands, whose hello settles as any other. Its call ids start above
