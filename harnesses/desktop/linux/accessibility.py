@@ -2,6 +2,7 @@
 
 from functools import wraps
 from hashlib import blake2s
+from itertools import islice
 import os
 import time
 from urllib.parse import urlsplit
@@ -22,6 +23,7 @@ _DOCUMENTS = {"document-web", "document-frame"}
 _CONTROLS = {"link", "button", "push-button-menu", "toggle-button", "check-box",
              "radio-button", "combo-box", "entry", "text", "spin-button"}
 _PROSE = {"heading", "paragraph", "block-quote", "list-item"}
+_CONTROL_LIMIT = 128
 
 
 def _rect(node):
@@ -347,7 +349,8 @@ class Accessibility:
         info, window = self._current()
         if self._browser and info["app"].casefold() not in _BROWSERS:
             raise ValueError("active application is not a supported browser")
-        details = dict(url=None, tabs=[]) if self._browser else {}
+        details = dict(url=None) if self._browser else {}
+        tabs = {}
         blocked = window.get_role().value_nick in _DIALOGS
         if blocked:
             details["dialog"] = True
@@ -360,14 +363,13 @@ class Accessibility:
         nodes = {}
         dialog_nodes = {}
         deadline = time.monotonic() + 1.5
-        remaining = 512
+        remaining = 2048
         truncated = False
 
         def visit(parent, depth, parent_name, page=None, player=None, viewport=None, dialog=False):
             nonlocal remaining, truncated, document, text_left, blocked
             for index in range(parent.get_child_count()):
-                if (remaining <= 0 or len(nodes) >= 128 or depth > 24
-                        or time.monotonic() >= deadline):
+                if remaining <= 0 or depth > 24 or time.monotonic() >= deadline:
                     truncated = True
                     return
                 remaining -= 1
@@ -438,24 +440,31 @@ class Accessibility:
                         group = player or self._ref("p", parent, page)
                         players.setdefault(group, []).append((element, bool(player)))
                     if self._browser and element["role"] == "page-tab":
-                        details["tabs"].append(dict(id=element["id"], title=element["name"],
-                                                    selected=_STATE.SELECTED in states,
-                                                    activate=element["activate"]))
+                        tabs[element["id"]] = dict(id=element["id"], title=element["name"],
+                                                   selected=_STATE.SELECTED in states,
+                                                   activate=element["activate"])
                     if role == "password-text" or (self._browser and (
                             role in ("page-tab", "entry", "text") or _STATE.EDITABLE in states)):
                         continue
                 visit(child, depth + 1, element.get("name", ""), scope, player, viewport, in_dialog)
 
         visit(window, 1, info["title"], dialog=blocked)
+        truncated = truncated or time.monotonic() >= deadline
         if blocked:
             # A dialog can appear after its background in tree order.
             # Only look exposes the dialog's own controls.
             nodes = dialog_nodes
             if self._browser:
                 nodes = {}
-                details["tabs"] = []
-        elif self._browser and document is None and not details["tabs"]:
+        elif self._browser and document is None and not tabs:
             raise RuntimeError("browser exposes no accessible document or tabs")
+        # A later dialog or second player matters even when the reply is full.
+        # Cap the IDs only after traversal, both here and on action rescans.
+        if len(nodes) > _CONTROL_LIMIT:
+            details["controls_clipped"] = True
+            nodes = dict(islice(nodes.items(), _CONTROL_LIMIT))
+        if self._browser:
+            details["tabs"] = [tabs[key] for key in nodes if key in tabs]
         if paragraphs and not blocked:
             details["document_text"] = "\n".join(paragraphs)
         # Some providers expose two equivalent Play buttons alongside
@@ -464,7 +473,8 @@ class Accessibility:
             group, buttons = next(iter(players.items()))
             first, native = buttons[0]
             actions = {b["name"].casefold() for b, _ in buttons}
-            if len(actions) == 1 and len(buttons) <= 2 and (native or sliders.get(group) == 1):
+            if (first["id"] in nodes and len(actions) == 1 and len(buttons) <= 2
+                    and (native or sliders.get(group) == 1)):
                 details["playback"] = dict(player=group, element=first["id"], action=actions.pop())
         return info, nodes, truncated, details
 

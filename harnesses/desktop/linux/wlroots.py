@@ -1,5 +1,6 @@
 """One Hyprland or Sway output, with native compositor and virtual input protocols."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from itertools import islice
 import json
 import os
@@ -8,15 +9,36 @@ import subprocess
 import time
 
 
+# Focus checks can query the compositor through an AT-SPI callback. Keep
+# those subprocesses on the same deadline as the input they validate.
+_deadline = ContextVar("deadline", default=float("inf"))
+
+
 def run(*args, data=None):
-    result = subprocess.run(args, stdout=subprocess.PIPE, input=data, timeout=8)
+    timeout = min(8, _deadline.get() - time.monotonic())
+    if timeout <= 0:
+        raise ValueError("insert time budget exhausted")
+    try:
+        result = subprocess.run(args, stdout=subprocess.PIPE, input=data, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(args[0] + " timed out") from None
     if result.returncode:
         raise RuntimeError(args[0] + " failed")
     return result.stdout
 
 
+def compositor_json(*args):
+    # Preserve malformed title bytes in comparisons. Only the driver reply
+    # replaces surrogates, so distinct damaged titles still invalidate input.
+    data = run(*args).decode("utf-8", "surrogateescape")
+    try:
+        return json.loads(data)
+    except ValueError:
+        raise RuntimeError(args[0] + " returned invalid JSON") from None
+
+
 def query(subject):
-    return json.loads(run("hyprctl", "-j", subject))
+    return compositor_json("hyprctl", "-j", subject)
 
 
 def window(row):
@@ -29,6 +51,15 @@ class _Direct:
         self.connection = None
         self.pointer = None
         self.seen = {}
+
+    @staticmethod
+    @contextmanager
+    def budget(deadline):
+        token = _deadline.set(min(deadline, _deadline.get()))
+        try:
+            yield
+        finally:
+            _deadline.reset(token)
 
     def windows(self):
         self.seen.clear()
@@ -92,32 +123,36 @@ class _Direct:
 
         def paste():
             check_focus()
-            self.chord(["Control_L", "v"])
+            try:
+                self.chord(["Control_L", "v"])
+            except RuntimeError:
+                raise RuntimeError("paste unconfirmed") from None
 
-        check_focus()
-        if can_paste and (multiline or len(text) >= 64):
-            if paste_if_empty(text.encode(), paste):
-                return
-            if multiline:
-                raise ValueError("multiline input needs an empty clipboard")
+        with self.budget(deadline):
             check_focus()
-        try:
-            for start in range(0, len(text), 128):
-                if start:
+            if can_paste and (multiline or len(text) >= 64):
+                if paste_if_empty(text.encode(), paste):
+                    return
+                if multiline:
+                    raise ValueError("multiline input needs an empty clipboard")
+                check_focus()
+            try:
+                for start in range(0, len(text), 128):
+                    if start:
+                        check_focus(continuing=True)
+                    run("wtype", "-", data=text[start:start + 128].encode())
+            except Exception:
+                raise RuntimeError("text may be partially sent, Return withheld. Inspect the screen") from None
+            if submit:
+                try:
                     check_focus(continuing=True)
-                run("wtype", "-", data=text[start:start + 128].encode())
-        except Exception:
-            raise RuntimeError("text may be partially sent, Return withheld. Inspect the screen") from None
-        if submit:
-            try:
-                check_focus(continuing=True)
-            except Exception:
-                raise RuntimeError("text sent, Return withheld after a focus change or timeout. "
-                                   "Inspect the screen before continuing") from None
-            try:
-                self.chord(["Return"])
-            except Exception:
-                raise RuntimeError("text sent, Return unconfirmed. Inspect the screen before continuing") from None
+                except Exception:
+                    raise RuntimeError("text sent, Return withheld after a focus change or timeout. "
+                                       "Inspect the screen before continuing") from None
+                try:
+                    self.chord(["Return"])
+                except Exception:
+                    raise RuntimeError("text sent, Return unconfirmed. Inspect the screen before continuing") from None
 
     def send(self, method, *args):
         if self.pointer is None:
@@ -221,10 +256,10 @@ def paste_if_empty(data, paste):
         # A clipboard manager may have read the selection before the shortcut.
         delivered = False
         paste()
-        deadline = time.monotonic() + 1
+        deadline = min(_deadline.get(), time.monotonic() + 1)
         while not delivered:
             display.roundtrip()
-            if cancelled or time.monotonic() > deadline:
+            if cancelled or time.monotonic() >= deadline:
                 raise RuntimeError("paste unconfirmed, check the result before retrying")
             if not delivered:
                 time.sleep(.01)
@@ -275,7 +310,7 @@ class Hyprland(_Direct):
 
 
 def sway_query(name):
-    return json.loads(run("swaymsg", "-r", "-t", name))
+    return compositor_json("swaymsg", "-r", "-t", name)
 
 
 class Sway(_Direct):

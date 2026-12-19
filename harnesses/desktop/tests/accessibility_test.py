@@ -101,16 +101,18 @@ class AccessibilityTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.backend.activate(label["id"])
 
-    def test_view_reports_truncation(self):
+    def test_full_reply_preserves_actions_after_a_complete_scan(self):
         self.backend.activate(self.wait_for("button", "Expand"))
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             view = self.backend.look()
-            if view["truncated"]:
-                self.assertLessEqual(len(view["elements"]), 128)
+            if view.get("controls_clipped"):
+                self.assertFalse(view["truncated"])
+                self.assertEqual(len(view["elements"]), 128)
+                self.assertTrue(any(e["activate"] for e in view["elements"]))
                 return
             time.sleep(.05)
-        self.fail("oversized tree appeared complete")
+        self.fail("oversized tree did not report clipped controls")
 
 
 class BrowserTest(unittest.TestCase):
@@ -170,7 +172,8 @@ class BrowserTest(unittest.TestCase):
         control = self.reader.browser()["playback"]
         self.assertEqual(control["action"], "play")
         second = self.node("video", "", self.visible("button", "Play"))
-        self.tree = self.visible("frame", "", self.visible("document-web", "", panel, second))
+        links = [self.node("link", str(i)) for i in range(128)]
+        self.tree = self.visible("frame", "", self.visible("document-web", "", panel, *links, second))
         with self.assertRaisesRegex(ValueError, "player changed"):
             self.reader.activate(control["element"], playback=control)
         button.do_action.assert_not_called()
@@ -190,7 +193,8 @@ class BrowserTest(unittest.TestCase):
 
     def test_embedded_dialog_supersedes_the_page_but_look_can_act_on_the_dialog(self):
         send = self.visible("button", "Send")
-        doc = self.visible("document-web", "", send)
+        links = [self.node("link", str(i)) for i in range(128)]
+        doc = self.visible("document-web", "", send, *links)
         self.tree = self.visible("frame", "", doc)
         ident = self.reader.browser()["elements"][0]["id"]
         cancel = self.visible("button", "Cancel")
@@ -222,13 +226,49 @@ class BrowserTest(unittest.TestCase):
         link.do_action.assert_not_called()
         field.set_text_contents.assert_not_called()
 
+    def test_large_complete_page_only_authorizes_returned_ids(self):
+        first = self.node("link", "First")
+        last = self.node("link", "Last")
+        tab = self.node("page-tab", "Store")
+        doc = self.node("document-web", "", last)
+        self.tree = self.node("frame", "", tab, doc)
+        old_id = self.reader.browser()["elements"][0]["id"]
+        hidden = self.node("label")
+        hidden.get_state_set.return_value.get_states.return_value = []
+        links = [self.node("link", str(i)) for i in range(128)]
+        children = [hidden] * 520 + [first, *links, last]
+        doc.get_child_count.return_value = len(children)
+        doc.get_child_at_index.side_effect = children.__getitem__
+        with self.assertRaisesRegex(ValueError, "stale"):
+            self.reader.activate(old_id)
+        view = self.reader.browser()
+        self.assertTrue(view["controls_clipped"])
+        self.assertFalse(view["truncated"])
+        self.assertEqual(len(view["elements"]) + len(view["tabs"]), 128)
+        self.assertNotIn(old_id, [e["id"] for e in view["elements"]])
+        with self.assertRaisesRegex(ValueError, "unknown"):
+            self.reader.activate(old_id)
+        self.reader.activate(view["elements"][0]["id"])
+        first.do_action.assert_called_once_with(0)
+        last.do_action.assert_not_called()
+
+    def test_clipped_player_is_not_offered_for_playback(self):
+        video = self.node("video", "", self.visible("button", "Play"))
+        links = [self.node("link", str(i)) for i in range(128)]
+        self.tree = self.visible("frame", "", self.visible("document-web", "", *links, video))
+        view = self.reader.browser()
+        self.assertTrue(view["controls_clipped"])
+        self.assertNotIn("playback", view)
+
     def test_truncated_page_cannot_authorize_controls_before_an_unseen_modal(self):
         button = self.visible("button", "Buy now")
         field = self.node("entry", "", states=[self.state.EDITABLE])
         tab = self.node("page-tab", "Store")
         doc = self.node("document-web", "", button, field)
         self.tree = self.node("frame", "", tab, doc)
-        children = [button, field] + [self.node("link", str(i)) for i in range(129)]
+        hidden = self.node("label")
+        hidden.get_state_set.return_value.get_states.return_value = []
+        children = [button, field] + [hidden] * 2048
         children.append(self.node("dialog", "Confirm", states=[self.state.MODAL]))
 
         def show(count):

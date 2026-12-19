@@ -304,9 +304,15 @@ values. This does not enable a debugging port. Use an observed ID to
 `activate` an actionable tab or control, or `type` into an editable field.
 Document controls are tied to the observed page and its enclosing frames.
 After navigation, get fresh IDs. When a blocking dialog is detected, use
-`look` or a screenshot to inspect it before continuing. A truncated
-accessibility scan can miss a blocking dialog. Its controls and tabs are
-read-only. If a rescan is incomplete, activation and editing are refused.
+`look` or a screenshot to inspect it before continuing.
+
+`look` and `browser_state` return up to 128 controls and tabs combined.
+`controls_clipped: true` means additional controls were omitted. The scan
+continues past that limit to detect dialogs and ambiguous media players.
+Only returned IDs can be used. The scan visits up to 2,048 nodes at most
+24 levels deep with a 1.5-second budget. If it cannot finish, `truncated`
+is true and all controls and tabs are read-only. Activation and editing
+repeat the same scan and refuse an incomplete result.
 
 When images are allowed, `document_text` can include up to 4096 characters
 from showing static headings, paragraphs, list items and quotes within the

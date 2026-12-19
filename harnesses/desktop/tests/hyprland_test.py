@@ -1,6 +1,7 @@
 """Input safeguards without access to a display."""
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+import subprocess
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -8,6 +9,72 @@ from unittest.mock import Mock, call, patch
 spec = spec_from_file_location("wlroots", Path(__file__).parents[1] / "linux/wlroots.py")
 hypr = module_from_spec(spec)
 spec.loader.exec_module(hypr)
+
+
+class CompositorTest(unittest.TestCase):
+    def setUp(self):
+        self.clock = self.enterContext(patch.object(hypr.time, "monotonic", return_value=14.75))
+        self.proc = self.enterContext(patch.object(subprocess, "run"))
+        self.proc.return_value = subprocess.CompletedProcess([], 0, stdout=b"{}")
+        self.dev = hypr.Hyprland()
+        self.window = dict(id="0x123", app="foot", title="terminal")
+        self.dev.active = Mock(return_value=self.window)
+
+    def test_damaged_title_bytes_are_distinct_until_reply_encoding(self):
+        for query in (hypr.query, hypr.sway_query):
+            for byte in (b"\x80", b"\xff"):
+                self.proc.return_value.stdout = b'{"title":"doc' + byte + b'"}'
+                title = query("fixture")["title"]
+                self.assertEqual(title.encode("utf-8", "surrogateescape"), b"doc" + byte)
+            self.proc.return_value.stdout = b'{"title":"broken",}'
+            with self.assertRaisesRegex(RuntimeError, "invalid JSON"):
+                query("fixture")
+            self.proc.return_value.stdout = b'{"title":"ok"}'
+            self.assertEqual(query("fixture")["title"], "ok")
+
+    def test_focus_checks_share_the_deadline_and_reset_after_failure(self):
+        for dev, command in ((hypr.Hyprland(), "hyprctl"), (hypr.Sway(), "swaymsg")):
+            self.proc.reset_mock()
+            self.proc.side_effect = subprocess.TimeoutExpired(command, .25)
+            with self.assertRaisesRegex(RuntimeError, command + " timed out"):
+                dev.insert("text", foreground=self.window, deadline=15)
+            self.proc.assert_called_once()
+            self.assertEqual(self.proc.call_args.kwargs["timeout"], .25)
+            self.proc.side_effect = None
+            hypr.query("fixture")
+            self.assertEqual(self.proc.call_args.kwargs["timeout"], 8)
+
+    def test_expired_budget_cannot_start_a_process(self):
+        with self.dev.budget(14.75), self.assertRaisesRegex(ValueError, "time budget"):
+            self.dev.chord(["Return"])
+        self.proc.assert_not_called()
+
+    def test_hung_batch_withholds_return(self):
+        self.proc.side_effect = subprocess.TimeoutExpired("wtype", .25)
+        with self.assertRaisesRegex(RuntimeError, "partially sent, Return withheld"):
+            self.dev.insert("x" * 129, foreground=self.window, submit=True, deadline=15)
+        self.proc.assert_called_once()
+        self.assertEqual(self.proc.call_args.kwargs["timeout"], .25)
+
+    def test_hung_return_is_unconfirmed(self):
+        def send(args, **kwargs):
+            if "Return" in args:
+                raise subprocess.TimeoutExpired("wtype", kwargs["timeout"])
+            self.clock.return_value = 14.875
+            return subprocess.CompletedProcess(args, 0)
+
+        self.proc.side_effect = send
+        with self.assertRaisesRegex(RuntimeError, "Return unconfirmed"):
+            self.dev.insert("text", foreground=self.window, submit=True, deadline=15)
+        self.assertEqual([c.kwargs["timeout"] for c in self.proc.call_args_list], [.25, .125])
+
+    def test_hung_paste_is_not_replayed(self):
+        self.proc.side_effect = subprocess.TimeoutExpired("wtype", .25)
+        with patch.object(hypr, "paste_if_empty", side_effect=lambda data, paste: paste() or True):
+            with self.assertRaisesRegex(RuntimeError, "paste unconfirmed"):
+                self.dev.insert("x" * 128, foreground=self.window, role="entry", validate=Mock(), deadline=15)
+        self.proc.assert_called_once()
+        self.assertEqual(self.proc.call_args.kwargs["timeout"], .25)
 
 
 class InputTest(unittest.TestCase):

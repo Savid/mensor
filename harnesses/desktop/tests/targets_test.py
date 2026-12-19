@@ -15,9 +15,11 @@ TARGETS = runpy.run_path(str(LINUX / "targets.py"))
 # capture, while a corner stays unchanged. Session state never leaves this
 # helper process and none of these methods can reach a real display.
 DISPLAY = """
+import contextlib
 import io
 from PIL import Image
 class Hyprland:
+    budget = contextlib.nullcontext
     calls = 0
     def capture(self):
         im = Image.new("RGB", (320, 240))

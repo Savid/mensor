@@ -358,7 +358,7 @@ def send_chord(keys, foreground):
     return display().chord(keys)
 
 
-def raw(cmd, args):
+def raw(cmd, args, insert_deadline):
     global frame
     if frame is None or args.get("frame") != frame.token:
         raise TargetChanged("missing or stale frame, take a screenshot")
@@ -378,9 +378,6 @@ def raw(cmd, args):
     elif cmd == "key":
         keys = chord(args["key"])
     elif cmd == "insert":
-        # Include preflight in the budget. Leave room for an in-flight call,
-        # a final observation and the reply before the bridge's 25 s timeout.
-        insert_deadline = time.monotonic() + 15
         if not local_capture:
             raise ValueError("insert unavailable on portal Wayland")
         if private and not field:
@@ -789,14 +786,20 @@ def handle(cmd, args):
     elif cmd == "launch":
         launch(args["app"])
     elif cmd in RAW_ACTIONS and images:
-        try:
-            point = raw(cmd, args)
-        except TargetChanged as change:
-            if not auto or not local_capture:
-                raise
-            return screen_result("changed", "No input sent. " + str(change).split(",")[0]
-                                 + ". Check the latest frame.", input_sent=False)
-        return after_action(cmd, point=point)
+        # Include preflight and its nested compositor queries in the insert
+        # budget. Leave room for a final observation before the 25 s bridge.
+        deadline = time.monotonic() + 15
+        budget = display().budget if direct and cmd == "insert" else contextlib.nullcontext
+        with budget(deadline + 5):
+            try:
+                with budget(deadline):
+                    point = raw(cmd, args, deadline)
+            except TargetChanged as change:
+                if not auto or not local_capture:
+                    raise
+                return screen_result("changed", "No input sent. " + str(change).split(",")[0]
+                                     + ". Check the latest frame.", input_sent=False)
+            return after_action(cmd, point=point)
     else:
         raise ValueError("action outside startup policy")
     return after_action(cmd, before=before)

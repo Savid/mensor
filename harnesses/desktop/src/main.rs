@@ -68,7 +68,9 @@ impl Answer {
                 );
             }
             if self.facts["truncated"] == true {
-                lines.push("[truncated]".into());
+                lines.push("[incomplete scan, controls read-only]".into());
+            } else if self.facts.get("controls_clipped") == Some(&Value::Bool(true)) {
+                lines.push("[more controls omitted]".into());
             }
             lines.join("\n")
         } else if self.facts.is_empty() {
