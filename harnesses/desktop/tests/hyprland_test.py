@@ -1,0 +1,141 @@
+"""Input safeguards without access to a display."""
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
+import unittest
+from unittest.mock import Mock, call, patch
+
+
+spec = spec_from_file_location("wlroots", Path(__file__).parents[1] / "linux/wlroots.py")
+hypr = module_from_spec(spec)
+spec.loader.exec_module(hypr)
+
+
+class InputTest(unittest.TestCase):
+    def setUp(self):
+        self.dev = hypr.Hyprland()
+        self.window = dict(id="0x123", app="foot", title="terminal")
+        self.dev.active = Mock(return_value=self.window)
+        # Never fall through to real desktop commands.
+        self.run = self.enterContext(patch.object(hypr, "run"))
+        self.paste = self.enterContext(patch.object(hypr, "paste_if_empty"))
+
+    def test_submit_types_literal_text_before_return(self):
+        self.dev.insert("--hello", foreground=self.window, submit=True)
+        self.assertEqual(self.run.call_args_list[0], call("wtype", "-", data=b"--hello"))
+        self.assertIn("Return", self.run.call_args_list[1].args)
+
+    def test_focus_change_cancels_return_after_typing(self):
+        self.dev.active.side_effect = [self.window, dict(self.window, id="0x456")]
+        with self.assertRaisesRegex(RuntimeError, "text sent, Return withheld"):
+            self.dev.insert("text", foreground=self.window, submit=True)
+        self.run.assert_called_once_with("wtype", "-", data=b"text")
+
+    def test_field_change_after_paste_reports_partial_delivery(self):
+        self.paste.side_effect = lambda data, paste: paste() or True
+        validate = Mock(side_effect=[None, ValueError("changed field")])
+        with self.assertRaisesRegex(RuntimeError, "text sent, Return withheld"):
+            self.dev.insert("x" * 64, foreground=self.window, submit=True, validate=validate)
+        self.run.assert_called_once()
+        self.assertNotIn("Return", self.run.call_args.args)
+
+    def test_terminal_rejects_embedded_return_and_escape_before_input(self):
+        for c in ("\n", "\r", "\x1b", "\t"):
+            with self.assertRaises(ValueError):
+                self.dev.insert("a" + c + "b", foreground=self.window)
+        self.run.assert_not_called()
+        self.paste.assert_not_called()
+
+    def test_terminal_and_editor_use_their_own_paste_shortcuts(self):
+        def offer(data, paste):
+            paste()
+            return True
+
+        self.paste.side_effect = offer
+        self.dev.chord = Mock()
+        self.dev.insert("x" * 757, foreground=self.window)
+        self.window["app"] = "editor"
+        self.dev.insert("α\nβ", foreground=self.window)
+        self.assertEqual(self.dev.chord.call_args_list, [
+            call(["Control_L", "Shift_L", "v"]), call(["Control_L", "v"])])
+
+    def test_nonempty_clipboard_uses_direct_typing(self):
+        self.paste.return_value = False
+        self.dev.insert("a" * 64, foreground=self.window)
+        self.run.assert_called_once_with("wtype", "-", data=b"a" * 64)
+
+    def test_unconfirmed_paste_never_retries_or_submits(self):
+        self.paste.side_effect = RuntimeError("unconfirmed")
+        with self.assertRaises(RuntimeError):
+            self.dev.insert("x" * 757, foreground=self.window, submit=True)
+        self.run.assert_not_called()
+
+    def test_close_only_dispatches_to_an_observed_native_client(self):
+        row = dict(address="0x123", pid=7, mapped=True, hidden=False, xwayland=False,
+                   workspace={"name": "1"}, at=[0, 0], size=[500, 500], fullscreen=0, floating=False)
+        with patch.object(hypr, "query", return_value=[row]):
+            self.dev.windows()
+            row["pid"] = 8
+            with self.assertRaises(ValueError):
+                self.dev.request_close("0x123")
+            self.dev.windows()
+            self.dev.request_close("0x123")
+            self.run.assert_called_once_with("hyprctl", "dispatch", 'hl.dsp.window.close({ window = "address:0x123" })')
+            row["hidden"] = True
+            self.assertTrue(self.dev.is_open("0x123"))
+            self.assertEqual(self.dev.windows(), [])
+
+    def test_close_releases_connection_once(self):
+        self.dev.connection = connection = Mock()
+        self.dev.pointer = Mock()
+        self.dev.close()
+        self.dev.close()
+        connection.disconnect.assert_called_once()
+        self.assertIsNone(self.dev.pointer)
+
+
+class SwayTest(unittest.TestCase):
+    def test_floating_xwayland_client_and_workspace(self):
+        leaf = dict(id=42, type="floating_con", pid=7, name="Notes", focused=True,
+                    window_properties={"class": "Editor"}, rect=dict(x=1, y=2, width=500, height=300))
+        tree = dict(type="workspace", name="3", floating_nodes=[leaf])
+        with patch.object(hypr, "sway_query", return_value=tree):
+            dev = hypr.Sway()
+            self.assertEqual(dev.active(), dict(id="42", pid=7, title="Notes", app="Editor"))
+            row, = dev.windows()
+            self.assertEqual(row["workspace"], "3")
+            self.assertTrue(row["floating"])
+            self.assertFalse(row["closeable"])
+
+    def test_close_is_limited_to_a_visible_native_leaf(self):
+        leaf = dict(id=42, type="con", pid=7, shell="xdg_shell", app_id="Editor", visible=True,
+                    focused=True, rect=dict(x=1, y=2, width=500, height=300))
+        dev = hypr.Sway()
+        with patch.object(hypr, "run") as run, patch.object(hypr, "sway_query", return_value=leaf):
+            dev.windows()
+            with self.assertRaises(ValueError):
+                dev.request_close("42] kill")
+            leaf["shell"] = "xwayland"
+            with self.assertRaises(ValueError):
+                dev.request_close("42")
+            leaf["shell"] = "xdg_shell"
+            dev.windows()
+            dev.request_close("42")
+            run.assert_called_once_with("swaymsg", "-q", "[con_id=42] kill")
+            leaf["visible"] = False
+            self.assertTrue(dev.is_open("42"))
+            self.assertFalse(dev.windows()[0]["closeable"])
+
+    def test_focus_only_accepts_numeric_ids_and_checks_result(self):
+        dev = hypr.Sway()
+        with patch.object(hypr, "run") as run:
+            with self.assertRaises(ValueError):
+                dev.focus("42] focus")
+            run.assert_not_called()
+            dev.active = Mock(return_value={"id": "12"})
+            with self.assertRaisesRegex(RuntimeError, "not confirmed"):
+                dev.focus("42")
+            run.assert_called_once_with("swaymsg", "-q", "[con_id=42] focus")
+
+
+if __name__ == "__main__":
+    unittest.main()

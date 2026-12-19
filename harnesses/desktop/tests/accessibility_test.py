@@ -1,0 +1,405 @@
+"""Run inside the Docker fixture, with a private bus and an empty Mutter desktop."""
+
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+
+def fixture():
+    import gi
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gtk, GLib
+
+    Gtk.init()
+    window = Gtk.Window(title="Accessibility fixture")
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    entry = Gtk.Entry()
+    state = Gtk.Label(label="Ready")
+    entry.connect("changed", lambda field: state.set_label(
+        "Updated" if field.get_text() == "試験" else "Changed"))
+    button = Gtk.Button(label="First")
+    button.connect("clicked", lambda b: b.set_label("Second"))
+    disabled = Gtk.Button(label="Disabled", sensitive=False)
+    expand = Gtk.Button(label="Expand")
+
+    def add_rows(_):
+        for index in range(180):
+            box.append(Gtk.Label(label=str(index)))
+
+    expand.connect("clicked", add_rows)
+    for widget in (entry, button, state, disabled, expand, Gtk.PasswordEntry(text="secret-one"),
+                   Gtk.Entry(text="secret-two", visibility=False)):
+        box.append(widget)
+    window.set_child(box)
+    window.present()
+    button.grab_focus()
+    GLib.MainLoop().run()
+
+
+class AccessibilityTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        app = subprocess.Popen([sys.executable, __file__, "fixture"])
+        cls.addClassCleanup(app.wait, timeout=3)
+        cls.addClassCleanup(app.terminate)
+        path = Path(__file__).resolve().parents[1] / "linux/accessibility.py"
+        cls.backend = runpy.run_path(str(path))["Accessibility"](headless=True)
+        cls.wait_for("button", "First")
+
+    @classmethod
+    def wait_for(cls, role, name):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                for e in cls.backend.look()["elements"]:
+                    if e["role"] == role and e["name"] == name:
+                        return e["id"]
+            except RuntimeError:
+                pass
+            time.sleep(.05)
+        raise AssertionError(f"Missing {role} {name!r}")
+
+    def test_activation_rejects_a_renamed_object_without_another_look(self):
+        button = self.wait_for("button", "First")
+        self.backend.activate(button)
+        # Observe the change through a different client. The original client
+        # must reject a stale reference even if no one asks it to refresh.
+        client = type(self.backend)(headless=True)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if any(e["name"] == "Second" for e in client.look()["elements"]):
+                break
+            time.sleep(.05)
+        else:
+            self.fail("activation was not delivered")
+        with self.assertRaises(ValueError):
+            self.backend.activate(button)
+
+    def test_disabled_control_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.backend.activate(self.wait_for("button", "Disabled"))
+
+    def test_edit_targets_the_field_without_focus(self):
+        self.backend.set_text(self.wait_for("text", ""), "試験")
+        self.wait_for("label", "Updated")
+
+    def test_password_and_hidden_entry_values_are_never_returned(self):
+        view = self.backend.look(terminal_text=True)
+        self.assertNotIn("secret-", json.dumps(view))
+        password = next(e for e in view["elements"] if e["role"] == "password-text")
+        with self.assertRaises(ValueError):
+            self.backend.set_text(password["id"], "no")
+
+    def test_label_actions_are_not_implicit_clicks(self):
+        label = next(e for e in self.backend.look()["elements"] if e["role"] == "label")
+        with self.assertRaises(ValueError):
+            self.backend.activate(label["id"])
+
+    def test_view_reports_truncation(self):
+        self.backend.activate(self.wait_for("button", "Expand"))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            view = self.backend.look()
+            if view["truncated"]:
+                self.assertLessEqual(len(view["elements"]), 128)
+                return
+            time.sleep(.05)
+        self.fail("oversized tree appeared complete")
+
+
+class BrowserTest(unittest.TestCase):
+    def setUp(self):
+        path = Path(__file__).resolve().parents[1] / "linux/accessibility.py"
+        module = runpy.run_path(str(path))
+        self.state = module["_STATE"]
+        self.atspi = module["Atspi"]
+        self.reader = module["Accessibility"]()
+        self.window = dict(app="Google Chrome", window="win", title="Documentation", _identity="stable")
+        self.reader._current = lambda: (self.window.copy(), self.tree)
+
+    def node(self, role, name="", *children, states=()):
+        node = Mock()
+        node.path = str(id(node))
+        node.app.bus_name = ":1.10"
+        node.get_name.return_value = name
+        node.get_role.return_value.value_nick = role
+        node.get_state_set.return_value.get_states.return_value = [
+            self.state.SHOWING, self.state.SENSITIVE, *states]
+        node.is_document.return_value = False
+        node.is_editable_text.return_value = True
+        node.is_action.return_value = role in ("page-tab", "link")
+        node.get_n_actions.return_value = 1
+        node.get_action_name.return_value = "click"
+        node.get_child_count.return_value = len(children)
+        node.get_child_at_index.side_effect = children.__getitem__
+        return node
+
+    def visible(self, role, name="", *children):
+        node = self.node(role, name, *children)
+        node.get_extents.return_value = Mock(x=0, y=0, width=400, height=200)
+        node.is_action.return_value = role == "button"
+        return node
+
+    def test_browser_text_is_bounded_and_skips_fields_and_clipped_prose(self):
+        para = self.visible("paragraph")
+        para.get_character_count.return_value = 5000
+        clipped = self.visible("paragraph")
+        clipped.get_extents.return_value.y = 1
+        editor = self.node("section", "", self.visible("paragraph"), states=[self.state.EDITABLE])
+        doc = self.visible("document-web", "", clipped, editor, self.visible("password-text"),
+                           self.visible("entry", "", self.visible("paragraph")), para)
+        self.tree = self.visible("frame", "", doc)
+        with patch.object(self.atspi.Text, "get_text", return_value="a" * 5000) as read:
+            self.assertNotIn("document_text", self.reader.browser())
+            read.assert_not_called()
+            self.assertEqual(self.reader.browser(read_text=True)["document_text"], "a" * 4096)
+            read.assert_called_once_with(para, 0, 4096)
+
+    def test_playback_rechecks_player_and_rejects_ambiguity(self):
+        button = self.visible("button", "Play")
+        other = self.visible("button", "play")
+        panel = self.visible("panel", "", button, other, self.visible("slider", "Position"))
+        banner = self.node("alert")
+        self.tree = self.visible("frame", "", banner, self.visible("document-web", "", panel))
+        control = self.reader.browser()["playback"]
+        self.assertEqual(control["action"], "play")
+        second = self.node("video", "", self.visible("button", "Play"))
+        self.tree = self.visible("frame", "", self.visible("document-web", "", panel, second))
+        with self.assertRaisesRegex(ValueError, "player changed"):
+            self.reader.activate(control["element"], playback=control)
+        button.do_action.assert_not_called()
+        self.assertNotIn("playback", self.reader.browser())
+
+    def test_playback_rejects_navigation_with_the_same_title_and_controls(self):
+        play = self.visible("button", "Play")
+        doc = self.visible("document-web", "", self.node("video", "", play))
+        doc.is_document.return_value = True
+        doc.get_document_attribute_value.return_value = "https://example.org/first"
+        self.tree = self.visible("frame", "", doc)
+        control = self.reader.browser()["playback"]
+        doc.get_document_attribute_value.return_value = "https://example.org/second"
+        with self.assertRaisesRegex(ValueError, "player changed"):
+            self.reader.activate(control["element"], playback=control)
+        play.do_action.assert_not_called()
+
+    def test_playback_requires_player_context_and_no_modal(self):
+        play = self.visible("button", "Play")
+        video = self.node("video", "", play)
+        self.tree = self.visible("frame", "", self.visible("document-web", "", video))
+        self.assertEqual(self.reader.browser()["playback"]["action"], "play")
+        for nodes in [(play,), (video, self.node("dialog")),
+                      (video, self.node("alert", states=[self.state.MODAL])),
+                      (play, self.node("slider"), self.node("slider"))]:
+            self.tree = self.visible("frame", "", self.visible("document-web", "", *nodes))
+            self.assertNotIn("playback", self.reader.browser())
+
+    def test_playback_needs_a_visible_seek_control_in_the_same_panel(self):
+        play = self.visible("button", "Play")
+        seek = self.visible("slider", "Position")
+        offscreen = self.visible("slider", "Position")
+        offscreen.get_extents.return_value.y = 300
+        for nodes in [(play, seek), (self.visible("panel", "", play, offscreen),),
+                      (self.visible("panel", "", play, self.visible("slider", "Font size")),)]:
+            self.tree = self.visible("frame", "", self.visible("document-web", "", *nodes))
+            self.assertNotIn("playback", self.reader.browser())
+
+    def test_nested_document_and_window_clip_playback_and_text(self):
+        para = self.visible("paragraph")
+        para.get_character_count.return_value = 10
+        video = self.node("video", "", self.visible("button", "Play"))
+        inner = self.visible("document-frame", "", para, video)
+        outer = self.visible("document-web", "", inner)
+        self.tree = self.visible("frame", "", outer)
+        for node in (inner, self.tree):
+            for height in (0, 35):
+                node.get_extents.return_value.height = height
+                with patch.object(self.atspi.Text, "get_text") as read:
+                    view = self.reader.browser(read_text=True)
+                    read.assert_not_called()
+                    self.assertNotIn("playback", view)
+                    self.assertNotIn("document_text", view)
+            node.get_extents.return_value.height = 200
+        self.assertIn("playback", self.reader.browser())
+
+    def foreground(self, *rows):
+        del self.reader._current
+        self.owner = dict(id="0x42", pid=42, title="Docs")
+        self.reader.foreground = lambda: self.owner
+        windows = []
+        for pid, title, active in rows:
+            node = self.node("frame", title, self.node("link", "Read"))
+            node.get_process_id.return_value = pid
+            windows.append((dict(id=node.path, app="Chrome", title=title, active=active), node))
+        self.reader._windows = lambda: windows
+        return windows
+
+    def test_focused_terminal_has_keyboard_identity_without_editable_text(self):
+        terminal = self.node("terminal", "Terminal", states=[self.state.FOCUSED])
+        self.tree = self.node("frame", "", terminal)
+        self.tree.get_process_id.return_value = 42
+        self.assertIsNone(self.reader.focused_input(41))
+        role, identity = self.reader.focused_input(42)
+        self.assertEqual(role, "terminal")
+        self.assertTrue(identity)
+        field = self.reader.look()["elements"][0]
+        self.assertFalse(field["editable"])
+        with self.assertRaisesRegex(ValueError, "insert"):
+            self.reader.set_text(field["id"], "echo ok")
+        terminal.set_text_contents.assert_not_called()
+
+    def test_mutter_line_requires_the_active_observed_window_and_nonpassword_focus(self):
+        terminal = self.node("terminal", states=[self.state.FOCUSED])
+        self.tree = self.node("frame", "", terminal, states=[self.state.ACTIVE])
+        self.assertEqual(self.reader.focused_input(window="win")[0], "terminal")
+        self.assertIsNone(self.reader.focused_input(window="other"))
+        self.tree = self.node("frame", "", terminal)
+        self.assertIsNone(self.reader.focused_input(window="win"))
+        password = self.node("password-text", states=[self.state.FOCUSED, self.state.EDITABLE])
+        self.tree = self.node("frame", "", password, states=[self.state.ACTIVE])
+        self.assertIsNone(self.reader.focused_input(window="win"))
+
+    def terminal(self, offsets):
+        terminal = self.node("terminal", "Terminal", states=[self.state.FOCUSED, self.state.VISIBLE])
+        terminal.get_extents.return_value = Mock(x=5, y=10, width=800, height=400)
+        terminal.get_offset_at_point.side_effect = offsets
+        return terminal
+
+    def test_terminal_text_is_opt_in_and_starts_at_the_visible_offset(self):
+        term = self.terminal([5000, 5012] * 2)
+        self.tree = self.node("frame", "", term)
+        with patch.object(self.atspi.Text, "get_text", return_value="one\ntwo\n🦄\n\n") as read:
+            self.assertNotIn("terminal_text", self.reader.look())
+            read.assert_not_called()
+            self.assertEqual(self.reader.look(terminal_text=True)["terminal_text"], "one\ntwo\n🦄")
+            read.assert_called_once_with(term, 5000, 5013)
+
+    def test_terminal_text_has_character_and_line_bounds(self):
+        term = self.terminal([0, 9999] * 2)
+        self.tree = self.node("frame", "", term)
+        lines = [str(i) for i in range(80)]
+        with patch.object(self.atspi.Text, "get_text", return_value="\n".join(lines)) as read:
+            text = self.reader.look(terminal_text=True)["terminal_text"]
+            self.assertEqual(text.splitlines(), lines[-24:])
+            read.assert_called_once_with(term, 5904, 10000)
+
+    def test_terminal_text_skips_missing_bounds_unfocused_terminals_and_other_fields(self):
+        unfocused = self.node("terminal", "Background", states=[self.state.VISIBLE])
+        entry = self.node("text", "", states=[self.state.FOCUSED, self.state.VISIBLE])
+        self.tree = self.node("frame", "", unfocused, entry, self.terminal([-1, -1]))
+        with patch.object(self.atspi.Text, "get_text") as read:
+            self.assertNotIn("terminal_text", self.reader.look(terminal_text=True))
+            read.assert_not_called()
+
+    def test_terminal_scrolled_during_read_is_omitted(self):
+        self.tree = self.node("frame", "", self.terminal([0, 20, 10, 30]))
+        with patch.object(self.atspi.Text, "get_text", return_value="old text"):
+            self.assertNotIn("terminal_text", self.reader.look(terminal_text=True))
+
+    def test_window_and_embedded_dialogs_are_reported_without_reading_the_terminal(self):
+        for root in (self.node("dialog", "Confirm"),
+                     self.node("frame", "", self.terminal([]), self.node("alert", "Save Changes?"))):
+            self.tree = root
+            self.assertIs(self.reader.look(terminal_text=True)["dialog"], True)
+
+    def test_gnome_stage_retains_focus_while_browser_is_active(self):
+        shell = self.node("window", "Main stage", states=[self.state.FOCUSED])
+        browser = self.node("frame", "Docs", states=[self.state.ACTIVE])
+        desktop = self.node("desktop", "", self.node("application", "gnome-shell", shell),
+                            self.node("application", "Firefox", browser))
+        with patch.dict(os.environ, XDG_CURRENT_DESKTOP="GNOME"), \
+                patch.object(self.atspi, "get_desktop", return_value=desktop):
+            reader = type(self.reader)()
+            self.assertEqual(reader.active()["app"], "Firefox")
+            shell.get_state_set.return_value.get_states.return_value.append(self.state.ACTIVE)
+            with self.assertRaises(reader.Transition):
+                reader.active()
+
+    def test_compositor_resolves_two_active_providers(self):
+        rows = self.foreground((13, "Docs", True), (42, "Docs", True))
+        self.assertIs(self.reader._current()[1], rows[1][1])
+        self.owner["pid"] = None
+        with self.assertRaises(self.reader.Transition):
+            self.reader.active()
+
+    def test_same_process_requires_unique_title_and_active_state(self):
+        rows = self.foreground((42, "Other", True), (42, "Docs", False))
+        with self.assertRaises(self.reader.Transition):
+            self.reader.active()
+        rows[1][0]["active"] = True
+        self.assertIs(self.reader._current()[1], rows[1][1])
+        rows[0][0]["title"] = "Docs"
+        with self.assertRaises(self.reader.Transition):
+            self.reader.active()
+
+    def test_changed_address_invalidates_an_observed_action(self):
+        self.foreground((42, "Docs", True))
+        ident = self.reader.look()["elements"][0]["id"]
+        self.owner["id"] = "0x43"
+        with self.assertRaisesRegex(ValueError, "stale"):
+            self.reader.activate(ident)
+
+    def test_title_change_preserves_wait_identity_only(self):
+        rows = self.foreground((42, "Docs", True))
+        ident = self.reader.look()["elements"][0]["id"]
+        initial = self.reader.observed_window
+        rows[0][0].update(title="Ready", id="renamed")
+        self.assertNotEqual(ident, self.reader.look()["elements"][0]["id"])
+        self.assertEqual(initial, self.reader.observed_window)
+
+    def test_browser_scopes_controls_to_the_document_and_rechecks_actions(self):
+        tab = self.node("page-tab", "Docs", states=[self.state.SELECTED])
+        field = self.node("entry", "secret", states=[self.state.EDITABLE])
+        password = self.node("password-text", "secret")
+        link = self.node("link", "Guide")
+        doc = self.node("document-web", "", link, field, password)
+        doc.is_document.return_value = True
+        doc.get_document_attribute_value.return_value = "https://user:secret@site.test:8080/guide"
+        self.tree = self.node("frame", "", self.node("button", "Toolbar"), tab, doc)
+        view = self.reader.browser()
+        self.assertEqual(view["url"], "https://site.test:8080/guide")
+        self.assertTrue(view["tabs"][0]["selected"])
+        self.assertEqual([e["role"] for e in view["elements"]], ["link", "entry"])
+        field.get_name.assert_not_called()
+        password.get_name.assert_not_called()
+        self.reader.activate(view["tabs"][0]["id"])
+        tab.do_action.assert_called_once_with(0)
+        link.get_name.return_value = "Other page"
+        with self.assertRaises(ValueError):
+            self.reader.activate(view["elements"][0]["id"])
+
+    def test_chromium_document_uri_and_default_tab_action(self):
+        tab = self.node("page-tab", "Example")
+        tab.get_action_name.return_value = "doDefault"
+        doc = self.node("document-web")
+        doc.is_document.return_value = True
+        doc.get_document_attribute_value.return_value = ""
+        doc.get_document_attributes.return_value = {"URI": "https://example.com/"}
+        self.tree = self.node("frame", "", tab, doc)
+        view = self.reader.browser()
+        self.assertEqual(view["url"], "https://example.com/")
+        self.reader.activate(view["tabs"][0]["id"])
+        tab.do_action.assert_called_once_with(0)
+
+    def test_browser_requires_a_supported_application_and_unambiguous_page(self):
+        self.tree = self.node("frame", "", self.node("document-frame"), self.node("document-web"))
+        self.window["app"] = "Firefox"
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            self.reader.browser()
+        self.window["app"] = "File manager"
+        with self.assertRaisesRegex(ValueError, "supported browser"):
+            self.reader.browser()
+
+
+if __name__ == "__main__":
+    if not Path("/.dockerenv").exists() or os.environ.get("GDK_BACKEND") != "wayland":
+        sys.exit("Run inside the isolated Wayland container")
+    if sys.argv[1:] == ["fixture"]:
+        fixture()
+    else:
+        unittest.main()

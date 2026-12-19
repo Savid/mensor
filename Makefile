@@ -123,6 +123,10 @@ test-mind: ## mind-harness against a real mensor serve, built from crates/mensor
 	export MENSOR_BIN="$${MENSOR_BIN:-$$(cargo metadata --format-version 1 --no-deps --locked | jq -r .target_directory)/debug/mensor}"; \
 	cargo test --locked -p mind-harness --test serve -- --ignored
 
+.PHONY: test-desktop
+test-desktop: ## Exercise desktop-harness on disposable Wayland and X11 desktops in Docker
+	harnesses/desktop/docker/run.sh test
+
 .PHONY: test-tty
 test-tty: ## The hand against the real tty-harness, built from harnesses/tty unless TTY_HARNESS_BIN names one
 	[ -n "$$TTY_HARNESS_BIN" ] || cargo build --locked -p tty-harness
