@@ -121,6 +121,7 @@ pub struct Page {
     width: f64,
     height: f64,
     items: Vec<Item>,
+    truncated: bool,
 }
 
 /// One open `DevTools` connection to a tab.
@@ -444,6 +445,8 @@ fn parse(value: &Value) -> Result<Page, String> {
         width,
         height,
         items,
+        truncated: value["truncated"] == true
+            || value["i"].as_array().is_none_or(|i| i.len() > ITEMS_MAX),
     })
 }
 
@@ -571,17 +574,20 @@ fn place(page: &Page, web: Rect) -> Result<Vec<Node>, String> {
     Ok(nodes.collect())
 }
 
-/// The elements of the page in front, to list after `nodes`: none when it is not Chrome's, or the page cannot be
-/// read.
-pub fn elements(pages: &mut Pages, nodes: &[Node], window: &Window) -> Result<Vec<Node>, String> {
+/// The page's visible elements and whether the script had to omit any content.
+pub fn elements(
+    pages: &mut Pages,
+    nodes: &[Node],
+    window: &Window,
+) -> Result<(Vec<Node>, bool), String> {
     if !readable(window) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let Some(area) = page_area(nodes) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     };
     let page = pages.read(address(nodes), Instant::now() + BUDGET)?;
-    place(&page, area)
+    Ok((place(&page, area)?, page.truncated))
 }
 
 /// A Chrome that answers on a socket in memory, for tests: its tabs, the page its script reads, and every message

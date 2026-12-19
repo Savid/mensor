@@ -269,6 +269,7 @@ fn ids_from_a_look_are_tapped_in_the_next_request() {
         &tree::parse(SETTINGS_XML).unwrap(),
         &window::parse(&settings().window).unwrap(),
         false,
+        None,
     );
     let (x, y) = table.centres[2];
     assert_eq!(
@@ -420,6 +421,10 @@ fn windows_that_cannot_be_trusted_are_refused() {
     );
     device(&mut phone).screens.push(("forged", forged));
     device(&mut phone).now = "forged";
+    // Without a deny list, stable unreadable metadata need not block a named tap.
+    call(&mut phone, "look", &[]);
+    let open = call(&mut phone, "tap", &["--settle_ms", "0", "e1"]);
+    assert_eq!(open.reason(), Reason::Done, "{}", open.stopped.detail);
     let look = call(&mut phone, "look", &["--deny", CHAT]);
     assert_eq!(look.reason(), Reason::Refused);
     assert!(
@@ -487,6 +492,7 @@ fn a_tap_by_text_takes_the_one_element_showing_it_or_refuses() {
             &tree::parse(SETTINGS_XML).unwrap(),
             &window::parse(&settings().window).unwrap(),
             false,
+            None,
         );
         table.centres[i]
     };
@@ -520,7 +526,12 @@ fn a_tap_by_text_takes_the_one_element_showing_it_or_refuses() {
         node.bounds = Rect::of(1, 1, 50, 50);
     }
     nodes[1].flags.clickable = true;
-    let table = Table::read(&nodes, &window::parse(&settings().window).unwrap(), true);
+    let table = Table::read(
+        &nodes,
+        &window::parse(&settings().window).unwrap(),
+        true,
+        None,
+    );
     assert_eq!(table.find("wi-fi"), Ok(1));
 }
 
@@ -1845,7 +1856,7 @@ fn typing_stops_when_a_tap_navigates_within_the_same_package() {
     let mut phone = phone();
     guarded(&mut phone, "look", &[]);
     let reply = guarded(&mut phone, "type", &["--element", "e3", "--submit", "Text"]);
-    assert_eq!(reply.reason(), Reason::Guard);
+    assert_eq!(reply.reason(), Reason::Changed);
     assert_eq!(device(&mut phone).acts().len(), 1);
 }
 
@@ -1916,4 +1927,104 @@ fn a_denied_overlay_blocks_a_cached_control_without_returning_its_contents() {
     assert_eq!(reply.reason(), Reason::Refused);
     assert!(!reply.view.contains("Private"));
     assert!(device(&mut phone).acts().is_empty());
+}
+
+#[test]
+fn unrelated_insertions_cannot_redirect_a_cached_tap() {
+    let nested = |prefix: &str| {
+        format!(
+            r#"<hierarchy>{prefix}<node class="Layout" bounds="[0,0][100,100]"><node text="Choose" clickable="true" bounds="[10,10][50,50]"/></node></hierarchy>"#
+        )
+    };
+    let extra = r#"<node text="Clock" bounds="[10,100][100,150]"/>"#;
+    for args in [&["e1"][..], &["--text", "Choose"]] {
+        let mut phone = phone();
+        device(&mut phone).screens[0].1.xml = Ok(nested(""));
+        guarded(&mut phone, "look", &[]);
+        device(&mut phone).screens[0].1.xml = Ok(nested(extra));
+        let reply = guarded(&mut phone, "tap", args);
+        assert_eq!(reply.reason(), Reason::Done, "{}", reply.stopped.detail);
+        assert!(
+            device(&mut phone)
+                .ran
+                .contains(&"cmd input tap 30 30".into())
+        );
+    }
+}
+
+#[test]
+fn a_duplicate_rechecked_control_withholds_a_tap_by_id() {
+    let mut phone = phone();
+    let choose = (SETTINGS, "choose", "Choose", (10, 10, 50, 50));
+    device(&mut phone).screens[0].1.xml = Ok(xml(&[choose]));
+    guarded(&mut phone, "look", &[]);
+    device(&mut phone).screens[0].1.xml = Ok(xml(&[choose, choose]));
+    let reply = guarded(&mut phone, "tap", &["e1"]);
+    assert_eq!(reply.reason(), Reason::Changed);
+    assert!(device(&mut phone).acts().is_empty());
+}
+
+#[test]
+fn a_field_change_in_the_same_window_withholds_enter() {
+    let mut phone = phone();
+    let mut changed = settings();
+    let field = |name: &str| {
+        format!(
+            r#"<hierarchy><node focused="true" package="{SETTINGS}" resource-id="{name}" class="EditText" bounds="[0,0][100,100]"/></hierarchy>"#
+        )
+    };
+    device(&mut phone).screens[0].1.xml = Ok(field("first"));
+    changed.xml = Ok(field("second"));
+    device(&mut phone).screens.push(("changed", changed));
+    device(&mut phone).moves = vec![("cmd input text", "settings", "changed")];
+    let reply = guarded(&mut phone, "type", &["--submit", "Text"]);
+    assert_eq!(reply.reason(), Reason::Changed, "{}", reply.stopped.detail);
+    assert_eq!(device(&mut phone).acts().len(), 1);
+}
+
+#[test]
+fn gone_distinguishes_ui_only_chrome_from_a_failed_page_read() {
+    let mut phone = chrome_with_a_page();
+    let args = ["--gone", "Missing", "--timeout_ms", "20"];
+    phone.device.pages = None;
+    assert_eq!(call(&mut phone, "wait", &args).reason(), Reason::Done);
+    phone.device.pages = Some(page::Pages::new(Box::new(page::fake::Chrome::default())));
+    let reply = call(&mut phone, "wait", &args);
+    assert_eq!(reply.reason(), Reason::Bound);
+    assert_eq!(reply.facts["incomplete"], "Chrome page unavailable");
+}
+
+#[test]
+fn a_truncated_reader_dump_cannot_confirm_absence() {
+    let mut phone = phone();
+    device(&mut phone).screens[0].1.xml =
+        Ok(xml(&[]).replace("</hierarchy>", "<truncated/></hierarchy>"));
+    let reply = guarded(
+        &mut phone,
+        "wait",
+        &["--gone", "Missing", "--timeout_ms", "20"],
+    );
+    assert_eq!(reply.reason(), Reason::Bound);
+    assert_eq!(reply.facts["incomplete"], "accessibility tree truncated");
+}
+
+#[test]
+fn labels_beyond_the_borrowing_limit_are_still_searchable() {
+    let mut phone = phone();
+    device(&mut phone).screens[0].1.xml = Ok(
+        r#"<hierarchy><node clickable="true" bounds="[0,0][500,500]">
+        <node text="One" bounds="[0,0][100,100]"/>
+        <node text="Two" bounds="[0,100][100,200]"/>
+        <node text="Three" bounds="[0,200][100,300]"/>
+        <node text="Four" bounds="[0,300][100,400]"/>
+        </node></hierarchy>"#
+            .into(),
+    );
+    let reply = guarded(
+        &mut phone,
+        "wait",
+        &["--gone", "Four", "--timeout_ms", "20"],
+    );
+    assert_eq!(reply.reason(), Reason::Bound);
+    assert!(reply.stopped.detail.contains("still on the screen"));
 }

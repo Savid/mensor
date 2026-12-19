@@ -92,8 +92,10 @@ Each falls back to the shell's tools (`cmd input`, `dumpsys`, `screencap`) when 
 there. Input falls back only before delivery begins. A missing or malformed acknowledgement
 leaves delivery uncertain, so the harness stops without repeating the input.
 
-One UiAutomation can be connected at a time. If the helper fails, it is killed and waited for before
-`uiautomator dump` reads instead; after three failures in a row the daemon uses `uiautomator dump` alone for 30 s, then
+Only one UiAutomation can connect at a time. On release the daemon closes the helper's input and
+allows up to 350 ms for a clean disconnect before killing it. It waits for the helper to exit before
+another owner can acquire the display. On a failed read the daemon closes the helper before
+`uiautomator dump` reads instead. After three failures in a row the daemon uses `uiautomator dump` alone for 30 s, then
 tries the helper again, so a UiAutomation held for a while by a test or a second harness costs the helper only
 that long. The helper is the daemon's child, in its process group, and ends with it, at the end of
 its stdin, or after thirty idle minutes (the next read starts it again): while it is connected the system says
@@ -162,17 +164,23 @@ and `Network.getRequestPostData` for what it reports, and `Runtime.runIfWaitingF
 
 The daemon keeps the last look's element table, so ids from one request are used in the next. An action takes the
 ids away. Only the action's own look can supply new ids. Before tapping by id or text, including the
-tap in a targeted `type`, the harness reads the controls again and checks the selected row, bounds,
-window and visible overlays. If they changed and a fresh read succeeds, the result is `changed` with
+tap in a targeted `type`, the harness reads the controls again and checks for a unique match on the control, its
+container, bounds, window and visible overlays. Inserting a row earlier in the tree can change the
+control's index without changing its identity. If they changed and a fresh read succeeds, the result is `changed` with
 `input_sent: false` and the new observation. In a batch this flag describes only the stopped step.
-A change of activity or window focus during typing stops remaining input, including submit.
+A change of activity or window focus during typing stops remaining input and reports `changed`.
+For `--submit`, the harness also checks the native focused control across typing when the app exposes
+one. Apps that never report a focused control get only the window checks.
 Raw coordinates and typing without an element have no control identity to compare.
 
 A URL launch confirms which app is in front. Check the returned page separately for navigation success.
-A `gone` wait needs a listing with no omitted rows and no Chrome progress indicator. In a readable Chrome
-window it also needs page elements. This covers the observed view only.
+A `gone` wait searches full labels. It cannot confirm absence if rows were omitted, a scan was cut
+short, Chrome is loading or an attempted page read failed. With `no_browser`, it checks only the
+native UI. A successful wait covers only the observed view.
 
-Password fields marked by Android and HTML password inputs omit their values from extracted controls.
+Extracted controls omit values marked by Android password flags or input types (including visible
+passwords), HTML password inputs and inputs with current-password or new-password autocomplete.
+An app that removes every password marker can still expose a value.
 Screenshots, recorded network traffic and text supplied by the caller remain separate data sources.
 
 
@@ -215,9 +223,12 @@ without `--policy` takes the daemon's. The harness has no list of its own.
   A busy display refuses the entire request immediately. The daemon discards old observations on
   reacquisition and closes the accessibility helper before releasing the display. Reading recorded traffic with `net` is independent.
 - `screen_idle_ms` keeps that lock between requests for up to 300000 ms after completion (default 0).
-  A guard or refusal releases ownership immediately for manual control. A busy request reserves a
+  With 0, the helper closes after each request and element ids expire. Set a positive idle time to
+  reuse ids between requests while ownership lasts. A guard or refusal releases ownership immediately. A busy request reserves a
   retry for at most five seconds (or the shorter idle period) with a shared lock on the path plus
-  `.intent`. Background users can yield by taking that file exclusively while acquiring the display.
+  `.intent`. New sessions check that reservation before acquiring the lock. An owner yields when
+  its request finishes, before it renews or on idle expiry. A reservation never interrupts a running
+  request. Background users can yield by taking the intent file exclusively while acquiring the display.
   A fresh acquisition stamps the file modification time. Use the kernel lock to check current ownership.
   Stop and process exit release ownership. Keep both files in place.
 - `dark` (true or false; false when left out): before each command that reads or works the screen, and after its

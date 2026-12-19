@@ -267,11 +267,11 @@ pub fn shown(nodes: &[Node], all: bool, screen: (u32, u32)) -> Vec<Shown<'_>> {
                 continue;
             }
             let label = own(&nodes[inner]);
-            if !label.is_empty() {
-                absorbed[inner] = true;
-                if borrowed.len() < BORROWED {
-                    borrowed.push(label);
-                }
+            if !label.is_empty() && borrowed.len() < BORROWED {
+                // Only suppress children whose information the parent actually carries.
+                absorbed[inner] = nodes[inner].hint.is_empty()
+                    && (nodes[inner].description.is_empty() || nodes[inner].description == label);
+                borrowed.push(label);
             }
             inner += 1;
         }

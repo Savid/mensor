@@ -102,9 +102,51 @@ const NET_LIST_MAX: u64 = 200;
 const NET_BODY: u64 = 32 * 1024;
 const NET_BODY_MAX: u64 = 1 << 20;
 const STEPS_MS: u64 = 120_000;
-/// How an action's error says the guard refused one of its steps.
-const REFUSED: &str = "refused: ";
-const STALE: &str = "The observed control changed. No input sent.";
+
+/// Stable properties shared by focused fields and control containers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Identity {
+    package: String,
+    class: String,
+    id: String,
+    bounds: Rect,
+}
+
+impl From<&tree::Node> for Identity {
+    fn from(node: &tree::Node) -> Self {
+        Self {
+            package: node.package.clone(),
+            class: node.class.clone(),
+            id: node.id.clone(),
+            bounds: node.bounds,
+        }
+    }
+}
+
+/// Tree indices change when unrelated controls are inserted. Keep the
+/// immediate container's identity instead of its position in a dump.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Target {
+    node: tree::Node,
+    label: String,
+    container: Option<Identity>,
+}
+
+impl Target {
+    fn new(control: &tree::Shown<'_>, nodes: &[tree::Node]) -> Self {
+        let mut node = control.node.clone();
+        let container = node
+            .parent
+            .take()
+            .and_then(|index| nodes.get(index))
+            .map(Identity::from);
+        Self {
+            node,
+            label: control.label.clone(),
+            container,
+        }
+    }
+}
 
 /// What one look listed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,7 +156,8 @@ struct Table {
     /// Where element `e<i+1>` is centred, in pixels.
     centres: Vec<(u32, u32)>,
     /// The original, unshortened control and its displayed (possibly borrowed) label.
-    targets: Vec<(tree::Node, String)>,
+    targets: Vec<Target>,
+    incomplete: Option<&'static str>,
     all: bool,
     left_out: usize,
     hash: u64,
@@ -126,7 +169,12 @@ struct Table {
 }
 
 impl Table {
-    fn read(nodes: &[tree::Node], window: &Window, all: bool) -> Table {
+    fn read(
+        nodes: &[tree::Node],
+        window: &Window,
+        all: bool,
+        incomplete: Option<&'static str>,
+    ) -> Table {
         let units = Units::new(window.size);
         let shown = tree::shown(nodes, all, window.size);
         let written = tree::write(&shown, units, MAX_ELEMENTS, MAX_BYTES);
@@ -136,10 +184,8 @@ impl Table {
         Table {
             lines: written.lines.lines().map(str::to_owned).collect(),
             centres: written.centres,
-            targets: listed
-                .iter()
-                .map(|s| (s.node.clone(), s.label.clone()))
-                .collect(),
+            targets: listed.iter().map(|s| Target::new(s, nodes)).collect(),
+            incomplete,
             all,
             left_out: written.left_out,
             hash: hasher.finish(),
@@ -166,8 +212,8 @@ impl Table {
 
     fn shows(&self, text: &str) -> bool {
         let text = text.to_lowercase();
-        self.targets.iter().any(|(node, label)| {
-            [label, &node.text, &node.description]
+        self.targets.iter().any(|Target { node, label, .. }| {
+            [label, &node.text, &node.description, &node.hint]
                 .iter()
                 .any(|s| s.to_lowercase().contains(&text))
         })
@@ -179,7 +225,7 @@ impl Table {
     fn find(&self, text: &str) -> Result<usize, String> {
         let lower = text.to_lowercase();
         let named = |i: usize| {
-            let (node, label) = &self.targets[i];
+            let Target { node, label, .. } = &self.targets[i];
             [label, &node.text, &node.description, &node.hint].into_iter()
         };
         let matching = |hit: &dyn Fn(&str) -> bool| -> Vec<usize> {
@@ -195,7 +241,7 @@ impl Table {
             let acting: Vec<usize> = hits
                 .iter()
                 .copied()
-                .filter(|&i| tree::actionable(&self.targets[i].0))
+                .filter(|&i| tree::actionable(&self.targets[i].node))
                 .collect();
             if acting.len() == 1 {
                 hits = acting;
@@ -226,8 +272,7 @@ fn same_focus(before: &Window, after: &Window) -> bool {
         && before.task == after.task
         && before.size == after.size
         && before.locked == after.locked
-        && before.unreadable.is_none()
-        && after.unreadable.is_none()
+        && before.unreadable == after.unreadable
 }
 
 /// What a view saw, to tell whether the next one changed.
@@ -354,6 +399,9 @@ struct Session<'a, R: Run> {
     steps: usize,
     done: usize,
     acted: bool,
+    /// The bounded kit carries String errors. Preserve a typed stop reason alongside it.
+    stopped: Option<Reason>,
+    submit_field: Option<Identity>,
     last: Option<Obs>,
     /// The elements' hash as last listed before this action, carried into views that do not list them.
     carried: Option<u64>,
@@ -384,41 +432,105 @@ impl<R: Run> Session<'_, R> {
 }
 
 impl<R: Run> Session<'_, R> {
-    // Only a named action needs a second tree. Re-resolve the same selector
-    // and compare its full target, not every animated label on the screen.
-    fn listed(
-        &mut self,
-        pick: impl Fn(&Table) -> Result<usize, String>,
-    ) -> Result<(usize, (u32, u32)), String> {
-        let old = self.table.ok_or_else(|| {
-            format!(
-                "{REFUSED}no elements are listed since the screen was last acted on: look first"
-            )
-        })?;
-        let index = pick(old).map_err(|why| format!("{REFUSED}{why}"))?;
-        let window = &self.last.as_ref().ok_or(STALE)?.window;
-        if window != old.window.as_ref() || window.unreadable.is_some() {
-            return Err(STALE.to_owned());
+    fn stop(&mut self, reason: Reason, detail: impl Into<String>) -> String {
+        self.stopped = Some(reason);
+        detail.into()
+    }
+
+    fn read_look(&mut self, window: &Window) -> Look {
+        match self.guard.tree(self.device, self.policy, self.all, window) {
+            Ok(nodes) => Look::Read(Table::read(
+                &nodes,
+                window,
+                self.all,
+                self.device.incomplete,
+            )),
+            Err(Problem::Refused(why)) => Look::Refused(why),
+            Err(Problem::Failed(why)) => Look::Failed(why),
         }
-        let nodes = self
-            .guard
-            .tree(self.device, self.policy, old.all, window)
-            .map_err(|problem| match problem {
-                Problem::Refused(why) => format!("{REFUSED}{why}"),
-                Problem::Failed(why) => format!("{REFUSED}Cannot verify target: {why}"),
-            })?;
-        let fresh = Table::read(&nodes, window, old.all);
-        if pick(&fresh) != Ok(index) || old.targets[index] != fresh.targets[index] {
-            return Err(STALE.to_owned());
+    }
+
+    /// An IME or the application can move focus without changing the window.
+    /// A field's text and hint may change as a result of typing.
+    fn focused_field(&mut self) -> Result<Option<Identity>, String> {
+        let Some(window) = self.last.as_ref().map(|obs| &obs.window) else {
+            return Err(self.stale());
+        };
+        let nodes = match self.guard.tree(self.device, self.policy, false, window) {
+            Ok(nodes) => nodes,
+            Err(Problem::Refused(why)) => return Err(self.stop(Reason::Refused, why)),
+            Err(Problem::Failed(why)) => {
+                return Err(self.stop(Reason::Refused, format!("Cannot verify focus: {why}")));
+            }
+        };
+        let mut focused = nodes.iter().filter(|n| !n.page && n.flags.focused);
+        let field = focused.next().map(Identity::from);
+        if focused.next().is_some() || &self.device.window()? != window {
+            return Err(self.stop(
+                Reason::Changed,
+                "Input focus changed or is ambiguous. Remaining input withheld.",
+            ));
         }
-        if fresh.targets[index].0.flags.disabled {
-            return Err(format!("{REFUSED}The control is disabled"));
+        Ok(field)
+    }
+
+    fn stale(&mut self) -> String {
+        self.stop(
+            Reason::Changed,
+            "The observed control changed. No input sent.",
+        )
+    }
+
+    // Resolve eN in the old listing. A new eN can identify a different
+    // control. Text selectors must still resolve uniquely to the same target.
+    fn listed(&mut self, step: &Step) -> Result<(usize, (u32, u32)), String> {
+        let Some(old) = self.table else {
+            return Err(self.stop(
+                Reason::Refused,
+                "no elements are listed since the screen was last acted on: look first",
+            ));
+        };
+        let index = match step {
+            Step::Element(id) => old.index(id),
+            Step::Showing(text) => old.find(text),
+            _ => return Err("expected a named control".into()),
         }
-        let current = self.device.window()?;
-        if &current != window {
-            return Err(STALE.to_owned());
+        .map_err(|why| self.stop(Reason::Refused, why))?;
+        let Some(window) = self.last.as_ref().map(|obs| &obs.window) else {
+            return Err(self.stale());
+        };
+        if window != old.window.as_ref() {
+            return Err(self.stale());
         }
-        Ok((index, fresh.centres[index]))
+        let nodes = match self.guard.tree(self.device, self.policy, old.all, window) {
+            Ok(nodes) => nodes,
+            Err(Problem::Refused(why)) => return Err(self.stop(Reason::Refused, why)),
+            Err(Problem::Failed(why)) => {
+                return Err(self.stop(Reason::Refused, format!("Cannot verify target: {why}")));
+            }
+        };
+        let fresh = Table::read(&nodes, window, old.all, self.device.incomplete);
+        let target = &old.targets[index];
+        let mut hits = fresh
+            .targets
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| *item == target);
+        let Some((at, _)) = hits.next() else {
+            return Err(self.stale());
+        };
+        if hits.next().is_some()
+            || matches!(step, Step::Showing(text) if fresh.find(text) != Ok(at))
+        {
+            return Err(self.stale());
+        }
+        if target.node.flags.disabled {
+            return Err(self.stop(Reason::Refused, "The control is disabled"));
+        }
+        if &self.device.window()? != window {
+            return Err(self.stale());
+        }
+        Ok((index, fresh.centres[at]))
     }
 }
 
@@ -500,11 +612,7 @@ impl<R: Run> Env for Session<'_, R> {
         let started = Instant::now();
         let window = self.device.window()?;
         let look = if self.look && last_step {
-            match self.guard.tree(self.device, self.policy, self.all, &window) {
-                Ok(nodes) => Look::Read(Table::read(&nodes, &window, self.all)),
-                Err(Problem::Refused(why)) => Look::Refused(why),
-                Err(Problem::Failed(why)) => Look::Failed(why),
-            }
+            self.read_look(&window)
         } else {
             Look::Skipped
         };
@@ -536,13 +644,11 @@ impl<R: Run> Env for Session<'_, R> {
         let act = match step {
             Step::Idle => return Ok(()),
             Step::Do(act) => act,
-            Step::Element(id) => {
-                let (_, (x, y)) = self.listed(|table| table.index(&id))?;
-                Act::Tap { x, y }
-            }
-            Step::Showing(text) => {
-                let (index, (x, y)) = self.listed(|table| table.find(&text))?;
-                trace.push("found", &format!("{text:?} is e{}", index + 1));
+            Step::Element(_) | Step::Showing(_) => {
+                let (index, (x, y)) = self.listed(&step)?;
+                if let Step::Showing(text) = step {
+                    trace.push("found", &format!("{text:?} is e{}", index + 1));
+                }
                 Act::Tap { x, y }
             }
             Step::At(x, y) => {
@@ -558,11 +664,22 @@ impl<R: Run> Env for Session<'_, R> {
                 }
             }
         };
+        if matches!(act, Act::Text(_)) && self.done + 1 < self.steps {
+            self.submit_field = self.focused_field()?;
+        } else if matches!(act, Act::Key(Key::Enter))
+            && self.done > 0
+            && self.focused_field()? != self.submit_field
+        {
+            return Err(self.stop(
+                Reason::Changed,
+                "Focus changed after typing. Return withheld.",
+            ));
+        }
         // What is in front was read by the view just before this step, with nothing done since.
         let seen = self.last.as_ref().map(|obs| &obs.window);
         match self.guard.act(self.device, self.policy, &act, seen) {
             Ok(()) => {}
-            Err(Problem::Refused(why)) => return Err(format!("{REFUSED}{why}")),
+            Err(Problem::Refused(why)) => return Err(self.stop(Reason::Refused, why)),
             Err(Problem::Failed(why)) => return Err(why),
         }
         self.done += 1;
@@ -631,7 +748,7 @@ impl<R: Run> Env for Session<'_, R> {
                 }
                 if self.done < self.steps && !same_focus(&before.window, &after.window) {
                     return Verdict::Stop(
-                        Reason::Guard,
+                        Reason::Changed,
                         format!(
                             "Focus changed after {} of {} steps ran. Remaining input withheld.",
                             self.done, self.steps
@@ -707,6 +824,8 @@ struct Facts<'a> {
     elements: Known<&'a [String]>,
     #[serde(skip_serializing_if = "is_zero")]
     left_out: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    incomplete: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     look_failed: Option<&'a str>,
 }
@@ -1206,6 +1325,8 @@ impl<R: Run> Phone<R> {
             steps: setup.steps.unwrap_or(0),
             done: 0,
             acted: false,
+            stopped: None,
+            submit_field: None,
             last: None,
             carried,
         };
@@ -1217,15 +1338,18 @@ impl<R: Run> Phone<R> {
                 .deadline
                 .min(Instant::now() + Duration::from_millis(ACTION_MAX_MS)),
         };
-        let outcome = bounded::run(&mut session, &mut trace, bounds, plan);
+        let mut outcome = bounded::run(&mut session, &mut trace, bounds, plan);
         let (ran, total) = (session.done, session.steps);
-        if !setup.reads && ran == 0 && outcome.reason == Reason::Error && outcome.detail == STALE {
+        if let Some(reason) = session.stopped {
+            outcome.reason = reason;
+        }
+        if session.stopped == Some(Reason::Changed) && ran == 0 {
             self.elements = Known::Unknown;
             let mut fresh = self.look(policy, &Args::default());
             if fresh.reason() == Reason::Done {
                 fresh.stopped.reason = Reason::Changed;
                 fresh.code = Reason::Changed.code();
-                STALE.clone_into(&mut fresh.stopped.detail);
+                fresh.stopped.detail = outcome.detail;
                 fresh.facts.insert("input_sent".into(), Value::Bool(false));
             }
             return fresh;
@@ -1286,18 +1410,10 @@ impl<R: Run> Phone<R> {
             (Reason::Done, true) => done.to_owned(),
             _ => outcome.detail,
         };
-        let mut refused = false;
-        if reason == Reason::Error
-            && let Some(why) = detail.strip_prefix(REFUSED)
-        {
-            (reason, detail, refused) = match ran {
-                0 => (Reason::Refused, why.to_owned(), true),
-                _ => (
-                    Reason::Guard,
-                    format!("after {ran} of {total} steps ran: {why}"),
-                    false,
-                ),
-            };
+        let mut refused = reason == Reason::Refused && ran == 0;
+        if reason == Reason::Refused && ran > 0 {
+            reason = Reason::Guard;
+            detail = format!("after {ran} of {total} steps ran: {detail}");
         }
         if reason == Reason::Error && !reads {
             self.elements = Known::Unknown;
@@ -1400,6 +1516,7 @@ impl<R: Run> Phone<R> {
             changed,
             elements,
             left_out: self.elements.value().map_or(0, |t| t.left_out),
+            incomplete: self.elements.value().and_then(|t| t.incomplete),
             look_failed,
         }
     }
@@ -1716,7 +1833,7 @@ impl<R: Run> Phone<R> {
                     table.left_out == 0
                         && !table.loading
                         && !table.shows(g)
-                        && (!page::readable(&obs.window) || table.page)
+                        && table.incomplete.is_none()
                 }),
                 _ => false,
             };
@@ -1733,9 +1850,14 @@ impl<R: Run> Phone<R> {
                 (_, Some(g)) if self.elements.value().is_some_and(|table| table.shows(g)) => {
                     format!("{g:?} was still on the screen at the last observation")
                 }
-                (_, Some(g)) => format!(
-                    "Could not confirm {g:?} disappeared. The view was incomplete or still loading."
-                ),
+                (_, Some(g)) => {
+                    let why = self
+                        .elements
+                        .value()
+                        .and_then(|table| table.incomplete)
+                        .unwrap_or("the view was incomplete or still loading");
+                    format!("Could not confirm {g:?} disappeared. {why}.")
+                }
                 // The fast reader heard the screen the whole time, but what is in front and the elements stayed the same.
                 _ if reply
                     .trace
@@ -2065,7 +2187,18 @@ impl Harness for Phone {
             self.last = None;
             self.lit = false;
         }
-        let reply = self.command(command, args);
+        // The daemon catches panics and continues serving. Disconnect the
+        // reader before unwinding releases the file to the next owner.
+        let reply = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.command(command, args)
+        })) {
+            Ok(reply) => reply,
+            Err(payload) => {
+                drop(self.device.reader.take());
+                let _ = file.unlock();
+                std::panic::resume_unwind(payload);
+            }
+        };
         if let Some(screen) = &self.screen {
             screen.finish(file, self.device.reader.take(), reply.reason());
         }

@@ -43,6 +43,7 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
+import android.text.InputType;
 import android.util.Base64;
 import android.view.InputDevice;
 import android.view.InputEvent;
@@ -88,6 +89,7 @@ public final class Reader {
 
     private static UiAutomation automation;
     private static int count;
+    private static boolean truncated;
 
     public static void main(String[] args) {
         // The accessibility client makes Handlers on the main Looper, which app_process does not make.
@@ -201,6 +203,14 @@ public final class Reader {
             }
         } catch (Throwable e) {
             // stdin broke: the harness is gone.
+        }
+        // Disconnect before another display owner requests the single automation slot.
+        try {
+            Method disconnect = UiAutomation.class.getDeclaredMethod("disconnect");
+            disconnect.setAccessible(true);
+            disconnect.invoke(automation);
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            // Older implementations may only release the slot on process exit.
         }
         System.exit(0);
     }
@@ -597,7 +607,11 @@ public final class Reader {
         StringBuilder xml = new StringBuilder(64 * 1024);
         xml.append("<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation=\"0\">");
         count = 0;
+        truncated = false;
         node(xml, root, 0, 0, clip, false);
+        if (truncated) {
+            xml.append("<truncated/>");
+        }
         xml.append("</hierarchy>");
         byte[] bytes = xml.toString().getBytes(StandardCharsets.UTF_8);
         String head = "ok " + (settled ? 1 : 0) + " " + age + " " + bytes.length + "\n";
@@ -608,9 +622,29 @@ public final class Reader {
         }
     }
 
+    private static boolean password(AccessibilityNodeInfo n) {
+        if (n.isPassword()) {
+            return true;
+        }
+        // The transformation can be off while the input type still marks a password.
+        int type = n.getInputType();
+        int variation = type & InputType.TYPE_MASK_VARIATION;
+        switch (type & InputType.TYPE_MASK_CLASS) {
+            case InputType.TYPE_CLASS_TEXT:
+                return variation == InputType.TYPE_TEXT_VARIATION_PASSWORD
+                        || variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                        || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD;
+            case InputType.TYPE_CLASS_NUMBER:
+                return variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD;
+            default:
+                return false;
+        }
+    }
+
     private static void node(StringBuilder xml, AccessibilityNodeInfo n, int index, int depth, Rect clip,
             boolean insidePassword) {
         if (++count > MAX_NODES || depth > MAX_DEPTH) {
+            truncated = true;
             return;
         }
         Rect bounds = new Rect();
@@ -621,7 +655,7 @@ public final class Reader {
         xml.append("<node");
         attr(xml, "index", Integer.toString(index));
         // Keep the field identifiable without fetching its value or any labels inside it.
-        boolean password = insidePassword || n.isPassword();
+        boolean password = insidePassword || password(n);
         if (!password) {
             attr(xml, "text", n.getText());
             attr(xml, "content-desc", n.getContentDescription());
@@ -648,8 +682,14 @@ public final class Reader {
         }
         xml.append(">");
         for (int i = 0; i < children; i++) {
+            if (count >= MAX_NODES) {
+                truncated = true;
+                break;
+            }
             AccessibilityNodeInfo child = n.getChild(i);
-            if (child != null && child.isVisibleToUser()) {
+            if (child == null) {
+                truncated = true;
+            } else if (child.isVisibleToUser()) {
                 node(xml, child, i, depth + 1, clip, password);
             }
         }

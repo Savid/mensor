@@ -14,7 +14,7 @@
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
@@ -174,7 +174,6 @@ pub struct Helper {
 
 struct Running {
     child: Child,
-    stdin: ChildStdin,
     said: Receiver<Said>,
 }
 
@@ -231,14 +230,14 @@ impl Helper {
         let mut child = command
             .spawn()
             .map_err(|e| format!("the reader did not start: {e}"))?;
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let Some(stdout) = child.stdout.take() else {
             let _ = child.kill();
             let _ = child.wait();
             return Err("the reader's pipes were not made".to_owned());
         };
         let (tx, said) = mpsc::channel();
         thread::spawn(move || listen(BufReader::new(stdout), &tx));
-        let mut running = Running { child, stdin, said };
+        let mut running = Running { child, said };
         match running.said.recv_timeout(Duration::from_millis(START_MS)) {
             Ok(Said::Ready) => {
                 self.running = Some(running);
@@ -276,7 +275,7 @@ impl Running {
 impl Helper {
     /// Asks the running helper, starting it first if it is not running, and waits at most `wait_ms` beyond
     /// [`READ_MS`] for its answer. A helper that cannot be asked, or answers what it should not, is closed.
-    fn ask(&mut self, request: &str, wait_ms: u64) -> Result<Said, Failed> {
+    fn ask(&mut self, request: impl Into<String>, wait_ms: u64) -> Result<Said, Failed> {
         if let Some(running) = self.running.as_mut()
             && !running.alive()
         {
@@ -290,13 +289,15 @@ impl Helper {
         let Some(running) = self.running.as_mut() else {
             return Err(Failed::Lost("the reader is not running".to_owned()));
         };
+        let Some(stdin) = running.child.stdin.as_mut() else {
+            return Err(Failed::Lost("the reader has no input pipe".to_owned()));
+        };
+        let mut line = request.into();
+        line.push('\n');
         // BufferedReader can accept an unterminated final line at EOF. Once
         // writing starts, even a pipe failure cannot prove no input ran.
-        let answer = running
-            .stdin
-            .write_all(request.as_bytes())
-            .and_then(|()| running.stdin.write_all(b"\n"))
-            .and_then(|()| running.stdin.flush())
+        let answer = stdin
+            .write_all(line.as_bytes())
             .map_err(|e| format!("reader request write failed: {e}"))
             .and_then(|()| {
                 running
@@ -311,7 +312,10 @@ impl Helper {
             // An answer of its own, such as no window in front: the helper is fine.
             Ok(Said::Err(why)) => Err(Failed::Said(format!("the reader said: {why}"))),
             Ok(Said::Broken(why)) | Err(why) => {
-                self.close();
+                // Kill before closing a partially written request. At EOF the
+                // reader might otherwise accept the prefix as a full command.
+                running.end();
+                self.running = None;
                 Err(Failed::Unconfirmed(why))
             }
             Ok(said) => Ok(said),
@@ -333,7 +337,7 @@ impl Reader for Helper {
             MAX_WAIT_MS
         };
         let request = format!("dump {} {QUIET_MS} {wait}", u8::from(all));
-        match self.ask(&request, wait) {
+        match self.ask(request, wait) {
             Ok(Said::Dump(dump)) => Ok(dump),
             Ok(said) => self.unexpected(&said).map_err(|e| e.to_string()),
             Err(failed) => Err(failed.to_string()),
@@ -342,6 +346,10 @@ impl Reader for Helper {
 
     fn close(&mut self) {
         if let Some(mut running) = self.running.take() {
+            // EOF lets the helper disconnect UiAutomation before we release
+            // the display. Await stdout closure, with a bound for a hung VM.
+            drop(running.child.stdin.take());
+            let _ = running.said.recv_timeout(Duration::from_millis(350));
             running.end();
         }
     }
@@ -363,7 +371,7 @@ impl Reader for Helper {
                 (format!("text {}", crate::image::base64(text.as_bytes())), 0)
             }
         };
-        match self.ask(&request, wait)? {
+        match self.ask(request, wait)? {
             Said::Ok => Ok(()),
             said => self.unexpected(&said),
         }
@@ -389,7 +397,7 @@ impl Reader for Helper {
             request.push(' ');
             request.push_str(package);
         }
-        match self.ask(&request, max_ms)? {
+        match self.ask(request, max_ms)? {
             Said::Settled(settled) => {
                 self.busy = !settled;
                 Ok(settled)
@@ -401,7 +409,7 @@ impl Reader for Helper {
     fn quiet(&mut self, quiet_ms: u64, max_ms: u64) -> Result<bool, Failed> {
         // Counted from now: no act to answer, so the first event is waited for as long as the quiet after one.
         self.mark()?;
-        match self.ask(&format!("settle {quiet_ms} {quiet_ms} {max_ms}"), max_ms)? {
+        match self.ask(format!("settle {quiet_ms} {quiet_ms} {max_ms}"), max_ms)? {
             Said::Settled(settled) => {
                 self.busy = !settled;
                 Ok(settled)
@@ -420,7 +428,7 @@ impl Reader for Helper {
             request.push(' ');
             request.push_str(arg);
         }
-        match self.ask(&request, 0)? {
+        match self.ask(request, 0)? {
             Said::Text(text) => Ok(text),
             said => self.unexpected(&said),
         }
@@ -431,7 +439,7 @@ impl Reader for Helper {
         if let Some([x, y, w, h]) = region {
             let _ = write!(request, " {x} {y} {w} {h}");
         }
-        match self.ask(&request, 0)? {
+        match self.ask(request, 0)? {
             Said::Shot(shot) if shot.width == width && shot.height == height => Ok(shot),
             said => self.unexpected(&said),
         }
@@ -705,6 +713,20 @@ done
         assert!(second.xml.contains("read 2"), "{}", second.xml);
         let nodes = crate::tree::parse(&second.xml).unwrap();
         assert_eq!(nodes[0].package, "com.android.settings");
+    }
+
+    #[test]
+    fn closing_a_healthy_helper_allows_it_to_disconnect_before_returning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("released");
+        let mut helper =
+            fake(r#"echo ready; while read -r line; do echo ok; done; echo released > "$MARKER""#);
+        helper
+            .env
+            .push(("MARKER".into(), marker.display().to_string()));
+        helper.mark().unwrap();
+        helper.close();
+        assert!(marker.exists());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Advisory ownership of one display. Only an idle file is ever in the timer's reach.
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -39,6 +40,7 @@ pub(super) struct Screen {
 fn open(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .create(true)
+        .mode(0o600)
         .truncate(false)
         .write(true)
         .open(path)
@@ -90,49 +92,85 @@ impl Screen {
         })
     }
 
+    /// A shared intent is a retry reservation. An exclusive intent is another
+    /// participant checking availability and must not interrupt an idle owner.
+    fn retry_pending(&self) -> io::Result<bool> {
+        let gate = open(&self.path.with_added_extension("intent"))?;
+        match gate.try_lock() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => match gate.try_lock_shared() {
+                Ok(()) => Ok(true),
+                Err(TryLockError::WouldBlock) => Ok(false),
+                Err(TryLockError::Error(e)) => Err(e),
+            },
+            Err(TryLockError::Error(e)) => Err(e),
+        }
+    }
+
     /// Take the idle lease back for the entire request, including all steps and waits.
     /// A new lease invalidates observations made before another owner could have acted.
     pub(super) fn acquire(&self, device: &mut Reader) -> Result<(File, bool), Box<Reply>> {
+        let failed = |e: io::Error| Reply::error(format!("screen lock failed: {e}"));
+        let busy = || {
+            Box::new(Reply::refused(
+                "Screen locked by another session. No action ran. Wait for that session to release control, then look again.",
+            ))
+        };
         let held = self
             .slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(Idle {
-            reader,
-            file,
-            end,
-            reservation: false,
-        }) = held
-        {
-            *device = reader;
-            return Ok((file, end <= Instant::now()));
-        }
-        let failed = |e: io::Error| Reply::error(format!("screen lock failed: {e}"));
+        let reservation = match held {
+            Some(lease) if lease.end <= Instant::now() => {
+                lease.release();
+                None
+            }
+            Some(lease) if !lease.reservation => {
+                if self.retry_pending().map_err(failed)? {
+                    lease.release();
+                    return Err(busy());
+                }
+                *device = lease.reader;
+                return Ok((lease.file, false));
+            }
+            other => other,
+        };
+
+        // Hold the gate through acquisition so a new owner cannot jump ahead
+        // of a reserved retry. Never wait or replay an act for a busy screen.
+        let (gate, reserved) = if let Some(retry) = reservation {
+            (retry.file, true)
+        } else {
+            let gate = open(&self.path.with_added_extension("intent")).map_err(failed)?;
+            match gate.try_lock() {
+                Ok(()) => (gate, false),
+                Err(TryLockError::WouldBlock) => return Err(busy()),
+                Err(TryLockError::Error(e)) => return Err(Box::new(failed(e))),
+            }
+        };
         let file = open(&self.path).map_err(failed)?;
         match file.try_lock() {
             Ok(()) => {
-                // Observers can date a live lock without inferring ownership from file existence.
                 // Renewals keep the original acquisition time.
                 let _ = file.set_modified(std::time::SystemTime::now());
-                if let Some(reservation) = held {
-                    reservation.release();
-                }
+                let _ = gate.unlock();
                 Ok((file, true))
             }
             Err(TryLockError::WouldBlock) => {
-                // Give a retry priority over another background session. Never queue an act
-                // against a screen that may have changed by the time the lock is free.
                 if !self.idle.is_zero() {
-                    let intent = open(&self.path.with_added_extension("intent")).map_err(failed)?;
-                    if intent.try_lock_shared().is_ok() {
-                        let _ = intent.set_modified(std::time::SystemTime::now());
-                        self.hold(intent, true, None);
+                    if !reserved {
+                        gate.unlock().map_err(failed)?;
+                        match gate.try_lock_shared() {
+                            Ok(()) => {}
+                            Err(TryLockError::WouldBlock) => return Err(busy()),
+                            Err(TryLockError::Error(e)) => return Err(Box::new(failed(e))),
+                        }
                     }
+                    let _ = gate.set_modified(std::time::SystemTime::now());
+                    self.hold(gate, true, None);
                 }
-                Err(Box::new(Reply::refused(
-                    "Screen locked by another session. No action ran. Wait for that session to release control, then look again.",
-                )))
+                Err(busy())
             }
             Err(TryLockError::Error(e)) => Err(Box::new(failed(e))),
         }
@@ -140,7 +178,8 @@ impl Screen {
 
     pub(super) fn finish(&self, file: File, reader: Reader, reason: Reason) {
         // A guard may need the owner's intervention immediately.
-        if matches!(reason, Reason::Guard | Reason::Refused) {
+        if matches!(reason, Reason::Guard | Reason::Refused) || self.retry_pending().unwrap_or(true)
+        {
             drop(reader);
             let _ = file.unlock();
         } else {
@@ -191,28 +230,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn one_owner_across_requests_and_priority_for_a_retry() {
+    fn a_reserved_retry_wins_over_renewal_and_new_sessions() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("display");
-        let first = Screen::new(&path, Duration::from_mins(1)).unwrap();
-        let second = Screen::new(&path, Duration::from_mins(1)).unwrap();
+        let session = || Screen::new(&path, Duration::from_mins(1)).unwrap();
+        let first = session();
+        let second = session();
+        let third = session();
         let (active, fresh) = first.acquire(&mut None).unwrap();
         assert!(fresh);
-        assert!(second.acquire(&mut None).is_err());
-        let gate = open(&path.with_added_extension("intent")).unwrap();
-        assert!(gate.try_lock().is_err());
-        let end = second.slot.lock().unwrap().as_ref().unwrap().end;
-        assert!(end <= Instant::now() + Duration::from_secs(5));
-        first.hold(active, false, None);
-        assert!(second.acquire(&mut None).is_err());
+        first.finish(active, None, Reason::Done);
         let (active, fresh) = first.acquire(&mut None).unwrap();
         assert!(!fresh);
-        first.hold(active, false, None);
-        drop(first);
+        first.finish(active, None, Reason::Done);
+        assert!(second.acquire(&mut None).is_err());
+        assert!(first.acquire(&mut None).is_err());
+        // The old owner has yielded, but a third session must still respect the gate.
+        assert!(third.acquire(&mut None).is_err());
         let (active, fresh) = second.acquire(&mut None).unwrap();
         assert!(fresh);
-        gate.try_lock().unwrap();
+        open(&path.with_added_extension("intent"))
+            .unwrap()
+            .try_lock()
+            .unwrap();
         drop(active);
+    }
+
+    #[test]
+    fn a_request_finishes_before_yielding_to_a_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("display");
+        let owner = Screen::new(&path, Duration::from_mins(1)).unwrap();
+        let next = Screen::new(&path, Duration::from_mins(1)).unwrap();
+        let (active, _) = owner.acquire(&mut None).unwrap();
+        assert!(next.acquire(&mut None).is_err());
+        assert!(next.acquire(&mut None).is_err());
+        owner.finish(active, None, Reason::Done);
+        assert!(next.acquire(&mut None).unwrap().1);
+    }
+
+    #[test]
+    fn a_probe_does_not_break_an_idle_lease() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("display");
+        let owner = Screen::new(&path, Duration::from_mins(1)).unwrap();
+        let (active, _) = owner.acquire(&mut None).unwrap();
+        let probe = open(&path.with_added_extension("intent")).unwrap();
+        probe.try_lock().unwrap();
+        owner.finish(active, None, Reason::Done);
+        assert!(!owner.acquire(&mut None).unwrap().1);
+    }
+
+    #[test]
+    fn newly_created_lock_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("display");
+        let owner = Screen::new(&path, Duration::ZERO).unwrap();
+        let (_active, _) = owner.acquire(&mut None).unwrap();
+        for file in [&path, &path.with_added_extension("intent")] {
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
     }
 
     #[test]
@@ -239,7 +317,13 @@ mod tests {
         assert!(other.try_lock().is_err());
         screen.hold(active, false, None);
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || tx.send(other.lock()).unwrap());
+        std::thread::spawn(move || {
+            let locked = other.lock();
+            // Notify only once the competing descriptor has let go. Otherwise
+            // the next acquisition races the thread returning.
+            drop(other);
+            let _ = tx.send(locked);
+        });
         rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
         assert!(screen.acquire(&mut None).unwrap().1);
     }
