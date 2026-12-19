@@ -985,6 +985,24 @@ fn past_its_retries_a_mind_stops_until_the_owner_prompts_and_that_renews_them() 
 }
 
 #[test]
+fn a_mind_that_ends_while_it_waits_to_ask_again_never_does() {
+    let (mut host, children) = forked();
+    let (at, _) = fail_for_now(&mut host, None).expect("the mind waits");
+    let outputs = host.mind.end();
+    host.perform(outputs);
+    assert_eq!(host.mind.state(), State::Ended);
+    assert_eq!(host.mind.status_now().report_now(), Report::Ended);
+    let ended: Vec<&Name> = host.ended.iter().map(|(child, _)| child).collect();
+    assert_eq!(ended, children.iter().collect::<Vec<_>>());
+
+    // The wait running out asks nothing, and nor does a load.
+    assert!(host.mind.retry(at).is_empty());
+    let mut loaded = Mind::load(name("m"), 0, host.stored.clone(), Settings::default());
+    assert!(loaded.start().is_empty());
+    assert_eq!(host.asked(), 2);
+}
+
+#[test]
 fn the_owners_prompt_ends_the_wait_and_a_message_from_kin_waits_for_it() {
     let mut host = Host::new();
     host.attach(&hello("boot-1"));
@@ -5345,37 +5363,6 @@ fn a_mind_that_ends_while_a_fork_is_out_makes_no_children_from_its_late_clone() 
 }
 
 #[test]
-fn a_mind_that_ends_ends_every_child_it_forked_once_its_end_is_stored() {
-    let (mut host, children) = forked();
-    let outputs = host.mind.end();
-    let ended = outputs
-        .iter()
-        .position(|output| *output == Output::Append(Item::Ended))
-        .unwrap();
-    let ends: Vec<(usize, &Name)> = (outputs.iter().enumerate())
-        .filter_map(|(at, output)| match output {
-            Output::End { mind, .. } => Some((at, mind)),
-            _ => None,
-        })
-        .collect();
-    assert!(ends.iter().all(|(at, _)| *at > ended), "{outputs:?}");
-    let ends: Vec<&Name> = ends.into_iter().map(|(_, mind)| mind).collect();
-    assert_eq!(ends, children.iter().collect::<Vec<_>>());
-    host.perform(outputs);
-
-    // What the host says of each end is for nobody, and ending again ends
-    // nothing more.
-    let stored = host.stored.len();
-    for (child, key) in host.ended.clone() {
-        assert!(host.mind.told(&key, Ok(())).is_empty());
-        let had = host.mind.told(&key, Err(Untold::Ended(child)));
-        assert!(had.is_empty());
-    }
-    assert!(host.mind.end().is_empty());
-    assert_eq!(host.stored.len(), stored);
-}
-
-#[test]
 fn a_mind_made_from_a_parents_history_ends_none_of_its_children() {
     let (host, _) = forked();
     let (_, mut made) = made_from(&host, host.stored.len(), "b2");
@@ -5397,15 +5384,6 @@ fn a_parent_ends_a_child_of_its_own_and_is_told_it_ended() {
     assert_eq!(child, children[1]);
     assert_eq!(host.mind.state(), State::Working);
 
-    // A host that stopped before it heard ends it again, as the same end.
-    let mut again = Host::around(
-        Mind::load(name("m"), 0, host.stored.clone(), Settings::default()),
-        host.stored.clone(),
-    );
-    let outputs = again.mind.start();
-    again.perform(outputs);
-    assert_eq!(again.ended, [(children[1].clone(), key.clone())]);
-
     let outputs = host.mind.told(&key, Ok(()));
     host.perform(outputs);
     assert_eq!(
@@ -5413,21 +5391,26 @@ fn a_parent_ends_a_child_of_its_own_and_is_told_it_ended() {
         &Outcome::Output(json!({"ended": children[1]}))
     );
     assert_eq!(host.asked(), 3, "the parent goes on");
-    assert!(host.mind.told(&key, Ok(())).is_empty());
+}
 
-    // Ended twice, it was not ended the second time.
-    host.reply(vec![own("tu_3", "end", json!({"mind": children[1]}))]);
-    let (_, key) = host.ended.pop().unwrap();
-    let outputs = host
-        .mind
-        .told(&key, Err(Untold::Ended(children[1].clone())));
-    host.perform(outputs);
+#[test]
+fn an_end_whose_child_had_ended_already_says_it_ended() {
+    let (mut host, children) = forked();
+    host.reply(vec![own("tu_2", "end", json!({"mind": children[1]}))]);
+    // The host stopped once the child's end was stored, before the parent
+    // heard: loaded again, the parent ends it again, and finds it ended.
+    let mut again = Host::around(
+        Mind::load(name("m"), 0, host.stored.clone(), Settings::default()),
+        host.stored.clone(),
+    );
+    let outputs = again.mind.start();
+    again.perform(outputs);
+    let (child, key) = again.ended.pop().unwrap();
+    let outputs = again.mind.told(&key, Err(Untold::Ended(child)));
+    again.perform(outputs);
     assert_eq!(
-        outcome(&host.stored, "tu_3"),
-        &Outcome::NotRun(format!(
-            "{} has ended. You have no parent. Your children are {}, {}.",
-            children[1], children[0], children[1]
-        ))
+        outcome(&again.stored, "tu_2"),
+        &Outcome::Output(json!({"ended": children[1]}))
     );
 }
 
@@ -6822,20 +6805,33 @@ impl Play {
     }
 
     /// The host ends the child of the oldest end it has not answered, as
-    /// it ends a mind: once.
-    fn ended(&mut self) {
+    /// it ends a mind: once. An `end` of the model's then says the child
+    /// ended, whoever ended it.
+    fn ended(&mut self) -> Result<(), TestCaseError> {
         let Some((child, key)) = self.host.ended.get(self.told_ends).cloned() else {
-            return;
+            return Ok(());
         };
         self.told_ends += 1;
         let result = if self.gone.contains(&child) {
-            Err(Untold::Ended(child))
+            Err(Untold::Ended(child.clone()))
         } else {
-            self.gone.push(child);
+            self.gone.push(child.clone());
             Ok(())
         };
         let outputs = self.host.mind.told(&key, result);
         self.host.perform(outputs);
+        // A tool use's key ends with its id; a mind's own end's, with the
+        // child's name.
+        let tool_use = key.rsplit('/').next().unwrap_or_default();
+        if tool_use.starts_with("tu_") {
+            let said = outcome(&self.host.stored, tool_use);
+            ensure!(
+                self,
+                *said == Outcome::Output(json!({ "ended": child })),
+                "{tool_use}, an end of {child}, says {said:?}"
+            );
+        }
+        Ok(())
     }
 
     /// A mind made from the history now keeps no call in the background, and is
@@ -7055,7 +7051,7 @@ impl Play {
             Step::Retry(at) => self.retry(*at, state)?,
             Step::Interrupt => self.interrupt(state)?,
             Step::End(at) => self.end(*at)?,
-            Step::Ended => self.ended(),
+            Step::Ended => self.ended()?,
             Step::Trim => {
                 let outputs = self.host.mind.trim(None);
                 self.host.perform(outputs);
@@ -7339,13 +7335,23 @@ impl Play {
         if end {
             let abandoned = self.host.abandoned.len();
             let outputs = self.host.mind.end();
-            let ends: Vec<&str> = (outputs.iter())
-                .filter_map(|output| match output {
-                    Output::End { mind, .. } => Some(mind.as_str()),
+            // Its children end, once its own end is stored.
+            let stored = outputs
+                .iter()
+                .position(|output| *output == Output::Append(Item::Ended));
+            let ends: Vec<&str> = (outputs.iter().enumerate())
+                .filter_map(|(at, output)| match output {
+                    Output::End { mind, .. } if stored.is_some_and(|stored| stored < at) => {
+                        Some(mind.as_str())
+                    }
                     _ => None,
                 })
                 .collect();
-            ensure!(self, ends == CHILDREN, "the mind ended, and ended {ends:?}");
+            ensure!(
+                self,
+                ends == CHILDREN,
+                "the mind ended, and ended {ends:?} once it had"
+            );
             self.host.perform(outputs);
             self.trace.push("End".into());
             self.check(abandoned)?;

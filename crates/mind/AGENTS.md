@@ -12,10 +12,10 @@ forks, and the `Store` trait (`src/store.rs`).
   heard, and every tool use of the step that has not started does not run,
   the mind's own tools and uses waiting for a hand that is away included.
   What has started runs on: calls on hands, and a `tell` or an `end` on
-  its way. A summary is never given up, and nothing started is cancelled: only an
-  interrupt does that. A message from the parent or a child (`from`) steers
-  nothing: it joins the next request, so a chatty child cannot starve its
-  parent's model.
+  its way. A summary is never given up, and nothing started is cancelled:
+  only an interrupt does that. A message from the parent or a child
+  (`from`) steers nothing: it joins the next request, so a chatty child
+  cannot starve its parent's model.
 - A visual stall records a `stalled` note before asking for the final
   answer. Keep the tool definitions for replay of earlier calls. Discard
   every tool use in that answer before recording its text or dispatching.
@@ -70,12 +70,13 @@ forks, and the `Store` trait (`src/store.rs`).
   prompt. `Output::Watch` and `Output::Retry` live in the host's memory
   only: a mind watches, or waits the whole wait, again when it loads
   (`Mind::start`).
-- A mind that ends ends every child it forked (`Output::End`, after its
-  `Ended`), and its `end` tool ends only a child of its own, under a key
-  made from the tool use as a `tell` is. Fork kin alone: a mind made from
-  another's history is none. What survives a stop between a parent's end
-  and its children's is decided by `orphans`, which a host ends when it
-  opens.
+- A mind that ends ends every child it forked or spawned (`Output::End`,
+  after its `Ended`), and its `end` tool ends only a child of its own, under
+  a key made from the tool use as a `tell` is. An end whose child had ended
+  already, whoever ended it, has done what it was for. Fork kin alone: a
+  mind made from another's history is none. What a stop between a parent's
+  end and its descendants' leaves running is `orphans`, which a host ends
+  before it opens.
 - A mind holds only the end of its history: everything after its last
   summary, which carries what it needs from before (`from`, `hands`,
   `lastCall`, `forksLeft`, `parent`, `children`, `switched`, `background`,

@@ -56,7 +56,7 @@ pub enum MindTool {
     Tell,
     /// `wait`: waits for children to end their turns.
     Wait,
-    /// `end`: ends one of the mind's children, and every mind it forked.
+    /// `end`: ends one of the mind's children, and every mind it made.
     End,
     /// `background`: runs a hand tool without waiting for it, and wakes
     /// the mind when it ends.
@@ -173,8 +173,9 @@ impl MindTool {
             }
             Self::End => {
                 "End one of your children, once its work is done or no longer needed, and \
-                 every mind it forked or spawned: each stops at once, and lets its hands go, \
-                 their copies deleted. It cannot be undone."
+                 every mind it forked or spawned: each stops at once and lets its hands go, \
+                 and their copies are deleted, with any change in them you have not brought \
+                 back first. It cannot be undone."
             }
             Self::Background => {
                 "Run one of your hand tools in the background, and go on without its result: \

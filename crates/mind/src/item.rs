@@ -173,8 +173,8 @@ pub enum Item {
         last_call: CallId,
     },
     /// The mind ended: it let every hand go, asks its model no more, and
-    /// takes no prompt, and every child it forked ends with it. Its history
-    /// stays, for the minds made from it.
+    /// takes no prompt, and every child it forked or spawned ends with it.
+    /// Its history stays, for the minds made from it.
     Ended,
     /// The mind stopped without asking its model, and waits for a prompt.
     Paused {

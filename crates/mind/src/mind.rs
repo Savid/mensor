@@ -89,11 +89,12 @@ pub enum Output {
         after: Duration,
     },
     /// End the child `mind` as [`Mind::end`] does, and so every mind it
-    /// forked, unless it has ended, and answer with [`Mind::told`] under
-    /// `key`: [`Untold::Ended`] if it had. A host ends it on a task of its
-    /// own, as it says an [`Output::Tell`]. A host that opens ends every
-    /// mind whose parent has ended ([`orphans`](crate::orphans)), as one
-    /// that stopped before it ended them would leave them.
+    /// forked or spawned, unless it has ended, and answer with [`Mind::told`]
+    /// under `key`: [`Untold::Ended`] if it had. A host ends it on a task of
+    /// its own, as it says an [`Output::Tell`]. A host that opens ends every
+    /// mind with a fork ancestor that has ended
+    /// ([`orphans`](crate::orphans)), as one that stopped before it ended
+    /// them would leave them.
     End {
         /// The child.
         mind: Name,
@@ -1534,7 +1535,8 @@ impl Mind {
     /// The mind a message went to has it, or the child an end went to has
     /// ended, or neither could be done. `key` is the one the
     /// [`Output::Tell`] or [`Output::End`] carried. A message to a mind that
-    /// has ended did not run, and nor did an end.
+    /// has ended did not run, but an end did what it was for: a child that
+    /// had ended, whoever ended it, has ended.
     pub fn told(&mut self, key: &str, result: Result<(), Untold>) -> Vec<Output> {
         let mut outputs = Vec::new();
         let Some(telling) = self.telling.take_if(|telling| telling.key == key) else {
@@ -1542,11 +1544,10 @@ impl Mind {
         };
         if self.outcome_of(&telling.tool_use).is_none() {
             let outcome = match result {
-                Ok(()) if telling.ends => Outcome::Output(json!({ "ended": telling.to })),
-                Ok(()) => Outcome::Output(json!({ "told": telling.to })),
-                Err(ended @ Untold::Ended(_)) if telling.ends => {
-                    Outcome::NotRun(format!("{ended}. {}", self.kin_line()))
+                Ok(()) | Err(Untold::Ended(_)) if telling.ends => {
+                    Outcome::Output(json!({ "ended": telling.to }))
                 }
+                Ok(()) => Outcome::Output(json!({ "told": telling.to })),
                 Err(ended @ Untold::Ended(_)) => Outcome::NotRun(ended.to_string()),
                 Err(Untold::Failed(error)) => Outcome::Error(error),
             };
@@ -1634,15 +1635,15 @@ impl Mind {
         Ok(outputs)
     }
 
-    /// Ends the mind, from outside its conversation or by its parent's
-    /// `end`: its turn stops, every hand is let go, and from then on it
-    /// asks its model nothing and takes no prompt. A tool use that had not
-    /// started does not run, a call a hand was sent and did not answer is
-    /// unknown, and a message on its way may have arrived. Once its end is
-    /// stored, every child it forked is ended ([`Output::End`]), and so
+    /// Ends the mind, from outside its conversation or by its parent's `end`:
+    /// its turn stops, every hand is let go, and from then on it asks its
+    /// model nothing and takes no prompt. A tool use that had not started
+    /// does not run, a call a hand was sent and did not answer is unknown,
+    /// and a message on its way may have arrived. Once its end is stored,
+    /// every child it forked or spawned is ended ([`Output::End`]), and so
     /// theirs as they end; a mind made from its history is no kin, and
-    /// carries on. Its history stays, for the minds made from it. A mind
-    /// that has ended does nothing.
+    /// carries on. Its history stays, for the minds made from it. A mind that
+    /// has ended does nothing.
     pub fn end(&mut self) -> Vec<Output> {
         let mut outputs = Vec::new();
         if self.ended {
@@ -2765,8 +2766,7 @@ impl Mind {
     }
 
     /// What `end`, used as `id` with `input` in the step at `step_at`, does
-    /// next. Only one of the mind's own children is ended: whether it has
-    /// ended already, its host says.
+    /// next. Only one of the mind's own children is ended.
     fn end_child(&self, id: &str, input: &Value, step_at: usize) -> Next {
         let mind = input["mind"].as_str().and_then(|mind| Name::new(mind).ok());
         let Some(mind) = mind.filter(|mind| self.kin.children.contains(mind)) else {

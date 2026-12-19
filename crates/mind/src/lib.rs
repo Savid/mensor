@@ -30,7 +30,7 @@
 //!   which asks a hand to clone itself, and the history records where the
 //!   child parts from its parent. Parent and children talk through tools of
 //!   their own: one tells the other, and a parent waits for its children,
-//!   and ends them; a mind that ends ends every child it forked.
+//!   and ends them; a mind that ends ends every child it forked or spawned.
 //!
 //! The mind checks for four repetitions of a visual cycle of up to four
 //! calls, identical views and results across targets, and repeated errors

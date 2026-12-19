@@ -44,7 +44,7 @@ pub struct Hosting {
     /// `background`, which brings `cancel` with it; `''` offers none. Each
     /// is still shown only while it applies. `POST /v1/minds/{m}/release`
     /// lets a hand go, and `POST /v1/minds/{m}/end` ends a mind and what it
-    /// forked, whatever this says.
+    /// made, whatever this says.
     #[arg(long, default_value_t = Tools(MindTool::DEFAULT.to_vec()), value_parser = tools)]
     mind_tools: Tools,
     /// How many returns from the background may wake a mind at rest after

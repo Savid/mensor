@@ -10,11 +10,12 @@ client.
 - `Output::Tell` is delivered, and `Output::End` performed, on a task of
   its own: a mind's task never awaits another mind's. `Output::Retry` is
   a timer the mind's task holds, and the task stays awake while the mind
-  is `Retrying`. `Host::open` wakes every mind with work that needs no
-  hand, a retrying one included, and ends every mind whose parent has
-  ended (`mensor_mind::orphans`), so a stop between a parent's end and its
-  children's leaves none running. A resting mind's status comes from `Store::recent`, which
-  includes the items that name its hands and kin.
+  is `Retrying`. `Host::open` ends every live mind with a fork ancestor
+  that has ended (`mensor_mind::orphans`) before it returns, so none of
+  them runs, retries or takes a hand, then wakes every mind with work that
+  needs no hand, a retrying one included. A resting mind's status comes
+  from `Store::recent`, which includes the items that name its hands and
+  kin.
 - A hand reaches a host through `Host::connect`, which returns a
   `Connection`.
 - What a mind tells its followers goes down one ordered channel each, so a
