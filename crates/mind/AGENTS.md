@@ -10,11 +10,11 @@ forks, and the `Store` trait (`src/store.rs`).
   gives up a request for a step, ends a `wait` in progress with what it has
   heard, and every tool use of the step that has not started does not run,
   the mind's own tools and uses waiting for a hand that is away included.
-  What has started runs on: calls on hands, and a `tell` on its way. A
-  summary is never given up, and nothing started is cancelled: only an
-  interrupt does that. A message from the parent or a child (`from`) steers
-  nothing: it joins the next request, so a chatty child cannot starve its
-  parent's model.
+  What has started runs on: calls on hands, and a `tell` or an `end` on
+  its way. A summary is never given up, and nothing started is cancelled:
+  only an interrupt does that. A message from the parent or a child
+  (`from`) steers nothing: it joins the next request, so a chatty child
+  cannot starve its parent's model.
 - A `failed` item records the request's `seen`: a prompt stored from there
   on, as one that waited for a summary, is still owed an answer, and the
   mind asks once more for it.
@@ -51,6 +51,13 @@ forks, and the `Store` trait (`src/store.rs`).
   under a key made from the tool use, so a message sent again is the same
   prompt. `Output::Watch` lives in the host's memory only: a mind watches
   again when it loads (`Mind::start`).
+- A mind that ends ends every child it forked (`Output::End`, after its
+  `Ended`), and its `end` tool ends only a child of its own, under a key
+  made from the tool use as a `tell` is. An end whose child had ended
+  already, whoever ended it, has done what it was for. Fork kin alone: a
+  mind made from another's history is none. What a stop between a parent's
+  end and its descendants' leaves running is `orphans`, which a host ends
+  before it opens.
 - A mind holds only the end of its history: everything after its last
   summary, which carries what it needs from before (`from`, `hands`,
   `lastCall`, `forksLeft`, `parent`, `children`, `switched`, `background`,

@@ -5,7 +5,8 @@
 //! feeds it what happens (a prompt, a hand's `hello`, a result, a model's
 //! reply) and it answers with [`Output`]s for the host to perform in order:
 //! store an [`Item`], send a message to a hand, ask the model, make a child
-//! mind, tell another mind something, or watch for its children to rest.
+//! mind, tell another mind something, end a child, or watch for its children
+//! to rest.
 //!
 //! The history is the whole state. A mind rebuilt from its stored items with
 //! [`Mind::load`] carries on where the old one stopped. A mind made by a
@@ -28,7 +29,8 @@
 //! - **The mind decides forks.** Its model forks by a tool of the mind's own,
 //!   which asks a hand to clone itself, and the history records where the
 //!   child parts from its parent. Parent and children talk through tools of
-//!   their own: one tells the other, and a parent waits for its children.
+//!   their own: one tells the other, and a parent waits for its children,
+//!   and ends them; a mind that ends ends every child it forked.
 //!
 //! This crate is pure: no I/O, no clock and no randomness.
 
@@ -42,7 +44,7 @@ pub mod suite;
 mod tools;
 mod window;
 
-pub use fork::Fork;
+pub use fork::{Fork, orphans};
 pub use item::{Background, Block, HandRecord, Image, Item, Outcome, Quiet, Stop, Switch, Usage};
 pub use mensor_protocol::Media;
 pub use mind::{

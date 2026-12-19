@@ -306,12 +306,13 @@ impl<S: Storage> Object<S> {
                     }
                 }
                 // The hand cannot clone, so its mind forks nothing, lets no
-                // hand go, and has no parent or children to talk to.
+                // hand go, and has no parent or children to talk to or end.
                 Output::Close { .. }
                 | Output::Fork(_)
                 | Output::Tell { .. }
                 | Output::Watch { .. }
-                | Output::Unwatch { .. } => {}
+                | Output::Unwatch { .. }
+                | Output::End { .. } => {}
             }
         }
         self.store(&mut items)?;
