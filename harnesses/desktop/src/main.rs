@@ -110,7 +110,7 @@ impl Harness for Desktop {
     const NAME: &'static str = "desktop-harness";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const ABOUT: &'static str =
-        "A shared Linux desktop. Look for accessible elements or take a screenshot before input.";
+        "A shared desktop. Look for accessible elements or take a screenshot before input.";
 
     fn commands() -> Vec<Spec> {
         spec::commands()

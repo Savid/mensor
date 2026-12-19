@@ -9,7 +9,7 @@ pub(super) fn policy() -> Spec {
     .field(Field::choice(
         "backend",
         "wayland uses the user portal, mutter-test requires an isolated Docker or KVM lab.",
-        &["wayland", "x11", "mutter-test", "hyprland", "sway"],
+        &["wayland", "x11", "mutter-test", "hyprland", "sway", "macos"],
     ))
     .field(Field::line(
         "screen_lock",
@@ -75,7 +75,7 @@ pub(super) fn policy() -> Spec {
     ))
     .field(Field::texts(
         "launch",
-        "Allowed installed desktop file IDs, including .desktop. No launches by default.",
+        "Allowed desktop file IDs including .desktop or macOS bundle IDs. No launches by default.",
         32,
         (1, 200),
     ))
@@ -124,13 +124,13 @@ pub(super) fn commands() -> Vec<Spec> {
             .operand("window"),
         Spec::new(
             "apps",
-            "List launchable applications and their desktop file IDs.",
+            "List launchable applications and their desktop file or bundle IDs.",
         ),
         Spec::new(
             "launch",
             "Launch an explicitly permitted installed application.",
         )
-        .field(Field::line("app", "Desktop file ID including .desktop.", 1, 200).required())
+        .field(Field::line("app", "Desktop file ID including .desktop or macOS bundle ID.", 1, 200).required())
         .operand("app"),
         Spec::new("activate", "Invoke an accessible control's action.")
             .field(element())

@@ -1,9 +1,11 @@
 # desktop-harness
 
-A shared Linux desktop behind the [harness contract](../kit/HARNESS.md).
+A shared desktop behind the [harness contract](../kit/HARNESS.md).
 The Rust daemon owns the session, schema, timeouts and advisory screen lock.
 It runs one private Python 3 helper with embedded adapters for the Linux
-desktop libraries. Without a backend the binary opens no desktop.
+desktop libraries. The experimental [macOS backend](macos/README.md) uses
+a Swift helper in the target graphical session. Without a backend the
+binary opens no desktop.
 
 ## Run an isolated desktop
 
