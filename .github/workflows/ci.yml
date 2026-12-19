@@ -64,6 +64,8 @@ jobs:
           { zsh -fc 'autoload -U compaudit; compaudit' || true; } | xargs -r sudo chmod go-w
       - run: make tools
       - run: make check
+      # Exercise the embedded desktop driver in isolated Mutter and X11 sessions.
+      - run: make test-desktop
 
   # Each side built alone, the other's folder gone: what `make boundary`
   # misses, a path built at compile time included.

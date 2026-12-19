@@ -57,6 +57,7 @@ test-mensor:
 test-harnesses:
 	$(NEED_HARNESSES)
 	cargo test $(HARNESSES) --locked
+	python3 -IB harnesses/desktop/tests/hyprland_test.py
 
 # Neither side depends on the other, with any feature on (.cargo/boundary.jq), nor names a path
 # into it from a tracked file, nor links into it. A path built at compile time (concat!, build.rs)
@@ -122,6 +123,10 @@ test-mind: ## mind-harness against a real mensor serve, built from crates/mensor
 	[ -n "$$MENSOR_BIN" ] || cargo build --locked -p mensor
 	export MENSOR_BIN="$${MENSOR_BIN:-$$(cargo metadata --format-version 1 --no-deps --locked | jq -r .target_directory)/debug/mensor}"; \
 	cargo test --locked -p mind-harness --test serve -- --ignored
+
+.PHONY: test-desktop
+test-desktop: ## Exercise desktop-harness on disposable Wayland and X11 desktops in Docker
+	harnesses/desktop/docker/run.sh test
 
 .PHONY: test-tty
 test-tty: ## The hand against the real tty-harness, built from harnesses/tty unless TTY_HARNESS_BIN names one
