@@ -151,3 +151,23 @@ fn oversized_replies_are_distinct_from_eof() {
     let reply = mac.request(&json!({"backend":"macos"}), "status");
     assert_detail(&reply, "6 MiB");
 }
+
+#[test]
+fn a_helper_can_finish_cleanup_after_closing_its_socket() {
+    let mac = Mac::new();
+    mac.transport(
+        r#"
+import os, pathlib, time
+print(json.dumps({"reason":"done"}), flush=True)
+assert sys.stdin.read() == ""
+os.close(0)
+os.close(1)
+time.sleep(0.04)
+pathlib.Path(sys.argv[0]).with_name("cleaned").touch()
+"#,
+    );
+    let policy = json!({"backend":"macos"});
+    assert_eq!(mac.request(&policy, "state")["code"], 0);
+    assert_eq!(mac.request(&policy, "release")["code"], 0);
+    assert!(mac.dir.path().join("cleaned").exists());
+}

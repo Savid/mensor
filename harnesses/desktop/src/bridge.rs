@@ -117,17 +117,29 @@ impl Bridge {
 impl Drop for Bridge {
     fn drop(&mut self) {
         // Give a healthy helper time to close its portal session and release input.
+        let grace = Duration::from_millis(700);
+        let deadline = Instant::now() + grace;
         let socket = self.io.get_ref();
         let _ = socket.shutdown(std::net::Shutdown::Write);
-        if socket
-            .set_read_timeout(Some(Duration::from_millis(700)))
-            .is_err()
-            || !matches!(socket.take(1).read(&mut [0]), Ok(0))
-            // A broken transport can close its socket without exiting.
-            || !matches!(self.child.try_wait(), Ok(Some(_)))
+        if socket.set_read_timeout(Some(grace)).is_ok()
+            && matches!(socket.take(1).read(&mut [0]), Ok(0))
         {
-            let _ = self.child.kill();
+            // EOF can precede process exit. Spend only the remainder of the
+            // original shutdown budget on cleanup, even for a stuck transport.
+            loop {
+                match self.child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => {}
+                    Err(_) => break,
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                std::thread::sleep(left.min(Duration::from_millis(10)));
+            }
         }
+        let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
