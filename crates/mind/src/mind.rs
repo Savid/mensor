@@ -1936,6 +1936,11 @@ impl Mind {
     }
 
     /// A fork's clones exist: its children are made, then the fork stored.
+    ///
+    /// Each child shares the history up to the clone call, then starts with
+    /// what of it is not its own. A fresh one shares none of it, and starts
+    /// with its prompt alone: it numbers its calls above the clone call, as
+    /// one that shares the history does.
     fn forked(
         &mut self,
         id: CallId,
@@ -1944,26 +1949,32 @@ impl Mind {
         children: &[Name],
         outputs: &mut Vec<Output>,
     ) {
-        let prompts: Vec<String> = self
+        let input = self
             .last_step()
             .into_iter()
             .flat_map(|(_, content)| content)
             .find_map(|block| match block {
-                Block::ToolUse { id: of, input, .. } if of == tool_use => {
-                    input["prompts"].as_array().map(|prompts| {
-                        let prompts = prompts.iter().filter_map(Value::as_str);
-                        prompts.map(str::to_owned).collect()
-                    })
-                }
+                Block::ToolUse { id: of, input, .. } if of == tool_use => Some(input),
                 _ => None,
-            })
-            .unwrap_or_default();
+            });
+        let prompts: Vec<String> = input
+            .and_then(|input| input["prompts"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let fresh = input.is_some_and(|input| input["fresh"] == true);
         let at = self
             .items
             .iter()
             .rposition(|item| matches!(item, Item::Call { id: of, .. } if *of == id));
         let shared = at.map_or(self.items.len(), |at| at + 1);
-        let inherited = self.before + index(shared);
+        let inherited = if fresh {
+            0
+        } else {
+            self.before + index(shared)
+        };
         // None of the shared ones runs on the hand cloned: it was free to
         // clone.
         let running = background(&self.items[..shared]);
@@ -1981,29 +1992,35 @@ impl Mind {
             .map(|(name, _)| name.clone())
             .collect();
         for (child, prompt) in children.iter().zip(prompts) {
-            let mut items = vec![Item::Outcome {
-                tool_use: tool_use.to_owned(),
-                call: Some(id),
-                outcome: Outcome::Output(json!({"you": child, "parent": self.name})),
-            }];
-            let why = format!(
-                "it stayed with {} when this mind was forked from it",
-                self.name
-            );
-            items.extend(others.iter().map(|other| Item::Released {
-                hand: other.clone(),
-                reason: why.clone(),
-            }));
-            items.extend(running.iter().map(|call| Item::Returned {
-                call: call.call,
-                hand: call.hand.clone(),
-                outcome: Outcome::Unknown(why.clone()),
-                quiet: Some(Quiet::LetGo),
-                woke: false,
-            }));
+            let mut items = Vec::new();
+            // What it shares refers to the fork, and to hands and calls
+            // that stay with the parent.
+            if !fresh {
+                items.push(Item::Outcome {
+                    tool_use: tool_use.to_owned(),
+                    call: Some(id),
+                    outcome: Outcome::Output(json!({"you": child, "parent": self.name})),
+                });
+                let why = format!(
+                    "it stayed with {} when this mind was forked from it",
+                    self.name
+                );
+                items.extend(others.iter().map(|other| Item::Released {
+                    hand: other.clone(),
+                    reason: why.clone(),
+                }));
+                items.extend(running.iter().map(|call| Item::Returned {
+                    call: call.call,
+                    hand: call.hand.clone(),
+                    outcome: Outcome::Unknown(why.clone()),
+                    quiet: Some(Quiet::LetGo),
+                    woke: false,
+                }));
+            }
             items.push(Item::Parted {
                 parent: self.name.clone(),
                 left: share,
+                last_call: fresh.then_some(id),
             });
             items.push(Item::Prompt {
                 key: None,
@@ -3381,11 +3398,16 @@ impl Mind {
     }
 
     /// The id of the last call made, or 0: ids only grow, so the last is
-    /// the highest. A summary says what it was when it was written, and a
-    /// mind made from another's history what the other's was then.
+    /// the highest. A summary says what it was when it was written, a mind
+    /// made from another's history what the other's was then, and a fresh
+    /// fork's child the id of the call that cloned its hand.
     fn last_call(&self) -> CallId {
         let last = self.items.iter().rev().find_map(|item| match item {
-            Item::Call { id, .. } => Some(*id),
+            Item::Call { id, .. }
+            | Item::Parted {
+                last_call: Some(id),
+                ..
+            } => Some(*id),
             Item::Summary { last_call, .. } | Item::Branched { last_call, .. } => Some(*last_call),
             _ => None,
         });
@@ -3515,7 +3537,7 @@ fn note(hands: &mut BTreeMap<Name, Hand>, kin: &mut Kin, ended: &mut bool, item:
         }
         // A child's history holds its parent's: the parent's children are
         // its siblings.
-        Item::Parted { parent, left } => {
+        Item::Parted { parent, left, .. } => {
             // The hand it was forked onto is its own, not a clone it made.
             for known in hands.values_mut() {
                 known.record.cloned = false;

@@ -123,7 +123,9 @@ impl MindTool {
                 "Fork this conversation into child minds, one per prompt. Each child is given \
                  this conversation as it is now, a clone of one of your hands (a copy of it, its \
                  files included), and its own prompt, and then works on its own: this call only \
-                 starts them. Use wait to read what they answer, and tell to say more to one."
+                 starts them. Use wait to read what they answer, and tell to say more to one. \
+                 Set fresh for children with a different job than yours: each then starts with \
+                 its prompt alone, none of this conversation, so say all it needs there."
             }
             Self::CloneHand => {
                 "Clone one of your hands. The clone is a copy of it, its files included, and \
@@ -166,6 +168,8 @@ impl MindTool {
                     "prompts": {"type": "array", "items": {"type": "string"},
                         "minItems": 1, "maxItems": MAX_CHILDREN,
                         "description": "One prompt per child: what that child is to do."},
+                    "fresh": {"type": "boolean", "description":
+                        "True: each child starts with only its prompt, for a child with a different job. False, the default: each shares this conversation, for one continuing the same work."},
                 },
                 "required": ["prompts"],
             }),
@@ -245,6 +249,9 @@ pub(crate) fn children(input: &Value) -> Result<usize, String> {
         .filter(|count| (1..=MAX_CHILDREN).contains(count));
     let count =
         count.ok_or_else(|| format!("prompts are 1 to {MAX_CHILDREN} strings, one per child"))?;
+    if !matches!(input["fresh"], Value::Null | Value::Bool(_)) {
+        return Err("fresh is true or false".into());
+    }
     Ok(count)
 }
 

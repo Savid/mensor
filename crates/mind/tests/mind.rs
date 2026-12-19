@@ -3276,7 +3276,8 @@ fn a_fork_makes_its_children_before_it_is_stored() {
             },
             Item::Parted {
                 parent: name("m"),
-                left: Some(20)
+                left: Some(20),
+                last_call: None,
             },
             Item::Prompt {
                 key: None,
@@ -3342,6 +3343,78 @@ fn a_child_works_once_its_clone_says_hello() {
 }
 
 #[test]
+fn a_fresh_child_is_asked_with_its_prompt_alone_yet_keeps_its_kin_and_share() {
+    let mut host = Host::new();
+    host.attach(&cloning("a1", "boot-a"));
+    host.attach(&hand("b2", "boot-b"));
+    host.prompt("you are the chief justice: fork the justices, then write the ruling");
+    let prompt = "you are a justice: rule on count one";
+    host.reply(vec![own(
+        "tu_1",
+        "fork",
+        json!({"hand": "a1", "prompts": [prompt], "fresh": true}),
+    )]);
+    let (id, _) = clone_call(&mut host, "a1");
+    host.result_from("a1", id, Reply::Output(json!({})));
+    let fork = host.forks[0].clone();
+    assert_eq!((&fork.parent, fork.inherited), (&name("m"), 0));
+    assert_eq!(
+        host.stored.last(),
+        Some(&Item::Forked {
+            children: vec![fork.name.clone()],
+            left: Some(32)
+        })
+    );
+
+    // It waits for its clone, a new process that may have read what its
+    // original read.
+    let mut child = Host::around(
+        Mind::load(
+            fork.name.clone(),
+            0,
+            fork.items.clone(),
+            Settings::default(),
+        ),
+        fork.items.clone(),
+    );
+    assert_eq!(child.asked(), 0);
+    child.attach(&Hello {
+        mind: fork.name.clone(),
+        last_id: id,
+        ..cloning("a1", "boot-clone")
+    });
+    let told = notes(&child);
+    assert_eq!(told[0], format!("(From m:)\n\n{prompt}"));
+    assert!(
+        told[1..]
+            .iter()
+            .all(|note| note.starts_with("(Hand a1 joined.")),
+        "{told:?}"
+    );
+    assert_eq!(child.asked.last().unwrap().messages.len(), 1);
+
+    // It tells its parent, and forks from its share, numbering its calls
+    // above the one that cloned its hand.
+    child.reply(vec![own(
+        "tu_2",
+        "tell",
+        json!({"mind": "m", "text": "count one stands"}),
+    )]);
+    let (to, key, _) = child.told.pop().unwrap();
+    assert_eq!(to, name("m"));
+    let outputs = child.mind.told(&key, Ok(()));
+    child.perform(outputs);
+    child.reply(vec![own("tu_3", "fork", json!({"prompts": ["check"]}))]);
+    let (grandchild, _) = clone_call(&mut child, "a1");
+    assert_eq!(grandchild, id + 1);
+    child.result_from("a1", grandchild, Reply::Output(json!({})));
+    assert!(matches!(
+        child.stored.last(),
+        Some(Item::Forked { left: Some(15), .. })
+    ));
+}
+
+#[test]
 fn a_fork_whose_result_comes_again_after_a_stop_is_made_once() {
     let (host, id) = forking();
     // The host stopped after making the children, before storing the fork:
@@ -3399,7 +3472,8 @@ fn a_mind_forks_no_more_than_its_budget_allows() {
         host.forks[0].items[1],
         Item::Parted {
             parent: name("m"),
-            left: Some(0)
+            left: Some(0),
+            last_call: None,
         }
     );
     assert!(matches!(
@@ -4957,7 +5031,8 @@ fn a_mind_with_no_fork_limit_gives_its_children_none() {
     assert_eq!(host.forks.len(), 8);
     assert!(host.forks[0].items.contains(&Item::Parted {
         parent: name("m"),
-        left: None
+        left: None,
+        last_call: None,
     }));
     assert!(matches!(
         host.stored.last(),

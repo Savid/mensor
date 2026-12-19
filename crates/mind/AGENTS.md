@@ -70,6 +70,10 @@ forks, and the `Store` trait (`src/store.rs`).
   in flight and each call on a hand it left, `Released` for those hands,
   then `Branched`, which resets its kin and numbers its calls above every
   one its keeper made.
+- A fresh fork's child shares none of its parent's history: it starts with
+  `Parted`, whose `last_call` is the clone call's id so that its calls are
+  numbered as a plain child's are, then its prompt. It keeps everything else
+  a fork gives: the clone, the settings, its share and its kin.
 - Which of the mind's own tools are offered is `Settings::tools`; when each
   applies is `Table::new`. A fork leaves a mind's tools as they were, and
   its children start with the same.
