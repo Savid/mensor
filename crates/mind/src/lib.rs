@@ -30,12 +30,18 @@
 //!   child parts from its parent. Parent and children talk through tools of
 //!   their own: one tells the other, and a parent waits for its children.
 //!
+//! Four repetitions of an identical visual exchange or two-call cycle
+//! end tool use for that turn. The model gets one visible answer without
+//! tools. A new prompt restores the usual tools. This check compares stored
+//! image digests and results, allowing for renewed single-use references.
+//!
 //! This crate is pure: no I/O, no clock and no randomness.
 
 mod fork;
 mod item;
 mod mind;
 mod model;
+mod repetition;
 mod store;
 #[cfg(any(test, feature = "suite"))]
 pub mod suite;

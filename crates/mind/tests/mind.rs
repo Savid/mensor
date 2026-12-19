@@ -1211,6 +1211,100 @@ fn result_texts(host: &Host) -> Vec<String> {
         .collect()
 }
 
+fn visual_round(host: &mut Host, id: u64, width: u32, target: u64, progress: u64) {
+    host.reply(vec![Block::ToolUse {
+        id: format!("use_{id}"),
+        name: "bash".into(),
+        input: json!({"cursor": format!("r{id}"), "target":target}),
+    }]);
+    let output = json!({"result":{"cursor":format!("r{}", id+1), "progress":progress}});
+    host.result_from("a1", id, Reply::shown(output, vec![picture(width, 60)]));
+}
+
+fn stalled() -> Host {
+    let mut host = Host::with(Settings {
+        max_images: 2,
+        ..Settings::default()
+    });
+    host.attach(&hello("boot-1"));
+    host.prompt("check progress");
+    for id in 1..=4 {
+        assert!(!host.asked.last().unwrap().tools.is_empty());
+        visual_round(&mut host, id, 40, 1, 0);
+    }
+    host
+}
+
+#[test]
+fn visual_loop_finishes_once_even_when_references_rotate_and_images_trim() {
+    let mut host = stalled();
+    let last = host.asked.last().unwrap();
+    assert!(last.tools.is_empty());
+    assert!(!last.text_only);
+    assert!(
+        matches!(host.last_message().content.last(), Some(Content::Text(t)) if t.contains("Tools have stopped"))
+    );
+    host.reply(vec![text("No change was visible.")]);
+    assert_eq!(host.mind.state(), State::Idle);
+    host.prompt("new task");
+    assert!(!host.asked.last().unwrap().tools.is_empty());
+}
+
+#[test]
+fn visual_loop_cannot_be_overridden_by_an_unrequested_tool_use() {
+    let mut host = stalled();
+    host.sent();
+    host.reply(vec![bash("unexpected", "do it again")]);
+    assert!(host.sent().is_empty());
+    assert!(matches!(host.stored.last(), Some(Item::Failed { .. })));
+}
+
+#[test]
+fn visual_loop_can_be_interrupted_by_a_new_prompt() {
+    let mut host = stalled();
+    let seen = host.asked.last().unwrap().seen;
+    host.prompt("different request");
+    assert!(host.abandoned.contains(&seen));
+    assert!(!host.asked.last().unwrap().tools.is_empty());
+}
+
+#[test]
+fn visual_loop_requires_unchanged_actions_images_and_other_results() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("check progress");
+    for id in 1..=15 {
+        let (width, target, progress) = match id {
+            1..=5 => (u32::try_from(id).unwrap(), 1, 0),
+            6..=10 => (5, id, 0),
+            _ => (5, 10, id),
+        };
+        visual_round(&mut host, id, width, target, progress);
+        assert!(!host.asked.last().unwrap().tools.is_empty());
+    }
+}
+
+#[test]
+fn visual_loop_catches_alternating_calls_but_leaves_text_only_calls_alone() {
+    for images in [false, true] {
+        let mut host = Host::new();
+        host.attach(&hello("boot-1"));
+        host.prompt("check progress");
+        for id in 1..=8 {
+            host.reply(vec![bash(
+                &format!("use_{id}"),
+                if id % 2 == 1 { "draw" } else { "check" },
+            )]);
+            if images && id % 2 == 1 {
+                host.result_from("a1", id, Reply::shown(json!("same"), vec![picture(20, 10)]));
+            } else {
+                host.result(id, json!("same"));
+            }
+        }
+        assert_eq!(host.asked.last().unwrap().tools.is_empty(), images);
+    }
+}
+
 #[test]
 fn a_result_with_images_is_shown_with_them_and_kept_whole() {
     let mut host = Host::new();

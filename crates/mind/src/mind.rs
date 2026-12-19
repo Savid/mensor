@@ -482,6 +482,9 @@ struct Hand {
 #[derive(Clone, Debug)]
 struct Asking {
     seen: u64,
+    /// A final visible answer after a repeated visual action. Even a
+    /// provider that emits a tool use without tools cannot run another call.
+    finishing: bool,
     /// Whether the model was asked for a summary, not a step.
     summary: bool,
     /// Whether this request included image bytes.
@@ -1159,7 +1162,14 @@ impl Mind {
             stop,
             usage,
         } = reply;
-        let item = if asking.summary {
+        let item = if asking.finishing && content.iter().any(|b| matches!(b, Block::ToolUse { .. }))
+        {
+            Item::Failed {
+                error: "Repeated actions returned the same image. Further calls were stopped."
+                    .into(),
+                seen,
+            }
+        } else if asking.summary {
             let said: Vec<&str> = content
                 .iter()
                 .filter_map(|block| match block {
@@ -1789,9 +1799,10 @@ impl Mind {
                 }
                 Next::Ask if self.asking.is_none() && self.may_ask() => {
                     self.trim_due(outputs);
-                    let (request, under) = self.request();
+                    let (request, under, finishing) = self.request();
                     self.asking = Some(Asking {
                         seen: request.seen,
+                        finishing,
                         summary: request.text_only,
                         images: request.messages.iter().flat_map(|m| &m.content).any(|part|
                             matches!(part, Content::ToolResult { images, .. } if !images.is_empty())
@@ -2936,17 +2947,27 @@ impl Mind {
     /// when the conversation has outgrown what one request may hold. The
     /// fingerprint is taken from the request as it is sent, and decides
     /// whose reasoning its messages carry.
-    fn request(&self) -> (ModelRequest, String) {
+    fn request(&self) -> (ModelRequest, String, bool) {
         let mut request = self.unsaid();
+        let finishing = crate::repetition::visual_loop(&self.items);
+        if finishing {
+            // Keep this a visible, interruptible step. A text_only request
+            // is a private compaction summary on the hosts.
+            request.tools.clear();
+        }
         let under = request.fingerprint();
         let max = self.settings.max_results;
         let images = self.settings.images;
         request.messages = window(&self.items, self.before, max, images, &under);
-        if self.is_full(&request.messages) {
+        if finishing && let Some(last) = request.messages.last_mut() {
+            last.content.push(Content::Text(
+                "Repeated actions returned the same image and result. Tools have stopped for this turn. Briefly report what was verified and what remains unresolved. Do not claim an unverified change.".into(),
+            ));
+        } else if self.is_full(&request.messages) {
             request.messages = to_summarise(&self.items, self.before, SUMMARISE, max, &under);
             request.text_only = true;
         }
-        (request, under)
+        (request, under, finishing)
     }
 
     /// The next request with no messages yet: what its fingerprint is
