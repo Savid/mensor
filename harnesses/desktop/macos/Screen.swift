@@ -159,13 +159,16 @@ extension Desktop {
         return answer
     }
 
-    func changed() async throws -> Object {
+    func changed(button: String? = nil) async throws -> Object {
         reset()
         guard auto else { throw Refusal("Stale frame. Take a screenshot.") }
         await events.settle(since: beforeInput, milliseconds: 140)
-        var result = try await snapshot([:], ["input_sent": false])
+        var facts: Object = ["input_sent": false]
+        facts["requested_button"] = button
+        var result = try await snapshot([:], facts)
         result["reason"] = "changed"
-        result["detail"] = "Frame or focus changed. No input sent."
+        result["detail"] = button.map { "Frame or focus changed. No \($0) click sent." }
+            ?? "Frame or focus changed. No input sent."
         return result
     }
 
@@ -173,10 +176,13 @@ extension Desktop {
         guard images && CGPreflightScreenCaptureAccess() && CGPreflightPostEventAccess() && AXIsProcessTrusted() else {
             throw Refusal("Input requires Accessibility, Screen Recording and images enabled")
         }
-        guard let previous = frame, previous.token == args["frame"] as? String else { return try await changed() }
+        let requested = cmd == "click" ? (args["button"] as? String ?? "left") : nil
+        guard let previous = frame, previous.token == args["frame"] as? String else {
+            return try await changed(button: requested)
+        }
         reset()
         let next = try await capture(max(previous.image.width, previous.image.height))
-        guard previous.matches(next) else { return try await changed() }
+        guard previous.matches(next) else { return try await changed(button: requested) }
         // A regular app can own the desktop while all windows are closed.
         // Permit a mouse action only if the same app still owns it.
         guard previous.front != nil || (previous.desktopOwner != nil && previous.desktopOwner == regularOwner) else {
@@ -223,7 +229,7 @@ extension Desktop {
             }
         default:
             let pt = try previous.point(args)
-            let button = args["button"] as? String ?? "left"
+            let button = requested ?? "left"
             let (mouse, down, up): (CGMouseButton, CGEventType, CGEventType)
             switch button {
             case "middle": (mouse, down, up) = (.center, .otherMouseDown, .otherMouseUp)
@@ -239,8 +245,14 @@ extension Desktop {
                 let target = ClickCycles.Target(display: previous.display, source: previous.front?.id,
                     point: pt, button: button, double: args["double"] as? Bool == true)
                 if cycles.blocked(target) {
-                    return reply(["input_sent": false, "button": button], "bound",
-                                 "Repeated click and window close at the same point. No input sent.")
+                    let facts: Object = ["input_sent": false, "requested_button": button]
+                    let detail = "Repeated \(button) click and window close at the same point. No input sent."
+                    guard auto, var result = try? await snapshot([:], facts) else {
+                        return reply(facts, "bound", detail)
+                    }
+                    result["reason"] = "bound"
+                    result["detail"] = detail
+                    return result
                 }
                 cycles.clicked(target)
                 for count in 1...(target.double ? 2 : 1) {
