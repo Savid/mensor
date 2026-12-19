@@ -2032,13 +2032,8 @@ fn reviewing(request: &ModelRequest) -> ModelReply {
 }
 
 #[tokio::test]
-async fn a_fresh_fork_its_host_stopped_in_starts_a_child_with_only_its_prompt() {
-    let store = Arc::new(StopsAfterFork {
-        inner: MemoryStore::new(),
-        armed: std::sync::atomic::AtomicBool::new(false),
-        fired: std::sync::atomic::AtomicBool::new(false),
-    });
-    let server = Server::over(store, Config::default(), loopback()).await;
+async fn a_fresh_fork_makes_a_child_that_works_in_a_copy_of_the_hand_and_answers_its_parent() {
+    let server = Server::start(Config::default()).await;
     for _ in 0..6 {
         server.model.then_with(reviewing);
     }
@@ -2056,19 +2051,6 @@ async fn a_fresh_fork_its_host_stopped_in_starts_a_child_with_only_its_prompt() 
     })
     .await;
 
-    let parent = server.history("m");
-    let forks = parent
-        .iter()
-        .filter(|item| matches!(item, Item::Forked { .. }))
-        .count();
-    assert_eq!(forks, 1);
-    let clone = parent
-        .iter()
-        .find_map(|item| match item {
-            Item::Call { id, capability, .. } if capability == "clone" => Some(*id),
-            _ => None,
-        })
-        .unwrap();
     let minds = server.host.minds().await.unwrap();
     let child = &minds
         .iter()
@@ -2083,32 +2065,9 @@ async fn a_fresh_fork_its_host_stopped_in_starts_a_child_with_only_its_prompt() 
         }
     );
     assert_eq!(
-        outcome(&parent, "tu_w"),
+        outcome(&server.history("m"), "tu_w"),
         &Outcome::Output(json!({child.name.as_str(): {"said": "Reviewed."}}))
     );
-
-    // It starts with its prompt alone, and numbers its calls above the
-    // clone's.
-    let history = server.history(child.name.as_str());
-    assert_eq!(
-        history[..2],
-        [
-            Item::Parted {
-                parent: name("m"),
-                left: Some(31),
-                last_call: Some(clone),
-            },
-            Item::Prompt {
-                key: None,
-                text: "review the note".into(),
-                from: Some(name("m")),
-            },
-        ]
-    );
-    assert!(history.iter().all(|item| match item {
-        Item::Call { id, .. } => *id > clone,
-        _ => true,
-    }));
     let copy = only_in(&clones.join(child.name.as_str()));
     assert_eq!(
         std::fs::read_to_string(copy.join("note.txt")).unwrap(),

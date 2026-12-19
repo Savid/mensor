@@ -72,8 +72,11 @@ forks, and the `Store` trait (`src/store.rs`).
   one its keeper made.
 - A fresh fork's child shares none of its parent's history: it starts with
   `Parted`, whose `last_call` is the clone call's id so that its calls are
-  numbered as a plain child's are, then its prompt. It keeps everything else
-  a fork gives: the clone, the settings, its share and its kin.
+  numbered as a plain child's are, then what it would have learned from that
+  history (the switch in force, and the `Attached` of the hand it is forked
+  onto), then its prompt. The window tells it who its parent is. It keeps
+  everything else a fork gives: the clone, the settings, its share and its
+  kin.
 - Which of the mind's own tools are offered is `Settings::tools`; when each
   applies is `Table::new`. A fork leaves a mind's tools as they were, and
   its children start with the same.

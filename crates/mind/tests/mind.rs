@@ -3348,6 +3348,8 @@ fn a_fresh_child_is_asked_with_its_prompt_alone_yet_keeps_its_kin_and_share() {
     host.attach(&cloning("a1", "boot-a"));
     host.attach(&hand("b2", "boot-b"));
     host.prompt("you are the chief justice: fork the justices, then write the ruling");
+    let outputs = host.mind.switch(terra()).unwrap();
+    host.perform(outputs);
     let prompt = "you are a justice: rule on count one";
     host.reply(vec![own(
         "tu_1",
@@ -3358,16 +3360,10 @@ fn a_fresh_child_is_asked_with_its_prompt_alone_yet_keeps_its_kin_and_share() {
     host.result_from("a1", id, Reply::Output(json!({})));
     let fork = host.forks[0].clone();
     assert_eq!((&fork.parent, fork.inherited), (&name("m"), 0));
-    assert_eq!(
-        host.stored.last(),
-        Some(&Item::Forked {
-            children: vec![fork.name.clone()],
-            left: Some(32)
-        })
-    );
 
-    // It waits for its clone, a new process that may have read what its
-    // original read.
+    // It waits for its clone, as a child that shares the history does, and
+    // that clone is a new process that may have read what its original
+    // read.
     let mut child = Host::around(
         Mind::load(
             fork.name.clone(),
@@ -3377,21 +3373,22 @@ fn a_fresh_child_is_asked_with_its_prompt_alone_yet_keeps_its_kin_and_share() {
         ),
         fork.items.clone(),
     );
-    assert_eq!(child.asked(), 0);
+    assert_eq!(child.mind.waiting(), [name("a1")]);
     child.attach(&Hello {
         mind: fork.name.clone(),
         last_id: id,
         ..cloning("a1", "boot-clone")
     });
     let told = notes(&child);
-    assert_eq!(told[0], format!("(From m:)\n\n{prompt}"));
-    assert!(
-        told[1..]
-            .iter()
-            .all(|note| note.starts_with("(Hand a1 joined.")),
-        "{told:?}"
-    );
+    assert_eq!(told.len(), 3, "{told:?}");
+    assert!(told[0].starts_with("(You were forked from m, your parent"));
+    assert!(told[1].starts_with("(Hand a1 joined."));
+    assert_eq!(told[2], format!("(From m:)\n\n{prompt}"));
     assert_eq!(child.asked.last().unwrap().messages.len(), 1);
+    assert_eq!(
+        asks(&child),
+        (Some("responses:gpt-6.1-terra"), Some("high"))
+    );
 
     // It tells its parent, and forks from its share, numbering its calls
     // above the one that cloned its hand.

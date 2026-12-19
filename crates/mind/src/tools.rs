@@ -249,9 +249,6 @@ pub(crate) fn children(input: &Value) -> Result<usize, String> {
         .filter(|count| (1..=MAX_CHILDREN).contains(count));
     let count =
         count.ok_or_else(|| format!("prompts are 1 to {MAX_CHILDREN} strings, one per child"))?;
-    if !matches!(input["fresh"], Value::Null | Value::Bool(_)) {
-        return Err("fresh is true or false".into());
-    }
     Ok(count)
 }
 

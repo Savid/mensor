@@ -408,6 +408,19 @@ impl<'a> Notes<'a> {
                     held: *quiet == Some(Quiet::Held) && !std::mem::replace(&mut self.held, true),
                 });
             }
+            // A fresh child is told who its parent is: it shares nothing
+            // that says so.
+            Item::Parted {
+                parent,
+                last_call: Some(_),
+                ..
+            } => {
+                self.held = false;
+                format!(
+                    "(You were forked from {parent}, your parent, with none of its conversation. \
+                     It reads what you say last.)"
+                )
+            }
             // A mind made from this one starts afresh.
             Item::Parted { .. } | Item::Branched { .. } => {
                 self.held = false;

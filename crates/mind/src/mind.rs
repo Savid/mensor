@@ -1964,6 +1964,7 @@ impl Mind {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
+        // Anything but true is a plain fork, as it was before fresh.
         let fresh = input.is_some_and(|input| input["fresh"] == true);
         let at = self
             .items
@@ -2022,6 +2023,9 @@ impl Mind {
                 left: share,
                 last_call: fresh.then_some(id),
             });
+            if fresh {
+                items.extend(self.learned(shared, hand));
+            }
             items.push(Item::Prompt {
                 key: None,
                 text: prompt,
@@ -2045,6 +2049,20 @@ impl Mind {
             left: kept,
         };
         self.append(item, outputs);
+    }
+
+    /// What a fork's child that shares the first `shared` items it holds
+    /// learns from them, and a fresh one is told: the model this mind asks
+    /// then, and the hand it is forked onto, which it waits for until its
+    /// clone says hello.
+    fn learned(&self, shared: usize, hand: &Name) -> Vec<Item> {
+        let switched = in_force(&self.items[..shared]).cloned().map(Item::Switched);
+        let attached = self.hands.get(hand).map(|known| Item::Attached {
+            hand: hand.clone(),
+            boot: known.record.boot.clone(),
+            capabilities: known.record.capabilities.clone(),
+        });
+        switched.into_iter().chain(attached).collect()
     }
 
     /// Stores a call's outcome as unknown. A clone that may have been made
