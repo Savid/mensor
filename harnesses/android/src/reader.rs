@@ -78,12 +78,13 @@ pub struct Shot {
     pub jpeg: Vec<u8>,
 }
 
-/// Why the helper did not do something: it is not there or broke (`Lost`; the caller may do it another way), or it
-/// answered that it could not (`Said`).
+/// What is known about delivery when the helper fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failed {
-    /// The helper is not there or broke.
+    /// The helper did not receive a complete request. A fallback is safe.
     Lost(String),
+    /// The request was sent but the result is unknown. Never repeat an input.
+    Unconfirmed(String),
     /// The helper answered that it could not, saying why.
     Said(String),
 }
@@ -91,7 +92,7 @@ pub enum Failed {
 impl std::fmt::Display for Failed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Failed::Lost(why) | Failed::Said(why) => f.write_str(why),
+            Failed::Lost(why) | Failed::Unconfirmed(why) | Failed::Said(why) => f.write_str(why),
         }
     }
 }
@@ -289,12 +290,14 @@ impl Helper {
         let Some(running) = self.running.as_mut() else {
             return Err(Failed::Lost("the reader is not running".to_owned()));
         };
+        // BufferedReader can accept an unterminated final line at EOF. Once
+        // writing starts, even a pipe failure cannot prove no input ran.
         let answer = running
             .stdin
             .write_all(request.as_bytes())
             .and_then(|()| running.stdin.write_all(b"\n"))
             .and_then(|()| running.stdin.flush())
-            .map_err(|e| format!("the reader was not asked: {e}"))
+            .map_err(|e| format!("reader request write failed: {e}"))
             .and_then(|()| {
                 running
                     .said
@@ -309,7 +312,7 @@ impl Helper {
             Ok(Said::Err(why)) => Err(Failed::Said(format!("the reader said: {why}"))),
             Ok(Said::Broken(why)) | Err(why) => {
                 self.close();
-                Err(Failed::Lost(why))
+                Err(Failed::Unconfirmed(why))
             }
             Ok(said) => Ok(said),
         }
@@ -317,7 +320,7 @@ impl Helper {
 
     fn unexpected<T>(&mut self, said: &Said) -> Result<T, Failed> {
         self.close();
-        Err(Failed::Lost(format!("the reader answered {said:?}")))
+        Err(Failed::Unconfirmed(format!("the reader answered {said:?}")))
     }
 }
 

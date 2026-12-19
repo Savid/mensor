@@ -305,12 +305,10 @@ fn ids_do_not_outlive_an_action_or_a_change_of_front() {
     call(&mut phone, "look", &[]);
     device(&mut phone).now = "sub";
     let tap = call(&mut phone, "tap", &["e1"]);
-    assert_eq!(tap.reason(), Reason::Refused);
-    assert!(
-        tap.stopped.detail.contains("changed since the look"),
-        "{}",
-        tap.stopped.detail
-    );
+    assert_eq!(tap.reason(), Reason::Changed);
+    assert_eq!(tap.facts["input_sent"], false);
+    assert_eq!(tap.facts["elements"]["source"], "seen");
+    assert!(tap.view.contains("Text 21"));
     assert!(device(&mut phone).acts().is_empty());
 }
 
@@ -440,6 +438,7 @@ fn windows_that_cannot_be_trusted_are_refused() {
 #[test]
 fn each_step_of_a_type_checks_what_is_in_front() {
     let mut phone = phone();
+    device(&mut phone).moves.clear();
     guarded(&mut phone, "look", &[]);
     let typed = guarded(
         &mut phone,
@@ -514,19 +513,15 @@ fn a_tap_by_text_takes_the_one_element_showing_it_or_refuses() {
     let (none, acts) = tap("Text 99");
     assert_eq!((none.reason(), acts), (Reason::Refused, 0));
     // Of several, the one that can be tapped.
-    let table = Table {
-        lines: vec![String::new(); 2],
-        centres: vec![(1, 1), (2, 2)],
-        labels: vec![vec!["Wi-Fi".to_owned()], vec!["Wi-Fi".to_owned()]],
-        hints: vec![String::new(); 2],
-        actionable: vec![false, true],
-        left_out: 0,
-        hash: 0,
-        focus: String::new(),
-        page: false,
-        loading: false,
-    };
-    assert_eq!(table.find("wi-fi"), Ok(("e2".to_owned(), (2, 2))));
+    let mut nodes = vec![tree::Node::default(); 2];
+    for node in &mut nodes {
+        node.text = "Wi-Fi".to_owned();
+        node.flags.clickable = false;
+        node.bounds = Rect::of(1, 1, 50, 50);
+    }
+    nodes[1].flags.clickable = true;
+    let table = Table::read(&nodes, &window::parse(&settings().window).unwrap(), true);
+    assert_eq!(table.find("wi-fi"), Ok(1));
 }
 
 /// `steps` as the daemon gets it: its JSON on the command line.
@@ -1265,8 +1260,8 @@ fn steps_look_only_where_a_later_step_reads_the_elements() {
         .filter(|r| r.starts_with("uiautomator dump"))
         .count();
     assert_eq!(
-        dumps, 2,
-        "the swipe's look, which the tap by text reads though it asked for none, and the last"
+        dumps, 3,
+        "the swipe's look, the tap's target check, and the final look"
     );
     assert!(!reply.view.is_empty());
 }
@@ -1828,4 +1823,97 @@ fn net_shows_what_was_recorded_while_chrome_was_in_front_and_runs_as_a_step() {
         &[],
     );
     assert_eq!(denied.reason(), Reason::Refused);
+}
+
+#[test]
+fn replaced_controls_are_never_tapped_even_in_the_same_window() {
+    for args in [vec!["e1"], vec!["--text", "Text 1"]] {
+        let mut phone = phone();
+        guarded(&mut phone, "look", &[]);
+        let screen = &mut device(&mut phone).screens[0].1;
+        screen.xml = Ok(xml(&[(SETTINGS, "new_id", "New row", (1, 1, 20, 20))]));
+        let reply = guarded(&mut phone, "tap", &args);
+        assert_eq!(reply.reason(), Reason::Changed);
+        assert_eq!(reply.facts["input_sent"], false);
+        assert!(reply.view.contains("New row"));
+        assert!(device(&mut phone).acts().is_empty());
+    }
+}
+
+#[test]
+fn typing_stops_when_a_tap_navigates_within_the_same_package() {
+    let mut phone = phone();
+    guarded(&mut phone, "look", &[]);
+    let reply = guarded(&mut phone, "type", &["--element", "e3", "--submit", "Text"]);
+    assert_eq!(reply.reason(), Reason::Guard);
+    assert_eq!(device(&mut phone).acts().len(), 1);
+}
+
+#[test]
+fn an_unconfirmed_launch_stops_the_batch_before_input() {
+    let mut phone = phone();
+    device(&mut phone).now = "home";
+    device(&mut phone).moves.clear();
+    let reply = steps(
+        &mut phone,
+        &json!([
+            {"cmd":"launch","package":SETTINGS,"settle_ms":0},
+            {"cmd":"key","key":"enter","settle_ms":0}
+        ]),
+    );
+    assert_eq!(reply.reason(), Reason::Bound, "{}", reply.stopped.detail);
+    assert_eq!(reply.facts["steps"]["ran"], 1);
+    assert_eq!(device(&mut phone).acts().len(), 1);
+}
+
+#[test]
+fn an_incomplete_view_cannot_confirm_text_disappeared() {
+    let mut phone = phone();
+    let mut rows = vec![(SETTINGS, "", "Text 1", (10, 10, 50, 50)); 301];
+    rows.push((SETTINGS, "", "Last row", (10, 90, 50, 130)));
+    device(&mut phone).screens[0].1.xml = Ok(xml(&rows));
+    let reply = guarded(
+        &mut phone,
+        "wait",
+        &["--gone", "Last row", "--timeout_ms", "20"],
+    );
+    assert_eq!(reply.reason(), Reason::Bound);
+    assert!(reply.stopped.detail.contains("incomplete"));
+}
+
+#[test]
+fn a_background_label_change_does_not_block_the_same_target() {
+    let mut phone = phone();
+    let rows = |label| {
+        xml(&[
+            (SETTINGS, "choose", "Choose", (10, 10, 50, 50)),
+            (SETTINGS, "clock", label, (10, 90, 50, 130)),
+        ])
+    };
+    device(&mut phone).screens[0].1.xml = Ok(rows("12:00"));
+    guarded(&mut phone, "look", &[]);
+    device(&mut phone).screens[0].1.xml = Ok(rows("12:01"));
+    let reply = guarded(&mut phone, "tap", &["--text", "Choose", "--settle_ms", "0"]);
+    assert_eq!(reply.reason(), Reason::Done);
+    assert_eq!(device(&mut phone).acts().len(), 1);
+}
+
+#[test]
+fn a_denied_overlay_blocks_a_cached_control_without_returning_its_contents() {
+    let mut phone = phone();
+    guarded(&mut phone, "look", &[]);
+    let mut windows = bars((SETTINGS, SETTINGS_TITLE, true));
+    windows.push((CHAT, "Permission", true));
+    let screen = &mut device(&mut phone).screens[0].1;
+    screen.window = fake::dumpsys(
+        SETTINGS_TITLE,
+        Some(("com.android.settings/.Settings", 41)),
+        &windows,
+        false,
+    );
+    screen.xml = Ok(xml(&[(CHAT, "", "Private", (10, 10, 50, 50))]));
+    let reply = guarded(&mut phone, "tap", &["e1"]);
+    assert_eq!(reply.reason(), Reason::Refused);
+    assert!(!reply.view.contains("Private"));
+    assert!(device(&mut phone).acts().is_empty());
 }

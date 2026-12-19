@@ -451,8 +451,10 @@ impl<R: Run> Android<R> {
                     self.acted_fast = true;
                     return Ok(());
                 }
-                // It answered: the act was tried and refused, so it is not tried again another way.
                 Err(Failed::Said(why)) => return Err(why),
+                Err(Failed::Unconfirmed(why)) => {
+                    return Err(format!("input may have been sent: {why}"));
+                }
                 Err(Failed::Lost(why)) => {
                     eprintln!("the fast reader injected nothing, cmd input does it: {why}");
                 }
@@ -552,6 +554,37 @@ fn input_text(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::fake::Script;
+
+    #[test]
+    fn a_missing_injection_acknowledgement_never_replays_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("requests");
+        let path = log.to_str().unwrap();
+        for answer in ["exit 0", "echo garbage", "echo ready"] {
+            let script =
+                format!(r#"echo ready; read -r request; echo "$request" > "$1"; {answer}"#);
+            let reader =
+                crate::reader::Helper::program("/bin/sh", &["-c", &script, "reader", path]);
+            let mut phone = Android::with_reader(Script::default(), Box::new(reader));
+            let why = phone.act(&Act::Key(Key::Enter)).unwrap_err();
+            assert!(why.contains("input may have been sent"), "{why}");
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap(),
+                "key KEYCODE_ENTER\n"
+            );
+            assert!(phone.run.ran.is_empty());
+            std::fs::remove_file(&log).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_reader_that_cannot_start_leaves_input_to_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = crate::reader::Helper::program(dir.path().join("missing"), &[]);
+        let mut phone = Android::with_reader(Script::default(), Box::new(reader));
+        phone.act(&Act::Key(Key::Enter)).unwrap();
+        assert_eq!(phone.run.ran, ["cmd input keyevent KEYCODE_ENTER"]);
+    }
 
     #[test]
     fn each_act_runs_the_tool_that_does_it() {

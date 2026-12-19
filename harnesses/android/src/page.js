@@ -33,6 +33,11 @@
     const box = clip(e.getBoundingClientRect());
     if (!box || e.disabled || !shown(e) || !reached(e, box)) continue;
     const tag = e.tagName, role = e.getAttribute('role'), type = (e.getAttribute('type') || '').toLowerCase();
+    // Keep a password field's geometry, without reading its value or labels.
+    if (tag === 'INPUT' && type === 'password') {
+      items.push(['edit', '', box, '', false]);
+      continue;
+    }
     const aria = e.getAttribute('aria-label');
     let kind = tag === 'A' || role === 'link' ? 'link' : 'button', text = '', hint = '', checked = false;
     if (tag === 'INPUT' && type === 'hidden') continue;

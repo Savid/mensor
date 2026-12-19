@@ -597,7 +597,7 @@ public final class Reader {
         StringBuilder xml = new StringBuilder(64 * 1024);
         xml.append("<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation=\"0\">");
         count = 0;
-        node(xml, root, 0, 0, clip);
+        node(xml, root, 0, 0, clip, false);
         xml.append("</hierarchy>");
         byte[] bytes = xml.toString().getBytes(StandardCharsets.UTF_8);
         String head = "ok " + (settled ? 1 : 0) + " " + age + " " + bytes.length + "\n";
@@ -608,7 +608,8 @@ public final class Reader {
         }
     }
 
-    private static void node(StringBuilder xml, AccessibilityNodeInfo n, int index, int depth, Rect clip) {
+    private static void node(StringBuilder xml, AccessibilityNodeInfo n, int index, int depth, Rect clip,
+            boolean insidePassword) {
         if (++count > MAX_NODES || depth > MAX_DEPTH) {
             return;
         }
@@ -619,12 +620,16 @@ public final class Reader {
         }
         xml.append("<node");
         attr(xml, "index", Integer.toString(index));
-        attr(xml, "text", n.getText());
+        // Keep the field identifiable without fetching its value or any labels inside it.
+        boolean password = insidePassword || n.isPassword();
+        if (!password) {
+            attr(xml, "text", n.getText());
+            attr(xml, "content-desc", n.getContentDescription());
+            attr(xml, "hint", n.getHintText());
+        }
         attr(xml, "resource-id", n.getViewIdResourceName());
         attr(xml, "class", n.getClassName());
         attr(xml, "package", n.getPackageName());
-        attr(xml, "content-desc", n.getContentDescription());
-        attr(xml, "hint", n.getHintText());
         attr(xml, "checkable", n.isCheckable());
         attr(xml, "checked", n.isChecked());
         attr(xml, "clickable", n.isClickable());
@@ -633,7 +638,7 @@ public final class Reader {
         attr(xml, "focused", n.isFocused());
         attr(xml, "scrollable", n.isScrollable());
         attr(xml, "long-clickable", n.isLongClickable());
-        attr(xml, "password", n.isPassword());
+        attr(xml, "password", password);
         attr(xml, "selected", n.isSelected());
         attr(xml, "bounds", "[" + bounds.left + "," + bounds.top + "][" + bounds.right + "," + bounds.bottom + "]");
         int children = n.getChildCount();
@@ -645,7 +650,7 @@ public final class Reader {
         for (int i = 0; i < children; i++) {
             AccessibilityNodeInfo child = n.getChild(i);
             if (child != null && child.isVisibleToUser()) {
-                node(xml, child, i, depth + 1, clip);
+                node(xml, child, i, depth + 1, clip, password);
             }
         }
         xml.append("</node>");

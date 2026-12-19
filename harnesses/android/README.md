@@ -45,7 +45,7 @@ otherwise), `left_out`, and `look_failed` when an action's look could not be rea
 | `swipe` | `from_x`, `from_y`, `to_x`, `to_y`, `ms` | as tap |
 | `type` | `text` (operand: printable ASCII, no `%s`), `element`, `submit` | as tap; guard after k of n steps |
 | `key` | `key` (operand): back, home, recents, enter, delete, tab, power, wake, volume_up, volume_down | as tap |
-| `launch` | `package` (operand) | done when it is in front; changed when another app is |
+| `launch` | `package` (operand) | done when the requested package is in front, changed if another app takes focus, bound if the old app stays in front |
 | `wait` | `text` or `gone`, `no_look`, `timeout_ms` (≤ 15000) | done (the text, or no target and the screen settled); changed (no target); guard; bound |
 | `net` | `id` (operand), `url_has`, `since_ms`, `limit` (≤ 200); with `id`: `from`, `bytes` (≤ 1 MiB) | done with the requests kept, one a line, or one in full; refused when the policy denies Chrome, or no such request is kept |
 | `steps` | `steps`: 1 to 12 of the commands above, each `{"cmd": …, its fields}` | done when every step is; else the first step's that was not, its detail `step k of n: …`; guard when a step after the first is refused; bound past 120 s |
@@ -89,7 +89,8 @@ The helper works the screen too, all in the one process:
   90 KB for a full screen.
 
 Each falls back to the shell's tools (`cmd input`, `dumpsys`, `screencap`) when the helper is not
-there; an injection the helper refuses is not tried again another way.
+there. Input falls back only before delivery begins. A missing or malformed acknowledgement
+leaves delivery uncertain, so the harness stops without repeating the input.
 
 One UiAutomation can be connected at a time. If the helper fails, it is killed and waited for before
 `uiautomator dump` reads instead; after three failures in a row the daemon uses `uiautomator dump` alone for 30 s, then
@@ -160,8 +161,19 @@ and `Network.getRequestPostData` for what it reports, and `Runtime.runIfWaitingF
 ## Element ids
 
 The daemon keeps the last look's element table, so ids from one request are used in the next. An action takes the
-ids away: after it, its own look's ids hold, or none when it did not look. A tap on an element is refused when the
-window in focus or the activity in front is not the one the look saw.
+ids away. Only the action's own look can supply new ids. Before tapping by id or text, including the
+tap in a targeted `type`, the harness reads the controls again and checks the selected row, bounds,
+window and visible overlays. If they changed and a fresh read succeeds, the result is `changed` with
+`input_sent: false` and the new observation. In a batch this flag describes only the stopped step.
+A change of activity or window focus during typing stops remaining input, including submit.
+Raw coordinates and typing without an element have no control identity to compare.
+
+A URL launch confirms which app is in front. Check the returned page separately for navigation success.
+A `gone` wait needs a listing with no omitted rows and no Chrome progress indicator. In a readable Chrome
+window it also needs page elements. This covers the observed view only.
+
+Password fields marked by Android and HTML password inputs omit their values from extracted controls.
+Screenshots, recorded network traffic and text supplied by the caller remain separate data sources.
 
 
 ## Steps
@@ -203,9 +215,11 @@ without `--policy` takes the daemon's. The harness has no list of its own.
   A busy display refuses the entire request immediately. The daemon discards old observations on
   reacquisition and closes the accessibility helper before releasing the display. Reading recorded traffic with `net` is independent.
 - `screen_idle_ms` keeps that lock between requests for up to 300000 ms after completion (default 0).
-  A busy request instead reserves a retry for the same duration with a shared lock on the path plus
+  A guard or refusal releases ownership immediately for manual control. A busy request reserves a
+  retry for at most five seconds (or the shorter idle period) with a shared lock on the path plus
   `.intent`. Background users can yield by taking that file exclusively while acquiring the display.
-  A fresh acquisition stamps the file modification time. Use the kernel lock to check current ownership.\n  Stop and process exit release ownership. Keep both files in place.
+  A fresh acquisition stamps the file modification time. Use the kernel lock to check current ownership.
+  Stop and process exit release ownership. Keep both files in place.
 - `dark` (true or false; false when left out): before each command that reads or works the screen, and after its
   wake, the physical panel's power is turned off, the way scrcpy's `--turn-screen-off` does it (`SurfaceControl`'s
   `setDisplayPowerMode`, with the display tokens from the system server's `DisplayControl` on Android 14 and later),

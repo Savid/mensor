@@ -64,7 +64,7 @@ pub fn parse(xml: &str) -> Result<Vec<Node>, String> {
             first_line(xml)
         ));
     }
-    let mut nodes = Vec::new();
+    let mut nodes: Vec<Node> = Vec::new();
     // The elements the one being read is inside, innermost last.
     let mut open: Vec<usize> = Vec::new();
     let mut rest = xml;
@@ -109,9 +109,17 @@ pub fn parse(xml: &str) -> Result<Vec<Node>, String> {
                 "enabled" => node.flags.disabled = !yes,
                 "focused" => node.flags.focused = yes,
                 "selected" => node.flags.selected = yes,
-                "password" => node.flags.password = yes,
+                "password" => node.flags.password |= yes,
                 _ => {}
             }
+        }
+        // The fallback dump can include values, even on children of a
+        // password control. Redact before labels are borrowed or indexed.
+        node.flags.password |= node.parent.is_some_and(|i| nodes[i].flags.password);
+        if node.flags.password {
+            node.text = String::new();
+            node.description = String::new();
+            node.hint = String::new();
         }
         nodes.push(node);
     }
@@ -469,6 +477,30 @@ mod tests {
             .collect();
         assert_eq!(named, ["Deep"]);
         assert_eq!(shown.len(), depth / 2);
+    }
+
+    #[test]
+    fn password_values_never_become_labels_or_searchable_text() {
+        let nodes = parse(
+            r#"<hierarchy>
+              <node class="android.widget.EditText" text="Value 1" hint="Hint 1" content-desc="Description 1"
+                    focused="true" resource-id="org.example:id/field" bounds="[0,0][100,40]" password="true">
+                <node text="Value 2" password="false" bounds="[0,0][60,20]" />
+              </node>
+              <node class="android.widget.TextView" text="Text 3" bounds="[0,40][100,80]" />
+            </hierarchy>"#,
+        )
+        .unwrap();
+        for field in &nodes[..2] {
+            assert!(field.text.is_empty() && field.description.is_empty() && field.hint.is_empty());
+        }
+        for all in [false, true] {
+            let visible = shown(&nodes, all, (100, 100));
+            let lines = write(&visible, Units::new((100, 100)), 10, 1024).lines;
+            assert!(lines.contains("edit #field @50,20 edit focused password"));
+            assert!(lines.contains("Text 3"));
+            assert!(!lines.contains("Value"));
+        }
     }
 
     #[test]

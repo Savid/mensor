@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use harness_kit::Reply;
+use harness_kit::{Reason, Reply};
 
 type Reader = Option<Box<dyn crate::reader::Reader>>;
 
@@ -138,18 +138,33 @@ impl Screen {
         }
     }
 
-    pub(super) fn hold(&self, file: File, reservation: bool, reader: Reader) {
+    pub(super) fn finish(&self, file: File, reader: Reader, reason: Reason) {
+        // A guard may need the owner's intervention immediately.
+        if matches!(reason, Reason::Guard | Reason::Refused) {
+            drop(reader);
+            let _ = file.unlock();
+        } else {
+            self.hold(file, false, reader);
+        }
+    }
+
+    fn hold(&self, file: File, reservation: bool, reader: Reader) {
         if self.idle.is_zero() {
             drop(reader);
-            drop(file);
+            let _ = file.unlock();
         } else {
+            let duration = if reservation {
+                self.idle.min(Duration::from_secs(5))
+            } else {
+                self.idle
+            };
             *self
                 .slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Idle {
                 reader,
                 file,
-                end: Instant::now() + self.idle,
+                end: Instant::now() + duration,
                 reservation,
             });
             // A queued wake will also read the new deadline.
@@ -186,6 +201,8 @@ mod tests {
         assert!(second.acquire(&mut None).is_err());
         let gate = open(&path.with_added_extension("intent")).unwrap();
         assert!(gate.try_lock().is_err());
+        let end = second.slot.lock().unwrap().as_ref().unwrap().end;
+        assert!(end <= Instant::now() + Duration::from_secs(5));
         first.hold(active, false, None);
         assert!(second.acquire(&mut None).is_err());
         let (active, fresh) = first.acquire(&mut None).unwrap();
@@ -196,6 +213,19 @@ mod tests {
         assert!(fresh);
         gate.try_lock().unwrap();
         drop(active);
+    }
+
+    #[test]
+    fn guard_and_refusal_release_the_display_for_manual_control() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("display");
+        let screen = Screen::new(&path, Duration::from_mins(2)).unwrap();
+        for reason in [Reason::Guard, Reason::Refused] {
+            let (file, fresh) = screen.acquire(&mut None).unwrap();
+            assert!(fresh);
+            screen.finish(file, None, reason);
+            open(&path).unwrap().try_lock().unwrap();
+        }
     }
 
     #[test]
