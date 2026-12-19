@@ -2952,7 +2952,8 @@ impl Mind {
         )
     }
 
-    /// The next request, and its fingerprint: for a step, or for a summary
+    /// Record a new visual stop before building the next request and its
+    /// fingerprint. The request is for a step or for a summary
     /// when the conversation has outgrown what one request may hold. The
     /// fingerprint is taken from the request as it is sent, and decides
     /// whose reasoning its messages carry.

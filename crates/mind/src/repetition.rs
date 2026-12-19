@@ -1,6 +1,8 @@
 //! Detect repeated foreground tool exchanges in a bounded journal suffix.
 //! Comparisons use retained image digests, even after image bytes are shed.
 
+use std::borrow::Cow;
+
 use mensor_protocol::Name;
 use serde_json::Value;
 
@@ -37,8 +39,78 @@ struct Exchange<'a> {
     capability: &'a str,
     operation: &'a str,
     input: &'a Value,
-    result: &'a Outcome,
+    result: Observation<'a>,
     step: usize,
+}
+
+// Only the comparison sees this projection. Keep the journal and model
+// reply intact, and never clone the bytes of an image.
+#[derive(PartialEq)]
+enum Observation<'a> {
+    Shown {
+        output: Cow<'a, Value>,
+        raw: &'a Value,
+        media: &'a [Image],
+    },
+    Output(Cow<'a, Value>),
+    Other(&'a Outcome),
+}
+
+// Harness traces describe the execution, including durations in free text.
+// A fact's clock is metadata only on the harness's sourced values. Ordinary
+// output (including application fields named "at") remains significant.
+fn comparable(output: &Value, image: bool) -> Cow<'_, Value> {
+    let Some(fields) = output.as_object() else {
+        return Cow::Borrowed(output);
+    };
+    let (
+        Some(Value::Array(_)),
+        Some(Value::Object(facts)),
+        Some(Value::String(view)),
+        Some(_),
+        Some(_),
+    ) = (
+        fields.get("trace"),
+        fields.get("facts"),
+        fields.get("view"),
+        fields.get("stopped"),
+        fields.get("code"),
+    )
+    else {
+        return Cow::Borrowed(output);
+    };
+    let mut stable = serde_json::Map::new();
+    for (key, value) in fields {
+        if !matches!(key.as_str(), "trace" | "facts") {
+            stable.insert(key.clone(), value.clone());
+        }
+    }
+    // A frame id authorizes input on one observation. It changes even
+    // when the pixels do not. A JSON mirror of the facts adds no evidence.
+    let mut facts = facts.clone();
+    if let (true, Some(Value::String(_)), Some(Value::Number(_)), Some(Value::Number(_))) = (
+        image,
+        facts.get("frame"),
+        facts.get("width"),
+        facts.get("height"),
+    ) {
+        let mirror = output["facts"].to_string();
+        if *view == mirror {
+            stable.remove("view");
+        }
+        facts.remove("frame");
+    }
+    for fact in facts.values_mut().filter_map(Value::as_object_mut) {
+        if let (Some("seen" | "remembered" | "told"), Some(_), Some(Value::Number(_))) = (
+            fact.get("source").and_then(Value::as_str),
+            fact.get("value"),
+            fact.get("at"),
+        ) {
+            fact.remove("at");
+        }
+    }
+    stable.insert("facts".into(), Value::Object(facts));
+    Cow::Owned(Value::Object(stable))
 }
 
 fn same_images(left: &[Image], right: &[Image]) -> bool {
@@ -81,7 +153,7 @@ fn reference<'a>(new: &'a Value, old: &'a Value) -> Option<(&'a str, &'a str)> {
 fn issued(source: &Exchange<'_>, call: &Exchange<'_>, key: &str, value: &Value) -> bool {
     source.hand == call.hand
         && source.capability == call.capability
-        && matches!(source.result, Outcome::Shown { output, .. } if output.get(key) == Some(value)
+        && matches!(&source.result, Observation::Shown { raw: output, .. } if output.get(key) == Some(value)
            || output.as_object().is_some_and(|obj| obj.values().any(|v| v.get(key) == Some(value))))
 }
 
@@ -103,12 +175,13 @@ fn repeats(run: &[Exchange<'_>], newer: usize, older: usize) -> bool {
         }
     }
     let (
-        Outcome::Shown { output, media },
-        Outcome::Shown {
+        Observation::Shown { output, media, .. },
+        Observation::Shown {
             output: old,
             media: prior,
+            ..
         },
-    ) = (a.result, b.result)
+    ) = (&a.result, &b.result)
     else {
         return a.result == b.result;
     };
@@ -144,8 +217,13 @@ fn stalled(calls: &[Exchange<'_>]) -> bool {
         if call.hand != first.hand || call.capability != first.capability {
             break;
         }
-        match call.result {
-            Outcome::Shown { media, output } => {
+        // Waits with different budgets or predicates are distinct attempts.
+        // Exact repeats and cycles still go through repeats() below.
+        if call.operation == "wait" {
+            break;
+        }
+        match &call.result {
+            Observation::Shown { media, output, .. } => {
                 let (prior, original) = image.get_or_insert((media, output));
                 if !same_images(media, prior) {
                     break;
@@ -153,7 +231,9 @@ fn stalled(calls: &[Exchange<'_>]) -> bool {
                 identical &= output == *original;
                 views += 1;
             }
-            Outcome::Error(error) if *failure.get_or_insert(error) == error => errors += 1,
+            Observation::Other(Outcome::Error(error)) if *failure.get_or_insert(error) == error => {
+                errors += 1;
+            }
             _ => break,
         }
         if call.step + 1 >= ATTEMPTS
@@ -168,11 +248,15 @@ fn stalled(calls: &[Exchange<'_>]) -> bool {
 /// Read completed foreground calls, including consecutive calls in one
 /// step. An unrelated record, background call or unmatched pair ends the run.
 pub(crate) fn visual_loop(items: &[Item]) -> bool {
-    let mut tail = items
-        .iter()
-        .rev()
-        .take(MAX_ITEMS)
-        .filter(|item| !matches!(item, Item::ImagesTrimmed { .. } | Item::Trimmed { .. }));
+    let mut tail = items.iter().rev().take(MAX_ITEMS).filter(|item| {
+        !matches!(
+            item,
+            Item::ImagesTrimmed { .. }
+                | Item::Trimmed { .. }
+                | Item::Attached { .. }
+                | Item::Released { .. }
+        )
+    });
     let mut calls = Vec::new();
     let mut step = 0;
     for _ in 0..MAX_CALLS {
@@ -209,7 +293,15 @@ pub(crate) fn visual_loop(items: &[Item]) -> bool {
             capability,
             operation,
             input,
-            result: outcome,
+            result: match outcome {
+                Outcome::Shown { output, media } => Observation::Shown {
+                    output: comparable(output, true),
+                    raw: output,
+                    media,
+                },
+                Outcome::Output(value) => Observation::Output(comparable(value, false)),
+                other => Observation::Other(other),
+            },
             step,
         });
     }
@@ -221,7 +313,7 @@ pub(crate) fn visual_loop(items: &[Item]) -> bool {
             run.last().is_some_and(|call| call.step + 1 >= ATTEMPTS)
                 && run[..period]
                     .iter()
-                    .any(|r| matches!(r.result, Outcome::Shown { .. }))
+                    .any(|r| matches!(r.result, Observation::Shown { .. }))
                 && (period..run.len()).all(|older| repeats(run, older - period, older))
         })
 }

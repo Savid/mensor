@@ -647,6 +647,12 @@ mod tests {
                        "model": "claude-sonnet-5-5", "under": "0123456789abcdef"}),
             ),
             (
+                Item::Stalled {
+                    text: "No progress.".into(),
+                },
+                json!({"type": "stalled", "text": "No progress."}),
+            ),
+            (
                 Item::Trimmed { before: 52 },
                 json!({"type": "trimmed", "before": 52}),
             ),

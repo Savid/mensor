@@ -129,7 +129,9 @@ curl -sN $api/m/events
   stopped and asks for one final answer. It runs no calls from that answer.
   It checks cycles of up to four calls, identical views and results across
   targets or operations, and repeated errors between unchanged views on the
-  same hand and capability. A new prompt starts a new attempt.
+  same hand and capability. Harness traces, observation times and renewed
+  screenshot ids do not count as progress. Waits must repeat their arguments,
+  so increasing a timeout can continue. A new prompt starts a new attempt.
 - A result can include [images](docs/protocol.md#images). In
   [examples/image-hand](examples/image-hand) a hand draws a card and the
   model reads its colours.

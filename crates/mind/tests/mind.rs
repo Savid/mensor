@@ -1245,16 +1245,31 @@ fn visual_loop_finishes_once_even_when_references_rotate_and_images_trim() {
     let mut host = stalled();
     let last = host.asked.last().unwrap();
     assert!(finishing(last) && !last.text_only);
-    assert!(!last.tools.is_empty());
-    assert_eq!(last.tools, host.asked[0].tools);
-    assert_eq!(result_texts(&host).len(), 4);
-    assert!(
-        matches!(host.stored.last(), Some(Item::Stalled {text}) if host.last_message().content.last() == Some(&Content::Text(text.clone())))
-    );
     host.reply(vec![text("No change was visible.")]);
     assert_eq!(host.mind.state(), State::Idle);
     host.prompt("new task");
     assert!(!finishing(host.asked.last().unwrap()));
+}
+
+#[test]
+fn visual_loop_keeps_definitions_for_the_tool_history() {
+    let host = stalled();
+    let last = host.asked.last().unwrap();
+    assert!(!last.tools.is_empty());
+    assert_eq!(last.tools, host.asked[0].tools);
+    assert_eq!(result_texts(&host).len(), 4);
+}
+
+#[test]
+fn visual_loop_records_the_exact_note_it_sends() {
+    let host = stalled();
+    let Some(Item::Stalled { text }) = host.stored.last() else {
+        panic!("missing stall note");
+    };
+    assert_eq!(
+        host.last_message().content.last(),
+        Some(&Content::Text(text.clone()))
+    );
 }
 
 #[test]
@@ -1272,16 +1287,172 @@ fn visual_loop_can_be_interrupted_by_a_new_prompt() {
     let seen = host.asked.last().unwrap().seen;
     host.prompt("different request");
     assert!(host.abandoned.contains(&seen));
-    assert!(
-        !host
-            .last_message()
-            .content
-            .iter()
-            .any(|c| matches!(c, Content::Text(t) if t.contains("Tools have stopped")))
-    );
+    assert!(!finishing(host.asked.last().unwrap()));
     host.sent();
     host.reply(vec![bash("resumed", "new action")]);
     assert!(!host.sent().is_empty());
+}
+
+#[test]
+fn visual_loop_note_stays_in_place_when_the_owner_interrupts() {
+    let mut host = stalled();
+    let previous = host.last_message().content.clone();
+    host.prompt("different request");
+    assert!(host.last_message().content.starts_with(&previous));
+}
+
+// Captured from browser-harness on a local page with a static heading and
+// button. The hand lifts media out of the output. Use a small test image.
+fn browser_screenshot() -> Value {
+    json!({
+        "code": 0,
+        "view": "tab t1: \"Fixture\"\nurl: http://127.0.0.1:8080/\nscreenshot of the view, 1280×657 px at 1.00 of CSS size\n",
+        "facts": {
+            "dialog": null,
+            "from": 0,
+            "lines": 0,
+            "loading": false,
+            "notes": [],
+            "opened": [],
+            "refs": 0,
+            "shown": 0,
+            "tab": "t1",
+            "title": {
+                "at": 152,
+                "source": "seen",
+                "value": "Fixture"
+            },
+            "url": {
+                "at": 152,
+                "source": "seen",
+                "value": "http://127.0.0.1:8080/"
+            }
+        },
+        "stopped": {
+            "reason": "done",
+            "detail": ""
+        },
+        "trace": [
+            {
+                "ms": 30,
+                "event": "screenshot",
+                "text": "the view: 1280×657 image/png"
+            }
+        ]
+    })
+}
+
+fn browser_host() -> Host {
+    let mut host = Host::new();
+    let mut hello = hello("boot-1");
+    let mut browser = capability("browser", "screenshot");
+    for action in ["wait", "click"] {
+        browser
+            .operations
+            .extend(capability("browser", action).operations);
+    }
+    hello.capabilities = vec![browser];
+    host.attach(&hello);
+    host.prompt("check the page");
+    host
+}
+
+#[test]
+fn visual_loop_sees_through_browser_traces_and_fact_timestamps() {
+    for clicking in [false, true] {
+        let mut host = browser_host();
+        let mut id = 0;
+        for at in [152, 269, 303, 420] {
+            let mut output = browser_screenshot();
+            output["facts"]["title"]["at"] = json!(at);
+            output["facts"]["url"]["at"] = json!(at);
+            if clicking {
+                id += 1;
+                host.reply(vec![own(
+                    &format!("use_{id}"),
+                    "click",
+                    json!({"ref":"r7"}),
+                )]);
+                let mut click = output.clone();
+                click["view"] = json!("button Idle");
+                click["trace"] = json!([]);
+                host.result(id, click);
+            }
+            id += 1;
+            host.reply(vec![own(&format!("use_{id}"), "screenshot", json!({}))]);
+            output["trace"][0]["ms"] = json!(at % 41);
+            host.result_from("a1", id, Reply::shown(output, vec![picture(20, 10)]));
+        }
+        assert!(finishing(host.asked.last().unwrap()));
+    }
+}
+
+#[test]
+fn visual_loop_ignores_renewed_screenshot_ids_in_the_desktop_view() {
+    for compact in [true, false] {
+        let mut host = Host::new();
+        host.attach(&hello("boot-1"));
+        host.prompt("check progress");
+        for id in 1..=4 {
+            host.reply(vec![bash(&format!("use_{id}"), "screenshot")]);
+            let facts = json!({"frame":format!("f{id}"), "height":480, "native_height":480,
+                               "native_width":640, "width":640});
+            let view = if compact {
+                "See facts".into()
+            } else {
+                facts.to_string()
+            };
+            let output = json!({"code":0, "view":view, "facts":facts, "trace":[],
+                                "stopped":{"reason":"done", "detail":""}});
+            host.result_from("a1", id, Reply::shown(output, vec![picture(640, 480)]));
+        }
+        assert!(finishing(host.asked.last().unwrap()));
+    }
+}
+
+#[test]
+fn visual_loop_survives_reconnection_between_attempts() {
+    let mut host = browser_host();
+    for id in 1..=4 {
+        host.reply(vec![own(&format!("use_{id}"), "screenshot", json!({}))]);
+        host.attach(&hand("observer", &format!("boot_{id}")));
+        host.result_from(
+            "a1",
+            id,
+            Reply::shown(browser_screenshot(), vec![picture(20, 10)]),
+        );
+    }
+    assert!(finishing(host.asked.last().unwrap()));
+}
+
+#[test]
+fn visual_loop_allows_increasing_wait_budgets_on_a_static_screen() {
+    let mut host = browser_host();
+    for id in 1..=8 {
+        host.reply(vec![own(
+            &format!("use_{id}"),
+            "wait",
+            json!({"timeout_ms": id * 1000}),
+        )]);
+        host.result_from(
+            "a1",
+            id,
+            Reply::shown(browser_screenshot(), vec![picture(20, 10)]),
+        );
+        assert!(!finishing(host.asked.last().unwrap()));
+    }
+}
+
+#[test]
+fn visual_loop_keeps_meaningful_fact_changes_even_when_named_at() {
+    let mut host = browser_host();
+    for id in 1..=4 {
+        host.reply(vec![own(&format!("use_{id}"), "screenshot", json!({}))]);
+        let mut output = browser_screenshot();
+        output["facts"]["playback"] = json!({"at":id});
+        host.result_from("a1", id, Reply::shown(output, vec![picture(20, 10)]));
+    }
+    assert!(!finishing(host.asked.last().unwrap()));
 }
 
 #[test]
