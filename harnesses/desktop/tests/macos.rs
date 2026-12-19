@@ -1,0 +1,173 @@
+//! A private copy of the executable plus a fake sibling transport. No desktop is opened.
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+struct Mac {
+    dir: TempDir,
+    _serial: MutexGuard<'static, ()>,
+}
+
+impl Mac {
+    fn new() -> Self {
+        // Forking during another test's copy can inherit a writable descriptor
+        // and make the new executable fail to start with ETXTBSY.
+        static SERIAL: Mutex<()> = Mutex::new(());
+        let serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        fs::copy(
+            env!("CARGO_BIN_EXE_desktop-harness"),
+            dir.path().join("desktop-harness"),
+        )
+        .unwrap();
+        Self {
+            dir,
+            _serial: serial,
+        }
+    }
+
+    fn transport(&self, body: &str) {
+        let sibling = self.dir.path().join("desktop-macos");
+        let script = format!(
+            "#!/usr/bin/python3 -I\nimport json, sys\nsetup = json.loads(sys.stdin.readline())\nrequest = json.loads(sys.stdin.readline())\n{body}\n"
+        );
+        fs::write(&sibling, script).unwrap();
+        fs::set_permissions(sibling, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn request(&self, policy: &Value, command: &str) -> Value {
+        let dir = self.dir.path();
+        let out = Command::new(dir.join("desktop-harness"))
+            .env_clear()
+            .env("XDG_RUNTIME_DIR", dir)
+            .current_dir(dir)
+            .args([
+                "--dir",
+                "session",
+                "--json",
+                "--policy",
+                &policy.to_string(),
+                command,
+            ])
+            .output()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["code"], out.status.code().unwrap(), "{reply}");
+        reply
+    }
+}
+
+impl Drop for Mac {
+    fn drop(&mut self) {
+        let dir = self.dir.path();
+        let _ = Command::new(dir.join("desktop-harness"))
+            .env_clear()
+            .current_dir(dir)
+            .args(["--dir", "session", "stop"])
+            .output();
+    }
+}
+
+fn assert_detail(reply: &Value, text: &str) {
+    assert!(
+        reply["stopped"]["detail"].as_str().unwrap().contains(text),
+        "{reply}"
+    );
+}
+
+#[test]
+fn the_mac_transport_gets_only_policy_then_requests_with_lease_freshness() {
+    let mac = Mac::new();
+    mac.transport(
+        r#"
+assert setup == {"policy":{"backend":"macos","read_only":True}}
+assert request == {"cmd":"state","args":{},"fresh":True}
+print(json.dumps({"reason":"done"}), flush=True)
+request = json.loads(sys.stdin.readline())
+assert request == {"cmd":"look","args":{},"fresh":False}
+print(json.dumps({"reason":"done","facts":{"title":"Synthetic"}}))
+"#,
+    );
+    let policy = json!({"backend":"macos","read_only":true});
+    assert_eq!(mac.request(&policy, "state")["code"], 0);
+    let look = mac.request(&policy, "look");
+    assert_eq!(look["facts"]["title"], "Synthetic", "{look}");
+}
+
+#[test]
+fn an_obscured_document_needs_no_window_metadata() {
+    let mac = Mac::new();
+    mac.transport(r#"print('{"reason":"changed","detail":"Dialog","facts":{"dialog_present":true,"elements":[]}}')"#);
+    let reply = mac.request(&json!({"backend":"macos"}), "browser_state");
+    assert_eq!(reply["stopped"]["reason"], "changed", "{reply}");
+    assert_eq!(reply["view"], "Dialog");
+}
+
+#[test]
+fn linux_only_restrictions_are_refused_before_starting_a_transport() {
+    for (key, value) in [
+        ("allow", json!(["Example"])),
+        ("target_checks", json!(true)),
+        ("terminal_text", json!(true)),
+    ] {
+        let mut policy = json!({"backend":"macos"});
+        policy[key] = value;
+        let reply = Mac::new().request(&policy, "status");
+        assert_eq!(reply["code"], 64, "{reply}");
+        assert_detail(&reply, key);
+    }
+}
+
+#[test]
+fn a_missing_transport_identifies_the_expected_sibling() {
+    let mac = Mac::new();
+    let reply = mac.request(&json!({"backend":"macos"}), "status");
+    let path = mac.dir.path().join("desktop-macos");
+    assert_detail(&reply, path.to_str().unwrap());
+}
+
+#[test]
+fn a_dropped_connection_keeps_diagnostics_in_the_session_log() {
+    let mac = Mac::new();
+    mac.transport(r#"print("Transport diagnostic", file=sys.stderr)"#);
+    let reply = mac.request(&json!({"backend":"macos"}), "status");
+    assert_detail(&reply, "closed");
+    assert_detail(&reply, "Outcome of status is unknown");
+    assert!(!reply.to_string().contains("Transport diagnostic"));
+    let log = fs::read_to_string(mac.dir.path().join("session/log")).unwrap();
+    assert!(log.contains("Transport diagnostic"));
+}
+
+#[test]
+fn oversized_replies_are_distinct_from_eof() {
+    let mac = Mac::new();
+    mac.transport(r#"print("x" * (6 * 1024 * 1024))"#);
+    let reply = mac.request(&json!({"backend":"macos"}), "status");
+    assert_detail(&reply, "6 MiB");
+}
+
+#[test]
+fn a_helper_can_finish_cleanup_after_closing_its_socket() {
+    let mac = Mac::new();
+    mac.transport(
+        r#"
+import os, pathlib, time
+print(json.dumps({"reason":"done"}), flush=True)
+assert sys.stdin.read() == ""
+os.close(0)
+os.close(1)
+time.sleep(0.04)
+pathlib.Path(sys.argv[0]).with_name("cleaned").touch()
+"#,
+    );
+    let policy = json!({"backend":"macos"});
+    assert_eq!(mac.request(&policy, "state")["code"], 0);
+    assert_eq!(mac.request(&policy, "release")["code"], 0);
+    assert!(mac.dir.path().join("cleaned").exists());
+}

@@ -1,0 +1,440 @@
+import AppKit
+import ApplicationServices
+import ScreenCaptureKit
+
+typealias Object = [String: Any]
+
+struct Refusal: Error {
+    let message: String
+    init(_ message: String) { self.message = message }
+}
+
+func reply(_ facts: Object, _ reason: String = "done", _ detail: String = "") -> Object {
+    ["reason": reason, "facts": facts, "detail": detail]
+}
+
+struct Window: Equatable {
+    let pid: pid_t
+    let number: UInt32
+    let app: String
+    let title: String
+    let rect: CGRect
+    var id: String { "w\(pid)-\(number)" }
+    var facts: Object {
+        ["id": id, "pid": pid, "app": app, "title": title, "closeable": false,
+         "at": [Int(rect.minX), Int(rect.minY)], "size": [Int(rect.width), Int(rect.height)]]
+    }
+}
+
+@MainActor
+final class Desktop {
+    let policy: Object
+    let events = Observation()
+    var requestDeadline = ContinuousClock.now + .seconds(15)
+    var baseline: UInt64 = 0
+    var beforeInput: UInt64 = 0
+    private var expiry: Task<Void, Never>?
+    var frame: Frame?
+    var controls: [String: Control] = [:]
+    var observed: Window?
+    var observedDocument: Document?
+    var links: [String: WebLink] = [:]
+    var listed: [Window] = []
+    var closeable: [String: AXUIElement] = [:]
+    var lastFront: Window?
+    var readOnly: Bool { policy["read_only"] as? Bool == true }
+    var images: Bool { policy["no_images"] as? Bool != true }
+    var auto: Bool { policy["auto_observe"] as? Bool == true }
+
+    init(_ policy: Object) { self.policy = policy }
+
+    func resetTargets() {
+        controls.removeAll()
+        observed = nil
+        observedDocument = nil
+        links.removeAll()
+    }
+
+    func reset() {
+        frame = nil
+        resetTargets()
+        listed.removeAll()
+        closeable.removeAll()
+        lastFront = nil
+    }
+
+    func windows() throws -> [Window] {
+        try surface().checked()
+    }
+
+    func foreground(_ rows: [Window]) -> Window? {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+        return rows.first { $0.pid == front.processIdentifier }
+    }
+
+    func current() throws -> Window {
+        guard let front = foreground(try windows()) else { throw Refusal("No focused window") }
+        return front
+    }
+
+    func state() throws -> Object {
+        resetTargets()
+        let visible = try surface()
+        let rows = try visible.checked()
+        let workspace = view(visible)
+        let front = foreground(rows)
+        listed = Array(rows.prefix(128))
+        lastFront = front
+        closeable.removeAll()
+        let deadline = min(requestDeadline, ContinuousClock.now + .milliseconds(600))
+        var result: Object = ["windows": listed.map { window in
+            var row = window.facts
+            if !readOnly && ContinuousClock.now < deadline, let button = window.closeButton(until: deadline) {
+                closeable[window.id] = button
+                row["closeable"] = true
+            }
+            row["active"] = front == window
+            return row
+        }, "focused": front?.id as Any, "truncated": rows.count > 128,
+            "running_apps": Array(workspace.running.values.sorted().prefix(128)),
+            "running_apps_truncated": workspace.running.count > 128]
+        result["frontmost_app"] = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        if !visible.menus.isEmpty {
+            result["menu_bounds"] = visible.menus.prefix(8).map {
+                [Int($0.origin.x), Int($0.origin.y), Int($0.width), Int($0.height)]
+            }
+        }
+        if let front, ContinuousClock.now < deadline { describeFocus(front, in: &result, until: deadline) }
+        return result
+    }
+
+    func waitFor(_ args: Object) async throws -> Object {
+        let text = args["text"] as? String
+        let timeout = min(args["timeout"] as? Int ?? 3000, policy["wait_limit_ms"] as? Int ?? 15000)
+        let end = min(requestDeadline, ContinuousClock.now + .milliseconds(timeout))
+        let first = lastFront ?? (try? current())
+        repeat {
+            let revision = events.revision
+            let front = try? current()
+            if let text, let front, front.title.contains(text) { return reply(try state()) }
+            if first?.id != front?.id {
+                return reply(try state(), "changed", "Focused window changed")
+            }
+            if let text, front != nil, AXIsProcessTrusted() {
+                if let page = try? browserState(until: min(end, .now + .milliseconds(700))),
+                   let doc = observedDocument, doc.contains(text, readText: images) {
+                    return reply(page)
+                }
+                if ContinuousClock.now < end, let controls = try? look(until: end),
+                   let items = controls["elements"] as? [Object],
+                   items.contains(where: { ($0["name"] as? String)?.contains(text) == true }) {
+                    return reply(controls)
+                }
+            } else if text == nil, first != front || baseline != revision {
+                return reply(try state(), "changed", "Desktop activity observed")
+            }
+            guard ContinuousClock.now < end else { break }
+            // Some apps omit AX notifications. Bound the fallback to this request.
+            await events.next(since: revision, until: min(end, .now + .milliseconds(400)))
+        } while true
+        let facts = try state()
+        var result = reply(facts, "bound", "No matching desktop change or accessible label")
+        if auto, images, ContinuousClock.now < requestDeadline, CGPreflightScreenCaptureAccess(), let shot = try? await snapshot([:], facts) {
+            result["facts"] = shot["facts"]
+            result["image"] = shot["image"]
+        }
+        return result
+    }
+
+    func focus(_ args: Object) async throws -> Object {
+        guard let id = args["window"] as? String, let target = listed.first(where: { $0.id == id }),
+              try windows().filter({ $0.pid == target.pid }) == [target],
+              let app = NSRunningApplication(processIdentifier: target.pid) else {
+            throw Refusal("Need a current, single-window app from state")
+        }
+        reset()
+        _ = try windows()
+        guard app.activate(options: []) else { throw Refusal("App declined focus") }
+        var result = await after(["sent": "focus"])
+        if (try? current()) != target {
+            result["reason"] = "bound"
+            result["detail"] = "Focus unconfirmed. Check state."
+        }
+        return result
+    }
+
+    func installed() -> [String: URL] {
+        guard !readOnly else { return [:] }
+        let allow = Set(policy["launch"] as? [String] ?? [])
+        let all = policy["launch_installed"] as? Bool == true
+        var apps: [String: URL] = [:]
+        // Some system GUI apps live outside the usual Applications folders.
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+            guard let id = app.bundleIdentifier, let url = app.bundleURL, id.count <= 200,
+                  url.resolvingSymlinksInPath().path.hasPrefix("/System/Library/CoreServices/"),
+                  all || allow.contains(id) else { continue }
+            apps[id] = url.resolvingSymlinksInPath()
+        }
+        for dir in ["/System/Applications", "/System/Applications/Utilities", "/Applications"] {
+            let base = URL(fileURLWithPath: dir, isDirectory: true)
+            // /Applications can contain hidden symlinks to system apps on a Cryptex.
+            let urls = try? FileManager.default.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)
+            for url in urls ?? [] where url.pathExtension == "app" && !url.lastPathComponent.hasPrefix(".") {
+                guard let bundle = Bundle(url: url), let id = bundle.bundleIdentifier,
+                      all || allow.contains(id), id.count <= 200,
+                      bundle.object(forInfoDictionaryKey: "LSBackgroundOnly") as? Bool != true else { continue }
+                if apps[id] == nil { apps[id] = url.resolvingSymlinksInPath() }
+            }
+        }
+        return apps
+    }
+
+    // Resolve only inside the startup policy. A display name is never a
+    // path, and an ambiguous name must not silently choose a different app.
+    static func resolveApp(_ request: String, in apps: [String: URL]) throws -> String {
+        if apps[request] != nil { return request }
+        let matches = apps.filter { id, url in
+            id.caseInsensitiveCompare(request) == .orderedSame ||
+                url.deletingPathExtension().lastPathComponent.caseInsensitiveCompare(request) == .orderedSame
+        }
+        guard let id = matches.keys.first else { throw Refusal("Unknown or disallowed app. Expected an ID from apps.") }
+        guard matches.count == 1 else { throw Refusal("Ambiguous app name. Expected a bundle ID from apps.") }
+        return id
+    }
+
+    func open(_ cmd: String, _ args: Object) async throws -> Object {
+        guard let request = args["app"] as? String else { throw Refusal("Missing app ID") }
+        let config = NSWorkspace.OpenConfiguration()
+        let workspace = NSWorkspace.shared
+        let apps = installed()
+        let id = cmd == "navigate" && request == "default" ? request : try Self.resolveApp(request, in: apps)
+        var facts: Object = ["sent": cmd, "app": id]
+        var destination: URL?
+        if cmd == "navigate" {
+            guard var text = args["url"] as? String else { throw Refusal("Missing URL") }
+            if !text.contains("://") { text = "https://" + text }
+            guard let url = URL(string: text, encodingInvalidCharacters: false),
+                  let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme),
+                  let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
+                  !text.contains("\\") else { throw Refusal("Expected an HTTP(S) URL without credentials") }
+            let handler = id == "default" ? workspace.urlForApplication(toOpen: url) : apps[id]
+            guard let app = handler, let chosen = Bundle(url: app)?.bundleIdentifier,
+                  apps[chosen]?.resolvingSymlinksInPath() == app.resolvingSymlinksInPath(),
+                  workspace.urlsForApplications(toOpen: url).contains(where: {
+                      $0.resolvingSymlinksInPath() == app.resolvingSymlinksInPath()
+                  }) else { throw Refusal("No permitted browser for this URL") }
+            reset()
+            _ = try windows()
+            _ = try await workspace.open([url], withApplicationAt: app, configuration: config)
+            facts["app"] = chosen
+            facts["navigation"] = "submitted"
+            destination = url
+        } else {
+            guard let app = apps[id] else { throw Refusal("App outside startup policy") }
+            reset()
+            _ = try windows()
+            _ = try await workspace.openApplication(at: app, configuration: config)
+        }
+        if auto, let expected = facts["app"] as? String {
+            // LaunchServices can return before the first window is on screen.
+            let end = ContinuousClock.now + .milliseconds(900)
+            while (try? current())?.app != expected && ContinuousClock.now < end {
+                await events.next(since: events.revision, until: min(end, .now + .milliseconds(250)))
+            }
+        }
+        return await after(facts, destination: destination)
+    }
+
+    func after(_ sent: Object, destination: URL? = nil) async -> Object {
+        guard auto else { return reply(sent) }
+        func expired(_ facts: Object) -> Object {
+            var result = facts
+            if images { result["capture_skipped"] = "deadline" }
+            return reply(result)
+        }
+        guard .now < requestDeadline else { return expired(sent) }
+        await events.settle(since: beforeInput)
+        guard .now < requestDeadline else { return expired(sent) }
+        var facts = (try? state()) ?? [:]
+        facts.merge(sent) { _, new in new }
+        if let destination {
+            let end = ContinuousClock.now + .milliseconds(950)
+            repeat {
+                let revision = events.revision
+                if let page = try? browserState(until: end), let doc = observedDocument,
+                   Document.sameDestination(doc.url, destination), page["busy"] as? Bool == false,
+                   (sent["app"] as? String ?? doc.window.app) == doc.window.app {
+                    facts.merge(page) { _, new in new }
+                    facts["navigation"] = "url_matched"
+                    if images && !doc.lines.isEmpty && !doc.truncated { return reply(facts) }
+                    break
+                }
+                resetTargets()
+                await events.next(since: revision, until: min(end, .now + .milliseconds(300)))
+            } while ContinuousClock.now < end
+            // A redirect or a slow load is not confirmation of the requested URL.
+            if facts["navigation"] as? String != "url_matched", let current = try? state() {
+                facts.merge(current) { _, new in new }
+            }
+        } else if ["scroll", "page"].contains(sent["sent"] as? String ?? ""),
+                  let page = try? browserState() {
+            facts.merge(page) { _, new in new }
+        }
+        guard .now < requestDeadline else { return expired(facts) }
+        if images && CGPreflightScreenCaptureAccess() {
+            if let result = try? await snapshot([:], facts) { return result }
+            facts["capture_failed"] = true
+        }
+        return reply(facts)
+    }
+
+    func handle(_ request: Object) async throws -> Object {
+        requestDeadline = .now + .seconds(15)
+        let fresh = request["fresh"] as? Bool == true
+        if fresh { stopObserving() }
+        guard let cmd = request["cmd"] as? String, let args = request["args"] as? Object else {
+            throw Refusal("Invalid request")
+        }
+        guard (policy["allow"] as? [String] ?? []).isEmpty else {
+            throw Refusal("AT-SPI application restrictions are unavailable on macOS")
+        }
+        for key in ["target_checks", "terminal_text"] where policy[key] as? Bool == true {
+            throw Refusal("\(key) is unavailable on macOS")
+        }
+        // Reject policy violations before touching AppKit, observers or the display.
+        if cmd == "screenshot" && !images { throw Refusal("Images disabled") }
+        if readOnly && !["status", "apps", "state", "windows", "look", "browser_state", "wait", "screenshot"].contains(cmd) {
+            throw Refusal("Read-only session")
+        }
+        expiry?.cancel()
+        let inspect = ["state", "windows", "look", "browser_state", "wait", "screenshot"].contains(cmd)
+        let action = !readOnly && !["status", "apps"].contains(cmd)
+        let watching = cmd == "wait" || (auto && (inspect || action)) || (action && cmd == "close")
+        if watching { await events.start(visual: images && auto, until: requestDeadline) }
+        beforeInput = events.revision
+        defer {
+            if fresh && cmd == "status" { stopObserving() }
+            else { armExpiry() }
+        }
+        do {
+            let initial = inspect || action ? try surface() : nil
+            if let panel = initial?.panel { return await guarded(panel) }
+            let prior = action && !inspect && auto ? initial.map(view) : nil
+            let oldFrame = prior == nil ? nil : frame
+            var answer = try await perform(cmd, args)
+            if initial != nil, let latest = try? surface() {
+                if let panel = latest.panel { return await guarded(panel, after: answer) }
+                if let prior, var facts = answer["facts"] as? Object, facts["sent"] != nil {
+                    facts["workspace_changes"] = view(latest).changes(from: prior)
+                    if let oldFrame, let frame, oldFrame.token == args["frame"] as? String,
+                       oldFrame.display == frame.display && oldFrame.native == frame.native,
+                       let changed = frame.pixelsChanged(from: oldFrame) {
+                        facts["pixels_changed"] = changed
+                    }
+                    answer["facts"] = facts
+                }
+            }
+            if watching { baseline = events.revision }
+            return answer
+        } catch let panel as SystemPanel {
+            return await guarded(panel)
+        } catch is DocumentDialog {
+            reset()
+            throw Refusal("Dialog present. No input sent.")
+        } catch {
+            if fresh { stopObserving() }
+            throw error
+        }
+    }
+
+    private func armExpiry() {
+        if !auto { events.stop() }
+        let idle = policy["screen_idle_ms"] as? Int ?? 15000
+        expiry = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(idle)) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.stopObserving()
+        }
+    }
+
+    private func stopObserving() {
+        expiry?.cancel()
+        events.stop()
+        baseline = events.revision
+        reset()
+    }
+
+    private func perform(_ cmd: String, _ args: Object) async throws -> Object {
+        switch cmd {
+        case "status":
+            let capture = images && CGPreflightScreenCaptureAccess()
+            return reply(["backend": "macos", "read_only": readOnly, "accessibility": AXIsProcessTrusted(),
+                          "capture": capture, "input": !readOnly && capture && AXIsProcessTrusted() && CGPreflightPostEventAccess(),
+                          "displays": NSScreen.screens.count])
+        case "state", "windows": return reply(try state())
+        case "wait": return try await waitFor(args)
+        case "look": return reply(try look())
+        case "browser_state": return try await readBrowser()
+        case "apps":
+            let apps = installed()
+            return reply(["apps": apps.keys.sorted().prefix(256).map {
+                ["id": $0, "name": apps[$0]!.deletingPathExtension().lastPathComponent]
+            }, "truncated": apps.count > 256])
+        case "screenshot": return try await snapshot(args)
+        default: break
+        }
+        guard !readOnly else { throw Refusal("Read-only session") }
+        switch cmd {
+        case "launch", "navigate": return try await open(cmd, args)
+        case "focus": return try await focus(args)
+        case "close": return try await closeWindows(args)
+        case "activate", "type":
+            if cmd == "activate", let id = args["element"] as? String, let link = links[id] {
+                guard try pressLink(id) else { return await unconfirmed(cmd) }
+                return await after(["sent": cmd, "navigation": "submitted"], destination: link.destination)
+            }
+            guard try accessibleAction(cmd, args) else { return await unconfirmed(cmd) }
+            return await after(["sent": cmd])
+        case "key", "insert", "click", "move", "page", "scroll":
+            return try await input(cmd, args)
+        default: throw Refusal("Operation unavailable on macOS. Use state, look or screenshot.")
+        }
+    }
+}
+
+#if !TESTING
+@main
+struct Helper {
+    @MainActor static func main() async {
+        guard let line = readLine(), let setup = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? Object,
+              let policy = setup["policy"] as? Object, policy["backend"] as? String == "macos" else { return }
+        guard setup.count == 1,
+              AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.10) == .success else { return }
+        let desktop = Desktop(policy)
+        while let line = await Task.detached(operation: { readLine() }).value {
+            // ScreenCaptureKit can stall indefinitely on service disconnect.
+            let watchdog = DispatchWorkItem { exit(1) }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 21, execute: watchdog)
+            defer { watchdog.cancel() }
+            let answer: Object
+            do {
+                guard let request = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? Object else {
+                    throw Refusal("Malformed request")
+                }
+                answer = try await desktop.handle(request)
+            } catch is CaptureTimeout {
+                desktop.reset()
+                answer = reply([:], "bound", "Capture deadline expired")
+            } catch let e as Refusal {
+                answer = reply([:], "refused", e.message)
+            } catch {
+                desktop.reset()
+                answer = reply([:], "error", "macOS operation unconfirmed. Inspect state before retrying.")
+            }
+            guard var data = try? JSONSerialization.data(withJSONObject: answer) else { break }
+            data.append(10)
+            do { try FileHandle.standardOutput.write(contentsOf: data) } catch { break }
+        }
+    }
+}
+#endif

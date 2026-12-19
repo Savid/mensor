@@ -1,0 +1,362 @@
+import AppKit
+import ScreenCaptureKit
+
+struct CaptureTimeout: Error {}
+
+// A disconnected capture service may never call back. A structured task
+// group would wait for its cancelled child even after the deadline.
+@MainActor
+func boundedCapture<T>(until deadline: ContinuousClock.Instant,
+                       _ operation: @escaping @MainActor () async throws -> T) async throws -> T {
+    guard .now < deadline else { throw CaptureTimeout() }
+    let (values, output) = AsyncThrowingStream<T, Error>.makeStream()
+    let worker = Task {
+        do {
+            let value = try await operation()
+            output.yield(value)
+            output.finish()
+        } catch { output.finish(throwing: error) }
+    }
+    let timer = Task {
+        try await Task.sleep(until: deadline, clock: .continuous)
+        output.finish(throwing: CaptureTimeout())
+    }
+    defer { worker.cancel(); timer.cancel() }
+    for try await value in values {
+        guard .now < deadline else { throw CaptureTimeout() }
+        return value
+    }
+    throw CancellationError()
+}
+
+struct Frame {
+    let token: String
+    let front: Window?
+    let focus: AXUIElement?
+    let display: CGDirectDisplayID
+    let native: CGRect
+    let image: CGImage
+    var desktopOwner: pid_t?
+    var stack = PointerStack()
+
+    func point(_ args: Object) throws -> CGPoint {
+        guard let x = args["x"] as? Int, let y = args["y"] as? Int,
+              (0..<image.width).contains(x), (0..<image.height).contains(y) else {
+            throw Refusal("Point outside the frame")
+        }
+        return CGPoint(x: native.minX + (CGFloat(x) + 0.5) * native.width / CGFloat(image.width),
+                       y: native.minY + (CGFloat(y) + 0.5) * native.height / CGFloat(image.height))
+    }
+
+    func matches(_ newer: Frame, scrollAt point: CGPoint? = nil) -> Bool {
+        guard front == newer.front, desktopOwner == newer.desktopOwner,
+              display == newer.display, native == newer.native else { return false }
+        let wheel = point.flatMap { pt in
+            front?.rect.contains(pt) == true && native.contains(pt) ? pt : nil
+        }
+        return newer.pixelsChanged(from: self, scrollAt: wheel) == false
+    }
+
+    // Compare visible bytes only. A wheel event can tolerate a few changed
+    // pixels outside the square around its target.
+    func pixelsChanged(from old: Frame, scrollAt point: CGPoint? = nil) -> Bool? {
+        let w = image.width, h = image.height
+        let oldStride = old.image.bytesPerRow, stride = image.bytesPerRow
+        guard w == old.image.width, h == old.image.height,
+              image.bitsPerPixel == 32, old.image.bitsPerPixel == 32,
+              image.bitmapInfo == old.image.bitmapInfo, oldStride >= w * 4, stride >= w * 4,
+              let a = old.image.dataProvider?.data, let b = image.dataProvider?.data,
+              CFDataGetLength(a) >= oldStride * h, CFDataGetLength(b) >= stride * h,
+              let lhs = CFDataGetBytePtr(a), let rhs = CFDataGetBytePtr(b) else { return nil }
+        defer { withExtendedLifetime((a, b)) {} }
+        let x = point.map { Int(($0.x - native.minX) * CGFloat(w) / native.width) } ?? 0
+        let y = point.map { Int(($0.y - native.minY) * CGFloat(h) / native.height) } ?? 0
+        var budget = w * h / 200
+        for row in 0..<h {
+            let left = lhs + row * oldStride, right = rhs + row * stride
+            if memcmp(left, right, w * 4) == 0 { continue }
+            guard point != nil else { return true }
+            for col in 0..<w where memcmp(left + col * 4, right + col * 4, 4) != 0 {
+                if abs(col - x) <= 32 && abs(row - y) <= 32 { return true }
+                budget -= 1
+                if budget < 0 { return true }
+            }
+        }
+        return false
+    }
+}
+
+enum Keyboard {
+    // US physical key positions for chords. Text goes through Unicode events.
+    static let codes: [String: CGKeyCode] = [
+        "a":0,"s":1,"d":2,"f":3,"h":4,"g":5,"z":6,"x":7,"c":8,"v":9,"b":11,
+        "q":12,"w":13,"e":14,"r":15,"y":16,"t":17,"1":18,"2":19,"3":20,"4":21,
+        "6":22,"5":23,"equal":24,"9":25,"7":26,"minus":27,"8":28,"0":29,
+        "bracketright":30,"o":31,"u":32,"bracketleft":33,"i":34,"p":35,"return":36,
+        "enter":36,"l":37,"j":38,"apostrophe":39,"k":40,"semicolon":41,"backslash":42,
+        "comma":43,"slash":44,"n":45,"m":46,"period":47,"tab":48,"space":49,"grave":50,
+        "backspace":51,"escape":53,"home":115,"page_up":116,"delete":117,"end":119,
+        "page_down":121,"left":123,"right":124,"down":125,"up":126
+    ]
+
+    static func chord(_ name: String) throws -> (CGKeyCode, CGEventFlags) {
+        var keys = name.lowercased().components(separatedBy: "+")
+        guard let last = keys.popLast(), let code = codes[last] else { throw Refusal("Unknown key") }
+        var flags: CGEventFlags = []
+        for mod in keys {
+            switch mod {
+            case "primary", "cmd", "command", "super": flags.insert(.maskCommand)
+            case "ctrl", "control": flags.insert(.maskControl)
+            case "shift": flags.insert(.maskShift)
+            case "alt", "option": flags.insert(.maskAlternate)
+            default: throw Refusal("Unknown modifier")
+            }
+        }
+        // These session and Force Quit chords bypass the focused target.
+        if (last == "q" && flags.contains(.maskCommand) &&
+            (flags.contains(.maskShift) || flags.contains(.maskControl))) ||
+           (last == "escape" && flags.contains([.maskCommand, .maskAlternate])) {
+            throw Refusal("System shortcut outside the focused target")
+        }
+        return (code, flags)
+    }
+
+    // Validate the entire line before sending any part of it. Each event
+    // carries whole extended grapheme clusters, measured in UTF-16 units.
+    static func chunks(_ text: String) throws -> [[UInt16]] {
+        guard !text.isEmpty, !text.unicodeScalars.contains(where: {
+            $0.properties.generalCategory == .control || CharacterSet.newlines.contains($0)
+        }) else { throw Refusal("Insert requires one printable line") }
+        var chunks: [[UInt16]] = []
+        var chunk: [UInt16] = []
+        for character in text {
+            let units = String(character).utf16
+            guard units.count <= 16 else { throw Refusal("Character exceeds one keyboard event") }
+            if chunk.count + units.count > 16 {
+                chunks.append(chunk)
+                chunk = []
+            }
+            chunk.append(contentsOf: units)
+        }
+        chunks.append(chunk)
+        return chunks
+    }
+
+    static func tap(_ code: CGKeyCode, _ flags: CGEventFlags = [], text: [UInt16]? = nil) throws {
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
+            throw CocoaError(.featureUnsupported)
+        }
+        for event in [down, up] {
+            event.flags = flags
+            if let text { event.keyboardSetUnicodeString(stringLength: text.count, unicodeString: text) }
+            event.post(tap: .cghidEventTap)
+        }
+    }
+}
+
+extension Desktop {
+    private var regularOwner: pid_t? {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              app.activationPolicy == .regular else { return nil }
+        return app.processIdentifier
+    }
+
+    func capture(_ edge: Int) async throws -> Frame {
+        guard images else { throw Refusal("Images disabled by policy") }
+        guard CGPreflightScreenCaptureAccess() else {
+            throw Refusal("Screen Recording permission required on the Mac")
+        }
+        let owner = regularOwner
+        let initial = try surface()
+        let before = foreground(initial.windows)
+        let focus = focusedElement()
+        let end = min(requestDeadline, .now + .seconds(2))
+        let content = try await boundedCapture(until: end) {
+            try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        }
+        guard content.displays.count == 1, let display = content.displays.first,
+              display.width > 0, display.height > 0 else { throw Refusal("One active display required") }
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let config = SCStreamConfiguration()
+        let scale = min(1, Double(edge) / Double(max(display.width, display.height)))
+        config.width = max(1, Int((Double(display.width) * scale).rounded()))
+        config.height = max(1, Int((Double(display.height) * scale).rounded()))
+        config.showsCursor = false
+        let image = try await boundedCapture(until: end) {
+            try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        }
+        guard before == foreground(try surface().windows), owner == regularOwner else {
+            throw Refusal("Focus changed during capture")
+        }
+        return Frame(token: "f\(UInt32.random(in: 10000000...99999999))", front: before, focus: focus,
+                     display: display.displayID, native: display.frame, image: image, desktopOwner: owner,
+                     stack: initial.stack)
+    }
+
+    func snapshot(_ args: Object, _ extra: Object = [:]) async throws -> Object {
+        frame = nil
+        let next = try await capture(args["size"] as? Int ?? policy["image_size"] as? Int ?? 1600)
+        let bitmap = NSBitmapImageRep(cgImage: next.image)
+        guard let data = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.86]),
+              data.count <= 3 * 1024 * 1024 else { throw Refusal("Frame too large. Request a smaller size.") }
+        frame = next
+        lastFront = next.front
+        var facts = extra
+        facts["frame"] = next.token
+        facts["width"] = next.image.width
+        facts["height"] = next.image.height
+        facts["focused"] = next.front?.id
+        var answer = reply(facts)
+        answer["image"] = ["data": data.base64EncodedString(), "mediaType": "image/jpeg",
+                           "width": next.image.width, "height": next.image.height] as Object
+        return answer
+    }
+
+    func changed(button: String? = nil) async throws -> Object {
+        reset()
+        guard auto else { throw Refusal("Stale frame. Take a screenshot.") }
+        await events.settle(since: beforeInput, milliseconds: 140)
+        var facts: Object = ["input_sent": false]
+        facts["requested_button"] = button
+        var result = try await snapshot([:], facts)
+        result["reason"] = "changed"
+        result["detail"] = button.map { "Frame or focus changed. No \($0) click sent." }
+            ?? "Frame or focus changed. No input sent."
+        return result
+    }
+
+    func insert(_ text: String, submit: Bool, focused: () -> Bool,
+                post: (CGKeyCode, [UInt16]?) throws -> Void) async throws -> Object {
+        let chunks = try Keyboard.chunks(text)
+        var sent = 0
+        func stopped(_ reason: String, _ why: String) -> Object {
+            var facts: Object = ["characters_sent": sent, "submitted": false, "input_sent": sent > 0]
+            if sent > 0 { facts["sent"] = "insert" }
+            if reason == "bound", auto, images { facts["capture_skipped"] = "deadline" }
+            let detail = "\(why) \(sent) of \(text.count) characters sent." + (submit ? " Return withheld." : "")
+            return reply(facts, reason, detail)
+        }
+        // Return is a separate event, subject to the same deadline and
+        // focus check. An AX probe itself can cross the deadline.
+        for index in 0..<(chunks.count + (submit ? 1 : 0)) {
+            let enter = index == chunks.count
+            if enter { await events.settle(since: beforeInput, milliseconds: 90) }
+            let ready = ContinuousClock.now < requestDeadline && focused()
+            guard .now < requestDeadline else { return stopped("bound", "Insert deadline reached.") }
+            guard ready else {
+                if sent == 0 { return try await changed() }
+                return stopped("changed", "Focus changed.")
+            }
+            do {
+                if enter {
+                    beforeInput = events.revision
+                    try post(36, nil)
+                } else {
+                    let units = chunks[index]
+                    try post(0, units)
+                    sent += String(decoding: units, as: UTF16.self).count
+                }
+            } catch { return stopped("error", "Could not create keyboard event.") }
+        }
+        return await after(["sent": "insert", "characters_sent": sent, "submitted": submit])
+    }
+
+    func input(_ cmd: String, _ args: Object) async throws -> Object {
+        guard images && CGPreflightScreenCaptureAccess() && CGPreflightPostEventAccess() && AXIsProcessTrusted() else {
+            throw Refusal("Input requires Accessibility, Screen Recording and images enabled")
+        }
+        let requested = cmd == "click" ? (args["button"] as? String ?? "left") : nil
+        guard let previous = frame, previous.token == args["frame"] as? String else {
+            return try await changed(button: requested)
+        }
+        reset()
+        let next = try await capture(max(previous.image.width, previous.image.height))
+        let wheel = cmd == "scroll" && policy["allow_motion"] as? Bool == true
+        let point = wheel ? try previous.point(args) : nil
+        guard previous.matches(next, scrollAt: point) else { return try await changed(button: requested) }
+        // A regular app can own the desktop while all windows are closed.
+        // Permit a mouse action only if the same app still owns it.
+        guard previous.front != nil || (previous.desktopOwner != nil && previous.desktopOwner == regularOwner) else {
+            throw Refusal("No focused application window. Check for a system prompt or launch an app.")
+        }
+        func focused() -> Bool {
+            guard let front = previous.front, (try? current()) == front,
+                  let old = previous.focus, .now < requestDeadline,
+                  let now = focusedElement(), CFEqual(old, now),
+                  .now < requestDeadline, !secure(now) else { return false }
+            var pid: pid_t = 0
+            return AXUIElementGetPid(now, &pid) == .success && pid == front.pid
+        }
+        if ["key", "page"].contains(cmd), !focused() { return try await changed() }
+        let live = try surface()
+        let rows = try live.checked()
+        guard .now < requestDeadline else { return reply(["input_sent": false], "bound", "Input deadline reached.") }
+        beforeInput = events.revision
+        switch cmd {
+        case "key", "page":
+            let name = cmd == "page" ? ((args["direction"] as? String) == "up" ? "page_up" : "page_down")
+                                     : args["key"] as? String ?? ""
+            let (code, flags) = try Keyboard.chord(name)
+            try Keyboard.tap(code, flags)
+        case "insert":
+            return try await insert(args["text"] as? String ?? "", submit: args["submit"] as? Bool == true,
+                                    focused: focused) { code, units in
+                try Keyboard.tap(code, text: units)
+            }
+        default:
+            let pt = try previous.point(args)
+            let stack = try previous.stack.covering(pt)
+            guard foreground(rows) == previous.front, regularOwner == previous.desktopOwner,
+                  try next.stack.covering(pt) == stack, try live.stack.covering(pt) == stack else {
+                return try await changed(button: requested)
+            }
+            let button = requested ?? "left"
+            let (mouse, down, up): (CGMouseButton, CGEventType, CGEventType)
+            switch button {
+            case "middle": (mouse, down, up) = (.center, .otherMouseDown, .otherMouseUp)
+            case "right": (mouse, down, up) = (.right, .rightMouseDown, .rightMouseUp)
+            default: (mouse, down, up) = (.left, .leftMouseDown, .leftMouseUp)
+            }
+            func event(_ type: CGEventType) throws -> CGEvent {
+                guard let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt,
+                                      mouseButton: mouse) else { throw CocoaError(.featureUnsupported) }
+                return e
+            }
+            if cmd == "click" {
+                let twice = args["double"] as? Bool == true
+                // Allocate both button pairs before posting anything. A second
+                // click also needs the same window (or empty desktop owner).
+                let pairs = try (1...(twice ? 2 : 1)).map { _ in try [event(down), event(up)] }
+                for (index, pair) in pairs.enumerated() {
+                    if index > 0 {
+                        guard let latest = try? surface(), let rows = try? latest.checked(),
+                              foreground(rows) == previous.front, regularOwner == previous.desktopOwner,
+                              (try? latest.stack.covering(pt)) == stack else {
+                            return reply(["sent": cmd, "button": button, "double": false], "changed",
+                                         "Target changed after first click. Second click withheld.")
+                        }
+                    }
+                    for e in pair {
+                        e.setIntegerValueField(.mouseEventClickState, value: Int64(index + 1))
+                        e.post(tap: .cghidEventTap)
+                    }
+                }
+                return await after(["sent": cmd, "button": button, "double": twice])
+            } else if cmd == "move" {
+                try event(.mouseMoved).post(tap: .cghidEventTap)
+            } else {
+                let dir = args["direction"] as? String
+                let ticks = Int32(args["ticks"] as? Int ?? 3)
+                guard let scroll = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2,
+                    wheel1: dir == "up" ? ticks : dir == "down" ? -ticks : 0,
+                    wheel2: dir == "left" ? ticks : dir == "right" ? -ticks : 0, wheel3: 0)
+                    else { throw CocoaError(.featureUnsupported) }
+                try event(.mouseMoved).post(tap: .cghidEventTap)
+                scroll.location = pt
+                scroll.post(tap: .cghidEventTap)
+            }
+        }
+        return await after(["sent": cmd])
+    }
+}

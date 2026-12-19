@@ -25,6 +25,7 @@ make test-cloudflare    # builds the worker and runs it on workerd under wrangle
 make test-postgres      # the Postgres store, and the end-to-end tests over it, in Docker (needs Docker)
 make test-tty           # the hand against the real tty-harness, built from harnesses/tty (in make check)
 make test-mind          # mind-harness against a real mensor serve, built from crates/mensor (in make check)
+make test-macos         # desktop-harness Swift checks on macOS without display access
 make test-desktop       # desktop-harness on isolated Wayland and X11 displays in Docker
 make build-harnesses    # the harnesses' binaries, at target/harness
 make build-android      # android-harness, static aarch64, for the phone
@@ -100,7 +101,8 @@ After changing `harnesses/desktop`, also run `make test-desktop` in Docker.
 - `.github/workflows/ci.yml` runs `make check`, `make test-cloudflare`,
   `make test-postgres`, `make test-desktop`, actionlint and zizmor, builds the static binaries
   for amd64 and arm64 and android-harness for the phone, and builds the image
-  from them without pushing it.
+  from them without pushing it. The macOS job runs
+  `harnesses/desktop/macos/build.sh` for the Swift helper and display-free tests.
   Actions are pinned by commit, tools by version, and the images a release
   is built from by digest.
 - A release is a `vX.Y.Z` tag on master. `.github/workflows/release.yml`

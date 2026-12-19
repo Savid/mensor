@@ -8,8 +8,8 @@ pub(super) fn policy() -> Spec {
     )
     .field(Field::choice(
         "backend",
-        "wayland uses the user portal, mutter-test requires an isolated Docker or KVM lab.",
-        &["wayland", "x11", "mutter-test", "hyprland", "sway"],
+        "wayland uses the user portal. mutter-test requires an isolated Docker or KVM lab. macos uses the installed desktop-macos transport beside the resolved harness executable.",
+        &["wayland", "x11", "mutter-test", "hyprland", "sway", "macos"],
     ))
     .field(Field::line(
         "screen_lock",
@@ -39,7 +39,7 @@ pub(super) fn policy() -> Spec {
     ))
     .field(Field::texts(
         "allow",
-        "Restrict to these exact AT-SPI app names. Disables screenshots and raw input.",
+        "Linux only. Restrict to these exact AT-SPI app names. Disables screenshots and raw input.",
         64,
         (1, 256),
     ))
@@ -57,7 +57,7 @@ pub(super) fn policy() -> Spec {
     ))
     .field(Field::flag(
         "terminal_text",
-        "Include visible focused terminal text with target checks and images enabled. May expose sensitive output.",
+        "Linux only. Include visible focused terminal text with target checks and images enabled. May expose sensitive output.",
     ))
     .field(Field::int(
         "image_size",
@@ -71,11 +71,11 @@ pub(super) fn policy() -> Spec {
     ))
     .field(Field::flag(
         "allow_motion",
-        "Allow small pixel changes in a stable X11, Hyprland or Sway window.",
+        "Allow small pixel changes in a stable X11, Hyprland or Sway window, or away from a macOS scroll target.",
     ))
     .field(Field::texts(
         "launch",
-        "Allowed installed desktop file IDs, including .desktop. No launches by default.",
+        "Allowed desktop file IDs including .desktop or macOS bundle IDs. No launches by default.",
         32,
         (1, 200),
     ))
@@ -124,13 +124,13 @@ pub(super) fn commands() -> Vec<Spec> {
             .operand("window"),
         Spec::new(
             "apps",
-            "List launchable applications and their desktop file IDs.",
+            "List launchable applications and their desktop file or bundle IDs.",
         ),
         Spec::new(
             "launch",
             "Launch an explicitly permitted installed application.",
         )
-        .field(Field::line("app", "Desktop file ID including .desktop.", 1, 200).required())
+        .field(Field::line("app", "Desktop file ID including .desktop or macOS bundle ID.", 1, 200).required())
         .operand("app"),
         Spec::new("activate", "Invoke an accessible control's action.")
             .field(element())
@@ -164,10 +164,10 @@ pub(super) fn commands() -> Vec<Spec> {
             320,
             2560,
         )),
-        point(Spec::new("click", "Click in the last screenshot."))
+        point(Spec::new("click", "Click in the last screenshot. Context menus require button=right."))
             .field(Field::choice(
                 "button",
-                "Default left.",
+                "Mouse button. Omitted means left. Right opens a context menu where available.",
                 &["left", "middle", "right"],
             ))
             .field(Field::flag("double", "Click twice.")),
