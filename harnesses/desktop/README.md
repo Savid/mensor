@@ -103,6 +103,8 @@ Keep the gateway running for the lifetime of the desktop.
 | `screenshot [--size PX]` | Return one image and a frame ID. The longest edge defaults to 1600 pixels. |
 | `move`, `click`, `drag`, `scroll` | Use `--frame ID --x X --y Y` in **returned image** pixels. Click accepts `--button left\|middle\|right` and `--double`. Drag adds `--to_x` and `--to_y`. Scroll adds `--direction` and optional `--ticks`. |
 | `key --frame ID --key primary+s` | Send one key chord using XKB names such as `Return` or `Shift_L`. Use explicit modifiers for shifted symbols. |
+| `shortcut --window ID primary+l` | Send a Ctrl, Alt or Super chord to the observed foreground window with target checks enabled. |
+| `insert --frame ID --text TEXT` | Enter text in one request. Add `--submit` to press Return after a single line. |
 | `page --frame ID --direction down` | Send Page Down or Page Up once to the focused view. Use `scroll` for smaller adjustments. |
 | `media --window ID --action play` | Request play or pause on a single visible accessible player in the focused browser. |
 | `navigate --app ID.desktop URL` | Open HTTP(S) in a permitted visible handler. Use `--app default` for the desktop default. A bare domain uses HTTPS. |
@@ -271,6 +273,9 @@ document controls. The URL comes from document metadata when available and
 can be null. The adapter skips password controls and never reads address-bar
 values. This does not enable a debugging port. Use an observed ID to
 `activate` an actionable tab or control, or `type` into an editable field.
+Document controls are tied to the observed page and its enclosing frames.
+After navigation, get fresh IDs. When a blocking dialog is detected, use
+`look` or a screenshot to inspect it before continuing.
 
 When images are allowed, `document_text` can include up to 4096 characters
 from showing static headings, paragraphs, list items and quotes within the
@@ -332,8 +337,9 @@ successful page observation.
   A focused terminal also requires a visual check, as programs can change
   within one terminal widget. On X11 the check uses the client rectangle
   when fully on screen and requires unchanged bounds. Without usable bounds,
-  the full screen check still applies. With `allow_motion` the client check
-  tolerates a change confined to 16×32 pixels for a blinking caret. Other
+  the check covers the entire screen, so unrelated changes can invalidate
+  a frame. With `allow_motion` the terminal check tolerates a change confined
+  to 16×32 pixels for a blinking caret. Other
   small changes confined to that area can also pass.
   Screenshots report `input_role: "terminal"` when detected.
   When the field is unknown, the visual check still applies. Pointer actions
@@ -367,9 +373,12 @@ successful page observation.
   structured facts while shortening the text view for JSON consumers.
 - `insert --submit` includes Return after a single line and another foreground
   check. If that check fails, the text has already been sent. Inspect the
-  result before continuing. On Hyprland and Sway long text uses a temporary clipboard
-  selection if the seat has an empty clipboard and PyWayland supports
-  ext-data-control-v1.
-  With an existing selection, single lines up to 1200 characters use wtype.
-  Multiline text requires the clipboard path and is refused in known terminals.
+  result before continuing. On Hyprland and Sway, detected terminals accept
+  a single line via wtype. The harness checks focus between batches and
+  before Return. It uses the focused accessibility role when available,
+  including for terminals embedded in other applications.
+  Other fields can use a temporary clipboard selection for long or multiline
+  text if the seat has an empty clipboard and PyWayland supports
+  ext-data-control-v1. With an existing selection, single lines up to 1200
+  characters use wtype. Multiline text requires the clipboard path.
   A compositor clipboard manager may retain content. Avoid sensitive data.

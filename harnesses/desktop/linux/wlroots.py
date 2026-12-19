@@ -67,10 +67,11 @@ class _Direct:
         # its focus and key events. Keep it around on both sides of the chord.
         run("wtype", "-s", "12", *args, "-k", keys[-1], "-s", "12")
 
-    def insert(self, text, *, foreground, submit=False, validate=None):
-        terminal = foreground["app"].lower() in {
+    def insert(self, text, *, foreground, submit=False, validate=None, role=None):
+        # Prefer the observed widget, including terminals embedded in editors.
+        terminal = role == "terminal" if role is not None else foreground["app"].lower() in {
             "foot", "footclient", "kitty", "alacritty", "org.wezfurlong.wezterm",
-            "com.mitchellh.ghostty", "org.gnome.terminal", "org.kde.konsole",
+            "com.mitchellh.ghostty", "org.gnome.terminal", "org.kde.konsole", "xfce4-terminal",
         }
         if any(ord(c) < 32 and c not in "\n\t" or 127 <= ord(c) <= 159 for c in text):
             raise ValueError("unsupported control character")
@@ -86,16 +87,27 @@ class _Direct:
 
         def paste():
             check_focus()
-            self.chord(["Control_L", "Shift_L", "v"] if terminal else ["Control_L", "v"])
+            self.chord(["Control_L", "v"])
 
-        pasted = (multiline or len(text) >= 64) and paste_if_empty(text.encode(), paste)
+        # Terminal paste shortcuts vary. A clipboard read cannot confirm
+        # delivery to the shell before Return, so type terminal lines directly.
+        pasted = not terminal and (multiline or len(text) >= 64) and paste_if_empty(text.encode(), paste)
         if not pasted:
             if multiline:
                 raise ValueError("multiline input needs an empty clipboard")
-            if len(text) > 1200:
+            if len(text) > 1200 and not terminal:
                 raise ValueError("long input needs an empty clipboard, use shorter chunks")
             check_focus()
-            run("wtype", "-", data=text.encode())
+            try:
+                # wtype creates a temporary keyboard. Keep long commands
+                # below its process timeout and recheck the target as we go.
+                batch = 128 if terminal else len(text)
+                for start in range(0, len(text), batch):
+                    if start:
+                        check_focus()
+                    run("wtype", "-", data=text[start:start + batch].encode())
+            except Exception:
+                raise RuntimeError("text may be partially sent, Return withheld. Inspect the screen") from None
         if submit:
             if pasted:
                 # The compositor acknowledges transfer before the client

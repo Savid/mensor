@@ -321,17 +321,19 @@ def chord(name):
     return mods + [key]
 
 
-def unchanged(now, expected, points, bounds=None):
+def unchanged(now, expected, points, field):
     if isinstance(expected, bytes):
         return hashlib.sha256(now.tobytes()).digest() == expected
     from PIL import ImageChops
-    if bounds:
-        now, expected = now.crop(bounds), expected.crop(bounds)
+    terminal = not points and field and field.role == "terminal"
+    if terminal and field.bounds:
+        now, expected = now.crop(field.bounds), expected.crop(field.bounds)
     delta = ImageChops.difference(now, expected)
     if not policy.get("allow_motion"):
         return delta.getbbox() is None
-    if bounds:
-        # A blinking caret is local. Don't ignore a new line or prompt.
+    if terminal:
+        # Even without client bounds, a short new prompt can be well below
+        # the global motion limit. Allow only a caret-sized change.
         box = delta.getbbox()
         return box is None or (box[2] - box[0] <= 16 and box[3] - box[1] <= 32)
     for x, y in points:
@@ -408,15 +410,16 @@ def raw(cmd, args):
         if target_checks and points:
             if not targets["same_region"](digest, now, points):
                 raise TargetChanged("pointer target changed, take a new screenshot")
-        elif now.size != (nw, nh) or not unchanged(now, digest, points, field.bounds if field else None):
+        elif now.size != (nw, nh) or not unchanged(now, digest, points, field):
             raise TargetChanged("screen changed, take a new screenshot")
     if (target_checks and not points) or (private and cmd == "insert"):
         check_field(TargetChanged)
     if active() != foreground:
         raise TargetChanged("active window changed, take a new screenshot")
     if cmd == "insert":
+        options = {"role": field.role} if direct and field else {}
         return dev.insert(args["text"], submit=args.get("submit", False), foreground=foreground,
-                          validate=check_field if field else None)
+                          validate=check_field if field else None, **options)
     if cmd in ("key", "page") and managed:
         return send_chord(keys, foreground)
     with contextlib.ExitStack() as up:

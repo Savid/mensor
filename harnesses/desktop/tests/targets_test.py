@@ -340,6 +340,19 @@ Atspi.init()
         self.terminal("None")
         self.call("key", "changed", frame=self.shot(), key="Return")
 
+    def test_wayland_terminal_blocks_a_short_new_prompt_without_client_bounds(self):
+        self.begin(field='("terminal", "term")', auto=True, allow_motion=True,
+                   display=DISPLAY.replace("285, 200", "150, 100"))
+        result = self.call("insert", "changed", frame=self.shot(), text="hello", submit=True)
+        self.assertFalse(result["input_sent"])
+
+    def test_terminal_caret_allows_insert_with_observed_role_on_wlroots(self):
+        display = DISPLAY.replace("285, 200", "130, 110").replace(
+            "def insert(self, text, **kwargs): pass",
+            'def insert(self, text, **kwargs): assert kwargs["role"] == "terminal"')
+        self.begin(field='("terminal", "term")', allow_motion=True, display=display)
+        self.call("insert", frame=self.shot(), text="hello")
+
     def test_moving_the_terminal_invalidates_the_frame(self):
         self.terminal("(10, self.calls // 2, 110, 200 + self.calls // 2)")
         self.call("key", "changed", frame=self.shot(), key="Return")

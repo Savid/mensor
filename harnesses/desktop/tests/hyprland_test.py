@@ -31,6 +31,7 @@ class InputTest(unittest.TestCase):
         self.run.assert_called_once_with("wtype", "-", data=b"text")
 
     def test_field_change_after_paste_reports_partial_delivery(self):
+        self.window["app"] = "editor"
         self.paste.side_effect = lambda data, paste: paste() or True
         validate = Mock(side_effect=[None, ValueError("changed field")])
         with self.assertRaisesRegex(RuntimeError, "text sent, Return withheld"):
@@ -45,29 +46,46 @@ class InputTest(unittest.TestCase):
         self.run.assert_not_called()
         self.paste.assert_not_called()
 
-    def test_terminal_and_editor_use_their_own_paste_shortcuts(self):
+    def test_multiline_editor_input_uses_paste(self):
         def offer(data, paste):
             paste()
             return True
 
         self.paste.side_effect = offer
         self.dev.chord = Mock()
-        self.dev.insert("x" * 757, foreground=self.window)
         self.window["app"] = "editor"
         self.dev.insert("α\nβ", foreground=self.window)
-        self.assertEqual(self.dev.chord.call_args_list, [
-            call(["Control_L", "Shift_L", "v"]), call(["Control_L", "v"])])
+        self.dev.chord.assert_called_once_with(["Control_L", "v"])
 
     def test_nonempty_clipboard_uses_direct_typing(self):
+        self.window["app"] = "editor"
         self.paste.return_value = False
         self.dev.insert("a" * 64, foreground=self.window)
         self.run.assert_called_once_with("wtype", "-", data=b"a" * 64)
 
+    def test_embedded_terminal_types_long_lines_without_pasting(self):
+        self.window["app"] = "editor"
+        self.dev.insert("x" * 64, foreground=self.window, role="terminal", submit=True)
+        self.assertEqual(self.run.call_args_list[0], call("wtype", "-", data=b"x" * 64))
+        self.assertIn("Return", self.run.call_args_list[1].args)
+        with self.assertRaises(ValueError):
+            self.dev.insert("a\nb", foreground=self.window, role="terminal")
+        self.paste.assert_not_called()
+
     def test_unconfirmed_paste_never_retries_or_submits(self):
+        self.window["app"] = "editor"
         self.paste.side_effect = RuntimeError("unconfirmed")
         with self.assertRaises(RuntimeError):
             self.dev.insert("x" * 757, foreground=self.window, submit=True)
         self.run.assert_not_called()
+
+    def test_focus_change_during_a_long_terminal_line_stops_before_return(self):
+        self.dev.active.side_effect = [self.window, dict(self.window, id="0x456")]
+        with self.assertRaisesRegex(RuntimeError, "partially sent, Return withheld"):
+            self.dev.insert("x" * 4096, foreground=self.window, submit=True)
+        self.run.assert_called_once()
+        self.assertLess(len(self.run.call_args.kwargs["data"]), 4096)
+        self.paste.assert_not_called()
 
     def test_close_only_dispatches_to_an_observed_native_client(self):
         row = dict(address="0x123", pid=7, mapped=True, hidden=False, xwayland=False,
