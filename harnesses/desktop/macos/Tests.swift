@@ -106,6 +106,20 @@ struct Tests {
         precondition(closed.changes(from: open)["apps_exited"] == nil)
         precondition(closed.changes(from: open)["windows_disappeared"] as? [String] == [example.id])
         precondition(quit.changes(from: closed)["apps_exited"] as? [String] == ["test"])
+        var apps = ["lab.Viewer": URL(fileURLWithPath: "/Applications/Viewer.app")]
+        let resolved = try Desktop.resolveApp("viewer", in: apps)
+        precondition(resolved == "lab.Viewer")
+        apps["other.Viewer"] = URL(fileURLWithPath: "/Other/Viewer.app")
+        try await expectRefusal { _ = try Desktop.resolveApp("Viewer", in: apps) }
+        try await expectRefusal { _ = try Desktop.resolveApp("Missing", in: apps) }
+        let explicit = try Desktop.resolveApp("lab.Viewer", in: apps)
+        precondition(explicit == "lab.Viewer")
+        let root = URL(string: "https://example.test/?a=1#top")!
+        precondition(Document.sameDestination(root, URL(string: "https://example.test?a=1#top")!))
+        for other in ["https://example.test/?a=2#top", "https://example.test/?a=1",
+                      "https://example.test/news?a=1#top", "https://other.test/?a=1#top"] {
+            precondition(!Document.sameDestination(root, URL(string: other)!))
+        }
         checkClickCycles()
         await checkObservation()
         checkDocument()

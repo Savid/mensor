@@ -66,9 +66,12 @@ A new session can explicitly allow a small set of installed bundle IDs.
   visible document. Without text it reports activity, including an unrelated
   screen update. An activity signal alone never verifies an action.
 - `launch` and `navigate` use installed bundle IDs from `apps` and the
-  configured launch policy. Navigation submits a URL once. With
+  configured launch policy. An exact ID takes precedence. A case-insensitive
+  name or ID must identify exactly one permitted app. Navigation submits
+  a URL once. With
   `auto_observe`, `url_matched` means the focused document reported the
-  exact requested URL and was no longer busy. An error page can also
+  requested URL and was no longer busy. An empty root path matches "/".
+  Queries, fragments and non-root paths must still match exactly. An error page can also
   match. Redirects may remain `submitted`. The launch list does not
   restrict visible windows.
 - `browser_state` reads one focused HTTP(S) web area using Accessibility.

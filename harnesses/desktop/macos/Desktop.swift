@@ -190,11 +190,25 @@ final class Desktop {
         return apps
     }
 
+    // Resolve only inside the startup policy. A display name is never a
+    // path, and an ambiguous name must not silently choose a different app.
+    static func resolveApp(_ request: String, in apps: [String: URL]) throws -> String {
+        if apps[request] != nil { return request }
+        let matches = apps.filter { id, url in
+            id.caseInsensitiveCompare(request) == .orderedSame ||
+                url.deletingPathExtension().lastPathComponent.caseInsensitiveCompare(request) == .orderedSame
+        }
+        guard let id = matches.keys.first else { throw Refusal("Unknown or disallowed app. Expected an ID from apps.") }
+        guard matches.count == 1 else { throw Refusal("Ambiguous app name. Expected a bundle ID from apps.") }
+        return id
+    }
+
     func open(_ cmd: String, _ args: Object) async throws -> Object {
-        guard let id = args["app"] as? String else { throw Refusal("Missing app ID") }
+        guard let request = args["app"] as? String else { throw Refusal("Missing app ID") }
         let config = NSWorkspace.OpenConfiguration()
         let workspace = NSWorkspace.shared
         let apps = installed()
+        let id = cmd == "navigate" && request == "default" ? request : try Self.resolveApp(request, in: apps)
         var facts: Object = ["sent": cmd, "app": id]
         var destination: URL?
         if cmd == "navigate" {
@@ -242,7 +256,7 @@ final class Desktop {
             repeat {
                 let revision = events.revision
                 if let page = try? browserState(until: end), let doc = observedDocument,
-                   doc.url == destination, page["busy"] as? Bool == false,
+                   Document.sameDestination(doc.url, destination), page["busy"] as? Bool == false,
                    (sent["app"] as? String ?? doc.window.app) == doc.window.app {
                     facts.merge(page) { _, new in new }
                     facts["navigation"] = "url_matched"

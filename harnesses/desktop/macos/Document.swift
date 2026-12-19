@@ -51,6 +51,18 @@ struct Document {
         return url
     }
 
+    // A browser serialises an empty HTTP path as "/". Only apply this
+    // equivalence to navigation verification, never to a link's identity.
+    static func sameDestination(_ observed: URL, _ requested: URL) -> Bool {
+        func canonical(_ url: URL) -> String {
+            guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  parts.percentEncodedPath.isEmpty else { return url.absoluteString }
+            parts.percentEncodedPath = "/"
+            return parts.string ?? url.absoluteString
+        }
+        return canonical(observed) == canonical(requested)
+    }
+
     static func displayURL(_ url: URL) -> String {
         var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
         parts?.query = nil
