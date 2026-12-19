@@ -35,7 +35,6 @@ struct WebLink {
     // the revalidated AX element and never to a guessed screen coordinate.
     func hit(until end: ContinuousClock.Instant) -> Bool {
         let system = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(system, 0.10)
         for point in hitPoints {
             guard ContinuousClock.now < end else { return false }
             var item: AXUIElement?
@@ -59,7 +58,7 @@ struct Document {
     var lines = [String]()
     var headings = [String]()
     var truncated = false
-    var busy: Bool { attribute(root, "AXElementBusy") as? Bool == true }
+    var busy: Bool { flag(root, "AXElementBusy") != false }
 
     func contains(_ text: String, readText: Bool) -> Bool {
         links.contains { $0.label.contains(text) } || (readText && lines.contains { $0.contains(text) })
@@ -102,8 +101,9 @@ struct Document {
         let rect = bounds.intersection(viewport)
         guard rect.width >= 2, rect.height >= 2 else { return }
         if role == "AXLink" {
-            guard links.count < 64, let url = Self.webURL(attribute(node, "AXURL") as? URL),
-                  let control = Control(node), control.press, !control.label.isEmpty else { return }
+            guard links.count < 64, let url = Self.webURL(attribute(node, "AXURL") as? URL) else { return }
+            let control = Control(node, role: role)
+            guard control.press, !control.label.isEmpty else { return }
             links.append(WebLink(node: node, label: control.label, destination: url, rect: rect))
         } else {
             // AXValue is read only for static, non-editable text. Never read an input's value.
@@ -121,8 +121,8 @@ struct DocumentDialog: Error {}
 extension Desktop {
     func scanDocument(_ front: Window, until deadline: ContinuousClock.Instant) throws -> Document {
         guard AXIsProcessTrusted() else { throw Refusal("Accessibility permission required on the Mac") }
+        let deadline = min(deadline, requestDeadline)
         let app = AXUIElementCreateApplication(front.pid)
-        AXUIElementSetMessagingTimeout(app, 0.2)
         guard let window = element(app, kAXFocusedWindowAttribute), frameOf(window) == front.rect else {
             throw Refusal("No matching accessible window")
         }
@@ -134,16 +134,16 @@ extension Desktop {
         while !pending.isEmpty && remaining > 0 && ContinuousClock.now < deadline {
             let (node, clip, inside) = pending.removeLast()
             remaining -= 1
-            guard let role = attribute(node, kAXRoleAttribute) as? String else {
+            guard let role = roleOf(node), let subrole = subroleOf(node) else {
                 incomplete = true
                 continue
             }
-            let subrole = attribute(node, kAXSubroleAttribute) as? String
             if role == kAXSheetRole || role == "AXDialog" || subrole == "AXDialog" ||
-                subrole == "AXSystemDialog" || subrole == "AXApplicationAlertDialog" ||
-                attribute(node, kAXModalAttribute) as? Bool == true {
+                subrole == "AXSystemDialog" || subrole == "AXApplicationAlertDialog" {
                 throw DocumentDialog()
             }
+            guard let modal = flag(node, kAXModalAttribute) else { incomplete = true; continue }
+            if modal { throw DocumentDialog() }
             if subrole == kAXSecureTextFieldSubrole ||
                 ["AXTextField","AXTextArea","AXComboBox","AXSearchField"].contains(role) { continue }
             var viewport = clip
@@ -224,7 +224,7 @@ extension Desktop {
         let page = try scanDocument(current(), until: deadline)
         let busy = page.busy
         let prefix = "l\(UInt32.random(in: 100000...999999))"
-        let hitDeadline = min(deadline, ContinuousClock.now + .milliseconds(180))
+        let hitDeadline = min(requestDeadline, deadline, ContinuousClock.now + .milliseconds(180))
         let elements: [Object] = page.links.enumerated().map { i, link in
             let id = "\(prefix)-\(i)"
             let allowed = !readOnly && !busy && !page.truncated && link.hit(until: hitDeadline)
@@ -239,7 +239,7 @@ extension Desktop {
                 "headings": images ? page.headings : [], "elements": elements, "truncated": page.truncated]
     }
 
-    func pressLink(_ id: String) throws {
+    func pressLink(_ id: String) throws -> Bool {
         guard let old = observedDocument, let link = links[id] else { throw Refusal("Stale link") }
         reset()
         guard try current() == old.window else { throw Refusal("Window changed") }
@@ -255,9 +255,7 @@ extension Desktop {
               attribute(page.root, "AXURL") as? URL == old.url, try current() == old.window else {
             throw Refusal("Link, document or visible target changed. No input sent.")
         }
-        _ = try windows()
-        guard AXUIElementPerformAction(target.node, kAXPressAction as CFString) == .success else {
-            throw CocoaError(.featureUnsupported)
-        }
+        guard ContinuousClock.now < requestDeadline else { throw Refusal("Link check timed out") }
+        return try acknowledged(AXUIElementPerformAction(target.node, kAXPressAction as CFString))
     }
 }

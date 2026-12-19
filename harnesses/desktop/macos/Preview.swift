@@ -1,41 +1,39 @@
 import AppKit
-import CoreImage
 import ScreenCaptureKit
 
-// The viewer keeps one image. A change observer only receives a signal.
-// Neither stream can issue an input token.
+// A lease-scoped change detector. Only the previous fingerprint is retained.
 final class Preview: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "desktop.preview")
-    private let context = CIContext(options: [.cacheIntermediates: false])
-    private var latest: CGImage?
     private var failed = false
     private var stream: SCStream?
-    private let changed: (@Sendable () -> Void)?
+    private let changed: @Sendable () -> Void
     private var lastPixels: Int?
-    private let events = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+    var stopped: Bool { lock.withLock { failed } }
 
-    init(changed: (@Sendable () -> Void)? = nil) {
+    init(changed: @escaping @Sendable () -> Void) {
         self.changed = changed
     }
 
+    @MainActor
     func stop() {
         stream?.stopCapture(completionHandler: nil)
         stream = nil
     }
 
-    func start() async throws {
+    @MainActor func start() async throws {
         guard CGPreflightScreenCaptureAccess() else { throw Refusal("Screen Recording required") }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard content.displays.count == 1, let display = content.displays.first else {
             throw Refusal("One active display required")
         }
+        try Task.checkCancellation()
         let config = SCStreamConfiguration()
-        let scale = min(1, (changed == nil ? 1440.0 : 320.0) / Double(max(display.width, display.height)))
+        let scale = min(1, 320.0 / Double(max(display.width, display.height)))
         config.width = max(1, Int((Double(display.width) * scale).rounded()))
         config.height = max(1, Int((Double(display.height) * scale).rounded()))
         config.minimumFrameInterval = CMTime(value: 1, timescale: 12)
-        config.showsCursor = changed == nil
+        config.showsCursor = false
         config.capturesAudio = false
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.queueDepth = 3
@@ -48,7 +46,7 @@ final class Preview: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Send
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         lock.withLock { failed = true }
-        events.continuation.finish()
+        changed()
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer,
@@ -58,22 +56,10 @@ final class Preview: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Send
                 as? [[SCStreamFrameInfo: Any]],
               let raw = attachments.first?[.status] as? Int,
               let status = SCFrameStatus(rawValue: raw), status != .idle else { return }
-        guard status == .complete, let pixels = sample.imageBuffer else {
-            lock.withLock { latest = nil }
-            return
-        }
-        if let changed {
-            // A VM can deliver complete buffers even on a static display.
-            // Hash visible rows only. Padding can change between buffers.
-            guard let next = Self.fingerprint(pixels) else { return }
-            if let lastPixels, lastPixels != next { changed() }
-            lastPixels = next
-            return
-        }
-        let input = CIImage(cvPixelBuffer: pixels)
-        let image = context.createCGImage(input, from: input.extent)
-        lock.withLock { latest = image }
-        events.continuation.yield()
+        guard status == .complete, let pixels = sample.imageBuffer,
+              let next = Self.fingerprint(pixels) else { return }
+        if let lastPixels, lastPixels != next { changed() }
+        lastPixels = next
     }
 
     static func fingerprint(_ pixels: CVPixelBuffer) -> Int? {
@@ -83,43 +69,11 @@ final class Preview: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Send
         guard let base = CVPixelBufferGetBaseAddress(pixels) else { return nil }
         let stride = CVPixelBufferGetBytesPerRow(pixels)
         let width = CVPixelBufferGetWidth(pixels) * 4
+        guard stride >= width else { return nil }
         var hash = Hasher()
         for y in 0..<CVPixelBufferGetHeight(pixels) {
             hash.combine(bytes: UnsafeRawBufferPointer(start: base + y * stride, count: width))
         }
         return hash.finalize()
-    }
-
-    @MainActor func run() async throws {
-        try await start()
-        var previous: CGImage?
-        var sent = ContinuousClock.now
-        let heartbeat = Task {
-            while !Task.isCancelled {
-                try await Task.sleep(for: .seconds(2))
-                events.continuation.yield()
-            }
-        }
-        defer { heartbeat.cancel() }
-        for await _ in events.stream {
-            let (image, ended) = lock.withLock { (latest, failed) }
-            if ended { return }
-            guard let image else { continue }
-            if image === previous {
-                if ContinuousClock.now - sent >= .seconds(1) {
-                    try FileHandle.standardOutput.write(contentsOf: Data(count: 4))
-                    sent = .now
-                }
-                continue
-            }
-            guard let data = NSBitmapImageRep(cgImage: image).representation(
-                using: .jpeg, properties: [.compressionFactor: 0.78]), data.count <= 4_194_304 else { return }
-            var length = UInt32(data.count).bigEndian
-            var output = withUnsafeBytes(of: &length) { Data($0) }
-            output.append(data)
-            try FileHandle.standardOutput.write(contentsOf: output)
-            previous = image
-            sent = ContinuousClock.now
-        }
     }
 }

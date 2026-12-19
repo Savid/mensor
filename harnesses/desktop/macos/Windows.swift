@@ -14,21 +14,30 @@ func frameOf(_ window: AXUIElement) -> CGRect? {
 extension Window {
     // Public Accessibility APIs expose no WindowServer ID. Ambiguous matches,
     // edited documents, modal sheets and utility windows stay out of a batch.
-    func closeButton() -> AXUIElement? {
-        guard AXIsProcessTrusted(), !app.isEmpty else { return nil }
+    func closeButton(until end: ContinuousClock.Instant) -> AXUIElement? {
+        guard ContinuousClock.now < end, AXIsProcessTrusted(), !app.isEmpty else { return nil }
         let owner = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(owner, 0.18)
         guard let all = attribute(owner, kAXWindowsAttribute) as? [AXUIElement], all.count <= 64 else { return nil }
-        let matches = all.filter { frameOf($0) == rect }
-        guard matches.count == 1, let window = matches.first,
-              attribute(window, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
-              attribute(window, kAXTitleAttribute) as? String == title,
-              attribute(window, kAXModalAttribute) as? Bool != true,
-              attribute(window, "AXEdited") as? Bool != true,
-              let children = attribute(window, kAXChildrenAttribute) as? [AXUIElement],
-              !children.contains(where: { attribute($0, kAXRoleAttribute) as? String == kAXSheetRole }),
-              let button = element(window, kAXCloseButtonAttribute),
-              attribute(button, kAXEnabledAttribute) as? Bool == true else { return nil }
+        var match: AXUIElement?
+        for candidate in all {
+            guard ContinuousClock.now < end, let bounds = frameOf(candidate) else { return nil }
+            if bounds == rect {
+                guard match == nil else { return nil }
+                match = candidate
+            }
+        }
+        // CG can omit titles without Screen Recording. Still require a unique
+        // AX window in this process and the very same button at action time.
+        guard let window = match, ContinuousClock.now < end,
+              subroleOf(window) == kAXStandardWindowSubrole,
+              (title.isEmpty && !CGPreflightScreenCaptureAccess()) ||
+                  attribute(window, kAXTitleAttribute) as? String == title,
+              flag(window, kAXModalAttribute) == false, flag(window, "AXEdited") == false else { return nil }
+        do {
+            guard try sheet(in: window, until: end) == nil else { return nil }
+        } catch { return nil }
+        guard ContinuousClock.now < end, let button = element(window, kAXCloseButtonAttribute),
+              attribute(button, kAXEnabledAttribute) as? Bool == true, ContinuousClock.now < end else { return nil }
         return button
     }
 }
@@ -36,20 +45,24 @@ extension Window {
 extension Desktop {
     func closeWindows(_ args: Object) async throws -> Object {
         guard let ids = args["windows"] as? [String], (1...16).contains(ids.count),
-              Set(ids).count == ids.count, ids.allSatisfy({ closeable.contains($0) }) else {
+              Set(ids).count == ids.count, ids.allSatisfy({ closeable[$0] != nil }) else {
             throw Refusal("Expected distinct closeable window IDs from state")
         }
         let observed = listed
+        let buttons = closeable
         reset()
         var closed: [String] = []
         var pending: [String] = []
-        let deadline = ContinuousClock.now + .seconds(4)
+        let deadline = min(requestDeadline, ContinuousClock.now + .seconds(4))
         for id in ids {
             guard ContinuousClock.now < deadline,
                   let target = observed.first(where: { $0.id == id }),
-                  let button = target.closeButton(), (try? windows())?.contains(target) == true else { break }
+                  let prior = buttons[id], let button = target.closeButton(until: deadline), CFEqual(button, prior),
+                  (try? windows())?.contains(target) == true, ContinuousClock.now < deadline else { break }
             pending = [id]
-            guard AXUIElementPerformAction(button, kAXPressAction as CFString) == .success else { break }
+            // Closing the last window can terminate the app before AX replies.
+            // Verify disappearance even then, but never send a second press.
+            let acknowledged = AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
             let end = min(deadline, ContinuousClock.now + .milliseconds(800))
             repeat {
                 if let current = try? windows(), !current.contains(where: { $0.id == id }) {
@@ -60,10 +73,9 @@ extension Desktop {
                 guard ContinuousClock.now < end else { break }
                 await events.next(since: events.revision, until: min(end, .now + .milliseconds(200)))
             } while true
-            if !pending.isEmpty { break }
+            if !acknowledged || !pending.isEmpty { break }
         }
         let skipped = Array(ids.dropFirst(closed.count + pending.count))
-        cycles.closed(closed)
         var facts: Object = ["closed": closed, "pending": pending, "skipped": skipped]
         if !closed.isEmpty || !pending.isEmpty { facts["sent"] = "close" }
         if let current = try? state() { facts.merge(current) { first, _ in first } }

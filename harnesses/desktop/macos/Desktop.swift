@@ -30,7 +30,7 @@ struct Window: Equatable {
 final class Desktop {
     let policy: Object
     let events = Observation()
-    var cycles = ClickCycles()
+    var requestDeadline = ContinuousClock.now + .seconds(15)
     var baseline: UInt64 = 0
     var beforeInput: UInt64 = 0
     private var expiry: Task<Void, Never>?
@@ -40,7 +40,7 @@ final class Desktop {
     var observedDocument: Document?
     var links: [String: WebLink] = [:]
     var listed: [Window] = []
-    var closeable = Set<String>()
+    var closeable: [String: AXUIElement] = [:]
     var lastFront: Window?
     var readOnly: Bool { policy["read_only"] as? Bool == true }
     var images: Bool { policy["no_images"] as? Bool != true }
@@ -85,13 +85,12 @@ final class Desktop {
         let front = foreground(rows)
         listed = Array(rows.prefix(128))
         lastFront = front
-        cycles.observed(front?.id)
         closeable.removeAll()
-        let deadline = ContinuousClock.now + .milliseconds(600)
+        let deadline = min(requestDeadline, ContinuousClock.now + .milliseconds(600))
         var result: Object = ["windows": listed.map { window in
             var row = window.facts
-            if !readOnly && ContinuousClock.now < deadline && window.closeButton() != nil {
-                closeable.insert(window.id)
+            if !readOnly && ContinuousClock.now < deadline, let button = window.closeButton(until: deadline) {
+                closeable[window.id] = button
                 row["closeable"] = true
             }
             row["active"] = front == window
@@ -105,14 +104,14 @@ final class Desktop {
                 [Int($0.origin.x), Int($0.origin.y), Int($0.width), Int($0.height)]
             }
         }
-        if let front { describeFocus(front, in: &result, until: deadline) }
+        if let front, ContinuousClock.now < deadline { describeFocus(front, in: &result, until: deadline) }
         return result
     }
 
     func waitFor(_ args: Object) async throws -> Object {
         let text = args["text"] as? String
         let timeout = min(args["timeout"] as? Int ?? 3000, policy["wait_limit_ms"] as? Int ?? 15000)
-        let end = ContinuousClock.now + .milliseconds(timeout)
+        let end = min(requestDeadline, ContinuousClock.now + .milliseconds(timeout))
         let first = lastFront ?? (try? current())
         repeat {
             let revision = events.revision
@@ -140,7 +139,7 @@ final class Desktop {
         } while true
         let facts = try state()
         var result = reply(facts, "bound", "No matching desktop change or accessible label")
-        if auto, images, CGPreflightScreenCaptureAccess(), let shot = try? await snapshot([:], facts) {
+        if auto, images, ContinuousClock.now < requestDeadline, CGPreflightScreenCaptureAccess(), let shot = try? await snapshot([:], facts) {
             result["facts"] = shot["facts"]
             result["image"] = shot["image"]
         }
@@ -282,6 +281,7 @@ final class Desktop {
     }
 
     func handle(_ request: Object) async throws -> Object {
+        requestDeadline = .now + .seconds(15)
         let fresh = request["fresh"] as? Bool == true
         if fresh { stopObserving() }
         guard let cmd = request["cmd"] as? String, let args = request["args"] as? Object else {
@@ -290,11 +290,19 @@ final class Desktop {
         guard (policy["allow"] as? [String] ?? []).isEmpty else {
             throw Refusal("AT-SPI application restrictions are unavailable on macOS")
         }
+        for key in ["target_checks", "terminal_text"] where policy[key] as? Bool == true {
+            throw Refusal("\(key) is unavailable on macOS")
+        }
+        // Reject policy violations before touching AppKit, observers or the display.
+        if cmd == "screenshot" && !images { throw Refusal("Images disabled") }
+        if readOnly && !["status", "apps", "state", "windows", "look", "browser_state", "wait", "screenshot"].contains(cmd) {
+            throw Refusal("Read-only session")
+        }
         expiry?.cancel()
         let inspect = ["state", "windows", "look", "browser_state", "wait", "screenshot"].contains(cmd)
         let action = !readOnly && !["status", "apps"].contains(cmd)
         let watching = cmd == "wait" || (auto && (inspect || action)) || (action && cmd == "close")
-        if watching { await events.start(visual: images && auto) }
+        if watching { await events.start(visual: images && auto, until: requestDeadline) }
         beforeInput = events.revision
         defer {
             if fresh && cmd == "status" { stopObserving() }
@@ -318,8 +326,6 @@ final class Desktop {
                     answer["facts"] = facts
                 }
             }
-            if let facts = answer["facts"] as? Object, let sent = facts["sent"] as? String,
-               sent != "click" && sent != "close" { cycles = ClickCycles() }
             if watching { baseline = events.revision }
             return answer
         } catch let panel as SystemPanel {
@@ -338,6 +344,7 @@ final class Desktop {
         let idle = policy["screen_idle_ms"] as? Int ?? 15000
         expiry = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(idle)) } catch { return }
+            guard !Task.isCancelled else { return }
             self?.stopObserving()
         }
     }
@@ -345,7 +352,6 @@ final class Desktop {
     private func stopObserving() {
         expiry?.cancel()
         events.stop()
-        cycles = ClickCycles()
         baseline = events.revision
         reset()
     }
@@ -376,10 +382,10 @@ final class Desktop {
         case "close": return try await closeWindows(args)
         case "activate", "type":
             if cmd == "activate", let id = args["element"] as? String, let link = links[id] {
-                try pressLink(id)
+                guard try pressLink(id) else { return await unconfirmed(cmd) }
                 return await after(["sent": cmd, "navigation": "submitted"], destination: link.destination)
             }
-            try accessibleAction(cmd, args)
+            guard try accessibleAction(cmd, args) else { return await unconfirmed(cmd) }
             return await after(["sent": cmd])
         case "key", "insert", "click", "move", "page", "scroll":
             return try await input(cmd, args)
@@ -394,16 +400,9 @@ struct Helper {
     @MainActor static func main() async {
         guard let line = readLine(), let setup = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? Object,
               let policy = setup["policy"] as? Object, policy["backend"] as? String == "macos" else { return }
+        guard setup.count == 1,
+              AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.10) == .success else { return }
         let desktop = Desktop(policy)
-        if setup["preview"] as? Bool == true {
-            guard desktop.readOnly, desktop.images else { return }
-            Task.detached {
-                _ = readLine()
-                exit(0)
-            }
-            try? await Preview().run()
-            return
-        }
         while let line = await Task.detached(operation: { readLine() }).value {
             // ScreenCaptureKit can stall indefinitely on service disconnect.
             let watchdog = DispatchWorkItem { exit(1) }
@@ -415,6 +414,9 @@ struct Helper {
                     throw Refusal("Malformed request")
                 }
                 answer = try await desktop.handle(request)
+            } catch is CaptureTimeout {
+                desktop.reset()
+                answer = reply([:], "bound", "Capture deadline expired")
             } catch let e as Refusal {
                 answer = reply([:], "refused", e.message)
             } catch {

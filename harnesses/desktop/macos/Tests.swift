@@ -4,8 +4,11 @@ import CoreVideo
 
 @main
 struct Tests {
-    static func expectRefusal(_ operation: () async throws -> Void) async throws {
-        do { try await operation() } catch is Refusal { return }
+    @MainActor static func expectRefusal(_ expected: String, _ operation: () async throws -> Void) async throws {
+        do { try await operation() } catch let refusal as Refusal {
+            precondition(refusal.message == expected, "Unexpected refusal: \(refusal.message)")
+            return
+        }
         fatalError("Operation should have been refused")
     }
 
@@ -72,27 +75,39 @@ struct Tests {
         precondition(desktop.links.isEmpty && desktop.observedDocument == nil)
     }
 
-    static func checkClickCycles() {
-        func click(_ button: String) -> ClickCycles.Target {
-            .init(display: 1, source: nil, point: CGPoint(x: 100, y: 120), button: button, double: false)
+    @MainActor static func checkInput() async throws {
+        for key in ["alt+shift+cmd+q", "primary+shift+q", "ctrl+command+q", "super+option+escape"] {
+            try await expectRefusal("System shortcut outside the focused target") { _ = try Keyboard.chord(key) }
         }
-        var cycles = ClickCycles()
-        let left = click("left")
-        for _ in 0..<4 {
-            cycles.clicked(left)
-            cycles.observed(nil)
-            cycles.closed(["unrelated"])
+        let text = String(repeating: "a", count: 15) + "👩‍💻e\u{301}"
+        let chunks = try Keyboard.chunks(text)
+        precondition(chunks.count == 2 && chunks[0].count == 15 && chunks.flatMap { $0 } == Array(text.utf16))
+        try await expectRefusal("Character exceeds one keyboard event") {
+            _ = try Keyboard.chunks("e" + String(repeating: "\u{301}", count: 16))
         }
-        for id in ["w1", "w2"] {
-            precondition(!cycles.blocked(left))
-            cycles.clicked(left)
-            cycles.observed(id)
-            cycles.observed(id)
-            cycles.closed([id])
+        let desktop = Desktop([:])
+        var posted = 0
+        let partial = try await desktop.insert(String(repeating: "x", count: 17), submit: true, focused: { true }) { _, units in
+            precondition(units?.count == 16)
+            posted += 1
+            desktop.requestDeadline = .now
         }
-        precondition(cycles.blocked(left) && !cycles.blocked(click("right")))
-        cycles.clicked(click("right"))
-        precondition(!cycles.blocked(left))
+        let counts = partial["facts"] as! Object
+        precondition(partial["reason"] as? String == "bound" && posted == 1)
+        precondition(counts["characters_sent"] as? Int == 16 && counts["submitted"] as? Bool == false)
+        desktop.requestDeadline = .now + .seconds(2)
+        let changed = try await desktop.insert("A", submit: true, focused: { posted == 1 }) { _, units in
+            precondition(units != nil)
+            posted += 1
+        }
+        precondition(changed["reason"] as? String == "changed" && posted == 2)
+        do {
+            _ = try await boundedCapture(until: .now + .milliseconds(10)) {
+                try await Task.sleep(for: .seconds(2))
+                return true
+            }
+            fatalError("Capture exceeded its deadline")
+        } catch is CaptureTimeout {}
     }
 
     @MainActor static func main() async throws {
@@ -115,8 +130,8 @@ struct Tests {
         let resolved = try Desktop.resolveApp("viewer", in: apps)
         precondition(resolved == "lab.Viewer")
         apps["other.Viewer"] = URL(fileURLWithPath: "/Other/Viewer.app")
-        try await expectRefusal { _ = try Desktop.resolveApp("Viewer", in: apps) }
-        try await expectRefusal { _ = try Desktop.resolveApp("Missing", in: apps) }
+        try await expectRefusal("Ambiguous app name. Expected a bundle ID from apps.") { _ = try Desktop.resolveApp("Viewer", in: apps) }
+        try await expectRefusal("Unknown or disallowed app. Expected an ID from apps.") { _ = try Desktop.resolveApp("Missing", in: apps) }
         let explicit = try Desktop.resolveApp("lab.Viewer", in: apps)
         precondition(explicit == "lab.Viewer")
         let root = URL(string: "https://example.test/?a=1#top")!
@@ -125,28 +140,40 @@ struct Tests {
                       "https://example.test/news?a=1#top", "https://other.test/?a=1#top"] {
             precondition(!Document.sameDestination(root, URL(string: other)!))
         }
-        checkClickCycles()
+        try await checkInput()
+        precondition(SystemPanel.protected("loginwindow") && SystemPanel.protected("com.apple.loginwindow"))
+        precondition(subroleValue(.cannotComplete, nil) == nil && subroleValue(.success, nil) == nil)
+        precondition(subroleValue(.attributeUnsupported, nil) == "")
+        precondition(subroleValue(.success, "AXSecureTextField") == "AXSecureTextField")
+        let pressed = try acknowledged(.success)
+        let uncertain = try acknowledged(.cannotComplete)
+        precondition(pressed && !uncertain)
         await checkObservation()
         checkDocument()
         // None of these requests may inspect or control a real desktop.
         let readOnly = Desktop(["read_only": true, "no_images": true, "launch_installed": true])
         for cmd in ["insert", "click", "activate", "focus", "close", "launch", "navigate", "screenshot"] {
-            try await expectRefusal {
+            try await expectRefusal(cmd == "screenshot" ? "Images disabled" : "Read-only session") {
                 _ = try await readOnly.handle(["cmd": cmd, "args": ["app": "com.apple.TextEdit"]])
             }
         }
         precondition(readOnly.installed().isEmpty)
         let writable = Desktop([:])
-        try await expectRefusal { _ = try await writable.closeWindows(["windows": ["unseen"]]) }
-        writable.closeable.insert("w1")
-        try await expectRefusal { _ = try await writable.closeWindows(["windows": ["w1","w1"]]) }
+        try await expectRefusal("Expected distinct closeable window IDs from state") { _ = try await writable.closeWindows(["windows": ["unseen"]]) }
+        writable.closeable["w1"] = AXUIElementCreateApplication(0)
+        try await expectRefusal("Expected distinct closeable window IDs from state") { _ = try await writable.closeWindows(["windows": ["w1","w1"]]) }
         writable.reset()
         precondition(writable.closeable.isEmpty)
         let restricted = Desktop(["allow": ["Example"]])
-        try await expectRefusal { _ = try await restricted.handle(["cmd": "state", "args": Object()]) }
+        try await expectRefusal("AT-SPI application restrictions are unavailable on macOS") { _ = try await restricted.handle(["cmd": "state", "args": Object()]) }
+        for key in ["target_checks", "terminal_text"] {
+            try await expectRefusal("\(key) is unavailable on macOS") {
+                _ = try await Desktop([key: true]).handle(["cmd": "state", "args": Object()])
+            }
+        }
         let keyboard = try Keyboard.chord("primary+shift+s")
         precondition(keyboard.0 == 1 && keyboard.1 == [.maskShift, .maskCommand])
-        try await expectRefusal { _ = try Keyboard.chord("unknown+a") }
+        try await expectRefusal("Unknown modifier") { _ = try Keyboard.chord("unknown+a") }
         let space = CGColorSpaceCreateDeviceRGB()
         let context = CGContext(data: nil, width: 320, height: 180, bitsPerComponent: 8, bytesPerRow: 1280,
                                 space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
@@ -155,9 +182,14 @@ struct Tests {
             Frame(token: "f1", front: nil, focus: nil, display: display, native: native, image: context.makeImage()!)
         }
         let first = makeFrame(1)
+        let padded = CGContext(data: nil, width: 320, height: 180, bitsPerComponent: 8, bytesPerRow: 1296,
+                               space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        padded.data!.storeBytes(of: UInt8(42), toByteOffset: 1280, as: UInt8.self)
+        let other = Frame(token: "f2", front: nil, focus: nil, display: 1, native: native, image: padded.makeImage()!)
+        precondition(first.matches(other))
         let point = try first.point(["x": 0, "y": 0])
         precondition(point.x == 12 && point.y == 22)
-        try await expectRefusal { _ = try first.point(["x": 320, "y": 0]) }
+        try await expectRefusal("Point outside the frame") { _ = try first.point(["x": 320, "y": 0]) }
         precondition(first.matches(makeFrame(1)) && !first.matches(makeFrame(2)))
         var changedOwner = makeFrame(1)
         changedOwner.desktopOwner = 2

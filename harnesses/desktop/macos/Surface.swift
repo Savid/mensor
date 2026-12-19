@@ -6,7 +6,8 @@ struct SystemPanel: Error {
     let owner: String
     static func protected(_ name: String) -> Bool {
         switch name.lowercased() {
-        case "com.apple.usernotificationcenter", "com.apple.usernotificationcenteragent",
+        case "com.apple.loginwindow", "loginwindow",
+             "com.apple.usernotificationcenter", "com.apple.usernotificationcenteragent",
              "com.apple.securityagent", "com.apple.authorizationhost", "com.apple.coreservices.uiagent",
              "com.apple.coreservicesuiagent", "com.apple.localauthentication.uiagent",
              "com.apple.localauthenticationremoteuiservice", "com.apple.tccui",

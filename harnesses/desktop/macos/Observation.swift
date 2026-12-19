@@ -42,31 +42,38 @@ final class Observation {
         }
     }
 
-    func start(visual: Bool) async {
-        if active { bind(); return }
-        active = true
-        activation = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.active else { return }
-                self.bind()
-                self.signal()
-            }
-        }
-        bind()
-        if visual && CGPreflightScreenCaptureAccess() {
-            let capture = Preview { [weak self] in
+    func start(visual: Bool, until deadline: ContinuousClock.Instant) async {
+        if !active {
+            active = true
+            activation = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+            ) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, self.active else { return }
+                    self.bind()
                     self.signal()
                 }
             }
-            do {
-                try await capture.start()
-                stream = capture
-            } catch { capture.stop() }
         }
+        bind()
+        // Retry a failed stream only on the next request, never in an idle loop.
+        if stream?.stopped == true {
+            stream?.stop()
+            stream = nil
+        }
+        guard visual, stream == nil, CGPreflightScreenCaptureAccess() else { return }
+        let capture = Preview { [weak self] in
+            Task { @MainActor in
+                guard let self, self.active else { return }
+                self.signal()
+            }
+        }
+        do {
+            try await boundedCapture(until: min(deadline, .now + .seconds(2))) {
+                try await capture.start()
+            }
+            stream = capture
+        } catch { capture.stop() }
     }
 
     private func unbind() {
@@ -91,7 +98,6 @@ final class Observation {
         }, &observer)
         guard result == .success, let observer else { return }
         let app = AXUIElementCreateApplication(front)
-        AXUIElementSetMessagingTimeout(app, 0.1)
         let end = ContinuousClock.now + .milliseconds(150)
         for name in [kAXFocusedWindowChangedNotification, kAXFocusedUIElementChangedNotification,
                      kAXWindowCreatedNotification, kAXTitleChangedNotification, kAXValueChangedNotification,
