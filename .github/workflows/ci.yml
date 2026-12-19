@@ -67,6 +67,16 @@ jobs:
       # Exercise the embedded desktop driver in isolated Mutter and X11 sessions.
       - run: make test-desktop
 
+  # Compile the Swift helper and test without screen or input permissions.
+  macos-desktop:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: harnesses/desktop/macos/build.sh "$RUNNER_TEMP/desktop"
+
   # Each side built alone, the other's folder gone: what `make boundary`
   # misses, a path built at compile time included.
   boundary:
