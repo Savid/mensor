@@ -121,6 +121,7 @@ extension Desktop {
         guard !truncated, let target = items.first(where: { CFEqual($0.node, previous.node) }),
               target.label == previous.label, target.role == previous.role, target.enabled,
               !secure(target.node) else { throw Refusal("Control changed. Look again.") }
+        _ = try windows()
         let result: AXError
         if cmd == "activate", previous.press && target.press {
             result = AXUIElementPerformAction(target.node, kAXPressAction as CFString)
@@ -128,5 +129,38 @@ extension Desktop {
             result = AXUIElementSetAttributeValue(target.node, kAXValueAttribute as CFString, text as CFString)
         } else { throw Refusal("Control does not support this operation") }
         if result != .success { throw CocoaError(.featureUnsupported) }
+    }
+}
+
+extension Desktop {
+    // Never read a field's value. AX reports sheets separately from the
+    // containing top-level window, including when both share one CG window.
+    func describeFocus(_ front: Window, in facts: inout Object, until end: ContinuousClock.Instant) {
+        guard AXIsProcessTrusted(), ContinuousClock.now < end else { return }
+        let app = AXUIElementCreateApplication(front.pid)
+        AXUIElementSetMessagingTimeout(app, 0.10)
+        guard let window = element(app, kAXFocusedWindowAttribute), frameOf(window) == front.rect else { return }
+        let subrole = attribute(window, kAXSubroleAttribute) as? String
+        if subrole == kAXDialogSubrole || subrole == kAXSystemDialogSubrole ||
+            attribute(window, kAXModalAttribute) as? Bool == true {
+            facts["dialog"] = subrole ?? "modal"
+        }
+        if let sheets = attribute(window, "AXSheets") as? [AXUIElement], !sheets.isEmpty {
+            facts["dialog"] = kAXSheetRole
+        }
+        if let field = element(app, kAXFocusedUIElementAttribute), !secure(field) {
+            facts["focused_role"] = attribute(field, kAXRoleAttribute) as? String
+        }
+        if let bar = element(app, kAXMenuBarAttribute),
+           let items = attribute(bar, kAXChildrenAttribute) as? [AXUIElement] {
+            var titles: [String] = []
+            for item in items.prefix(24) {
+                guard ContinuousClock.now < end else { break }
+                if let title = attribute(item, kAXTitleAttribute) as? String, !title.isEmpty {
+                    titles.append(String(title.prefix(48)))
+                }
+            }
+            if !titles.isEmpty { facts["menu_bar"] = titles }
+        }
     }
 }

@@ -22,9 +22,14 @@ struct Frame {
     func matches(_ newer: Frame) -> Bool {
         guard front == newer.front, desktopOwner == newer.desktopOwner,
               display == newer.display, native == newer.native,
-              image.width == newer.image.width, image.height == newer.image.height,
-              let before = image.dataProvider?.data, let now = newer.image.dataProvider?.data else { return false }
-        return CFEqual(before, now)
+              newer.pixelsChanged(from: self) == false else { return false }
+        return true
+    }
+
+    func pixelsChanged(from old: Frame) -> Bool? {
+        guard image.width == old.image.width, image.height == old.image.height,
+              let before = old.image.dataProvider?.data, let now = image.dataProvider?.data else { return nil }
+        return !CFEqual(before, now)
     }
 }
 
@@ -120,7 +125,7 @@ extension Desktop {
             throw Refusal("Screen Recording permission required on the Mac")
         }
         let owner = regularOwner
-        let before = foreground(try windows())
+        let before = foreground(try surface().windows)
         let focus = focusedElement()
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard content.displays.count == 1, let display = content.displays.first,
@@ -132,7 +137,7 @@ extension Desktop {
         config.height = max(1, Int((Double(display.height) * scale).rounded()))
         config.showsCursor = false
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-        guard before == foreground(try windows()), owner == regularOwner else {
+        guard before == foreground(try surface().windows), owner == regularOwner else {
             throw Refusal("Focus changed during capture")
         }
         return Frame(token: "f\(UInt32.random(in: 10000000...99999999))", front: before, focus: focus,
@@ -196,6 +201,7 @@ extension Desktop {
             return AXUIElementGetPid(now, &pid) == .success && pid == front.pid
         }
         if ["key", "insert", "page"].contains(cmd), !focused() { return try await changed() }
+        _ = try windows()
         beforeInput = events.revision
         switch cmd {
         case "key", "page":
@@ -256,6 +262,9 @@ extension Desktop {
                 }
                 cycles.clicked(target)
                 for count in 1...(target.double ? 2 : 1) {
+                    if count > 1, (try? windows()) == nil {
+                        return reply(["sent": cmd, "button": button, "double": false], "bound", "Second click withheld.")
+                    }
                     for e in try [event(down), event(up)] {
                         e.setIntegerValueField(.mouseEventClickState, value: Int64(count))
                         e.post(tap: .cghidEventTap)

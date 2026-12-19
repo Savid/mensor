@@ -64,21 +64,7 @@ final class Desktop {
     }
 
     func windows() throws -> [Window] {
-        guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                     kCGNullWindowID) as? [Object] else {
-            throw Refusal("No WindowServer session available")
-        }
-        return rows.compactMap { row -> Window? in
-            guard row[kCGWindowLayer as String] as? Int == 0,
-                  let pid = row[kCGWindowOwnerPID as String] as? pid_t,
-                  let number = row[kCGWindowNumber as String] as? UInt32,
-                  let bounds = row[kCGWindowBounds as String] as? NSDictionary,
-                  let rect = CGRect(dictionaryRepresentation: bounds), !rect.isEmpty,
-                  let app = NSRunningApplication(processIdentifier: pid) else { return nil }
-            let title = row[kCGWindowName as String] as? String ?? ""
-            return Window(pid: pid, number: number, app: app.bundleIdentifier ?? app.localizedName ?? "",
-                          title: String(title.prefix(256)), rect: rect)
-        }
+        try surface().checked()
     }
 
     func foreground(_ rows: [Window]) -> Window? {
@@ -93,14 +79,16 @@ final class Desktop {
 
     func state() throws -> Object {
         resetTargets()
-        let rows = try windows()
+        let visible = try surface()
+        let rows = try visible.checked()
+        let workspace = view(visible)
         let front = foreground(rows)
         listed = Array(rows.prefix(128))
         lastFront = front
         cycles.observed(front?.id)
         closeable.removeAll()
         let deadline = ContinuousClock.now + .milliseconds(600)
-        return ["windows": listed.map { window in
+        var result: Object = ["windows": listed.map { window in
             var row = window.facts
             if !readOnly && ContinuousClock.now < deadline && window.closeButton() != nil {
                 closeable.insert(window.id)
@@ -108,7 +96,17 @@ final class Desktop {
             }
             row["active"] = front == window
             return row
-        }, "focused": front?.id as Any, "truncated": rows.count > 128]
+        }, "focused": front?.id as Any, "truncated": rows.count > 128,
+            "running_apps": Array(workspace.running.values.sorted().prefix(128)),
+            "running_apps_truncated": workspace.running.count > 128]
+        result["frontmost_app"] = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        if !visible.menus.isEmpty {
+            result["menu_bounds"] = visible.menus.prefix(8).map {
+                [Int($0.origin.x), Int($0.origin.y), Int($0.width), Int($0.height)]
+            }
+        }
+        if let front { describeFocus(front, in: &result, until: deadline) }
+        return result
     }
 
     func waitFor(_ args: Object) async throws -> Object {
@@ -156,6 +154,7 @@ final class Desktop {
             throw Refusal("Need a current, single-window app from state")
         }
         reset()
+        _ = try windows()
         guard app.activate(options: []) else { throw Refusal("App declined focus") }
         var result = await after(["sent": "focus"])
         if (try? current()) != target {
@@ -212,6 +211,7 @@ final class Desktop {
                       $0.resolvingSymlinksInPath() == app.resolvingSymlinksInPath()
                   }) else { throw Refusal("No permitted browser for this URL") }
             reset()
+            _ = try windows()
             _ = try await workspace.open([url], withApplicationAt: app, configuration: config)
             facts["app"] = chosen
             facts["navigation"] = "submitted"
@@ -219,6 +219,7 @@ final class Desktop {
         } else {
             guard let app = apps[id] else { throw Refusal("App outside startup policy") }
             reset()
+            _ = try windows()
             _ = try await workspace.openApplication(at: app, configuration: config)
         }
         if auto, let expected = facts["app"] as? String {
@@ -228,12 +229,12 @@ final class Desktop {
                 await events.next(since: events.revision, until: min(end, .now + .milliseconds(250)))
             }
         }
-        return await after(facts, destination: destination, settled: cmd == "launch")
+        return await after(facts, destination: destination)
     }
 
-    func after(_ sent: Object, destination: URL? = nil, settled: Bool = false) async -> Object {
+    func after(_ sent: Object, destination: URL? = nil) async -> Object {
         guard auto else { return reply(sent) }
-        if !settled { await events.settle(since: beforeInput) }
+        await events.settle(since: beforeInput)
         var facts = (try? state()) ?? [:]
         facts.merge(sent) { _, new in new }
         if let destination {
@@ -281,16 +282,36 @@ final class Desktop {
         let watching = cmd == "wait" || (auto && (inspect || action)) || (action && cmd == "close")
         if watching { await events.start(visual: images && auto) }
         beforeInput = events.revision
+        defer {
+            if fresh && cmd == "status" { stopObserving() }
+            else { armExpiry() }
+        }
         do {
-            let answer = try await perform(cmd, args)
+            let initial = inspect || action ? try surface() : nil
+            if let panel = initial?.panel { return await guarded(panel) }
+            let prior = action && !inspect && auto ? initial.map(view) : nil
+            let oldFrame = prior == nil ? nil : frame
+            var answer = try await perform(cmd, args)
+            if initial != nil, let latest = try? surface() {
+                if let panel = latest.panel { return await guarded(panel, after: answer) }
+                if let prior, var facts = answer["facts"] as? Object, facts["sent"] != nil {
+                    facts["workspace_changes"] = view(latest).changes(from: prior)
+                    if let oldFrame, let frame, oldFrame.token == args["frame"] as? String,
+                       oldFrame.display == frame.display && oldFrame.native == frame.native,
+                       let changed = frame.pixelsChanged(from: oldFrame) {
+                        facts["pixels_changed"] = changed
+                    }
+                    answer["facts"] = facts
+                }
+            }
             if let facts = answer["facts"] as? Object, let sent = facts["sent"] as? String,
                sent != "click" && sent != "close" { cycles = ClickCycles() }
             if watching { baseline = events.revision }
-            if fresh && cmd == "status" { stopObserving() }
-            else { armExpiry() }
             return answer
+        } catch let panel as SystemPanel {
+            return await guarded(panel)
         } catch {
-            if fresh { stopObserving() } else { armExpiry() }
+            if fresh { stopObserving() }
             throw error
         }
     }

@@ -179,6 +179,7 @@ extension Desktop {
               attribute(page.root, "AXURL") as? URL == old.url, try current() == old.window else {
             throw Refusal("Link, document or visible target changed. No input sent.")
         }
+        _ = try windows()
         guard AXUIElementPerformAction(target.node, kAXPressAction as CFString) == .success else {
             throw CocoaError(.featureUnsupported)
         }

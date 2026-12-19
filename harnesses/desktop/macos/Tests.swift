@@ -91,6 +91,21 @@ struct Tests {
     }
 
     @MainActor static func main() async throws {
+        precondition(SystemPanel.protected("com.apple.UserNotificationCenter"))
+        precondition(SystemPanel.protected("SecurityAgent"))
+        precondition(!SystemPanel.protected("com.apple.notificationcenterui"))
+        let blocked = Surface(panel: SystemPanel(owner: "SecurityAgent"))
+        do {
+            _ = try blocked.checked()
+            fatalError("A system panel remains protected even without an app window")
+        } catch is SystemPanel {}
+        let example = Window(pid: 1, number: 1, app: "test", title: "", rect: .zero)
+        let open = WorkspaceView(windows: [example], running: [1: "test"], focused: example.id)
+        let closed = WorkspaceView(windows: [], running: open.running, focused: nil)
+        let quit = WorkspaceView(windows: [], running: [:], focused: nil)
+        precondition(closed.changes(from: open)["apps_exited"] == nil)
+        precondition(closed.changes(from: open)["windows_disappeared"] as? [String] == [example.id])
+        precondition(quit.changes(from: closed)["apps_exited"] as? [String] == ["test"])
         checkClickCycles()
         await checkObservation()
         checkDocument()

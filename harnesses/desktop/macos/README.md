@@ -54,8 +54,11 @@ A new session can explicitly allow a small set of installed bundle IDs.
 ## Capabilities and limits
 
 - `status` uses non-prompting permission checks. `state` and `windows` list
-  on-screen application windows. Titles may be absent without Screen
-  Recording. `focus` requires a previously listed single-window app.
+  on-screen application windows separately from `running_apps` (regular GUI
+  processes, including apps with no windows). `frontmost_app` can be set
+  even with no focused window. When available, `menu_bar`, `menu_bounds`
+  (screen points), `dialog` and `focused_role` describe the native UI.
+  Titles may be absent without Screen Recording. `focus` requires a previously listed single-window app.
   `close` accepts only closeable IDs from the latest window list. It rechecks
   the exact window and presses its native close control. A pending close
   stops the batch. The helper never responds to a save dialog on its own.
@@ -79,7 +82,11 @@ A new session can explicitly allow a small set of installed bundle IDs.
   notifications between operations. With image permission it also compares
   fingerprints of reduced screen frames without audio or cursor capture.
   It retains a change counter and the last fingerprint. It sends no
-  unsolicited model requests. Release or idle expiry ends observation.
+  unsolicited model requests. Action results report `workspace_changes`
+  for processes, visible windows and focus. `pixels_changed` compares a
+  supplied frame with a same-size capture after input when available. A
+  disappearing window can be minimised or hidden. An empty change list
+  says nothing about effects outside this observation. Release or idle expiry ends observation.
   An explicit wait can recheck state when applications omit notifications.
 - `look`, `activate` and `type` need Accessibility. The helper skips secure
   fields, avoids editable values, and rechecks control identity and the
@@ -98,7 +105,12 @@ A new session can explicitly allow a small set of installed bundle IDs.
   input. A different gesture or a new lease clears that history.
 - Approve permissions only in the intended macOS session. If access is
   missing, check Privacy & Security in the guest, then restart the helper
-  with `release`. The adapter never approves a permission dialog.
+  with `release`. A recognised macOS consent or authentication window on
+  any layer stops actions with `guard` and `human_action_required`, even
+  when an app behind it has focus. Previous targets are discarded. Only
+  a human should answer. This uses observable system window owners and
+  cannot identify every in-app prompt or prevent races with new windows.
+  Raw input can run commands in a terminal. Use an isolated guest.
 - A separate viewer process can send a single setup line
   `{"policy":{"backend":"macos","read_only":true},"preview":true}` and
   keep stdin open. It receives length-prefixed JPEGs (four-byte big-endian
