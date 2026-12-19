@@ -2002,6 +2002,79 @@ async fn a_fork_its_host_stopped_in_is_made_once() {
     );
 }
 
+/// Answers a mind whose model writes a note, forks a fresh reviewer and
+/// waits for it, and the reviewer, which is never told the parent's
+/// prompt: it adds to the note in its copy and says so.
+fn reviewing(request: &ModelRequest) -> ModelReply {
+    let told = told(request);
+    reply(if !told.contains("write a note") {
+        if told.contains("CHILD-DONE") {
+            vec![text("Reviewed.")]
+        } else {
+            vec![bash(
+                "tu_c",
+                "echo child >> note.txt && cat note.txt && echo CHILD-DONE",
+            )]
+        }
+    } else if told.contains("Reviewed.") {
+        vec![text("Heard.")]
+    } else if told.contains("\"children\"") {
+        vec![own("tu_w", "wait", json!({}))]
+    } else if told.contains("exit") {
+        vec![own(
+            "tu_f",
+            "fork",
+            json!({"prompts": ["review the note"], "fresh": true}),
+        )]
+    } else {
+        vec![bash("tu_n", "echo parent > note.txt")]
+    })
+}
+
+#[tokio::test]
+async fn a_fresh_fork_makes_a_child_that_works_in_a_copy_of_the_hand_and_answers_its_parent() {
+    let server = Server::start(Config::default()).await;
+    for _ in 0..6 {
+        server.model.then_with(reviewing);
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
+    std::fs::create_dir(&dir).unwrap();
+    let _hands = server.cloning_hand("m", "a1", &dir, &clones);
+    server.settled("m").await;
+
+    server
+        .prompt("m", "write a note, then have it reviewed")
+        .await;
+    eventually("the parent hears from its child", || async {
+        said(&server.history("m")) == ["Heard."]
+    })
+    .await;
+
+    let minds = server.host.minds().await.unwrap();
+    let child = &minds
+        .iter()
+        .find(|status| status.mind.name != name("m"))
+        .unwrap()
+        .mind;
+    assert_eq!(
+        child.origin,
+        Origin::Fork {
+            parent: name("m"),
+            inherited: 0
+        }
+    );
+    assert_eq!(
+        outcome(&server.history("m"), "tu_w"),
+        &Outcome::Output(json!({child.name.as_str(): {"said": "Reviewed."}}))
+    );
+    let copy = only_in(&clones.join(child.name.as_str()));
+    assert_eq!(
+        std::fs::read_to_string(copy.join("note.txt")).unwrap(),
+        "parent\nchild\n"
+    );
+}
+
 #[tokio::test]
 async fn a_mind_with_two_hands_rests_and_wakes_with_both() {
     let dir = tempfile::tempdir().unwrap();

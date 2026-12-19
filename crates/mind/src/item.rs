@@ -135,14 +135,20 @@ pub enum Item {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         left: Option<u64>,
     },
-    /// This mind was forked from `parent`: the first item of its own, after
-    /// the outcome of the fork that made it.
+    /// This mind was forked from `parent`: in a child that shares its
+    /// parent's history, the first item of its own after the outcome of
+    /// the fork that made it; in a fresh one, the first item of all.
     Parted {
         /// The mind it was forked from.
         parent: Name,
         /// How many minds it may fork, or none for no limit.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         left: Option<u64>,
+        /// In a fresh child, which shares none of its parent's history,
+        /// the id of the call that cloned its hand: its own calls are
+        /// numbered above it, as a child that shares the history's are.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_call: Option<CallId>,
     },
     /// This mind was made from the first `at` items of `from`'s history:
     /// the first item of its own after the hands it did not keep were let
@@ -696,18 +702,21 @@ mod tests {
                 },
                 json!({"type": "forked", "children": ["m.d3342iuj"], "left": 31}),
             ),
+            // A fresh child's says which call its own are numbered above.
             (
                 Item::Parted {
                     parent: Name::new("m").unwrap(),
                     left: Some(31),
+                    last_call: Some(44),
                 },
-                json!({"type": "parted", "parent": "m", "left": 31}),
+                json!({"type": "parted", "parent": "m", "left": 31, "lastCall": 44}),
             ),
             // A mind with no limit to its forks says nothing of one.
             (
                 Item::Parted {
                     parent: Name::new("m").unwrap(),
                     left: None,
+                    last_call: None,
                 },
                 json!({"type": "parted", "parent": "m"}),
             ),

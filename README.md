@@ -10,8 +10,8 @@ runs the calls the mind sends it. One mind drives several hands at once.
 - **No call runs twice.** Calls are stored before they are sent, and
   survive dropped connections and restarts. One that may have run is
   reported as unknown, never sent again.
-- **Forks run in parallel**, each child mind with the history so far and its
-  own copy of the workspace.
+- **Forks run in parallel**, each child mind with the history so far, or
+  only its prompt, and its own copy of the workspace.
 - **A hand in any language**, over a small JSON protocol.
 
 ![You prompt a mind over HTTP. The mind holds the history and calls the model. Its hand tools are whatever its hands say they can do, and run on those hands, which dial in from where they run. Of its own tools, tell and wait reach its parent or children and need no hand, fork and clone_hand have a hand clone itself, and release_hand releases one.](docs/images/overview.svg)
@@ -150,7 +150,7 @@ nothing: it joins the next request. Only an interrupt, or the model's
 
 | Tool | Does |
 | --- | --- |
-| `fork` | Takes 1 to 8 prompts. Clones a hand per prompt, and starts a child mind on each copy with the history so far and its prompt. |
+| `fork` | Takes 1 to 8 prompts. Clones a hand per prompt, and starts a child mind on each copy with the history so far and its prompt. With `fresh`, each child starts with its prompt alone: for a child with a different job, which the parent's history would only lead astray. |
 | `wait` | Waits up to `seconds` (600, at most 3600) for children to end their turns, and returns what each said or is doing. |
 | `tell` | Prompts the parent or a child, marked "(From m:)". It joins that mind's next request, and steers nothing. |
 | `clone_hand` | Clones a hand into the same mind, as another hand. |
@@ -286,7 +286,8 @@ as `--trim-keep 8`.
 
 - `state` is `idle`, `thinking`, `working`, `waiting` (for a hand named in
   `waiting`, or for its first) or `ended`. `origin` is `root`, `fork` (with
-  `parent` and `inherited`) or `from` (with `from`).
+  `parent` and `inherited`, 0 for a fresh fork's child) or `from` (with
+  `from`).
 - With `MENSOR_TOKEN`, send `Authorization: Bearer <token>`; `mensor token
   --mind m` makes one for `m` and its children alone. See
   [docs/security.md](docs/security.md).

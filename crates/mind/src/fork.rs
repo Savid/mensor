@@ -8,9 +8,10 @@ use crate::Item;
 /// A child mind for the host to make, before it performs anything after.
 ///
 /// The child shares the first `inherited` items of its parent's history,
-/// which end with the call that cloned its hand, and starts with `items` of
-/// its own. A host that makes a child it already made, because it stopped
-/// before the parent stored the fork, finds it made.
+/// which end with the call that cloned its hand, or none if it is fresh,
+/// and starts with `items` of its own. A host that makes a child it already
+/// made, because it stopped before the parent stored the fork, finds it
+/// made.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fork {
     /// The child's name.
