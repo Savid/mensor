@@ -1,4 +1,4 @@
-FROM debian:13-slim
+FROM debian:13-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
 RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install \
     mutter dbus-daemon python3-gi gir1.2-gtk-4.0 gir1.2-atspi-2.0 at-spi2-core \
     libgl1-mesa-dri fonts-dejavu-core pipewire wireplumber pipewire-bin \

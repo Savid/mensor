@@ -254,19 +254,21 @@ class Accessibility:
             row, node = windows[0]
         else:
             raise self.Transition("no unique active accessible window, check state or screenshot")
-        # A page load can rename the same window. Only waits may follow it.
+        # A page load or typing into an editor can rename the same window.
         identity = self._ref("w", node, owner)
         ref = self._ref("w", node, owner, row["id"]) if owner else row["id"]
         return dict(app=row["app"], title=row["title"], window=ref, _identity=identity), node
 
     @_safe
-    def focused_input(self, pid=None, *, window=None):
+    def focused_input(self, pid=None, *, window=None, continuing=False):
         # Use only object identities, never read typed values or field labels.
         # Match the compositor PID or the specific active AT-SPI window
         # observed on a private Mutter display.
         info, root = self._current()
         if window is not None:
-            if not window or info["window"] != window or _STATE.ACTIVE not in _states(root):
+            # Only an insert already in progress can follow a title change.
+            # Its caller rechecks the title-independent window and field ID.
+            if not window or (not continuing and info["window"] != window) or _STATE.ACTIVE not in _states(root):
                 return None
         elif not pid or root.get_process_id() != pid:
             return None
@@ -287,7 +289,7 @@ class Accessibility:
                     return None
                 # A terminal accepts keystrokes but has no replaceable field.
                 if _STATE.EDITABLE in states or (role == "terminal" and _STATE.SENSITIVE in states):
-                    return role, self._ref("input", node, root.path, role)
+                    return role, self._ref("input", node, info["_identity"], role)
             count = min(384 - len(pending), node.get_child_count())
             for i in reversed(range(count)):
                 if time.monotonic() >= deadline:
@@ -488,14 +490,25 @@ class Accessibility:
         if info != self._current()[0]:
             raise self.Transition("active window changed during observation")
         self.observed_window = info.pop("_identity")
-        self._seen = set(nodes)
         elements = [e for e, _, _ in nodes.values() if not browser or e["role"] != "page-tab"]
+        # A modal may occur after the scan limit. Keep the partial view
+        # readable without granting actions on a possibly obscured page.
+        if truncated:
+            for element in elements:
+                element["activate"] = element["editable"] = False
+            for tab in details.get("tabs", []):
+                tab["activate"] = False
+        else:
+            self._seen = set(nodes)
         return dict(info, elements=elements, truncated=truncated, **details)
 
     def _target(self, ident, playback=None):
         if ident not in self._seen:
             raise ValueError("unknown element, look again")
-        info, nodes, _, details = self._scan()
+        info, nodes, truncated, details = self._scan()
+        if truncated:
+            self._seen.clear()
+            raise ValueError("incomplete accessibility scan")
         if playback and details.get("playback") != playback:
             raise ValueError("player changed, check browser_state")
         if ident not in nodes:

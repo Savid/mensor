@@ -32,7 +32,7 @@ def frame():
     return reply["facts"]["frame"]
 
 
-def test():
+def check_accessible_actions():
     deadline = time.monotonic() + 5
     while not run("windows")["facts"]["windows"]:
         assert time.monotonic() < deadline
@@ -45,6 +45,9 @@ def test():
     run("wait", text="Clicked")
     run("activate", 64, element=button["id"])
     run("wait", 2, text="not present", timeout=100)
+
+
+def check_frame_lifetime_and_handoff():
     # Wait for the compositor to finish animating the GTK state transition.
     deadline = time.monotonic() + 5
     while True:
@@ -66,12 +69,19 @@ def test():
     run("release", session="second")
     run("click", 64, x=320, y=180, frame=current)
     run("release")
+
+
+def check_restrictions():
     restricted = {"allow": ["unrelated"]}
     run("look", 64, session="restricted", policy=restricted)
     run("screenshot", 64, session="restricted", policy=restricted)
     run("release", session="restricted", policy=restricted)
-    run("key", 64, session="readonly", policy={"read_only": True}, frame=current, key="a")
+    denied = run("key", 64, session="readonly", policy={"read_only": True}, frame="f123", key="a")
+    assert "read-only" in denied["stopped"]["detail"]
     run("release", session="readonly", policy={"read_only": True})
+
+
+def check_idle_expiry():
     # A quiet session must yield without receiving another request.
     short = {"screen_idle_ms": 300}
     saved = run("look", session="brief", policy=short)["facts"]["elements"][0]["id"]
@@ -86,6 +96,10 @@ def test():
                 time.sleep(.02)
         run("look", 64, session="brief", policy=short)
     run("activate", 64, session="brief", policy=short, element=saved)
+
+
+def check_launch_policy():
+    restricted = {"allow": ["unrelated"]}
     run("launch", 64, app="org.gtk.Demo4.desktop")
     assert not run("apps")["facts"]["apps"]
     run("release")
@@ -99,6 +113,9 @@ def test():
         assert not run("apps", session=name, policy=policy)["facts"]["apps"]
         run("launch", 64, session=name, policy=policy, app="org.gnome.TextEditor.desktop")
         run("release", session=name, policy=policy)
+
+
+def check_automatic_observations():
     auto = {"auto_observe": True, "image_size": 640, "compact": True}
     def act(cmd, code=0, **values):
         return run(cmd, code, session="auto", policy=auto, **values)
@@ -123,10 +140,16 @@ def test():
         assert closed["facts"]["closed"] == [window["id"]]
         assert not closed.get("media")
     act("release")
-    print("PASS", backend, "desktop-harness GTK, capture, input, access controls and lock")
+
 
 try:
-    test()
+    check_accessible_actions()
+    check_frame_lifetime_and_handoff()
+    check_restrictions()
+    check_idle_expiry()
+    check_launch_policy()
+    check_automatic_observations()
+    print("PASS", backend, "desktop-harness GTK, capture, input, access controls and lock")
 finally:
     for name in ("main", "second", "restricted", "readonly", "brief", "guest", "observer", "blocked", "auto"):
         run("stop", session=name)

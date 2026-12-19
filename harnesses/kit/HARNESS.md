@@ -110,7 +110,8 @@ code. A session directory belongs to one caller, and stopping it ends whatever d
 ## Daemon
 
 One daemon per session directory. It owns the environment and all memory, blocks in `accept`, and serves one request
-line and one reply line per connection, in order. It has no timers and writes only its log, on errors. A panic in a
+line and one reply line per connection, in order. The request loop has no timers. A shared resource lease may
+have a one-shot expiry to release the resource when its holder goes idle. Only errors go to the log. A panic in a
 command becomes an `error` reply; the daemon serves on. The client starts it detached, in its own session and process group (see Lifecycle), and
 waits for its `ready` line.
 
@@ -168,8 +169,9 @@ The client exits 6 when it cannot print a reply, and 1 when it cannot reach a da
   `kill` without `unsafe`. A harness that needs another crate lists it in its README with the reason
   (`tty-harness`: `rustix`, for the pseudo-terminal, and `libc`, for its one `unsafe`: resetting the signals a
   program inherits).
-- No async runtime. No polling and no idle wakeups: block in `accept`, and wait on file descriptors with a deadline.
-  Time is measured on the monotonic clock.
+- No async runtime or periodic idle wakeups. Block in `accept` and wait on file descriptors with a deadline.
+  Within a request, a backend without change notifications may make bounded probes until the requested
+  condition is met or its deadline expires. Measure time on the monotonic clock.
 - Fixed buffers, reused across requests. No cache grows without bound.
 - Hard cutover: one current CLI and request shape, no compatibility shims or aliases. Cut what has no user.
 - Small, flat modules. Comments say what code does or why a constraint exists.

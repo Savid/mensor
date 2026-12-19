@@ -36,6 +36,7 @@ Nor is `make test-postgres`: run it after changing `crates/store-postgres`,
 the `Store` trait or its suite (`crates/mind/src/suite.rs`), or how
 `crates/mensor` picks its store.
 While iterating, test the crate you touched: `cargo test -p mensor-mind`.
+After changing `harnesses/desktop`, also run `make test-desktop` in Docker.
 
 ## Layout
 

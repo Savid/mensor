@@ -196,13 +196,13 @@ Atspi.init()
         self.assertNotIn("windows", facts)
         self.assertTrue(facts["settling"])
 
-    def test_focus_change_while_listing_drops_ids_and_prevents_shortcuts(self):
+    def test_focus_change_while_listing_drops_ids(self):
         self.begin(auto=True, display=DISPLAY + """
     def windows(self):
         return [dict(self.active(), active=False), dict(self.active(), id="old", active=True)]
 """)
         self.assertEqual(self.call("state"), {"settling": True})
-        facts = self.call("shortcut", "changed", window="0x1", key="ctrl+l")
+        facts = self.call("key", "changed", frame="invented", key="ctrl+l")
         self.assertTrue(facts["settling"])
         self.assertNotIn("focused", facts)
         self.assertNotIn("windows", facts)
@@ -267,6 +267,43 @@ Atspi.init()
             self.call("state")
             self.call("media", "refused", window="0x1", action="play")
 
+    def test_media_requires_browser_observation_after_navigation(self):
+        for auto in (False, True):
+            self.begin(auto=auto, extra="""
+    page = "first"
+    def browser(self, read_text=False):
+        control = dict(player=self.page, action="play", element="button")
+        return dict(url="https://example.org/" + self.page, elements=[dict(id="link")], playback=control)
+    def activate(self, ident, playback=None):
+        assert ident == "link", "pressed an unobserved player"
+        self.page = "second"
+""")
+            self.call("state")
+            self.call("media", "refused", window="0x1", action="play")
+            window = self.call("browser_state")["focused"]
+            self.call("activate", element="link")
+            self.call("state")
+            self.call("media", "refused", window=window, action="play")
+
+    def test_media_refuses_reused_player_after_url_change(self):
+        self.begin(extra="""
+    page = "first"
+    def browser(self, read_text=False):
+        url = "https://example.org/" + self.page
+        self.page = "second"
+        return dict(elements=[], url=url, playback=dict(player="same", action="play", element="button"))
+    def activate(self, *args, **kwargs): raise AssertionError("pressed stale player")
+""")
+        window = self.call("browser_state")["focused"]
+        self.call("state")
+        self.call("media", "refused", window=window, action="play")
+
+    def test_lone_surrogate_in_window_title_does_not_break_the_next_request(self):
+        self.begin(display=DISPLAY.replace('title="Example"', r'title="ok試験\ud800"'))
+        title = self.call("state")["windows"][0]["title"]
+        self.assertEqual(title, "ok試験?")
+        self.assertEqual(self.call("state")["focused"], "0x1")
+
     def test_focus_returns_a_new_usable_frame(self):
         self.begin(auto=True)
         old = self.shot()
@@ -277,21 +314,30 @@ Atspi.init()
         self.assertNotEqual(result["frame"], frame)
         self.call("key", key="Return", frame=result["frame"])
 
-    def test_shortcuts_ignore_motion_but_cannot_replay_frames(self):
-        self.begin()
-        self.call("shortcut", "refused", window="0x1", key="ctrl+l")
-        self.call("state")
-        self.call("shortcut", "refused", window="0x1", key="Return")
-        self.call("shortcut", window="0x1", key="ctrl+l")
+    def test_chord_consumes_the_frame(self):
+        self.begin(display=DISPLAY.replace("if self.calls % 2:", "if False:"))
         token = self.shot()
         self.call("key", key="primary+l", frame=token)
         self.call("key", "refused", key="primary+l", frame=token)
 
-    def test_focus_change_blocks_shortcut(self):
-        self.begin(display=DISPLAY.replace('id="0x1"', 'id=str(self.calls)'))
-        self.call("state")
-        self.call("screenshot", "refused")
-        self.call("shortcut", "refused", key="primary+l", window="0")
+    def test_chord_checks_pixels_even_in_the_same_field(self):
+        self.begin(auto=True)
+        result = self.call("key", "changed", key="ctrl+w", frame=self.shot())
+        self.assertIs(result["input_sent"], False)
+
+    def test_chord_checks_the_focused_field_on_an_unchanged_screen(self):
+        self.begin(field='("entry", self.calls > 2)', display=DISPLAY.replace("if self.calls % 2:", "if False:"))
+        self.call("key", "refused", key="ctrl+Return", frame=self.shot())
+
+    def test_chord_checks_the_title_within_the_same_window(self):
+        stable = DISPLAY.replace("if self.calls % 2:", "if False:")
+        self.begin(display=stable.replace('title="Example"', 'title=str(self.calls >= 2)'))
+        self.call("key", "refused", key="alt+Left", frame=self.shot())
+
+    def test_chord_requires_a_focused_client(self):
+        stable = DISPLAY.replace("if self.calls % 2:", "if False:")
+        self.begin(display=stable.replace('id="0x1"', 'id=""'))
+        self.call("key", "refused", key="super+Return", frame=self.shot())
 
     def test_input_identity_and_pointer_region(self):
         self.begin()
@@ -335,6 +381,15 @@ Atspi.init()
     def test_short_prompt_under_the_global_motion_limit_blocks_typing(self):
         self.terminal("(10, 10, 310, 210)", DISPLAY.replace("285, 200", "150, 100"))
         self.call("insert", "changed", frame=self.shot(), text="hello")
+
+    def test_unknown_field_rejects_a_short_prompt_before_submit(self):
+        self.begin(field="None", allow_motion=True, auto=True, display=DISPLAY.replace("285, 200", "150, 100"))
+        result = self.call("insert", "changed", frame=self.shot(), text="hello", submit=True)
+        self.assertIs(result["input_sent"], False)
+
+    def test_unknown_field_tolerates_a_blinking_caret(self):
+        self.begin(field="None", allow_motion=True, display=DISPLAY.replace("285, 200", "130, 110"))
+        self.call("key", frame=self.shot(), key="Return")
 
     def test_terminal_with_unknown_bounds_keeps_whole_screen_check(self):
         self.terminal("None")
@@ -483,9 +538,9 @@ class Settling(unittest.TestCase):
         self.assertEqual(self.active.call_count, 6)
         self.pixels.assert_not_called()
 
-    def test_shortcut_waits_for_focus_to_return(self):
+    def test_key_waits_for_focus_to_return(self):
         self.active.side_effect = [None, None, {"id": ""}, {"id": ""}, {"id": "new"}, {"id": "new"}]
-        self.assertTrue(self.settle("shortcut", self.active, self.pixels))
+        self.assertTrue(self.settle("key", self.active, self.pixels))
         self.assertEqual(self.active.call_count, 6)
 
     def test_launch_never_confirms_the_previous_unchanged_window(self):

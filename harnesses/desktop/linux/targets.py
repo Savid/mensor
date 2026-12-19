@@ -120,10 +120,6 @@ def close_windows(manager, observed, requested):
     return facts
 
 
-def shortcut(keys):
-    return any(mod in ("Control_L", "Super_L", "Alt_L") for mod in keys[:-1])
-
-
 def same_window(before, now):
     return bool(before and now and before.get("id") and
                 all(before.get(k) == now.get(k) for k in ("id", "app", "pid")))

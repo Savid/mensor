@@ -1,4 +1,4 @@
-FROM archlinux:latest
+FROM archlinux:latest@sha256:41533ff3bb032b592d715e3b9cb77853bb2135778af096eb618cec6e80eac08c
 RUN sed -i 's/^#*ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf && \
     pacman -Syu --needed --noconfirm \
       dbus at-spi2-core python-gobject python-pillow python-xlib gtk4 mesa ttf-dejavu \

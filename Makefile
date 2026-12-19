@@ -57,6 +57,7 @@ test-mensor:
 test-harnesses:
 	$(NEED_HARNESSES)
 	cargo test $(HARNESSES) --locked
+	python3 -IB harnesses/desktop/tests/hyprland_test.py
 
 # Neither side depends on the other, with any feature on (.cargo/boundary.jq), nor names a path
 # into it from a tracked file, nor links into it. A path built at compile time (concat!, build.rs)

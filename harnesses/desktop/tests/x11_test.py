@@ -163,10 +163,23 @@ class X11Test(unittest.TestCase):
             self.backend.chord(["Return"], target=target)
         self.assertFalse(self.events())
 
-    def test_focus_change_during_chord_releases_the_modifier(self):
+    def test_unavailable_chord_key_sends_no_modifier(self):
+        target = self.backend.active()["id"]
+        with self.assertRaisesRegex(ValueError, "keysym unavailable"):
+            self.backend.chord(["Super_L", "UnknownKey"], target=target)
+        self.assertFalse(self.events())
+
+    def test_shifted_symbol_uses_the_planned_modifier(self):
+        target = self.backend.active()["id"]
+        self.backend.chord(["Shift_L", "exclam"], target=target)
+        keys = [event for event in self.events() if event.type == X.KeyPress]
+        self.assertTrue(keys[1].state & X.ShiftMask)
+        self.assertEqual(self.d.keycode_to_keysym(keys[1].detail, 1), XK.XK_exclam)
+
+    def test_focus_change_during_chord_releases_the_modifier_and_reports_partial_delivery(self):
         target = self.backend.active()["id"]
         self.backend._keyboard_target = iter([target, "different"]).__next__
-        with self.assertRaisesRegex(ValueError, "focus changed"):
+        with self.assertRaisesRegex(RuntimeError, "partially sent"):
             self.backend.chord(["Control_L", "a"], target=target)
         self.assertEqual([e.type for e in self.events() if e.type != X.MappingNotify],
                          [X.KeyPress, X.KeyRelease])
@@ -191,6 +204,24 @@ class X11Test(unittest.TestCase):
         for text in ("abc\n", "bad\t", "bad\x1b", "abc試"):
             with self.assertRaises(ValueError):
                 self.backend.insert(text, foreground=self.backend.active(), submit=True)
+        self.assertFalse(self.events())
+
+    def test_insert_retitle_after_first_batch_with_a_verified_field(self):
+        checks = []
+
+        def verify():
+            if checks:
+                self.window.set_wm_name("Retitled")
+                self.d.sync()
+            checks.append(True)
+
+        self.backend.insert("x" * 33, foreground=self.backend.active(), validate=verify, submit=True)
+        self.assertEqual(len(checks), 3)
+        self.assertEqual(len([e for e in self.events() if e.type == X.KeyPress]), 34)
+
+    def test_insert_rejects_expired_budget_before_typing(self):
+        with self.assertRaisesRegex(ValueError, "time budget"):
+            self.backend.insert("x", foreground=self.backend.active(), deadline=0)
         self.assertFalse(self.events())
 
     def test_insert_rechecks_before_return(self):

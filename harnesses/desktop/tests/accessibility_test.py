@@ -222,6 +222,42 @@ class BrowserTest(unittest.TestCase):
         link.do_action.assert_not_called()
         field.set_text_contents.assert_not_called()
 
+    def test_truncated_page_cannot_authorize_controls_before_an_unseen_modal(self):
+        button = self.visible("button", "Buy now")
+        field = self.node("entry", "", states=[self.state.EDITABLE])
+        tab = self.node("page-tab", "Store")
+        doc = self.node("document-web", "", button, field)
+        self.tree = self.node("frame", "", tab, doc)
+        children = [button, field] + [self.node("link", str(i)) for i in range(129)]
+        children.append(self.node("dialog", "Confirm", states=[self.state.MODAL]))
+
+        def show(count):
+            doc.get_child_count.return_value = count
+            doc.get_child_at_index.side_effect = children.__getitem__
+
+        for observe in (self.reader.browser, self.reader.look):
+            for target in (button, field):
+                show(2)
+                view = observe()
+                action = "editable" if target is field else "activate"
+                ident = next(e["id"] for e in view["elements"] if e[action] and e["role"] != "page-tab")
+                show(len(children))
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    if target is field:
+                        self.reader.set_text(ident, "changed")
+                    else:
+                        self.reader.activate(ident)
+            partial = observe()
+            self.assertTrue(partial["truncated"])
+            self.assertTrue(partial["elements"])
+            self.assertFalse(any(e["activate"] or e["editable"] for e in partial["elements"]))
+            self.assertFalse(any(t["activate"] for t in partial.get("tabs", [])))
+            show(2)
+            with self.assertRaises(ValueError):
+                self.reader.activate(next(e["id"] for e in partial["elements"] if e["name"] == "Buy now"))
+        button.do_action.assert_not_called()
+        field.set_text_contents.assert_not_called()
+
     def test_playback_rejects_navigation_in_an_embedded_document(self):
         play = self.visible("button", "Play")
         inner = self.visible("document-frame", "", self.node("video", "", play))
@@ -309,6 +345,20 @@ class BrowserTest(unittest.TestCase):
         password = self.node("password-text", states=[self.state.FOCUSED, self.state.EDITABLE])
         self.tree = self.node("frame", "", password, states=[self.state.ACTIVE])
         self.assertIsNone(self.reader.focused_input(window="win"))
+
+    def test_mutter_retitle_preserves_only_the_same_window_and_field_during_insert(self):
+        field = self.node("text", states=[self.state.FOCUSED, self.state.EDITABLE])
+        self.tree = self.node("frame", "", field, states=[self.state.ACTIVE])
+        original = self.reader.focused_input(window="win")
+        self.assertIsNotNone(original)
+        self.window.update(title="new", window="renamed")
+        self.assertIsNone(self.reader.focused_input(window="win"))
+        self.assertEqual(original, self.reader.focused_input(window="win", continuing=True))
+        self.window["_identity"] = "different"
+        self.assertNotEqual(original, self.reader.focused_input(window="win", continuing=True))
+        self.window["_identity"] = "stable"
+        field.path = "another"
+        self.assertNotEqual(original, self.reader.focused_input(window="win", continuing=True))
 
     def terminal(self, offsets):
         terminal = self.node("terminal", "Terminal", states=[self.state.FOCUSED, self.state.VISIBLE])

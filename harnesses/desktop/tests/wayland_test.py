@@ -114,6 +114,21 @@ class WaylandTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             Wayland().key("a", True)
 
+    def test_unknown_chord_key_sends_no_modifier(self):
+        dev = Wayland()
+        dev._send = Mock()
+        with self.assertRaisesRegex(ValueError, "unknown key"):
+            dev.chord(["Super_L", "UnknownKey"])
+        dev._send.assert_not_called()
+
+    def test_chord_error_after_modifier_reports_uncertain_delivery_and_releases_it(self):
+        dev = Wayland()
+        dev._send = Mock(side_effect=[None, RuntimeError(), None, None])
+        with self.assertRaisesRegex(RuntimeError, "partially sent"):
+            dev.chord(["Control_L", "a"])
+        first = dev._send.call_args_list[0].args
+        dev._send.assert_called_with("KeyboardKeysym", first[1], False)
+
     def test_insert_sends_the_line_and_one_return(self):
         dev = Wayland(private=True)
         dev.key = Mock()
@@ -129,6 +144,26 @@ class WaylandTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Return withheld"):
                 dev.insert(text, foreground={"window": "w"}, validate=verify, submit=True)
             self.assertEqual([c.args[0] for c in dev.key.call_args_list if c.args[1]], list(text[:32]))
+
+    def test_insert_allows_retitle_after_first_validated_field_only(self):
+        dev = Wayland(private=True)
+        dev.key = Mock()
+        verify = Mock()
+        dev.insert("x" * 4000, foreground={"window": "w"}, validate=verify, submit=True)
+        self.assertEqual(dev.key.call_count, 8002)
+        self.assertEqual(verify.call_args_list[0].kwargs, {})
+        self.assertEqual(verify.call_count, 126)
+        for call in verify.call_args_list[1:]:
+            self.assertEqual(call.kwargs, {"continuing": True})
+
+    def test_insert_deadline_stops_between_pairs_before_return(self):
+        dev = Wayland(private=True)
+        with patch.object(time, "monotonic", return_value=0) as clock:
+            dev.key = Mock(side_effect=lambda *a: setattr(clock, "return_value", 16))
+            with self.assertRaisesRegex(RuntimeError, "partially sent, Return withheld"):
+                dev.insert("x" * 4000, foreground={"window": "w"}, validate=Mock(),
+                           submit=True, deadline=15)
+        self.assertEqual([c.args for c in dev.key.call_args_list], [("x", True), ("x", False)])
 
     def test_insert_rejects_unsafe_input_before_typing(self):
         for dev, text, validate in (

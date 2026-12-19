@@ -1,5 +1,6 @@
 """One monitor via the XDG portals, or the private headless Mutter fixture."""
 
+import contextlib
 import os
 import secrets
 import struct
@@ -353,14 +354,31 @@ class Wayland:
             if steps:
                 self._send("PointerAxisDiscrete", axis, steps)
 
-    def key(self, name, pressed):
+    @staticmethod
+    def _symbol(name):
         symbol = (Gdk.unicode_to_keyval(ord(name)) if len(name) == 1
                   else Gdk.keyval_from_name(name))
         if not symbol or symbol == 0xffffff:
             raise ValueError("unknown key")
-        self._send("KeyboardKeysym", symbol, pressed)
+        return symbol
 
-    def insert(self, text, *, foreground, submit=False, validate=None):
+    def key(self, name, pressed):
+        self._send("KeyboardKeysym", self._symbol(name), pressed)
+
+    def chord(self, keys):
+        symbols = [self._symbol(name) for name in keys]
+        if len(set(symbols)) != len(symbols):
+            raise ValueError("duplicate key in chord")
+        try:
+            with contextlib.ExitStack() as up:
+                for symbol in symbols:
+                    up.callback(self._send, "KeyboardKeysym", symbol, False)
+                    self._send("KeyboardKeysym", symbol, True)
+                time.sleep(.04)
+        except Exception:
+            raise RuntimeError("Wayland chord may be partially sent") from None
+
+    def insert(self, text, *, foreground, submit=False, validate=None, deadline=float("inf")):
         if not self.private or self.read_only or not foreground or not validate:
             raise ValueError("Mutter insert needs a verified input target")
         if not text or not all(" " <= char <= "~" for char in text):
@@ -371,15 +389,22 @@ class Wayland:
             self.key(symbol, False)
 
         validate()
+        if time.monotonic() >= deadline:
+            raise ValueError("insert time budget exhausted before typing")
         try:
             for start in range(0, len(text), 32):
                 if start:
-                    validate()
+                    validate(continuing=True)
                 for char in text[start:start + 32]:
+                    # Check only between complete down/up pairs.
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError
                     tap(char)
             if submit:
                 time.sleep(.04)
-                validate()
+                validate(continuing=True)
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
         except Exception:
             raise RuntimeError("text may be partially sent, Return withheld. Inspect the screen") from None
         if submit:

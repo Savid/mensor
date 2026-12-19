@@ -103,7 +103,6 @@ Keep the gateway running for the lifetime of the desktop.
 | `screenshot [--size PX]` | Return one image and a frame ID. The longest edge defaults to 1600 pixels. |
 | `move`, `click`, `drag`, `scroll` | Use `--frame ID --x X --y Y` in **returned image** pixels. Click accepts `--button left\|middle\|right` and `--double`. Drag adds `--to_x` and `--to_y`. Scroll adds `--direction` and optional `--ticks`. |
 | `key --frame ID --key primary+s` | Send one key chord using XKB names such as `Return` or `Shift_L`. Use explicit modifiers for shifted symbols. |
-| `shortcut --window ID primary+l` | Send a Ctrl, Alt or Super chord to the observed foreground window with target checks enabled. |
 | `insert --frame ID --text TEXT` | Enter text in one request. Add `--submit` to press Return after a single line. |
 | `page --frame ID --direction down` | Send Page Down or Page Up once to the focused view. Use `scroll` for smaller adjustments. |
 | `media --window ID --action play` | Request play or pause on a single visible accessible player in the focused browser. |
@@ -144,6 +143,24 @@ dialogs and clients that disallow close are excluded. Hyprland and Sway
 limit close to supported native nonfloating clients. Read-only sessions,
 app allowlists, portal Wayland and private Mutter cannot use native close.
 
+## Native session environment
+
+The hand clears the harness environment. Start the hand inside the intended
+graphical session. Pass the variables from that session explicitly. For
+example, these are the harness arguments for an X11 hand with Xauthority.
+
+```sh
+--harness "desktop=$PWD/target/harness/desktop-harness" \
+--harness-env desktop=DISPLAY,XAUTHORITY,XDG_RUNTIME_DIR,DBUS_SESSION_BUS_ADDRESS,HOME,PATH \
+--harness-policy 'desktop={"backend":"x11","read_only":true}'
+```
+
+For Wayland replace `DISPLAY,XAUTHORITY` with `WAYLAND_DISPLAY` and set
+the corresponding backend. Include `SWAYSOCK` for Sway or
+`HYPRLAND_INSTANCE_SIGNATURE` for Hyprland. Omit unset optional variables.
+Pass `AT_SPI_BUS_ADDRESS` if the session overrides accessibility bus discovery.
+The Docker wrapper supplies its own environment inside the guest.
+
 ## Policy and scope
 
 - The default screen lock is `$XDG_RUNTIME_DIR/desktop.lock`. Set an absolute
@@ -157,7 +174,11 @@ app allowlists, portal Wayland and private Mutter cannot use native close.
   operations, which require a screenshot. `allow` limits access to exact
   app-reported AT-SPI names and disables screenshots, raw input and launch.
   App names are self-reported. Use container isolation for trust boundaries.
-  `launch` lists permitted desktop file IDs and defaults to none.
+  `launch` lists permitted desktop file IDs and defaults to none. This
+  limits direct launch and navigation calls only. Keyboard shortcuts,
+  launchers and terminals can still run arbitrary programs as the desktop
+  user. Even with `no_images`, accessible controls can change state.
+  Use `read_only` for observation and isolate untrusted workloads.
 - Accessible observations omit editable values and mask password-role
   controls. Other labels and unredacted screenshots can contain sensitive
   information. Avoid secrets in tool inputs and results.
@@ -204,7 +225,7 @@ python3 -m pywayland.scanner -o "$dst" -i /usr/share/wayland/wayland.xml \
   application-restricted policies still block launches.
 - For changing displays, `allow_motion: true` on X11, Sway, Hyprland and
   the private Mutter fixture accepts changes
-  affecting at most 0.5% of pixels. Input still needs an unconsumed frame,
+  affecting at most 0.5% of pixels for pointer actions without target checks. Input still needs an unconsumed frame,
   identical window, title and dimensions, and unchanged pixels within 12px
   of pointer targets. Small changes elsewhere can go unnoticed.
 
@@ -219,8 +240,16 @@ symbols are rejected before typing. For other text, use `type` with a
 currently observed, editable AT-SPI field where available.
 
 X11 checks real keyboard focus and the foreground window before
-typing, between batches and before Return. If focus changes during entry,
-inspect the visible text before proceeding. Input may be partial.
+typing, between batches and before Return. After the initial title check,
+an editor may retitle its window as it receives text only if the same
+window and focused field can still be identified. The same rule applies
+on private Mutter, Hyprland and Sway. Without a verified field, a title
+change stops the insert.
+
+Inserts have a 15-second budget including preflight. An in-flight input
+operation can add latency. If time runs out or focus changes during entry,
+the harness stops typing and withholds Return. Inspect the visible text
+before proceeding. Input may be partial.
 
 On the isolated Mutter backend, focus a terminal or editable field before
 capturing the frame. The harness sends printable ASCII as keysyms in one
@@ -275,7 +304,9 @@ values. This does not enable a debugging port. Use an observed ID to
 `activate` an actionable tab or control, or `type` into an editable field.
 Document controls are tied to the observed page and its enclosing frames.
 After navigation, get fresh IDs. When a blocking dialog is detected, use
-`look` or a screenshot to inspect it before continuing.
+`look` or a screenshot to inspect it before continuing. A truncated
+accessibility scan can miss a blocking dialog. Its controls and tabs are
+read-only. If a rescan is incomplete, activation and editing are refused.
 
 When images are allowed, `document_text` can include up to 4096 characters
 from showing static headings, paragraphs, list items and quotes within the
@@ -285,12 +316,13 @@ observations, `page` also returns available text alongside the new frame
 after settling. It refuses known focused text inputs and terminals.
 
 `media` requires target checks and unrestricted images. Use the `focused`
-ID from `state` or `browser_state`. It recognizes English Play and Pause
+ID from a `browser_state` observation that reports `playback`. A window list
+alone cannot authorize playback. The harness recognizes English Play and Pause
 controls in a media element or alongside a visible seek slider in a panel.
-It checks the last player seen by `browser_state` again before pressing.
-Ambiguous players,
-dialogs and incomplete scans prevent activation. The harness presses at
-most once and checks for the opposite `available_action` on the same
+It rechecks the focused window, document URL when available, and player
+before pressing. Ambiguous players, dialogs and incomplete scans prevent
+activation. The harness presses at most once and checks for the opposite
+`available_action` on the same
 player. This confirms a control change only. Buffering or playback errors
 can still prevent the media from progressing.
 
@@ -329,11 +361,11 @@ successful page observation.
   accessibility scan and screen capture can add latency.
 
 - `target_checks` opts a dedicated X11, Hyprland or Sway session into checks specific to the
-  action. Ctrl, Alt and Super shortcuts require the same compositor window,
-  process and app. Use `shortcut --window ID primary+l` with the
-  focused ID just observed by `state`. Plain keys require a fresh frame.
-  Typing checks the foreground and the focused accessible input's identity
-  when available.
+  action. `key` requires a fresh frame for plain keys and chords alike.
+  Chords recheck the foreground, title, focused field and visual content.
+  A known nonterminal input can use its identity and foreground for plain
+  keys and typing. With no identified field, keyboard input requires a
+  visual check with the same motion limit as a terminal.
   A focused terminal also requires a visual check, as programs can change
   within one terminal widget. On X11 the check uses the client rectangle
   when fully on screen and requires unchanged bounds. Without usable bounds,
@@ -342,7 +374,7 @@ successful page observation.
   to 16×32 pixels for a blinking caret. Other
   small changes confined to that area can also pass.
   Screenshots report `input_role: "terminal"` when detected.
-  When the field is unknown, the visual check still applies. Pointer actions
+  Pointer actions
   check the foreground, resolution and a 16px margin around the target, including
   the rectangle between drag endpoints. Changes elsewhere can go unnoticed.
   These checks cannot make input atomic with a physical user's actions.
@@ -351,7 +383,7 @@ successful page observation.
   On X11, Hyprland and Sway, launch, navigation and focus also return a new frame when
   capture is allowed.
   After clicks and scrolls the harness samples the target region and
-  foreground while changes settle. Focus, shortcut, key and opening actions
+  foreground while changes settle. Focus, key and opening actions
   sample foreground identity and title. Page keys also sample the screen
   for scrolling. The probe budget is 700 ms for paging, 450 ms for launch
   and 320 ms otherwise, plus backend latency. `settling: true`
@@ -373,12 +405,12 @@ successful page observation.
   structured facts while shortening the text view for JSON consumers.
 - `insert --submit` includes Return after a single line and another foreground
   check. If that check fails, the text has already been sent. Inspect the
-  result before continuing. On Hyprland and Sway, detected terminals accept
-  a single line via wtype. The harness checks focus between batches and
-  before Return. It uses the focused accessibility role when available,
-  including for terminals embedded in other applications.
-  Other fields can use a temporary clipboard selection for long or multiline
-  text if the seat has an empty clipboard and PyWayland supports
-  ext-data-control-v1. With an existing selection, single lines up to 1200
-  characters use wtype. Multiline text requires the clipboard path.
-  A compositor clipboard manager may retain content. Avoid sensitive data.
+  result before continuing. On Hyprland and Sway, submitted lines,
+  terminal input and input without a verified text field go through
+  wtype in batches of up to 128 characters. The harness checks focus
+  between batches and before Return.
+  Long or multiline text without `--submit` can use a temporary clipboard
+  selection only in a verified AT-SPI entry or text field, when the seat
+  has an empty clipboard and PyWayland supports ext-data-control-v1.
+  Otherwise single lines use wtype. Multiline input requires the clipboard
+  path. Other clients may read or retain the selection. Avoid sensitive data.

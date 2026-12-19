@@ -120,17 +120,9 @@ class X11:
                 self._send(X.ButtonPress, code)
                 self._send(X.ButtonRelease, code)
 
-    def key(self, name, pressed, *, target=None):
+    def _resolve_keys(self, names):
         from Xlib import X, XK
 
-        # Release the original keycode even after a layout change. Never
-        # rewrite the global X keymap to synthesize unavailable symbols.
-        if not pressed:
-            if name in self.held:
-                self._send(X.KeyRelease, self.held[name])
-                del self.held[name]
-            return
-        self._check_input()
         pending = self.d.pending_events()
         if pending > 1024:
             raise RuntimeError("X11 event backlog, reopen the desktop")
@@ -138,19 +130,38 @@ class X11:
             event = self.d.next_event()
             if event.type == X.MappingNotify:
                 self.d.refresh_keyboard_mapping(event)
-        symbol = ord(name) if len(name) == 1 and ord(name) <= 255 else XK.string_to_keysym(name)
+        # Resolve the complete chord before even tapping a modifier. A lone
+        # Super press and release, for instance, can open a launcher.
+        planned = {}
         shifted = "Shift_L" in self.held or "Shift_R" in self.held
-        if symbol:
-            for code, level in self.d.keysym_to_keycodes(symbol):
+        for name in names:
+            symbol = ord(name) if len(name) == 1 and ord(name) <= 255 else XK.string_to_keysym(name)
+            mapping = self.d.keysym_to_keycodes(symbol) if symbol else ()
+            for code, level in mapping:
                 if level == 0 or (level == 1 and shifted):
-                    if code in self.held.values():
-                        raise RuntimeError("key already pressed")
-                    if target is not None and self._keyboard_target() != target:
-                        raise ValueError("X11 input focus changed, check state")
-                    self._send(X.KeyPress, code)
-                    self.held[name] = code
-                    return
-        raise ValueError("keysym unavailable in X11 layout or missing explicit Shift")
+                    if code in self.held.values() or code in planned.values():
+                        raise ValueError("duplicate key in chord")
+                    planned[name] = code
+                    shifted |= name in ("Shift_L", "Shift_R")
+                    break
+            else:
+                raise ValueError("keysym unavailable in X11 layout or missing explicit Shift")
+        return planned
+
+    def _press(self, name, code):
+        from Xlib import X
+        self.held[name] = code
+        self._send(X.KeyPress, code)
+
+    def key(self, name, pressed):
+        from Xlib import X
+        if pressed:
+            self._check_input()
+            self._press(name, self._resolve_keys([name])[name])
+        elif name in self.held:
+            # Always release the original keycode, even after a layout change.
+            self._send(X.KeyRelease, self.held[name])
+            del self.held[name]
 
     def _atom(self, name):
         if name not in self.atoms:
@@ -317,7 +328,7 @@ class X11:
         else:
             raise ValueError("cannot confirm X11 input focus")
 
-    def insert(self, text, *, foreground, submit=False, validate=None):
+    def insert(self, text, *, foreground, submit=False, validate=None, deadline=float("inf")):
         from Xlib import X, XK
         from Xlib.ext import xtest
 
@@ -339,7 +350,7 @@ class X11:
             raise ValueError("line contains a character unavailable on this X11 keyboard")
         shift = codes[XK.XK_Shift_L][0]
 
-        def check():
+        def check(continuing=False):
             self._check_input()
             # Mod2 is normally Num Lock. Do not depend on other locked
             # modifiers or groups for producing literal characters.
@@ -347,14 +358,19 @@ class X11:
                 raise ValueError("X11 modifiers active, check the keyboard")
             if validate:
                 validate()
-            if self.active() != foreground or self._keyboard_target() != foreground["id"]:
+            current = self.active()
+            if continuing and validate:
+                current = dict(current, title=foreground["title"])
+            if current != foreground or self._keyboard_target() != foreground["id"]:
                 raise ValueError("X11 input focus changed, check state")
+            if time.monotonic() >= deadline:
+                raise ValueError("insert time budget exhausted")
 
         check()
         try:
             for start in range(0, len(text), 32):
                 if start:
-                    check()
+                    check(continuing=True)
                 for char in text[start:start + 32]:
                     code, shifted = codes[ord(char)]
                     if shifted:
@@ -366,7 +382,7 @@ class X11:
                 self.d.sync()
             if submit:
                 time.sleep(.04)
-                check()
+                check(continuing=True)
         except Exception:
             raise RuntimeError("text may be partially sent, Return withheld. Inspect the screen") from None
         if submit:
@@ -378,11 +394,22 @@ class X11:
     def chord(self, keys, *, target):
         if not target:
             raise ValueError("no focused X11 client, check state")
-        with contextlib.ExitStack() as up:
-            for key in keys:
-                self.key(key, True, target=target)
-                up.callback(self.key, key, False)
-            time.sleep(.04)
+        planned = self._resolve_keys(keys)
+        started = False
+        try:
+            with contextlib.ExitStack() as up:
+                for name, code in planned.items():
+                    self._check_input()
+                    if self._keyboard_target() != target:
+                        raise ValueError("X11 input focus changed")
+                    up.callback(self.key, name, False)
+                    started = True
+                    self._press(name, code)
+                time.sleep(.04)
+        except Exception:
+            if not started:
+                raise
+            raise RuntimeError("X11 chord may be partially sent") from None
 
     def _observed(self, window_id):
         from Xlib import error

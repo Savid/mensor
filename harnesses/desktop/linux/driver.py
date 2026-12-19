@@ -43,7 +43,7 @@ seen = set()
 windows = {}
 browser_view = False
 auto = policy.get("auto_observe", False)
-RAW_ACTIONS = {"move", "click", "drag", "scroll", "page", "key", "shortcut", "insert"}
+RAW_ACTIONS = {"move", "click", "drag", "scroll", "page", "key", "insert"}
 
 
 def load(name):
@@ -86,9 +86,10 @@ def signature(info):
             tuple((e["id"], e.get("focused")) for e in info["elements"]))
 
 
-def observe(browser=False, *, retry=True):
+def observe(browser=False, *, retry=True, automatic=False):
     global browser_view, last_view, observed_focus, observed_player
     browser_view = browser
+    observed_player = None
     seen.clear()
     reader = accessibility()
     try:
@@ -99,12 +100,15 @@ def observe(browser=False, *, retry=True):
         if before and before.get("id") and active() == before:
             observed_focus = before
             info["focused"] = before["id"]
-            observed_player = (before, (info.get("playback") or {}).get("player"))
+            # Only browser_state establishes a player. A link activation
+            # can automatically refresh an entirely different document.
+            if not automatic and info.get("playback"):
+                observed_player = (before, info.get("url"), info["playback"]["player"])
     except reader.Transition:
         if not retry:
             raise
         time.sleep(.06)
-        return observe(browser, retry=False)
+        return observe(browser, retry=False, automatic=automatic)
     check_app(info)
     last_view = None if browser else signature(info)
     seen.update(item["id"] for item in info["elements"])
@@ -240,12 +244,12 @@ class Frame(NamedTuple):
     field: InputTarget | None
 
 
-def input_target(foreground):
+def input_target(foreground, *, continuing=False):
     if not foreground:
         return None
     try:
         if private:
-            field = accessibility().focused_input(window=foreground["window"])
+            field = accessibility().focused_input(window=foreground["window"], continuing=continuing)
         elif target_checks and foreground.get("pid"):
             field = accessibility().focused_input(foreground["pid"])
         else:
@@ -331,9 +335,9 @@ def unchanged(now, expected, points, field):
     delta = ImageChops.difference(now, expected)
     if not policy.get("allow_motion"):
         return delta.getbbox() is None
-    if terminal:
-        # Even without client bounds, a short new prompt can be well below
-        # the global motion limit. Allow only a caret-sized change.
+    if not points:
+        # A short prompt can appear below the global motion limit. An
+        # unidentified field could also be a terminal. Tolerate a caret only.
         box = delta.getbbox()
         return box is None or (box[2] - box[0] <= 16 and box[3] - box[1] <= 32)
     for x, y in points:
@@ -356,14 +360,6 @@ def send_chord(keys, foreground):
 
 def raw(cmd, args):
     global frame
-    if cmd == "shortcut":
-        keys = chord(args["key"])
-        if not target_checks or "frame" in args or not targets["shortcut"](keys):
-            raise ValueError("shortcut requires Ctrl, Alt or Super. For plain keys use key with a fresh frame")
-        if (not observed_focus or args["window"] != observed_focus["id"]
-                or not targets["same_window"](observed_focus, active())):
-            raise TargetChanged("focus changed, check state")
-        return send_chord(keys, observed_focus)
     if frame is None or args.get("frame") != frame.token:
         raise TargetChanged("missing or stale frame, take a screenshot")
     _, (w, h), (nw, nh), foreground, digest, field = frame
@@ -382,6 +378,9 @@ def raw(cmd, args):
     elif cmd == "key":
         keys = chord(args["key"])
     elif cmd == "insert":
+        # Include preflight in the budget. Leave room for an in-flight call,
+        # a final observation and the reply before the bridge's 25 s timeout.
+        insert_deadline = time.monotonic() + 15
         if not local_capture:
             raise ValueError("insert unavailable on portal Wayland")
         if private and not field:
@@ -394,41 +393,33 @@ def raw(cmd, args):
         points.append((tx, ty))
     frame = None
     dev = display()
-    if target_checks and cmd == "key" and targets["shortcut"](keys) and foreground["id"]:
-        if not targets["same_window"](foreground, active()):
-            raise TargetChanged("focus changed, check state")
-        return send_chord(keys, foreground)
+    if managed and not points and not foreground.get("id"):
+        raise TargetChanged("no focused window")
 
-    def check_field(error=ValueError):
-        if input_target(foreground) != field:
+    def check_field(error=ValueError, *, continuing=False):
+        if input_target(foreground, continuing=continuing) != field:
             raise error("input focus changed, check the field before continuing")
 
-    # A terminal keeps the same widget across shell prompts and programs.
-    # Check its contents too, excluding unrelated background motion on X11.
-    if private or points or not field or field.role == "terminal":
+    # Chords can act on the whole document even with an editable field
+    # focused. Terminals keep the same widget across shell prompts.
+    if private or points or not field or field.role == "terminal" or (cmd == "key" and len(keys) > 1):
         now = pixels()
         if target_checks and points:
             if not targets["same_region"](digest, now, points):
                 raise TargetChanged("pointer target changed, take a new screenshot")
         elif now.size != (nw, nh) or not unchanged(now, digest, points, field):
             raise TargetChanged("screen changed, take a new screenshot")
-    if (target_checks and not points) or (private and cmd == "insert"):
+    if (target_checks or private) and not points:
         check_field(TargetChanged)
     if active() != foreground:
         raise TargetChanged("active window changed, take a new screenshot")
     if cmd == "insert":
         options = {"role": field.role} if direct and field else {}
         return dev.insert(args["text"], submit=args.get("submit", False), foreground=foreground,
-                          validate=check_field if field else None, **options)
-    if cmd in ("key", "page") and managed:
+                          validate=check_field if field else None, deadline=insert_deadline, **options)
+    if cmd in ("key", "page"):
         return send_chord(keys, foreground)
     with contextlib.ExitStack() as up:
-        if cmd in ("key", "page"):
-            for key in keys:
-                dev.key(key, True)
-                up.callback(dev.key, key, False)
-            time.sleep(.04)
-            return
         dev.move(x, y)
         if cmd == "drag":
             dev.button("left", True)
@@ -608,8 +599,7 @@ def navigate(args):
         return response
     facts = response["facts"]
     facts["navigation"] = "pending"
-    response.update(reason="bound", detail="URL sent once. Requested browser focus unconfirmed. "
-                    "Inspect state or wait. Do not launch again or resend.")
+    response.update(reason="bound", detail="URL sent once. Requested browser focus unconfirmed.")
     if not observed:
         return response
     window, url, dialog = observed
@@ -624,8 +614,7 @@ def navigate(args):
         facts["navigation"] = "url_matched"
         response.update(reason="done", detail="Requested URL observed in the focused browser.")
     else:
-        response["detail"] = ("Requested browser focused. URL unconfirmed. Inspect the screen "
-                              "or browser_state. Do not launch again or resend.")
+        response["detail"] = "Requested browser focused. URL unconfirmed."
     if dialog:
         response["detail"] += " An alert or dialog is present."
     return response
@@ -635,6 +624,8 @@ def media(args):
     global observed_player
     if not (target_checks and images):
         raise ValueError("media requires target checks and unrestricted images")
+    if observed_player is None:
+        raise ValueError("media requires a player observed by browser_state")
     before = active()
     if (not observed_focus or args["window"] != observed_focus["id"]
             or before != observed_focus):
@@ -645,13 +636,15 @@ def media(args):
     except RuntimeError:
         view = {}
     control = view.get("playback")
-    if observed_player is not None and observed_player != (before, (control or {}).get("player")):
-        raise ValueError("player changed, check browser_state")
     if not control:
-        detail = "No single accessible player. No input sent. Inspect the visible controls."
+        observed_player = None
+        detail = "No single accessible player. No input sent."
         if auto:
             return screen_result("bound", detail)
         raise ValueError(detail)
+    if observed_player != (before, view.get("url"), control["player"]):
+        observed_player = None
+        raise ValueError("browser document or player changed")
     action = args["action"]
     if active() != before:
         raise ValueError("focus changed, check state")
@@ -672,12 +665,12 @@ def media(args):
                     and current.get("url") == view.get("url") and next_control["action"] != action
                     and targets["same_window"](before, active())):
                 facts["available_action"] = next_control["action"]
-                observed_player = (before, next_control["player"])
+                observed_player = (before, current.get("url"), next_control["player"])
                 return action_result(facts, False)
     except Exception:
         facts["controls_unavailable"] = True
     result = action_result(facts, auto)
-    result.update(reason="bound", detail="Control pressed once. Playback change unconfirmed. Inspect before retrying.")
+    result.update(reason="bound", detail="Control pressed once. Playback change unconfirmed.")
     return result
 
 
@@ -688,7 +681,7 @@ def after_action(cmd, point=None, before=None):
         return done(report)
     # Delivery already succeeded. A failed observation must not prompt the
     # caller to replay the action, particularly when it included Return.
-    if managed and images and cmd in ("click", "scroll", "page", "focus", "launch", "key", "shortcut"):
+    if managed and images and cmd in ("click", "scroll", "page", "focus", "launch", "key"):
         try:
             if not targets["settle"](cmd, active, pixels, point, before):
                 report["settling"] = True
@@ -698,7 +691,7 @@ def after_action(cmd, point=None, before=None):
         time.sleep(.085)
     if cmd in ("activate", "type"):
         try:
-            return done(dict(observe(browser_view), **report))
+            return done(dict(observe(browser_view, automatic=True), **report))
         except Exception:
             report["controls"] = "unavailable; use look or screenshot"
     result = action_result(report, cmd in RAW_ACTIONS or managed and cmd in ("focus", "launch"))
@@ -824,7 +817,8 @@ try:
         except Exception as e:
             reset()
             response = dict(reason="error", detail="desktop backend failed (" + type(e).__name__ + ")")
-        sink.write(json.dumps(response, ensure_ascii=False).encode() + b"\n")
+        # Compositor JSON can contain unpaired surrogates in window titles.
+        sink.write(json.dumps(response, ensure_ascii=False).encode("utf-8", "replace") + b"\n")
         sink.flush()
 finally:
     if visual is not None:

@@ -19,6 +19,14 @@ class InputTest(unittest.TestCase):
         self.run = self.enterContext(patch.object(hypr, "run"))
         self.paste = self.enterContext(patch.object(hypr, "paste_if_empty"))
 
+    def test_hyprland_checks_focus_after_dispatch(self):
+        self.dev.focus("0x123")
+        with self.assertRaisesRegex(RuntimeError, "not confirmed"):
+            self.dev.focus("0x234")
+        with self.assertRaises(ValueError):
+            self.dev.focus("0x123 invalid")
+        self.assertEqual(self.run.call_count, 2)
+
     def test_submit_types_literal_text_before_return(self):
         self.dev.insert("--hello", foreground=self.window, submit=True)
         self.assertEqual(self.run.call_args_list[0], call("wtype", "-", data=b"--hello"))
@@ -30,7 +38,7 @@ class InputTest(unittest.TestCase):
             self.dev.insert("text", foreground=self.window, submit=True)
         self.run.assert_called_once_with("wtype", "-", data=b"text")
 
-    def test_field_change_after_paste_reports_partial_delivery(self):
+    def test_field_change_after_typing_reports_partial_delivery(self):
         self.window["app"] = "editor"
         self.paste.side_effect = lambda data, paste: paste() or True
         validate = Mock(side_effect=[None, ValueError("changed field")])
@@ -54,13 +62,14 @@ class InputTest(unittest.TestCase):
         self.paste.side_effect = offer
         self.dev.chord = Mock()
         self.window["app"] = "editor"
-        self.dev.insert("α\nβ", foreground=self.window)
+        self.dev.insert("α\nβ", foreground=self.window, role="text", validate=Mock())
         self.dev.chord.assert_called_once_with(["Control_L", "v"])
 
     def test_nonempty_clipboard_uses_direct_typing(self):
         self.window["app"] = "editor"
         self.paste.return_value = False
-        self.dev.insert("a" * 64, foreground=self.window)
+        self.dev.insert("a" * 64, foreground=self.window, role="entry", validate=Mock())
+        self.paste.assert_called_once()
         self.run.assert_called_once_with("wtype", "-", data=b"a" * 64)
 
     def test_embedded_terminal_types_long_lines_without_pasting(self):
@@ -72,12 +81,55 @@ class InputTest(unittest.TestCase):
             self.dev.insert("a\nb", foreground=self.window, role="terminal")
         self.paste.assert_not_called()
 
-    def test_unconfirmed_paste_never_retries_or_submits(self):
+    def test_unconfirmed_paste_never_retries(self):
         self.window["app"] = "editor"
         self.paste.side_effect = RuntimeError("unconfirmed")
         with self.assertRaises(RuntimeError):
-            self.dev.insert("x" * 757, foreground=self.window, submit=True)
+            self.dev.insert("x" * 757, foreground=self.window, role="text", validate=Mock())
         self.run.assert_not_called()
+
+    def test_unknown_password_and_submitted_lines_never_offer_a_selection(self):
+        self.window["app"] = "unknown"
+        for role, submit in ((None, False), ("password-text", False), ("entry", True)):
+            self.run.reset_mock()
+            opts = dict(foreground=self.window, role=role, validate=Mock() if role else None, submit=submit)
+            self.dev.insert("x" * 129, **opts)
+            self.assertEqual([c.kwargs.get("data") for c in self.run.call_args_list[:2]],
+                             [b"x" * 128, b"x"])
+            with self.assertRaises(ValueError):
+                self.dev.insert("x\ny", **opts)
+        self.paste.assert_not_called()
+
+    def test_validate_before_offering_an_editor_selection(self):
+        self.window["app"] = "editor"
+        with self.assertRaises(ValueError):
+            self.dev.insert("x" * 128, foreground=self.window, role="entry",
+                            validate=Mock(side_effect=ValueError("changed")))
+        self.paste.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_known_field_can_retitle_during_a_line_only_after_preflight(self):
+        renamed = dict(self.window, title="New title")
+        self.dev.active.side_effect = [renamed, self.window, renamed, renamed]
+        with self.assertRaises(ValueError):
+            self.dev.insert("x", foreground=self.window, validate=Mock())
+        self.run.assert_not_called()
+        self.dev.insert("x" * 129, foreground=self.window, validate=Mock(), submit=True)
+        self.assertEqual(self.run.call_count, 3)
+        self.assertIn("Return", self.run.call_args.args)
+
+    def test_unknown_field_cannot_follow_a_title_change(self):
+        self.dev.active.side_effect = [self.window, dict(self.window, title="New title")]
+        with self.assertRaisesRegex(RuntimeError, "Return withheld"):
+            self.dev.insert("x" * 129, foreground=self.window, submit=True)
+        self.run.assert_called_once()
+
+    def test_batch_deadline_withholds_return(self):
+        with patch.object(hypr.time, "monotonic", return_value=0) as clock:
+            self.run.side_effect = lambda *a, **kw: setattr(clock, "return_value", 16)
+            with self.assertRaisesRegex(RuntimeError, "partially sent, Return withheld"):
+                self.dev.insert("x" * 4000, foreground=self.window, submit=True, deadline=15)
+        self.run.assert_called_once_with("wtype", "-", data=b"x" * 128)
 
     def test_focus_change_during_a_long_terminal_line_stops_before_return(self):
         self.dev.active.side_effect = [self.window, dict(self.window, id="0x456")]

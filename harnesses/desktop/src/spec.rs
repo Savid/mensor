@@ -67,7 +67,7 @@ pub(super) fn policy() -> Spec {
     ))
     .field(Field::flag(
         "target_checks",
-        "X11, Hyprland or Sway. Check shortcut window, focused input or pointer region instead of unrelated pixels.",
+        "X11, Hyprland or Sway. Check focused input or pointer region and verify chords against the frame.",
     ))
     .field(Field::flag(
         "allow_motion",
@@ -137,7 +137,7 @@ pub(super) fn commands() -> Vec<Spec> {
             .operand("element"),
         Spec::new(
             "type",
-            "Replace an editable=true field. For terminal commands use insert with submit=true.",
+            "Replace an editable=true field. Terminals require insert.",
         )
         .field(element())
         .field(Field::text("text", "Replacement text.", 0, 4096).required())
@@ -150,7 +150,7 @@ pub(super) fn commands() -> Vec<Spec> {
         .operand("text")
         .field(Field::int(
             "timeout",
-            "Maximum milliseconds, default 3000. The session may cap this. Prefer short waits.",
+            "Maximum milliseconds, default 3000. The session may cap this.",
             1,
             15000,
         )),
@@ -173,16 +173,15 @@ pub(super) fn commands() -> Vec<Spec> {
             .field(Field::flag("double", "Click twice.")),
         point(Spec::new("move", "Move the pointer to a point.")),
         scroll(),
-        frame(Spec::new("page", "Page up or down once in the focused view. Prefer this for reading."))
+        frame(Spec::new("page", "Page up or down once in the focused view."))
             .field(Field::choice("direction", "Page direction.", &["up", "down"]).required()),
         point(Spec::new("drag", "Drag with the left button."))
             .field(Field::int("to_x", "Destination x.", 0, 16383).required())
             .field(Field::int("to_y", "Destination y.", 0, 16383).required()),
         key(),
-        shortcut(),
         frame(Spec::new(
             "insert",
-            "Type a whole line. For a terminal command use submit=true in this call. Printable ASCII on X11 and focused Mutter lab fields, text on Hyprland or Sway.",
+            "Type a whole line. Optional submit presses Return. Printable ASCII on X11 and focused Mutter lab fields, text on Hyprland or Sway.",
         ))
         .field(Field::text("text", "Text to insert.", 1, 4096).required())
         .field(Field::flag(
@@ -195,34 +194,31 @@ pub(super) fn commands() -> Vec<Spec> {
 }
 
 fn scroll() -> Spec {
-    point(Spec::new(
-        "scroll",
-        "Fine wheel scrolling over a point. Use page for a screenful.",
-    ))
-    .field(
-        Field::choice(
-            "direction",
-            "Scroll direction.",
-            &["up", "down", "left", "right"],
+    point(Spec::new("scroll", "Fine wheel scrolling over a point."))
+        .field(
+            Field::choice(
+                "direction",
+                "Scroll direction.",
+                &["up", "down", "left", "right"],
+            )
+            .required(),
         )
-        .required(),
-    )
-    .field(Field::int("ticks", "Wheel steps, default 3.", 1, 30))
+        .field(Field::int("ticks", "Wheel steps, default 3.", 1, 30))
 }
 
 fn media() -> Spec {
     Spec::new(
         "media",
-        "Play or pause the single accessible player in the focused browser. Try before clicking video controls.",
+        "Play or pause the single accessible player observed by browser_state in the focused document.",
     )
-    .field(Field::line("window", "Observed focused window ID.", 1, 32).required())
+    .field(Field::line("window", "Focused window ID from browser_state.", 1, 32).required())
     .field(Field::choice("action", "Desired action.", &["play", "pause"]).required())
 }
 
 fn close() -> Spec {
     Spec::new(
         "close",
-        "Gracefully close one or more observed application windows by ID. Stops at a pending confirmation. Check closed and pending.",
+        "Gracefully close one or more observed application windows by ID. Stops at a pending confirmation. Reports closed and pending windows.",
     )
     .field(Field::texts(
         "windows",
@@ -241,25 +237,15 @@ fn key() -> Spec {
     .operand("key")
 }
 
-fn shortcut() -> Spec {
-    Spec::new(
-        "shortcut",
-        "Send a Ctrl/Alt/Super chord to the observed focused X11, Hyprland or Sway window. Requires target checks.",
-    )
-    .field(Field::line("window", "Focused window ID from state.", 1, 32).required())
-    .field(Field::line("key", "Chord such as ctrl+l or alt+Left.", 1, 80).required())
-    .operand("key")
-}
-
 fn navigate() -> Spec {
     Spec::new(
         "navigate",
-        "Open a URL in the requested browser. This launches it if needed. Send once, then check navigation. Never launch or resend to verify.",
+        "Open a URL in the requested browser. This launches it if needed. Each call submits one navigation request.",
     )
     .field(Field::line("url", "Web URL or domain (defaults to HTTPS).", 1, 4096).required())
     .field(Field::line(
         "app",
-        "Use the requested browser's web handler ID from apps, e.g. firefox.desktop. Use 'default' only if no browser was specified.",
+        "Browser web handler ID from apps, e.g. firefox.desktop, or 'default' for the system handler.",
         1, 200,
     ).required())
     .operand("url")
