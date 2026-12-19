@@ -1,37 +1,44 @@
-//! Detect a short loop at the end of the journal. Only single foreground
-//! calls count. A prompt, another hand, a batch or a new observation breaks it.
+//! Detect repeated foreground tool exchanges in a bounded journal suffix.
+//! Comparisons use retained image digests, even after image bytes are shed.
 
 use mensor_protocol::Name;
 use serde_json::Value;
 
 use crate::{Image, Item, Outcome};
 
-struct Round<'a> {
+// Require four attempts. Retain enough exchanges for four-operation
+// cycles, allowing a step, a call, a result and two trim records per call.
+const ATTEMPTS: usize = 4;
+const MAX_PERIOD: usize = 4;
+const MAX_CALLS: usize = MAX_PERIOD * ATTEMPTS;
+const MAX_ITEMS: usize = MAX_CALLS * 5;
+
+/// An outstanding stop is a property of the stored turn, including while
+/// a summary is being written. A new prompt supersedes it.
+pub(crate) fn finishing(items: &[Item]) -> bool {
+    items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            Item::Stalled { .. } => Some(true),
+            Item::Summary { .. }
+            | Item::Trimmed { .. }
+            | Item::ImagesTrimmed { .. }
+            | Item::Attached { .. }
+            | Item::Released { .. }
+            | Item::Switched(_) => None,
+            _ => Some(false),
+        })
+        .unwrap_or_default()
+}
+
+struct Exchange<'a> {
     hand: &'a Name,
     capability: &'a str,
     operation: &'a str,
     input: &'a Value,
     result: &'a Outcome,
-}
-
-impl Round<'_> {
-    fn repeats(&self, older: &Self) -> bool {
-        if (self.hand, self.capability, self.operation)
-            != (older.hand, older.capability, older.operation)
-        {
-            return false;
-        }
-        match (self.result, older.result) {
-            (
-                Outcome::Shown { output, media },
-                Outcome::Shown {
-                    output: old,
-                    media: prior,
-                },
-            ) => same_images(media, prior) && same_exchange(self.input, older.input, output, old),
-            _ => self.input == older.input && self.result == older.result,
-        }
-    }
+    step: usize,
 }
 
 fn same_images(left: &[Image], right: &[Image]) -> bool {
@@ -42,67 +49,102 @@ fn same_images(left: &[Image], right: &[Image]) -> bool {
             .eq(right.iter().map(|i| &i.sha256))
 }
 
-// A tool can replace its single-use reference with every observation.
-// Ignore one changing string only when the input has the same field and
-// both replies issue a reference there. Everything else must match.
-fn same_exchange(input: &Value, prev: &Value, output: &Value, old: &Value) -> bool {
-    if input == prev && output == old {
+// Return the one field that changed. Extra fields, including nulls, count.
+fn difference<'a>(new: &'a Value, old: &'a Value) -> Option<(&'a str, &'a Value, &'a Value)> {
+    let (a, b) = (new.as_object()?, old.as_object()?);
+    if a.len() != b.len() {
+        return None;
+    }
+    let mut changes = a.iter().filter(|(k, v)| b.get(*k) != Some(*v));
+    let (key, value) = changes.next()?;
+    changes
+        .next()
+        .is_none()
+        .then_some((key, value, b.get(key)?))
+}
+
+// A result can wrap its reference one level deep. A changed string is
+// evidence of renewal only when the next input actually used it.
+fn reference<'a>(new: &'a Value, old: &'a Value) -> Option<(&'a str, &'a str)> {
+    let (key, next, prior) = difference(new, old)?;
+    let (key, next, prior) = if next.is_object() {
+        difference(next, prior)?
+    } else {
+        (key, next, prior)
+    };
+    next.as_str()?;
+    Some((key, prior.as_str()?))
+}
+
+// A reference can pass directly to the next operation (look then tap)
+// or to the next invocation of the same operation in a cycle.
+fn issued(source: &Exchange<'_>, call: &Exchange<'_>, key: &str, value: &Value) -> bool {
+    source.hand == call.hand
+        && source.capability == call.capability
+        && matches!(source.result, Outcome::Shown { output, .. } if output.get(key) == Some(value)
+           || output.as_object().is_some_and(|obj| obj.values().any(|v| v.get(key) == Some(value))))
+}
+
+// Exchanges are newest first. Compare arguments separately from results:
+// the operation consuming a frame might not return a frame of its own.
+fn repeats(run: &[Exchange<'_>], newer: usize, older: usize) -> bool {
+    let (a, b) = (&run[newer], &run[older]);
+    if (a.hand, a.capability, a.operation) != (b.hand, b.capability, b.operation) {
+        return false;
+    }
+    if a.input != b.input {
+        let Some((key, current @ Value::String(_), Value::String(_))) =
+            difference(a.input, b.input)
+        else {
+            return false;
+        };
+        if !(issued(b, a, key, current) || issued(&run[newer + 1], a, key, current)) {
+            return false;
+        }
+    }
+    let (
+        Outcome::Shown { output, media },
+        Outcome::Shown {
+            output: old,
+            media: prior,
+        },
+    ) = (a.result, b.result)
+    else {
+        return a.result == b.result;
+    };
+    if !same_images(media, prior) {
+        return false;
+    }
+    if output == old {
         return true;
     }
-    let (Some(fields), Some(before)) = (input.as_object(), prev.as_object()) else {
+    let Some((key, value)) = reference(output, old) else {
         return false;
     };
-    let mut changed = fields.iter().filter(|(k, v)| before.get(*k) != Some(*v));
-    let Some((key, value)) = changed.next() else {
-        return false;
+    let consumed = |call: &Exchange<'_>| {
+        call.hand == b.hand
+            && call.capability == b.capability
+            && call.input.get(key).and_then(Value::as_str) == Some(value)
     };
-    fields.len() == before.len()
-        && changed.next().is_none()
-        && value.is_string()
-        && prev[key].is_string()
-        && renewed(output, old, key, value, 1)
+    consumed(a) || consumed(&run[older - 1])
 }
 
-// The result may be wrapped in a reply object. Look only one level in.
-fn renewed(new: &Value, old: &Value, key: &str, value: &Value, depth: u8) -> bool {
-    let (Some(a), Some(b)) = (new.as_object(), old.as_object()) else {
-        return false;
-    };
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut changed = a.iter().filter(|(k, v)| b.get(*k) != Some(*v));
-    let Some((field, next)) = changed.next() else {
-        return false;
-    };
-    if changed.next().is_some() {
-        return false;
-    }
-    if field == key {
-        return next.is_string() && b.get(field) == Some(value);
-    }
-    depth > 0 && renewed(next, &old[field], key, value, depth - 1)
-}
-
-// Switching operations can mask a stall. Look back only within the same
-// hand and capability. Require identical visual evidence. An ordinary
-// result can carry progress invisible on screen, so it ends this run.
-fn stalled(rounds: &[Round<'_>]) -> bool {
-    let Some(first) = rounds.first() else {
+// Changing targets or operation names cannot mask a run of identical
+// visual results. A changed result may be progress invisible on screen.
+fn stalled(calls: &[Exchange<'_>]) -> bool {
+    let Some(first) = calls.first() else {
         return false;
     };
     let mut image = None;
     let mut failure = None;
     let mut errors = 0;
     let mut views = 0;
-    let mut mixed = false;
     let mut identical = true;
-    for r in rounds {
-        if r.hand != first.hand || r.capability != first.capability {
+    for call in calls {
+        if call.hand != first.hand || call.capability != first.capability {
             break;
         }
-        mixed |= r.operation != first.operation;
-        match r.result {
+        match call.result {
             Outcome::Shown { media, output } => {
                 let (prior, original) = image.get_or_insert((media, output));
                 if !same_images(media, prior) {
@@ -114,28 +156,36 @@ fn stalled(rounds: &[Round<'_>]) -> bool {
             Outcome::Error(error) if *failure.get_or_insert(error) == error => errors += 1,
             _ => break,
         }
-        if (views >= 4 && mixed && identical) || (views >= 2 && errors >= 3) {
+        if call.step + 1 >= ATTEMPTS
+            && ((views >= ATTEMPTS && identical) || (views >= 2 && errors >= 3))
+        {
             return true;
         }
     }
     false
 }
 
-/// Four repeats of a short sequence, or a stall across operations.
-/// Image trims keep the digests used here.
+/// Read completed foreground calls, including consecutive calls in one
+/// step. An unrelated record, background call or unmatched pair ends the run.
 pub(crate) fn visual_loop(items: &[Item]) -> bool {
     let mut tail = items
         .iter()
         .rev()
-        .take(80)
+        .take(MAX_ITEMS)
         .filter(|item| !matches!(item, Item::ImagesTrimmed { .. } | Item::Trimmed { .. }));
-    let mut rounds = Vec::new();
-    for _ in 0..16 {
+    let mut calls = Vec::new();
+    let mut step = 0;
+    for _ in 0..MAX_CALLS {
+        let mut item = tail.next();
+        if matches!(item, Some(Item::Step { .. })) {
+            step += 1;
+            item = tail.next();
+        }
         let Some(Item::Outcome {
             call: Some(call),
             outcome,
             ..
-        }) = tail.next()
+        }) = item
         else {
             break;
         };
@@ -151,28 +201,27 @@ pub(crate) fn visual_loop(items: &[Item]) -> bool {
         else {
             break;
         };
-        if id != call || !matches!(tail.next(), Some(Item::Step { .. })) {
+        if call != id {
             break;
         }
-        rounds.push(Round {
+        calls.push(Exchange {
             hand,
             capability,
             operation,
             input,
             result: outcome,
+            step,
         });
     }
-    stalled(&rounds)
-        || (1..=4).any(|period| {
-            let Some(run) = rounds.get(..4 * period) else {
+    stalled(&calls)
+        || (1..=MAX_PERIOD).any(|period| {
+            let Some(run) = calls.get(..ATTEMPTS * period) else {
                 return false;
             };
-            run[..period]
-                .iter()
-                .any(|r| matches!(r.result, Outcome::Shown { .. }))
-                && run
+            run.last().is_some_and(|call| call.step + 1 >= ATTEMPTS)
+                && run[..period]
                     .iter()
-                    .zip(&run[period..])
-                    .all(|(new, old)| new.repeats(old))
+                    .any(|r| matches!(r.result, Outcome::Shown { .. }))
+                && (period..run.len()).all(|older| repeats(run, older - period, older))
         })
 }

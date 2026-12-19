@@ -1158,14 +1158,23 @@ impl Mind {
         };
         let ModelReply {
             model,
-            content,
-            stop,
+            mut content,
+            mut stop,
             usage,
         } = reply;
-        let item = if asking.finishing && content.iter().any(|b| matches!(b, Block::ToolUse { .. }))
-        {
+        if asking.finishing {
+            // Keep the visible answer, even if the provider also requested a
+            // call. Neither those calls nor reasoning bound to them are replayed.
+            content
+                .retain(|block| matches!(block, Block::Text { text } if !text.trim().is_empty()));
+            if stop == Stop::ToolUse {
+                stop = Stop::EndTurn;
+            }
+        }
+        let item = if asking.finishing && content.is_empty() {
             Item::Failed {
-                error: "Repeated actions returned the same image. Further calls were stopped."
+                error: "Tool use stopped after repeated actions made no visible progress. \
+                        The model returned no text."
                     .into(),
                 seen,
             }
@@ -1799,7 +1808,7 @@ impl Mind {
                 }
                 Next::Ask if self.asking.is_none() && self.may_ask() => {
                     self.trim_due(outputs);
-                    let (request, under, finishing) = self.request();
+                    let (request, under, finishing) = self.request(outputs);
                     self.asking = Some(Asking {
                         seen: request.seen,
                         finishing,
@@ -2947,26 +2956,27 @@ impl Mind {
     /// when the conversation has outgrown what one request may hold. The
     /// fingerprint is taken from the request as it is sent, and decides
     /// whose reasoning its messages carry.
-    fn request(&self) -> (ModelRequest, String, bool) {
-        let mut request = self.unsaid();
-        let finishing = crate::repetition::visual_loop(&self.items);
-        if finishing {
-            // Keep this a visible, interruptible step. A text_only request
-            // is a private compaction summary on the hosts.
-            request.tools.clear();
+    fn request(&mut self, outputs: &mut Vec<Output>) -> (ModelRequest, String, bool) {
+        if crate::repetition::visual_loop(&self.items) {
+            let text = "Repeated actions show no visible progress. Tools have stopped for this turn. \
+                        Briefly report what was verified and what remains unresolved. \
+                        A new prompt starts a new attempt.";
+            self.append(Item::Stalled { text: text.into() }, outputs);
         }
+        let mut request = self.unsaid();
+        // Keep the tool definitions for providers that validate previous tool
+        // uses against this request. Only the mind can dispatch a new call.
         let under = request.fingerprint();
         let max = self.settings.max_results;
         let images = self.settings.images;
         request.messages = window(&self.items, self.before, max, images, &under);
-        if finishing && let Some(last) = request.messages.last_mut() {
-            last.content.push(Content::Text(
-                "Repeated actions show no visible progress. Tools have stopped for this turn. Briefly report what was verified and what remains unresolved. Do not claim an unverified change.".into(),
-            ));
-        } else if self.is_full(&request.messages) {
+        if self.is_full(&request.messages) {
             request.messages = to_summarise(&self.items, self.before, SUMMARISE, max, &under);
             request.text_only = true;
         }
+        // A summary precedes a visible answer. The stored stop survives it,
+        // including across reloads and retries without images.
+        let finishing = !request.text_only && crate::repetition::finishing(&self.items);
         (request, under, finishing)
     }
 
@@ -3170,8 +3180,13 @@ impl Mind {
             index(said.map(everything).fold(0, usize::saturating_add) / 2)
         } else {
             let last = messages.last().into_iter();
+            // A newly recorded stop also consumes space in the next request.
+            let note = match self.items.last() {
+                Some(Item::Stalled { text }) => text.len(),
+                _ => 0,
+            };
             let added = (last.flat_map(|message| &message.content).map(results))
-                .fold(0, usize::saturating_add);
+                .fold(note, usize::saturating_add);
             (usage.read() + usage.output).saturating_add(index(added / 2))
         })
     }

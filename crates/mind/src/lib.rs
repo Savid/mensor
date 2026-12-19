@@ -30,10 +30,11 @@
 //!   child parts from its parent. Parent and children talk through tools of
 //!   their own: one tells the other, and a parent waits for its children.
 //!
-//! Four repetitions of an identical visual exchange or two-call cycle
-//! end tool use for that turn. The model gets one visible answer without
-//! tools. A new prompt restores the usual tools. This check compares stored
-//! image digests and results, allowing for renewed single-use references.
+//! The mind checks for four repetitions of a visual cycle of up to four
+//! calls, identical views and results across targets, and repeated errors
+//! between unchanged views. It compares stored image digests and follows
+//! renewed references across calls. A stall ends dispatch for this turn.
+//! The model gets one visible answer. A new prompt starts a new attempt.
 //!
 //! This crate is pure: no I/O, no clock and no randomness.
 

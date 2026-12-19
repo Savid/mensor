@@ -178,6 +178,11 @@ pub enum Item {
         /// and the mind asks once more for it.
         seen: u64,
     },
+    /// A repeated visual exchange ended tool use for the current turn.
+    Stalled {
+        /// The instruction shown to the model for its final visible answer.
+        text: String,
+    },
     /// Older results were left out to keep requests short: from here on,
     /// each result of an outcome before `before` is shown to the model as
     /// a one-line note. The steps, and what the model said in them, stay.
@@ -366,6 +371,7 @@ impl Item {
             Self::Ended => "ended",
             Self::Paused { .. } => "paused",
             Self::Failed { .. } => "failed",
+            Self::Stalled { .. } => "stalled",
             Self::Trimmed { .. } => "trimmed",
             Self::ImagesTrimmed { .. } => "images_trimmed",
             Self::Switched { .. } => "switched",

@@ -125,10 +125,11 @@ curl -sN $api/m/events
     --harness android=/usr/local/bin/android-harness \
     --harness-policy android='{"allow": ["com.android.settings"]}'
   ```
-- A repeated visual loop ends the turn with one answer and no more tools.
-  The mind checks short cycles, identical views and results across operations,
-  and repeated failures between unchanged images on the same capability and
-  hand. A new prompt starts a new attempt.
+- When actions repeat without visible progress, the mind records why it
+  stopped and asks for one final answer. It runs no calls from that answer.
+  It checks cycles of up to four calls, identical views and results across
+  targets or operations, and repeated errors between unchanged views on the
+  same hand and capability. A new prompt starts a new attempt.
 - A result can include [images](docs/protocol.md#images). In
   [examples/image-hand](examples/image-hand) a hand draws a card and the
   model reads its colours.
