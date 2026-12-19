@@ -32,12 +32,7 @@ impl Session {
 
     /// Runs one client command with `--json`; returns its exit code and reply.
     fn call(&self, args: &[&str]) -> (i32, Value) {
-        self.call_with_clean(args, "0")
-    }
-
-    fn call_with_clean(&self, args: &[&str], clean: &str) -> (i32, Value) {
         let out = Command::new(BIN)
-            .env("TTY_HARNESS_CLEAN", clean)
             .env("HOME", self.root.join("home"))
             .arg("--dir")
             .arg(self.root.join("s"))
@@ -367,14 +362,63 @@ fn clean_shells_skip_user_prompt_hooks_and_keep_command_tracking() {
         let start = ["start", shell];
         let (_, reply) = s.call(&start);
         assert_eq!(reason(&reply), "ended", "{reply}");
-        s.call(&["stop"]);
-
-        let (code, reply) = s.call_with_clean(&start, "1");
+        // The same daemon can start a clean shell after the first one exits.
+        let (code, reply) = s.call(&["start", "--clean", shell]);
         assert_eq!((code, reason(&reply)), (0, "done"), "{reply}");
         let (_, reply) = s.call(&["run", r#"echo "$HOME"; false"#]);
         assert_eq!(detail(&reply), "exit 1", "{reply}");
         assert!(view(&reply).contains(home.to_str().unwrap()), "{reply}");
     }
+}
+
+#[test]
+fn clean_start_refuses_login_and_unintegrated_programs_before_spawn() {
+    let s = Session::new("clean-refused");
+    let marker = s.root.join("home/started");
+    let script = r#"touch "$HOME/started"; exit 0"#;
+    std::fs::write(s.root.join("home/.bash_profile"), script).unwrap();
+    for start in [
+        &["start", "--clean", "bash", "-l"][..],
+        &["start", "--clean", "bash", "--login"],
+        &["start", "--clean", "bash", "-il"],
+        &["start", "--clean", "zsh", "-f"],
+        &["start", "--clean", "bash", "-c", script],
+        &["start", "--clean", "sh", "-c", script],
+        &["start", "--clean", "--plain", "bash"],
+    ] {
+        let (code, reply) = s.call(start);
+        assert_eq!((code, reason(&reply)), (64, "refused"), "{reply}");
+        assert!(!marker.exists());
+    }
+}
+
+#[test]
+fn clean_bash_does_not_append_commands_to_home_history() {
+    let s = Session::new("clean-history");
+    let history = s.root.join("home/.bash_history");
+    std::fs::write(&history, "previous command\n").unwrap();
+    let (code, reply) = s.call(&["start", "--clean", "bash", "--noprofile"]);
+    assert_eq!(code, 0, "{reply}");
+    let (_, reply) = s.call(&["run", "echo synthetic"]);
+    assert_eq!(detail(&reply), "exit 0", "{reply}");
+    let (_, reply) = s.call(&["run", "exit"]);
+    assert_eq!(reason(&reply), "ended", "{reply}");
+    assert_eq!(
+        std::fs::read_to_string(history).unwrap(),
+        "previous command\n"
+    );
+}
+
+#[test]
+fn clean_zsh_skips_global_rc_and_keeps_its_startup_directory_local() {
+    let s = Session::new("clean-globalrcs");
+    let (code, reply) = s.call(&["start", "--clean", "zsh", "-i"]);
+    assert_eq!(code, 0, "{reply}");
+    let (_, reply) = s.call(&[
+        "run",
+        "[[ ! -o GLOBAL_RCS && -z ${ZDOTDIR-} && -z ${HISTFILE-} ]]",
+    ]);
+    assert_eq!(detail(&reply), "exit 0", "{reply}");
 }
 
 #[test]
