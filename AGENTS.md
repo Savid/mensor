@@ -25,6 +25,7 @@ make test-cloudflare    # builds the worker and runs it on workerd under wrangle
 make test-postgres      # the Postgres store, and the end-to-end tests over it, in Docker (needs Docker)
 make test-tty           # the hand against the real tty-harness, built from harnesses/tty (in make check)
 make test-mind          # mind-harness against a real mensor serve, built from crates/mensor (in make check)
+make test-desktop       # desktop-harness on isolated Wayland and X11 displays in Docker
 make build-harnesses    # the harnesses' binaries, at target/harness
 make build-android      # android-harness, static aarch64, for the phone
 ```
@@ -64,7 +65,7 @@ While iterating, test the crate you touched: `cargo test -p mensor-mind`.
 ## Harnesses
 
 - `harnesses/` holds harness-kit (`kit`, with the contract in `HARNESS.md`)
-  and the harnesses built on it: `tty`, `android`, `browser`, `amp` and `mind`.
+  and the harnesses built on it: `tty`, `android`, `desktop`, `browser`, `amp` and `mind`.
   Each is a program mensor runs through `--harness`, not a library it links.
 - Neither side depends on the other: `make boundary` checks both, over
   every dependency a crate reaches with every feature on, the relative
@@ -96,7 +97,7 @@ While iterating, test the crate you touched: `cargo test -p mensor-mind`.
   be permissive. A second version of a crate fails until it is fixed or its
   older version joins `skip` with the reason.
 - `.github/workflows/ci.yml` runs `make check`, `make test-cloudflare`,
-  `make test-postgres`, actionlint and zizmor, builds the static binaries
+  `make test-postgres`, `make test-desktop`, actionlint and zizmor, builds the static binaries
   for amd64 and arm64 and android-harness for the phone, and builds the image
   from them without pushing it.
   Actions are pinned by commit, tools by version, and the images a release
