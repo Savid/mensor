@@ -3205,6 +3205,57 @@ async fn media_of_the_wrong_shape_settles_its_call_as_an_error_live_and_held() {
 }
 
 #[tokio::test]
+async fn a_model_that_may_come_back_is_asked_again_after_the_wait() {
+    let server = Server::start(Config::default()).await;
+    let busy = |wait| move |_: &_| mensor_mind::ModelError::transient("overloaded", Some(wait));
+    server
+        .model
+        .failing_with(busy(Duration::ZERO))
+        .then(vec![text("Hello.")]);
+    let dir = tempfile::tempdir().unwrap();
+    let (_hand, _task) = server.hand(fresh("m", "a1"), dir.path());
+    server.settled("m").await;
+    server.prompt("m", "hello").await;
+    server.settled("m").await;
+    let history = server.history("m");
+    assert!(matches!(
+        history[history.len() - 2],
+        Item::Failed {
+            retry_ms: Some(0),
+            ..
+        }
+    ));
+    assert_eq!(said(&history), ["Hello."]);
+
+    // A wait the owner can see, and cut short.
+    server
+        .model
+        .failing_with(busy(Duration::from_hours(1)))
+        .then(vec![text("Back.")]);
+    server.prompt("m", "again").await;
+    eventually("the mind waits to ask again", || async {
+        server.status("m").await.unwrap().state == State::Retrying
+    })
+    .await;
+    let status: Value = client()
+        .get(server.api("/minds/m"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "retrying");
+    assert_eq!(
+        status["retrying"],
+        json!({"error": "overloaded", "retries": 1, "waitMs": 3_600_000})
+    );
+    server.prompt("m", "are you back?").await;
+    server.settled("m").await;
+    assert_eq!(said(&server.history("m")), ["Hello.", "Back."]);
+}
+
+#[tokio::test]
 async fn an_image_a_model_error_echoes_is_never_kept_or_told() {
     let server = Server::start(Config::default()).await;
     // The provider echoes the request: the image, a piece of it, its slashes

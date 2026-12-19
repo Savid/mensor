@@ -307,7 +307,10 @@ impl Host {
                 let working = live.into_iter().filter(|name| match store.recent(name) {
                     Ok(latest) => {
                         let status = Mind::status(name.clone(), latest);
-                        matches!(status.state, State::Thinking | State::Working)
+                        matches!(
+                            status.state,
+                            State::Thinking | State::Working | State::Retrying
+                        )
                     }
                     Err(error) => {
                         tracing::warn!(mind = %name, %error, "a mind's history could not be read");
@@ -415,6 +418,7 @@ impl Host {
             background: status.background,
             held: status.held,
             length: status.length,
+            retrying: status.retrying,
             switched: status.switched,
         })
     }

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use mensor_hand::{Capabilities, FileSystem, Files, FsFuture};
 use mensor_mind::{
@@ -29,7 +30,7 @@ fn now<F: Future>(future: F) -> F::Output {
 /// A model that answers from a script and remembers what it was asked.
 #[derive(Default)]
 struct Script {
-    replies: RefCell<VecDeque<ModelReply>>,
+    replies: RefCell<VecDeque<Result<ModelReply, ModelError>>>,
     requests: RefCell<Vec<ModelRequest>>,
 }
 
@@ -38,7 +39,7 @@ impl Script {
         let uses_tools = content
             .iter()
             .any(|block| matches!(block, Block::ToolUse { .. }));
-        self.replies.borrow_mut().push_back(ModelReply {
+        self.replies.borrow_mut().push_back(Ok(ModelReply {
             model: None,
             content,
             stop: if uses_tools {
@@ -47,7 +48,12 @@ impl Script {
                 Stop::EndTurn
             },
             usage: Usage::default(),
-        });
+        }));
+        self
+    }
+
+    fn fails(&self, error: ModelError) -> &Self {
+        self.replies.borrow_mut().push_back(Err(error));
         self
     }
 
@@ -62,7 +68,7 @@ impl Model for Script {
         self.replies
             .borrow_mut()
             .pop_front()
-            .ok_or_else(|| ModelError::new("the script has no reply left"))
+            .unwrap_or_else(|| Err(ModelError::new("the script has no reply left")))
     }
 }
 
@@ -366,7 +372,9 @@ fn a_prompt_mid_turn_drops_a_call_the_host_has_not_taken() {
         .then(vec![says("Done.")]);
     // Counted from what the model read, the request stays short of a
     // summary.
-    host.model.replies.borrow_mut()[0].usage.input = 20;
+    if let Some(Ok(reply)) = host.model.replies.borrow_mut().front_mut() {
+        reply.usage.input = 20;
+    }
     host.prompt("Write a.txt.");
     assert!(now(step(&host.object, &host.capabilities, &host.model)).unwrap());
 
@@ -488,6 +496,36 @@ fn a_model_that_cannot_be_asked_ends_the_turn_until_the_next_prompt() {
 }
 
 #[test]
+fn a_model_that_may_come_back_is_asked_again_once_the_host_has_waited() {
+    let host = Host::new();
+    let busy = ModelError::transient("the model answered 529", Some(Duration::from_secs(3)));
+    host.model.fails(busy);
+    host.prompt("Say hello.");
+    host.run();
+    assert_eq!(host.state(), State::Retrying);
+    assert_eq!(
+        host.object.borrow().retrying(),
+        Some(Duration::from_secs(3))
+    );
+
+    // Opened again mid-wait, it waits the whole time again.
+    let host = host.reopened();
+    assert_eq!(
+        host.object.borrow().retrying(),
+        Some(Duration::from_secs(3))
+    );
+    assert!(!host.object.borrow().has_work());
+    host.model.then(vec![says("Hello.")]);
+    host.object.borrow_mut().retry().unwrap();
+    host.run();
+    assert_eq!(
+        kinds(&host.items()),
+        ["attached", "prompt", "failed", "step"]
+    );
+    assert_eq!(host.object.borrow().retrying(), None);
+}
+
+#[test]
 fn a_prompt_before_the_host_asks_replaces_the_request_it_had_not_taken() {
     let host = Host::new();
     host.prompt("Say hello.");
@@ -589,7 +627,7 @@ fn an_interrupt_ends_the_turn_whatever_the_host_was_doing() {
 #[test]
 fn a_conversation_that_grew_too_long_carries_on_from_a_summary() {
     let host = Host::new();
-    host.model.replies.borrow_mut().push_back(ModelReply {
+    host.model.replies.borrow_mut().push_back(Ok(ModelReply {
         model: None,
         content: vec![says("hi")],
         stop: Stop::EndTurn,
@@ -598,7 +636,7 @@ fn a_conversation_that_grew_too_long_carries_on_from_a_summary() {
             output: 5,
             ..Usage::default()
         },
-    });
+    }));
     host.model
         .then(vec![says("We greeted each other.")])
         .then(vec![says("Paris.")]);

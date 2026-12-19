@@ -50,7 +50,7 @@ not reach the mind, no such mind, a prompt refused with 409, as when the mind en
 `mind_wait` follows the turn of the last prompt this session gave the mind, or else of the last prompt in its
 history, or of a return from the background that woke it since. A turn ends where the mind rests after its prompt: a
 step that asks for no tool, with no prompt or return that is not quiet after what it saw; or a pause, or a failure
-of a request that saw the prompt. A message from the mind's parent or child is no other caller's: the turn goes on
+of a request that saw the prompt, unless the mind waits it out and asks again by itself (`retryMs`). A message from the mind's parent or child is no other caller's: the turn goes on
 past it. A prompt from another caller that comes into the turn steers it, so the answer may cover both, and the wait
 says so. It shows the words of the steps that saw the prompt: the last whole and the earlier cut. A wait that runs
 out says how far the turn got. A mind already waiting for a hand is waited on, as the hand may come.

@@ -79,6 +79,15 @@ pub enum Output {
         /// Which wait it was.
         key: String,
     },
+    /// Answer with [`Mind::retry`] once `after` has passed: the mind waits
+    /// out the failure at index `at` before it asks its model again. A mind
+    /// loaded mid-wait says this again, and waits the whole time again.
+    Retry {
+        /// The index of the [`Item::Failed`] it waits out.
+        at: u64,
+        /// How long it waits.
+        after: Duration,
+    },
 }
 
 /// What the model is asked for a summary. A fact the user gave for later has
@@ -145,6 +154,9 @@ pub enum State {
     /// It can go on only when a hand connects: one that is away, or its
     /// first.
     Waiting,
+    /// Its model failed in a way that may pass, and it waits a while before
+    /// it asks again.
+    Retrying,
     /// Nothing, ever again: it has ended.
     Ended,
 }
@@ -168,6 +180,9 @@ pub struct Status {
     pub held: usize,
     /// What it said when it came to rest, while it is at rest.
     pub report: Option<Report>,
+    /// The failure it waits out before it asks its model again, while it
+    /// does.
+    pub retrying: Option<Retrying>,
     /// The model it asks, when a switch changed it from the one it was
     /// made with.
     pub switched: Option<Switch>,
@@ -177,12 +192,26 @@ impl Status {
     /// What a parent that waits for the mind is told of it now: what it
     /// said, if it is at rest, or else what it is doing.
     pub fn report_now(&self) -> Report {
-        match (&self.report, self.state) {
-            (Some(report), _) => report.clone(),
-            (None, State::Waiting) => Report::HandsAway(self.waiting.clone()),
-            (None, _) => Report::Working,
+        match (&self.report, self.state, &self.retrying) {
+            (Some(report), ..) => report.clone(),
+            (None, State::Waiting, _) => Report::HandsAway(self.waiting.clone()),
+            (None, _, Some(retrying)) => Report::Retrying(retrying.clone()),
+            (None, ..) => Report::Working,
         }
     }
+}
+
+/// A failure of its model a mind waits out before it asks again.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Retrying {
+    /// Why its model could not answer.
+    pub error: String,
+    /// How many times in a row it has failed so, this time included: at
+    /// most [`Settings::max_retries`].
+    pub retries: usize,
+    /// How long it waits from the failure, in milliseconds.
+    pub wait_ms: u64,
 }
 
 /// What a parent that waits for a mind is told of it: what it said when it
@@ -205,6 +234,9 @@ pub enum Report {
     /// Its model could not be asked, with this error, and it waits for a
     /// prompt.
     Failed(String),
+    /// Its model failed in a way that may pass, and it asks again by
+    /// itself once it has waited.
+    Retrying(Retrying),
     /// No mind has this name: a fork whose outcome is unknown may not have
     /// made it.
     Missing,
@@ -221,7 +253,7 @@ impl Report {
     /// Whether the mind it tells of is at rest, or does not exist: it says
     /// nothing more until it is prompted.
     pub fn rests(&self) -> bool {
-        !matches!(self, Self::Working | Self::HandsAway(_))
+        !matches!(self, Self::Working | Self::HandsAway(_) | Self::Retrying(_))
     }
 }
 
@@ -350,6 +382,15 @@ pub struct Settings {
     /// How many returns from the background may wake the mind after the owner
     /// last wrote. Later ones are stored and told at the next prompt.
     pub max_wakes: usize,
+    /// How many times in a row the mind asks its model again by itself,
+    /// after a failure that may pass ([`ModelError::transient`]): it waits
+    /// as long as the API asked, up to an hour, or else 30 seconds,
+    /// doubling up to five minutes, each less up to a quarter that its name
+    /// decides, so that minds forked together ask again apart. The next
+    /// such failure stops it until it is prompted, as any other failure
+    /// does. A reply, a summary or the owner's prompt renews the count; a
+    /// message from the parent or a child does not.
+    pub max_retries: usize,
 }
 
 /// The default of [`Settings::max_image_bytes`]: 24 MiB of base64.
@@ -365,9 +406,10 @@ impl Default for Settings {
     /// pass 150,000 tokens, 96 KB of results a step (40,000 tokens at the
     /// most), images, the newest three of them and 24 MiB of them at the
     /// most, four clones, 64 forks, the [default](MindTool::DEFAULT) tools
-    /// of the mind's own, and five wakes from the background per prompt. The
-    /// summary is asked for with the last step's results, so a model that
-    /// reads 200,000 has room for it.
+    /// of the mind's own, five wakes from the background per prompt, and ten
+    /// retries in a row of a model that is busy or cannot be reached, up to
+    /// 37 minutes of waiting. The summary is asked for with the last step's
+    /// results, so a model that reads 200,000 has room for it.
     fn default() -> Self {
         Self {
             own: MindSettings::default(),
@@ -387,8 +429,35 @@ impl Default for Settings {
             max_forks: Some(64),
             tools: MindTool::DEFAULT.to_vec(),
             max_wakes: 5,
+            max_retries: 10,
         }
     }
+}
+
+/// The first wait before a mind asks its model again by itself.
+const FIRST_RETRY: Duration = Duration::from_secs(30);
+
+/// The longest wait a mind's own backoff comes to.
+const LONGEST_RETRY: Duration = Duration::from_mins(5);
+
+/// The longest wait an API may ask a mind for before it asks again.
+const LONGEST_ASKED: Duration = Duration::from_hours(1);
+
+/// How long the mind `name` waits before it asks its model again for the
+/// `retry`th time in a row, from 0, when the API asked for no wait:
+/// [`FIRST_RETRY`], doubling up to [`LONGEST_RETRY`], less up to a quarter
+/// that its name and `retry` decide. Minds forked together fail together,
+/// and so they ask again apart.
+fn retry_wait(name: &Name, retry: usize) -> Duration {
+    let full = FIRST_RETRY
+        .saturating_mul(1 << retry.min(4))
+        .min(LONGEST_RETRY);
+    let seed = format!("{name}/{retry}");
+    let hash = seed.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    let thousandths = u32::try_from(hash % 1000).unwrap_or(0);
+    full.saturating_sub(full / 4 * thousandths / 1000)
 }
 
 /// Which models a host sends every step's reasoning, as it routes them: a
@@ -439,6 +508,9 @@ pub struct Mind {
     watching: Option<Watching>,
     /// The model it asks, when a switch changed it from its settings'.
     switched: Option<Switch>,
+    /// The index of the failure whose wait the host was told of
+    /// ([`Output::Retry`]), and whether that wait is over.
+    retrying: Option<(u64, bool)>,
 }
 
 /// What a history records of the minds a mind is kin to.
@@ -562,6 +634,11 @@ enum Next {
         tool_use: String,
         reports: BTreeMap<Name, Report>,
     },
+    /// Nothing, until the wait after the failure at `at` is over.
+    Retry {
+        at: u64,
+        after: Duration,
+    },
     /// Nothing, until a call that runs, a message or a child is done.
     Await,
     /// Nothing, until a hand that is away connects.
@@ -613,6 +690,7 @@ impl Mind {
             watching: self.watching(),
             held: self.held(),
             report: self.report_with(background.len()),
+            retrying: self.retrying_now(),
             background,
             switched: self.switched.clone(),
         }
@@ -670,6 +748,7 @@ impl Mind {
             Next::Idle => State::Idle,
             Next::Ask if self.asking.is_some() || self.may_ask() => State::Thinking,
             Next::Ask | Next::Away => State::Waiting,
+            Next::Retry { .. } => State::Retrying,
             Next::Skip { .. }
             | Next::Issue { .. }
             | Next::Clone { .. }
@@ -726,7 +805,7 @@ impl Mind {
     fn report_with(&self, background: usize) -> Option<Report> {
         match self.state() {
             State::Ended => return Some(Report::Ended),
-            State::Thinking | State::Working | State::Waiting => return None,
+            State::Thinking | State::Working | State::Waiting | State::Retrying => return None,
             State::Idle => {}
         }
         let last = self.items.iter().rev().find_map(|item| match item {
@@ -1172,6 +1251,7 @@ impl Mind {
                 Item::Failed {
                     error: "the model wrote no summary of the conversation".into(),
                     seen,
+                    retry_ms: None,
                 }
             } else {
                 // A mind carries on from the last step's prompts, the hands
@@ -1231,6 +1311,12 @@ impl Mind {
     /// stops. The error is kept as [`tidy_error`](crate::tidy_error) leaves
     /// it, told the images the mind holds, which include those the request
     /// showed; the host logs it either way.
+    ///
+    /// A failure that may pass ([`ModelError::transient`]) does not stop
+    /// the mind while [`Settings::max_retries`] allows another retry: it
+    /// waits ([`Output::Retry`]), and then asks again as it did. The owner's
+    /// prompt or an interrupt cuts the wait short; a message from the
+    /// parent or a child joins the request after it.
     pub fn failed(&mut self, seen: u64, error: &ModelError) -> Vec<Output> {
         let Some(asking) = self.asking.take_if(|asking| asking.seen == seen) else {
             return Vec::new();
@@ -1243,11 +1329,75 @@ impl Mind {
             self.drive(&mut outputs);
             return outputs;
         }
+        let retries = self.retries();
+        let retry_ms = (error.transient && retries < self.settings.max_retries).then(|| {
+            let wait = match error.retry_after {
+                Some(asked) => asked.min(LONGEST_ASKED),
+                None => retry_wait(&self.name, retries),
+            };
+            u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
+        });
         let error = self.tidy_error(&error.message);
-        self.append(Item::Failed { error, seen }, &mut outputs);
+        let item = Item::Failed {
+            error,
+            seen,
+            retry_ms,
+        };
+        self.append(item, &mut outputs);
         // A prompt the request did not see is owed an answer.
         self.drive(&mut outputs);
         outputs
+    }
+
+    /// The wait after the failure at index `at` is over: the mind asks its
+    /// model again, as it did before it failed. Unless it no longer waits
+    /// for that failure, as after the owner's prompt or an interrupt: then
+    /// it does nothing.
+    pub fn retry(&mut self, at: u64) -> Vec<Output> {
+        let mut outputs = Vec::new();
+        if matches!(self.next(), Next::Retry { at: waits, .. } if waits == at) {
+            self.retrying = Some((at, true));
+            self.drive(&mut outputs);
+        }
+        outputs
+    }
+
+    /// How many times in a row the mind has failed in a way that may pass
+    /// and waited to ask again: since its last reply or summary, or the
+    /// owner's last prompt.
+    fn retries(&self) -> usize {
+        let run = self.items.iter().rev().take_while(|item| {
+            !matches!(
+                item,
+                Item::Step { .. } | Item::Summary { .. } | Item::Prompt { from: None, .. }
+            )
+        });
+        run.filter(|item| {
+            matches!(
+                item,
+                Item::Failed {
+                    retry_ms: Some(_),
+                    ..
+                }
+            )
+        })
+        .count()
+    }
+
+    /// The failure the mind waits out before it asks its model again, if
+    /// it does.
+    fn retrying_now(&self) -> Option<Retrying> {
+        let Next::Retry { at, after } = self.next() else {
+            return None;
+        };
+        let Some(Item::Failed { error, .. }) = self.items.get(self.local(at)) else {
+            return None;
+        };
+        Some(Retrying {
+            error: error.clone(),
+            retries: self.retries(),
+            wait_ms: u64::try_from(after.as_millis()).unwrap_or(u64::MAX),
+        })
     }
 
     /// `error` as [`tidy_error`](crate::tidy_error) leaves it, told the
@@ -1632,6 +1782,7 @@ impl Mind {
             telling: None,
             watching: None,
             switched: None,
+            retrying: None,
         };
         for (at, item) in known {
             note(&mut mind.hands, &mut mind.kin, &mut mind.ended, item, *at);
@@ -1801,8 +1952,19 @@ impl Mind {
                     outputs.push(Output::Ask(request));
                     return;
                 }
+                Next::Retry { at, after } => return self.wait_out(at, after, outputs),
                 Next::Await | Next::Away | Next::Ask | Next::Idle => return,
             }
+        }
+    }
+
+    /// Has the host wait `after` before the mind asks again, after the
+    /// failure at `at`: once for each failure, and again for a mind loaded
+    /// mid-wait.
+    fn wait_out(&mut self, at: u64, after: Duration, outputs: &mut Vec<Output>) {
+        if self.retrying.is_none_or(|(told, _)| told != at) {
+            self.retrying = Some((at, false));
+            outputs.push(Output::Retry { at, after });
         }
     }
 
@@ -2128,10 +2290,31 @@ impl Mind {
         // prompt the request that failed did not see: one stored while a
         // summary was written comes before the failure of that summary.
         let round_at = step.map_or(0, |(at, ..)| at);
-        let gate = self.items[round_at..]
+        let mut gate = self.items[round_at..]
             .iter()
             .rposition(|item| matches!(item, Item::Paused { .. } | Item::Failed { .. }))
             .map(|gate| round_at + gate);
+        // A failure that may pass holds the mind only for its wait, unless
+        // the owner prompts after it: once the wait is over, the mind asks
+        // again as it did before the failure. A message from the parent or
+        // a child waits for it.
+        if let Some(at) = gate
+            && let Item::Failed {
+                retry_ms: Some(wait),
+                ..
+            } = &self.items[at]
+            && !(self.items[at..].iter())
+                .any(|item| matches!(item, Item::Prompt { from: None, .. }))
+        {
+            let failed = self.position(at);
+            if self.retrying != Some((failed, true)) {
+                return Next::Retry {
+                    at: failed,
+                    after: Duration::from_millis(*wait),
+                };
+            }
+            gate = None;
+        }
         let unseen_from = match (gate, step) {
             (Some(gate), _) => match &self.items[gate] {
                 Item::Failed { seen, .. } => self.local(*seen).clamp(round_at, gate + 1),

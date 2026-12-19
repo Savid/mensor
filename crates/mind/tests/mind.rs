@@ -1,13 +1,13 @@
 //! What a mind does, driven the way a host drives it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use mensor_mind::{
     AllThinking, Block, CLONE, Conflict, Content, Fork, HandRecord, Image, Item, MadeFrom, Media,
     MemoryStore, Message, Mind, MindRecord, MindSettings, MindTool, ModelError, ModelReply,
-    ModelRequest, Outcome, Output, Quiet, Report, Role, Settings, State, Status, Stop, Store,
-    Switch, Trim, Unbranched, Untold, Usage, images_shown_from, tail_from,
+    ModelRequest, Outcome, Output, Quiet, Report, Retrying, Role, Settings, State, Status, Stop,
+    Store, Switch, Trim, Unbranched, Untold, Usage, images_shown_from, tail_from,
 };
 use mensor_protocol::{
     Call, CallId, CallResult, CapabilityDecl, FromHand, FromMind, Hello, MAX_MEDIA, Name,
@@ -38,6 +38,8 @@ struct Host {
     unwatched: Vec<String>,
     /// The `seen` of each request the mind gave up.
     abandoned: Vec<u64>,
+    /// Each failure the mind waits out, and how long.
+    retries: Vec<(u64, Duration)>,
 }
 
 impl Host {
@@ -62,6 +64,7 @@ impl Host {
             waits: Vec::new(),
             unwatched: Vec::new(),
             abandoned: Vec::new(),
+            retries: Vec::new(),
         }
     }
 
@@ -106,6 +109,7 @@ impl Host {
                 }
                 Output::Unwatch { key } => self.unwatched.push(key),
                 Output::Abandon { seen } => self.abandoned.push(seen),
+                Output::Retry { at, after } => self.retries.push((at, after)),
             }
         }
         // The mind holds the end of what is stored, but for the data of
@@ -833,6 +837,7 @@ fn a_model_that_fails_stops_the_turn_until_the_next_prompt() {
         Some(&Item::Failed {
             error: "the model is down".into(),
             seen,
+            retry_ms: None,
         })
     );
     assert_eq!(host.mind.state(), State::Idle);
@@ -847,6 +852,188 @@ fn a_model_that_fails_stops_the_turn_until_the_next_prompt() {
             Content::Text("are you back?".into())
         ]
     );
+}
+
+/// Fails the request the mind last made in a way that may pass, after the
+/// wait the API `asked` for, and says the wait the mind took on, if any.
+fn fail_for_now(host: &mut Host, asked: Option<Duration>) -> Option<(u64, Duration)> {
+    let seen = host.asked.last().unwrap().seen;
+    let retries = host.retries.len();
+    let busy = ModelError::transient("the model answered 529: overloaded_error", asked);
+    let outputs = host.mind.failed(seen, &busy);
+    host.perform(outputs);
+    host.retries.get(retries).copied()
+}
+
+/// The wait after each of `n` failures in a row that may pass, the mind
+/// `named` asking again after each.
+fn waits(named: &str, n: usize) -> Vec<Duration> {
+    let settings = Settings {
+        max_retries: n,
+        ..Settings::default()
+    };
+    let mut host = Host::around(Mind::new(name(named), settings), Vec::new());
+    host.attach(&hello("boot-1"));
+    host.prompt("hello");
+    (0..n)
+        .map(|_| {
+            let (at, wait) = fail_for_now(&mut host, None).expect("the mind waits");
+            let outputs = host.mind.retry(at);
+            host.perform(outputs);
+            wait
+        })
+        .collect()
+}
+
+#[test]
+fn a_model_that_may_come_back_is_asked_again_once_the_wait_is_over() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("hello");
+    let first = host.asked.last().unwrap().clone();
+
+    let (at, wait) = fail_for_now(&mut host, None).expect("the mind waits");
+    assert_eq!(at, u64::try_from(host.stored.len() - 1).unwrap());
+    assert!(matches!(
+        host.stored.last(),
+        Some(Item::Failed { retry_ms: Some(ms), .. }) if Duration::from_millis(*ms) == wait
+    ));
+    assert_eq!(host.mind.state(), State::Retrying);
+    assert_eq!(host.asked(), 1, "it waits before it asks again");
+
+    let outputs = host.mind.retry(at);
+    host.perform(outputs);
+    assert_eq!(host.asked(), 2);
+    let again = host.asked.last().unwrap();
+    assert_eq!(again.messages, first.messages, "it asks what it asked");
+    assert!(again.seen > first.seen);
+}
+
+#[test]
+fn the_wait_before_a_mind_asks_again_doubles_up_to_five_minutes() {
+    let secs = |wait: &Duration| wait.as_secs_f64();
+    let waited: Vec<f64> = waits("m", 7).iter().map(secs).collect();
+    let full = [30.0, 60.0, 120.0, 240.0, 300.0, 300.0, 300.0];
+    for (wait, full) in waited.iter().zip(full) {
+        assert!(
+            (full * 0.75..=full).contains(wait),
+            "{waited:?} is not {full:?}, less up to a quarter"
+        );
+    }
+}
+
+#[test]
+fn minds_that_fail_together_ask_again_apart() {
+    let children = ["m.a1", "m.b2", "m.c3", "m.d4"];
+    let first: BTreeSet<Duration> = children.iter().map(|child| waits(child, 1)[0]).collect();
+    assert!(first.len() > 1, "they all wait {first:?}");
+}
+
+#[test]
+fn a_mind_waits_as_long_as_the_api_asked_up_to_an_hour() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("hello");
+    let (at, wait) = fail_for_now(&mut host, Some(Duration::from_millis(7500))).unwrap();
+    assert_eq!(wait, Duration::from_millis(7500));
+    let outputs = host.mind.retry(at);
+    host.perform(outputs);
+    let (_, wait) = fail_for_now(&mut host, Some(Duration::from_hours(3))).unwrap();
+    assert_eq!(wait, Duration::from_hours(1));
+}
+
+#[test]
+fn past_its_retries_a_mind_stops_until_the_owner_prompts_and_that_renews_them() {
+    let mut host = Host::with(Settings {
+        max_retries: 2,
+        ..Settings::default()
+    });
+    host.attach(&hello("boot-1"));
+    host.prompt("hello");
+    for _ in 0..2 {
+        let (at, _) = fail_for_now(&mut host, None).expect("the mind waits");
+        let outputs = host.mind.retry(at);
+        host.perform(outputs);
+    }
+    assert_eq!(fail_for_now(&mut host, None), None);
+    assert!(matches!(
+        host.stored.last(),
+        Some(Item::Failed { retry_ms: None, .. })
+    ));
+    assert_eq!(host.mind.state(), State::Idle);
+    assert!(matches!(host.mind.report(), Some(Report::Failed(_))));
+
+    host.prompt("are you back?");
+    assert_eq!(host.asked(), 4);
+    assert!(fail_for_now(&mut host, None).is_some());
+}
+
+#[test]
+fn the_owners_prompt_ends_the_wait_and_a_message_from_kin_waits_for_it() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("hello");
+    let (at, _) = fail_for_now(&mut host, None).unwrap();
+
+    let prompted = (host.mind)
+        .prompt(None, "done".into(), Some(name("m.child")), None)
+        .unwrap();
+    host.perform(prompted.outputs);
+    assert_eq!(host.mind.state(), State::Retrying);
+    assert_eq!(host.asked(), 1);
+
+    host.prompt("are you back?");
+    assert_eq!(host.asked(), 2, "the owner's prompt is asked at once");
+    let outputs = host.mind.retry(at);
+    assert!(outputs.is_empty(), "a wait that was cut short does nothing");
+}
+
+#[test]
+fn an_interrupt_ends_the_wait() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("hello");
+    let (at, _) = fail_for_now(&mut host, None).unwrap();
+    host.interrupt();
+    assert!(matches!(host.stored.last(), Some(Item::Paused { .. })));
+    assert_eq!(host.mind.state(), State::Idle);
+    assert!(host.mind.retry(at).is_empty());
+}
+
+#[test]
+fn a_mind_loaded_mid_wait_waits_again() {
+    let mut before = Host::new();
+    before.attach(&hello("boot-1"));
+    before.prompt("hello");
+    let (at, wait) = fail_for_now(&mut before, None).unwrap();
+
+    let mind = Mind::load(name("m"), 0, before.stored.clone(), Settings::default());
+    let mut host = Host::around(mind, before.stored);
+    let outputs = host.mind.start();
+    host.perform(outputs);
+    assert_eq!(host.retries, [(at, wait)]);
+    host.attach(&hello("boot-1"));
+    let outputs = host.mind.retry(at);
+    host.perform(outputs);
+    assert_eq!(host.asked(), 1);
+}
+
+#[test]
+fn a_mind_that_waits_to_ask_again_says_why_to_its_owner_and_its_parent() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("hello");
+    let (_, wait) = fail_for_now(&mut host, None).unwrap();
+    let retrying = Retrying {
+        error: "the model answered 529: overloaded_error".into(),
+        retries: 1,
+        wait_ms: u64::try_from(wait.as_millis()).unwrap(),
+    };
+    let now = host.mind.status_now();
+    assert_eq!(now.retrying.as_ref(), Some(&retrying));
+    assert_eq!(now.report_now(), Report::Retrying(retrying));
+    assert!(!now.report_now().rests(), "a parent waits on for it");
+    assert_eq!(told_from_store(&host.stored), now);
 }
 
 #[test]
@@ -1344,6 +1531,7 @@ fn a_request_with_images_that_is_refused_is_asked_again_once_without_them() {
         Some(&Item::Failed {
             error: "400: could not read [base64 elided]".into(),
             seen,
+            retry_ms: None,
         })
     );
     assert_eq!(host.asked.len(), asked + 1);
@@ -5098,7 +5286,13 @@ enum Step {
     Branch,
     /// The model answers a request answered or given up, or never asked.
     LateReply(prop::sample::Index),
-    Fail,
+    /// The model fails the newest request, in a way that may pass or not.
+    Fail {
+        transient: bool,
+    },
+    /// The wait after a failure the mind told of is over: the last it told
+    /// of, or else an earlier one or one it never told of.
+    Retry(Option<prop::sample::Index>),
     /// The hand reads the next call on the wire.
     Read,
     /// The hand finishes one of the calls it runs, or fails it.
@@ -5148,7 +5342,8 @@ fn any_step() -> impl Strategy<Value = Step> {
         1 => Just(Step::Release),
         1 => Just(Step::Branch),
         2 => any::<prop::sample::Index>().prop_map(Step::LateReply),
-        2 => Just(Step::Fail),
+        4 => prop::bool::weighted(0.75).prop_map(|transient| Step::Fail { transient }),
+        4 => prop::option::weighted(0.25, any::<prop::sample::Index>()).prop_map(Step::Retry),
         8 => Just(Step::Read),
         8 => (any::<prop::sample::Index>(), prop::bool::weighted(0.2))
             .prop_map(|(at, error)| Step::Finish { at, error }),
@@ -5276,6 +5471,7 @@ impl Play {
         };
         settings.tools.push(MindTool::Background);
         settings.max_wakes = 2;
+        settings.max_retries = 1;
         let mut play = Self {
             host: Host::with(settings.clone()),
             hand: Hand::default(),
@@ -5806,18 +6002,8 @@ impl Play {
                     "a late failure of {seen} was acted on"
                 );
             }
-            Step::Fail => {
-                let step = self
-                    .host
-                    .asked
-                    .last()
-                    .is_some_and(|request| !request.text_only);
-                let taken = self.taken.len();
-                self.answer(|mind, request| mind.failed(request.seen, &ModelError::new("down")))?;
-                if step && self.taken.len() > taken {
-                    self.failed = true;
-                }
-            }
+            Step::Fail { transient } => self.fail(*transient)?,
+            Step::Retry(at) => self.retry(*at, state)?,
             Step::Interrupt => self.interrupt(state)?,
             Step::Trim => {
                 let outputs = self.host.mind.trim(None);
@@ -5849,6 +6035,111 @@ impl Play {
                 self,
                 self.host.asked.len() == asks,
                 "the mind asked again after a failure"
+            );
+        }
+        if state == State::Retrying && !matches!(step, Step::Prompt | Step::Retry(_)) {
+            ensure!(
+                self,
+                self.host.asked.len() == asks,
+                "the mind asked again before its wait was over"
+            );
+        }
+        Ok(())
+    }
+
+    /// The model fails the newest request. One that stops the mind keeps
+    /// it from asking again until it is prompted.
+    fn fail(&mut self, transient: bool) -> Result<(), TestCaseError> {
+        let step = (self.host.asked.last()).is_some_and(|request| !request.text_only);
+        let taken = self.taken.len();
+        let error = if transient {
+            ModelError::transient("busy", None)
+        } else {
+            ModelError::new("down")
+        };
+        self.answer(|mind, request| mind.failed(request.seen, &error))?;
+        let stopped = matches!(
+            self.host.stored.last(),
+            Some(Item::Failed { retry_ms: None, .. })
+        );
+        if step && stopped && self.taken.len() > taken {
+            self.failed = true;
+        }
+        Ok(())
+    }
+
+    /// The wait after a failure ends: one the mind waits out now has it ask
+    /// again, and any other does nothing.
+    fn retry(
+        &mut self,
+        at: Option<prop::sample::Index>,
+        state: State,
+    ) -> Result<(), TestCaseError> {
+        let mut told: Vec<u64> = self.host.retries.iter().map(|(at, _)| *at).collect();
+        told.push(u64::MAX);
+        let at = match at {
+            Some(at) => *at.get(&told),
+            None => told[told.len().saturating_sub(2)],
+        };
+        let waits = (self.host.retries.last())
+            .filter(|_| state == State::Retrying)
+            .map(|(waits, _)| *waits);
+        let outputs = self.host.mind.retry(at);
+        let acted = !outputs.is_empty();
+        self.host.perform(outputs);
+        let now = self.host.mind.state();
+        if waits == Some(at) {
+            ensure!(
+                self,
+                now != State::Retrying,
+                "the wait after {at} ended, and the mind still waits"
+            );
+        } else {
+            ensure!(
+                self,
+                !acted && now == state,
+                "the wait after {at} ended, which the mind does not wait out, and it is {now:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// What holds of failures that may pass, whatever happened: the mind
+    /// that waits one out has told its host of that wait, and it has
+    /// waited at most [`Settings::max_retries`] times in a row.
+    fn check_retries(&self) -> Result<(), TestCaseError> {
+        let stored = &self.host.stored;
+        let waited = (stored.iter().enumerate())
+            .rev()
+            .find_map(|(at, item)| match item {
+                Item::Failed {
+                    retry_ms: Some(ms), ..
+                } => Some((u64::try_from(at).unwrap(), Duration::from_millis(*ms))),
+                _ => None,
+            });
+        if self.host.mind.state() == State::Retrying {
+            let told = self.host.retries.last().copied();
+            ensure!(
+                self,
+                waited.is_some() && told == waited,
+                "the mind waits out {waited:?}, and told its host of {told:?}"
+            );
+        }
+        let mut row = 0;
+        for item in stored {
+            match item {
+                Item::Step { .. } | Item::Summary { .. } | Item::Prompt { from: None, .. } => {
+                    row = 0;
+                }
+                Item::Failed {
+                    retry_ms: Some(_), ..
+                } => row += 1,
+                _ => {}
+            }
+            ensure!(
+                self,
+                row <= self.settings.max_retries,
+                "the mind waited to ask again {row} times in a row"
             );
         }
         Ok(())
@@ -5920,6 +6211,7 @@ impl Play {
             }
         }
         self.check_background()?;
+        self.check_retries()?;
         let seen: Vec<u64> = host.asked.iter().map(|request| request.seen).collect();
         ensure!(
             self,
