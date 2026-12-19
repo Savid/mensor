@@ -57,6 +57,8 @@ pub enum Item {
     Failed {
         error: String,
         seen: u64,
+        #[serde(default, rename = "retryMs")]
+        retry_ms: Option<u64>,
     },
     Ended {},
     #[serde(skip)]
@@ -186,6 +188,11 @@ impl Entry {
             }
             Item::Outcome { outcome } => format!("outcome: {}", outcome_of(outcome)),
             Item::Paused { reason, .. } => format!("paused: {reason}"),
+            Item::Failed {
+                error,
+                retry_ms: Some(ms),
+                ..
+            } => format!("failed, asks again in {}s: {error}", ms.div_ceil(1000)),
             Item::Failed { error, .. } => format!("failed: {error}"),
             Item::Other(value) => match self.kind.as_str() {
                 "attached" | "cloned" => format!("{}: {}", self.kind, text(value, "hand")),

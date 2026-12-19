@@ -13,7 +13,8 @@ pub mod access;
 pub use access::{Access, NotRoot, Token, authorized, cross_site, local, mind_token};
 
 use mensor_mind::{
-    Background, Image, Item, MadeFrom, MindRecord, MindSettings, Outcome, State, Switch, Trim,
+    Background, Image, Item, MadeFrom, MindRecord, MindSettings, Outcome, Retrying, State, Switch,
+    Trim,
 };
 use mensor_protocol::{CallId, Name};
 use serde::{Deserialize, Serialize, Serializer};
@@ -157,6 +158,10 @@ pub struct MindStatus {
     pub held: usize,
     /// How many items its history holds.
     pub length: u64,
+    /// The failure of its model it waits out before it asks again, while
+    /// it does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retrying: Option<Retrying>,
     /// The model it asks, and how hard, when a switch changed it from the
     /// one it was made with.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -439,6 +444,7 @@ mod tests {
             background: Vec::new(),
             held: 0,
             length: 3,
+            retrying: None,
             switched: None,
         };
         assert_eq!(
@@ -655,6 +661,7 @@ mod tests {
             background: Vec::new(),
             held: 0,
             length: 44,
+            retrying: None,
             switched: None,
         };
         assert_eq!(

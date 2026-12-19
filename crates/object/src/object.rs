@@ -1,10 +1,11 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::Future;
+use std::time::Duration;
 
 use mensor_hand::{Capabilities, Core, Effect, Limits};
 use mensor_mind::{
-    Conflict, Item, Mind, ModelError, ModelReply, ModelRequest, Output, Settings, State,
+    Conflict, Item, Mind, ModelError, ModelReply, ModelRequest, Output, Settings, State, Status,
 };
 use mensor_protocol::{Call, CallId, CapabilityDecl, FromHand, FromMind, Name, Reply};
 
@@ -19,8 +20,9 @@ fn local() -> Name {
 
 /// A language model an object asks.
 ///
-/// A model retries what is worth retrying itself. An error it returns ends
-/// the mind's turn until the next prompt.
+/// A model retries what is worth retrying itself, for a while. An error
+/// that may pass has the mind [wait](Object::retrying) and ask again; any
+/// other ends its turn until the next prompt.
 pub trait Model {
     /// Asks the model once.
     fn ask(&self, request: &ModelRequest) -> impl Future<Output = Result<ModelReply, ModelError>>;
@@ -62,6 +64,8 @@ pub struct Object<S> {
     doing: Option<u64>,
     /// Whether the mind gave up the request the host took last.
     abandoned: bool,
+    /// The failure the mind last said it waits out, and for how long.
+    retry: Option<(u64, Duration)>,
 }
 
 impl<S: Storage> Object<S> {
@@ -126,6 +130,7 @@ impl<S: Storage> Object<S> {
             work: VecDeque::new(),
             doing: None,
             abandoned: false,
+            retry: None,
         };
         object.settle()?;
         Ok(object)
@@ -156,6 +161,30 @@ impl<S: Storage> Object<S> {
     /// What the mind is doing.
     pub fn state(&self) -> State {
         self.mind.state()
+    }
+
+    /// What the mind is doing, as its history tells it.
+    pub fn status(&self) -> Status {
+        self.mind.status_now()
+    }
+
+    /// How long the mind waits after its model failed in a way that may
+    /// pass, before it asks again, while it does. Once that has passed, the
+    /// host calls [`Object::retry`]. An object opened mid-wait waits the
+    /// whole time again.
+    pub fn retrying(&self) -> Option<Duration> {
+        let waits = self.mind.state() == State::Retrying;
+        self.retry.filter(|_| waits).map(|(_, after)| after)
+    }
+
+    /// The mind's wait after its model failed is over: it asks again. One
+    /// that no longer waits does nothing.
+    pub fn retry(&mut self) -> Result<(), StorageError> {
+        let Some((at, _)) = self.retry.take() else {
+            return Ok(());
+        };
+        let outputs = self.mind.retry(at);
+        self.perform(outputs)
     }
 
     /// Whether [`Object::take`] has work to give.
@@ -304,6 +333,10 @@ impl<S: Storage> Object<S> {
                     if self.doing.take_if(|doing| *doing == seen).is_some() {
                         self.abandoned = true;
                     }
+                }
+                Output::Retry { at, after } => {
+                    self.store(&mut items)?;
+                    self.retry = Some((at, after));
                 }
                 // The hand cannot clone, so its mind forks nothing, lets no
                 // hand go, and has no parent or children to talk to.

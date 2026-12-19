@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use mensor_protocol::Media;
 use serde_json::Value;
 
@@ -74,22 +76,42 @@ pub struct ModelError {
     /// for its credential, model or route, or that the API was too busy
     /// for, could not be reached for, or failed to answer, is not.
     pub refused: bool,
+    /// The failure may pass, and the same request be answered later: the
+    /// API was busy or failed (408, 409, 429, 5xx) and said nothing no
+    /// retry mends, or could not be reached. The mind then asks again by
+    /// itself, within [`Settings::max_retries`](crate::Settings::max_retries).
+    pub transient: bool,
+    /// How long the API asked to be left before the next request, in its
+    /// `retry-after` header: the mind waits that long, if it asks again.
+    pub retry_after: Option<Duration>,
 }
 
 impl ModelError {
-    /// An error that says nothing of the request as written.
+    /// An error that says nothing of the request as written, and that no
+    /// retry mends.
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             refused: false,
+            transient: false,
+            retry_after: None,
         }
     }
 
     /// The API refused what the request holds.
     pub fn refused(message: impl Into<String>) -> Self {
         Self {
-            message: message.into(),
             refused: true,
+            ..Self::new(message)
+        }
+    }
+
+    /// A failure that may pass, after the wait the API asked for, if any.
+    pub fn transient(message: impl Into<String>, retry_after: Option<Duration>) -> Self {
+        Self {
+            transient: true,
+            retry_after,
+            ..Self::new(message)
         }
     }
 }

@@ -7,7 +7,7 @@ use mensor_mind::{Block, Content, Message, ModelReply, ModelRequest, Role, Stop,
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::{CUT_OFF, Config, Credential, Post, ToolImages, data_url, images_of};
+use crate::{CUT_OFF, Config, Credential, Post, ToolImages, UNREADABLE, data_url, images_of};
 
 /// The type of the block a reply's reasoning details are kept in. A server
 /// that signs its reasoning wants it back with the step it came with.
@@ -507,7 +507,7 @@ impl Parts {
         let chunk: Chunk = match serde_json::from_str(data) {
             Ok(chunk) => chunk,
             Err(error) => {
-                self.error = Some(format!("an event of the stream could not be read: {error}"));
+                self.error = Some(format!("{UNREADABLE}: {error}"));
                 return;
             }
         };
@@ -880,6 +880,7 @@ mod tests {
         let empty = Answer::Response {
             status: 200,
             retry_after: None,
+            should_retry: None,
             request_id: None,
             body: json!({"choices": []}).to_string(),
         };

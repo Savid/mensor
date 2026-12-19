@@ -18,6 +18,15 @@ forks, and the `Store` trait (`src/store.rs`).
 - A `failed` item records the request's `seen`: a prompt stored from there
   on, as one that waited for a summary, is still owed an answer, and the
   mind asks once more for it.
+- A failure that may pass (`ModelError::transient`) is a `failed` item with
+  `retryMs` while `Settings::max_retries` allows: the mind waits that long
+  (`Output::Retry`, answered with `Mind::retry`), then asks as it did. The
+  wait is decided here, the longer of the API's `retry-after` and a
+  backoff over the failures in a row and the mind's name, never in a
+  host, and the host's timer is its only clock. Which failures may pass
+  is `mensor-model`'s to say: never one that may have been billed. Only the owner's prompt or an interrupt cuts
+  it short, and only a reply, a summary or the owner's prompt renews the
+  count: a message from kin does neither.
 - Every request given up without a reply (a prompt, an interrupt, `end`)
   is an `Output::Abandon`: a host stops asking it and tells nobody what it
   writes. A host acts on that output alone: never infer it from the next
@@ -49,8 +58,9 @@ forks, and the `Store` trait (`src/store.rs`).
   host.
 - Minds talk only to their parent and children. `Output::Tell` is a prompt
   under a key made from the tool use, so a message sent again is the same
-  prompt. `Output::Watch` lives in the host's memory only: a mind watches
-  again when it loads (`Mind::start`).
+  prompt. `Output::Watch` and `Output::Retry` live in the host's memory
+  only: a mind watches, or waits the whole wait, again when it loads
+  (`Mind::start`).
 - A mind holds only the end of its history: everything after its last
   summary, which carries what it needs from before (`from`, `hands`,
   `lastCall`, `forksLeft`, `parent`, `children`, `switched`, `background`,

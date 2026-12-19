@@ -3204,6 +3204,122 @@ async fn media_of_the_wrong_shape_settles_its_call_as_an_error_live_and_held() {
     assert_eq!(errors, [(Some(first), true), (Some(second), true)]);
 }
 
+/// A host whose minds wait `first` before they ask a model that may come
+/// back again, and rest soon.
+fn retrying(first: Duration) -> Config {
+    Config {
+        rest_after: Duration::from_millis(50),
+        mind: Settings {
+            first_retry: first,
+            ..Settings::default()
+        },
+        ..Config::default()
+    }
+}
+
+/// A failure that may pass, after the API asked for `wait`.
+fn busy(wait: Option<Duration>) -> impl FnOnce(&ModelRequest) -> mensor_mind::ModelError {
+    move |_| mensor_mind::ModelError::transient("overloaded", wait)
+}
+
+#[tokio::test]
+async fn a_model_that_may_come_back_is_asked_again_after_the_wait() {
+    let server = Server::start(retrying(Duration::from_millis(100))).await;
+    server
+        .model
+        .failing_with(busy(Some(Duration::ZERO)))
+        .then(vec![text("Hello.")]);
+    let dir = tempfile::tempdir().unwrap();
+    let (_hand, _task) = server.hand(fresh("m", "a1"), dir.path());
+    server.settled("m").await;
+    server.prompt("m", "hello").await;
+    server.settled("m").await;
+    let history = server.history("m");
+    assert!(matches!(
+        history[history.len() - 2],
+        Item::Failed {
+            retry_ms: Some(75..=100),
+            ..
+        }
+    ));
+    assert_eq!(said(&history), ["Hello."]);
+
+    // A wait the owner can see, and cut short.
+    server
+        .model
+        .failing_with(busy(Some(Duration::from_hours(1))))
+        .then(vec![text("Back.")]);
+    server.prompt("m", "again").await;
+    eventually("the mind waits to ask again", || async {
+        server.status("m").await.unwrap().state == State::Retrying
+    })
+    .await;
+    let status: Value = client()
+        .get(server.api("/minds/m"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "retrying");
+    assert_eq!(
+        status["retrying"],
+        json!({"error": "overloaded", "retries": 1, "waitMs": 3_600_000})
+    );
+    server.prompt("m", "are you back?").await;
+    server.settled("m").await;
+    assert_eq!(said(&server.history("m")), ["Hello.", "Back."]);
+}
+
+#[tokio::test]
+async fn a_mind_with_no_hand_to_keep_it_awake_asks_again_after_the_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(retrying(Duration::from_millis(300))).await;
+    let (_hand, _task) = server.hand(fresh("m", "a1"), dir.path());
+    server.settled("m").await;
+    // A mind that let every hand go asks its model with none connected.
+    server.host.release(&name("m"), name("a1")).await.unwrap();
+    server
+        .model
+        .failing_with(busy(None))
+        .then(vec![text("Back.")]);
+    server.prompt("m", "hello").await;
+    eventually("the mind asks again", || async {
+        said(&server.history("m")) == ["Back."]
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_host_that_restarts_mid_wait_asks_again_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mensor.sqlite");
+    let open = || -> Arc<dyn Store> { Arc::new(SqliteStore::open(&path).unwrap()) };
+    let first = Server::over(open(), retrying(Duration::from_millis(300)), loopback()).await;
+    let (_hand, _task) = first.hand(fresh("m", "a1"), dir.path());
+    first.settled("m").await;
+    first.host.release(&name("m"), name("a1")).await.unwrap();
+    // Busy whenever it is asked, so it waits whenever the host stops.
+    for _ in 0..10 {
+        first.model.failing_with(busy(None));
+    }
+    first.prompt("m", "hello").await;
+    eventually("the mind waits", || async {
+        first.status("m").await.unwrap().state == State::Retrying
+    })
+    .await;
+    first.stop().await;
+
+    // Nobody asks the mind anything. The host wakes it, and it asks again.
+    let second = Server::over(open(), retrying(Duration::from_millis(300)), loopback()).await;
+    second.model.then(vec![text("Back.")]);
+    eventually("the mind asks again", || async {
+        said(&second.history("m")) == ["Back."]
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn an_image_a_model_error_echoes_is_never_kept_or_told() {
     let server = Server::start(Config::default()).await;

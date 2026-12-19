@@ -264,6 +264,12 @@ fn a_wait_ends_with_what_ended_its_turn() {
     let mut minds = open(&fake, Some("main"));
 
     ask(&mut minds, "a");
+    // One the mind waits out, and asks again after, does not end it.
+    fake.push(
+        "main",
+        json!({"type": "failed", "error": "busy", "seen": 1, "retryMs": 30000}),
+        "retrying",
+    );
     fake.push(
         "main",
         json!({"type": "failed", "error": "the model\nis down", "seen": 1}),

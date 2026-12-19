@@ -50,6 +50,13 @@ pub struct Hosting {
     /// ones are stored and told at the owner's next prompt.
     #[arg(long, default_value_t = 5)]
     max_wakes: usize,
+    /// How many times in a row a mind asks its model again by itself, after
+    /// a failure that may pass: busy, overloaded or unreachable. It waits
+    /// 30 seconds doubling up to five minutes, or as long as the API asks
+    /// when that is longer. The next such failure stops it until it is
+    /// prompted. 0 stops it at the first.
+    #[arg(long, default_value_t = 10)]
+    max_retries: usize,
     /// The model every mind asks, unless it was made with its own. A name
     /// may start with the API it is asked through: `messages:`, `chat:` or
     /// `responses:`. Without one it is the Messages API if
@@ -243,6 +250,7 @@ pub async fn open(hosting: Hosting) -> Result<(Host, TcpListener), String> {
             max_forks: hosting.max_forks.0,
             tools: hosting.mind_tools.0,
             max_wakes: hosting.max_wakes,
+            max_retries: hosting.max_retries,
             ..Settings::default()
         },
         models,

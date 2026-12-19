@@ -47,7 +47,7 @@ pub use item::{Background, Block, HandRecord, Image, Item, Outcome, Quiet, Stop,
 pub use mensor_protocol::Media;
 pub use mind::{
     AllThinking, Conflict, MAX_IMAGE_BYTES, MIN_IMAGE_BYTES, Mind, NoHand, Output, Prompted,
-    Report, Settings, State, Status, Unbranched, Untold, images_shown_from, in_force,
+    Report, Retrying, Settings, State, Status, Unbranched, Untold, images_shown_from, in_force,
 };
 pub use model::{Content, Message, ModelError, ModelReply, ModelRequest, Role, Tool, tidy_error};
 pub use store::{

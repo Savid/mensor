@@ -35,6 +35,7 @@
 //! let answer = Answer::Response {
 //!     status: 200,
 //!     retry_after: None,
+//!     should_retry: None,
 //!     request_id: None,
 //!     body: r#"{"content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn"}"#.into(),
 //! };
@@ -324,14 +325,22 @@ pub enum Answer {
         status: u16,
         /// The `retry-after` header, if there was one.
         retry_after: Option<String>,
+        /// The `x-should-retry` header, if there was one: `true` or `false`
+        /// says whether the request is worth sending again, whatever its
+        /// status.
+        should_retry: Option<String>,
         /// The `request-id` or `x-request-id` header, if there was one.
         request_id: Option<String>,
         /// The body, whole.
         body: String,
     },
-    /// Nothing came back: the request did not arrive, or its answer was
-    /// lost or took too long.
+    /// Nothing came back before the model began to answer: the request did
+    /// not arrive, or its answer was lost before any of it was written.
     Unreachable(String),
+    /// The model began to answer, or may have, and no whole answer came:
+    /// its stream broke off after it began, or the host stopped waiting.
+    /// The request may be billed, so it is sent again only within the call.
+    BrokeOff(String),
 }
 
 /// What a host does after an [`Answer`].
@@ -394,7 +403,11 @@ impl<'a> Exchange<'a> {
     /// Takes what came back from the last [`Exchange::post`].
     ///
     /// A request that never arrived, or that the API was too busy for, is
-    /// worth sending again, up to [`Config::max_retries`] times. Claude
+    /// worth sending again, up to [`Config::max_retries`] times, after the
+    /// wait the API asks for or a short backoff. An API that asks to be
+    /// left more than two minutes ends the call at once. Either way the
+    /// error that ends it is [`transient`](ModelError::transient), with
+    /// the wait asked for, and the mind waits longer itself. Claude
     /// refuses reasoning the history no longer matches: the mind never
     /// edits its history, but the system prompt or the body's tools can
     /// change between requests, so those blocks are dropped once and the
@@ -438,19 +451,30 @@ impl<'a> Exchange<'a> {
             Answer::Response {
                 status,
                 retry_after,
+                should_retry,
                 request_id,
                 body,
             } => Failure {
                 status: Some(status),
                 wait: retry_after.as_deref().and_then(asked_wait),
+                should_retry: match should_retry.as_deref().map(str::trim) {
+                    Some("true") => Some(true),
+                    Some("false") => Some(false),
+                    _ => None,
+                },
                 detail: said(&body, &self.request.image_data()),
                 request_id,
+                spent: false,
             },
             Answer::Unreachable(detail) => Failure {
-                status: None,
-                wait: None,
-                detail,
-                request_id: None,
+                // An event the API wrote that cannot be read is the
+                // model's own, and the same reply would be written again.
+                spent: detail.starts_with(UNREADABLE),
+                ..Failure::lost(detail)
+            },
+            Answer::BrokeOff(detail) => Failure {
+                spent: true,
+                ..Failure::lost(detail)
             },
         };
 
@@ -466,7 +490,9 @@ impl<'a> Exchange<'a> {
                 why: failure.into(),
             };
         }
-        if !failure.is_retryable() || self.attempt >= self.config.max_retries {
+        // A longer wait than a call waits is the mind's to wait out.
+        let long = failure.wait.is_some_and(|wait| wait > LONGEST_WAIT);
+        if !failure.is_retryable() || long || self.attempt >= self.config.max_retries {
             return Next::Done(Err(failure.into()));
         }
         let wait = failure.wait.unwrap_or_else(|| backoff(self.attempt));
@@ -498,10 +524,15 @@ enum Parts {
 /// What is wrong with a stream that stops before its reply has ended.
 const CUT_OFF: &str = "the reply was cut off before it ended";
 
+/// What is wrong with a stream that holds an event no API writes.
+pub(crate) const UNREADABLE: &str = "an event of the stream could not be read";
+
 /// The types and codes of errors no retry mends, wherever they are told:
-/// an account with nothing left, and a request the API will never take.
-const HOPELESS: [&str; 4] = [
+/// an account with nothing left, as Claude's tier spend cap says it, and a
+/// request the API will never take.
+const HOPELESS: [&str; 5] = [
     "insufficient_quota",
+    "enforced_spend_limit_reached",
     "invalid_request_error",
     "context_length_exceeded",
     "invalid_prompt",
@@ -562,29 +593,74 @@ impl Reading {
 struct Failure {
     status: Option<u16>,
     wait: Option<Duration>,
+    /// Whether the API said, in `x-should-retry`, that the request is
+    /// worth sending again.
+    should_retry: Option<bool>,
     detail: String,
     request_id: Option<String>,
+    /// Whether the model may have spent tokens on it: it began to answer,
+    /// or its host stopped waiting.
+    spent: bool,
 }
 
 impl Failure {
-    /// A request worth sending again: it never arrived, or the API says it
-    /// is busy or failed.
+    /// A request whose answer never came, for this reason.
+    fn lost(detail: String) -> Self {
+        Self {
+            status: None,
+            wait: None,
+            should_retry: None,
+            detail,
+            request_id: None,
+            spent: false,
+        }
+    }
+
+    /// A request worth sending again within the call: the API says so, or
+    /// says nothing and it never arrived, broke off, or the API was busy or
+    /// failed.
     ///
     /// An account with nothing left to spend is answered as a busy API is,
     /// with 429, and a request the API cannot take may fail inside the
     /// stream, as a lost reply does: [`HOPELESS`] names those, which no
-    /// retry mends.
+    /// retry mends. Nor does one [refused](Self::refused).
     fn is_retryable(&self) -> bool {
+        if let Some(told) = self.should_retry {
+            return told;
+        }
         let hopeless = HOPELESS.iter().any(|kind| self.detail.contains(kind));
         !hopeless
+            && !self.refused()
             && self
                 .status
                 .is_none_or(|status| matches!(status, 408 | 409 | 429 | 500..=599))
+    }
+
+    /// Whether the API refused what the request holds, as an image the
+    /// model cannot read: 400, 413, 415 or 422, or a stream that failed
+    /// with a code that names an image, as the Responses API's
+    /// `invalid_image` or `image_too_large`. 401, 403, 404 and the rest are
+    /// about the credential, the model or the route, and 408, 409 and 429
+    /// about when.
+    fn refused(&self) -> bool {
+        match self.status {
+            Some(status) => matches!(status, 400 | 413 | 415 | 422),
+            None => self.detail.split_once(':').is_some_and(|(code, _)| {
+                code.contains("image") && !code.contains(char::is_whitespace)
+            }),
+        }
+    }
+
+    /// Whether a later request, after a longer wait, may be answered: one
+    /// worth sending again that cost nothing.
+    fn may_pass(&self) -> bool {
+        self.is_retryable() && !self.spent
     }
 }
 
 impl From<Failure> for ModelError {
     fn from(failure: Failure) -> Self {
+        let (transient, refused) = (failure.may_pass(), failure.refused());
         let mut error = match failure.status {
             Some(status) => format!("the model answered {status}: {}", failure.detail),
             None => format!("the model could not be reached: {}", failure.detail),
@@ -592,26 +668,23 @@ impl From<Failure> for ModelError {
         if let Some(request_id) = failure.request_id {
             let _ = write!(error, " (request {request_id})");
         }
-        // Only these say the request's own content was wrong, as an image
-        // the model cannot read: 401, 403, 404 and the rest are about the
-        // credential, the model or the route, and 408, 409 and 429 about
-        // when.
-        let refused = matches!(failure.status, Some(400 | 413 | 415 | 422));
         ModelError {
             message: error,
             refused,
+            transient,
+            retry_after: failure.wait,
         }
     }
 }
 
-/// The wait the API asks for in a `retry-after` header, at most two minutes.
+/// The longest wait a call waits before it sends its request again. An API
+/// that asks for longer ends the call, and the mind waits that out itself.
+const LONGEST_WAIT: Duration = Duration::from_mins(2);
+
+/// The wait the API asks for in a `retry-after` header, in seconds.
 fn asked_wait(header: &str) -> Option<Duration> {
     let seconds: f64 = header.trim().parse().ok()?;
-    Some(
-        Duration::try_from_secs_f64(seconds)
-            .ok()?
-            .min(Duration::from_mins(2)),
-    )
+    Duration::try_from_secs_f64(seconds).ok()
 }
 
 /// One second, doubling with each attempt up to thirty.
@@ -622,7 +695,9 @@ fn backoff(attempt: u32) -> Duration {
 /// The message of an API error body, or the body itself when it is not one,
 /// as [`tidy_error`] leaves it: a server may echo the request it refused,
 /// `images` and all, and this goes in logs and the history. Both APIs write
-/// `{"error": {"type", "message"}}`, the type sometimes left out.
+/// `{"error": {"type", "message"}}`, the type sometimes left out. Claude
+/// tells one cause of a type from another in `details.error_code`, as its
+/// spend cap from a rate limit: the code follows the type.
 fn said(body: &str, images: &[&str]) -> String {
     #[derive(Deserialize)]
     struct Body {
@@ -632,6 +707,11 @@ fn said(body: &str, images: &[&str]) -> String {
     struct Error {
         r#type: Option<String>,
         message: String,
+        details: Option<Details>,
+    }
+    #[derive(Deserialize)]
+    struct Details {
+        error_code: Option<String>,
     }
     match serde_json::from_str::<Body>(body) {
         Ok(Body {
@@ -639,8 +719,16 @@ fn said(body: &str, images: &[&str]) -> String {
                 Error {
                     r#type: Some(kind),
                     message,
+                    details,
                 },
-        }) => tidy_error(&format!("{kind}: {message}"), images),
+        }) => {
+            let code = details.and_then(|details| details.error_code);
+            let kind = match code {
+                Some(code) => format!("{kind} ({code})"),
+                None => kind,
+            };
+            tidy_error(&format!("{kind}: {message}"), images)
+        }
         Ok(Body { error }) => tidy_error(&error.message, images),
         // A body that is no error of the API's, such as a proxy's page.
         Err(_) => tidy_error(body, images).chars().take(500).collect(),
@@ -732,6 +820,7 @@ mod tests {
         Answer::Response {
             status,
             retry_after: None,
+            should_retry: None,
             request_id: None,
             body: body.to_string(),
         }
@@ -829,6 +918,7 @@ mod tests {
         let busy = |retry_after: Option<&str>| Answer::Response {
             status: 529,
             retry_after: retry_after.map(Into::into),
+            should_retry: None,
             request_id: None,
             body: error("overloaded_error", "busy").to_string(),
         };
@@ -843,7 +933,10 @@ mod tests {
             exchange.answered(busy(Some("7"))),
             Next::Again {
                 wait: Duration::from_secs(7),
-                why: ModelError::new("the model answered 529: overloaded_error: busy"),
+                why: ModelError::transient(
+                    "the model answered 529: overloaded_error: busy",
+                    Some(Duration::from_secs(7))
+                ),
             }
         );
         let Next::Done(Ok(reply)) = exchange.answered(answer(200, &hello())) else {
@@ -875,10 +968,143 @@ mod tests {
         assert_eq!(waits, [Duration::from_secs(1), Duration::from_secs(2)]);
         assert_eq!(
             exchange.answered(lost()),
-            Next::Done(Err(ModelError::new(
-                "the model could not be reached: connection reset"
+            Next::Done(Err(ModelError::transient(
+                "the model could not be reached: connection reset",
+                None
             )))
         );
+    }
+
+    #[test]
+    fn an_api_that_asks_for_a_longer_wait_than_a_call_waits_ends_it_at_once() {
+        let config = config();
+        let request = request();
+        let limited = |seconds: &str| Answer::Response {
+            status: 429,
+            retry_after: Some(seconds.into()),
+            should_retry: None,
+            request_id: None,
+            body: error("rate_limit_error", "slow down").to_string(),
+        };
+        let answered = Exchange::new(&config, &request).answered(limited("120"));
+        assert!(matches!(answered, Next::Again { wait, .. } if wait == Duration::from_mins(2)));
+        assert_eq!(
+            Exchange::new(&config, &request).answered(limited("600")),
+            Next::Done(Err(ModelError::transient(
+                "the model answered 429: rate_limit_error: slow down",
+                Some(Duration::from_mins(10))
+            )))
+        );
+    }
+
+    #[test]
+    fn only_a_failure_a_later_request_may_mend_may_pass() {
+        let request = request();
+        let mut config = config();
+        config.max_retries = 0;
+        let transient = |answer: Answer| match Exchange::new(&config, &request).answered(answer) {
+            Next::Done(Err(error)) => error.transient,
+            next => panic!("not a failure: {next:?}"),
+        };
+        for status in [408, 409, 429, 500, 503, 529] {
+            assert!(transient(answer(status, &json!({}))), "{status}");
+        }
+        assert!(transient(Answer::Unreachable(CUT_OFF.into())));
+        for status in [400, 401, 403, 404, 413, 422] {
+            assert!(!transient(answer(status, &json!({}))), "{status}");
+        }
+        let spent = error("insufficient_quota", "You have no credits remaining.");
+        assert!(!transient(answer(429, &spent)));
+        assert!(!transient(answer(200, &json!({"not": "a reply"}))));
+        // What may have been billed: the model began, the host stopped
+        // waiting, or it wrote what no retry reads differently.
+        assert!(!transient(Answer::BrokeOff(CUT_OFF.into())));
+        let unreadable = format!("{UNREADABLE}: expected value at line 1");
+        assert!(!transient(Answer::Unreachable(unreadable)));
+    }
+
+    #[test]
+    fn a_failure_that_may_have_been_billed_is_sent_again_only_within_the_call() {
+        let (config, request) = (config(), request());
+        let mut exchange = Exchange::new(&config, &request);
+        let broke = || Answer::BrokeOff("no answer in 240 seconds".into());
+        for _ in 0..config.max_retries {
+            assert!(matches!(exchange.answered(broke()), Next::Again { .. }));
+        }
+        assert!(matches!(
+            exchange.answered(broke()),
+            Next::Done(Err(ModelError {
+                transient: false,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn claudes_spend_cap_is_never_asked_again() {
+        let (config, request) = (config(), request());
+        // As https://platform.claude.com/docs/en/api/rate-limits writes it.
+        let capped = json!({"type": "error", "error": {
+            "type": "rate_limit_error",
+            "message": "You have reached your API usage limits.",
+            "details": {"error_code": "enforced_spend_limit_reached"},
+        }});
+        let Next::Done(Err(error)) =
+            Exchange::new(&config, &request).answered(answer(429, &capped))
+        else {
+            panic!("a spend cap is asked again");
+        };
+        assert!(!error.transient);
+        assert_eq!(
+            error.message,
+            "the model answered 429: rate_limit_error (enforced_spend_limit_reached): You have \
+             reached your API usage limits."
+        );
+    }
+
+    #[test]
+    fn the_api_says_whether_a_request_is_worth_sending_again() {
+        let (config, request) = (config(), request());
+        let told = |status, should_retry: &str| {
+            let told = Answer::Response {
+                status,
+                retry_after: None,
+                should_retry: Some(should_retry.into()),
+                request_id: None,
+                body: error("api_error", "it broke").to_string(),
+            };
+            Exchange::new(&config, &request).answered(told)
+        };
+        assert!(matches!(
+            told(500, "false"),
+            Next::Done(Err(ModelError {
+                transient: false,
+                ..
+            }))
+        ));
+        assert!(matches!(told(400, "true"), Next::Again { .. }));
+        assert!(matches!(told(500, "maybe"), Next::Again { .. }));
+    }
+
+    #[test]
+    fn a_stream_that_fails_on_an_image_is_refused_at_once() {
+        let request = request();
+        for (code, refused) in [
+            ("invalid_image: The image could not be read.", true),
+            ("image_too_large: Too large.", true),
+            ("server_error: An image of the stack broke.", false),
+        ] {
+            let config = Config::responses("sk-test", "gpt");
+            let answered =
+                Exchange::new(&config, &request).answered(Answer::Unreachable(code.into()));
+            match answered {
+                Next::Done(Err(error)) => {
+                    assert!(refused && error.refused && !error.transient, "{code}");
+                }
+                Next::Again { .. } => assert!(!refused, "{code}"),
+                Next::Done(Ok(_)) => panic!("{code} answered"),
+            }
+        }
     }
 
     #[test]
@@ -957,6 +1183,7 @@ mod tests {
         let rejected = Answer::Response {
             status: 401,
             retry_after: None,
+            should_retry: None,
             request_id: Some("req_1".into()),
             body: error("authentication_error", "bad key").to_string(),
         };
@@ -1040,6 +1267,7 @@ mod tests {
                 Answer::Response {
                     status: 200,
                     retry_after: None,
+                    should_retry: None,
                     request_id: None,
                     body: format!("{{\"content\": \"{PIXEL}\""),
                 },
@@ -1225,6 +1453,7 @@ mod tests {
         Answer::Response {
             status: 200,
             retry_after: None,
+            should_retry: None,
             request_id: None,
             body,
         }
@@ -1515,6 +1744,7 @@ mod tests {
             let garbled = Answer::Response {
                 status: 200,
                 retry_after: None,
+                should_retry: None,
                 request_id: None,
                 body: "<html>".into(),
             };

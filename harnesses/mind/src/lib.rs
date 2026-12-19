@@ -297,7 +297,7 @@ impl Minds {
                 "waiting" => {
                     let _ = write!(note, "; {}", needs(mind, status));
                 }
-                "thinking" | "working" => {
+                "thinking" | "working" | "retrying" => {
                     note.push_str("; it joins the turn under way, whose answer may cover that turn's prompt too");
                 }
                 _ => {}
@@ -659,7 +659,12 @@ impl Turn {
             Item::Paused { reason } => {
                 self.end = Some(End::Paused(reason.clone()));
             }
-            Item::Failed { error, seen } if saw_prompt(*seen) => {
+            // A failure the mind waits out asks again by itself: the turn goes on.
+            Item::Failed {
+                error,
+                seen,
+                retry_ms: None,
+            } if saw_prompt(*seen) => {
                 self.end = Some(End::Failed(error.clone()));
             }
             Item::Ended {} => self.end = Some(End::Ended),

@@ -6,7 +6,7 @@ use std::time::Duration;
 use mensor_api::Writing;
 use mensor_mind::{
     Conflict, Fork, Item, Mind, MindRecord, MindSettings, ModelReply, ModelRequest, NoHand, Origin,
-    Output, Report, Settings, Store, StoreError, Switch, Untold,
+    Output, Report, Settings, State, Store, StoreError, Switch, Untold,
 };
 use mensor_protocol::{FromHand, FromMind, Hello, Name, Refusal};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -63,6 +63,10 @@ pub(crate) enum Command {
     TimedOut {
         key: String,
         now: BTreeMap<Name, Report>,
+    },
+    /// The wait after the failure at index `at` is over.
+    Retry {
+        at: u64,
     },
     Interrupt,
     Release {
@@ -155,6 +159,8 @@ struct Task {
     links: BTreeMap<Name, Link>,
     /// The request the model is answering now.
     asking: Option<Asked>,
+    /// The timer of the wait after a failure, before the mind asks again.
+    retrying: Option<AbortHandle>,
     told: broadcast::Sender<Told>,
     /// Whether the host has stopped.
     stopped: watch::Receiver<bool>,
@@ -209,6 +215,7 @@ pub(crate) fn spawn(record: &MindRecord, host: &Arc<Inner>) -> mpsc::UnboundedSe
         myself: sender.downgrade(),
         links: BTreeMap::new(),
         asking: None,
+        retrying: None,
         told: broadcast::Sender::new(TOLD),
         stopped: host.stopped.subscribe(),
     };
@@ -243,6 +250,9 @@ impl Task {
         // A model still answering answers nobody.
         if let Some(asking) = self.asking.take() {
             asking.give_up();
+        }
+        if let Some(timer) = self.retrying.take() {
+            timer.abort();
         }
         if let Err(error) = served {
             tracing::error!(mind = %self.name, %error, "the mind stopped: its history could not be read or stored");
@@ -280,10 +290,13 @@ impl Task {
         }
     }
 
-    /// Whether nothing keeps the mind awake: no hand, no model asked and
-    /// nobody following it.
+    /// Whether nothing keeps the mind awake: no hand, no model asked or to
+    /// be asked again after a wait, and nobody following it.
     fn idle(&self) -> bool {
-        self.links.is_empty() && self.asking.is_none() && self.told.receiver_count() == 0
+        self.links.is_empty()
+            && self.asking.is_none()
+            && self.mind.state() != State::Retrying
+            && self.told.receiver_count() == 0
     }
 
     /// Leaves the host's memory, unless someone is on their way here.
@@ -375,6 +388,7 @@ impl Task {
                 let outputs = self.mind.timed_out(&key, now);
                 self.perform(outputs).await?;
             }
+            Command::Retry { at } => self.retry(at).await?,
             Command::Interrupt => {
                 let outputs = self.mind.interrupt();
                 self.stop_turn(outputs, "the turn was interrupted").await?;
@@ -582,6 +596,10 @@ impl Task {
                         Host::from(host).unwatch(&self.name, &key);
                     }
                 }
+                Output::Retry { at, after } => {
+                    self.store(&mut items).await?;
+                    self.retry_after(at, after);
+                }
             }
         }
         self.store(&mut items).await
@@ -625,6 +643,29 @@ impl Task {
         blocking(move || store.append(&name, &items)).await?;
         let _ = self.told.send(Told::Grew);
         Ok(())
+    }
+
+    /// Has the mind retry after the failure at `at` once `after` has passed.
+    /// A wait it started before ends: the mind waits out one failure at a
+    /// time, and one it no longer waits for does nothing when it ends.
+    fn retry_after(&mut self, at: u64, after: Duration) {
+        tracing::info!(mind = %self.name, ?after, "the model failed: the mind asks again after a wait");
+        let myself = self.myself.clone();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            if let Some(commands) = myself.upgrade() {
+                let _ = commands.send(Command::Retry { at });
+            }
+        });
+        if let Some(earlier) = self.retrying.replace(timer.abort_handle()) {
+            earlier.abort();
+        }
+    }
+
+    /// The wait after the failure at `at` is over.
+    async fn retry(&mut self, at: u64) -> Result<(), StoreError> {
+        let outputs = self.mind.retry(at);
+        self.perform(outputs).await
     }
 
     /// Says a message to another mind on a task of its own: the two may be

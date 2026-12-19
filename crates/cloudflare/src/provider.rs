@@ -105,6 +105,7 @@ async fn send(
         let mut response = Fetch::Request(request).send_with_signal(&signal).await?;
         let status = response.status_code();
         let retry_after = response.headers().get("retry-after")?;
+        let should_retry = response.headers().get("x-should-retry")?;
         let request_id = match response.headers().get("request-id")? {
             Some(id) => Some(id),
             None => response.headers().get("x-request-id")?,
@@ -113,12 +114,24 @@ async fn send(
         let body = if (200..300).contains(&status) && kind.starts_with("text/event-stream") {
             let mut reading = exchange.reading();
             let mut stream = std::pin::pin!(response.stream()?);
+            let mut broke = None;
             while let Some(bytes) = stream.next().await {
-                reading.read(&bytes?, wrote);
+                match bytes {
+                    Ok(bytes) => reading.read(&bytes, wrote),
+                    Err(error) => {
+                        broke = Some(error.to_string());
+                        break;
+                    }
+                }
             }
-            match reading.finish() {
-                Ok(body) => body,
-                Err(lost) => return Ok(Answer::Unreachable(lost)),
+            // Once the model began to answer, the request may be billed.
+            let began = reading.began();
+            match (broke, reading.finish()) {
+                (None, Ok(body)) => body,
+                (Some(lost), _) | (None, Err(lost)) if began => {
+                    return Ok(Answer::BrokeOff(lost));
+                }
+                (Some(lost), _) | (None, Err(lost)) => return Ok(Answer::Unreachable(lost)),
             }
         } else {
             response.text().await?
@@ -126,6 +139,7 @@ async fn send(
         Ok::<_, worker::Error>(Answer::Response {
             status,
             retry_after,
+            should_retry,
             request_id,
             body,
         })
@@ -134,8 +148,9 @@ async fn send(
     match select(answered, waited).await {
         Either::Left((Ok(answer), _)) => answer,
         Either::Left((Err(error), _)) => Answer::Unreachable(error.to_string()),
+        // The model may be answering still, and the request billed.
         Either::Right(((), _)) => {
-            Answer::Unreachable(format!("no answer in {} seconds", timeout.as_secs()))
+            Answer::BrokeOff(format!("no answer in {} seconds", timeout.as_secs()))
         }
     }
 }
