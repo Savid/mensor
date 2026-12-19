@@ -48,7 +48,18 @@ fn the_schema_offers_every_command_and_the_policy() {
         .map(String::as_str)
         .collect();
     fields.sort_unstable();
-    assert_eq!(fields, ["dark", "deny", "light", "wake"]);
+    assert_eq!(
+        fields,
+        [
+            "dark",
+            "deny",
+            "light",
+            "no_browser",
+            "screen_idle_ms",
+            "screen_lock",
+            "wake"
+        ]
+    );
 }
 
 #[test]
@@ -88,4 +99,55 @@ fn off_a_device_a_look_says_what_could_not_run() {
         "the daemon runs with another policy; stop it first"
     );
     run(&["stop"]);
+}
+
+#[test]
+fn contention_refuses_before_darkening_or_wake_and_stop_releases_the_reservation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("screen.lock");
+    let file = std::fs::File::create(&path).unwrap();
+    file.try_lock().unwrap();
+    let policy =
+        serde_json::json!({"screen_lock":path,"screen_idle_ms":60000,"dark":true,"wake":true});
+    let dir = tmp.path().join("session");
+    let run = |cmd: &str| {
+        Command::new(BIN)
+            .arg("--dir")
+            .arg(&dir)
+            .args(["--json", "--policy", &policy.to_string(), cmd])
+            .output()
+            .unwrap()
+    };
+    let out = run("look");
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(64), "{reply}");
+    assert_eq!(reply["stopped"]["reason"], "refused");
+    assert!(
+        reply["stopped"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("locked by another session")
+    );
+    assert!(!dir.join("reader.jar").exists());
+    let gate = std::fs::File::open(path.with_added_extension("intent")).unwrap();
+    assert!(gate.try_lock().is_err());
+    assert!(run("stop").status.success());
+    gate.try_lock().unwrap();
+}
+
+#[test]
+fn ui_only_sessions_cannot_record_browser_requests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |cmd: &str| {
+        Command::new(BIN)
+            .arg("--dir")
+            .arg(tmp.path())
+            .args(["--json", "--policy", r#"{"no_browser":true}"#, cmd])
+            .output()
+            .unwrap()
+    };
+    let result = run("net");
+    assert!(run("stop").status.success());
+    assert_eq!(result.status.code(), Some(64));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("not recorded here"));
 }

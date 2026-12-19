@@ -1,8 +1,8 @@
-//! Shell integration: for bash and zsh, startup files that load the user's own and then mark the prompt and each
+//! Shell integration: for bash and zsh, startup files that optionally load the user's own and then mark the prompt and each
 //! command with the semantic-prompt sequences (OSC 133) and report the working directory (OSC 7). The marks tell the
 //! harness exactly when a command started and ended, and its exit status.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// The shells the harness integrates with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -88,7 +88,7 @@ pub struct Integrated {
 
 /// The shell `argv` starts and the arguments that integrate it, or `None` when it is no interactive bash or zsh, or
 /// its arguments choose their own startup files or a script.
-pub fn integrate(argv: &[String], dir: &Path) -> Option<Integrated> {
+pub fn integrate(argv: &[String], dir: &Path, clean: bool) -> Option<Integrated> {
     let (program, rest) = argv.split_first()?;
     let name = Path::new(program).file_name()?.to_str()?;
     let shell = match name {
@@ -96,6 +96,15 @@ pub fn integrate(argv: &[String], dir: &Path) -> Option<Integrated> {
         "zsh" => Shell::Zsh,
         _ => return None,
     };
+    // Login bash skips --rcfile even with --noprofile. Only accept flags
+    // known to keep the clean integration active, including in combinations.
+    if clean
+        && rest
+            .iter()
+            .any(|arg| arg != "-i" && !(shell == Shell::Bash && arg == "--noprofile"))
+    {
+        return None;
+    }
     let own = |a: &String| {
         matches!(
             a.as_str(),
@@ -109,7 +118,11 @@ pub fn integrate(argv: &[String], dir: &Path) -> Option<Integrated> {
         Shell::Bash => {
             let rc = dir.join("bashrc").to_string_lossy().into_owned();
             let mut argv = vec![program.clone(), "--rcfile".to_owned(), rc];
-            argv.extend(rest.iter().cloned());
+            if clean {
+                argv.extend(["--noprofile".to_owned(), "-i".to_owned()]);
+            } else {
+                argv.extend(rest.iter().cloned());
+            }
             Some(Integrated {
                 shell,
                 argv,
@@ -120,25 +133,35 @@ pub fn integrate(argv: &[String], dir: &Path) -> Option<Integrated> {
             let zdot = dir.join("zsh").to_string_lossy().into_owned();
             Some(Integrated {
                 shell,
-                argv: argv.to_vec(),
+                argv: if clean {
+                    vec![
+                        program.clone(),
+                        "--no-globalrcs".to_owned(),
+                        "-i".to_owned(),
+                    ]
+                } else {
+                    argv.to_vec()
+                },
                 env: vec![("ZDOTDIR", zdot)],
             })
         }
     }
 }
 
-const BASHRC: &str = r#"# tty-harness: the user's own startup file, then the semantic-prompt marks (OSC 133) and the working directory (OSC 7).
-if [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
-__tty_harness_mark() { local s=$?; printf '\033]133;D;%s\007\033]7;file://%s%s\007' "$s" "${HOSTNAME:-}" "$PWD"; return $s; }
+const BASH_USER: &str = r#"if [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
+"#;
+const BASH_CLEAN: &str = "unset HISTFILE PS0 PROMPT_COMMAND\nPS1='$ '\n";
+const BASH_MARKS: &str = r#"__tty_harness_mark() { local s=$?; printf '\033]133;D;%s\007\033]7;file://%s%s\007' "$s" "${HOSTNAME:-}" "$PWD"; return $s; }
 PROMPT_COMMAND="__tty_harness_mark${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
 PS1="\[\033]133;A\007\]${PS1}\[\033]133;B\007\]"
 PS0="\033]133;C\007${PS0:-}"
 "#;
 
-const ZSHRC: &str = r#"# tty-harness: the user's own startup file, then the semantic-prompt marks (OSC 133) and the working directory (OSC 7).
-__tty_harness_zdotdir="$ZDOTDIR"
+const ZSH_USER: &str = r#"__tty_harness_zdotdir="$ZDOTDIR"
 if [[ -f "$HOME/.zshrc" ]]; then ZDOTDIR="$HOME"; source "$HOME/.zshrc"; ZDOTDIR="$__tty_harness_zdotdir"; fi
-__tty_harness_precmd() { local s=$?; print -n "\e]133;D;${s}\a\e]7;file://${HOST}${PWD}\a"; }
+"#;
+const ZSH_CLEAN: &str = "unset HISTFILE ZDOTDIR\nPS1='$ '\n";
+const ZSH_MARKS: &str = r#"__tty_harness_precmd() { local s=$?; print -n "\e]133;D;${s}\a\e]7;file://${HOST}${PWD}\a"; }
 __tty_harness_preexec() { print -n "\e]133;C\a"; }
 typeset -ga precmd_functions preexec_functions
 precmd_functions=(__tty_harness_precmd ${precmd_functions:#__tty_harness_precmd})
@@ -146,14 +169,27 @@ preexec_functions+=(__tty_harness_preexec)
 PS1=$'%{\e]133;A\a%}'"${PS1}"$'%{\e]133;B\a%}'
 "#;
 
-/// Writes the startup files into the session directory `dir`; returns where they are.
-pub fn write_files(dir: &Path) -> Result<PathBuf, String> {
-    let zdot = dir.join("zsh");
-    std::fs::create_dir_all(&zdot).map_err(|e| format!("cannot make {}: {e}", zdot.display()))?;
-    for (path, text) in [(dir.join("bashrc"), BASHRC), (zdot.join(".zshrc"), ZSHRC)] {
-        std::fs::write(&path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    }
-    Ok(dir.to_path_buf())
+/// Write the session's startup file. No clean-mode switch is passed to descendants.
+pub fn write_file(dir: &Path, shell: Shell, clean: bool) -> Result<(), String> {
+    let (path, init, marks) = match shell {
+        Shell::Bash => (
+            dir.join("bashrc"),
+            if clean { BASH_CLEAN } else { BASH_USER },
+            BASH_MARKS,
+        ),
+        Shell::Zsh => {
+            let zdot = dir.join("zsh");
+            std::fs::create_dir_all(&zdot)
+                .map_err(|e| format!("cannot make {}: {e}", zdot.display()))?;
+            (
+                zdot.join(".zshrc"),
+                if clean { ZSH_CLEAN } else { ZSH_USER },
+                ZSH_MARKS,
+            )
+        }
+    };
+    std::fs::write(&path, [init, marks].concat())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -180,7 +216,7 @@ mod tests {
         let dir = Path::new("/s");
         let v = |a: &[&str]| -> Vec<String> { a.iter().map(|s| (*s).to_owned()).collect() };
         assert_eq!(
-            integrate(&v(&["/bin/bash", "--noprofile"]), dir),
+            integrate(&v(&["/bin/bash", "--noprofile"]), dir, false),
             Some(Integrated {
                 shell: Shell::Bash,
                 argv: v(&["/bin/bash", "--rcfile", "/s/bashrc", "--noprofile"]),
@@ -188,16 +224,16 @@ mod tests {
             })
         );
         assert_eq!(
-            integrate(&v(&["zsh"]), dir),
+            integrate(&v(&["zsh"]), dir, false),
             Some(Integrated {
                 shell: Shell::Zsh,
                 argv: v(&["zsh"]),
                 env: vec![("ZDOTDIR", "/s/zsh".to_owned())],
             })
         );
-        assert!(integrate(&v(&["bash", "--norc"]), dir).is_none());
-        assert!(integrate(&v(&["bash", "-c", "ls"]), dir).is_none());
-        assert!(integrate(&v(&["bash", "script.sh"]), dir).is_none());
-        assert!(integrate(&v(&["python3"]), dir).is_none());
+        assert!(integrate(&v(&["bash", "--norc"]), dir, false).is_none());
+        assert!(integrate(&v(&["bash", "-c", "ls"]), dir, false).is_none());
+        assert!(integrate(&v(&["bash", "script.sh"]), dir, false).is_none());
+        assert!(integrate(&v(&["python3"]), dir, false).is_none());
     }
 }

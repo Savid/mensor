@@ -150,6 +150,8 @@ pub struct Android<R> {
     /// Whether the screen had stopped changing at the last read of the elements: `None` when uiautomator read
     /// them, which reads only a screen that has stopped.
     pub settled: Option<bool>,
+    /// Why the most recent element read cannot establish absence.
+    pub incomplete: Option<&'static str>,
     /// The last act went through the fast reader (or was marked in it), so it can wait for the screen to answer.
     acted_fast: bool,
     /// Chrome's pages, read through its `DevTools` socket, when they are read.
@@ -170,6 +172,7 @@ impl<R> Android<R> {
             reader_failed: 0,
             reader_given_up: None,
             settled: None,
+            incomplete: None,
             acted_fast: false,
             pages: None,
         }
@@ -369,13 +372,17 @@ impl<R: Run> Android<R> {
     /// The elements on the screen: from the fast reader when there is one (tens of milliseconds), else from
     /// `uiautomator dump` (about 2.5 s). With `all`, those that only lay out the others too.
     pub fn tree(&mut self, all: bool) -> Result<Vec<Node>, String> {
+        self.incomplete = None;
         if self.reader_usable()
             && let Some(reader) = self.reader.as_mut()
         {
-            match reader
-                .dump(all)
-                .and_then(|dump| tree::parse(&dump.xml).map(|nodes| (nodes, dump.settled)))
-            {
+            match reader.dump(all).and_then(|dump| {
+                self.incomplete = dump
+                    .xml
+                    .contains("<truncated/>")
+                    .then_some("accessibility tree truncated");
+                tree::parse(&dump.xml).map(|nodes| (nodes, dump.settled))
+            }) {
                 Ok((nodes, settled)) => {
                     self.reader_failed = 0;
                     self.settled = Some(settled);
@@ -392,6 +399,7 @@ impl<R: Run> Android<R> {
                 }
             }
         }
+        self.incomplete = None;
         self.settled = None;
         let args: &[&str] = if all {
             &["dump", "/dev/stdout"]
@@ -411,6 +419,9 @@ impl<R: Run> Android<R> {
                 said
             }
         })?;
+        self.incomplete = text
+            .contains("<truncated/>")
+            .then_some("accessibility tree truncated");
         tree::parse(&text)
     }
 
@@ -421,8 +432,16 @@ impl<R: Run> Android<R> {
             return;
         };
         match crate::page::elements(pages, nodes, window) {
-            Ok(more) => nodes.extend(more),
-            Err(why) => eprintln!("the page in Chrome was not read: {why}"),
+            Ok((more, truncated)) => {
+                if truncated {
+                    self.incomplete = Some("Chrome page scan truncated");
+                }
+                nodes.extend(more);
+            }
+            Err(why) => {
+                self.incomplete = Some("Chrome page unavailable");
+                eprintln!("the page in Chrome was not read: {why}");
+            }
         }
     }
 
@@ -451,8 +470,10 @@ impl<R: Run> Android<R> {
                     self.acted_fast = true;
                     return Ok(());
                 }
-                // It answered: the act was tried and refused, so it is not tried again another way.
                 Err(Failed::Said(why)) => return Err(why),
+                Err(Failed::Unconfirmed(why)) => {
+                    return Err(format!("input may have been sent: {why}"));
+                }
                 Err(Failed::Lost(why)) => {
                     eprintln!("the fast reader injected nothing, cmd input does it: {why}");
                 }
@@ -552,6 +573,37 @@ fn input_text(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::fake::Script;
+
+    #[test]
+    fn a_missing_injection_acknowledgement_never_replays_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("requests");
+        let path = log.to_str().unwrap();
+        for answer in ["exit 0", "echo garbage", "echo ready"] {
+            let script =
+                format!(r#"echo ready; read -r request; echo "$request" > "$1"; {answer}"#);
+            let reader =
+                crate::reader::Helper::program("/bin/sh", &["-c", &script, "reader", path]);
+            let mut phone = Android::with_reader(Script::default(), Box::new(reader));
+            let why = phone.act(&Act::Key(Key::Enter)).unwrap_err();
+            assert!(why.contains("input may have been sent"), "{why}");
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap(),
+                "key KEYCODE_ENTER\n"
+            );
+            assert!(phone.run.ran.is_empty());
+            std::fs::remove_file(&log).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_reader_that_cannot_start_leaves_input_to_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = crate::reader::Helper::program(dir.path().join("missing"), &[]);
+        let mut phone = Android::with_reader(Script::default(), Box::new(reader));
+        phone.act(&Act::Key(Key::Enter)).unwrap();
+        assert_eq!(phone.run.ran, ["cmd input keyevent KEYCODE_ENTER"]);
+    }
 
     #[test]
     fn each_act_runs_the_tool_that_does_it() {

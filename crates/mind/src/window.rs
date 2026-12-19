@@ -257,12 +257,25 @@ fn conversation(
     };
 
     let mut messages = Vec::new();
+    let mut pending_stop = None;
     let mut prompts: VecDeque<(u64, Said<'_>)> = VecDeque::new();
     // The tool asked of the last step, each with its outcome once one is
     // read, and how much of it is shown.
     let mut asked: Vec<(&str, Option<(&Outcome, Shows)>)> = Vec::new();
     for (at, (index, item)) in (before..).zip(items).enumerate().skip(prompts_from) {
         let counted = at >= steps_from;
+        // A new prompt can abandon the final answer, including during a
+        // summary. Never carry its pending instruction into that new turn.
+        match item {
+            Item::Stalled { .. } => pending_stop = Some(index),
+            Item::Prompt { .. } | Item::Paused { .. } | Item::Returned { .. } => {
+                if let Some(stop) = pending_stop.take() {
+                    prompts.retain(|(at, _)| *at != stop);
+                }
+            }
+            Item::Step { .. } => pending_stop = None,
+            _ => {}
+        }
         if let Some(said) = notes.of(item, index, counted) {
             prompts.push_back((index, said));
             continue;
@@ -382,6 +395,7 @@ impl<'a> Notes<'a> {
                 from: Some(from),
                 ..
             } => format!("(From {from}:)\n\n{text}"),
+            Item::Stalled { text } => return Some(Said::Text(Cow::Borrowed(text))),
             Item::Paused { reason } => format!("(The turn before this was stopped: {reason}.)"),
             Item::Returned {
                 call,

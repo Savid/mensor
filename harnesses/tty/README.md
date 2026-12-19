@@ -22,7 +22,7 @@ With `--json` every reply is the contract's envelope: `view` is the screen; `fac
 
 | Command | Input | Stops with |
 |---|---|---|
-| `start` | `argv` (operand), `rows` 2–200, `cols` 10–500, `cwd`, `plain`, `timeout_ms` | done at the prompt (integrated shells) or once output is quiet; ended; bound |
+| `start` | `argv` (operand), `rows` 2–200, `cols` 10–500, `cwd`, `plain`, `clean`, `timeout_ms` | done at the prompt (integrated shells) or once output is quiet; ended; bound |
 | `look` | | done |
 | `send` | `keys` (operand, escapes `\e \r \n \t \\ \xHH`), `guard`, `quiet_ms`, `timeout_ms` | done; guard (keys after the prompt are not sent); ended; bound |
 | `run` | `line` (operand), `guard`, `timeout_ms` | done with `exit N`; guard; bound (still running); ended |
@@ -43,6 +43,17 @@ prompt start and end, command start, command end with its status) and the workin
 `--rcfile <session>/bashrc`; zsh gets `ZDOTDIR=<session>/zsh`. `run` needs them: it waits for the command's end mark,
 not for a guess at quiet. `--plain`, or arguments that choose other startup files (`--norc`, `--rcfile`, `-f`) or a
 script, leave the shell as it is; `send` and `wait` still work.
+
+Use `start --clean bash` or `start --clean zsh` (JSON `"clean": true`) to keep command
+tracking while skipping the user's startup files and persistent shell history. The
+shell retains `HOME`. This setting applies only to that start. Nested shells select
+their own startup files. Clean zsh disables global startup files after the mandatory
+system `zshenv`. System Bash configuration may still run. Commands and their output
+can still appear in terminal views and traces.
+
+Clean mode accepts `-i` and, for Bash, `--noprofile`. The harness refuses login shells,
+other arguments, other programs and `--plain` with `--clean` before starting anything.
+Login Bash would bypass the startup file that installs command tracking.
 
 ## The pseudo-terminal
 
