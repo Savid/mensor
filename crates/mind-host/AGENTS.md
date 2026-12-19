@@ -8,7 +8,8 @@ client.
 - `Store` calls never run on a runtime thread: they go through `blocking`
   (`src/task.rs`) or `spawn_blocking`.
 - `Output::Tell` is delivered on a task of its own: a mind's task never
-  awaits another mind's. `Host::open` wakes every mind with work that needs
+  awaits another mind's. `Output::Retry` is a timer the mind's task holds,
+  and the task stays awake while the mind is `Retrying`. `Host::open` wakes every mind with work that needs
   no hand. A resting mind's status comes from `Store::recent`, which
   includes the items that name its hands and kin.
 - A hand reaches a host through `Host::connect`, which returns a

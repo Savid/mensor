@@ -80,7 +80,7 @@ impl Failure {
 pub struct Status {
     /// Its name.
     pub name: String,
-    /// `idle`, `thinking`, `working`, `waiting` or `ended`.
+    /// `idle`, `thinking`, `working`, `waiting`, `retrying` or `ended`.
     pub state: String,
     /// Its hands that are connected.
     pub hands: Vec<String>,

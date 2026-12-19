@@ -37,6 +37,9 @@ enum Scripted {
     Hold,
     /// Answer with this message once the flag is set.
     After(Value, Arc<AtomicBool>),
+    /// Answer that the API is overloaded, and to come back after this many
+    /// seconds.
+    Busy(&'static str),
 }
 
 /// A message of the Messages API with `content`, that says it read `input`
@@ -131,6 +134,15 @@ async fn messages(
             }
             ([("content-type", "text/event-stream")], streamed(&answer)).into_response()
         }
+        Some(Scripted::Busy(seconds)) => (
+            StatusCode::from_u16(529).unwrap(),
+            [("retry-after", seconds)],
+            Json(json!({"type": "error", "error": {
+                "type": "overloaded_error",
+                "message": "Overloaded",
+            }})),
+        )
+            .into_response(),
         None => (
             StatusCode::BAD_REQUEST,
             Json(json!({"type": "error", "error": {
@@ -636,6 +648,43 @@ async fn an_object_killed_while_its_model_is_asked_carries_on_by_itself() {
     assert_eq!(kinds(&items), ["attached", "prompt", "step"]);
     assert_eq!(items[2]["content"], text("Hello."));
     assert_eq!(model.asked(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Node and the built worker: run `make test-cloudflare`"]
+async fn a_model_that_may_come_back_is_asked_again_on_the_alarm() {
+    let directory = tempfile::tempdir().unwrap();
+    let (model, model_url) = Model::serve().await;
+    let worker = Worker::start(directory.path(), &model_url).await;
+
+    // Busy for the request's own four retries, and then once more, after
+    // the mind's wait.
+    for _ in 0..5 {
+        model.push(Scripted::Busy("0"));
+    }
+    model.then(text("Hello."));
+    worker.prompt("a1", json!({"text": "Say hello."})).await;
+    eventually("the model is asked again", || async { model.asked() == 6 }).await;
+    eventually("the turn ends", || async { worker.idle("a1").await }).await;
+    let items = worker.history("a1").await;
+    assert_eq!(kinds(&items), ["attached", "prompt", "failed", "step"]);
+    assert_eq!(items[2]["retryMs"], 0);
+
+    // A wait longer than a request waits is the mind's, and a prompt cuts
+    // it short.
+    model.push(Scripted::Busy("600")).then(text("Back."));
+    worker.prompt("a1", json!({"text": "Again."})).await;
+    eventually("the mind waits", || async {
+        worker.get("a1", "").await.1["state"] == "retrying"
+    })
+    .await;
+    let (_, status) = worker.get("a1", "").await;
+    assert_eq!(status["retrying"]["waitMs"], 600_000);
+    worker.prompt("a1", json!({"text": "Are you back?"})).await;
+    eventually("the turn ends", || async { worker.idle("a1").await }).await;
+    assert_eq!(model.asked(), 8);
+    let items = worker.history("a1").await;
+    assert_eq!(items.last().unwrap()["content"], text("Back."));
 }
 
 #[tokio::test(flavor = "multi_thread")]

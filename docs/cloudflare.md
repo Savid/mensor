@@ -46,6 +46,7 @@ npx wrangler@4.160.1 deploy
 | `MENSOR_COMPACT_AT` | `150000` | Tokens before the mind summarises; `0` never does. |
 | `MENSOR_TRIM_KEEP`, `MENSOR_TRIM_AT` | none | The mind's trim, as a host's `--trim-keep` and `--trim-at`. |
 | `MENSOR_MAX_IMAGE_BYTES` | `25165824` (24 MiB) | The base64 image data a mind keeps in its window, as a host's `--max-image-bytes`; at least 1 MiB. |
+| `MENSOR_MAX_RETRIES` | `10` | How many times in a row the mind asks a busy or unreachable model again, as a host's `--max-retries`. |
 | `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` | the API's | Another address for the API. |
 | `MENSOR_RECOVERY_MS` | `30000` | How soon an object stopped mid-work is woken. |
 
@@ -76,6 +77,11 @@ which the worker does not wake for.
   arrives does not run; one it is running finishes.
 - **A wake has a budget:** 32 pieces of work or eight minutes, then it sets
   the alarm again. A model request gets four minutes and four retries.
+- **A model that may come back is waited for on the alarm.** When the
+  model is still busy or unreachable after its retries, the mind waits, as
+  on a host, and the object sets the alarm for the end of that wait, which
+  asks it again. A prompt sets the alarm for now, and so cuts the wait
+  short. An object stopped mid-wait wakes on that alarm too.
 - **A stop is recovered.** Work sets the alarm `MENSOR_RECOVERY_MS` ahead,
   so an object stopped by a deploy, crash or eviction wakes and goes on:
 

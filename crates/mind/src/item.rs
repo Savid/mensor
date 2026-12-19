@@ -182,6 +182,7 @@ pub enum Item {
     },
     /// The model could not be asked, and the mind waits for a prompt: one
     /// the request that failed did not see, even one stored before this.
+    /// Or, when the failure may pass, it waits `retry_ms` and asks again.
     Failed {
         /// What went wrong.
         error: String,
@@ -189,6 +190,14 @@ pub enum Item {
         /// on was not in it, as one that came while a summary was written,
         /// and the mind asks once more for it.
         seen: u64,
+        /// How many milliseconds the mind waits before it asks again, by
+        /// itself, when the failure may pass: the model was busy or could
+        /// not be reached, and [`Settings::max_retries`] allowed another.
+        /// None when it waits for a prompt.
+        ///
+        /// [`Settings::max_retries`]: crate::Settings::max_retries
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_ms: Option<u64>,
     },
     /// A repeated visual exchange ended tool use for the current turn.
     Stalled {

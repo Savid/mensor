@@ -394,7 +394,11 @@ impl<'a> Exchange<'a> {
     /// Takes what came back from the last [`Exchange::post`].
     ///
     /// A request that never arrived, or that the API was too busy for, is
-    /// worth sending again, up to [`Config::max_retries`] times. Claude
+    /// worth sending again, up to [`Config::max_retries`] times, after the
+    /// wait the API asks for or a short backoff. An API that asks to be
+    /// left more than two minutes ends the call at once. Either way the
+    /// error that ends it is [`transient`](ModelError::transient), with
+    /// the wait asked for, and the mind waits longer itself. Claude
     /// refuses reasoning the history no longer matches: the mind never
     /// edits its history, but the system prompt or the body's tools can
     /// change between requests, so those blocks are dropped once and the
@@ -466,7 +470,9 @@ impl<'a> Exchange<'a> {
                 why: failure.into(),
             };
         }
-        if !failure.is_retryable() || self.attempt >= self.config.max_retries {
+        // A longer wait than a call waits is the mind's to wait out.
+        let long = failure.wait.is_some_and(|wait| wait > LONGEST_WAIT);
+        if !failure.is_retryable() || long || self.attempt >= self.config.max_retries {
             return Next::Done(Err(failure.into()));
         }
         let wait = failure.wait.unwrap_or_else(|| backoff(self.attempt));
@@ -585,6 +591,7 @@ impl Failure {
 
 impl From<Failure> for ModelError {
     fn from(failure: Failure) -> Self {
+        let transient = failure.is_retryable();
         let mut error = match failure.status {
             Some(status) => format!("the model answered {status}: {}", failure.detail),
             None => format!("the model could not be reached: {}", failure.detail),
@@ -600,18 +607,20 @@ impl From<Failure> for ModelError {
         ModelError {
             message: error,
             refused,
+            transient,
+            retry_after: failure.wait,
         }
     }
 }
 
-/// The wait the API asks for in a `retry-after` header, at most two minutes.
+/// The longest wait a call waits before it sends its request again. An API
+/// that asks for longer ends the call, and the mind waits that out itself.
+const LONGEST_WAIT: Duration = Duration::from_mins(2);
+
+/// The wait the API asks for in a `retry-after` header, in seconds.
 fn asked_wait(header: &str) -> Option<Duration> {
     let seconds: f64 = header.trim().parse().ok()?;
-    Some(
-        Duration::try_from_secs_f64(seconds)
-            .ok()?
-            .min(Duration::from_mins(2)),
-    )
+    Duration::try_from_secs_f64(seconds).ok()
 }
 
 /// One second, doubling with each attempt up to thirty.
@@ -843,7 +852,10 @@ mod tests {
             exchange.answered(busy(Some("7"))),
             Next::Again {
                 wait: Duration::from_secs(7),
-                why: ModelError::new("the model answered 529: overloaded_error: busy"),
+                why: ModelError::transient(
+                    "the model answered 529: overloaded_error: busy",
+                    Some(Duration::from_secs(7))
+                ),
             }
         );
         let Next::Done(Ok(reply)) = exchange.answered(answer(200, &hello())) else {
@@ -875,10 +887,53 @@ mod tests {
         assert_eq!(waits, [Duration::from_secs(1), Duration::from_secs(2)]);
         assert_eq!(
             exchange.answered(lost()),
-            Next::Done(Err(ModelError::new(
-                "the model could not be reached: connection reset"
+            Next::Done(Err(ModelError::transient(
+                "the model could not be reached: connection reset",
+                None
             )))
         );
+    }
+
+    #[test]
+    fn an_api_that_asks_for_a_longer_wait_than_a_call_waits_ends_it_at_once() {
+        let config = config();
+        let request = request();
+        let limited = |seconds: &str| Answer::Response {
+            status: 429,
+            retry_after: Some(seconds.into()),
+            request_id: None,
+            body: error("rate_limit_error", "slow down").to_string(),
+        };
+        let answered = Exchange::new(&config, &request).answered(limited("120"));
+        assert!(matches!(answered, Next::Again { wait, .. } if wait == Duration::from_mins(2)));
+        assert_eq!(
+            Exchange::new(&config, &request).answered(limited("600")),
+            Next::Done(Err(ModelError::transient(
+                "the model answered 429: rate_limit_error: slow down",
+                Some(Duration::from_mins(10))
+            )))
+        );
+    }
+
+    #[test]
+    fn only_a_failure_a_later_request_may_mend_may_pass() {
+        let request = request();
+        let mut config = config();
+        config.max_retries = 0;
+        let transient = |answer: Answer| match Exchange::new(&config, &request).answered(answer) {
+            Next::Done(Err(error)) => error.transient,
+            next => panic!("not a failure: {next:?}"),
+        };
+        for status in [408, 409, 429, 500, 503, 529] {
+            assert!(transient(answer(status, &json!({}))), "{status}");
+        }
+        assert!(transient(Answer::Unreachable(CUT_OFF.into())));
+        for status in [400, 401, 403, 404, 413, 422] {
+            assert!(!transient(answer(status, &json!({}))), "{status}");
+        }
+        let spent = error("insufficient_quota", "You have no credits remaining.");
+        assert!(!transient(answer(429, &spent)));
+        assert!(!transient(answer(200, &json!({"not": "a reply"}))));
     }
 
     #[test]
