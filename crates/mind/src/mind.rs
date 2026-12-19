@@ -8,7 +8,7 @@ use mensor_protocol::{
 use serde_json::{Value, json};
 
 use crate::fork::{Fork, child_name, shares};
-use crate::tools::{CLONE, Does, HAND, MAX_CHILDREN, MindTool, Table, split, wait_time};
+use crate::tools::{CLONE, Does, HAND, MindTool, Table, children, split, wait_time};
 use crate::window::{
     after_images, image_bytes, image_trim, images_trimmed, sent, to_summarise, trimmed, window,
 };
@@ -2349,15 +2349,9 @@ impl Mind {
             }
         }
         let into = if tool == MindTool::Fork {
-            let prompts = rest["prompts"].as_array();
-            let prompts = prompts.filter(|prompts| prompts.iter().all(Value::is_string));
-            let count = prompts
-                .map(Vec::len)
-                .filter(|count| (1..=MAX_CHILDREN).contains(count));
-            let Some(count) = count else {
-                return skip(format!(
-                    "prompts are 1 to {MAX_CHILDREN} strings, one per child"
-                ));
+            let count = match children(&rest) {
+                Ok(count) => count,
+                Err(why) => return skip(why),
             };
             if let Some(left) = self.kin.forks_left
                 && index(count) > left
