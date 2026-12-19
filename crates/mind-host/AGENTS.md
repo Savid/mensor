@@ -7,11 +7,13 @@ client.
   `Output::Fork` made before the outputs after them.
 - `Store` calls never run on a runtime thread: they go through `blocking`
   (`src/task.rs`) or `spawn_blocking`.
-- `Output::Tell` is delivered on a task of its own: a mind's task never
-  awaits another mind's. `Output::Retry` is a timer the mind's task
-  holds, and the task stays awake while the mind is `Retrying`.
-  `Host::open` wakes every mind with work that needs no hand, a retrying
-  one included. A resting mind's status comes from `Store::recent`, which
+- `Output::Tell` is delivered, and `Output::End` performed, on a task of
+  its own: a mind's task never awaits another mind's. `Output::Retry` is
+  a timer the mind's task holds, and the task stays awake while the mind
+  is `Retrying`. `Host::open` wakes every mind with work that needs no
+  hand, a retrying one included, and ends every mind whose parent has
+  ended (`mensor_mind::orphans`), so a stop between a parent's end and its
+  children's leaves none running. A resting mind's status comes from `Store::recent`, which
   includes the items that name its hands and kin.
 - A hand reaches a host through `Host::connect`, which returns a
   `Connection`.

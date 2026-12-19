@@ -40,10 +40,11 @@ pub struct Hosting {
     #[arg(long, default_value = "64", value_parser = forks)]
     max_forks: Forks,
     /// A comma list of the mind's own tools a model is offered, from
-    /// `fork`, `spawn`, `clone_hand`, `release_hand`, `tell`, `wait` and
+    /// `fork`, `spawn`, `clone_hand`, `release_hand`, `tell`, `wait`, `end` and
     /// `background`, which brings `cancel` with it; `''` offers none. Each
     /// is still shown only while it applies. `POST /v1/minds/{m}/release`
-    /// lets a hand go whatever this says.
+    /// lets a hand go, and `POST /v1/minds/{m}/end` ends a mind and what it
+    /// forked, whatever this says.
     #[arg(long, default_value_t = Tools(MindTool::DEFAULT.to_vec()), value_parser = tools)]
     mind_tools: Tools,
     /// How many returns from the background may wake a mind at rest after

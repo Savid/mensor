@@ -2910,7 +2910,7 @@ async fn a_fork_child_is_made_with_its_parents_settings() {
 }
 
 #[tokio::test]
-async fn a_message_to_a_parent_that_has_ended_does_not_run() {
+async fn a_message_to_a_child_that_has_ended_does_not_run() {
     let server = Server::start(Config::default()).await;
     // The parent writes, forks and says so; its child writes and is done.
     for _ in 0..5 {
@@ -2918,11 +2918,14 @@ async fn a_message_to_a_parent_that_has_ended_does_not_run() {
     }
     server
         .model
-        .then(vec![own(
-            "tu_t",
-            "tell",
-            json!({"mind": "m", "text": "all done"}),
-        )])
+        .then_with(|request| {
+            let child = first_child(&told(request));
+            reply(vec![own(
+                "tu_t",
+                "tell",
+                json!({"mind": child, "text": "one more line"}),
+            )])
+        })
         .then(vec![text("Told.")]);
     let root = tempfile::tempdir().unwrap();
     let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
@@ -2937,16 +2940,143 @@ async fn a_message_to_a_parent_that_has_ended_does_not_run() {
     .await;
     let child = server.host.minds().await.unwrap()[1].mind.name.clone();
 
-    assert_eq!(end(&server, "m").await.0, 200);
-    server.prompt(child.as_str(), "tell your parent").await;
-    eventually("the child has told", || async {
-        said(&server.history(child.as_str())).contains(&"Told.")
+    assert_eq!(end(&server, child.as_str()).await.0, 200);
+    server.prompt("m", "tell your child").await;
+    eventually("the parent has told", || async {
+        said(&server.history("m")).contains(&"Told.")
     })
     .await;
     assert_eq!(
-        outcome(&server.history(child.as_str()), "tu_t"),
-        &Outcome::NotRun("m has ended".into())
+        outcome(&server.history("m"), "tu_t"),
+        &Outcome::NotRun(format!("{child} has ended"))
     );
+}
+
+/// The children the last fork or spawn named, in what a model is told.
+fn children(told: &str) -> Vec<String> {
+    let at = told.rfind("\"children\":[").expect("no child was made") + "\"children\":[".len();
+    let listed = told[at..].split(']').next().unwrap();
+    listed
+        .split(',')
+        .map(|child| child.trim_matches('"').to_owned())
+        .collect()
+}
+
+/// Answers a root that forks a child, spawns another, and, told to, ends
+/// the spawned one and waits for it; the forked child, which forks a
+/// grandchild; and the rest, which rest. A forked mind is told apart by how
+/// deep it is, and its prompt, and the spawned one by the note it starts
+/// with.
+fn ending(request: &ModelRequest) -> ModelReply {
+    let told = told(request);
+    reply(match told.matches("\"you\"").count() {
+        0 if told.contains(" spawned ") => vec![text("Resting.")],
+        0 if told.contains("\"ended\"}") => vec![text("Ended it.")],
+        0 if told.contains("{\"ended\"") => {
+            let spawned = &children(&told)[0];
+            vec![own("tu_w", "wait", json!({"minds": [spawned]}))]
+        }
+        0 if told.contains("end the new one") => {
+            let spawned = &children(&told)[0];
+            vec![own("tu_e", "end", json!({"mind": spawned}))]
+        }
+        0 => match told.matches("\"children\"").count() {
+            0 => vec![own("tu_f", "fork", json!({"prompts": ["fork once more"]}))],
+            1 => vec![own("tu_s", "spawn", json!({"prompts": ["rest"]}))],
+            _ => vec![text("Made them.")],
+        },
+        1 if told.contains("(From m:)\n\nfork once more") => {
+            if told.contains("\"children\"") {
+                vec![text("Forked too.")]
+            } else {
+                vec![own("tu_g", "fork", json!({"prompts": ["rest"]}))]
+            }
+        }
+        _ => vec![text("Resting.")],
+    })
+}
+
+#[tokio::test]
+async fn a_root_that_ends_ends_its_children_and_theirs_and_their_copies_go() {
+    let server = Server::start(Config::default()).await;
+    for _ in 0..10 {
+        server.model.then_with(ending);
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
+    std::fs::create_dir(&dir).unwrap();
+    let hands = server.cloning_hand("m", "a1", &dir, &clones);
+    server.settled("m").await;
+    server.prompt("m", "make children").await;
+    eventually("the root, two children and a grandchild rest", || async {
+        let minds = server.host.minds().await.unwrap();
+        minds.len() == 4
+            && minds
+                .iter()
+                .all(|status| status.state == State::Idle && status.hands == [name("a1")])
+    })
+    .await;
+    let history = server.history("m");
+    let child = |tool_use: &str| match outcome(&history, tool_use) {
+        Outcome::Output(made) => name(made["children"][0].as_str().unwrap()),
+        other => panic!("{tool_use} made no child: {other:?}"),
+    };
+    let (first, second) = (child("tu_f"), child("tu_s"));
+    let minds = server.host.minds().await.unwrap();
+    let grandchild = minds
+        .iter()
+        .find(
+            |status| matches!(&status.mind.origin, Origin::Fork { parent, .. } if *parent == first),
+        )
+        .unwrap()
+        .mind
+        .name
+        .clone();
+    let copy = |mind: &Name| only_in(&clones.join(mind.as_str()));
+    let copies = [copy(&first), copy(&second), copy(&grandchild)];
+
+    // The root ends the child it spawned, and waits for it: it has ended.
+    server.prompt("m", "end the new one").await;
+    eventually("the root has ended its spawned child", || async {
+        said(&server.history("m")).contains(&"Ended it.")
+    })
+    .await;
+    let history = server.history("m");
+    assert_eq!(
+        outcome(&history, "tu_e"),
+        &Outcome::Output(json!({"ended": second}))
+    );
+    assert_eq!(
+        outcome(&history, "tu_w"),
+        &Outcome::Output(json!({second.as_str(): "ended"}))
+    );
+    eventually("the spawned child's copy is deleted", || async {
+        !copies[1].exists()
+    })
+    .await;
+    let live: Vec<Name> = (server.host.minds().await.unwrap().into_iter())
+        .map(|status| status.mind.name)
+        .collect();
+    let mut kept = vec![name("m"), first.clone(), grandchild.clone()];
+    kept.sort();
+    assert_eq!(live, kept);
+
+    // Ended from outside, the root ends its forked child, and that child
+    // its own: every hand is let go, and each clone's copy deleted.
+    assert_eq!(end(&server, "m").await.0, 200);
+    eventually("every mind has ended", || async {
+        server.host.minds().await.unwrap().is_empty()
+    })
+    .await;
+    for mind in [&first, &grandchild] {
+        assert_eq!(server.history(mind.as_str()).last(), Some(&Item::Ended));
+    }
+    timeout(Duration::from_secs(10), hands.ended())
+        .await
+        .expect("the hands did not end")
+        .unwrap();
+    assert!(copies.iter().all(|copy| !copy.exists()), "{copies:?}");
+    assert!(dir.exists(), "the root's directory is never removed");
 }
 
 /// A one-pixel PNG, as a hand would send it.

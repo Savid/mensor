@@ -8,7 +8,8 @@
 //!
 //! The mind has tools of its own: `fork`, `spawn`, `clone_hand` and
 //! `release_hand`, shown while a hand can clone itself, `tell` and `wait`,
-//! shown while a hand can clone itself or the mind has kin, and
+//! shown while a hand can clone itself or the mind has kin, `end`, shown
+//! while a hand can clone itself or the mind has children, and
 //! `background` and `cancel`, shown together while a hand has a tool.
 //! Forking needs the first, so a fork leaves its tools as they were, and
 //! its children start with the same, as a spawn's do. A host may offer only
@@ -55,6 +56,8 @@ pub enum MindTool {
     Tell,
     /// `wait`: waits for children to end their turns.
     Wait,
+    /// `end`: ends one of the mind's children, and every mind it forked.
+    End,
     /// `background`: runs a hand tool without waiting for it, and wakes
     /// the mind when it ends.
     Background,
@@ -65,32 +68,34 @@ pub enum MindTool {
 /// A name that is not one of the mind's own tools.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "{0} is not one of a mind's own tools: fork, spawn, clone_hand, release_hand, tell, wait or background"
+    "{0} is not one of a mind's own tools: fork, spawn, clone_hand, release_hand, tell, wait, end or background"
 )]
 pub struct NoMindTool(pub String);
 
 impl MindTool {
     /// Every one, in the order they are shown.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Fork,
         Self::Spawn,
         Self::CloneHand,
         Self::ReleaseHand,
         Self::Tell,
         Self::Wait,
+        Self::End,
         Self::Background,
         Self::Cancel,
     ];
 
     /// Those a host offers unless told otherwise: all but `background` and
-    /// `cancel`.
-    pub const DEFAULT: [Self; 6] = [
+    /// `cancel`. A mind that can fork or spawn can end what it made.
+    pub const DEFAULT: [Self; 7] = [
         Self::Fork,
         Self::Spawn,
         Self::CloneHand,
         Self::ReleaseHand,
         Self::Tell,
         Self::Wait,
+        Self::End,
     ];
 
     /// The tool whose offer offers this one: `background`'s for `cancel`.
@@ -115,6 +120,7 @@ impl MindTool {
             Self::ReleaseHand => "release_hand",
             Self::Tell => "tell",
             Self::Wait => "wait",
+            Self::End => "end",
             Self::Background => "background",
             Self::Cancel => "cancel",
         }
@@ -164,6 +170,11 @@ impl MindTool {
                  as hands_away with the names of its own hands that are not connected: those \
                  are the child's copies, not your hands, and only whoever runs them can bring \
                  them back. Wait again to wait longer."
+            }
+            Self::End => {
+                "End one of your children, once its work is done or no longer needed, and \
+                 every mind it forked or spawned: each stops at once, and lets its hands go, \
+                 their copies deleted. It cannot be undone."
             }
             Self::Background => {
                 "Run one of your hand tools in the background, and go on without its result: \
@@ -223,6 +234,13 @@ impl MindTool {
                     "seconds": {"type": "integer", "minimum": 1, "maximum": MAX_WAIT_SECONDS,
                         "description": format!("The most seconds to wait: {WAIT_SECONDS} when you leave it out.")},
                 },
+            }),
+            Self::End => json!({
+                "type": "object",
+                "properties": {
+                    "mind": {"type": "string", "description": "The child's name."},
+                },
+                "required": ["mind"],
             }),
             Self::Background => json!({
                 "type": "object",
@@ -309,12 +327,15 @@ impl Table {
     /// first of them declares it.
     ///
     /// `tell` and `wait` are shown while a hand can be cloned or the mind
-    /// has `kin`, the others while a hand can be cloned: so a fork leaves
-    /// the mind's tools as they were, and its children start with the same,
-    /// and a prompt's cache, and the reasoning bound to it, hold across it.
+    /// has a `parent` or `children`, `end` while a hand can be cloned or it
+    /// has `children`, and the others while a hand can be cloned: so a fork
+    /// leaves the mind's tools as they were, and its children start with
+    /// the same, and a prompt's cache, and the reasoning bound to it, hold
+    /// across it.
     pub(crate) fn new<'a>(
         hands: impl IntoIterator<Item = (&'a Name, &'a [CapabilityDecl])>,
-        kin: bool,
+        parent: bool,
+        children: bool,
         offered: &[MindTool],
     ) -> Self {
         let mut operations: Vec<(&str, &OperationDecl, Vec<Name>)> = Vec::new();
@@ -370,16 +391,19 @@ impl Table {
                 MindTool::Fork | MindTool::Spawn | MindTool::CloneHand | MindTool::ReleaseHand => {
                     !cloners.is_empty()
                 }
-                MindTool::Tell | MindTool::Wait => kin || !cloners.is_empty(),
+                MindTool::Tell | MindTool::Wait => parent || children || !cloners.is_empty(),
+                MindTool::End => children || !cloners.is_empty(),
                 MindTool::Background | MindTool::Cancel => !operations.is_empty(),
             };
             if !shown || !offered.contains(&tool.offered_as()) {
                 continue;
             }
             let holders = match tool {
-                MindTool::Tell | MindTool::Wait | MindTool::Background | MindTool::Cancel => {
-                    Vec::new()
-                }
+                MindTool::Tell
+                | MindTool::Wait
+                | MindTool::End
+                | MindTool::Background
+                | MindTool::Cancel => Vec::new(),
                 MindTool::Fork | MindTool::Spawn | MindTool::CloneHand | MindTool::ReleaseHand => {
                     cloners.clone()
                 }
@@ -396,7 +420,7 @@ impl Table {
 
     /// What the tool named `name` does, and the hands that can do it: for
     /// the mind's own tools, the hands that can be cloned, and none for
-    /// `tell` and `wait`.
+    /// `tell`, `wait` and `end`.
     ///
     /// A hand tool is also found by the name it had before hands came or
     /// went: its operation alone, when one operation has it, or
@@ -553,7 +577,7 @@ mod tests {
             capability("commands", &["bash"]),
             capability("files", &["read"]),
         ];
-        let table = Table::new([(&name("a1"), a1.as_slice())], false, &[]);
+        let table = Table::new([(&name("a1"), a1.as_slice())], false, false, &[]);
         assert_eq!(names(&table), ["bash", "read"]);
         let read = &table.tools()[1];
         assert!(read.input["properties"]["x"].is_object());
@@ -575,7 +599,7 @@ mod tests {
             capability("files", &["read", "write"]),
             capability("notes", &["read"]),
         ];
-        let table = Table::new([(&name("a1"), a1.as_slice())], false, &[]);
+        let table = Table::new([(&name("a1"), a1.as_slice())], false, false, &[]);
         assert_eq!(names(&table), ["files_read", "write", "notes_read"]);
     }
 
@@ -589,6 +613,7 @@ mod tests {
         let table = Table::new(
             [(&name("a1"), a1.as_slice()), (&name("b2"), b2.as_slice())],
             false,
+            false,
             &[],
         );
         assert_eq!(names(&table), ["bash", "fetch"]);
@@ -597,16 +622,20 @@ mod tests {
     }
 
     #[test]
-    fn the_minds_own_tools_come_with_a_hand_that_can_clone_and_tell_and_wait_with_kin_too() {
+    fn each_of_the_minds_own_tools_is_shown_while_it_applies() {
         let plain = vec![capability("commands", &["bash"])];
         let hands = [(&name("a1"), plain.as_slice())];
         assert_eq!(
-            names(&Table::new(hands, false, &MindTool::ALL)),
+            names(&Table::new(hands, false, false, &MindTool::ALL)),
             ["bash", "background", "cancel"]
         );
         assert_eq!(
-            names(&Table::new(hands, true, &MindTool::ALL)),
+            names(&Table::new(hands, true, false, &MindTool::ALL)),
             ["bash", "tell", "wait", "background", "cancel"]
+        );
+        assert_eq!(
+            names(&Table::new(hands, false, true, &MindTool::ALL)),
+            ["bash", "tell", "wait", "end", "background", "cancel"]
         );
 
         let cloning = vec![
@@ -621,6 +650,7 @@ mod tests {
                 (&name("c3"), fork.as_slice()),
             ],
             false,
+            false,
             &MindTool::ALL,
         );
         assert_eq!(
@@ -634,6 +664,7 @@ mod tests {
                 "release_hand",
                 "tell",
                 "wait",
+                "end",
                 "background",
                 "cancel"
             ]
@@ -650,19 +681,19 @@ mod tests {
     fn a_host_offers_only_the_minds_own_tools_it_chooses() {
         let cloning = vec![capability(CLONE, &["clone"])];
         let hands = [(&name("a1"), cloning.as_slice())];
-        let table = Table::new(hands, false, &[MindTool::Fork, MindTool::Wait]);
+        let table = Table::new(hands, false, false, &[MindTool::Fork, MindTool::Wait]);
         assert_eq!(names(&table), ["fork", "wait"]);
         assert!(table.find("clone_hand").is_none());
         assert!(table.find("release_hand").is_none());
         assert_eq!(table.find("fork").unwrap().1, [name("a1")]);
-        assert!(Table::new(hands, false, &[]).tools().is_empty());
+        assert!(Table::new(hands, false, false, &[]).tools().is_empty());
     }
 
     #[test]
     fn cancel_comes_with_background_and_is_never_offered_alone() {
         let plain = vec![capability("commands", &["bash"])];
         let hands = [(&name("a1"), plain.as_slice())];
-        let offered = |tools: &[MindTool]| names(&Table::new(hands, false, tools));
+        let offered = |tools: &[MindTool]| names(&Table::new(hands, false, false, tools));
         assert_eq!(
             offered(&[MindTool::Background]),
             ["bash", "background", "cancel"]

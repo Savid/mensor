@@ -8,7 +8,7 @@ use std::time::Duration;
 use mensor_api::{Made, MindStatus, PAGE, Prompted, Token};
 use mensor_mind::{
     Conflict, Item, MadeFrom, Mind, MindRecord, MindSettings, NoHand, Origin, Report, Settings,
-    State, Store, StoreError, Switch, Unbranched, in_force,
+    State, Store, StoreError, Switch, Unbranched, in_force, orphans,
 };
 use mensor_protocol::{FromHand, Hello, InvalidName, Name, Refusal};
 use tokio::net::TcpListener;
@@ -242,8 +242,10 @@ impl std::fmt::Debug for Connection {
 impl Host {
     /// Opens a host over a store. A mind with something to do that waits
     /// for no hand is woken soon after: one saying a message, waiting for
-    /// its children, or with its model to ask and every hand let go. Every
-    /// other mind rests until a hand dials in or something is asked of it.
+    /// its children, or with its model to ask and every hand let go. One
+    /// whose parent has ended is ended, as its parent's end would have
+    /// ended it had the host not stopped first. Every other mind rests
+    /// until a hand dials in or something is asked of it.
     pub async fn open(
         store: Arc<dyn Store>,
         model: Arc<dyn Model>,
@@ -295,16 +297,24 @@ impl Host {
     }
 
     /// Wakes, in the background, every mind that has something to do and
-    /// waits for no hand. A mind whose history cannot be read is left to
-    /// rest, and fails when something wakes it.
+    /// waits for no hand, and ends every mind whose parent has ended
+    /// ([`orphans`]). A mind whose history cannot be read is left to rest,
+    /// and fails when something wakes it.
     fn resume(&self) {
         let host = self.clone();
         tokio::spawn(async move {
+            let minds: Vec<MindRecord> = {
+                let minds = host.inner.minds.lock().await;
+                minds.values().map(|slot| slot.record.clone()).collect()
+            };
             let store = Arc::clone(&host.inner.store);
-            let working = blocking(move || {
-                // A mind that has ended has nothing to do.
+            let (working, orphans) = blocking(move || {
+                // A mind that has ended has nothing to do, and nor has one
+                // about to.
                 let live = store.live()?;
-                let working = live.into_iter().filter(|name| match store.recent(name) {
+                let orphans = orphans(&minds, &live);
+                let live = live.into_iter().filter(|name| !orphans.contains(name));
+                let working = live.filter(|name| match store.recent(name) {
                     Ok(latest) => {
                         let status = Mind::status(name.clone(), latest);
                         matches!(
@@ -317,18 +327,26 @@ impl Host {
                         false
                     }
                 });
-                Ok(working.collect::<Vec<_>>())
+                Ok((working.collect::<Vec<_>>(), orphans))
             })
             .await
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, "the minds that have not ended could not be read");
-                Vec::new()
+                (Vec::new(), Vec::new())
             });
-            let mut minds = host.inner.minds.lock().await;
-            for name in working {
-                if let Some(slot) = minds.get_mut(&name) {
-                    tracing::info!(mind = %name, "a mind with work to do is woken");
-                    host.wake(slot);
+            {
+                let mut minds = host.inner.minds.lock().await;
+                for name in working {
+                    if let Some(slot) = minds.get_mut(&name) {
+                        tracing::info!(mind = %name, "a mind with work to do is woken");
+                        host.wake(slot);
+                    }
+                }
+            }
+            for name in orphans {
+                tracing::info!(mind = %name, "a mind whose parent has ended is ended");
+                if let Err(error) = host.end_once(&name).await {
+                    tracing::warn!(mind = %name, %error, "a mind whose parent has ended could not be ended");
                 }
             }
         });
@@ -912,10 +930,21 @@ impl Host {
     }
 
     /// Ends a mind: its turn stops, every hand is let go, and from then on
-    /// it asks its model nothing and takes no prompt. Its history stays,
-    /// and so do the minds that share it. Ending one that has ended does
-    /// nothing.
+    /// it asks its model nothing and takes no prompt. Once its end is
+    /// stored, every child it forked is ended, and theirs, each on a task
+    /// of its own; a mind made from its history is no kin, and carries on.
+    /// Its history stays. Ending one that has ended does nothing.
     pub async fn end(&self, name: &Name) -> Result<MindStatus, HostError> {
+        match self.end_once(name).await {
+            Ok(()) | Err(HostError::Conflict(Conflict::Ended(_))) => {}
+            Err(error) => return Err(error),
+        }
+        self.mind(name).await
+    }
+
+    /// Ends a mind, as [`Host::end`] does: [`Conflict::Ended`] if it had
+    /// ended already.
+    pub(crate) async fn end_once(&self, name: &Name) -> Result<(), HostError> {
         let commands = self.reach(name).await?;
         let (reply, answer) = oneshot::channel();
         let stopped = || HostError::Stopped(name.clone());
@@ -923,8 +952,7 @@ impl Host {
             .send(Command::End { reply })
             .map_err(|_| stopped())?;
         drop(commands);
-        answer.await.map_err(|_| stopped())?;
-        self.mind(name).await
+        Ok(answer.await.map_err(|_| stopped())??)
     }
 
     /// Connects a hand that has said `hello`, over whatever carries it.
@@ -1261,6 +1289,82 @@ mod tests {
         );
         // The prompts, and one step that saw both.
         assert_eq!(status.length, 5);
+    }
+
+    /// A store as a host leaves it that stopped once `m`'s end was stored,
+    /// before its child ended: `m`, its child and grandchild, a mind made
+    /// from `m`'s history, and `k` and its child, none ended but `m`.
+    fn stopped_mid_end() -> Arc<mensor_mind::MemoryStore> {
+        let store = Arc::new(mensor_mind::MemoryStore::new());
+        let fork = |mind: &str, parent: &str| MindRecord {
+            origin: Origin::Fork {
+                parent: name(parent),
+                inherited: 0,
+            },
+            ..MindRecord::root(name(mind))
+        };
+        let parted = |parent: &str| Item::Parted {
+            parent: name(parent),
+            left: None,
+            last_call: None,
+            child: None,
+        };
+        let forked = |child: &str| Item::Forked {
+            children: vec![name(child)],
+            left: None,
+        };
+        let from = MindRecord {
+            origin: Origin::From {
+                from: MadeFrom {
+                    mind: name("m"),
+                    at: 1,
+                    hand: name("a1"),
+                },
+            },
+            ..MindRecord::root(name("r"))
+        };
+        let made = [
+            (MindRecord::root(name("m")), vec![forked("m.aaaaaaaa")]),
+            (
+                fork("m.aaaaaaaa", "m"),
+                vec![parted("m"), forked("m.bbbbbbbb")],
+            ),
+            (fork("m.bbbbbbbb", "m.aaaaaaaa"), vec![parted("m.aaaaaaaa")]),
+            (from, Vec::new()),
+            (MindRecord::root(name("k")), vec![forked("k.aaaaaaaa")]),
+            (fork("k.aaaaaaaa", "k"), vec![parted("k")]),
+        ];
+        for (record, items) in made {
+            store.create(&record, &items).unwrap();
+        }
+        store.append(&name("m"), &[Item::Ended]).unwrap();
+        store
+    }
+
+    #[tokio::test]
+    async fn a_host_that_opens_ends_what_a_mind_that_ended_forked_and_nothing_else() {
+        let store = stopped_mid_end();
+        let host = Host::open(store.clone(), Arc::new(Claude), Config::default())
+            .await
+            .unwrap();
+        let live = || async {
+            let minds = host.minds().await.unwrap();
+            minds
+                .into_iter()
+                .map(|status| status.mind.name)
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..400 {
+            if live().await.len() == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(live().await, [name("k"), name("k.aaaaaaaa"), name("r")]);
+        for ended in ["m.aaaaaaaa", "m.bbbbbbbb"] {
+            let history = store.read(&name(ended), 0, usize::MAX).unwrap();
+            assert_eq!(history.last(), Some(&Item::Ended), "{ended}");
+        }
     }
 
     #[tokio::test]
