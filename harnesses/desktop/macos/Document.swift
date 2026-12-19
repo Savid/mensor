@@ -1,0 +1,186 @@
+import AppKit
+import ApplicationServices
+
+// Geometry is in global screen points. The web area itself can be much taller
+// than the window, so intersect it with every enclosing scroll viewport.
+struct WebLink {
+    let node: AXUIElement
+    let label: String
+    let destination: URL
+    let rect: CGRect
+
+    func matches(_ other: WebLink) -> Bool {
+        CFEqual(node, other.node) && label == other.label &&
+            destination == other.destination && rect == other.rect
+    }
+
+    // A transparent overlay, menu or sticky header can cover a visible link.
+    // The hit may be on the link's text or image, so check its parents too.
+    func hit() -> Bool {
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.15)
+        var item: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(system, Float(rect.midX), Float(rect.midY), &item) == .success
+            else { return false }
+        for _ in 0..<12 {
+            guard let current = item else { return false }
+            if CFEqual(node, current) { return true }
+            item = element(current, kAXParentAttribute)
+        }
+        return false
+    }
+}
+
+struct Document {
+    let root: AXUIElement
+    let url: URL
+    let window: Window
+    var links = [WebLink]()
+    var lines = [String]()
+    var headings = [String]()
+    var truncated = false
+    var busy: Bool { attribute(root, "AXElementBusy") as? Bool == true }
+
+    func contains(_ text: String, readText: Bool) -> Bool {
+        links.contains { $0.label.contains(text) } || (readText && lines.contains { $0.contains(text) })
+    }
+
+    static func webURL(_ url: URL?) -> URL? {
+        guard let url, let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              url.host != nil, url.user == nil, url.password == nil else { return nil }
+        return url
+    }
+
+    static func displayURL(_ url: URL) -> String {
+        var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        parts?.query = nil
+        parts?.fragment = nil
+        return String((parts?.string ?? "").prefix(2048))
+    }
+
+    static func text(_ value: String?, limit: Int = 512) -> String {
+        guard let value else { return "" }
+        return value.prefix(limit).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
+
+    mutating func collect(_ node: AXUIElement, role: String, viewport: CGRect, readText: Bool) {
+        if !readText && role != "AXLink" { return }
+        guard ["AXLink", "AXStaticText", "AXHeading"].contains(role),
+              let bounds = frameOf(node) else { return }
+        let rect = bounds.intersection(viewport)
+        guard rect.width >= 2, rect.height >= 2 else { return }
+        if role == "AXLink" {
+            guard links.count < 64, let url = Self.webURL(attribute(node, "AXURL") as? URL),
+                  let control = Control(node), control.press, !control.label.isEmpty else { return }
+            links.append(WebLink(node: node, label: control.label, destination: url, rect: rect))
+        } else {
+            // AXValue is read only for static, non-editable text. Never read an input's value.
+            let value = role == "AXStaticText" ? kAXValueAttribute : kAXTitleAttribute
+            let label = Self.text(attribute(node, value) as? String)
+            if label.isEmpty { return }
+            if role == "AXHeading", headings.count < 32 { headings.append(label) }
+            if lines.count < 128, lines.last != label { lines.append(label) }
+        }
+    }
+}
+
+extension Desktop {
+    func scanDocument(_ front: Window, until deadline: ContinuousClock.Instant) throws -> Document {
+        guard AXIsProcessTrusted() else { throw Refusal("Accessibility permission required on the Mac") }
+        let app = AXUIElementCreateApplication(front.pid)
+        AXUIElementSetMessagingTimeout(app, 0.2)
+        guard let window = element(app, kAXFocusedWindowAttribute), frameOf(window) == front.rect else {
+            throw Refusal("No matching accessible window")
+        }
+        let visible = front.rect.intersection(CGDisplayBounds(CGMainDisplayID()))
+        var pending: [(AXUIElement, CGRect, Bool)] = [(window, visible, false)]
+        var doc: Document?
+        var incomplete = false
+        var remaining = 2048
+        while !pending.isEmpty && remaining > 0 && ContinuousClock.now < deadline {
+            let (node, clip, inside) = pending.removeLast()
+            remaining -= 1
+            guard let role = attribute(node, kAXRoleAttribute) as? String else {
+                incomplete = true
+                continue
+            }
+            let subrole = attribute(node, kAXSubroleAttribute) as? String
+            if role == kAXSheetRole || role == "AXDialog" || subrole == "AXDialog" ||
+                subrole == "AXSystemDialog" || subrole == "AXApplicationAlertDialog" ||
+                attribute(node, kAXModalAttribute) as? Bool == true {
+                throw Refusal("Dialog present. Inspect the focused window.")
+            }
+            if subrole == kAXSecureTextFieldSubrole ||
+                ["AXTextField","AXTextArea","AXComboBox","AXSearchField"].contains(role) { continue }
+            var viewport = clip
+            if role == "AXScrollArea" || role == "AXWebArea" {
+                guard let bounds = frameOf(node) else { incomplete = true; continue }
+                viewport = clip.intersection(bounds)
+                if viewport.isEmpty { continue }
+            }
+            if role == "AXWebArea" {
+                if inside { continue } // Never mix a nested document's controls into its parent.
+                guard doc == nil, let url = Document.webURL(attribute(node, "AXURL") as? URL) else {
+                    throw Refusal("Expected one visible HTTP(S) document")
+                }
+                doc = Document(root: node, url: url, window: front)
+            } else if inside {
+                doc?.collect(node, role: role, viewport: viewport, readText: images)
+            }
+            if role == "AXStaticText" { continue }
+            var count: CFIndex = 0
+            let result = AXUIElementGetAttributeValueCount(node, kAXChildrenAttribute as CFString, &count)
+            if result == .attributeUnsupported || result == .noValue { continue }
+            guard result == .success else { incomplete = true; continue }
+            if count == 0 { continue }
+            let limit = min(count, max(0, remaining - pending.count))
+            if limit < count { incomplete = true }
+            var children: CFArray?
+            guard limit > 0, AXUIElementCopyAttributeValues(node, kAXChildrenAttribute as CFString,
+                   0, limit, &children) == .success, let items = children as? [AXUIElement],
+                   items.count == limit else { incomplete = true; continue }
+            for child in items.reversed() { pending.append((child, viewport, inside || role == "AXWebArea")) }
+        }
+        guard var page = doc else { throw Refusal("No accessible web document in the focused window") }
+        guard try current() == front,
+              let focused = element(app, kAXFocusedWindowAttribute), CFEqual(focused, window),
+              attribute(page.root, "AXURL") as? URL == page.url else { throw Refusal("Document changed during observation") }
+        page.truncated = incomplete || !pending.isEmpty || .now > deadline
+        return page
+    }
+
+    func browserState(until deadline: ContinuousClock.Instant = .now + .milliseconds(850)) throws -> Object {
+        resetTargets()
+        let page = try scanDocument(current(), until: deadline)
+        let busy = page.busy
+        let prefix = "l\(UInt32.random(in: 100000...999999))"
+        let elements: [Object] = page.links.enumerated().map { i, link in
+            let id = "\(prefix)-\(i)"
+            let allowed = !readOnly && !busy && !page.truncated
+            if allowed { links[id] = link }
+            return ["id": id, "role": "AXLink", "name": link.label, "activate": allowed]
+        }
+        observedDocument = page
+        lastFront = page.window
+        return ["app": page.window.app, "focused": page.window.id, "window": page.window.id,
+                "title": page.window.title, "url": Document.displayURL(page.url), "busy": busy,
+                "document_text": images ? String(page.lines.joined(separator: "\n").prefix(4096)) : "",
+                "headings": images ? page.headings : [], "elements": elements, "truncated": page.truncated]
+    }
+
+    func pressLink(_ id: String) throws {
+        guard let old = observedDocument, let link = links[id] else { throw Refusal("Stale link") }
+        reset()
+        guard try current() == old.window else { throw Refusal("Window changed") }
+        let page = try scanDocument(old.window, until: .now + .milliseconds(850))
+        guard !page.truncated, !page.busy, page.url == old.url, CFEqual(old.root, page.root),
+              let target = page.links.first(where: { $0.matches(link) }), target.hit(),
+              attribute(target.node, "AXURL") as? URL == link.destination,
+              attribute(page.root, "AXURL") as? URL == old.url, try current() == old.window else {
+            throw Refusal("Link, document or visible target changed. No input sent.")
+        }
+        guard AXUIElementPerformAction(target.node, kAXPressAction as CFString) == .success else {
+            throw CocoaError(.featureUnsupported)
+        }
+    }
+}

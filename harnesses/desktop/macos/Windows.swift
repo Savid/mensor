@@ -1,6 +1,6 @@
 import AppKit
 
-private func frameOf(_ window: AXUIElement) -> CGRect? {
+func frameOf(_ window: AXUIElement) -> CGRect? {
     guard let pos = attribute(window, kAXPositionAttribute),
           let size = attribute(window, kAXSizeAttribute),
           CFGetTypeID(pos) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
@@ -52,13 +52,14 @@ extension Desktop {
             guard AXUIElementPerformAction(button, kAXPressAction as CFString) == .success else { break }
             let end = min(deadline, ContinuousClock.now + .milliseconds(800))
             repeat {
-                try await Task.sleep(for: .milliseconds(60))
                 if let current = try? windows(), !current.contains(where: { $0.id == id }) {
                     closed.append(id)
                     pending = []
                     break
                 }
-            } while ContinuousClock.now < end
+                guard ContinuousClock.now < end else { break }
+                await events.next(since: events.revision, until: min(end, .now + .milliseconds(200)))
+            } while true
             if !pending.isEmpty { break }
         }
         let skipped = Array(ids.dropFirst(closed.count + pending.count))

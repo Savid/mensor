@@ -36,7 +36,7 @@ struct Control {
         self.role = role
         let title = attribute(node, kAXTitleAttribute) as? String
         let description = attribute(node, kAXDescriptionAttribute) as? String
-        label = String((title ?? description ?? "").prefix(200))
+        label = Document.text(title?.isEmpty == false ? title : description, limit: 240)
         enabled = attribute(node, kAXEnabledAttribute) as? Bool ?? true
         var actions: CFArray?
         AXUIElementCopyActionNames(node, &actions)
@@ -54,7 +54,7 @@ struct Control {
 }
 
 extension Desktop {
-    func scan(_ front: Window) throws -> ([Control], Bool) {
+    func scan(_ front: Window, until deadline: ContinuousClock.Instant = .now + .milliseconds(1200)) throws -> ([Control], Bool) {
         guard AXIsProcessTrusted() else { throw Refusal("Accessibility permission required on the Mac") }
         let app = AXUIElementCreateApplication(front.pid)
         AXUIElementSetMessagingTimeout(app, 0.25)
@@ -66,13 +66,15 @@ extension Desktop {
         guard sheets.count <= 1 else { throw Refusal("Multiple sheets. Inspect a screenshot.") }
         var pending = [sheets.first ?? window]
         var controls: [Control] = []
-        let end = ContinuousClock.now + .milliseconds(1200)
+        let end = min(deadline, ContinuousClock.now + .milliseconds(1200))
         var remaining = 320
         var clipped = false
         while !pending.isEmpty, remaining > 0, controls.count < 100, ContinuousClock.now < end {
             let node = pending.removeLast()
             remaining -= 1
             guard let control = Control(node) else { continue }
+            // Web content needs document identity, viewport clipping and hit testing.
+            if control.role == "AXWebArea" { continue }
             if control.press || control.editable || !control.label.isEmpty { controls.append(control) }
             if control.editable { continue }
             var count: CFIndex = 0
@@ -91,11 +93,11 @@ extension Desktop {
         return (controls, clipped || !pending.isEmpty)
     }
 
-    func look() throws -> Object {
-        controls.removeAll()
-        observed = nil
+    func look(until deadline: ContinuousClock.Instant = .now + .milliseconds(1200)) throws -> Object {
+        resetTargets()
         let front = try current()
-        let (nodes, truncated) = try scan(front)
+        let (nodes, truncated) = try scan(front, until: deadline)
+        lastFront = front
         observed = front
         let prefix = UUID().uuidString.prefix(10)
         let elements = nodes.enumerated().map { index, control in

@@ -59,10 +59,28 @@ A new session can explicitly allow a small set of installed bundle IDs.
   `close` accepts only closeable IDs from the latest window list. It rechecks
   the exact window and presses its native close control. A pending close
   stops the batch. The helper never responds to a save dialog on its own.
-  `wait` observes the foreground window or a literal title or accessible label.
+  `wait` checks for a literal match in the title, accessible controls or
+  visible document. Without text it reports activity, including an unrelated
+  screen update. An activity signal alone never verifies an action.
 - `launch` and `navigate` use installed bundle IDs from `apps` and the
-  configured launch policy. Navigation submits a URL once. Verify the
-  result separately. The launch list does not restrict visible windows.
+  configured launch policy. Navigation submits a URL once. With
+  `auto_observe`, `url_matched` means the focused document reported the
+  exact requested URL and was no longer busy. An error page can also
+  match. Redirects may remain `submitted`. The launch list does not
+  restrict visible windows.
+- `browser_state` reads one focused HTTP(S) web area using Accessibility.
+  It returns visible headings, static text and up to 64 links. It omits
+  URL queries and fragments from the reply. `no_images` suppresses page
+  text and headings. A busy or incomplete scan offers no link actions.
+  `activate` rechecks the window, document, URL, label, destination,
+  geometry and accessibility hit at the visible link before pressing it.
+  `look` exposes the surrounding native controls separately.
+- In `auto_observe` sessions the helper listens for foreground and AX
+  notifications between operations. With image permission it also compares
+  fingerprints of reduced screen frames without audio or cursor capture.
+  It retains a change counter and the last fingerprint. It sends no
+  unsolicited model requests. Release or idle expiry ends observation.
+  An explicit wait can recheck state when applications omit notifications.
 - `look`, `activate` and `type` need Accessibility. The helper skips secure
   fields, avoids editable values, and rechecks control identity and the
   focused window before acting. Boundaries on tree size and time can
@@ -83,6 +101,6 @@ A new session can explicitly allow a small set of installed bundle IDs.
   size), with a zero length heartbeat on static content. Closing stdin ends
   the preview. The stream never accepts commands or creates input frames.
 - The initial backend does not implement drag, the separate
-  shortcut operation, browser document extraction, terminal text, media
+  shortcut operation, browser tab management, terminal text, media
   controls, AT-SPI app restrictions or Linux motion tolerances. Use `key`
   with a current frame for chords. Unsupported requests are refused.

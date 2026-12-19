@@ -109,6 +109,7 @@ extension Desktop {
         guard let data = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.86]),
               data.count <= 3 * 1024 * 1024 else { throw Refusal("Frame too large. Request a smaller size.") }
         frame = next
+        lastFront = next.front
         var facts = extra
         facts["frame"] = next.token
         facts["width"] = next.image.width
@@ -150,6 +151,7 @@ extension Desktop {
             return AXUIElementGetPid(now, &pid) == .success && pid == front.pid
         }
         if ["key", "insert", "page"].contains(cmd), !focused() { return try await changed() }
+        beforeInput = events.revision
         switch cmd {
         case "key", "page":
             let name = cmd == "page" ? ((args["direction"] as? String) == "up" ? "page_up" : "page_down")
@@ -173,10 +175,11 @@ extension Desktop {
             guard focused() else { throw CocoaError(.userCancelled) }
             try Keyboard.tap(0, text: chunk)
             if args["submit"] as? Bool == true {
-                try await Task.sleep(for: .milliseconds(60))
+                await events.settle(since: beforeInput, milliseconds: 90)
                 guard focused() else {
                     return reply(["sent": "insert", "submitted": false], "bound", "Focus changed. Return withheld.")
                 }
+                beforeInput = events.revision
                 try Keyboard.tap(36)
             }
         default:

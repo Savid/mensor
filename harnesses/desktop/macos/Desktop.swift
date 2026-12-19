@@ -29,9 +29,15 @@ struct Window: Equatable {
 @MainActor
 final class Desktop {
     let policy: Object
+    let events = Observation()
+    var baseline: UInt64 = 0
+    var beforeInput: UInt64 = 0
+    private var expiry: Task<Void, Never>?
     var frame: Frame?
     var controls: [String: Control] = [:]
     var observed: Window?
+    var observedDocument: Document?
+    var links: [String: WebLink] = [:]
     var listed: [Window] = []
     var closeable = Set<String>()
     var lastFront: Window?
@@ -41,10 +47,16 @@ final class Desktop {
 
     init(_ policy: Object) { self.policy = policy }
 
-    func reset() {
-        frame = nil
+    func resetTargets() {
         controls.removeAll()
         observed = nil
+        observedDocument = nil
+        links.removeAll()
+    }
+
+    func reset() {
+        frame = nil
+        resetTargets()
         listed.removeAll()
         closeable.removeAll()
         lastFront = nil
@@ -79,6 +91,7 @@ final class Desktop {
     }
 
     func state() throws -> Object {
+        resetTargets()
         let rows = try windows()
         let front = foreground(rows)
         listed = Array(rows.prefix(128))
@@ -102,21 +115,32 @@ final class Desktop {
         let end = ContinuousClock.now + .milliseconds(timeout)
         let first = lastFront ?? (try? current())
         repeat {
+            let revision = events.revision
             let front = try? current()
             if let text, let front, front.title.contains(text) { return reply(try state()) }
-            if let first, let front, first != front {
+            if first?.id != front?.id {
                 return reply(try state(), "changed", "Focused window changed")
             }
-            if let text, let front, AXIsProcessTrusted(),
-               let (items, _) = try? scan(front), items.contains(where: { $0.label.contains(text) }) {
-                return reply(try look())
+            if let text, front != nil, AXIsProcessTrusted() {
+                if let page = try? browserState(until: min(end, .now + .milliseconds(700))),
+                   let doc = observedDocument, doc.contains(text, readText: images) {
+                    return reply(page)
+                }
+                if ContinuousClock.now < end, let controls = try? look(until: end),
+                   let items = controls["elements"] as? [Object],
+                   items.contains(where: { ($0["name"] as? String)?.contains(text) == true }) {
+                    return reply(controls)
+                }
+            } else if text == nil, first != front || baseline != revision {
+                return reply(try state(), "changed", "Desktop activity observed")
             }
-            if ContinuousClock.now >= end { break }
-            try await Task.sleep(until: min(end, ContinuousClock.now + .milliseconds(120)), clock: .continuous)
-        } while ContinuousClock.now < end
-        var result = reply(try state(), "bound", "No matching window change or accessible label")
-        if auto, images, CGPreflightScreenCaptureAccess(),
-           let shot = try? await snapshot([:], try state()) {
+            guard ContinuousClock.now < end else { break }
+            // Some apps omit AX notifications. Bound the fallback to this request.
+            await events.next(since: revision, until: min(end, .now + .milliseconds(400)))
+        } while true
+        let facts = try state()
+        var result = reply(facts, "bound", "No matching desktop change or accessible label")
+        if auto, images, CGPreflightScreenCaptureAccess(), let shot = try? await snapshot([:], facts) {
             result["facts"] = shot["facts"]
             result["image"] = shot["image"]
         }
@@ -171,6 +195,7 @@ final class Desktop {
         let workspace = NSWorkspace.shared
         let apps = installed()
         var facts: Object = ["sent": cmd, "app": id]
+        var destination: URL?
         if cmd == "navigate" {
             guard var text = args["url"] as? String else { throw Refusal("Missing URL") }
             if !text.contains("://") { text = "https://" + text }
@@ -188,6 +213,7 @@ final class Desktop {
             _ = try await workspace.open([url], withApplicationAt: app, configuration: config)
             facts["app"] = chosen
             facts["navigation"] = "submitted"
+            destination = url
         } else {
             guard let app = apps[id] else { throw Refusal("App outside startup policy") }
             reset()
@@ -197,17 +223,40 @@ final class Desktop {
             // LaunchServices can return before the first window is on screen.
             let end = ContinuousClock.now + .milliseconds(900)
             while (try? current())?.app != expected && ContinuousClock.now < end {
-                try? await Task.sleep(for: .milliseconds(60))
+                await events.next(since: events.revision, until: min(end, .now + .milliseconds(250)))
             }
         }
-        return await after(facts, settled: cmd == "launch")
+        return await after(facts, destination: destination, settled: cmd == "launch")
     }
 
-    func after(_ sent: Object, settled: Bool = false) async -> Object {
+    func after(_ sent: Object, destination: URL? = nil, settled: Bool = false) async -> Object {
         guard auto else { return reply(sent) }
-        if !settled { try? await Task.sleep(for: .milliseconds(180)) }
+        if !settled { await events.settle(since: beforeInput) }
         var facts = (try? state()) ?? [:]
         facts.merge(sent) { _, new in new }
+        if let destination {
+            let end = ContinuousClock.now + .milliseconds(950)
+            repeat {
+                let revision = events.revision
+                if let page = try? browserState(until: end), let doc = observedDocument,
+                   doc.url == destination, page["busy"] as? Bool == false,
+                   (sent["app"] as? String ?? doc.window.app) == doc.window.app {
+                    facts.merge(page) { _, new in new }
+                    facts["navigation"] = "url_matched"
+                    if images && !doc.lines.isEmpty && !doc.truncated { return reply(facts) }
+                    break
+                }
+                resetTargets()
+                await events.next(since: revision, until: min(end, .now + .milliseconds(300)))
+            } while ContinuousClock.now < end
+            // A redirect or a slow load is not confirmation of the requested URL.
+            if facts["navigation"] as? String != "url_matched", let current = try? state() {
+                facts.merge(current) { _, new in new }
+            }
+        } else if ["scroll", "page"].contains(sent["sent"] as? String ?? ""),
+                  let page = try? browserState() {
+            facts.merge(page) { _, new in new }
+        }
         if images && CGPreflightScreenCaptureAccess() {
             if let result = try? await snapshot([:], facts) { return result }
             facts["capture_failed"] = true
@@ -216,13 +265,49 @@ final class Desktop {
     }
 
     func handle(_ request: Object) async throws -> Object {
-        if request["fresh"] as? Bool == true { reset() }
+        let fresh = request["fresh"] as? Bool == true
+        if fresh { stopObserving() }
         guard let cmd = request["cmd"] as? String, let args = request["args"] as? Object else {
             throw Refusal("Invalid request")
         }
         guard (policy["allow"] as? [String] ?? []).isEmpty else {
             throw Refusal("AT-SPI application restrictions are unavailable on macOS")
         }
+        expiry?.cancel()
+        let inspect = ["state", "windows", "look", "browser_state", "wait", "screenshot"].contains(cmd)
+        let action = !readOnly && !["status", "apps"].contains(cmd)
+        let watching = cmd == "wait" || (auto && (inspect || action)) || (action && cmd == "close")
+        if watching { await events.start(visual: images && auto) }
+        beforeInput = events.revision
+        do {
+            let answer = try await perform(cmd, args)
+            if watching { baseline = events.revision }
+            if fresh && cmd == "status" { stopObserving() }
+            else { armExpiry() }
+            return answer
+        } catch {
+            if fresh { stopObserving() } else { armExpiry() }
+            throw error
+        }
+    }
+
+    private func armExpiry() {
+        if !auto { events.stop() }
+        let idle = policy["screen_idle_ms"] as? Int ?? 15000
+        expiry = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(idle)) } catch { return }
+            self?.stopObserving()
+        }
+    }
+
+    private func stopObserving() {
+        expiry?.cancel()
+        events.stop()
+        baseline = events.revision
+        reset()
+    }
+
+    private func perform(_ cmd: String, _ args: Object) async throws -> Object {
         switch cmd {
         case "status":
             let capture = images && CGPreflightScreenCaptureAccess()
@@ -232,6 +317,7 @@ final class Desktop {
         case "state", "windows": return reply(try state())
         case "wait": return try await waitFor(args)
         case "look": return reply(try look())
+        case "browser_state": return reply(try browserState())
         case "apps":
             let apps = installed()
             return reply(["apps": apps.keys.sorted().prefix(256).map {
@@ -246,6 +332,10 @@ final class Desktop {
         case "focus": return try await focus(args)
         case "close": return try await closeWindows(args)
         case "activate", "type":
+            if cmd == "activate", let id = args["element"] as? String, let link = links[id] {
+                try pressLink(id)
+                return await after(["sent": cmd, "navigation": "submitted"], destination: link.destination)
+            }
             try accessibleAction(cmd, args)
             return await after(["sent": cmd])
         case "key", "insert", "click", "move", "page", "scroll":

@@ -1,5 +1,6 @@
 #if TESTING
 import AppKit
+import CoreVideo
 
 @main
 struct Tests {
@@ -8,7 +9,67 @@ struct Tests {
         fatalError("Operation should have been refused")
     }
 
+    @MainActor static func checkObservation() async {
+        let monitor = Observation()
+        let before = monitor.revision
+        monitor.signal()
+        await monitor.next(since: before, until: .now + .milliseconds(10))
+        precondition(monitor.revision == before + 1)
+        let revision = monitor.revision
+        Task { monitor.signal() }
+        await monitor.next(since: revision, until: .now + .milliseconds(100))
+        precondition(monitor.revision == revision + 1)
+        await monitor.next(since: monitor.revision, until: .now + .milliseconds(5))
+        precondition(monitor.revision == revision + 1)
+
+        var buffer: CVPixelBuffer?
+        precondition(CVPixelBufferCreate(nil, 3, 2, kCVPixelFormatType_32BGRA, nil, &buffer) == kCVReturnSuccess)
+        let pixels = buffer!
+        func paint(_ offset: Int) {
+            CVPixelBufferLockBaseAddress(pixels, [])
+            let base = CVPixelBufferGetBaseAddress(pixels)!
+            base.storeBytes(of: UInt8(123), toByteOffset: offset, as: UInt8.self)
+            CVPixelBufferUnlockBaseAddress(pixels, [])
+        }
+        paint(0)
+        let first = Preview.fingerprint(pixels)
+        if CVPixelBufferGetBytesPerRow(pixels) > 12 { paint(12) }
+        precondition(first != nil && first == Preview.fingerprint(pixels))
+        CVPixelBufferLockBaseAddress(pixels, [])
+        CVPixelBufferGetBaseAddress(pixels)!.storeBytes(of: UInt8(0), as: UInt8.self)
+        CVPixelBufferUnlockBaseAddress(pixels, [])
+        precondition(first != Preview.fingerprint(pixels))
+    }
+
+    @MainActor static func checkDocument() {
+        let url = URL(string: "https://example.test/news?private=yes#part")!
+        precondition(Document.displayURL(url) == "https://example.test/news")
+        precondition(Document.webURL(url) == url)
+        precondition(Document.webURL(URL(string: "file:///tmp/x")) == nil)
+        precondition(Document.webURL(URL(string: "https://user@example.test")) == nil)
+        precondition(Document.text("  Hello\n  there ") == "Hello there")
+        // Construct inert handles without querying any running application.
+        let root = AXUIElementCreateApplication(0)
+        let window = Window(pid: 0, number: 1, app: "fixture", title: "Test", rect: .zero)
+        var doc = Document(root: root, url: url, window: window)
+        let link = WebLink(node: root, label: "Story", destination: url, rect: .zero)
+        doc.links = [link]
+        doc.lines = ["Visible text"]
+        precondition(doc.contains("Story", readText: false))
+        precondition(doc.contains("Visible", readText: true) && !doc.contains("Visible", readText: false))
+        precondition(link.matches(link))
+        precondition(!link.matches(WebLink(node: root, label: "Story",
+                                          destination: URL(string: "https://example.test/news")!, rect: .zero)))
+        let desktop = Desktop([:])
+        desktop.links = ["l1": link]
+        desktop.observedDocument = doc
+        desktop.reset()
+        precondition(desktop.links.isEmpty && desktop.observedDocument == nil)
+    }
+
     @MainActor static func main() async throws {
+        await checkObservation()
+        checkDocument()
         // None of these requests may inspect or control a real desktop.
         let readOnly = Desktop(["read_only": true, "no_images": true, "launch_installed": true])
         for cmd in ["insert", "click", "activate", "focus", "close", "launch", "navigate", "screenshot"] {
@@ -49,7 +110,7 @@ struct Tests {
         readOnly.frame = first
         readOnly.reset()
         precondition(readOnly.frame == nil)
-        print("PASS macOS policy, key mapping, scaled coordinates, frame checks and lease reset")
+        print("PASS macOS policy, input, frames, document bindings, change signals and lease reset")
     }
 }
 #endif
