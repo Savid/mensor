@@ -1,4 +1,4 @@
-//! A shared Linux desktop. No graphical connection until explicitly configured.
+//! A shared Linux or macOS desktop. No graphical connection until explicitly configured.
 #![forbid(unsafe_code)]
 
 mod bridge;
@@ -40,9 +40,15 @@ impl Answer {
                 .unwrap_or("See facts")
                 .to_owned()
         } else if let Some(elements) = self.facts.get("elements").and_then(Value::as_array) {
-            let mut lines = vec![format!("{} — {}", self.facts["app"], self.facts["title"])];
-            if let Some(tabs) = self.facts.get("tabs") {
-                lines.push(format!("url {} tabs {tabs}", self.facts["url"]));
+            // A dialog can obscure the document and leave no window metadata.
+            let mut lines = Vec::new();
+            if let (Some(app), Some(title)) = (self.facts.get("app"), self.facts.get("title")) {
+                lines.push(format!("{app} — {title}"));
+            } else if !self.detail.is_empty() {
+                lines.push(self.detail.clone());
+            }
+            if let (Some(url), Some(tabs)) = (self.facts.get("url"), self.facts.get("tabs")) {
+                lines.push(format!("url {url} tabs {tabs}"));
             }
             if let Some(text) = self.facts.get("terminal_text").and_then(Value::as_str) {
                 lines.push(text.to_owned());
@@ -67,7 +73,7 @@ impl Answer {
                     .to_owned(),
                 );
             }
-            if self.facts["truncated"] == true {
+            if self.facts.get("truncated") == Some(&Value::Bool(true)) {
                 lines.push("[incomplete scan, controls read-only]".into());
             } else if self.facts.get("controls_clipped") == Some(&Value::Bool(true)) {
                 lines.push("[more controls omitted]".into());
@@ -98,11 +104,18 @@ impl Desktop {
             self.bridge = Some(Bridge::start(&self.policy)?);
         }
         let bridge = self.bridge.as_mut().ok_or("desktop helper unavailable")?;
-        let timeout = if cmd == "screenshot" { 70 } else { 25 };
-        bridge.request(
-            &json!({"cmd":cmd, "args":args.to_value(), "fresh":fresh}),
-            timeout,
-        )
+        // Only the Linux portal may wait for an interactive capture grant.
+        let timeout = if cmd == "screenshot" && self.policy["backend"] != "macos" {
+            70
+        } else {
+            25
+        };
+        bridge
+            .request(
+                &json!({"cmd":cmd, "args":args.to_value(), "fresh":fresh}),
+                timeout,
+            )
+            .map_err(|e| format!("{e}. Outcome of {cmd} is unknown."))
     }
 }
 
@@ -145,6 +158,19 @@ impl Harness for Desktop {
                 Reply::refused("Set backend in the startup policy first.")
             };
         };
+        if self.policy["backend"] == "macos" {
+            if self.policy["allow"]
+                .as_array()
+                .is_some_and(|list| !list.is_empty())
+            {
+                return Reply::refused("AT-SPI allow restrictions are unavailable on macOS");
+            }
+            for key in ["target_checks", "terminal_text"] {
+                if self.policy[key] == true {
+                    return Reply::refused(format!("{key} is unavailable on macOS"));
+                }
+            }
+        }
         let (lease, fresh) = match screen.acquire() {
             Ok(Some(lease)) => lease,
             Ok(None) => {

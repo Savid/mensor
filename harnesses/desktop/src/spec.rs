@@ -8,7 +8,7 @@ pub(super) fn policy() -> Spec {
     )
     .field(Field::choice(
         "backend",
-        "wayland uses the user portal, mutter-test requires an isolated Docker or KVM lab.",
+        "wayland uses the user portal. mutter-test requires an isolated Docker or KVM lab. macos uses the installed desktop-macos transport beside the resolved harness executable.",
         &["wayland", "x11", "mutter-test", "hyprland", "sway", "macos"],
     ))
     .field(Field::line(
@@ -39,7 +39,7 @@ pub(super) fn policy() -> Spec {
     ))
     .field(Field::texts(
         "allow",
-        "Restrict to these exact AT-SPI app names. Disables screenshots and raw input.",
+        "Linux only. Restrict to these exact AT-SPI app names. Disables screenshots and raw input.",
         64,
         (1, 256),
     ))
@@ -57,7 +57,7 @@ pub(super) fn policy() -> Spec {
     ))
     .field(Field::flag(
         "terminal_text",
-        "Include visible focused terminal text with target checks and images enabled. May expose sensitive output.",
+        "Linux only. Include visible focused terminal text with target checks and images enabled. May expose sensitive output.",
     ))
     .field(Field::int(
         "image_size",
