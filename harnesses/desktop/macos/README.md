@@ -8,33 +8,36 @@ credentials stay on the controller.
 
 ## Set up
 
-1. On a Mac with the Command Line Tools, copy this directory and run
-   `./macos/build.sh ./out`. The script tests without capturing the display
-   or sending input, then builds `out/desktop-macos` for the local architecture
-   and macOS 14 or later. Install it at a stable path inside the target VM
-   with mode 0700. The guest needs no compiler.
-2. Build the controller with `cargo build --locked --profile harness -p desktop-harness`
-   on Linux. Install `desktop-harness` in a private directory with a sibling
-   executable named `desktop-macos`. This sibling is the operator's transport.
-   Use a fixed destination, authenticated service and path. Do not allocate
-   a terminal, echo input or write diagnostics on stdout.
-3. Set an absolute `screen_lock` or `XDG_RUNTIME_DIR` on the controller.
-   Use a separate controller directory and a common lock path for all
-   sessions targeting a given display. Locks do not coordinate separate
-   controllers or physical input.
+1. On a Mac with the Command Line Tools, run `make test-macos` from the
+   workspace root. It runs display-free checks and builds
+   `target/macos/desktop-macos` for the local architecture and macOS 14 or
+   later. The default signature is ad hoc for tests. For a persistent guest,
+   set `CODESIGN_IDENTITY` to a stable signing identity before building.
+   Install the signed binary at a fixed path with mode 0700.
+2. Run the helper in the logged-in user's GUI session. Prefer a dedicated
+   per-user LaunchAgent in the guest that owns an authenticated transport
+   and starts one helper per connection. The operator supplies this service.
+   Grant only the necessary permissions to its verified identity. Check the
+   [responsible process](https://developer.apple.com/forums/thread/678819)
+   displayed by macOS after installation and updates.
+3. Build the Linux controller with
+   `cargo build --locked --profile harness -p desktop-harness`. Place an
+   executable named `desktop-macos` beside the resolved `desktop-harness`
+   binary. A symlink to the controller does not move this lookup. This
+   sibling is the operator's fixed transport to the guest service. Protect
+   both binaries from modification by the agent. Forward stdin and stdout
+   unchanged, without a terminal. Keep credentials out of stderr, which
+   can reach the daemon log.
+4. Set an absolute `screen_lock` or `XDG_RUNTIME_DIR` on the controller.
+   Use a common lock path for all sessions targeting a given display.
+   Locks do not coordinate separate controllers or physical input.
 
-For example, a transport to a guest with a pinned SSH host alias and
-dedicated account can be as small as the following.
-
-```sh
-#!/bin/sh
-exec /usr/bin/ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes mac-lab \
-  'exec "$HOME/.local/bin/desktop-macos"'
-```
-
-The executable is trusted installation code. The agent cannot select
-its path or SSH destination. Keep the transport and daemon outside any
-agent-writable directory. Start with a non-interactive permission check.
+**SSH permissions.** Starting the helper directly from an SSH shell can
+put it outside the desktop session. macOS may attribute Accessibility or
+Screen Recording to `sshd-keygen-wrapper`. Approving the SSH service can
+extend that access to other SSH sessions. File permissions on the helper
+cannot limit such a grant. If using SSH, tunnel to the dedicated guest
+service instead. Start with a non-interactive permission check.
 
 ```sh
 ./desktop-harness --dir ./inspect --json --policy '{"backend":"macos","read_only":true,"no_images":true}' status
@@ -42,7 +45,10 @@ agent-writable directory. Start with a non-interactive permission check.
 ./desktop-harness --dir ./inspect stop
 ```
 
-A new session can explicitly allow a small set of installed bundle IDs.
+A new session can limit bundle IDs accepted by `launch` and `navigate`.
+This list is **not an application sandbox**. Clicks can target the Dock,
+menus or another window. Raw input can start a terminal and run commands.
+Use a disposable guest and `read_only` for observation-only access.
 
 ```sh
 ./desktop-harness --dir ./text --json --policy '{"backend":"macos","launch":["com.apple.TextEdit"],"auto_observe":true}' apps
@@ -61,10 +67,16 @@ A new session can explicitly allow a small set of installed bundle IDs.
   Titles may be absent without Screen Recording. `focus` requires a previously listed single-window app.
   `close` accepts only closeable IDs from the latest window list. It rechecks
   the exact window and presses its native close control. A pending close
-  stops the batch. The helper never responds to a save dialog on its own.
+  stops the batch. When Screen Recording is unavailable and the title is
+  missing, the helper requires a unique AX window with matching process and
+  bounds and rechecks its close button. It leaves save dialogs open.
   `wait` checks for a literal match in the title, accessible controls or
   visible document. Without text it reports activity, including an unrelated
   screen update. An activity signal alone never verifies an action.
+  Waits and inserts have a 15-second per-request budget. Capture probes
+  have a two-second limit within it. The helper watchdog is 21 seconds.
+  A timed-out AX press returns `bound` with `confirmed: false` and an
+  automatic observation when enabled. Inspect the result before retrying.
 - `launch` and `navigate` use installed bundle IDs from `apps` and the
   configured launch policy. An exact ID takes precedence. A case-insensitive
   name or ID must identify exactly one permitted app. Navigation submits
@@ -107,13 +119,18 @@ A new session can explicitly allow a small set of installed bundle IDs.
   regular app owner. Keyboard input also needs a stable focused
   accessibility element. A blinking caret or animation can invalidate the
   frame. With `allow_motion`, only wheel scrolling in the same foreground
-  window tolerates up to 0.5% changed pixels. A 32-pixel radius around
-  the pointer must stay identical on both axes. Clicks, keys, page keys
+  window tolerates up to 0.5% changed pixels. The square extending 32
+  image pixels each way from the pointer must stay identical. Clicks, keys, page keys
   and typing still require an exact frame. `primary` maps to Command. Chords use US physical key positions.
-  Click results include the actual button and click count flag. After two
-  cycles where the same click switches to a different window and the
-  harness closes it, an identical third click returns `bound` without
-  input. A different gesture or a new lease clears that history.
+  The focused element is a precondition. macOS can intercept global
+  shortcuts before an app receives them. The helper excludes the standard
+  logout, lock and Force Quit chords. Other global or remapped shortcuts
+  remain possible. A double-click rechecks the target before its second
+  click. Scrolling moves the pointer to the requested point first.
+  Inserts preserve whole characters in events of up to 16 UTF-16 units.
+  An oversized character stops the request before typing. On interruption,
+  `characters_sent` counts posted characters and `submitted` reports Return.
+  Neither proves the app accepted the text.
 - Approve permissions only in the intended macOS session. If access is
   missing, check Privacy & Security in the guest, then restart the helper
   with `release`. A recognised macOS consent or authentication window on
@@ -122,11 +139,6 @@ A new session can explicitly allow a small set of installed bundle IDs.
   a human should answer. This uses observable system window owners and
   cannot identify every in-app prompt or prevent races with new windows.
   Raw input can run commands in a terminal. Use an isolated guest.
-- A separate viewer process can send a single setup line
-  `{"policy":{"backend":"macos","read_only":true},"preview":true}` and
-  keep stdin open. It receives length-prefixed JPEGs (four-byte big-endian
-  size), with a zero length heartbeat on static content. Closing stdin ends
-  the preview. The stream never accepts commands or creates input frames.
 - The initial backend does not implement drag, the separate
   shortcut operation, browser tab management, terminal text, media
   controls, AT-SPI app restrictions or Linux target checks. Use `key`

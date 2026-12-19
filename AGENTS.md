@@ -25,6 +25,7 @@ make test-cloudflare    # builds the worker and runs it on workerd under wrangle
 make test-postgres      # the Postgres store, and the end-to-end tests over it, in Docker (needs Docker)
 make test-tty           # the hand against the real tty-harness, built from harnesses/tty (in make check)
 make test-mind          # mind-harness against a real mensor serve, built from crates/mensor (in make check)
+make test-macos         # desktop-harness Swift checks on macOS without display access
 make test-desktop       # desktop-harness on isolated Wayland and X11 displays in Docker
 make build-harnesses    # the harnesses' binaries, at target/harness
 make build-android      # android-harness, static aarch64, for the phone

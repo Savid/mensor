@@ -124,6 +124,11 @@ test-mind: ## mind-harness against a real mensor serve, built from crates/mensor
 	export MENSOR_BIN="$${MENSOR_BIN:-$$(cargo metadata --format-version 1 --no-deps --locked | jq -r .target_directory)/debug/mensor}"; \
 	cargo test --locked -p mind-harness --test serve -- --ignored
 
+.PHONY: test-macos
+test-macos: ## Compile and run display-free Swift tests on macOS
+	xcrun swiftc --version
+	harnesses/desktop/macos/build.sh target/macos
+
 .PHONY: test-desktop
 test-desktop: ## Exercise desktop-harness on disposable Wayland and X11 desktops in Docker
 	harnesses/desktop/docker/run.sh test

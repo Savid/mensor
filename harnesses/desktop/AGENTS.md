@@ -18,3 +18,9 @@ Run `make check` and `make test-desktop` from the workspace root. The
 first includes display-free Python tests. The second runs isolated
 Mutter and X11 integration tests in Docker. Record which native backends
 were exercised when changing compositor-specific behavior.
+
+For macOS changes run `make test-macos` on a Mac. Keep those tests free of
+WindowServer, input events and permission prompts. Test live behavior only
+inside a disposable guest. For Swift pixel comparisons validate pixel
+format, stride and buffer length before reading rows. Keep pointers inside
+the lifetime of the backing data or the locked pixel buffer.

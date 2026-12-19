@@ -12,5 +12,6 @@ flags=(-parse-as-library -target "$arch-apple-macosx14.0" -warnings-as-errors)
 xcrun swiftc "${flags[@]}" -D TESTING ./*.swift -o "$work/check"
 "$work/check"
 xcrun swiftc "${flags[@]}" -O ./*.swift -o "$work/desktop-macos"
+codesign --force --sign "${CODESIGN_IDENTITY:--}" "$work/desktop-macos"
 codesign --verify "$work/desktop-macos"
 install -m 700 "$work/desktop-macos" "$out/desktop-macos"

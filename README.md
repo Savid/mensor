@@ -351,7 +351,7 @@ The harnesses are programs of their own, in `harnesses/`, built with
 | [harness-kit](harnesses/kit) | The contract, [HARNESS.md](harnesses/kit/HARNESS.md), and the daemon, CLI and conformance checker every harness shares |
 | [tty-harness](harnesses/tty) | Any program in a pseudo-terminal |
 | [android-harness](harnesses/android) | An Android device's screen, from the device itself: `make build-android` |
-| [desktop-harness](harnesses/desktop) | A Linux desktop through accessibility, screenshots and input. Run `make test-desktop` for private Wayland and X11 sessions in Docker. |
+| [desktop-harness](harnesses/desktop) | Linux and experimental [macOS](harnesses/desktop/macos/README.md) desktops through accessibility, screenshots and input. Use `make test-desktop` for isolated Linux sessions or `make test-macos` on a Mac. |
 | [browser-harness](harnesses/browser) | A headless Chromium it owns |
 | [amp-harness](harnesses/amp) | Amp threads, through the Threads API |
 | [mind-harness](harnesses/mind) | Other mensor minds, through a host's API: ask one, wait for it, read it |
