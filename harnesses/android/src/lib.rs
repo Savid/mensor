@@ -109,7 +109,7 @@ struct Identity {
     package: String,
     class: String,
     id: String,
-    bounds: Rect,
+    bounds: Option<Rect>,
 }
 
 impl From<&tree::Node> for Identity {
@@ -118,9 +118,39 @@ impl From<&tree::Node> for Identity {
             package: node.package.clone(),
             class: node.class.clone(),
             id: node.id.clone(),
-            bounds: node.bounds,
+            bounds: Some(node.bounds),
         }
     }
+}
+
+/// An input method can move a field without changing focus. Only a
+/// unique resource id lets us identify the field independently of bounds.
+fn field_identity(field: &tree::Node, nodes: &[tree::Node]) -> Identity {
+    let mut identity = Identity::from(field);
+    if !field.id.is_empty()
+        && nodes
+            .iter()
+            .filter(|n| !n.page && n.package == field.package && n.id == field.id)
+            .count()
+            == 1
+    {
+        identity.bounds = None;
+    }
+    identity
+}
+
+struct Focus {
+    window: Window,
+    field: Option<Identity>,
+}
+
+#[derive(Default)]
+enum Submission {
+    #[default]
+    None,
+    // In a batch the next command is an Enter key.
+    Capture,
+    Pending(Box<Focus>),
 }
 
 /// Tree indices change when unrelated controls are inserted. Keep the
@@ -401,7 +431,7 @@ struct Session<'a, R: Run> {
     acted: bool,
     /// The bounded kit carries String errors. Preserve a typed stop reason alongside it.
     stopped: Option<Reason>,
-    submit_field: Option<Identity>,
+    submission: Submission,
     last: Option<Obs>,
     /// The elements' hash as last listed before this action, carried into views that do not list them.
     carried: Option<u64>,
@@ -452,7 +482,7 @@ impl<R: Run> Session<'_, R> {
 
     /// An IME or the application can move focus without changing the window.
     /// A field's text and hint may change as a result of typing.
-    fn focused_field(&mut self) -> Result<Option<Identity>, String> {
+    fn focus(&mut self) -> Result<Focus, String> {
         let Some(window) = self.last.as_ref().map(|obs| &obs.window) else {
             return Err(self.stale());
         };
@@ -460,18 +490,50 @@ impl<R: Run> Session<'_, R> {
             Ok(nodes) => nodes,
             Err(Problem::Refused(why)) => return Err(self.stop(Reason::Refused, why)),
             Err(Problem::Failed(why)) => {
-                return Err(self.stop(Reason::Refused, format!("Cannot verify focus: {why}")));
+                return Err(self.stop(Reason::Changed, format!("Cannot verify focus: {why}")));
             }
         };
         let mut focused = nodes.iter().filter(|n| !n.page && n.flags.focused);
-        let field = focused.next().map(Identity::from);
-        if focused.next().is_some() || &self.device.window()? != window {
+        let field = focused.next().map(|node| field_identity(node, &nodes));
+        let now = match self.device.window() {
+            Ok(now) => now,
+            Err(why) => {
+                return Err(self.stop(Reason::Changed, format!("Cannot verify focus: {why}")));
+            }
+        };
+        if let Err(Problem::Refused(why)) = self.guard.may_act(self.policy, &now) {
+            return Err(self.stop(Reason::Refused, why));
+        }
+        if focused.next().is_some() || !same_focus(window, &now) {
             return Err(self.stop(
                 Reason::Changed,
                 "Input focus changed or is ambiguous. Remaining input withheld.",
             ));
         }
-        Ok(field)
+        Ok(Focus { window: now, field })
+    }
+
+    fn check_submission(&mut self, act: &Act) -> Result<(), String> {
+        match act {
+            Act::Text(_)
+                if self.done + 1 < self.steps || matches!(self.submission, Submission::Capture) =>
+            {
+                self.submission = Submission::Pending(Box::new(self.focus()?));
+            }
+            Act::Key(Key::Enter) => {
+                if let Submission::Pending(before) = std::mem::take(&mut self.submission) {
+                    let after = self.focus()?;
+                    if !same_focus(&before.window, &after.window) || before.field != after.field {
+                        return Err(self.stop(
+                            Reason::Changed,
+                            "Focus changed after typing. Return withheld.",
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn stale(&mut self) -> String {
@@ -664,17 +726,7 @@ impl<R: Run> Env for Session<'_, R> {
                 }
             }
         };
-        if matches!(act, Act::Text(_)) && self.done + 1 < self.steps {
-            self.submit_field = self.focused_field()?;
-        } else if matches!(act, Act::Key(Key::Enter))
-            && self.done > 0
-            && self.focused_field()? != self.submit_field
-        {
-            return Err(self.stop(
-                Reason::Changed,
-                "Focus changed after typing. Return withheld.",
-            ));
-        }
+        self.check_submission(&act)?;
         // What is in front was read by the view just before this step, with nothing done since.
         let seen = self.last.as_ref().map(|obs| &obs.window);
         match self.guard.act(self.device, self.policy, &act, seen) {
@@ -860,6 +912,7 @@ pub struct Phone<R: Run = System> {
     /// The panel was lit for the light file, and has not been turned off since.
     lit: bool,
     screen: Option<screen::Screen>,
+    submission: Submission,
     reader_dir: std::path::PathBuf,
     /// Chrome's traffic, recorded while Chrome is in front, for `net`.
     pub net: Option<net::Net>,
@@ -917,6 +970,7 @@ impl<R: Run> Phone<R> {
             light: None,
             lit: false,
             screen: None,
+            submission: Submission::None,
             reader_dir: std::path::PathBuf::new(),
             net: None,
         }
@@ -934,9 +988,26 @@ impl<R: Run> Phone<R> {
 
     /// Runs one command. `Harness::handle` for the device the harness runs on.
     pub fn command(&mut self, command: &str, args: &Args) -> Reply {
-        // Each of its steps is a command of its own, through this same path.
+        self.submission = Submission::None;
         if command == "steps" {
-            return self.steps(args);
+            let reply = self.steps(args);
+            self.submission = Submission::None;
+            return reply;
+        }
+        self.single(command, args)
+    }
+
+    fn single(&mut self, command: &str, args: &Args) -> Reply {
+        if (args.text("element").is_some() || command == "tap" && args.text("text").is_some())
+            && self.elements.value().is_none()
+            && self
+                .screen
+                .as_ref()
+                .is_some_and(screen::Screen::release_after_request)
+        {
+            return Reply::refused(
+                "With screen_idle_ms=0, controls expire after every request. Use look and the action in one steps request, or set a positive idle time.",
+            );
         }
         // Reads only what the recorder kept: nothing on the screen is read or worked.
         if command == "net" {
@@ -1144,9 +1215,7 @@ impl<R: Run> Phone<R> {
         .facts(&facts)
     }
 
-    /// Runs `steps`' commands in turn, each as its own request, its fields checked by its command's spec, until one
-    /// does not end done. Every step is checked before the first runs.
-    fn steps(&mut self, args: &Args) -> Reply {
+    fn plan_steps(args: &Args) -> Result<Vec<(String, Args)>, String> {
         let specs = screen_commands();
         let mut planned = Vec::new();
         let mut inputs = args.objects("steps");
@@ -1177,25 +1246,43 @@ impl<R: Run> Phone<R> {
                 .and_then(|v| v.as_str().map(str::to_owned))
                 .unwrap_or_default();
             let Some(spec) = specs.iter().find(|s| s.name == name) else {
-                return Reply::refused(format!("step {}: no command {name:?}", i + 1));
+                return Err(format!("step {}: no command {name:?}", i + 1));
             };
             match spec.check(input) {
                 Ok(step) => planned.push((name, step)),
-                Err(why) => return Reply::refused(format!("step {}: {why}", i + 1)),
+                Err(why) => return Err(format!("step {}: {why}", i + 1)),
             }
         }
+        Ok(planned)
+    }
+
+    /// Runs `steps`' commands in turn, each as its own request, its fields checked by its command's spec, until one
+    /// does not end done. Every step is checked before the first runs.
+    fn steps(&mut self, args: &Args) -> Reply {
+        let planned = match Self::plan_steps(args) {
+            Ok(planned) => planned,
+            Err(why) => return Reply::refused(why),
+        };
         let total = planned.len();
         let deadline = Instant::now() + Duration::from_millis(STEPS_MS);
         let mut trace = Trace::new();
         let mut media = Vec::new();
         let mut last: Option<Reply> = None;
         let mut ran = 0;
-        for (name, step) in &planned {
+        for (i, (name, step)) in planned.iter().enumerate() {
             if Instant::now() >= deadline {
                 break;
             }
             let started = Instant::now();
-            let mut reply = self.command(name, step);
+            if name == "type"
+                && !step.flag("submit")
+                && planned
+                    .get(i + 1)
+                    .is_some_and(|(cmd, next)| cmd == "key" && next.text("key") == Some("enter"))
+            {
+                self.submission = Submission::Capture;
+            }
+            let mut reply = self.single(name, step);
             ran += 1;
             trace.push(
                 &format!("{ran} {name}"),
@@ -1313,6 +1400,7 @@ impl<R: Run> Phone<R> {
             },
             mode @ Mode::Act(_) => mode,
         };
+        let capture = matches!(self.submission, Submission::Capture);
         let mut session = Session {
             device: &mut self.device,
             guard: &mut self.guard,
@@ -1326,7 +1414,7 @@ impl<R: Run> Phone<R> {
             done: 0,
             acted: false,
             stopped: None,
-            submit_field: None,
+            submission: std::mem::take(&mut self.submission),
             last: None,
             carried,
         };
@@ -1340,6 +1428,9 @@ impl<R: Run> Phone<R> {
         };
         let mut outcome = bounded::run(&mut session, &mut trace, bounds, plan);
         let (ran, total) = (session.done, session.steps);
+        if capture && outcome.reason == Reason::Done {
+            self.submission = session.submission;
+        }
         if let Some(reason) = session.stopped {
             outcome.reason = reason;
         }

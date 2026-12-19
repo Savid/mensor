@@ -1964,22 +1964,89 @@ fn a_duplicate_rechecked_control_withholds_a_tap_by_id() {
     assert!(device(&mut phone).acts().is_empty());
 }
 
+fn field(name: &str, y: u32) -> String {
+    format!(
+        r#"<hierarchy><node focused="true" package="{SETTINGS}" resource-id="{name}" class="EditText" bounds="[0,{y}][100,{}]"/></hierarchy>"#,
+        y + 100
+    )
+}
+
+fn after_typing(next: Screen) -> Phone<fake::Phone> {
+    let mut phone = phone();
+    device(&mut phone).screens[0].1.xml = Ok(field("first", 0));
+    device(&mut phone).screens.push(("changed", next));
+    device(&mut phone).moves = vec![("cmd input text", "settings", "changed")];
+    phone
+}
+
 #[test]
 fn a_field_change_in_the_same_window_withholds_enter() {
-    let mut phone = phone();
-    let mut changed = settings();
-    let field = |name: &str| {
-        format!(
-            r#"<hierarchy><node focused="true" package="{SETTINGS}" resource-id="{name}" class="EditText" bounds="[0,0][100,100]"/></hierarchy>"#
-        )
-    };
-    device(&mut phone).screens[0].1.xml = Ok(field("first"));
-    changed.xml = Ok(field("second"));
-    device(&mut phone).screens.push(("changed", changed));
-    device(&mut phone).moves = vec![("cmd input text", "settings", "changed")];
+    let mut next = settings();
+    next.xml = Ok(field("second", 0));
+    for separate in [false, true] {
+        let mut phone = after_typing(next.clone());
+        let reply = if separate {
+            steps(
+                &mut phone,
+                &json!([{"cmd":"type","text":"Text","settle_ms":0}, {"cmd":"key","key":"enter"}]),
+            )
+        } else {
+            guarded(&mut phone, "type", &["--submit", "Text"])
+        };
+        assert_eq!(reply.reason(), Reason::Changed, "{}", reply.stopped.detail);
+        assert_eq!(device(&mut phone).acts().len(), 1);
+    }
+}
+
+#[test]
+fn a_keyboard_can_move_a_uniquely_identified_field_without_stealing_focus() {
+    let mut next = settings();
+    next.xml = Ok(field("first", 200));
+    let mut views = bars((SETTINGS, SETTINGS_TITLE, true));
+    views.push(("org.example.ime", "InputMethod", true));
+    next.window = fake::dumpsys(
+        SETTINGS_TITLE,
+        Some(("com.android.settings/.Settings", 41)),
+        &views,
+        false,
+    );
+    let mut phone = after_typing(next);
+    device(&mut phone).after_tree = Some("changed");
+    let reply = guarded(&mut phone, "type", &["--submit", "Text"]);
+    assert_eq!(reply.reason(), Reason::Done, "{}", reply.stopped.detail);
+    assert_eq!(device(&mut phone).acts().len(), 2);
+}
+
+#[test]
+fn a_failed_focus_read_after_typing_withholds_enter_without_a_policy_refusal() {
+    let mut next = settings();
+    next.xml = Err("unavailable".into());
+    let mut phone = after_typing(next);
     let reply = guarded(&mut phone, "type", &["--submit", "Text"]);
     assert_eq!(reply.reason(), Reason::Changed, "{}", reply.stopped.detail);
     assert_eq!(device(&mut phone).acts().len(), 1);
+}
+
+#[test]
+fn the_fallback_hides_an_unmarked_editable_value_and_its_children() {
+    let mut phone = phone();
+    device(&mut phone).screens[0].1.xml = Ok(r#"<hierarchy>
+        <node class="android.widget.EditText" password="false" text="Private" bounds="[0,0][100,100]">
+            <node text="Private" bounds="[0,0][40,40]"/>
+        </node><node text="Public" bounds="[0,110][100,200]"/></hierarchy>"#.into());
+    let reply = guarded(&mut phone, "look", &["--all"]);
+    assert!(reply.view.contains("Public"), "{}", reply.view);
+    assert!(!reply.view.contains("Private"));
+    assert!(!phone.elements.value().unwrap().shows("Private"));
+}
+
+#[test]
+fn an_expired_listing_does_not_suggest_another_standalone_look() {
+    let mut phone = phone();
+    let tmp = tempfile::tempdir().unwrap();
+    phone.screen = Some(screen::Screen::new(&tmp.path().join("display"), Duration::ZERO).unwrap());
+    let reply = guarded(&mut phone, "tap", &["e1"]);
+    assert!(reply.stopped.detail.contains("screen_idle_ms=0"));
 }
 
 #[test]
@@ -2027,4 +2094,47 @@ fn labels_beyond_the_borrowing_limit_are_still_searchable() {
     );
     assert_eq!(reply.reason(), Reason::Bound);
     assert!(reply.stopped.detail.contains("still on the screen"));
+}
+
+#[test]
+fn missing_chrome_page_bounds_do_not_prove_text_is_gone() {
+    let mut phone = chrome_with_a_page();
+    let screen = &mut device(&mut phone).screens[0].1;
+    screen.xml = screen
+        .xml
+        .as_ref()
+        .map(|xml| xml.replace("Web View", ""))
+        .map_err(Clone::clone);
+    let args = ["--gone", "Rust", "--timeout_ms", "20"];
+    let wait = call(&mut phone, "wait", &args);
+    assert_eq!(wait.reason(), Reason::Bound);
+    assert_eq!(wait.facts["incomplete"], "Chrome page unavailable");
+    phone.device.pages = None;
+    assert_eq!(call(&mut phone, "wait", &args).reason(), Reason::Done);
+}
+
+#[test]
+fn a_partial_chrome_page_can_confirm_presence_but_not_absence() {
+    let mut phone = chrome_with_a_page();
+    let chrome = page::fake::Chrome::default();
+    {
+        let mut state = chrome.0.borrow_mut();
+        state.tabs = vec![("T1".into(), "https://example.org/".into())];
+        state.page = page::fake::page(json!([["text", "Visible", [10, 100, 50, 20], "", false]]));
+        state.page["truncated"] = json!(true);
+    }
+    phone.device.pages = Some(page::Pages::new(Box::new(chrome)));
+    let found = call(
+        &mut phone,
+        "wait",
+        &["--text", "Visible", "--timeout_ms", "20"],
+    );
+    assert_eq!(found.reason(), Reason::Done);
+    let wait = call(
+        &mut phone,
+        "wait",
+        &["--gone", "Embedded", "--timeout_ms", "20"],
+    );
+    assert_eq!(wait.reason(), Reason::Bound);
+    assert_eq!(wait.facts["incomplete"], "Chrome page scan incomplete");
 }

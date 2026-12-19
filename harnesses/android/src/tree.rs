@@ -126,6 +126,25 @@ pub fn parse(xml: &str) -> Result<Vec<Node>, String> {
     Ok(nodes)
 }
 
+/// The shell dump has no input type. A revealed password and ordinary
+/// text can both have password=false. Omit editable values and descendants
+/// before indexing, without labelling ordinary fields as passwords.
+pub fn redact_fallback(nodes: &mut [Node]) {
+    let mut hidden = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let hide = !node.page
+            && (editable(node)
+                || node.class.ends_with("AutoCompleteTextView")
+                || node.parent.is_some_and(|parent| hidden[parent]));
+        if hide {
+            node.text.clear();
+            node.description.clear();
+            node.hint.clear();
+        }
+        hidden.push(hide);
+    }
+}
+
 /// A tag's attributes, whether it closed itself, and what follows it.
 type Tag<'a> = (Vec<(&'a str, String)>, bool, &'a str);
 

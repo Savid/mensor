@@ -1,7 +1,7 @@
 // What a page shows in its visual viewport: the controls one can tap or type into, and the text runs, each with its
 // box in CSS pixels from the viewport's top left. Run by android-harness in an isolated world of its own, so the
 // page's scripts never see it; it reads and changes nothing. Bounded: at most MAX items of at most TEXT characters,
-// and NODES text nodes looked at.
+// and NODES elements and text nodes examined for text runs.
 (() => {
   const MAX = 150, TEXT = 300, NODES = 6000;
   const vv = window.visualViewport;
@@ -80,10 +80,25 @@
     for (const p of path) blocks.set(p, found);
     return found;
   };
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  // The main document's text walk cannot see embedded documents or shadow trees.
+  // Keep the rest of the view usable, without certifying absence in that case.
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+  if (document.body.shadowRoot) out.truncated = true;
   const range = document.createRange();
   let looked = 0, n;
   while ((n = walker.nextNode()) && looked++ < NODES) {
+    if (n.nodeType === Node.ELEMENT_NODE) {
+      if (!out.truncated && (n.shadowRoot || n.localName === 'iframe' || n.localName === 'frame' ||
+          n.localName === 'embed' || n.localName === 'object')) {
+        if (clip(n.getBoundingClientRect()) && shown(n)) out.truncated = true;
+        else if (n.shadowRoot) {
+          // A host can have no box or sit offscreen while its children are visible.
+          range.selectNodeContents(n.shadowRoot);
+          if (clip(range.getBoundingClientRect())) out.truncated = true;
+        }
+      }
+      continue;
+    }
     const p = n.parentElement;
     if (!p || !n.data.trim()) continue;
     range.selectNodeContents(n);

@@ -580,12 +580,13 @@ pub fn elements(
     nodes: &[Node],
     window: &Window,
 ) -> Result<(Vec<Node>, bool), String> {
-    if !readable(window) {
+    if window.package() != Some(CHROME) && window.focus_package.as_deref() != Some(CHROME) {
         return Ok((Vec::new(), false));
     }
-    let Some(area) = page_area(nodes) else {
-        return Ok((Vec::new(), false));
-    };
+    if !readable(window) {
+        return Err("Chrome's focused window cannot be verified".into());
+    }
+    let area = page_area(nodes).ok_or("Chrome's page bounds are unavailable")?;
     let page = pages.read(address(nodes), Instant::now() + BUDGET)?;
     Ok((place(&page, area)?, page.truncated))
 }

@@ -434,7 +434,7 @@ impl<R: Run> Android<R> {
         match crate::page::elements(pages, nodes, window) {
             Ok((more, truncated)) => {
                 if truncated {
-                    self.incomplete = Some("Chrome page scan truncated");
+                    self.incomplete = Some("Chrome page scan incomplete");
                 }
                 nodes.extend(more);
             }

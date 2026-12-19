@@ -169,18 +169,23 @@ container, bounds, window and visible overlays. Inserting a row earlier in the t
 control's index without changing its identity. If they changed and a fresh read succeeds, the result is `changed` with
 `input_sent: false` and the new observation. In a batch this flag describes only the stopped step.
 A change of activity or window focus during typing stops remaining input and reports `changed`.
-For `--submit`, the harness also checks the native focused control across typing when the app exposes
-one. Apps that never report a focused control get only the window checks.
+For `--submit` or a `type` immediately followed by `key enter` in one batch, the harness checks the
+native focused control across typing. A unique resource id lets that field move when the keyboard
+opens. With a missing or reused id the bounds must stay fixed. Apps that never report a focused
+control get only the window checks.
 Raw coordinates and typing without an element have no control identity to compare.
 
 A URL launch confirms which app is in front. Check the returned page separately for navigation success.
 A `gone` wait searches full labels. It cannot confirm absence if rows were omitted, a scan was cut
-short, Chrome is loading or an attempted page read failed. With `no_browser`, it checks only the
-native UI. A successful wait covers only the observed view.
+short, Chrome is loading, its page bounds are missing or a page read failed. Visible embedded
+documents and open shadow trees make a page scan incomplete. Closed shadow roots can go undetected.
+With `no_browser`, only the native UI is checked. A successful wait covers only the observed view.
 
 Extracted controls omit values marked by Android password flags or input types (including visible
 passwords), HTML password inputs and inputs with current-password or new-password autocomplete.
-An app that removes every password marker can still expose a value.
+This can also hide a username or search value in a field marked as a visible password. The shell
+fallback lacks input types, so it omits native EditText and AutoCompleteTextView values and their
+descendants. An app using a custom control without password metadata can still expose a value.
 Screenshots, recorded network traffic and text supplied by the caller remain separate data sources.
 
 
@@ -218,19 +223,24 @@ without `--policy` takes the daemon's. The harness has no list of its own.
   turn it on.
 - Set `no_browser` to true for UI-only sessions. This disables DevTools page access and
   network recording for the lifetime of the session.
-- `screen_lock` takes an absolute file path in a trusted directory shared by display users. Each screen
-  request takes an exclusive advisory flock before any display access, including wake and darkening.
-  A busy display refuses the entire request immediately. The daemon discards old observations on
-  reacquisition and closes the accessibility helper before releasing the display. Reading recorded traffic with `net` is independent.
-- `screen_idle_ms` keeps that lock between requests for up to 300000 ms after completion (default 0).
-  With 0, the helper closes after each request and element ids expire. Set a positive idle time to
-  reuse ids between requests while ownership lasts. A guard or refusal releases ownership immediately. A busy request reserves a
-  retry for at most five seconds (or the shorter idle period) with a shared lock on the path plus
-  `.intent`. New sessions check that reservation before acquiring the lock. An owner yields when
-  its request finishes, before it renews or on idle expiry. A reservation never interrupts a running
-  request. Background users can yield by taking the intent file exclusively while acquiring the display.
-  A fresh acquisition stamps the file modification time. Use the kernel lock to check current ownership.
-  Stop and process exit release ownership. Keep both files in place.
+- `screen_lock` takes an absolute file path in a trusted directory. Run all participants as the
+  same OS user. The harness creates both lock files with owner-only permissions (0600).
+  Each request takes an exclusive advisory flock before any display access, including wake
+  and darkening. A busy display refuses the request immediately. The daemon closes the
+  accessibility helper before releasing the display and discards observations on reacquisition.
+  Reading recorded traffic with `net` is independent.
+- `screen_idle_ms` keeps the display between requests for up to 300000 ms after completion.
+  The default of 0 closes the helper and expires element ids after each request. Use `steps`
+  for a sequence under one lock, or a positive idle time to reuse ids while ownership lasts.
+  A guard or refusal releases ownership immediately.
+
+  When the display is busy and the intent file (the path plus `.intent`) is free, the session
+  reserves a retry with a shared lock on that file. The reservation lasts up to five seconds
+  even at zero idle, or less with a shorter positive idle time. An owner yields at request
+  completion, before renewal or at idle expiry. A reservation never interrupts a running
+  request. Background users can yield by taking the intent file exclusively while acquiring
+  the display. A fresh acquisition stamps the file modification time. Check the kernel lock
+  for current ownership. Stop and process exit release ownership. Keep both files in place.
 - `dark` (true or false; false when left out): before each command that reads or works the screen, and after its
   wake, the physical panel's power is turned off, the way scrcpy's `--turn-screen-off` does it (`SurfaceControl`'s
   `setDisplayPowerMode`, with the display tokens from the system server's `DisplayControl` on Android 14 and later),

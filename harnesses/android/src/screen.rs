@@ -10,6 +10,8 @@ use harness_kit::{Reason, Reply};
 
 type Reader = Option<Box<dyn crate::reader::Reader>>;
 
+const RETRY: Duration = Duration::from_secs(5);
+
 struct Idle {
     // Android allows only one UiAutomation connection. Drop the helper before
     // releasing the file so another session can connect immediately.
@@ -46,7 +48,24 @@ fn open(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+// A lease owner briefly probes the gate exclusively at request boundaries.
+// Give that probe one chance to clear. A shared reservation still blocks
+// both attempts and is never joined or displaced by a new session.
+fn take_gate(gate: &File) -> Result<(), TryLockError> {
+    match gate.try_lock() {
+        Err(TryLockError::WouldBlock) => {
+            std::thread::yield_now();
+            gate.try_lock()
+        }
+        result => result,
+    }
+}
+
 impl Screen {
+    pub(super) fn release_after_request(&self) -> bool {
+        self.idle.is_zero()
+    }
+
     pub(super) fn new(path: &Path, idle: Duration) -> Result<Self, String> {
         if !path.is_absolute() {
             return Err("screen_lock needs an absolute path".into());
@@ -143,7 +162,7 @@ impl Screen {
             (retry.file, true)
         } else {
             let gate = open(&self.path.with_added_extension("intent")).map_err(failed)?;
-            match gate.try_lock() {
+            match take_gate(&gate) {
                 Ok(()) => (gate, false),
                 Err(TryLockError::WouldBlock) => return Err(busy()),
                 Err(TryLockError::Error(e)) => return Err(Box::new(failed(e))),
@@ -158,18 +177,16 @@ impl Screen {
                 Ok((file, true))
             }
             Err(TryLockError::WouldBlock) => {
-                if !self.idle.is_zero() {
-                    if !reserved {
-                        gate.unlock().map_err(failed)?;
-                        match gate.try_lock_shared() {
-                            Ok(()) => {}
-                            Err(TryLockError::WouldBlock) => return Err(busy()),
-                            Err(TryLockError::Error(e)) => return Err(Box::new(failed(e))),
-                        }
+                if !reserved {
+                    gate.unlock().map_err(failed)?;
+                    match gate.try_lock_shared() {
+                        Ok(()) => {}
+                        Err(TryLockError::WouldBlock) => return Err(busy()),
+                        Err(TryLockError::Error(e)) => return Err(Box::new(failed(e))),
                     }
-                    let _ = gate.set_modified(std::time::SystemTime::now());
-                    self.hold(gate, true, None);
                 }
+                let _ = gate.set_modified(std::time::SystemTime::now());
+                self.hold(gate, true, None);
                 Err(busy())
             }
             Err(TryLockError::Error(e)) => Err(Box::new(failed(e))),
@@ -178,7 +195,9 @@ impl Screen {
 
     pub(super) fn finish(&self, file: File, reader: Reader, reason: Reason) {
         // A guard may need the owner's intervention immediately.
-        if matches!(reason, Reason::Guard | Reason::Refused) || self.retry_pending().unwrap_or(true)
+        if self.idle.is_zero()
+            || matches!(reason, Reason::Guard | Reason::Refused)
+            || self.retry_pending().unwrap_or(true)
         {
             drop(reader);
             let _ = file.unlock();
@@ -188,27 +207,24 @@ impl Screen {
     }
 
     fn hold(&self, file: File, reservation: bool, reader: Reader) {
-        if self.idle.is_zero() {
-            drop(reader);
-            let _ = file.unlock();
+        // Zero idle means no ownership between commands. Even such a session
+        // needs time to retry when another session owns the display.
+        let duration = if reservation && (self.idle.is_zero() || self.idle > RETRY) {
+            RETRY
         } else {
-            let duration = if reservation {
-                self.idle.min(Duration::from_secs(5))
-            } else {
-                self.idle
-            };
-            *self
-                .slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Idle {
-                reader,
-                file,
-                end: Instant::now() + duration,
-                reservation,
-            });
-            // A queued wake will also read the new deadline.
-            let _ = self.wake.try_send(());
-        }
+            self.idle
+        };
+        *self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Idle {
+            reader,
+            file,
+            end: Instant::now() + duration,
+            reservation,
+        });
+        // A queued wake will also read the new deadline.
+        let _ = self.wake.try_send(());
     }
 }
 
@@ -254,6 +270,25 @@ mod tests {
             .try_lock()
             .unwrap();
         drop(active);
+    }
+
+    #[test]
+    fn a_zero_idle_session_reserves_a_retry_but_never_keeps_the_display() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("display");
+        let owner = Screen::new(&path, Duration::from_mins(1)).unwrap();
+        let next = Screen::new(&path, Duration::ZERO).unwrap();
+        let (active, _) = owner.acquire(&mut None).unwrap();
+        owner.finish(active, None, Reason::Done);
+        assert!(next.acquire(&mut None).is_err());
+        // The old session yields instead of renewing, and cannot reacquire
+        // the now-free display ahead of the waiting request.
+        assert!(owner.acquire(&mut None).is_err());
+        assert!(owner.acquire(&mut None).is_err());
+        let (active, fresh) = next.acquire(&mut None).unwrap();
+        assert!(fresh);
+        next.finish(active, None, Reason::Done);
+        assert!(owner.acquire(&mut None).unwrap().1);
     }
 
     #[test]

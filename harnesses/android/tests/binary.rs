@@ -107,8 +107,7 @@ fn contention_refuses_before_darkening_or_wake_and_stop_releases_the_reservation
     let path = tmp.path().join("screen.lock");
     let file = std::fs::File::create(&path).unwrap();
     file.try_lock().unwrap();
-    let policy =
-        serde_json::json!({"screen_lock":path,"screen_idle_ms":60000,"dark":true,"wake":true});
+    let policy = serde_json::json!({"screen_lock":path,"dark":true,"wake":true});
     let dir = tmp.path().join("session");
     let run = |cmd: &str| {
         Command::new(BIN)
