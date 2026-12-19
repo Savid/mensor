@@ -77,7 +77,7 @@ def _document_url(node):
             url = urlsplit(raw)
             if url.scheme in ("http", "https") and url.hostname:
                 authority = url.netloc.rsplit("@", 1)[-1]
-                return url._replace(netloc=authority).geturl()[:2048]
+                return url._replace(netloc=authority).geturl()
     except (GLib.Error, ValueError, AttributeError, UnicodeError):
         pass
     return None
@@ -356,11 +356,12 @@ class Accessibility:
         players = {}
         sliders = {}
         nodes = {}
+        dialog_nodes = {}
         deadline = time.monotonic() + 1.5
         remaining = 512
         truncated = False
 
-        def visit(parent, depth, parent_name, page=False, player=None, viewport=None):
+        def visit(parent, depth, parent_name, page=None, player=None, viewport=None, dialog=False):
             nonlocal remaining, truncated, document, text_left, blocked
             for index in range(parent.get_child_count()):
                 if (remaining <= 0 or len(nodes) >= 128 or depth > 24
@@ -375,13 +376,20 @@ class Accessibility:
                 if _DEAD & states or _STATE.SHOWING not in states:
                     continue
                 role = child.get_role().value_nick
+                in_dialog = dialog
                 if role in _DIALOGS:
                     details["dialog"] = True
                     # A non-modal alert can be a banner above the page.
                     if role != "alert" or _STATE.MODAL in states:
-                        blocked = True
+                        blocked = in_dialog = True
                     if self._browser:
                         continue
+                # Reused object paths and window titles can survive navigation.
+                # Bind each descendant to its entire chain of documents.
+                scope = page
+                if role in _DOCUMENTS:
+                    url = _document_url(child)
+                    scope = self._ref("d", child, page, url)
                 if self._browser:
                     if role == "password-text":
                         continue
@@ -389,13 +397,13 @@ class Accessibility:
                         continue
                     if role in _DOCUMENTS:
                         if page:
-                            visit(child, depth + 1, "", True, viewport=_clip(viewport, _rect(child)))
+                            visit(child, depth + 1, "", scope, viewport=_clip(viewport, _rect(child)))
                             continue
                         if document is not None:
                             raise RuntimeError("ambiguous active browser document")
                         document = child
-                        details["url"] = _document_url(child)
-                        visit(child, depth + 1, "", True, viewport=_clip(bounds, _rect(child) or bounds))
+                        details["url"] = url[:2048] if url else None
+                        visit(child, depth + 1, "", scope, viewport=_clip(bounds, _rect(child) or bounds))
                         continue
                     if page and read_text and text_left > 0 and role in _PROSE:
                         line = _prose(child, viewport, text_left)
@@ -405,24 +413,27 @@ class Accessibility:
                     if (page and role == "slider" and parent.get_role().value_nick == "panel"
                             and _inside(child, _clip(viewport, _rect(parent)))
                             and _clean(child.get_name()).casefold() in ("position", "seek", "playback position")):
-                        panel = self._ref("p", parent)
+                        panel = self._ref("p", parent, page)
                         sliders[panel] = sliders.get(panel, 0) + 1
                     if not (role in _CONTROLS if page else role == "page-tab"):
-                        group = self._ref("p", child) if role in ("video", "audio") else player
+                        group = self._ref("p", child, page) if role in ("video", "audio") else player
                         visit(child, depth + 1, "", page, group, viewport)
                         continue
-                element, _ = self._element(info["window"], child, states, role)
+                owner = (info["window"], scope) if scope else info["window"]
+                element, _ = self._element(owner, child, states, role)
                 if element is None:
                     continue
                 if element:
                     if element["role"] == "label" and element["name"] == parent_name:
                         continue
-                    nodes[element["id"]] = element, child
+                    nodes[element["id"]] = element, child, owner
+                    if in_dialog:
+                        dialog_nodes[element["id"]] = nodes[element["id"]]
                     if (self._browser and page and role in ("button", "toggle-button")
                             and element["activate"] and not element["disabled"]
                             and element["name"].casefold() in ("play", "pause")
                             and _inside(child, viewport)):
-                        group = player or self._ref("p", parent)
+                        group = player or self._ref("p", parent, page)
                         players.setdefault(group, []).append((element, bool(player)))
                     if self._browser and element["role"] == "page-tab":
                         details["tabs"].append(dict(id=element["id"], title=element["name"],
@@ -431,10 +442,17 @@ class Accessibility:
                     if role == "password-text" or (self._browser and (
                             role in ("page-tab", "entry", "text") or _STATE.EDITABLE in states)):
                         continue
-                visit(child, depth + 1, element.get("name", ""), page, player, viewport)
+                visit(child, depth + 1, element.get("name", ""), scope, player, viewport, in_dialog)
 
-        visit(window, 1, info["title"])
-        if self._browser and document is None and not details["tabs"]:
+        visit(window, 1, info["title"], dialog=blocked)
+        if blocked:
+            # A dialog can appear after its background in tree order.
+            # Only look exposes the dialog's own controls.
+            nodes = dialog_nodes
+            if self._browser:
+                nodes = {}
+                details["tabs"] = []
+        elif self._browser and document is None and not details["tabs"]:
             raise RuntimeError("browser exposes no accessible document or tabs")
         if paragraphs and not blocked:
             details["document_text"] = "\n".join(paragraphs)
@@ -445,9 +463,7 @@ class Accessibility:
             first, native = buttons[0]
             actions = {b["name"].casefold() for b, _ in buttons}
             if len(actions) == 1 and len(buttons) <= 2 and (native or sliders.get(group) == 1):
-                # A tab can navigate without changing its title or control paths.
-                identity = self._ref("p", document, details["url"], group)
-                details["playback"] = dict(player=identity, element=first["id"], action=actions.pop())
+                details["playback"] = dict(player=group, element=first["id"], action=actions.pop())
         return info, nodes, truncated, details
 
     @_safe
@@ -464,7 +480,7 @@ class Accessibility:
         self._browser = browser
         info, nodes, truncated, details = self._scan(read_text=read_text)
         if terminal_text and not truncated and not details.get("dialog"):
-            terminals = [n for e, n in nodes.values() if e["role"] == "terminal" and e["focused"]]
+            terminals = [n for e, n, _ in nodes.values() if e["role"] == "terminal" and e["focused"]]
             if len(terminals) == 1:
                 text = _terminal_text(terminals[0])
                 if text is not None:
@@ -473,7 +489,7 @@ class Accessibility:
             raise self.Transition("active window changed during observation")
         self.observed_window = info.pop("_identity")
         self._seen = set(nodes)
-        elements = [e for e, _ in nodes.values() if not browser or e["role"] != "page-tab"]
+        elements = [e for e, _, _ in nodes.values() if not browser or e["role"] != "page-tab"]
         return dict(info, elements=elements, truncated=truncated, **details)
 
     def _target(self, ident, playback=None):
@@ -486,8 +502,8 @@ class Accessibility:
             raise ValueError("stale element, look again")
         # Scanning other controls can take time. Recheck this exact object
         # and its action immediately before sending anything.
-        _, node = nodes[ident]
-        element, action = self._element(info["window"], node)
+        _, node, owner = nodes[ident]
+        element, action = self._element(owner, node)
         if not element or element["id"] != ident or info != self._current()[0]:
             raise ValueError("stale element, look again")
         if element["disabled"]:

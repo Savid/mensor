@@ -188,6 +188,52 @@ class BrowserTest(unittest.TestCase):
             self.reader.activate(control["element"], playback=control)
         play.do_action.assert_not_called()
 
+    def test_embedded_dialog_supersedes_the_page_but_look_can_act_on_the_dialog(self):
+        send = self.visible("button", "Send")
+        doc = self.visible("document-web", "", send)
+        self.tree = self.visible("frame", "", doc)
+        ident = self.reader.browser()["elements"][0]["id"]
+        cancel = self.visible("button", "Cancel")
+        dialog = self.node("dialog", "Confirm", cancel, states=[self.state.MODAL])
+        self.tree = self.visible("frame", "", doc, dialog)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            self.reader.activate(ident)
+        send.do_action.assert_not_called()
+        self.assertEqual(self.reader.browser()["elements"], [])
+        controls = self.reader.look()["elements"]
+        self.assertNotIn("Send", [e["name"] for e in controls])
+        self.reader.activate(next(e["id"] for e in controls if e["name"] == "Cancel"))
+        cancel.do_action.assert_called_once_with(0)
+
+    def test_navigation_invalidates_reused_document_controls(self):
+        link = self.node("link", "Next")
+        field = self.node("entry", "", states=[self.state.EDITABLE])
+        doc = self.node("document-web", "", link, field)
+        doc.is_document.return_value = True
+        self.tree = self.node("frame", "", doc)
+        for observe in (self.reader.browser, self.reader.look):
+            doc.get_document_attribute_value.return_value = "https://example.org/one"
+            controls = {e["role"]: e["id"] for e in observe()["elements"]}
+            doc.get_document_attribute_value.return_value = "https://example.org/two"
+            with self.assertRaisesRegex(ValueError, "stale"):
+                self.reader.activate(controls["link"])
+            with self.assertRaisesRegex(ValueError, "stale"):
+                self.reader.set_text(controls["entry"], "text")
+        link.do_action.assert_not_called()
+        field.set_text_contents.assert_not_called()
+
+    def test_playback_rejects_navigation_in_an_embedded_document(self):
+        play = self.visible("button", "Play")
+        inner = self.visible("document-frame", "", self.node("video", "", play))
+        inner.is_document.return_value = True
+        inner.get_document_attribute_value.return_value = "https://example.org/one"
+        self.tree = self.visible("frame", "", self.visible("document-web", "", inner))
+        control = self.reader.browser()["playback"]
+        inner.get_document_attribute_value.return_value = "https://example.org/two"
+        with self.assertRaisesRegex(ValueError, "player changed"):
+            self.reader.activate(control["element"], playback=control)
+        play.do_action.assert_not_called()
+
     def test_playback_requires_player_context_and_no_modal(self):
         play = self.visible("button", "Play")
         video = self.node("video", "", play)
