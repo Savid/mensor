@@ -53,9 +53,9 @@ pub struct Hosting {
     max_wakes: usize,
     /// How many times in a row a mind asks its model again by itself, after
     /// a failure that may pass: busy, overloaded or unreachable. It waits
-    /// as long as the API asks, or 30 seconds doubling up to five minutes.
-    /// The next such failure stops it until it is prompted. 0 stops it at
-    /// the first.
+    /// 30 seconds doubling up to five minutes, or as long as the API asks
+    /// when that is longer. The next such failure stops it until it is
+    /// prompted. 0 stops it at the first.
     #[arg(long, default_value_t = 10)]
     max_retries: usize,
     /// The model every mind asks, unless it was made with its own. A name

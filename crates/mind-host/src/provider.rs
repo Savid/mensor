@@ -81,11 +81,24 @@ impl Provider {
             value.set_sensitive(true);
             sending = sending.header(*name, value);
         }
-        let lost = |error: reqwest::Error| error.without_url().to_string();
+        // A request the client gave up on in time may have been answered
+        // in part, and billed: one that never connected was not.
+        let lost = |error: reqwest::Error| {
+            let billed = error.is_timeout() && !error.is_connect();
+            (error.without_url().to_string(), billed)
+        };
         let sent = Instant::now();
         let mut response = match sending.send().await {
             Ok(response) => response,
-            Err(error) => return Ok((Answer::Unreachable(lost(error)), (None, sent.elapsed()))),
+            Err(error) => {
+                let (detail, billed) = lost(error);
+                let answer = if billed {
+                    Answer::BrokeOff(detail)
+                } else {
+                    Answer::Unreachable(detail)
+                };
+                return Ok((answer, (None, sent.elapsed())));
+            }
         };
         let status = response.status();
         let header = |name: &str| {
@@ -93,6 +106,7 @@ impl Provider {
             Some(value.to_owned())
         };
         let retry_after = header(RETRY_AFTER.as_str());
+        let should_retry = header("x-should-retry");
         let request_id = header("request-id").or_else(|| header("x-request-id"));
         let kind = header(CONTENT_TYPE.as_str()).unwrap_or_default();
         let body = if status.is_success() && kind.starts_with("text/event-stream") {
@@ -105,7 +119,7 @@ impl Provider {
                             first.get_or_insert_with(|| sent.elapsed());
                         }
                     }
-                    Ok(None) => break reading.finish(),
+                    Ok(None) => break reading.finish().map_err(|lost| (lost, false)),
                     Err(error) => break Err(lost(error)),
                 }
             }
@@ -116,10 +130,13 @@ impl Provider {
             Ok(body) => Answer::Response {
                 status: status.as_u16(),
                 retry_after,
+                should_retry,
                 request_id,
                 body,
             },
-            Err(lost) => Answer::Unreachable(lost),
+            // The model began to answer: the reply's first token came.
+            Err((lost, billed)) if billed || first.is_some() => Answer::BrokeOff(lost),
+            Err((lost, _)) => Answer::Unreachable(lost),
         };
         Ok((answer, (first, sent.elapsed())))
     }
@@ -319,6 +336,59 @@ mod tests {
         );
         assert_eq!((reply.usage.input, reply.usage.output), (9, 2));
         assert!(reply.usage.first_token_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_stream_cut_off_after_the_model_began_may_have_been_billed() {
+        let started = json!({"type": "message_start", "message": {"content": []}});
+        let began = json!({"type": "content_block_start", "index": 0,
+                           "content_block": {"type": "text", "text": ""}});
+        let cut = |events: &[&Value]| {
+            let events: Vec<String> = (events.iter())
+                .map(|event| format!("event: {}\ndata: {event}\n\n", event["type"]))
+                .collect();
+            events.concat()
+        };
+        for (stream, may_pass) in [(cut(&[&started]), true), (cut(&[&started, &began]), false)] {
+            let router = axum::Router::new().route(
+                "/v1/messages",
+                post(move || async move { ([("content-type", "text/event-stream")], stream) }),
+            );
+            let model = Provider::new(Config {
+                base_url: serve(router).await,
+                max_retries: 0,
+                ..config()
+            })
+            .unwrap();
+            let error = (model.call(request(), Box::new(|_, _| {})).await).unwrap_err();
+            assert_eq!(error.transient, may_pass, "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_api_that_says_not_to_retry_is_asked_once() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let router = axum::Router::new()
+            .route(
+                "/v1/messages",
+                post(|State(calls): State<Arc<AtomicU32>>| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        [("x-should-retry", "false")],
+                        Json(json!({"type": "error", "error": {"type": "api_error", "message": "broke"}})),
+                    )
+                }),
+            )
+            .with_state(Arc::clone(&calls));
+        let model = Provider::new(Config {
+            base_url: serve(router).await,
+            ..config()
+        })
+        .unwrap();
+        let error = (model.call(request(), Box::new(|_, _| {})).await).unwrap_err();
+        assert!(!error.transient);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

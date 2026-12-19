@@ -219,7 +219,7 @@ nothing: it joins the next request. Only an interrupt, or the model's
 | `--no-fallbacks` | off | Turns off the API's fallback model for a request Claude declines. |
 | `--mind-tools` | `fork,spawn,clone_hand,release_hand,tell,wait` | A comma list of the mind's own tools to offer: any of those six, and `background`, which brings `cancel` with it. `''` offers none. |
 | `--max-wakes` | `5` | How many returns from the background may wake a mind at rest after the owner last wrote. `0` lets none. Those past it wait for the owner's next prompt. |
-| `--max-retries` | `10` | How many times in a row a mind asks a busy or unreachable model again by itself, after a wait of 30 seconds doubling to five minutes, or what `retry-after` asks: up to 37 minutes of waits by default. `0` stops at the first failure, as any other failure does. |
+| `--max-retries` | `10` | How many times in a row a mind asks a busy or unreachable model again by itself, after a wait of 30 seconds doubling to five minutes, or a longer `retry-after`: 28 to 37 minutes of waits by default without one. `0` stops at the first failure, as any other failure does. |
 | `--max-forks` | `64` | Total child minds under one root, forked or spawned; each fork or spawn splits what's left between parent and children. `0` none; `unlimited` leaves it to the hand's `clone`. |
 | `--max-clones` | `4` | A mind's `clone_hand` clones not yet released. |
 | `--tool-images` | the API's | Where the model is shown the images a tool returned: `tool`, in its result, or `user`, in the user's turn after the step's results. By default `tool` for the Messages and Responses APIs, and `user` for Chat Completions, which refuses an image in a tool message. |
@@ -264,19 +264,25 @@ images.
 A model that is busy, overloaded or unreachable (408, 409, 429, 5xx, a
 lost connection) is asked again a few times within the request, about 15
 seconds in all, or after the `retry-after` it asks for when that is two
-minutes at most. If it still fails, or asks for longer, the mind waits and asks again by itself,
-so one outage does not stall a tree of forked minds until someone notices.
-It waits as long as the API's `retry-after` asks, up to an hour, or else 30
-seconds, doubling up to five minutes, less up to a quarter that each mind's
-name decides, so that children that failed together ask again apart. Its
-state is `retrying` meanwhile, and a parent's `wait` hears it as retrying,
-not at rest. The owner's prompt or an interrupt cuts the wait short; a
-message from a parent or a child joins the request after it. A restarted
-host waits the whole time again. After `--max-retries` such failures in a
-row it stops, as any other failure stops the turn until a prompt: a bad
-key (401), a missing model (404), a spent account (`insufficient_quota`)
-or a request the API refuses. A reply or the owner's prompt renews the
-count.
+minutes at most. The API's `x-should-retry` overrides the status either
+way. If the model still fails, or asks for a longer wait, the mind waits
+and asks again by itself, so one outage does not stall a tree of forked
+minds until someone notices. It waits 30 seconds, doubling up to five
+minutes, less up to a quarter that each mind's name decides, so that
+children that failed together ask again apart; or as long as
+`retry-after` asks, up to an hour, when that is longer. Its state is
+`retrying` meanwhile, and a parent's `wait` hears it as retrying, not at
+rest. The owner's prompt or an interrupt cuts the wait short; a message
+from a parent or a child joins the request after it. A restarted host, or
+a mind that rested with no hand, waits the whole time again.
+
+After `--max-retries` such failures in a row the mind stops, as any other
+failure stops the turn until a prompt. So does at once a request that may
+have been billed: a reply cut off after the model began, or one the host
+gave up waiting for. And so do a bad key (401), a missing model (404), a
+spent account (`insufficient_quota`, or Claude's
+`enforced_spend_limit_reached`) and a request the API refuses. A reply, a
+summary or the owner's prompt renews the count.
 
 ### Long conversations
 

@@ -81,7 +81,9 @@ which the worker does not wake for.
   model is still busy or unreachable after its retries, the mind waits, as
   on a host, and the object sets the alarm for the end of that wait, which
   asks it again. A prompt sets the alarm for now, and so cuts the wait
-  short. An object stopped mid-wait wakes on that alarm too.
+  short. An object stopped mid-wait wakes on that alarm too. A request
+  that ran out of its four minutes, or broke off after the model began,
+  may have been billed: the mind stops after it, as for any failure.
 - **A stop is recovered.** Work sets the alarm `MENSOR_RECOVERY_MS` ahead,
   so an object stopped by a deploy, crash or eviction wakes and goes on:
 
