@@ -164,10 +164,10 @@ pub(super) fn commands() -> Vec<Spec> {
             320,
             2560,
         )),
-        point(Spec::new("click", "Click in the last screenshot."))
+        point(Spec::new("click", "Click in the last screenshot. Context menus require button=right."))
             .field(Field::choice(
                 "button",
-                "Default left.",
+                "Mouse button. Omitted means left. Right opens a context menu where available.",
                 &["left", "middle", "right"],
             ))
             .field(Field::flag("double", "Click twice.")),

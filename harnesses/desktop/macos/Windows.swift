@@ -63,6 +63,7 @@ extension Desktop {
             if !pending.isEmpty { break }
         }
         let skipped = Array(ids.dropFirst(closed.count + pending.count))
+        cycles.closed(closed)
         var facts: Object = ["closed": closed, "pending": pending, "skipped": skipped]
         if !closed.isEmpty || !pending.isEmpty { facts["sent"] = "close" }
         if let current = try? state() { facts.merge(current) { first, _ in first } }

@@ -92,6 +92,10 @@ A new session can explicitly allow a small set of installed bundle IDs.
   regular app owner. Keyboard input also needs a stable focused
   accessibility element. A blinking caret or animation can invalidate the
   frame. `primary` maps to Command. Chords use US physical key positions.
+  Click results include the actual button and click count flag. After two
+  cycles where the same click switches to a different window and the
+  harness closes it, an identical third click returns `bound` without
+  input. A different gesture or a new lease clears that history.
 - Approve permissions only in the intended macOS session. If access is
   missing, check Privacy & Security in the guest, then restart the helper
   with `release`. The adapter never approves a permission dialog.

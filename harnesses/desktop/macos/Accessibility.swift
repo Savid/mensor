@@ -58,8 +58,8 @@ extension Desktop {
         guard AXIsProcessTrusted() else { throw Refusal("Accessibility permission required on the Mac") }
         let app = AXUIElementCreateApplication(front.pid)
         AXUIElementSetMessagingTimeout(app, 0.25)
-        guard let window = element(app, kAXFocusedWindowAttribute) else {
-            throw Refusal("No accessible focused window")
+        guard let window = element(app, kAXFocusedWindowAttribute), frameOf(window) == front.rect else {
+            throw Refusal("Accessible window does not match the foreground. A popup may cover it.")
         }
         let children = attribute(window, kAXChildrenAttribute) as? [AXUIElement] ?? []
         let sheets = children.filter { attribute($0, kAXRoleAttribute) as? String == kAXSheetRole }

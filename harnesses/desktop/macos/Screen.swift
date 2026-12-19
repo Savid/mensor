@@ -28,6 +28,43 @@ struct Frame {
     }
 }
 
+// A screenshot, a focus check and a new frame ID do not break an open/close
+// cycle. Count only confirmed returns from a different window.
+struct ClickCycles {
+    struct Target: Equatable {
+        let display: CGDirectDisplayID
+        let source: String?
+        let point: CGPoint
+        let button: String
+        let double: Bool
+    }
+    private var target: Target?
+    private var awaitingWindow = false
+    private var opened: String?
+    private var repeats = 0
+
+    func blocked(_ next: Target) -> Bool { repeats >= 2 && target == next }
+
+    mutating func clicked(_ next: Target) {
+        if next != target { repeats = 0 }
+        target = next
+        awaitingWindow = true
+        opened = nil
+    }
+
+    mutating func observed(_ front: String?) {
+        guard awaitingWindow, let target, let front, front != target.source else { return }
+        opened = front
+        awaitingWindow = false
+    }
+
+    mutating func closed(_ ids: [String]) {
+        if let opened, ids.contains(opened) { repeats += 1 }
+        awaitingWindow = false
+        opened = nil
+    }
+}
+
 enum Keyboard {
     // US physical key positions for chords. Text goes through Unicode events.
     static let codes: [String: CGKeyCode] = [
@@ -110,6 +147,7 @@ extension Desktop {
               data.count <= 3 * 1024 * 1024 else { throw Refusal("Frame too large. Request a smaller size.") }
         frame = next
         lastFront = next.front
+        cycles.observed(next.front?.id)
         var facts = extra
         facts["frame"] = next.token
         facts["width"] = next.image.width
@@ -124,6 +162,7 @@ extension Desktop {
     func changed() async throws -> Object {
         reset()
         guard auto else { throw Refusal("Stale frame. Take a screenshot.") }
+        await events.settle(since: beforeInput, milliseconds: 140)
         var result = try await snapshot([:], ["input_sent": false])
         result["reason"] = "changed"
         result["detail"] = "Frame or focus changed. No input sent."
@@ -197,12 +236,20 @@ extension Desktop {
                 return e
             }
             if cmd == "click" {
-                for count in 1...((args["double"] as? Bool == true) ? 2 : 1) {
+                let target = ClickCycles.Target(display: previous.display, source: previous.front?.id,
+                    point: pt, button: button, double: args["double"] as? Bool == true)
+                if cycles.blocked(target) {
+                    return reply(["input_sent": false, "button": button], "bound",
+                                 "Repeated click and window close at the same point. No input sent.")
+                }
+                cycles.clicked(target)
+                for count in 1...(target.double ? 2 : 1) {
                     for e in try [event(down), event(up)] {
                         e.setIntegerValueField(.mouseEventClickState, value: Int64(count))
                         e.post(tap: .cghidEventTap)
                     }
                 }
+                return await after(["sent": cmd, "button": button, "double": target.double])
             } else if cmd == "move" {
                 try event(.mouseMoved).post(tap: .cghidEventTap)
             } else {

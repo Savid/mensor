@@ -67,7 +67,31 @@ struct Tests {
         precondition(desktop.links.isEmpty && desktop.observedDocument == nil)
     }
 
+    static func checkClickCycles() {
+        func click(_ button: String) -> ClickCycles.Target {
+            .init(display: 1, source: nil, point: CGPoint(x: 100, y: 120), button: button, double: false)
+        }
+        var cycles = ClickCycles()
+        let left = click("left")
+        for _ in 0..<4 {
+            cycles.clicked(left)
+            cycles.observed(nil)
+            cycles.closed(["unrelated"])
+        }
+        for id in ["w1", "w2"] {
+            precondition(!cycles.blocked(left))
+            cycles.clicked(left)
+            cycles.observed(id)
+            cycles.observed(id)
+            cycles.closed([id])
+        }
+        precondition(cycles.blocked(left) && !cycles.blocked(click("right")))
+        cycles.clicked(click("right"))
+        precondition(!cycles.blocked(left))
+    }
+
     @MainActor static func main() async throws {
+        checkClickCycles()
         await checkObservation()
         checkDocument()
         // None of these requests may inspect or control a real desktop.

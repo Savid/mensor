@@ -30,6 +30,7 @@ struct Window: Equatable {
 final class Desktop {
     let policy: Object
     let events = Observation()
+    var cycles = ClickCycles()
     var baseline: UInt64 = 0
     var beforeInput: UInt64 = 0
     private var expiry: Task<Void, Never>?
@@ -96,6 +97,7 @@ final class Desktop {
         let front = foreground(rows)
         listed = Array(rows.prefix(128))
         lastFront = front
+        cycles.observed(front?.id)
         closeable.removeAll()
         let deadline = ContinuousClock.now + .milliseconds(600)
         return ["windows": listed.map { window in
@@ -281,6 +283,8 @@ final class Desktop {
         beforeInput = events.revision
         do {
             let answer = try await perform(cmd, args)
+            if let facts = answer["facts"] as? Object, let sent = facts["sent"] as? String,
+               sent != "click" && sent != "close" { cycles = ClickCycles() }
             if watching { baseline = events.revision }
             if fresh && cmd == "status" { stopObserving() }
             else { armExpiry() }
@@ -303,6 +307,7 @@ final class Desktop {
     private func stopObserving() {
         expiry?.cancel()
         events.stop()
+        cycles = ClickCycles()
         baseline = events.revision
         reset()
     }
