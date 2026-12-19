@@ -19,10 +19,36 @@ struct Frame {
                        y: native.minY + (CGFloat(y) + 0.5) * native.height / CGFloat(image.height))
     }
 
-    func matches(_ newer: Frame) -> Bool {
+    func matches(_ newer: Frame, scrollAt point: CGPoint? = nil) -> Bool {
         guard front == newer.front, desktopOwner == newer.desktopOwner,
               display == newer.display, native == newer.native,
-              newer.pixelsChanged(from: self) == false else { return false }
+              let changed = newer.pixelsChanged(from: self) else { return false }
+        if !changed { return true }
+        guard let point, let front, front.rect.contains(point), native.contains(point) else { return false }
+        return smallMotion(in: newer.image, awayFrom: point)
+    }
+
+    // Only wheel events may tolerate motion. All pixels near the pointer
+    // must agree, even if a single pixel changed. Ignore row padding.
+    private func smallMotion(in next: CGImage, awayFrom point: CGPoint) -> Bool {
+        let w = image.width, h = image.height, stride = image.bytesPerRow
+        guard image.bitsPerPixel == 32, next.bitsPerPixel == 32,
+              image.bitmapInfo == next.bitmapInfo, stride == next.bytesPerRow, stride >= w * 4,
+              let a = image.dataProvider?.data, let b = next.dataProvider?.data,
+              CFDataGetLength(a) >= stride * h, CFDataGetLength(b) >= stride * h,
+              let lhs = CFDataGetBytePtr(a), let rhs = CFDataGetBytePtr(b) else { return false }
+        let x = Int((point.x - native.minX) * CGFloat(w) / native.width)
+        let y = Int((point.y - native.minY) * CGFloat(h) / native.height)
+        var budget = w * h / 200
+        for row in 0..<h {
+            let left = lhs + row * stride, right = rhs + row * stride
+            if memcmp(left, right, w * 4) == 0 { continue }
+            for col in 0..<w where memcmp(left + col * 4, right + col * 4, 4) != 0 {
+                if abs(col - x) <= 32 && abs(row - y) <= 32 { return false }
+                budget -= 1
+                if budget < 0 { return false }
+            }
+        }
         return true
     }
 
@@ -187,7 +213,9 @@ extension Desktop {
         }
         reset()
         let next = try await capture(max(previous.image.width, previous.image.height))
-        guard previous.matches(next) else { return try await changed(button: requested) }
+        let wheel = cmd == "scroll" && policy["allow_motion"] as? Bool == true
+        let point = wheel ? try previous.point(args) : nil
+        guard previous.matches(next, scrollAt: point) else { return try await changed(button: requested) }
         // A regular app can own the desktop while all windows are closed.
         // Permit a mouse action only if the same app still owns it.
         guard previous.front != nil || (previous.desktopOwner != nil && previous.desktopOwner == regularOwner) else {

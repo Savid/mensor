@@ -16,16 +16,36 @@ struct WebLink {
 
     // A transparent overlay, menu or sticky header can cover a visible link.
     // The hit may be on the link's text or image, so check its parents too.
-    func hit() -> Bool {
+    var hitPoints: [CGPoint] {
+        let dx = max(0, rect.width / 2 - 6), dy = max(0, rect.height / 2 - 6)
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        var points = [center]
+        if dy > 0 {
+            points.append(CGPoint(x: center.x, y: center.y + dy))
+            points.append(CGPoint(x: center.x, y: center.y - dy))
+        }
+        if dx > 0 {
+            points.append(CGPoint(x: center.x - dx, y: center.y))
+            points.append(CGPoint(x: center.x + dx, y: center.y))
+        }
+        return points
+    }
+
+    // These points only establish visibility. The action always goes to
+    // the revalidated AX element and never to a guessed screen coordinate.
+    func hit(until end: ContinuousClock.Instant) -> Bool {
         let system = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(system, 0.15)
-        var item: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(system, Float(rect.midX), Float(rect.midY), &item) == .success
-            else { return false }
-        for _ in 0..<12 {
-            guard let current = item else { return false }
-            if CFEqual(node, current) { return true }
-            item = element(current, kAXParentAttribute)
+        AXUIElementSetMessagingTimeout(system, 0.10)
+        for point in hitPoints {
+            guard ContinuousClock.now < end else { return false }
+            var item: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &item) == .success
+                else { continue }
+            for _ in 0..<12 {
+                guard let current = item, ContinuousClock.now < end else { break }
+                if CFEqual(node, current) { return true }
+                item = element(current, kAXParentAttribute)
+            }
         }
         return false
     }
@@ -96,6 +116,8 @@ struct Document {
     }
 }
 
+struct DocumentDialog: Error {}
+
 extension Desktop {
     func scanDocument(_ front: Window, until deadline: ContinuousClock.Instant) throws -> Document {
         guard AXIsProcessTrusted() else { throw Refusal("Accessibility permission required on the Mac") }
@@ -120,7 +142,7 @@ extension Desktop {
             if role == kAXSheetRole || role == "AXDialog" || subrole == "AXDialog" ||
                 subrole == "AXSystemDialog" || subrole == "AXApplicationAlertDialog" ||
                 attribute(node, kAXModalAttribute) as? Bool == true {
-                throw Refusal("Dialog present. Inspect the focused window.")
+                throw DocumentDialog()
             }
             if subrole == kAXSecureTextFieldSubrole ||
                 ["AXTextField","AXTextArea","AXComboBox","AXSearchField"].contains(role) { continue }
@@ -161,14 +183,51 @@ extension Desktop {
         return page
     }
 
+    // A sheet can be in its dismissal animation just as the page loads.
+    // Only a read may wait it out. A link press never retries a scan.
+    func readBrowser() async throws -> Object {
+        let end = ContinuousClock.now + .milliseconds(850)
+        let initial = try windows()
+        guard let original = foreground(initial) else { throw Refusal("No focused window") }
+        do { return reply(try browserState(until: end)) }
+        catch is DocumentDialog {
+            guard auto else { throw DocumentDialog() }
+            let until = min(end, ContinuousClock.now + .milliseconds(470))
+            for _ in 0..<4 {
+                guard ContinuousClock.now < until else { break }
+                await events.next(since: events.revision, until: min(until, .now + .milliseconds(140)))
+                // A native sheet can have its own window ID. Only follow it
+                // back to an existing window of the same app after it vanishes.
+                let rows = try windows()
+                guard let front = foreground(rows), front.pid == original.pid,
+                      initial.contains(where: { $0.id == front.id }) else {
+                    throw Refusal("Window changed during observation")
+                }
+                if front.id == original.id && front.rect != original.rect { continue }
+                if front.id != original.id && rows.contains(where: { $0.id == original.id }) { continue }
+                do { return reply(try browserState(until: end)) }
+                catch is DocumentDialog { continue }
+            }
+            reset()
+            let facts: Object = ["dialog_present": true, "elements": [Object]()]
+            var result = reply(facts, "changed", "Dialog obscures the document. No links available.")
+            if images, let shot = try? await snapshot([:], facts) {
+                result["facts"] = shot["facts"]
+                result["image"] = shot["image"]
+            }
+            return result
+        }
+    }
+
     func browserState(until deadline: ContinuousClock.Instant = .now + .milliseconds(850)) throws -> Object {
         resetTargets()
         let page = try scanDocument(current(), until: deadline)
         let busy = page.busy
         let prefix = "l\(UInt32.random(in: 100000...999999))"
+        let hitDeadline = min(deadline, ContinuousClock.now + .milliseconds(180))
         let elements: [Object] = page.links.enumerated().map { i, link in
             let id = "\(prefix)-\(i)"
-            let allowed = !readOnly && !busy && !page.truncated
+            let allowed = !readOnly && !busy && !page.truncated && link.hit(until: hitDeadline)
             if allowed { links[id] = link }
             return ["id": id, "role": "AXLink", "name": link.label, "activate": allowed]
         }
@@ -186,8 +245,13 @@ extension Desktop {
         guard try current() == old.window else { throw Refusal("Window changed") }
         let page = try scanDocument(old.window, until: .now + .milliseconds(850))
         guard !page.truncated, !page.busy, page.url == old.url, CFEqual(old.root, page.root),
-              let target = page.links.first(where: { $0.matches(link) }), target.hit(),
-              attribute(target.node, "AXURL") as? URL == link.destination,
+              let target = page.links.first(where: { $0.matches(link) }) else {
+            throw Refusal("Link or document changed. No input sent.")
+        }
+        guard target.hit(until: .now + .milliseconds(180)) else {
+            throw Refusal("Cannot verify an exposed part of this link. No input sent.")
+        }
+        guard attribute(target.node, "AXURL") as? URL == link.destination,
               attribute(page.root, "AXURL") as? URL == old.url, try current() == old.window else {
             throw Refusal("Link, document or visible target changed. No input sent.")
         }

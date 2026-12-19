@@ -80,6 +80,11 @@ A new session can explicitly allow a small set of installed bundle IDs.
   text and headings. A busy or incomplete scan offers no link actions.
   `activate` rechecks the window, document, URL, label, destination,
   geometry and accessibility hit at the visible link before pressing it.
+  Visibility is probed at the centre and inset edges of the clipped link.
+  An unverified or fully covered link has no action. The helper presses
+  the native element only. In automatic observation mode, `browser_state`
+  briefly rechecks a closing dialog. A persistent dialog returns
+  `dialog_present` with no links. An action never waits through a dialog.
   `look` exposes the surrounding native controls separately.
 - In `auto_observe` sessions the helper listens for foreground and AX
   notifications between operations. With image permission it also compares
@@ -101,7 +106,10 @@ A new session can explicitly allow a small set of installed bundle IDs.
   image and foreground app. Mouse actions on an empty desktop require a stable
   regular app owner. Keyboard input also needs a stable focused
   accessibility element. A blinking caret or animation can invalidate the
-  frame. `primary` maps to Command. Chords use US physical key positions.
+  frame. With `allow_motion`, only wheel scrolling in the same foreground
+  window tolerates up to 0.5% changed pixels. A 32-pixel radius around
+  the pointer must stay identical on both axes. Clicks, keys, page keys
+  and typing still require an exact frame. `primary` maps to Command. Chords use US physical key positions.
   Click results include the actual button and click count flag. After two
   cycles where the same click switches to a different window and the
   harness closes it, an identical third click returns `bound` without
@@ -121,5 +129,5 @@ A new session can explicitly allow a small set of installed bundle IDs.
   the preview. The stream never accepts commands or creates input frames.
 - The initial backend does not implement drag, the separate
   shortcut operation, browser tab management, terminal text, media
-  controls, AT-SPI app restrictions or Linux motion tolerances. Use `key`
+  controls, AT-SPI app restrictions or Linux target checks. Use `key`
   with a current frame for chords. Unsupported requests are refused.

@@ -324,6 +324,9 @@ final class Desktop {
             return answer
         } catch let panel as SystemPanel {
             return await guarded(panel)
+        } catch is DocumentDialog {
+            reset()
+            throw Refusal("Dialog present. No input sent.")
         } catch {
             if fresh { stopObserving() }
             throw error
@@ -357,7 +360,7 @@ final class Desktop {
         case "state", "windows": return reply(try state())
         case "wait": return try await waitFor(args)
         case "look": return reply(try look())
-        case "browser_state": return reply(try browserState())
+        case "browser_state": return try await readBrowser()
         case "apps":
             let apps = installed()
             return reply(["apps": apps.keys.sorted().prefix(256).map {

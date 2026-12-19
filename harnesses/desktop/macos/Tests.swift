@@ -53,6 +53,11 @@ struct Tests {
         let window = Window(pid: 0, number: 1, app: "fixture", title: "Test", rect: .zero)
         var doc = Document(root: root, url: url, window: window)
         let link = WebLink(node: root, label: "Story", destination: url, rect: .zero)
+        let partial = WebLink(node: root, label: "Test", destination: url,
+                              rect: CGRect(x: 10, y: 20, width: 100, height: 140))
+        let points = partial.hitPoints
+        precondition(points.allSatisfy { partial.rect.contains($0) })
+        precondition(points.contains { $0.y > 140 } && points.contains { $0.y < 40 })
         doc.links = [link]
         doc.lines = ["Visible text"]
         precondition(doc.contains("Story", readText: false))
@@ -160,6 +165,20 @@ struct Tests {
         context.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
         context.fill(CGRect(x: 0, y: 0, width: 1, height: 1))
         precondition(!first.matches(makeFrame(1)))
+        let target = Window(pid: 1, number: 1, app: "test", title: "", rect: native)
+        func wheelFrame(_ image: CGImage, _ front: Window = target) -> Frame {
+            Frame(token: "wheel", front: front, focus: nil, display: 1, native: native, image: image)
+        }
+        let initial = wheelFrame(first.image)
+        let middle = CGPoint(x: native.midX, y: native.midY)
+        let changed = wheelFrame(context.makeImage()!)
+        precondition(!initial.matches(changed))
+        precondition(initial.matches(changed, scrollAt: middle))
+        precondition(!initial.matches(changed, scrollAt: CGPoint(x: native.minX + 1, y: native.maxY - 1)))
+        precondition(!first.matches(makeFrame(1), scrollAt: middle))
+        precondition(!initial.matches(wheelFrame(changed.image, example), scrollAt: middle))
+        context.fill(CGRect(x: 1, y: 1, width: 20, height: 20))
+        precondition(!initial.matches(wheelFrame(context.makeImage()!), scrollAt: middle))
         readOnly.frame = first
         readOnly.reset()
         precondition(readOnly.frame == nil)

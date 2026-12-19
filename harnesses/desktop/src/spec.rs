@@ -71,7 +71,7 @@ pub(super) fn policy() -> Spec {
     ))
     .field(Field::flag(
         "allow_motion",
-        "Allow small pixel changes in a stable X11, Hyprland or Sway window.",
+        "Allow small pixel changes in a stable X11, Hyprland or Sway window, or away from a macOS scroll target.",
     ))
     .field(Field::texts(
         "launch",
