@@ -2961,7 +2961,7 @@ impl Mind {
         request.messages = window(&self.items, self.before, max, images, &under);
         if finishing && let Some(last) = request.messages.last_mut() {
             last.content.push(Content::Text(
-                "Repeated actions returned the same image and result. Tools have stopped for this turn. Briefly report what was verified and what remains unresolved. Do not claim an unverified change.".into(),
+                "Repeated actions show no visible progress. Tools have stopped for this turn. Briefly report what was verified and what remains unresolved. Do not claim an unverified change.".into(),
             ));
         } else if self.is_full(&request.messages) {
             request.messages = to_summarise(&self.items, self.before, SUMMARISE, max, &under);

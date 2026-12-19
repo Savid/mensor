@@ -1306,6 +1306,50 @@ fn visual_loop_catches_alternating_calls_but_leaves_text_only_calls_alone() {
 }
 
 #[test]
+fn visual_loop_stops_different_operations_returning_the_same_guarded_view() {
+    let mut host = Host::new();
+    let mut hello = hello("boot-1");
+    hello.capabilities[0]
+        .operations
+        .extend(capability("commands", "inspect").operations);
+    host.attach(&hello);
+    host.prompt("try actions");
+    for id in 1..=4 {
+        host.reply(vec![Block::ToolUse {
+            id: format!("use_{id}"),
+            name: if id == 2 { "inspect" } else { "bash" }.into(),
+            input: json!({"target":id}),
+        }]);
+        host.result_from(
+            "a1",
+            id,
+            Reply::shown(json!("blocked"), vec![picture(20, 10)]),
+        );
+    }
+    assert!(host.asked.last().unwrap().tools.is_empty());
+}
+
+#[test]
+fn visual_loop_stops_repeated_failures_only_while_the_view_stays_the_same() {
+    for changed in [false, true] {
+        let mut host = Host::new();
+        host.attach(&hello("boot-1"));
+        host.prompt("try actions");
+        for id in 1..=5 {
+            host.reply(vec![bash(&format!("use_{id}"), &format!("attempt {id}"))]);
+            let reply = if id % 2 == 1 {
+                Reply::Error("unavailable".into())
+            } else {
+                let width = if changed && id == 4 { 30 } else { 20 };
+                Reply::shown(json!({"ref":id}), vec![picture(width, 10)])
+            };
+            host.result_from("a1", id, reply);
+        }
+        assert_eq!(host.asked.last().unwrap().tools.is_empty(), !changed);
+    }
+}
+
+#[test]
 fn a_result_with_images_is_shown_with_them_and_kept_whole() {
     let mut host = Host::new();
     host.attach(&hello("boot-1"));

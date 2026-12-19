@@ -84,16 +84,53 @@ fn renewed(new: &Value, old: &Value, key: &str, value: &Value, depth: u8) -> boo
     depth > 0 && renewed(next, &old[field], key, value, depth - 1)
 }
 
-/// Four identical visual exchanges, or four cycles of two exchanges with
-/// at least one visual result. Image trims keep the digests used here.
+// Switching operations can mask a stall. Look back only within the same
+// hand and capability. Require identical visual evidence. An ordinary
+// result can carry progress invisible on screen, so it ends this run.
+fn stalled(rounds: &[Round<'_>]) -> bool {
+    let Some(first) = rounds.first() else {
+        return false;
+    };
+    let mut image = None;
+    let mut failure = None;
+    let mut errors = 0;
+    let mut views = 0;
+    let mut mixed = false;
+    let mut identical = true;
+    for r in rounds {
+        if r.hand != first.hand || r.capability != first.capability {
+            break;
+        }
+        mixed |= r.operation != first.operation;
+        match r.result {
+            Outcome::Shown { media, output } => {
+                let (prior, original) = image.get_or_insert((media, output));
+                if !same_images(media, prior) {
+                    break;
+                }
+                identical &= output == *original;
+                views += 1;
+            }
+            Outcome::Error(error) if *failure.get_or_insert(error) == error => errors += 1,
+            _ => break,
+        }
+        if (views >= 4 && mixed && identical) || (views >= 2 && errors >= 3) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Four repeats of a short sequence, or a stall across operations.
+/// Image trims keep the digests used here.
 pub(crate) fn visual_loop(items: &[Item]) -> bool {
     let mut tail = items
         .iter()
         .rev()
-        .take(40)
+        .take(80)
         .filter(|item| !matches!(item, Item::ImagesTrimmed { .. } | Item::Trimmed { .. }));
     let mut rounds = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..16 {
         let Some(Item::Outcome {
             call: Some(call),
             outcome,
@@ -125,16 +162,17 @@ pub(crate) fn visual_loop(items: &[Item]) -> bool {
             result: outcome,
         });
     }
-    [1, 2].into_iter().any(|period| {
-        let Some(run) = rounds.get(..4 * period) else {
-            return false;
-        };
-        run[..period]
-            .iter()
-            .any(|r| matches!(r.result, Outcome::Shown { .. }))
-            && run
+    stalled(&rounds)
+        || (1..=4).any(|period| {
+            let Some(run) = rounds.get(..4 * period) else {
+                return false;
+            };
+            run[..period]
                 .iter()
-                .zip(&run[period..])
-                .all(|(new, old)| new.repeats(old))
-    })
+                .any(|r| matches!(r.result, Outcome::Shown { .. }))
+                && run
+                    .iter()
+                    .zip(&run[period..])
+                    .all(|(new, old)| new.repeats(old))
+        })
 }

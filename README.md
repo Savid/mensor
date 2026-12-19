@@ -125,6 +125,10 @@ curl -sN $api/m/events
     --harness android=/usr/local/bin/android-harness \
     --harness-policy android='{"allow": ["com.android.settings"]}'
   ```
+- A repeated visual loop ends the turn with one answer and no more tools.
+  The mind checks short cycles, identical views and results across operations,
+  and repeated failures between unchanged images on the same capability and
+  hand. A new prompt starts a new attempt.
 - A result can include [images](docs/protocol.md#images). In
   [examples/image-hand](examples/image-hand) a hand draws a card and the
   model reads its colours.
