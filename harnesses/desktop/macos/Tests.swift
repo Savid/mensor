@@ -85,7 +85,7 @@ struct Tests {
         try await expectRefusal("Character exceeds one keyboard event") {
             _ = try Keyboard.chunks("e" + String(repeating: "\u{301}", count: 16))
         }
-        let desktop = Desktop([:])
+        let desktop = Desktop(["auto_observe": true])
         var posted = 0
         let partial = try await desktop.insert(String(repeating: "x", count: 17), submit: true, focused: { true }) { _, units in
             precondition(units?.count == 16)
@@ -95,6 +95,11 @@ struct Tests {
         let counts = partial["facts"] as! Object
         precondition(partial["reason"] as? String == "bound" && posted == 1)
         precondition(counts["characters_sent"] as? Int == 16 && counts["submitted"] as? Bool == false)
+        precondition(counts["capture_skipped"] as? String == "deadline")
+        let complete = await desktop.after(["sent": "insert", "characters_sent": 16])
+        let facts = complete["facts"] as! Object
+        precondition(facts["capture_skipped"] as? String == "deadline" && facts["capture_failed"] == nil)
+        precondition(facts["characters_sent"] as? Int == 16 && complete["image"] == nil)
         desktop.requestDeadline = .now + .seconds(2)
         let changed = try await desktop.insert("A", submit: true, focused: { posted == 1 }) { _, units in
             precondition(units != nil)
@@ -110,15 +115,45 @@ struct Tests {
         } catch is CaptureTimeout {}
     }
 
-    @MainActor static func main() async throws {
-        precondition(SystemPanel.protected("com.apple.UserNotificationCenter"))
-        precondition(SystemPanel.protected("SecurityAgent"))
-        precondition(!SystemPanel.protected("com.apple.notificationcenterui"))
-        let blocked = Surface(panel: SystemPanel(owner: "SecurityAgent"))
-        do {
-            _ = try blocked.checked()
-            fatalError("A system panel remains protected even without an app window")
-        } catch is SystemPanel {}
+    @MainActor static func checkWindowLayers() async throws {
+        func row(_ number: UInt32, _ level: Int, _ rect: CGRect) -> Object {
+            [kCGWindowOwnerPID as String: pid_t(number),
+             kCGWindowNumber as String: number,
+             kCGWindowLayer as String: level,
+             kCGWindowBounds as String: rect.dictionaryRepresentation]
+        }
+        let target = CGPoint(x: 40, y: 60)
+        let bounds = CGRect(x: 0, y: 0, width: 100, height: 100)
+        let front = row(1, 0, bounds)
+        let overlay = row(2, 5, bounds)
+        let other = row(3, 7, bounds.offsetBy(dx: 110, dy: 0))
+        func layers(_ rows: [Object]) throws -> [PointerStack.Layer] {
+            try Desktop.decodeSurface(rows) { _ in "fixture" }.stack.covering(target)
+        }
+        let initial = try layers([front])
+        let distant = try layers([other, front])
+        let covered = try layers([overlay, front])
+        let reordered = try layers([front, overlay])
+        precondition(initial.count == 1 && initial == distant)
+        precondition(covered.count == 2 && covered != initial && reordered != covered)
+        try await expectRefusal("Incomplete WindowServer layer list") {
+            _ = try layers(Array(repeating: other, count: 513))
+        }
+        for owner in ["com.apple.loginwindow", "loginwindow", "SecurityAgent", "com.apple.UserNotificationCenter"] {
+            let blocked = Desktop.decodeSurface([overlay, front]) { $0 == 2 ? owner : "fixture" }
+            do {
+                _ = try blocked.checked()
+                fatalError("A non-app layer belonging to a system panel must block input")
+            } catch let panel as SystemPanel {
+                precondition(panel.owner == owner && blocked.windows.count == 1)
+            }
+        }
+        let allowed = Desktop.decodeSurface([overlay, front]) { $0 == 2 ? "com.apple.notificationcenterui" : "fixture" }
+        let windows = try allowed.checked()
+        precondition(windows.count == 1)
+    }
+
+    @MainActor static func checkWorkspace() async throws {
         let example = Window(pid: 1, number: 1, app: "test", title: "", rect: .zero)
         let open = WorkspaceView(windows: [example], running: [1: "test"], focused: example.id)
         let closed = WorkspaceView(windows: [], running: open.running, focused: nil)
@@ -140,16 +175,15 @@ struct Tests {
                       "https://example.test/news?a=1#top", "https://other.test/?a=1#top"] {
             precondition(!Document.sameDestination(root, URL(string: other)!))
         }
-        try await checkInput()
-        precondition(SystemPanel.protected("loginwindow") && SystemPanel.protected("com.apple.loginwindow"))
+    }
+
+    @MainActor static func checkPolicy() async throws {
         precondition(subroleValue(.cannotComplete, nil) == nil && subroleValue(.success, nil) == nil)
         precondition(subroleValue(.attributeUnsupported, nil) == "")
         precondition(subroleValue(.success, "AXSecureTextField") == "AXSecureTextField")
         let pressed = try acknowledged(.success)
         let uncertain = try acknowledged(.cannotComplete)
         precondition(pressed && !uncertain)
-        await checkObservation()
-        checkDocument()
         // None of these requests may inspect or control a real desktop.
         let readOnly = Desktop(["read_only": true, "no_images": true, "launch_installed": true])
         for cmd in ["insert", "click", "activate", "focus", "close", "launch", "navigate", "screenshot"] {
@@ -174,6 +208,9 @@ struct Tests {
         let keyboard = try Keyboard.chord("primary+shift+s")
         precondition(keyboard.0 == 1 && keyboard.1 == [.maskShift, .maskCommand])
         try await expectRefusal("Unknown modifier") { _ = try Keyboard.chord("unknown+a") }
+    }
+
+    @MainActor static func checkFrames() async throws {
         let space = CGColorSpaceCreateDeviceRGB()
         let context = CGContext(data: nil, width: 320, height: 180, bitsPerComponent: 8, bytesPerRow: 1280,
                                 space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
@@ -208,12 +245,24 @@ struct Tests {
         precondition(initial.matches(changed, scrollAt: middle))
         precondition(!initial.matches(changed, scrollAt: CGPoint(x: native.minX + 1, y: native.maxY - 1)))
         precondition(!first.matches(makeFrame(1), scrollAt: middle))
-        precondition(!initial.matches(wheelFrame(changed.image, example), scrollAt: middle))
+        let otherWindow = Window(pid: 2, number: 1, app: "other", title: "", rect: native)
+        precondition(!initial.matches(wheelFrame(changed.image, otherWindow), scrollAt: middle))
         context.fill(CGRect(x: 1, y: 1, width: 20, height: 20))
         precondition(!initial.matches(wheelFrame(context.makeImage()!), scrollAt: middle))
+        let readOnly = Desktop(["read_only": true])
         readOnly.frame = first
         readOnly.reset()
         precondition(readOnly.frame == nil)
+    }
+
+    @MainActor static func main() async throws {
+        try await checkWindowLayers()
+        try await checkWorkspace()
+        try await checkPolicy()
+        try await checkFrames()
+        try await checkInput()
+        await checkObservation()
+        checkDocument()
         print("PASS macOS policy, input, frames, document bindings, change signals and lease reset")
     }
 }

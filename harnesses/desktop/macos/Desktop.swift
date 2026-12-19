@@ -247,7 +247,14 @@ final class Desktop {
 
     func after(_ sent: Object, destination: URL? = nil) async -> Object {
         guard auto else { return reply(sent) }
+        func expired(_ facts: Object) -> Object {
+            var result = facts
+            if images { result["capture_skipped"] = "deadline" }
+            return reply(result)
+        }
+        guard .now < requestDeadline else { return expired(sent) }
         await events.settle(since: beforeInput)
+        guard .now < requestDeadline else { return expired(sent) }
         var facts = (try? state()) ?? [:]
         facts.merge(sent) { _, new in new }
         if let destination {
@@ -273,6 +280,7 @@ final class Desktop {
                   let page = try? browserState() {
             facts.merge(page) { _, new in new }
         }
+        guard .now < requestDeadline else { return expired(facts) }
         if images && CGPreflightScreenCaptureAccess() {
             if let result = try? await snapshot([:], facts) { return result }
             facts["capture_failed"] = true

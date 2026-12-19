@@ -37,6 +37,7 @@ struct Frame {
     let native: CGRect
     let image: CGImage
     var desktopOwner: pid_t?
+    var stack = PointerStack()
 
     func point(_ args: Object) throws -> CGPoint {
         guard let x = args["x"] as? Int, let y = args["y"] as? Int,
@@ -167,7 +168,8 @@ extension Desktop {
             throw Refusal("Screen Recording permission required on the Mac")
         }
         let owner = regularOwner
-        let before = foreground(try surface().windows)
+        let initial = try surface()
+        let before = foreground(initial.windows)
         let focus = focusedElement()
         let end = min(requestDeadline, .now + .seconds(2))
         let content = try await boundedCapture(until: end) {
@@ -188,7 +190,8 @@ extension Desktop {
             throw Refusal("Focus changed during capture")
         }
         return Frame(token: "f\(UInt32.random(in: 10000000...99999999))", front: before, focus: focus,
-                     display: display.displayID, native: display.frame, image: image, desktopOwner: owner)
+                     display: display.displayID, native: display.frame, image: image, desktopOwner: owner,
+                     stack: initial.stack)
     }
 
     func snapshot(_ args: Object, _ extra: Object = [:]) async throws -> Object {
@@ -230,6 +233,7 @@ extension Desktop {
         func stopped(_ reason: String, _ why: String) -> Object {
             var facts: Object = ["characters_sent": sent, "submitted": false, "input_sent": sent > 0]
             if sent > 0 { facts["sent"] = "insert" }
+            if reason == "bound", auto, images { facts["capture_skipped"] = "deadline" }
             let detail = "\(why) \(sent) of \(text.count) characters sent." + (submit ? " Return withheld." : "")
             return reply(facts, reason, detail)
         }
@@ -285,7 +289,8 @@ extension Desktop {
             return AXUIElementGetPid(now, &pid) == .success && pid == front.pid
         }
         if ["key", "page"].contains(cmd), !focused() { return try await changed() }
-        _ = try windows()
+        let live = try surface()
+        let rows = try live.checked()
         guard .now < requestDeadline else { return reply(["input_sent": false], "bound", "Input deadline reached.") }
         beforeInput = events.revision
         switch cmd {
@@ -301,6 +306,11 @@ extension Desktop {
             }
         default:
             let pt = try previous.point(args)
+            let stack = try previous.stack.covering(pt)
+            guard foreground(rows) == previous.front, regularOwner == previous.desktopOwner,
+                  try next.stack.covering(pt) == stack, try live.stack.covering(pt) == stack else {
+                return try await changed(button: requested)
+            }
             let button = requested ?? "left"
             let (mouse, down, up): (CGMouseButton, CGEventType, CGEventType)
             switch button {
@@ -320,8 +330,9 @@ extension Desktop {
                 let pairs = try (1...(twice ? 2 : 1)).map { _ in try [event(down), event(up)] }
                 for (index, pair) in pairs.enumerated() {
                     if index > 0 {
-                        guard let rows = try? windows(), foreground(rows) == previous.front,
-                              regularOwner == previous.desktopOwner else {
+                        guard let latest = try? surface(), let rows = try? latest.checked(),
+                              foreground(rows) == previous.front, regularOwner == previous.desktopOwner,
+                              (try? latest.stack.covering(pt)) == stack else {
                             return reply(["sent": cmd, "button": button, "double": false], "changed",
                                          "Target changed after first click. Second click withheld.")
                         }

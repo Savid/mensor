@@ -115,7 +115,12 @@ Use a disposable guest and `read_only` for observation-only access.
 - `screenshot` requires Screen Recording and one active display. `click`,
   `move`, `scroll`, `page`, `key` and single-line `insert` require screenshot
   and input permissions. A frame is single-use. Raw input checks the rendered
-  image and foreground app. Mouse actions on an empty desktop require a stable
+  image and foreground app. For pointer input, the helper also compares the
+  ordered WindowServer layers covering the target point with the layers from
+  the original frame. Changes in owner, window ID, level or bounds invalidate
+  the target. Above 512 layers, pointer input is refused. A pre-existing
+  transparent overlay or one absent from WindowServer metadata can still
+  intercept a click. Mouse actions on an empty desktop require a stable
   regular app owner. Keyboard input also needs a stable focused
   accessibility element. A blinking caret or animation can invalidate the
   frame. With `allow_motion`, only wheel scrolling in the same foreground
@@ -124,13 +129,15 @@ Use a disposable guest and `read_only` for observation-only access.
   and typing still require an exact frame. `primary` maps to Command. Chords use US physical key positions.
   The focused element is a precondition. macOS can intercept global
   shortcuts before an app receives them. The helper excludes the standard
-  logout, lock and Force Quit chords. Other global or remapped shortcuts
-  remain possible. A double-click rechecks the target before its second
+  logout, lock and Force Quit chords. Global shortcuts such as Command-Tab
+  and Command-Space and user remappings remain possible. A double-click rechecks the target before its second
   click. Scrolling moves the pointer to the requested point first.
   Inserts preserve whole characters in events of up to 16 UTF-16 units.
   An oversized character stops the request before typing. On interruption,
   `characters_sent` counts posted characters and `submitted` reports Return.
-  Neither proves the app accepted the text.
+  Neither proves the app accepted the text. If the deadline leaves no
+  time for automatic capture, the result includes `capture_skipped: "deadline"`.
+  A failed capture attempt uses `capture_failed: true` instead.
 - Approve permissions only in the intended macOS session. If access is
   missing, check Privacy & Security in the guest, then restart the helper
   with `release`. A recognised macOS consent or authentication window on

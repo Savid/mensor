@@ -18,7 +18,31 @@ struct SystemPanel: Error {
     }
 }
 
+// WindowServer bounds are a conservative indication of what can cover a
+// point. Preserve order and include non-app layers, even with identical pixels.
+struct PointerStack {
+    struct Layer: Equatable {
+        let pid: pid_t
+        let number: UInt32
+        let level: Int
+        let bounds: CGRect
+    }
+
+    private var layers: [Layer]? = []
+
+    mutating func append(_ layer: Layer) {
+        if layers?.count == 512 { layers = nil }
+        layers?.append(layer)
+    }
+
+    func covering(_ point: CGPoint) throws -> [Layer] {
+        guard let layers else { throw Refusal("Incomplete WindowServer layer list") }
+        return layers.filter { $0.bounds.contains(point) }
+    }
+}
+
 struct Surface {
+    var stack = PointerStack()
     var windows: [Window] = []
     var panel: SystemPanel?
     var menus: [CGRect] = []
@@ -61,12 +85,19 @@ extension Desktop {
                                                      kCGNullWindowID) as? [Object] else {
             throw Refusal("No WindowServer session available")
         }
+        return Self.decodeSurface(rows) { pid in
+            guard let app = NSRunningApplication(processIdentifier: pid) else { return nil }
+            return app.bundleIdentifier ?? app.localizedName ?? ""
+        }
+    }
+
+    static func decodeSurface(_ rows: [Object], identify: (pid_t) -> String?) -> Surface {
         var result = Surface()
         for row in rows {
             guard let pid = row[kCGWindowOwnerPID as String] as? pid_t else { continue }
             let name = row[kCGWindowOwnerName as String] as? String ?? ""
-            let app = NSRunningApplication(processIdentifier: pid)
-            let owner = app?.bundleIdentifier ?? name
+            let app = identify(pid)
+            let owner = app ?? name
             if SystemPanel.protected(owner) || SystemPanel.protected(name) {
                 result.panel = SystemPanel(owner: owner)
             }
@@ -74,10 +105,11 @@ extension Desktop {
                   let number = row[kCGWindowNumber as String] as? UInt32,
                   let bounds = row[kCGWindowBounds as String] as? NSDictionary,
                   let rect = CGRect(dictionaryRepresentation: bounds), !rect.isEmpty else { continue }
+            result.stack.append(.init(pid: pid, number: number, level: layer, bounds: rect))
             if layer == CGWindowLevelForKey(.popUpMenuWindow) { result.menus.append(rect) }
             guard layer == 0, let app else { continue }
             let title = row[kCGWindowName as String] as? String ?? ""
-            result.windows.append(Window(pid: pid, number: number, app: app.bundleIdentifier ?? app.localizedName ?? "",
+            result.windows.append(Window(pid: pid, number: number, app: app,
                                          title: String(title.prefix(256)), rect: rect))
         }
         return result
