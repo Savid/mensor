@@ -151,8 +151,9 @@ impl MindTool {
             }
             Self::End => {
                 "End one of your children, once its work is done or no longer needed, and \
-                 every mind it forked: each stops at once, and lets its hands go, their copies \
-                 deleted. It cannot be undone."
+                 every mind it forked: each stops at once and lets its hands go, and their \
+                 copies are deleted, with any change in them you have not brought back first. \
+                 It cannot be undone."
             }
             Self::Background => {
                 "Run one of your hand tools in the background, and go on without its result: \

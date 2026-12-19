@@ -137,14 +137,14 @@ released every hand: release a dead one with `POST /v1/minds/{m}/release`.
 A prompt that comes mid-turn steers it. The model's answer in progress is
 dropped, and nobody is told more of it, and the model is asked again at
 once with the prompt in view. What has started runs on: a call on a hand,
-and a `tell` or an `end` on its way. A `wait` ends at once with what it has heard.
-Nothing else of the step runs: not its later tool uses, nor a call waiting
-for a hand that is away, nor one a hand was sent and never read, once that
-is known: a hand reads a call already on its way and runs it. A summary
-being written is not dropped: the prompt follows it, and is answered even
-if the summary fails. A message from the parent or a child steers
-nothing: it joins the next request. Only an interrupt, or the model's
-`cancel` of a call in the background, cancels what runs.
+and a `tell` or an `end` on its way. A `wait` ends at once with what it
+has heard. Nothing else of the step runs: not its later tool uses, nor a
+call waiting for a hand that is away, nor one a hand was sent and never
+read, once that is known: a hand reads a call already on its way and runs
+it. A summary being written is not dropped: the prompt follows it, and is
+answered even if the summary fails. A message from the parent or a child
+steers nothing: it joins the next request. Only an interrupt, or the
+model's `cancel` of a call in the background, cancels what runs.
 
 ## The mind's own tools
 
@@ -153,7 +153,7 @@ nothing: it joins the next request. Only an interrupt, or the model's
 | `fork` | Takes 1 to 8 prompts. Clones a hand per prompt, and starts a child mind on each copy with the history so far and its prompt. |
 | `wait` | Waits up to `seconds` (600, at most 3600) for children to end their turns, and returns what each said or is doing. |
 | `tell` | Prompts the parent or a child, marked "(From m:)". It joins that mind's next request, and steers nothing. |
-| `end` | Ends one of the mind's own children, as `{"mind"}`, and every mind that child forked, as `POST /v1/minds/{m}/end` does. A child that has ended, the mind itself, its parent or any other mind does not run. |
+| `end` | Ends one of the mind's own children, as `{"mind"}`, and every mind that child forked, as `POST /v1/minds/{m}/end` does. One whose child has ended already says it ended. An `end` of the mind itself, its parent or any other mind does not run. |
 | `clone_hand` | Clones a hand into the same mind, as another hand. |
 | `release_hand` | Releases a hand. A clone's copy is deleted. |
 | `background` | Runs one of a hand's tools without waiting for it, as `{"tool", "input", "hand"}`: the turn goes on, or ends. When the call returns, the mind is told how, as a prompt is told, and wakes if it was at rest. Offered only when `--mind-tools` names it. |
@@ -280,7 +280,7 @@ as `--trim-keep 8`.
 | `POST /v1/minds/{m}/release` | `{"hand"}`: releases that hand. |
 | `PUT /v1/minds/{m}/model` | `{"model", "effort"?}`: from its next request on, `m` asks another model the host offers, at that effort or the host's. Its history, hands and turn carry on; a `switched` item records it, so a restart keeps it and a fork's children made after it ask it too. `GET` says it as `switched`. 400 a model or effort not offered, 409 if `m` ended. |
 | `POST /v1/minds/{m}/trim` | `{"keep"?}`: from now on, shows every result but the newest `keep` (its own `trim`'s, or none) as a one-line note. One the model has not seen stays whole, but every image is a note. |
-| `POST /v1/minds/{m}/end` | Stops the turn, releases every hand and takes no new prompt, and ends every child `m` forked, and theirs. Ending a fork's child deletes its copy of the directory. A mind made `from` `m`'s history is no kin, and carries on. A host that stopped before the children ended ends them when it starts. The history stays. |
+| `POST /v1/minds/{m}/end` | Stops the turn, releases every hand and takes no new prompt, and ends every child `m` forked, and theirs. Ending a fork's child deletes its copy of the directory. A mind made `from` `m`'s history is no kin, and carries on. A host that stopped before they ended ends them as it starts, before any of them runs. The history stays. |
 | `GET /v1/minds/{m}/history?after=` | Up to 512 items from index `after`, and the next cursor. |
 | `GET /v1/minds/{m}/events?after=` | The same as server-sent events, live, plus `writing` events that stream each reply. A reply's text comes before the step that holds it, and no text comes after the items that ended its request. Resume with `after` as the last id plus one. |
 | `GET /v1/minds/{m}/media/{at}/{i}` | The bytes of image `i` of the outcome at index `at`. Its `ETag` is its `sha256`: a private cache may keep it, and asks with `If-None-Match` each time, which a 304 answers. A history and its events describe each image (`mediaType`, `width`, `height`, `bytes`, `sha256`) and never carry it. |
