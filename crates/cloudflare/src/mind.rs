@@ -435,7 +435,9 @@ impl Mind {
         }
         self.armed.set(true);
         // An alarm that finds the mind waiting after its model failed is
-        // the one that wait set: the wait is over.
+        // the one that wait set: the wait is over. A recovery alarm, set by
+        // a wake that failed after storing the failure, ends it early,
+        // which costs one request sooner than asked.
         let waited = object.borrow().retrying().is_some();
         if waited && let Err(error) = object.borrow_mut().retry() {
             self.working.set(false);

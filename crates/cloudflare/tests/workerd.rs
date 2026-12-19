@@ -658,7 +658,7 @@ async fn a_model_that_may_come_back_is_asked_again_on_the_alarm() {
     let worker = Worker::start(directory.path(), &model_url).await;
 
     // Busy for the request's own four retries, and then once more, after
-    // the mind's wait.
+    // the mind's wait: its own backoff, as the API asked for less.
     for _ in 0..5 {
         model.push(Scripted::Busy("0"));
     }
@@ -668,7 +668,8 @@ async fn a_model_that_may_come_back_is_asked_again_on_the_alarm() {
     eventually("the turn ends", || async { worker.idle("a1").await }).await;
     let items = worker.history("a1").await;
     assert_eq!(kinds(&items), ["attached", "prompt", "failed", "step"]);
-    assert_eq!(items[2]["retryMs"], 0);
+    let waited = items[2]["retryMs"].as_u64().unwrap();
+    assert!((22_500..=30_000).contains(&waited), "{waited}");
 
     // A wait longer than a request waits is the mind's, and a prompt cuts
     // it short.

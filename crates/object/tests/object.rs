@@ -498,21 +498,21 @@ fn a_model_that_cannot_be_asked_ends_the_turn_until_the_next_prompt() {
 #[test]
 fn a_model_that_may_come_back_is_asked_again_once_the_host_has_waited() {
     let host = Host::new();
-    let busy = ModelError::transient("the model answered 529", Some(Duration::from_secs(3)));
+    let busy = ModelError::transient("the model answered 529", Some(Duration::from_mins(10)));
     host.model.fails(busy);
     host.prompt("Say hello.");
     host.run();
     assert_eq!(host.state(), State::Retrying);
     assert_eq!(
         host.object.borrow().retrying(),
-        Some(Duration::from_secs(3))
+        Some(Duration::from_mins(10))
     );
 
     // Opened again mid-wait, it waits the whole time again.
     let host = host.reopened();
     assert_eq!(
         host.object.borrow().retrying(),
-        Some(Duration::from_secs(3))
+        Some(Duration::from_mins(10))
     );
     assert!(!host.object.borrow().has_work());
     host.model.then(vec![says("Hello.")]);

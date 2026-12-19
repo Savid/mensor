@@ -930,12 +930,18 @@ fn minds_that_fail_together_ask_again_apart() {
 }
 
 #[test]
-fn a_mind_waits_as_long_as_the_api_asked_up_to_an_hour() {
+fn a_mind_waits_as_long_as_the_api_asked_when_that_is_longer_up_to_an_hour() {
+    let backoff = waits("m", 1);
     let mut host = Host::new();
     host.attach(&hello("boot-1"));
     host.prompt("hello");
-    let (at, wait) = fail_for_now(&mut host, Some(Duration::from_millis(7500))).unwrap();
-    assert_eq!(wait, Duration::from_millis(7500));
+    // A short ask, which the call waited out already, waits the backoff.
+    let (at, wait) = fail_for_now(&mut host, Some(Duration::from_secs(1))).unwrap();
+    assert_eq!(wait, backoff[0]);
+    let outputs = host.mind.retry(at);
+    host.perform(outputs);
+    let (at, wait) = fail_for_now(&mut host, Some(Duration::from_mins(10))).unwrap();
+    assert_eq!(wait, Duration::from_mins(10));
     let outputs = host.mind.retry(at);
     host.perform(outputs);
     let (_, wait) = fail_for_now(&mut host, Some(Duration::from_hours(3))).unwrap();

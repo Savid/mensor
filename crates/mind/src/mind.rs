@@ -384,13 +384,16 @@ pub struct Settings {
     pub max_wakes: usize,
     /// How many times in a row the mind asks its model again by itself,
     /// after a failure that may pass ([`ModelError::transient`]): it waits
-    /// as long as the API asked, up to an hour, or else 30 seconds,
-    /// doubling up to five minutes, each less up to a quarter that its name
-    /// decides, so that minds forked together ask again apart. The next
-    /// such failure stops it until it is prompted, as any other failure
-    /// does. A reply, a summary or the owner's prompt renews the count; a
-    /// message from the parent or a child does not.
+    /// [`first_retry`](Self::first_retry), doubling up to five minutes,
+    /// each less up to a quarter that its name decides, so that minds
+    /// forked together ask again apart; or as long as the API asked, up to
+    /// an hour, when that is longer. The next such failure stops it until
+    /// it is prompted, as any other failure does. A reply, a summary or the
+    /// owner's prompt renews the count; a message from the parent or a
+    /// child does not.
     pub max_retries: usize,
+    /// The first wait of that backoff: 30 seconds.
+    pub first_retry: Duration,
 }
 
 /// The default of [`Settings::max_image_bytes`]: 24 MiB of base64.
@@ -407,9 +410,10 @@ impl Default for Settings {
     /// most), images, the newest three of them and 24 MiB of them at the
     /// most, four clones, 64 forks, the [default](MindTool::DEFAULT) tools
     /// of the mind's own, five wakes from the background per prompt, and ten
-    /// retries in a row of a model that is busy or cannot be reached, up to
-    /// 37 minutes of waiting. The summary is asked for with the last step's
-    /// results, so a model that reads 200,000 has room for it.
+    /// retries in a row of a model that is busy or cannot be reached, 28 to
+    /// 37 minutes of waiting unless the API asks for longer. The summary is
+    /// asked for with the last step's results, so a model that reads
+    /// 200,000 has room for it.
     fn default() -> Self {
         Self {
             own: MindSettings::default(),
@@ -430,12 +434,10 @@ impl Default for Settings {
             tools: MindTool::DEFAULT.to_vec(),
             max_wakes: 5,
             max_retries: 10,
+            first_retry: Duration::from_secs(30),
         }
     }
 }
-
-/// The first wait before a mind asks its model again by itself.
-const FIRST_RETRY: Duration = Duration::from_secs(30);
 
 /// The longest wait a mind's own backoff comes to.
 const LONGEST_RETRY: Duration = Duration::from_mins(5);
@@ -443,15 +445,15 @@ const LONGEST_RETRY: Duration = Duration::from_mins(5);
 /// The longest wait an API may ask a mind for before it asks again.
 const LONGEST_ASKED: Duration = Duration::from_hours(1);
 
-/// How long the mind `name` waits before it asks its model again for the
-/// `retry`th time in a row, from 0, when the API asked for no wait:
-/// [`FIRST_RETRY`], doubling up to [`LONGEST_RETRY`], less up to a quarter
-/// that its name and `retry` decide. Minds forked together fail together,
-/// and so they ask again apart.
-fn retry_wait(name: &Name, retry: usize) -> Duration {
-    let full = FIRST_RETRY
+/// How long the mind `name` waits at least before it asks its model again
+/// for the `retry`th time in a row, from 0: `first`, doubling up to
+/// [`LONGEST_RETRY`], less up to a quarter that its name and `retry`
+/// decide. Minds forked together fail together, and so they ask again
+/// apart.
+fn retry_wait(name: &Name, first: Duration, retry: usize) -> Duration {
+    let full = first
         .saturating_mul(1 << retry.min(4))
-        .min(LONGEST_RETRY);
+        .min(LONGEST_RETRY.max(first));
     let seed = format!("{name}/{retry}");
     let hash = seed.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
@@ -1330,12 +1332,13 @@ impl Mind {
             return outputs;
         }
         let retries = self.retries();
+        // The call waited out short asks already: the mind waits at least
+        // its own backoff, so a rate limit spends its retries slowly, and
+        // minds that failed together ask again apart.
         let retry_ms = (error.transient && retries < self.settings.max_retries).then(|| {
-            let wait = match error.retry_after {
-                Some(asked) => asked.min(LONGEST_ASKED),
-                None => retry_wait(&self.name, retries),
-            };
-            u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
+            let backoff = retry_wait(&self.name, self.settings.first_retry, retries);
+            let asked = error.retry_after.unwrap_or_default().min(LONGEST_ASKED);
+            u64::try_from(asked.max(backoff).as_millis()).unwrap_or(u64::MAX)
         });
         let error = self.tidy_error(&error.message);
         let item = Item::Failed {

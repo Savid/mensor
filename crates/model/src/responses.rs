@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::chat::{arguments, told};
-use crate::{CUT_OFF, Config, Credential, Failure, Post, ToolImages, data_url, images_of};
+use crate::{
+    CUT_OFF, Config, Credential, Failure, Post, ToolImages, UNREADABLE, data_url, images_of,
+};
 
 /// The request to send. With `drop_items` the step's items are left out,
 /// and each step is written from its text and tool uses.
@@ -489,7 +491,7 @@ impl Parts {
         let event = match serde_json::from_str(data) {
             Ok(event) => event,
             Err(error) => {
-                self.error = Some(format!("an event of the stream could not be read: {error}"));
+                self.error = Some(format!("{UNREADABLE}: {error}"));
                 return;
             }
         };

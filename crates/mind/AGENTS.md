@@ -21,9 +21,10 @@ forks, and the `Store` trait (`src/store.rs`).
 - A failure that may pass (`ModelError::transient`) is a `failed` item with
   `retryMs` while `Settings::max_retries` allows: the mind waits that long
   (`Output::Retry`, answered with `Mind::retry`), then asks as it did. The
-  wait is decided here, from the API's `retry-after` or a backoff over the
-  failures in a row and the mind's name, never in a host, and the host's
-  timer is its only clock. Only the owner's prompt or an interrupt cuts
+  wait is decided here, the longer of the API's `retry-after` and a
+  backoff over the failures in a row and the mind's name, never in a
+  host, and the host's timer is its only clock. Which failures may pass
+  is `mensor-model`'s to say: never one that may have been billed. Only the owner's prompt or an interrupt cuts
   it short, and only a reply, a summary or the owner's prompt renews the
   count: a message from kin does neither.
 - Every request given up without a reply (a prompt, an interrupt, `end`)
