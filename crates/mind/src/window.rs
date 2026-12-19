@@ -408,7 +408,7 @@ impl<'a> Notes<'a> {
                     held: *quiet == Some(Quiet::Held) && !std::mem::replace(&mut self.held, true),
                 });
             }
-            // A fresh child is told who its parent is: it shares nothing
+            // A spawned child is told who its parent is: it shares nothing
             // that says so.
             Item::Parted {
                 parent,
@@ -417,7 +417,7 @@ impl<'a> Notes<'a> {
             } => {
                 self.held = false;
                 format!(
-                    "(You were forked from {parent}, your parent, with none of its conversation. \
+                    "(You were spawned by {parent}, your parent, with none of its conversation. \
                      It reads what you say last.)"
                 )
             }

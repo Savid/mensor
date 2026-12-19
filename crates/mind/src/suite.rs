@@ -301,7 +301,7 @@ pub fn a_history_is_read_a_page_at_a_time_and_from_its_last_summary(store: &dyn 
 }
 
 /// A fork reads its parent's first items, and none its parent stores
-/// after, through any number of forks. A fresh one shares none.
+/// after, through any number of forks. A spawn's child shares none.
 #[expect(
     clippy::missing_panics_doc,
     reason = "a test: panicking is how it fails"

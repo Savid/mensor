@@ -84,8 +84,8 @@ logged, since it could then be started again.
 
 A harness whose sessions are shared, such as one that drives a phone's
 screen, gives every session the same thing to act on. A hand with one
-does not offer `clone`, so its mind is offered neither `fork` nor
-`clone_hand` for it and two minds do not drive it at once, unless
+does not offer `clone`, so its mind is offered none of `fork`, `spawn`
+and `clone_hand` for it, and two minds do not drive it at once, unless
 `--harness-share` says they may.
 
 ## Tokens

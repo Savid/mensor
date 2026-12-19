@@ -6,13 +6,13 @@
 //! new kind of capability arrives, and a model's cache of its prompt
 //! survives hands coming and going.
 //!
-//! The mind has tools of its own: `fork`, `clone_hand` and `release_hand`,
-//! shown while a hand can clone itself, `tell` and `wait`, shown while
-//! a hand can clone itself or the mind has kin, and `background` and
-//! `cancel`, shown together while a hand has a tool. Forking needs the
-//! first, so a fork leaves its tools as they were, and its children start
-//! with the same. A host may offer only some of them
-//! ([`Settings::tools`](crate::Settings::tools)).
+//! The mind has tools of its own: `fork`, `spawn`, `clone_hand` and
+//! `release_hand`, shown while a hand can clone itself, `tell` and `wait`,
+//! shown while a hand can clone itself or the mind has kin, and
+//! `background` and `cancel`, shown together while a hand has a tool.
+//! Forking needs the first, so a fork leaves its tools as they were, and
+//! its children start with the same, as a spawn's do. A host may offer only
+//! some of them ([`Settings::tools`](crate::Settings::tools)).
 
 use std::str::FromStr;
 use std::time::Duration;
@@ -26,7 +26,7 @@ use crate::Tool;
 /// sees it as a tool: the mind's own tools use it.
 pub const CLONE: &str = "clone";
 
-/// The most children one `fork` makes.
+/// The most children one `fork` or `spawn` makes.
 const MAX_CHILDREN: usize = 8;
 
 /// The argument every hand tool takes.
@@ -41,8 +41,12 @@ const MAX_WAIT_SECONDS: u64 = 3600;
 /// One of the mind's own tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MindTool {
-    /// `fork`: makes child minds, each on a clone of a hand.
+    /// `fork`: makes child minds that share the mind's history, each on a
+    /// clone of a hand.
     Fork,
+    /// `spawn`: makes child minds that start from only their prompt, each
+    /// on a clone of a hand.
+    Spawn,
     /// `clone_hand`: makes another hand of the mind from one of its own.
     CloneHand,
     /// `release_hand`: lets one of the mind's hands go.
@@ -61,14 +65,15 @@ pub enum MindTool {
 /// A name that is not one of the mind's own tools.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "{0} is not one of a mind's own tools: fork, clone_hand, release_hand, tell, wait or background"
+    "{0} is not one of a mind's own tools: fork, spawn, clone_hand, release_hand, tell, wait or background"
 )]
 pub struct NoMindTool(pub String);
 
 impl MindTool {
     /// Every one, in the order they are shown.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Fork,
+        Self::Spawn,
         Self::CloneHand,
         Self::ReleaseHand,
         Self::Tell,
@@ -79,8 +84,9 @@ impl MindTool {
 
     /// Those a host offers unless told otherwise: all but `background` and
     /// `cancel`.
-    pub const DEFAULT: [Self; 5] = [
+    pub const DEFAULT: [Self; 6] = [
         Self::Fork,
+        Self::Spawn,
         Self::CloneHand,
         Self::ReleaseHand,
         Self::Tell,
@@ -95,10 +101,16 @@ impl MindTool {
         }
     }
 
+    /// Whether it makes child minds: `fork` and `spawn` do.
+    pub(crate) const fn makes_minds(self) -> bool {
+        matches!(self, Self::Fork | Self::Spawn)
+    }
+
     /// Its name, as the model is shown it.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Fork => "fork",
+            Self::Spawn => "spawn",
             Self::CloneHand => "clone_hand",
             Self::ReleaseHand => "release_hand",
             Self::Tell => "tell",
@@ -120,12 +132,19 @@ impl MindTool {
     const fn description(self) -> &'static str {
         match self {
             Self::Fork => {
-                "Fork this conversation into child minds, one per prompt. Each child is given \
-                 this conversation as it is now, a clone of one of your hands (a copy of it, its \
-                 files included), and its own prompt, and then works on its own: this call only \
-                 starts them. Use wait to read what they answer, and tell to say more to one. \
-                 Set fresh for children with a different job than yours: each then starts with \
-                 its prompt alone, none of this conversation, so say all it needs there."
+                "Fork into copies of yourself that carry on your work, one per prompt. Each \
+                 copy is given this conversation as it is now, a clone of one of your hands (a \
+                 copy of it, its files included), and its own prompt, and then works on its own: \
+                 this call only starts them. Use wait to read what they answer, and tell to say \
+                 more to one."
+            }
+            Self::Spawn => {
+                "Make new child minds for work other than yours, one per prompt. Each child \
+                 starts from only its prompt, none of this conversation, so say there all it \
+                 needs to know. It is given a clone of one of your hands (a copy of it, its files \
+                 included), and then works on its own: this call only starts them. Use wait to \
+                 read what they answer, and tell to say more to one. Spawned children count \
+                 against the same limit as forked ones."
             }
             Self::CloneHand => {
                 "Clone one of your hands. The clone is a copy of it, its files included, and \
@@ -160,7 +179,7 @@ impl MindTool {
     /// The input it takes, as a JSON Schema.
     fn input(self) -> Value {
         match self {
-            Self::Fork => json!({
+            Self::Fork | Self::Spawn => json!({
                 "type": "object",
                 "properties": {
                     "hand": {"type": "string", "description":
@@ -168,8 +187,6 @@ impl MindTool {
                     "prompts": {"type": "array", "items": {"type": "string"},
                         "minItems": 1, "maxItems": MAX_CHILDREN,
                         "description": "One prompt per child: what that child is to do."},
-                    "fresh": {"type": "boolean", "description":
-                        "True: each child starts with only its prompt, for a child with a different job. False, the default: each shares this conversation, for one continuing the same work."},
                 },
                 "required": ["prompts"],
             }),
@@ -349,7 +366,9 @@ impl Table {
             .collect();
         for tool in MindTool::ALL {
             let shown = match tool {
-                MindTool::Fork | MindTool::CloneHand | MindTool::ReleaseHand => !cloners.is_empty(),
+                MindTool::Fork | MindTool::Spawn | MindTool::CloneHand | MindTool::ReleaseHand => {
+                    !cloners.is_empty()
+                }
                 MindTool::Tell | MindTool::Wait => kin || !cloners.is_empty(),
                 MindTool::Background | MindTool::Cancel => !operations.is_empty(),
             };
@@ -360,7 +379,9 @@ impl Table {
                 MindTool::Tell | MindTool::Wait | MindTool::Background | MindTool::Cancel => {
                     Vec::new()
                 }
-                MindTool::Fork | MindTool::CloneHand | MindTool::ReleaseHand => cloners.clone(),
+                MindTool::Fork | MindTool::Spawn | MindTool::CloneHand | MindTool::ReleaseHand => {
+                    cloners.clone()
+                }
             };
             entries.push((tool.tool(), Does::Mind(tool), holders));
         }
@@ -607,6 +628,7 @@ mod tests {
                 "bash",
                 "tools_fork",
                 "fork",
+                "spawn",
                 "clone_hand",
                 "release_hand",
                 "tell",
@@ -617,6 +639,9 @@ mod tests {
         );
         let (does, cloners) = table.find("fork").unwrap();
         assert_eq!(does, &Does::Mind(MindTool::Fork));
+        assert_eq!(cloners, [name("a1")]);
+        let (does, cloners) = table.find("spawn").unwrap();
+        assert_eq!(does, &Does::Mind(MindTool::Spawn));
         assert_eq!(cloners, [name("a1")]);
     }
 

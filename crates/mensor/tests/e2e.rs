@@ -2002,9 +2002,9 @@ async fn a_fork_its_host_stopped_in_is_made_once() {
     );
 }
 
-/// Answers a mind whose model writes a note, forks a fresh reviewer and
-/// waits for it, and the reviewer, which is never told the parent's
-/// prompt: it adds to the note in its copy and says so.
+/// Answers a mind whose model writes a note, spawns a reviewer and waits
+/// for it, and the reviewer, which is never told the parent's prompt: it
+/// adds to the note in its copy and says so.
 fn reviewing(request: &ModelRequest) -> ModelReply {
     let told = told(request);
     reply(if !told.contains("write a note") {
@@ -2023,8 +2023,8 @@ fn reviewing(request: &ModelRequest) -> ModelReply {
     } else if told.contains("exit") {
         vec![own(
             "tu_f",
-            "fork",
-            json!({"prompts": ["review the note"], "fresh": true}),
+            "spawn",
+            json!({"prompts": ["review the note"]}),
         )]
     } else {
         vec![bash("tu_n", "echo parent > note.txt")]
@@ -2032,7 +2032,7 @@ fn reviewing(request: &ModelRequest) -> ModelReply {
 }
 
 #[tokio::test]
-async fn a_fresh_fork_makes_a_child_that_works_in_a_copy_of_the_hand_and_answers_its_parent() {
+async fn a_spawn_makes_a_child_that_works_in_a_copy_of_the_hand_and_answers_its_parent() {
     let server = Server::start(Config::default()).await;
     for _ in 0..6 {
         server.model.then_with(reviewing);
@@ -3471,7 +3471,7 @@ fn fake_harness(root: &std::path::Path) -> std::path::PathBuf {
 }
 
 #[tokio::test]
-async fn a_hand_with_a_shared_harness_is_not_offered_for_fork_or_clone_hand() {
+async fn a_hand_with_a_shared_harness_is_not_offered_for_the_tools_that_clone_it() {
     // The fake harness does not say its sessions are independent.
     for (share, offered) in [(false, false), (true, true)] {
         let server = guarded().await;
@@ -3514,7 +3514,7 @@ async fn a_hand_with_a_shared_harness_is_not_offered_for_fork_or_clone_hand() {
             names.contains(&"tap") && names.contains(&"bash"),
             "{names:?}"
         );
-        for own in ["fork", "clone_hand"] {
+        for own in ["fork", "spawn", "clone_hand"] {
             assert_eq!(names.contains(&own), offered, "share {share}: {names:?}");
         }
         // It never drove the harness, so it stops no session as it ends.

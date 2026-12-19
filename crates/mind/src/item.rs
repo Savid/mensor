@@ -135,18 +135,19 @@ pub enum Item {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         left: Option<u64>,
     },
-    /// This mind was forked from `parent`: in a child that shares its
-    /// parent's history, the first item of its own after the outcome of
-    /// the fork that made it; in a fresh one, the first item of all.
+    /// This mind was forked or spawned from `parent`: in a fork's child,
+    /// which shares its parent's history, the first item of its own after
+    /// the outcome of the fork that made it; in a spawn's, the first item
+    /// of all.
     Parted {
         /// The mind it was forked from.
         parent: Name,
         /// How many minds it may fork, or none for no limit.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         left: Option<u64>,
-        /// In a fresh child, which shares none of its parent's history,
+        /// In a spawn's child, which shares none of its parent's history,
         /// the id of the call that cloned its hand: its own calls are
-        /// numbered above it, as a child that shares the history's are.
+        /// numbered above it, as a fork's child's are.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_call: Option<CallId>,
     },
@@ -702,7 +703,7 @@ mod tests {
                 },
                 json!({"type": "forked", "children": ["m.d3342iuj"], "left": 31}),
             ),
-            // A fresh child's says which call its own are numbered above.
+            // A spawned child's says which call its own are numbered above.
             (
                 Item::Parted {
                     parent: Name::new("m").unwrap(),

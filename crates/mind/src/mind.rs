@@ -127,9 +127,9 @@ const CANCELLED: &str = "you cancelled it before it finished";
 /// What the model is told at once of a call it runs in the background.
 const RUNNING: &str = "in the background: you will be told when it ends; do not start it again";
 
-/// What a tool of the mind's own is told when its step forks.
-const ALONE: &str = "a step that forks runs none of the mind's other tools; ask for this again \
-                     after the fork";
+/// What a tool of the mind's own is told when its step forks or spawns.
+const ALONE: &str = "a step that forks or spawns runs none of the mind's other tools; ask for \
+                     this again after it";
 
 /// What a mind is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -339,10 +339,11 @@ pub struct Settings {
     /// How many clones the mind may have made with `clone_hand` and not
     /// released. Hands that join by themselves are not counted.
     pub max_clones: usize,
-    /// How many minds a mind that starts from nothing may fork, its
-    /// children's included: each fork shares what remains of it between the
-    /// mind and its children. `None` sets no limit, and splits nothing:
-    /// whether a fork is made is then for the hand it clones to say.
+    /// How many child minds a mind that starts from nothing may make, by
+    /// `fork` or `spawn`, its children's included: each shares what remains
+    /// of it between the mind and its children. `None` sets no limit, and
+    /// splits nothing: whether children are made is then for the hand they
+    /// clone to say.
     pub max_forks: Option<u64>,
     /// Which of the mind's own tools its model is offered, each while it
     /// applies.
@@ -1937,10 +1938,10 @@ impl Mind {
 
     /// A fork's clones exist: its children are made, then the fork stored.
     ///
-    /// Each child shares the history up to the clone call, then starts with
-    /// what of it is not its own. A fresh one shares none of it, and starts
-    /// with its prompt alone: it numbers its calls above the clone call, as
-    /// one that shares the history does.
+    /// A fork's child shares the history up to the clone call, then starts
+    /// with what of it is not its own. A spawn's shares none of it, and
+    /// starts with what it would have learned from it, then its prompt: it
+    /// numbers its calls above the clone call, as a fork's child does.
     fn forked(
         &mut self,
         id: CallId,
@@ -1949,29 +1950,33 @@ impl Mind {
         children: &[Name],
         outputs: &mut Vec<Output>,
     ) {
-        let input = self
+        let used = self
             .last_step()
             .into_iter()
             .flat_map(|(_, content)| content)
             .find_map(|block| match block {
-                Block::ToolUse { id: of, input, .. } if of == tool_use => Some(input),
+                Block::ToolUse {
+                    id: of,
+                    name,
+                    input,
+                } if of == tool_use => Some((name, input)),
                 _ => None,
             });
-        let prompts: Vec<String> = input
-            .and_then(|input| input["prompts"].as_array())
+        let prompts: Vec<String> = used
+            .and_then(|(_, input)| input["prompts"].as_array())
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
-        // Anything but true is a plain fork, as it was before fresh.
-        let fresh = input.is_some_and(|input| input["fresh"] == true);
+        // A mind tool is found by its exact name alone.
+        let spawned = used.is_some_and(|(name, _)| name == MindTool::Spawn.name());
         let at = self
             .items
             .iter()
             .rposition(|item| matches!(item, Item::Call { id: of, .. } if *of == id));
         let shared = at.map_or(self.items.len(), |at| at + 1);
-        let inherited = if fresh {
+        let inherited = if spawned {
             0
         } else {
             self.before + index(shared)
@@ -1996,7 +2001,7 @@ impl Mind {
             let mut items = Vec::new();
             // What it shares refers to the fork, and to hands and calls
             // that stay with the parent.
-            if !fresh {
+            if !spawned {
                 items.push(Item::Outcome {
                     tool_use: tool_use.to_owned(),
                     call: Some(id),
@@ -2021,9 +2026,9 @@ impl Mind {
             items.push(Item::Parted {
                 parent: self.name.clone(),
                 left: share,
-                last_call: fresh.then_some(id),
+                last_call: spawned.then_some(id),
             });
-            if fresh {
+            if spawned {
                 items.extend(self.learned(shared, hand));
             }
             items.push(Item::Prompt {
@@ -2052,7 +2057,7 @@ impl Mind {
     }
 
     /// What a fork's child that shares the first `shared` items it holds
-    /// learns from them, and a fresh one is told: the model this mind asks
+    /// learns from them, and a spawn's is told: the model this mind asks
     /// then, and the hand it is forked onto, which it waits for until its
     /// clone says hello.
     fn learned(&self, shared: usize, hand: &Name) -> Vec<Item> {
@@ -2219,15 +2224,15 @@ impl Mind {
         // The first of the mind's own tools that has not ended. The others
         // wait their turn.
         let mut own = None;
-        // A fork runs alone among the mind's own tools: one that has not
-        // ended, or is a call.
+        // A fork or a spawn runs alone among the mind's own tools: one that
+        // has not ended, or is a call.
         let fork = content.iter().find_map(|block| match block {
             Block::ToolUse { id, name, input }
                 if self.outcome_of(id).is_none() || self.call_of(id).is_some() =>
             {
                 let named = split(input).0;
                 let meant = self.meant(&table, name, named.as_ref(), stored);
-                matches!(meant, Some((Does::Mind(MindTool::Fork), _))).then_some(id)
+                matches!(meant, Some((Does::Mind(tool), _)) if tool.makes_minds()).then_some(id)
             }
             Block::ToolUse { .. } | Block::Text { .. } | Block::Other { .. } => None,
         });
@@ -2352,7 +2357,7 @@ impl Mind {
                 return self.in_background(id, named, &rest, at, background);
             }
             MindTool::Cancel => return cancel(id, &rest, background),
-            MindTool::Fork | MindTool::CloneHand | MindTool::ReleaseHand => {}
+            MindTool::Fork | MindTool::Spawn | MindTool::CloneHand | MindTool::ReleaseHand => {}
         }
         if tool == MindTool::ReleaseHand {
             return match named {
@@ -2383,7 +2388,7 @@ impl Mind {
                 return skip(moved(tool.name(), then, &hand));
             }
         }
-        let into = if tool == MindTool::Fork {
+        let into = if tool.makes_minds() {
             let count = match children(&rest) {
                 Ok(count) => count,
                 Err(why) => return skip(why),
@@ -2392,7 +2397,7 @@ impl Mind {
                 && index(count) > left
             {
                 return skip(format!(
-                    "this mind may fork {left} more minds, and this asked for {count}"
+                    "this mind may make {left} more child minds, and this asked for {count}"
                 ));
             }
             Target::Children(count)
@@ -3417,8 +3422,8 @@ impl Mind {
 
     /// The id of the last call made, or 0: ids only grow, so the last is
     /// the highest. A summary says what it was when it was written, a mind
-    /// made from another's history what the other's was then, and a fresh
-    /// fork's child the id of the call that cloned its hand.
+    /// made from another's history what the other's was then, and a spawn's
+    /// child the id of the call that cloned its hand.
     fn last_call(&self) -> CallId {
         let last = self.items.iter().rev().find_map(|item| match item {
             Item::Call { id, .. }

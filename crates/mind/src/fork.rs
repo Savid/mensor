@@ -1,5 +1,5 @@
-//! What a fork makes: its children's names, their shares of the fork
-//! budget, and the first items of each.
+//! What a fork or a spawn makes: its children's names, their shares of
+//! the fork budget, and the first items of each.
 
 use mensor_protocol::{CallId, Name};
 
@@ -8,7 +8,7 @@ use crate::Item;
 /// A child mind for the host to make, before it performs anything after.
 ///
 /// The child shares the first `inherited` items of its parent's history,
-/// which end with the call that cloned its hand, or none if it is fresh,
+/// which end with the call that cloned its hand, or none for a spawn's,
 /// and starts with `items` of its own. A host that makes a child it already
 /// made, because it stopped before the parent stored the fork, finds it
 /// made.

@@ -5,7 +5,8 @@ forks, and the `Store` trait (`src/store.rs`).
 
 - `src/tools.rs` is what the model is shown and what each tool does. A tool
   use for a hand that is away waits unissued. The mind's own tools run after
-  their step's hand tools, one at a time, and a fork runs alone among them.
+  their step's hand tools, one at a time, and a fork or a spawn runs alone
+  among them.
 - A prompt from outside mid-turn makes way at once (`Mind::steer`): it
   gives up a request for a step, ends a `wait` in progress with what it has
   heard, and every tool use of the step that has not started does not run,
@@ -70,13 +71,14 @@ forks, and the `Store` trait (`src/store.rs`).
   in flight and each call on a hand it left, `Released` for those hands,
   then `Branched`, which resets its kin and numbers its calls above every
   one its keeper made.
-- A fresh fork's child shares none of its parent's history: it starts with
-  `Parted`, whose `last_call` is the clone call's id so that its calls are
-  numbered as a plain child's are, then what it would have learned from that
-  history (the switch in force, and the `Attached` of the hand it is forked
-  onto), then its prompt. The window tells it who its parent is. It keeps
-  everything else a fork gives: the clone, the settings, its share and its
-  kin.
+- `spawn` makes children as `fork` does, on the same budget, but each
+  shares none of its parent's history (`Origin::Fork` with `inherited` 0).
+  It starts with `Parted`, whose `last_call` is the clone call's id so that
+  its calls are numbered as a fork's child's are, then what it would have
+  learned from that history (the switch in force, and the `Attached` of
+  the hand it is made on), then its prompt. The window tells it who its
+  parent is. It keeps everything else a fork gives: the clone, the
+  settings, its share and its kin.
 - Which of the mind's own tools are offered is `Settings::tools`; when each
   applies is `Table::new`. A fork leaves a mind's tools as they were, and
   its children start with the same.
