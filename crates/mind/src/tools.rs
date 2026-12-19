@@ -8,7 +8,8 @@
 //!
 //! The mind has tools of its own: `fork`, `clone_hand` and `release_hand`,
 //! shown while a hand can clone itself, `tell` and `wait`, shown while
-//! a hand can clone itself or the mind has kin, and `background` and
+//! a hand can clone itself or the mind has kin, `end`, shown while a hand
+//! can clone itself or the mind has children, and `background` and
 //! `cancel`, shown together while a hand has a tool. Forking needs the
 //! first, so a fork leaves its tools as they were, and its children start
 //! with the same. A host may offer only some of them
@@ -51,6 +52,8 @@ pub enum MindTool {
     Tell,
     /// `wait`: waits for children to end their turns.
     Wait,
+    /// `end`: ends one of the mind's children, and every mind it forked.
+    End,
     /// `background`: runs a hand tool without waiting for it, and wakes
     /// the mind when it ends.
     Background,
@@ -61,30 +64,32 @@ pub enum MindTool {
 /// A name that is not one of the mind's own tools.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "{0} is not one of a mind's own tools: fork, clone_hand, release_hand, tell, wait or background"
+    "{0} is not one of a mind's own tools: fork, clone_hand, release_hand, tell, wait, end or background"
 )]
 pub struct NoMindTool(pub String);
 
 impl MindTool {
     /// Every one, in the order they are shown.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Fork,
         Self::CloneHand,
         Self::ReleaseHand,
         Self::Tell,
         Self::Wait,
+        Self::End,
         Self::Background,
         Self::Cancel,
     ];
 
     /// Those a host offers unless told otherwise: all but `background` and
-    /// `cancel`.
-    pub const DEFAULT: [Self; 5] = [
+    /// `cancel`. A mind that can fork can end what it forked.
+    pub const DEFAULT: [Self; 6] = [
         Self::Fork,
         Self::CloneHand,
         Self::ReleaseHand,
         Self::Tell,
         Self::Wait,
+        Self::End,
     ];
 
     /// The tool whose offer offers this one: `background`'s for `cancel`.
@@ -103,111 +108,134 @@ impl MindTool {
             Self::ReleaseHand => "release_hand",
             Self::Tell => "tell",
             Self::Wait => "wait",
+            Self::End => "end",
             Self::Background => "background",
             Self::Cancel => "cancel",
         }
     }
 
     fn tool(self) -> Tool {
-        let (description, input) = match self {
-            Self::Fork => (
+        Tool {
+            name: self.name().into(),
+            description: self.description().into(),
+            input: self.input(),
+        }
+    }
+
+    /// What the model is told the tool does.
+    fn description(self) -> &'static str {
+        match self {
+            Self::Fork => {
                 "Fork this conversation into child minds, one per prompt. Each child is given \
                  this conversation as it is now, a clone of one of your hands (a copy of it, its \
                  files included), and its own prompt, and then works on its own: this call only \
-                 starts them. Use wait to read what they answer, and tell to say more to one.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "hand": {"type": "string", "description":
-                            "The hand to clone for each child. You may leave it out when only one of your hands can be cloned."},
-                        "prompts": {"type": "array", "items": {"type": "string"},
-                            "minItems": 1, "maxItems": MAX_CHILDREN,
-                            "description": "One prompt per child: what that child is to do."},
-                    },
-                    "required": ["prompts"],
-                }),
-            ),
-            Self::CloneHand => (
+                 starts them. Use wait to read what they answer, and tell to say more to one."
+            }
+            Self::CloneHand => {
                 "Clone one of your hands. The clone is a copy of it, its files included, and \
-                 joins you as another hand, so that you can work in both at once.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "hand": {"type": "string", "description":
-                            "The hand to clone. You may leave it out when only one of your hands can be cloned."},
-                        "name": {"type": "string", "description":
-                            "A name for the clone. One is chosen when you leave it out."},
-                    },
-                }),
-            ),
-            Self::ReleaseHand => (
-                "Let one of your hands go. Its process ends, and it cannot be used again.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "hand": {"type": "string", "description": "The hand to let go."},
-                    },
-                    "required": ["hand"],
-                }),
-            ),
-            Self::Tell => (
+                 joins you as another hand, so that you can work in both at once."
+            }
+            Self::ReleaseHand => {
+                "Let one of your hands go. Its process ends, and it cannot be used again."
+            }
+            Self::Tell => {
                 "Send a message to your parent or to one of your children. It reaches that mind \
-                 as a prompt, marked as yours. This does not wait for an answer.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "mind": {"type": "string", "description": "Your parent's name or a child's."},
-                        "text": {"type": "string", "description": "The message."},
-                    },
-                    "required": ["mind", "text"],
-                }),
-            ),
-            Self::Wait => (
+                 as a prompt, marked as yours. This does not wait for an answer."
+            }
+            Self::Wait => {
                 "Wait until children have ended their turns, and read what each said last. \
                  Once its seconds have passed, a child still going is reported as working, or \
                  as hands_away with the names of its own hands that are not connected: those \
                  are the child's copies, not your hands, and only whoever runs them can bring \
-                 them back. Wait again to wait longer.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "minds": {"type": "array", "items": {"type": "string"}, "description":
-                            "The children to wait for. Leave it out to wait for all of them."},
-                        "seconds": {"type": "integer", "minimum": 1, "maximum": MAX_WAIT_SECONDS,
-                            "description": format!("The most seconds to wait: {WAIT_SECONDS} when you leave it out.")},
-                    },
-                }),
-            ),
-            Self::Background => (
+                 them back. Wait again to wait longer."
+            }
+            Self::End => {
+                "End one of your children, once its work is done or no longer needed, and \
+                 every mind it forked: each stops at once, and lets its hands go, their copies \
+                 deleted. It cannot be undone."
+            }
+            Self::Background => {
                 "Run one of your hand tools in the background, and go on without its result: \
                  only for calls that wait for something; set the tool's own timeout (bash: \
                  timeoutMs); that hand runs nothing else until it returns. You are told how \
-                 it ended, even once your turn has ended. Use cancel to stop it.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "tool": {"type": "string", "description": "The hand tool to run, by name."},
-                        "input": {"type": "object", "description": "Its input, as that tool takes it: an object."},
-                        "hand": {"type": "string", "description":
-                            "Which of your hands runs it. You may leave it out when only one of your hands can."},
-                    },
-                    "required": ["tool"],
-                }),
-            ),
-            Self::Cancel => (
-                "Stop a call you ran in the background. Its hand is free from your next step on.",
-                json!({
-                    "type": "object",
-                    "properties": {"call": {"type": "integer", "description":
-                        "The call to stop, by the number background gave it."}},
-                    "required": ["call"],
-                }),
-            ),
-        };
-        Tool {
-            name: self.name().into(),
-            description: description.into(),
-            input,
+                 it ended, even once your turn has ended. Use cancel to stop it."
+            }
+            Self::Cancel => {
+                "Stop a call you ran in the background. Its hand is free from your next step on."
+            }
+        }
+    }
+
+    /// What the tool takes.
+    fn input(self) -> Value {
+        match self {
+            Self::Fork => json!({
+                "type": "object",
+                "properties": {
+                    "hand": {"type": "string", "description":
+                        "The hand to clone for each child. You may leave it out when only one of your hands can be cloned."},
+                    "prompts": {"type": "array", "items": {"type": "string"},
+                        "minItems": 1, "maxItems": MAX_CHILDREN,
+                        "description": "One prompt per child: what that child is to do."},
+                },
+                "required": ["prompts"],
+            }),
+            Self::CloneHand => json!({
+                "type": "object",
+                "properties": {
+                    "hand": {"type": "string", "description":
+                        "The hand to clone. You may leave it out when only one of your hands can be cloned."},
+                    "name": {"type": "string", "description":
+                        "A name for the clone. One is chosen when you leave it out."},
+                },
+            }),
+            Self::ReleaseHand => json!({
+                "type": "object",
+                "properties": {
+                    "hand": {"type": "string", "description": "The hand to let go."},
+                },
+                "required": ["hand"],
+            }),
+            Self::Tell => json!({
+                "type": "object",
+                "properties": {
+                    "mind": {"type": "string", "description": "Your parent's name or a child's."},
+                    "text": {"type": "string", "description": "The message."},
+                },
+                "required": ["mind", "text"],
+            }),
+            Self::Wait => json!({
+                "type": "object",
+                "properties": {
+                    "minds": {"type": "array", "items": {"type": "string"}, "description":
+                        "The children to wait for. Leave it out to wait for all of them."},
+                    "seconds": {"type": "integer", "minimum": 1, "maximum": MAX_WAIT_SECONDS,
+                        "description": format!("The most seconds to wait: {WAIT_SECONDS} when you leave it out.")},
+                },
+            }),
+            Self::End => json!({
+                "type": "object",
+                "properties": {
+                    "mind": {"type": "string", "description": "The child's name."},
+                },
+                "required": ["mind"],
+            }),
+            Self::Background => json!({
+                "type": "object",
+                "properties": {
+                    "tool": {"type": "string", "description": "The hand tool to run, by name."},
+                    "input": {"type": "object", "description": "Its input, as that tool takes it: an object."},
+                    "hand": {"type": "string", "description":
+                        "Which of your hands runs it. You may leave it out when only one of your hands can."},
+                },
+                "required": ["tool"],
+            }),
+            Self::Cancel => json!({
+                "type": "object",
+                "properties": {"call": {"type": "integer", "description":
+                    "The call to stop, by the number background gave it."}},
+                "required": ["call"],
+            }),
         }
     }
 }
@@ -265,12 +293,15 @@ impl Table {
     /// first of them declares it.
     ///
     /// `tell` and `wait` are shown while a hand can be cloned or the mind
-    /// has `kin`, the others while a hand can be cloned: so a fork leaves
-    /// the mind's tools as they were, and its children start with the same,
-    /// and a prompt's cache, and the reasoning bound to it, hold across it.
+    /// has a `parent` or `children`, `end` while a hand can be cloned or it
+    /// has `children`, and the others while a hand can be cloned: so a fork
+    /// leaves the mind's tools as they were, and its children start with
+    /// the same, and a prompt's cache, and the reasoning bound to it, hold
+    /// across it.
     pub(crate) fn new<'a>(
         hands: impl IntoIterator<Item = (&'a Name, &'a [CapabilityDecl])>,
-        kin: bool,
+        parent: bool,
+        children: bool,
         offered: &[MindTool],
     ) -> Self {
         let mut operations: Vec<(&str, &OperationDecl, Vec<Name>)> = Vec::new();
@@ -324,16 +355,19 @@ impl Table {
         for tool in MindTool::ALL {
             let shown = match tool {
                 MindTool::Fork | MindTool::CloneHand | MindTool::ReleaseHand => !cloners.is_empty(),
-                MindTool::Tell | MindTool::Wait => kin || !cloners.is_empty(),
+                MindTool::Tell | MindTool::Wait => parent || children || !cloners.is_empty(),
+                MindTool::End => children || !cloners.is_empty(),
                 MindTool::Background | MindTool::Cancel => !operations.is_empty(),
             };
             if !shown || !offered.contains(&tool.offered_as()) {
                 continue;
             }
             let holders = match tool {
-                MindTool::Tell | MindTool::Wait | MindTool::Background | MindTool::Cancel => {
-                    Vec::new()
-                }
+                MindTool::Tell
+                | MindTool::Wait
+                | MindTool::End
+                | MindTool::Background
+                | MindTool::Cancel => Vec::new(),
                 MindTool::Fork | MindTool::CloneHand | MindTool::ReleaseHand => cloners.clone(),
             };
             entries.push((tool.tool(), Does::Mind(tool), holders));
@@ -348,7 +382,7 @@ impl Table {
 
     /// What the tool named `name` does, and the hands that can do it: for
     /// the mind's own tools, the hands that can be cloned, and none for
-    /// `tell` and `wait`.
+    /// `tell`, `wait` and `end`.
     ///
     /// A hand tool is also found by the name it had before hands came or
     /// went: its operation alone, when one operation has it, or
@@ -505,7 +539,7 @@ mod tests {
             capability("commands", &["bash"]),
             capability("files", &["read"]),
         ];
-        let table = Table::new([(&name("a1"), a1.as_slice())], false, &[]);
+        let table = Table::new([(&name("a1"), a1.as_slice())], false, false, &[]);
         assert_eq!(names(&table), ["bash", "read"]);
         let read = &table.tools()[1];
         assert!(read.input["properties"]["x"].is_object());
@@ -527,7 +561,7 @@ mod tests {
             capability("files", &["read", "write"]),
             capability("notes", &["read"]),
         ];
-        let table = Table::new([(&name("a1"), a1.as_slice())], false, &[]);
+        let table = Table::new([(&name("a1"), a1.as_slice())], false, false, &[]);
         assert_eq!(names(&table), ["files_read", "write", "notes_read"]);
     }
 
@@ -541,6 +575,7 @@ mod tests {
         let table = Table::new(
             [(&name("a1"), a1.as_slice()), (&name("b2"), b2.as_slice())],
             false,
+            false,
             &[],
         );
         assert_eq!(names(&table), ["bash", "fetch"]);
@@ -549,16 +584,20 @@ mod tests {
     }
 
     #[test]
-    fn the_minds_own_tools_come_with_a_hand_that_can_clone_and_tell_and_wait_with_kin_too() {
+    fn each_of_the_minds_own_tools_is_shown_while_it_applies() {
         let plain = vec![capability("commands", &["bash"])];
         let hands = [(&name("a1"), plain.as_slice())];
         assert_eq!(
-            names(&Table::new(hands, false, &MindTool::ALL)),
+            names(&Table::new(hands, false, false, &MindTool::ALL)),
             ["bash", "background", "cancel"]
         );
         assert_eq!(
-            names(&Table::new(hands, true, &MindTool::ALL)),
+            names(&Table::new(hands, true, false, &MindTool::ALL)),
             ["bash", "tell", "wait", "background", "cancel"]
+        );
+        assert_eq!(
+            names(&Table::new(hands, false, true, &MindTool::ALL)),
+            ["bash", "tell", "wait", "end", "background", "cancel"]
         );
 
         let cloning = vec![
@@ -573,6 +612,7 @@ mod tests {
                 (&name("c3"), fork.as_slice()),
             ],
             false,
+            false,
             &MindTool::ALL,
         );
         assert_eq!(
@@ -585,6 +625,7 @@ mod tests {
                 "release_hand",
                 "tell",
                 "wait",
+                "end",
                 "background",
                 "cancel"
             ]
@@ -598,19 +639,19 @@ mod tests {
     fn a_host_offers_only_the_minds_own_tools_it_chooses() {
         let cloning = vec![capability(CLONE, &["clone"])];
         let hands = [(&name("a1"), cloning.as_slice())];
-        let table = Table::new(hands, false, &[MindTool::Fork, MindTool::Wait]);
+        let table = Table::new(hands, false, false, &[MindTool::Fork, MindTool::Wait]);
         assert_eq!(names(&table), ["fork", "wait"]);
         assert!(table.find("clone_hand").is_none());
         assert!(table.find("release_hand").is_none());
         assert_eq!(table.find("fork").unwrap().1, [name("a1")]);
-        assert!(Table::new(hands, false, &[]).tools().is_empty());
+        assert!(Table::new(hands, false, false, &[]).tools().is_empty());
     }
 
     #[test]
     fn cancel_comes_with_background_and_is_never_offered_alone() {
         let plain = vec![capability("commands", &["bash"])];
         let hands = [(&name("a1"), plain.as_slice())];
-        let offered = |tools: &[MindTool]| names(&Table::new(hands, false, tools));
+        let offered = |tools: &[MindTool]| names(&Table::new(hands, false, false, tools));
         assert_eq!(
             offered(&[MindTool::Background]),
             ["bash", "background", "cancel"]

@@ -79,6 +79,18 @@ pub enum Output {
         /// Which wait it was.
         key: String,
     },
+    /// End the child `mind` as [`Mind::end`] does, and so every mind it
+    /// forked, unless it has ended, and answer with [`Mind::told`] under
+    /// `key`: [`Untold::Ended`] if it had. A host ends it on a task of its
+    /// own, as it says an [`Output::Tell`]. A host that opens ends every
+    /// mind whose parent has ended ([`orphans`](crate::orphans)), as one
+    /// that stopped before it ended them would leave them.
+    End {
+        /// The child.
+        mind: Name,
+        /// Which end this is.
+        key: String,
+    },
 }
 
 /// What the model is asked for a summary. A fact the user gave for later has
@@ -249,7 +261,7 @@ pub enum Conflict {
     Ended(Name),
 }
 
-/// Why a message did not reach the mind it was for.
+/// Why a message, or an end, did not reach the mind it was for.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Untold {
     /// That mind has ended.
@@ -433,7 +445,7 @@ pub struct Mind {
     ended: bool,
     /// The request the model is answering now.
     asking: Option<Asking>,
-    /// The message on its way to another mind.
+    /// The message, or the end, on its way to another mind.
     telling: Option<Telling>,
     /// The `wait` in progress, and what the minds it waits for have said.
     watching: Option<Watching>,
@@ -456,6 +468,8 @@ struct Telling {
     tool_use: String,
     to: Name,
     key: String,
+    /// Whether it ends `to`, rather than saying something to it.
+    ends: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -546,11 +560,10 @@ enum Next {
         tool_use: String,
         call: Background,
     },
-    Tell {
-        tool_use: String,
-        to: Name,
-        key: String,
-        text: String,
+    /// A message or an end for another mind, which `output` sends.
+    Reach {
+        telling: Telling,
+        output: Box<Output>,
     },
     Watch {
         tool_use: String,
@@ -675,7 +688,7 @@ impl Mind {
             | Next::Clone { .. }
             | Next::Release { .. }
             | Next::Cancel { .. }
-            | Next::Tell { .. }
+            | Next::Reach { .. }
             | Next::Watch { .. }
             | Next::Waited { .. }
             | Next::Await => State::Working,
@@ -875,10 +888,10 @@ impl Mind {
     /// - A `wait` in progress ends at once with what it has heard, as when
     ///   it runs out of time: it has nothing to undo.
     /// - Every tool use of the step that has not started does not run. What
-    ///   has started runs on: calls on hands, and a `tell` on its way. A
-    ///   call a hand was sent and has not started does not run either, once
-    ///   that is known: when the hand says hello having never read it, or
-    ///   when its host [withdraws](Mind::withdraw) it.
+    ///   has started runs on: calls on hands, and a `tell` or an `end` on
+    ///   its way. A call a hand was sent and has not started does not run
+    ///   either, once that is known: when the hand says hello having never
+    ///   read it, or when its host [withdraws](Mind::withdraw) it.
     fn steer(&mut self, outputs: &mut Vec<Output>) {
         if self.asking.as_ref().is_some_and(|asking| !asking.summary) {
             self.give_up_asking(outputs);
@@ -896,8 +909,8 @@ impl Mind {
     }
 
     /// Stores every tool use of the last step that has not started as not
-    /// run, for `why`. A `tell` on its way and the `wait` in progress have
-    /// started.
+    /// run, for `why`. A `tell` or an `end` on its way and the `wait` in
+    /// progress have started.
     fn forgo_unstarted(&mut self, why: &str, outputs: &mut Vec<Output>) {
         for tool_use in self.unissued() {
             let started = [
@@ -1344,9 +1357,10 @@ impl Mind {
         outputs
     }
 
-    /// The mind a message went to has it, or could not be given it. `key`
-    /// is the one the [`Output::Tell`] carried. A message to a mind that
-    /// has ended did not run.
+    /// The mind a message went to has it, or the child an end went to has
+    /// ended, or neither could be done. `key` is the one the
+    /// [`Output::Tell`] or [`Output::End`] carried. A message to a mind that
+    /// has ended did not run, and nor did an end.
     pub fn told(&mut self, key: &str, result: Result<(), Untold>) -> Vec<Output> {
         let mut outputs = Vec::new();
         let Some(telling) = self.telling.take_if(|telling| telling.key == key) else {
@@ -1354,7 +1368,11 @@ impl Mind {
         };
         if self.outcome_of(&telling.tool_use).is_none() {
             let outcome = match result {
+                Ok(()) if telling.ends => Outcome::Output(json!({ "ended": telling.to })),
                 Ok(()) => Outcome::Output(json!({ "told": telling.to })),
+                Err(ended @ Untold::Ended(_)) if telling.ends => {
+                    Outcome::NotRun(format!("{ended}. {}", self.kin_line()))
+                }
                 Err(ended @ Untold::Ended(_)) => Outcome::NotRun(ended.to_string()),
                 Err(Untold::Failed(error)) => Outcome::Error(error),
             };
@@ -1442,12 +1460,15 @@ impl Mind {
         Ok(outputs)
     }
 
-    /// Ends the mind, from outside its conversation: its turn stops, every
-    /// hand is let go, and from then on it asks its model nothing and takes
-    /// no prompt. A tool use that had not started does not run, a call a
-    /// hand was sent and did not answer is unknown, and a message on its
-    /// way may have arrived. Its history stays, for the minds that share
-    /// it. A mind that has ended does nothing.
+    /// Ends the mind, from outside its conversation or by its parent's
+    /// `end`: its turn stops, every hand is let go, and from then on it
+    /// asks its model nothing and takes no prompt. A tool use that had not
+    /// started does not run, a call a hand was sent and did not answer is
+    /// unknown, and a message on its way may have arrived. Once its end is
+    /// stored, every child it forked is ended ([`Output::End`]), and so
+    /// theirs as they end; a mind made from its history is no kin, and
+    /// carries on. Its history stays, for the minds made from it. A mind
+    /// that has ended does nothing.
     pub fn end(&mut self) -> Vec<Output> {
         let mut outputs = Vec::new();
         if self.ended {
@@ -1458,14 +1479,19 @@ impl Mind {
         if let Some(telling) = self.telling.take()
             && self.outcome_of(&telling.tool_use).is_none()
         {
-            let why = format!(
-                "the mind ended before it heard whether {} had the message",
-                telling.to
-            );
+            // A child on its way to its end ends with this mind anyway.
+            let outcome = if telling.ends {
+                Outcome::Output(json!({ "ended": telling.to }))
+            } else {
+                Outcome::Unknown(format!(
+                    "the mind ended before it heard whether {} had the message",
+                    telling.to
+                ))
+            };
             let item = Item::Outcome {
                 tool_use: telling.tool_use,
                 call: None,
-                outcome: Outcome::Unknown(why),
+                outcome,
             };
             self.append(item, &mut outputs);
         }
@@ -1480,6 +1506,12 @@ impl Mind {
             self.release_hand(&hand, "the mind ended", &mut outputs);
         }
         self.append(Item::Ended, &mut outputs);
+        for child in &self.kin.children {
+            outputs.push(Output::End {
+                mind: child.clone(),
+                key: format!("{}/end/{child}", self.name),
+            });
+        }
         outputs
     }
 
@@ -1748,18 +1780,9 @@ impl Mind {
                     };
                     self.append(item, outputs);
                 }
-                Next::Tell {
-                    tool_use,
-                    to,
-                    key,
-                    text,
-                } => {
-                    self.telling = Some(Telling {
-                        tool_use,
-                        to: to.clone(),
-                        key: key.clone(),
-                    });
-                    outputs.push(Output::Tell { to, key, text });
+                Next::Reach { telling, output } => {
+                    self.telling = Some(telling);
+                    outputs.push(*output);
                 }
                 Next::Watch {
                     tool_use,
@@ -2312,6 +2335,7 @@ impl Mind {
         match tool {
             MindTool::Tell => return self.tell(id, &rest, step_at),
             MindTool::Wait => return self.wait(id, &rest, step_at),
+            MindTool::End => return self.end_child(id, &rest, step_at),
             MindTool::Background => {
                 let at = (step_at, table, shown);
                 return self.in_background(id, named, &rest, at, background);
@@ -2480,11 +2504,49 @@ impl Mind {
         {
             return Next::Await;
         }
-        Next::Tell {
-            tool_use: id.to_owned(),
-            to,
-            key,
-            text: text.to_owned(),
+        Next::Reach {
+            telling: Telling {
+                tool_use: id.to_owned(),
+                to: to.clone(),
+                key: key.clone(),
+                ends: false,
+            },
+            output: Box::new(Output::Tell {
+                to,
+                key,
+                text: text.to_owned(),
+            }),
+        }
+    }
+
+    /// What `end`, used as `id` with `input` in the step at `step_at`, does
+    /// next. Only one of the mind's own children is ended: whether it has
+    /// ended already, its host says.
+    fn end_child(&self, id: &str, input: &Value, step_at: usize) -> Next {
+        let mind = input["mind"].as_str().and_then(|mind| Name::new(mind).ok());
+        let Some(mind) = mind.filter(|mind| self.kin.children.contains(mind)) else {
+            return Next::Skip {
+                tool_use: id.to_owned(),
+                why: format!("a mind ends only its own children. {}", self.kin_line()),
+            };
+        };
+        // The same end is the same, however often it is asked for.
+        let key = format!("{}/{}/{id}", self.name, self.before + index(step_at));
+        if self
+            .telling
+            .as_ref()
+            .is_some_and(|telling| telling.key == key)
+        {
+            return Next::Await;
+        }
+        Next::Reach {
+            telling: Telling {
+                tool_use: id.to_owned(),
+                to: mind.clone(),
+                key: key.clone(),
+                ends: true,
+            },
+            output: Box::new(Output::End { mind, key }),
         }
     }
 
@@ -2783,7 +2845,8 @@ impl Mind {
                         .map_or(&[][..], |(_, capabilities)| capabilities.as_slice());
                     (name, then)
                 }),
-            self.kin.parent.is_some() || !self.kin.children.is_empty(),
+            self.kin.parent.is_some(),
+            !self.kin.children.is_empty(),
             &self.settings.tools,
         )
     }
@@ -2927,7 +2990,8 @@ impl Mind {
                 .iter()
                 .filter(|(_, hand)| hand.released.is_none())
                 .map(|(name, hand)| (name, hand.record.capabilities.as_slice())),
-            self.kin.parent.is_some() || !self.kin.children.is_empty(),
+            self.kin.parent.is_some(),
+            !self.kin.children.is_empty(),
             &self.settings.tools,
         )
     }
