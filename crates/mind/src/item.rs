@@ -242,7 +242,7 @@ pub enum Item {
         /// oldest first: those that returned after it are told as they ended.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         background: Vec<Background>,
-        /// How many returns had woken the mind since the owner last wrote.
+        /// How much of the background wake budget was used since the owner last wrote.
         #[serde(default, skip_serializing_if = "is_zero")]
         woke: usize,
     },
@@ -256,7 +256,7 @@ pub enum Quiet {
     /// The mind let it go: an interrupt, a release, a `cancel`, a prompt from
     /// outside before its hand read it, or a mind made from this one.
     LetGo,
-    /// It ended past [`Settings::max_wakes`](crate::Settings::max_wakes), and
+    /// It ended after a visual stop or the wake limit, and
     /// waits for the owner's next prompt.
     Held,
 }

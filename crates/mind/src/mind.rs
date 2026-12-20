@@ -163,7 +163,7 @@ pub struct Status {
     pub watching: Vec<Name>,
     /// Its calls running in the background, oldest first.
     pub background: Vec<Background>,
-    /// How many returns are held past [`Settings::max_wakes`] for the owner's
+    /// How many returns are held after a visual stop or wake limit for the owner's
     /// next prompt.
     pub held: usize,
     /// What it said when it came to rest, while it is at rest.
@@ -1215,7 +1215,7 @@ impl Mind {
                     children: self.kin.children.clone(),
                     switched: self.switched.clone(),
                     background: background(&self.items[..self.local(from)]),
-                    woke: self.woke(),
+                    woke: self.wakes_used(),
                 }
             }
         } else {
@@ -3321,7 +3321,7 @@ impl Mind {
         ))
     }
 
-    /// How many returns held past the wake budget no step has seen.
+    /// How many held returns no step has seen.
     fn held(&self) -> usize {
         let seen = self.items.iter().rev().find_map(|item| match item {
             Item::Step { seen, .. } => Some(self.local(*seen)),
@@ -3340,7 +3340,7 @@ impl Mind {
     }
 
     /// Stores how a call in the background ended: `quiet` when the mind let it
-    /// go, or held past [`Settings::max_wakes`]. The data of its images is not
+    /// go, or held after a visual stop or wake limit. The data of its images is not
     /// kept.
     fn returned(
         &mut self,
@@ -3357,7 +3357,7 @@ impl Mind {
             },
             outcome => outcome,
         };
-        let quiet = quiet.or((self.woke() >= self.settings.max_wakes).then_some(Quiet::Held));
+        let quiet = quiet.or((self.wakes_used() >= self.settings.max_wakes).then_some(Quiet::Held));
         let mut item = Item::Returned {
             call,
             hand: hand.clone(),
@@ -3378,17 +3378,17 @@ impl Mind {
         self.append(item, outputs);
     }
 
-    /// How many returns have woken the mind since the owner last wrote: a
-    /// summary says how many before it, and a mind made by a fork or from
-    /// another's history starts from none. A message from the parent or a
-    /// child is a model's, and renews nothing.
-    fn woke(&self) -> usize {
+    /// A visual stop consumes the remaining wake budget, including while
+    /// the final answer is in flight. A summary carries the used budget.
+    /// Only the owner or the start of a new mind renews it.
+    fn wakes_used(&self) -> usize {
         let mut woke = 0;
         for item in self.items.iter().rev() {
             match item {
                 Item::Prompt { from: None, .. } | Item::Parted { .. } | Item::Branched { .. } => {
                     break;
                 }
+                Item::Stalled { .. } => return self.settings.max_wakes,
                 Item::Summary { woke: before, .. } => return woke + before,
                 Item::Returned { woke: true, .. } => woke += 1,
                 _ => {}

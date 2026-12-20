@@ -196,7 +196,9 @@ nothing: it joins the next request. Only an interrupt, or the model's
   another's history starts afresh. Later returns are stored, shown as
   `held` in its status, and told at the owner's next prompt: a message
   from a parent or a child renews nothing. A paused or failed mind wakes
-  for no return until it is prompted.
+  for no return until it is prompted. A visual stop uses the remaining
+  wake budget. Returns arriving during or after the final answer are
+  held for the owner's next prompt.
 - A child is `<root>.<code>`, such as `m.d3342iuj`, where the root is the
   mind it descends from, and has its parent's settings. A waiting parent
   needs no hand, and survives a host restart.

@@ -1,8 +1,6 @@
 //! Detect repeated foreground tool exchanges in a bounded journal suffix.
 //! Comparisons use retained image digests, even after image bytes are shed.
 
-use std::borrow::Cow;
-
 use mensor_protocol::Name;
 use serde_json::Value;
 
@@ -28,6 +26,7 @@ pub(crate) fn finishing(items: &[Item]) -> bool {
             | Item::ImagesTrimmed { .. }
             | Item::Attached { .. }
             | Item::Released { .. }
+            | Item::Returned { .. }
             | Item::Switched(_) => None,
             _ => Some(false),
         })
@@ -39,78 +38,92 @@ struct Exchange<'a> {
     capability: &'a str,
     operation: &'a str,
     input: &'a Value,
-    result: Observation<'a>,
+    result: &'a Outcome,
     step: usize,
 }
 
-// Only the comparison sees this projection. Keep the journal and model
-// reply intact, and never clone the bytes of an image.
-#[derive(PartialEq)]
-enum Observation<'a> {
-    Shown {
-        output: Cow<'a, Value>,
-        raw: &'a Value,
-        media: &'a [Image],
-    },
-    Output(Cow<'a, Value>),
-    Other(&'a Outcome),
+// Compare borrowed results in place. A single changed field may be a
+// reference consumed by a later call. More changes are evidence of progress.
+enum Change<'a> {
+    Same,
+    One(&'a str, &'a Value, &'a Value),
+    Other,
 }
 
-// Harness traces describe the execution, including durations in free text.
-// A fact's clock is metadata only on the harness's sourced values. Ordinary
-// output (including application fields named "at") remains significant.
-fn comparable(output: &Value, image: bool) -> Cow<'_, Value> {
-    let Some(fields) = output.as_object() else {
-        return Cow::Borrowed(output);
+fn changes<'a>(
+    new: &'a Value,
+    old: &'a Value,
+    ignore: impl Fn(&str, &Value, &Value) -> bool,
+) -> Change<'a> {
+    let (Some(a), Some(b)) = (new.as_object(), old.as_object()) else {
+        return if new == old {
+            Change::Same
+        } else {
+            Change::Other
+        };
     };
-    let (
-        Some(Value::Array(_)),
-        Some(Value::Object(facts)),
-        Some(Value::String(view)),
-        Some(_),
-        Some(_),
-    ) = (
-        fields.get("trace"),
-        fields.get("facts"),
-        fields.get("view"),
-        fields.get("stopped"),
-        fields.get("code"),
-    )
-    else {
-        return Cow::Borrowed(output);
-    };
-    let mut stable = serde_json::Map::new();
-    for (key, value) in fields {
-        if !matches!(key.as_str(), "trace" | "facts") {
-            stable.insert(key.clone(), value.clone());
+    if a.len() != b.len() {
+        return Change::Other;
+    }
+    let mut change = Change::Same;
+    for (key, value) in a {
+        let Some(previous) = b.get(key) else {
+            return Change::Other;
+        };
+        if value != previous && !ignore(key, value, previous) {
+            if !matches!(change, Change::Same) {
+                return Change::Other;
+            }
+            change = Change::One(key, value, previous);
         }
     }
-    // A frame id authorizes input on one observation. It changes even
-    // when the pixels do not. A JSON mirror of the facts adds no evidence.
-    let mut facts = facts.clone();
-    if let (true, Some(Value::String(_)), Some(Value::Number(_)), Some(Value::Number(_))) = (
-        image,
-        facts.get("frame"),
-        facts.get("width"),
-        facts.get("height"),
-    ) {
-        let mirror = output["facts"].to_string();
-        if *view == mirror {
-            stable.remove("view");
-        }
-        facts.remove("frame");
+    change
+}
+
+fn harness(output: &Value) -> bool {
+    output["trace"].is_array()
+        && output["facts"].is_object()
+        && output["view"].is_string()
+        && output.get("stopped").is_some()
+        && output.get("code").is_some()
+}
+
+fn frame(facts: &Value) -> bool {
+    facts["frame"].is_string() && facts["width"].is_number() && facts["height"].is_number()
+}
+
+// Only sourced facts carry an observation clock. A field called "at"
+// elsewhere can be meaningful (for example a playback position).
+fn clock_only(new: &Value, old: &Value) -> bool {
+    matches!(new["source"].as_str(), Some("seen" | "remembered" | "told"))
+        && new.get("value").is_some()
+        && matches!(
+            changes(new, old, |_, _, _| false),
+            Change::One("at", Value::Number(_), Value::Number(_))
+        )
+}
+
+fn compare<'a>(new: &'a Value, old: &'a Value, image: bool) -> Change<'a> {
+    if !harness(new) || !harness(old) {
+        return changes(new, old, |_, _, _| false);
     }
-    for fact in facts.values_mut().filter_map(Value::as_object_mut) {
-        if let (Some("seen" | "remembered" | "told"), Some(_), Some(Value::Number(_))) = (
-            fact.get("source").and_then(Value::as_str),
-            fact.get("value"),
-            fact.get("at"),
-        ) {
-            fact.remove("at");
-        }
+    let (a, b) = (&new["facts"], &old["facts"]);
+    // A frame id changes even when the pixels do not. A JSON mirror
+    // of the facts adds no evidence. Traces include timings in free text.
+    let frames = image && frame(a) && frame(b);
+    let outer = changes(new, old, |key, left, right| match key {
+        "facts" | "trace" => true,
+        "view" if frames => left == &a.to_string() && right == &b.to_string(),
+        _ => false,
+    });
+    let facts = changes(a, b, |key, l, r| {
+        (frames && key == "frame") || clock_only(l, r)
+    });
+    match (outer, facts) {
+        (Change::Same, Change::One(_, Value::Object(_), _)) => Change::Other,
+        (Change::Same, change) | (change, Change::Same) => change,
+        _ => Change::Other,
     }
-    stable.insert("facts".into(), Value::Object(facts));
-    Cow::Owned(Value::Object(stable))
 }
 
 fn same_images(left: &[Image], right: &[Image]) -> bool {
@@ -121,31 +134,17 @@ fn same_images(left: &[Image], right: &[Image]) -> bool {
             .eq(right.iter().map(|i| &i.sha256))
 }
 
-// Return the one field that changed. Extra fields, including nulls, count.
-fn difference<'a>(new: &'a Value, old: &'a Value) -> Option<(&'a str, &'a Value, &'a Value)> {
-    let (a, b) = (new.as_object()?, old.as_object()?);
-    if a.len() != b.len() {
-        return None;
-    }
-    let mut changes = a.iter().filter(|(k, v)| b.get(*k) != Some(*v));
-    let (key, value) = changes.next()?;
-    changes
-        .next()
-        .is_none()
-        .then_some((key, value, b.get(key)?))
-}
-
 // A result can wrap its reference one level deep. A changed string is
 // evidence of renewal only when the next input actually used it.
-fn reference<'a>(new: &'a Value, old: &'a Value) -> Option<(&'a str, &'a str)> {
-    let (key, next, prior) = difference(new, old)?;
-    let (key, next, prior) = if next.is_object() {
-        difference(next, prior)?
-    } else {
-        (key, next, prior)
+fn reference(change: Change<'_>) -> Option<(&str, &str)> {
+    let field = match change {
+        Change::One(_, next @ Value::Object(_), prior) => changes(next, prior, |_, _, _| false),
+        other => other,
     };
-    next.as_str()?;
-    Some((key, prior.as_str()?))
+    match field {
+        Change::One(key, Value::String(_), Value::String(previous)) => Some((key, previous)),
+        _ => None,
+    }
 }
 
 // A reference can pass directly to the next operation (look then tap)
@@ -153,7 +152,7 @@ fn reference<'a>(new: &'a Value, old: &'a Value) -> Option<(&'a str, &'a str)> {
 fn issued(source: &Exchange<'_>, call: &Exchange<'_>, key: &str, value: &Value) -> bool {
     source.hand == call.hand
         && source.capability == call.capability
-        && matches!(&source.result, Observation::Shown { raw: output, .. } if output.get(key) == Some(value)
+        && matches!(source.result, Outcome::Shown { output, .. } if output.get(key) == Some(value)
            || output.as_object().is_some_and(|obj| obj.values().any(|v| v.get(key) == Some(value))))
 }
 
@@ -165,8 +164,8 @@ fn repeats(run: &[Exchange<'_>], newer: usize, older: usize) -> bool {
         return false;
     }
     if a.input != b.input {
-        let Some((key, current @ Value::String(_), Value::String(_))) =
-            difference(a.input, b.input)
+        let Change::One(key, current @ Value::String(_), Value::String(_)) =
+            changes(a.input, b.input, |_, _, _| false)
         else {
             return false;
         };
@@ -174,24 +173,28 @@ fn repeats(run: &[Exchange<'_>], newer: usize, older: usize) -> bool {
             return false;
         }
     }
-    let (
-        Observation::Shown { output, media, .. },
-        Observation::Shown {
-            output: old,
-            media: prior,
-            ..
-        },
-    ) = (&a.result, &b.result)
-    else {
-        return a.result == b.result;
+    let change = match (a.result, b.result) {
+        (
+            Outcome::Shown { output, media },
+            Outcome::Shown {
+                output: old,
+                media: prior,
+            },
+        ) => {
+            if !same_images(media, prior) {
+                return false;
+            }
+            compare(output, old, true)
+        }
+        (Outcome::Output(output), Outcome::Output(old)) => {
+            return matches!(compare(output, old, false), Change::Same);
+        }
+        _ => return a.result == b.result,
     };
-    if !same_images(media, prior) {
-        return false;
-    }
-    if output == old {
+    if matches!(change, Change::Same) {
         return true;
     }
-    let Some((key, value)) = reference(output, old) else {
+    let Some((key, value)) = reference(change) else {
         return false;
     };
     let consumed = |call: &Exchange<'_>| {
@@ -222,16 +225,17 @@ fn stalled(calls: &[Exchange<'_>]) -> bool {
         if call.operation == "wait" {
             break;
         }
-        match &call.result {
-            Observation::Shown { media, output, .. } => {
-                let (prior, original) = image.get_or_insert((media, output));
-                if !same_images(media, prior) {
-                    break;
+        match call.result {
+            Outcome::Shown { media, output } => {
+                if let Some((prior, original)) = image.replace((media, output)) {
+                    if !same_images(media, prior) {
+                        break;
+                    }
+                    identical &= matches!(compare(output, original, true), Change::Same);
                 }
-                identical &= output == *original;
                 views += 1;
             }
-            Observation::Other(Outcome::Error(error)) if *failure.get_or_insert(error) == error => {
+            Outcome::Error(error) if *failure.get_or_insert(error) == error => {
                 errors += 1;
             }
             _ => break,
@@ -293,15 +297,7 @@ pub(crate) fn visual_loop(items: &[Item]) -> bool {
             capability,
             operation,
             input,
-            result: match outcome {
-                Outcome::Shown { output, media } => Observation::Shown {
-                    output: comparable(output, true),
-                    raw: output,
-                    media,
-                },
-                Outcome::Output(value) => Observation::Output(comparable(value, false)),
-                other => Observation::Other(other),
-            },
+            result: outcome,
             step,
         });
     }
@@ -313,7 +309,7 @@ pub(crate) fn visual_loop(items: &[Item]) -> bool {
             run.last().is_some_and(|call| call.step + 1 >= ATTEMPTS)
                 && run[..period]
                     .iter()
-                    .any(|r| matches!(r.result, Observation::Shown { .. }))
+                    .any(|r| matches!(r.result, Outcome::Shown { .. }))
                 && (period..run.len()).all(|older| repeats(run, older - period, older))
         })
 }

@@ -1410,6 +1410,136 @@ fn visual_loop_ignores_renewed_screenshot_ids_in_the_desktop_view() {
     }
 }
 
+// Reject a false stall even when all four images are identical.
+fn progressing_frames(mut sample: impl FnMut(u64) -> Value) {
+    let mut host = browser_host();
+    for id in 1..=4 {
+        host.reply(vec![own(&format!("use_{id}"), "screenshot", json!({}))]);
+        host.result_from("a1", id, Reply::shown(sample(id), vec![picture(20, 10)]));
+    }
+    assert!(!finishing(host.asked.last().unwrap()));
+}
+
+#[test]
+fn visual_loop_keeps_traces_outside_the_harness_envelope() {
+    for key in ["trace", "facts", "view", "stopped", "code"] {
+        progressing_frames(|id| {
+            let mut output = browser_screenshot();
+            output["trace"][0]["ms"] = json!(id);
+            output.as_object_mut().unwrap().remove(key);
+            if key == "trace" {
+                output["trace"] = json!(id);
+            }
+            output
+        });
+    }
+    progressing_frames(|id| {
+        let mut output = browser_screenshot();
+        if id == 2 {
+            output["trace"] = json!("new data");
+        }
+        output
+    });
+}
+
+#[test]
+fn visual_loop_only_discounts_the_view_when_both_frames_mirror_the_facts() {
+    for dimensions in [false, true] {
+        progressing_frames(|id| {
+            let mut output = browser_screenshot();
+            let mut facts = json!({"frame":format!("f{id}"), "width":20});
+            if dimensions {
+                facts["height"] = json!(10);
+            }
+            if dimensions && id == 2 {
+                output["view"] = json!("new notification");
+            } else if dimensions {
+                output["view"] = json!(facts.to_string());
+            }
+            output["facts"] = facts;
+            output
+        });
+    }
+}
+
+#[test]
+fn visual_loop_keeps_json_view_changes_outside_frame_results() {
+    progressing_frames(|id| {
+        let mut output = browser_screenshot();
+        output["facts"]["title"]["at"] = json!(id);
+        output["view"] = json!(output["facts"].to_string());
+        output
+    });
+}
+
+#[test]
+fn visual_loop_keeps_frame_numbers_in_text_only_results() {
+    let mut host = browser_host();
+    for id in 1..=4 {
+        host.reply(vec![own(&format!("click_{id}"), "click", json!({}))]);
+        let mut output = browser_screenshot();
+        output["facts"] = json!({"frame":format!("f{id}"), "width":20, "height":10});
+        host.result(2 * id - 1, output);
+        host.reply(vec![own(&format!("look_{id}"), "screenshot", json!({}))]);
+        host.result_from(
+            "a1",
+            2 * id,
+            Reply::shown(browser_screenshot(), vec![picture(20, 10)]),
+        );
+    }
+    assert!(!finishing(host.asked.last().unwrap()));
+}
+
+#[test]
+fn visual_loop_does_not_treat_a_sourced_value_as_an_issued_reference() {
+    let mut host = browser_host();
+    for id in 1..=4 {
+        host.reply(vec![own(
+            &format!("use_{id}"),
+            "screenshot",
+            json!({"value":"Fixture"}),
+        )]);
+        let mut output = browser_screenshot();
+        if id == 4 {
+            output["facts"]["title"]["value"] = json!("Next");
+        }
+        host.result_from("a1", id, Reply::shown(output, vec![picture(20, 10)]));
+    }
+    assert!(!finishing(host.asked.last().unwrap()));
+}
+
+#[test]
+fn visual_loop_preserves_a_changing_fact_or_nonstandard_clock() {
+    for field in ["source", "value", "at"] {
+        progressing_frames(|id| {
+            let mut output = browser_screenshot();
+            output["facts"]["title"][field] = json!(format!("part {id}"));
+            output
+        });
+    }
+    progressing_frames(|id| {
+        let mut output = browser_screenshot();
+        output["facts"]["playback"] = json!({"source":"seen", "at":id});
+        output
+    });
+}
+
+#[test]
+fn visual_loop_distinguishes_different_failures_in_a_cycle() {
+    let mut host = browser_host();
+    for id in 1..=4 {
+        host.reply(vec![own(&format!("click_{id}"), "click", json!({}))]);
+        host.result_from("a1", 2 * id - 1, Reply::Error(format!("error {id}")));
+        host.reply(vec![own(&format!("look_{id}"), "screenshot", json!({}))]);
+        host.result_from(
+            "a1",
+            2 * id,
+            Reply::shown(browser_screenshot(), vec![picture(20, 10)]),
+        );
+    }
+    assert!(!finishing(host.asked.last().unwrap()));
+}
+
 #[test]
 fn visual_loop_survives_reconnection_between_attempts() {
     let mut host = browser_host();
@@ -7074,6 +7204,46 @@ fn woken_once() -> Host {
     host.reply(vec![in_background("tu_2", "sleep 30")]);
     host.reply(vec![text("Watching again.")]);
     host
+}
+
+#[test]
+fn a_background_return_does_not_restart_tools_after_a_visual_stop() {
+    for during_answer in [true, false] {
+        let mut host = Host::with(backgrounding());
+        host.attach(&hello("boot-1"));
+        let mut screen = hand("screen", "boot-2");
+        screen.capabilities = vec![capability("desktop", "screenshot")];
+        host.attach(&screen);
+        host.prompt("monitor progress");
+        host.reply(vec![in_background("job", "sleep 60")]);
+        for id in 2..=5 {
+            host.reply(vec![own(&format!("view_{id}"), "screenshot", json!({}))]);
+            host.result_from(
+                "screen",
+                id,
+                Reply::shown(json!("same"), vec![picture(20, 10)]),
+            );
+        }
+        assert!(finishing(host.asked.last().unwrap()));
+        if during_answer {
+            host.result(1, json!("done"));
+        }
+        host.reply(vec![text("No change.")]);
+        if !during_answer {
+            host.result(1, json!("done"));
+        }
+        assert_eq!(host.mind.state(), State::Idle);
+        assert_eq!(host.mind.status_now().held, 1);
+        host.prompt("continue");
+        assert!(
+            notes(&host)
+                .iter()
+                .any(|t| t.contains("sleep 60") && t.contains("done"))
+        );
+        host.sent();
+        host.reply(vec![bash("check", "date")]);
+        assert_eq!(host.sent(), vec![call(6, "date")]);
+    }
 }
 
 #[test]
