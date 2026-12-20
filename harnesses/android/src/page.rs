@@ -586,7 +586,12 @@ pub fn elements(
     if !readable(window) {
         return Err("Chrome's focused window cannot be verified".into());
     }
-    let area = page_area(nodes).ok_or("Chrome's page bounds are unavailable")?;
+    let Some(area) = page_area(nodes) else {
+        // Native Chrome screens have no page. A WebView can also be
+        // temporarily missing while accessibility connects. Neither is a
+        // DevTools error, and the native view alone cannot prove absence.
+        return Ok((Vec::new(), true));
+    };
     let page = pages.read(address(nodes), Instant::now() + BUDGET)?;
     Ok((place(&page, area)?, page.truncated))
 }

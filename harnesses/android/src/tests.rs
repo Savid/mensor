@@ -2018,6 +2018,56 @@ fn a_keyboard_can_move_a_uniquely_identified_field_without_stealing_focus() {
 }
 
 #[test]
+fn a_moving_field_without_an_id_needs_the_same_unique_hint() {
+    let input = |hint: &str, y: u32, duplicate: bool| {
+        let other = if duplicate {
+            r#"<node class="EditText" hint="Search" bounds="[0,500][100,600]"/>"#
+        } else {
+            ""
+        };
+        format!(
+            r#"<hierarchy><node class="EditText" hint="{hint}" focused="true" bounds="[0,{y}][100,{}]"/>{other}</hierarchy>"#,
+            y + 100
+        )
+    };
+    for (hint, duplicate, expected) in [
+        ("Search", false, Reason::Done),
+        ("Search", true, Reason::Changed),
+        ("Other", false, Reason::Changed),
+        ("", false, Reason::Changed),
+    ] {
+        let mut next = settings();
+        next.xml = Ok(input(hint, 0, duplicate));
+        let mut phone = after_typing(next);
+        device(&mut phone).screens[0].1.xml = Ok(input("Search", 200, false));
+        let reply = guarded(
+            &mut phone,
+            "type",
+            &["--submit", "--settle_ms", "0", "Text"],
+        );
+        assert_eq!(reply.reason(), expected, "{}", reply.stopped.detail);
+        assert_eq!(
+            device(&mut phone).acts().len(),
+            if expected == Reason::Done { 2 } else { 1 }
+        );
+    }
+}
+
+#[test]
+fn a_truncated_native_tree_cannot_authorize_return() {
+    let mut next = settings();
+    next.xml = Ok(field("first", 0).replace("</hierarchy>", "<truncated/></hierarchy>"));
+    let mut phone = after_typing(next);
+    let reply = guarded(
+        &mut phone,
+        "type",
+        &["--submit", "--settle_ms", "0", "Text"],
+    );
+    assert_eq!(reply.reason(), Reason::Changed);
+    assert_eq!(device(&mut phone).acts().len(), 1);
+}
+
+#[test]
 fn a_failed_focus_read_after_typing_withholds_enter_without_a_policy_refusal() {
     let mut next = settings();
     next.xml = Err("unavailable".into());
@@ -2049,12 +2099,25 @@ fn an_expired_listing_does_not_suggest_another_standalone_look() {
     assert!(reply.stopped.detail.contains("screen_idle_ms=0"));
 }
 
+/// Use the helper for one native-only read. The fallback would redact
+/// Chrome's address bar and independently make the observation incomplete.
+fn native_chrome_read(phone: &mut Phone<fake::Phone>) {
+    let xml = device(phone).screens[0].1.xml.clone().unwrap();
+    let (mut reader, _) = with_reader(vec![Ok((xml, true))]);
+    phone.device.reader = reader.device.reader.take();
+}
+
 #[test]
 fn gone_distinguishes_ui_only_chrome_from_a_failed_page_read() {
     let mut phone = chrome_with_a_page();
     let args = ["--gone", "Missing", "--timeout_ms", "20"];
     phone.device.pages = None;
+    let fallback = call(&mut phone, "wait", &args);
+    assert_eq!(fallback.reason(), Reason::Bound);
+    assert_eq!(fallback.facts["incomplete"], "editable text redacted");
+    native_chrome_read(&mut phone);
     assert_eq!(call(&mut phone, "wait", &args).reason(), Reason::Done);
+    phone.device.reader = None;
     phone.device.pages = Some(page::Pages::new(Box::new(page::fake::Chrome::default())));
     let reply = call(&mut phone, "wait", &args);
     assert_eq!(reply.reason(), Reason::Bound);
@@ -2108,8 +2171,9 @@ fn missing_chrome_page_bounds_do_not_prove_text_is_gone() {
     let args = ["--gone", "Rust", "--timeout_ms", "20"];
     let wait = call(&mut phone, "wait", &args);
     assert_eq!(wait.reason(), Reason::Bound);
-    assert_eq!(wait.facts["incomplete"], "Chrome page unavailable");
+    assert_eq!(wait.facts["incomplete"], "Chrome page scan incomplete");
     phone.device.pages = None;
+    native_chrome_read(&mut phone);
     assert_eq!(call(&mut phone, "wait", &args).reason(), Reason::Done);
 }
 
@@ -2137,4 +2201,30 @@ fn a_partial_chrome_page_can_confirm_presence_but_not_absence() {
     );
     assert_eq!(wait.reason(), Reason::Bound);
     assert_eq!(wait.facts["incomplete"], "Chrome page scan incomplete");
+}
+
+#[test]
+fn fallback_redaction_does_not_prove_a_visible_value_is_gone() {
+    let mut phone = phone();
+    device(&mut phone).screens[0].1.xml = Ok(r#"<hierarchy><node class="android.widget.EditText" text="Loading" hint="Search" bounds="[0,0][100,100]"/></hierarchy>"#.into());
+    let reply = guarded(
+        &mut phone,
+        "wait",
+        &["--gone", "Loading", "--timeout_ms", "20"],
+    );
+    assert_eq!(reply.reason(), Reason::Bound, "{}", reply.stopped.detail);
+    assert_eq!(reply.facts["incomplete"], "editable text redacted");
+    assert!(!reply.view.contains("Loading"));
+}
+
+#[test]
+fn an_empty_fallback_field_remains_tappable_by_hint() {
+    let mut phone = phone();
+    device(&mut phone).moves.clear();
+    device(&mut phone).screens[0].1.xml = Ok(r#"<hierarchy><node class="android.widget.EditText" hint="Search" bounds="[0,0][100,100]"/></hierarchy>"#.into());
+    let view = guarded(&mut phone, "look", &[]);
+    assert!(!view.facts.contains_key("incomplete"));
+    let tap = guarded(&mut phone, "tap", &["--text", "Search", "--settle_ms", "0"]);
+    assert_eq!(tap.reason(), Reason::Done, "{}", tap.stopped.detail);
+    assert_eq!(device(&mut phone).acts().len(), 1);
 }

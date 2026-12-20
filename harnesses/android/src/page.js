@@ -1,9 +1,9 @@
 // What a page shows in its visual viewport: the controls one can tap or type into, and the text runs, each with its
 // box in CSS pixels from the viewport's top left. Run by android-harness in an isolated world of its own, so the
 // page's scripts never see it; it reads and changes nothing. Bounded: at most MAX items of at most TEXT characters,
-// and NODES elements and text nodes examined for text runs.
+// with separate bounds for text and markup so nested layout leaves room for visible text.
 (() => {
-  const MAX = 150, TEXT = 300, NODES = 6000;
+  const MAX = 150, TEXT = 300, TEXT_NODES = 6000, ELEMENTS = 24000;
   const vv = window.visualViewport;
   const left = vv ? vv.offsetLeft : 0, top = vv ? vv.offsetTop : 0;
   const width = vv ? vv.width : innerWidth, height = vv ? vv.height : innerHeight;
@@ -85,12 +85,17 @@
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
   if (document.body.shadowRoot) out.truncated = true;
   const range = document.createRange();
-  let looked = 0, n;
-  while ((n = walker.nextNode()) && looked++ < NODES) {
+  let texts = 0, elements = 0, n;
+  while ((n = walker.nextNode())) {
     if (n.nodeType === Node.ELEMENT_NODE) {
+      if (++elements > ELEMENTS) { out.truncated = true; break; }
       if (!out.truncated && (n.shadowRoot || n.localName === 'iframe' || n.localName === 'frame' ||
           n.localName === 'embed' || n.localName === 'object')) {
-        if (clip(n.getBoundingClientRect()) && shown(n)) out.truncated = true;
+        const rect = n.getBoundingClientRect();
+        // A tracking iframe can have a border around a single content pixel.
+        if (n.localName === 'iframe' && n.clientWidth <= 1 && n.clientHeight <= 1 &&
+            rect.width <= n.offsetWidth && rect.height <= n.offsetHeight) continue;
+        if (clip(rect) && shown(n)) out.truncated = true;
         else if (n.shadowRoot) {
           // A host can have no box or sit offscreen while its children are visible.
           range.selectNodeContents(n.shadowRoot);
@@ -99,6 +104,7 @@
       }
       continue;
     }
+    if (++texts > TEXT_NODES) { out.truncated = true; break; }
     const p = n.parentElement;
     if (!p || !n.data.trim()) continue;
     range.selectNodeContents(n);
@@ -126,7 +132,7 @@
     if (run.own && text && reached(block, run.box)) items.push(['text', text, run.box, '', false]);
   }
   items.sort((a, b) => a[2][1] - b[2][1] || a[2][0] - b[2][0]);
-  if (looked > NODES || items.length > MAX) out.truncated = true;
+  if (items.length > MAX) out.truncated = true;
   out.i = items.slice(0, MAX).map(([k, t, b, h, c]) => [k, t, b.map(Math.round), h, c]);
   return out;
 })()

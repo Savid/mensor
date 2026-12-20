@@ -171,21 +171,26 @@ control's index without changing its identity. If they changed and a fresh read 
 A change of activity or window focus during typing stops remaining input and reports `changed`.
 For `--submit` or a `type` immediately followed by `key enter` in one batch, the harness checks the
 native focused control across typing. A unique resource id lets that field move when the keyboard
-opens. With a missing or reused id the bounds must stay fixed. Apps that never report a focused
-control get only the window checks.
+opens. A field without an id can move vertically if it keeps the same unique hint, package,
+class and size. Otherwise missing or reused ids require unchanged bounds. Apps that never
+report a focused control get only the window checks. A truncated native tree cannot confirm focus.
 Raw coordinates and typing without an element have no control identity to compare.
 
 A URL launch confirms which app is in front. Check the returned page separately for navigation success.
 A `gone` wait searches full labels. It cannot confirm absence if rows were omitted, a scan was cut
-short, Chrome is loading, its page bounds are missing or a page read failed. Visible embedded
-documents and open shadow trees make a page scan incomplete. Closed shadow roots can go undetected.
+short, the fallback hid editable text, Chrome is loading, its page bounds are missing or a page
+read failed. Chrome's native screens can also lack page bounds. The page reader visits up to
+6,000 text nodes and 24,000 elements. Visible embedded documents and open shadow trees make
+the scan incomplete, except for unscaled iframes with at most one CSS pixel of content in
+each dimension. Closed shadow roots can go undetected.
 With `no_browser`, only the native UI is checked. A successful wait covers only the observed view.
 
 Extracted controls omit values marked by Android password flags or input types (including visible
 passwords), HTML password inputs and inputs with current-password or new-password autocomplete.
 This can also hide a username or search value in a field marked as a visible password. The shell
-fallback lacks input types, so it omits native EditText and AutoCompleteTextView values and their
-descendants. An app using a custom control without password metadata can still expose a value.
+fallback lacks input types, so it hides text and descriptions on native EditText and
+AutoCompleteTextView fields and their descendants. Hints remain searchable unless marked
+as passwords. A custom control without password metadata can still expose a value.
 Screenshots, recorded network traffic and text supplied by the caller remain separate data sources.
 
 
@@ -238,7 +243,8 @@ without `--policy` takes the daemon's. The harness has no list of its own.
   reserves a retry with a shared lock on that file. The reservation lasts up to five seconds
   even at zero idle, or less with a shorter positive idle time. An owner yields at request
   completion, before renewal or at idle expiry. A reservation never interrupts a running
-  request. Background users can yield by taking the intent file exclusively while acquiring
+  request. A competing check can briefly hold the intent file and prevent a new reservation.
+  Background users can yield by taking the intent file exclusively while acquiring
   the display. A fresh acquisition stamps the file modification time. Check the kernel lock
   for current ownership. Stop and process exit release ownership. Keep both files in place.
 - `dark` (true or false; false when left out): before each command that reads or works the screen, and after its
@@ -321,7 +327,8 @@ make check-harnesses
 
 The tests drive the harness against a fake phone that moves between screens, from sanitized fixtures (every text a
 placeholder), compare views against `tests/goldens` (`GOLDENS_WRITE=1` rewrites them), and check the built binary with
-harness-kit's conformance checker.
+harness-kit's conformance checker. The page reader tests run local HTML fixtures in headless Chromium.
+Set `CHROMIUM_BIN` to its executable and put `timeout` on the path.
 
 For the device, a static aarch64 binary, linked by rustup's `rust-lld` with no C toolchain or Docker:
 

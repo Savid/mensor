@@ -42,7 +42,7 @@ use harness_kit::{
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::device::{Act, Android, Key, UNSETTLED};
+use crate::device::{Act, Android, Incomplete, Key, UNSETTLED};
 use crate::guard::{Guard, Policy, Problem};
 use crate::image::Frame;
 use crate::run::{Run, System};
@@ -142,6 +142,40 @@ fn field_identity(field: &tree::Node, nodes: &[tree::Node]) -> Identity {
 struct Focus {
     window: Window,
     field: Option<Identity>,
+    unique_hint: Option<String>,
+}
+
+impl Focus {
+    fn same_target(&self, after: &Self) -> bool {
+        if !same_focus(&self.window, &after.window) {
+            return false;
+        }
+        if self.field == after.field {
+            return true;
+        }
+        // Some toolkits expose no resource ids. Accept a vertical shift only
+        // if a unique hint still identifies this field in both observations.
+        let (Some(before), Some(now)) = (&self.field, &after.field) else {
+            return false;
+        };
+        let (Some(a), Some(b)) = (before.bounds, now.bounds) else {
+            return false;
+        };
+        self.unique_hint.is_some()
+            && self.unique_hint == after.unique_hint
+            && before.package == now.package
+            && before.class == now.class
+            && (a.x, a.width, a.height) == (b.x, b.width, b.height)
+    }
+}
+
+fn unique_hint(field: &tree::Node, nodes: &[tree::Node]) -> Option<String> {
+    if !field.id.is_empty() || field.hint.trim().is_empty() {
+        return None;
+    }
+    let mut matches = nodes.iter().filter(|n| !n.page && n.hint == field.hint);
+    matches.next()?;
+    matches.next().is_none().then(|| field.hint.clone())
 }
 
 #[derive(Default)]
@@ -473,7 +507,7 @@ impl<R: Run> Session<'_, R> {
                 &nodes,
                 window,
                 self.all,
-                self.device.incomplete,
+                self.device.incomplete.map(Incomplete::detail),
             )),
             Err(Problem::Refused(why)) => Look::Refused(why),
             Err(Problem::Failed(why)) => Look::Failed(why),
@@ -494,7 +528,9 @@ impl<R: Run> Session<'_, R> {
             }
         };
         let mut focused = nodes.iter().filter(|n| !n.page && n.flags.focused);
-        let field = focused.next().map(|node| field_identity(node, &nodes));
+        let node = focused.next();
+        let field = node.map(|n| field_identity(n, &nodes));
+        let unique_hint = node.and_then(|n| unique_hint(n, &nodes));
         let now = match self.device.window() {
             Ok(now) => now,
             Err(why) => {
@@ -504,13 +540,20 @@ impl<R: Run> Session<'_, R> {
         if let Err(Problem::Refused(why)) = self.guard.may_act(self.policy, &now) {
             return Err(self.stop(Reason::Refused, why));
         }
-        if focused.next().is_some() || !same_focus(window, &now) {
+        if self.device.incomplete == Some(Incomplete::Tree)
+            || focused.next().is_some()
+            || !same_focus(window, &now)
+        {
             return Err(self.stop(
                 Reason::Changed,
                 "Input focus changed or is ambiguous. Remaining input withheld.",
             ));
         }
-        Ok(Focus { window: now, field })
+        Ok(Focus {
+            window: now,
+            field,
+            unique_hint,
+        })
     }
 
     fn check_submission(&mut self, act: &Act) -> Result<(), String> {
@@ -523,7 +566,7 @@ impl<R: Run> Session<'_, R> {
             Act::Key(Key::Enter) => {
                 if let Submission::Pending(before) = std::mem::take(&mut self.submission) {
                     let after = self.focus()?;
-                    if !same_focus(&before.window, &after.window) || before.field != after.field {
+                    if !before.same_target(&after) {
                         return Err(self.stop(
                             Reason::Changed,
                             "Focus changed after typing. Return withheld.",
@@ -571,7 +614,12 @@ impl<R: Run> Session<'_, R> {
                 return Err(self.stop(Reason::Refused, format!("Cannot verify target: {why}")));
             }
         };
-        let fresh = Table::read(&nodes, window, old.all, self.device.incomplete);
+        let fresh = Table::read(
+            &nodes,
+            window,
+            old.all,
+            self.device.incomplete.map(Incomplete::detail),
+        );
         let target = &old.targets[index];
         let mut hits = fresh
             .targets

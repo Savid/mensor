@@ -136,6 +136,30 @@ impl Key {
     }
 }
 
+/// A missing native node can obscure focus as well as visible text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Incomplete {
+    /// The reader stopped before visiting every native control.
+    Tree,
+    /// The visible page could only be read in part.
+    Page,
+    /// Chrome could not supply the page.
+    Unavailable,
+    /// A shell dump contained editable values without input types.
+    Redacted,
+}
+
+impl Incomplete {
+    pub(crate) fn detail(self) -> &'static str {
+        match self {
+            Self::Tree => "accessibility tree truncated",
+            Self::Page => "Chrome page scan incomplete",
+            Self::Unavailable => "Chrome page unavailable",
+            Self::Redacted => "editable text redacted",
+        }
+    }
+}
+
 /// The device, its tools run by `R`.
 pub struct Android<R> {
     /// What runs the device's tools.
@@ -151,7 +175,7 @@ pub struct Android<R> {
     /// them, which reads only a screen that has stopped.
     pub settled: Option<bool>,
     /// Why the most recent element read cannot establish absence.
-    pub incomplete: Option<&'static str>,
+    pub incomplete: Option<Incomplete>,
     /// The last act went through the fast reader (or was marked in it), so it can wait for the screen to answer.
     acted_fast: bool,
     /// Chrome's pages, read through its `DevTools` socket, when they are read.
@@ -380,7 +404,7 @@ impl<R: Run> Android<R> {
                 self.incomplete = dump
                     .xml
                     .contains("<truncated/>")
-                    .then_some("accessibility tree truncated");
+                    .then_some(Incomplete::Tree);
                 tree::parse(&dump.xml).map(|nodes| (nodes, dump.settled))
             }) {
                 Ok((nodes, settled)) => {
@@ -419,9 +443,7 @@ impl<R: Run> Android<R> {
                 said
             }
         })?;
-        self.incomplete = text
-            .contains("<truncated/>")
-            .then_some("accessibility tree truncated");
+        self.incomplete = text.contains("<truncated/>").then_some(Incomplete::Tree);
         tree::parse(&text)
     }
 
@@ -434,12 +456,12 @@ impl<R: Run> Android<R> {
         match crate::page::elements(pages, nodes, window) {
             Ok((more, truncated)) => {
                 if truncated {
-                    self.incomplete = Some("Chrome page scan incomplete");
+                    self.incomplete.get_or_insert(Incomplete::Page);
                 }
                 nodes.extend(more);
             }
             Err(why) => {
-                self.incomplete = Some("Chrome page unavailable");
+                self.incomplete.get_or_insert(Incomplete::Unavailable);
                 eprintln!("the page in Chrome was not read: {why}");
             }
         }

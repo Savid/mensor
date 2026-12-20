@@ -128,8 +128,11 @@ pub fn parse(xml: &str) -> Result<Vec<Node>, String> {
 
 /// The shell dump has no input type. A revealed password and ordinary
 /// text can both have password=false. Omit editable values and descendants
-/// before indexing, without labelling ordinary fields as passwords.
-pub fn redact_fallback(nodes: &mut [Node]) {
+/// before indexing. Preserve hints on unmarked fields. Explicit password
+/// nodes and their descendants already lost their hints during parsing.
+/// Return whether the listing has lost any searchable text.
+pub fn redact_fallback(nodes: &mut [Node]) -> bool {
+    let mut omitted = false;
     let mut hidden = Vec::with_capacity(nodes.len());
     for node in nodes {
         let hide = !node.page
@@ -137,12 +140,13 @@ pub fn redact_fallback(nodes: &mut [Node]) {
                 || node.class.ends_with("AutoCompleteTextView")
                 || node.parent.is_some_and(|parent| hidden[parent]));
         if hide {
+            omitted |= !node.text.is_empty() || !node.description.is_empty();
             node.text.clear();
             node.description.clear();
-            node.hint.clear();
         }
         hidden.push(hide);
     }
+    omitted
 }
 
 /// A tag's attributes, whether it closed itself, and what follows it.

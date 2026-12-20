@@ -3,7 +3,7 @@
 //! caller can leave. While a deny list is set, windows that cannot be read are refused. Without one, everything goes
 //! through.
 
-use crate::device::{Act, Android};
+use crate::device::{Act, Android, Incomplete};
 use crate::run::Run;
 use crate::tree::Node;
 use crate::window::Window;
@@ -113,8 +113,8 @@ impl Guard {
         // Match Chrome's address bar before suppressing unclassified
         // editable values in uiautomator output.
         device.add_page(&mut nodes, before);
-        if device.settled.is_none() {
-            crate::tree::redact_fallback(&mut nodes);
+        if device.settled.is_none() && crate::tree::redact_fallback(&mut nodes) {
+            device.incomplete.get_or_insert(Incomplete::Redacted);
         }
         if policy.open() {
             return Ok(nodes);
