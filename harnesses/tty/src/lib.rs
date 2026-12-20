@@ -77,8 +77,6 @@ pub struct Tty {
 enum Mode {
     /// Gather output until none has come for this long.
     Quiet(Duration),
-    /// Stop when an integrated shell shows its prompt.
-    Prompt,
     /// Stop when the command line just typed has ended and the prompt is back.
     Command {
         /// `None` until the command ends, then the exit status its mark gave, if any.
@@ -267,9 +265,6 @@ impl Env for Session<'_> {
                     let detail = code.map_or_else(|| "ended".to_owned(), |c| format!("exit {c}"));
                     return Verdict::Stop(Reason::Done, detail);
                 }
-                (Mode::Prompt, Mark::PromptEnd) => {
-                    return Verdict::Stop(Reason::Done, "ready at its prompt".to_owned());
-                }
                 _ => {}
             }
         }
@@ -430,17 +425,23 @@ impl Tty {
         let argv: Vec<String> = input.texts("argv").into_iter().map(str::to_owned).collect();
         let rows = u16::try_from(input.int("rows").unwrap_or(ROWS_DEFAULT)).unwrap_or(ROWS_MAX);
         let cols = u16::try_from(input.int("cols").unwrap_or(COLS_DEFAULT)).unwrap_or(COLS_MAX);
+        let clean = input.flag("clean");
         let integrated = if input.flag("plain") {
             None
         } else {
-            shell::integrate(&argv, &self.dir)
+            shell::integrate(&argv, &self.dir, clean)
         };
         let (shell, spawn_argv, env) = match integrated {
             Some(i) => (Some(i.shell), i.argv, i.env),
+            None if clean => {
+                return Reply::refused(
+                    "clean needs an integrated, non-login bash or zsh with only -i or bash --noprofile",
+                );
+            }
             None => (None, argv.clone(), Vec::new()),
         };
-        if shell.is_some()
-            && let Err(why) = shell::write_files(&self.dir)
+        if let Some(shell) = shell
+            && let Err(why) = shell::write_file(&self.dir, shell, clean)
         {
             return Reply::error(why);
         }
@@ -462,13 +463,17 @@ impl Tty {
         let timeout = input.int("timeout_ms").unwrap_or(START_TIMEOUT_MS);
         let deadline = Instant::now() + Duration::from_millis(timeout);
         match shell {
+            // A fast shell may have printed its prompt before the very first observation.
             Some(_) => self.act(
-                Mode::Prompt,
+                Mode::Watch,
                 Guards::default(),
                 deadline,
                 u32::MAX,
-                "",
-                |_| Some(Step::Idle),
+                "ready at its prompt",
+                |obs| {
+                    (obs.ended.is_some() || !obs.marks.contains(&Mark::PromptEnd))
+                        .then_some(Step::Idle)
+                },
             ),
             None => self.act(
                 Mode::Quiet(START_QUIET),
@@ -667,6 +672,7 @@ impl Harness for Tty {
             .field(Field::int("cols", "Columns of the terminal (default 100).", u64::from(COLS_MIN), u64::from(COLS_MAX)))
             .field(Field::line("cwd", "The directory to start in.", 1, ARG_MAX))
             .field(Field::flag("plain", "Do not integrate a bash or zsh."))
+            .field(Field::flag("clean", "Start integrated non-login bash or zsh without the user's startup file or saved history. Accepts only -i and bash --noprofile. Incompatible with plain."))
             .field(timeout_field(START_TIMEOUT_MS))
             .operand("argv"),
             Spec::new("look", "Show the screen and what is known of the program, taking what it wrote since the last action; waits for nothing."),

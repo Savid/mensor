@@ -269,6 +269,7 @@ fn ids_from_a_look_are_tapped_in_the_next_request() {
         &tree::parse(SETTINGS_XML).unwrap(),
         &window::parse(&settings().window).unwrap(),
         false,
+        None,
     );
     let (x, y) = table.centres[2];
     assert_eq!(
@@ -305,12 +306,10 @@ fn ids_do_not_outlive_an_action_or_a_change_of_front() {
     call(&mut phone, "look", &[]);
     device(&mut phone).now = "sub";
     let tap = call(&mut phone, "tap", &["e1"]);
-    assert_eq!(tap.reason(), Reason::Refused);
-    assert!(
-        tap.stopped.detail.contains("changed since the look"),
-        "{}",
-        tap.stopped.detail
-    );
+    assert_eq!(tap.reason(), Reason::Changed);
+    assert_eq!(tap.facts["input_sent"], false);
+    assert_eq!(tap.facts["elements"]["source"], "seen");
+    assert!(tap.view.contains("Text 21"));
     assert!(device(&mut phone).acts().is_empty());
 }
 
@@ -422,6 +421,10 @@ fn windows_that_cannot_be_trusted_are_refused() {
     );
     device(&mut phone).screens.push(("forged", forged));
     device(&mut phone).now = "forged";
+    // Without a deny list, stable unreadable metadata need not block a named tap.
+    call(&mut phone, "look", &[]);
+    let open = call(&mut phone, "tap", &["--settle_ms", "0", "e1"]);
+    assert_eq!(open.reason(), Reason::Done, "{}", open.stopped.detail);
     let look = call(&mut phone, "look", &["--deny", CHAT]);
     assert_eq!(look.reason(), Reason::Refused);
     assert!(
@@ -440,6 +443,7 @@ fn windows_that_cannot_be_trusted_are_refused() {
 #[test]
 fn each_step_of_a_type_checks_what_is_in_front() {
     let mut phone = phone();
+    device(&mut phone).moves.clear();
     guarded(&mut phone, "look", &[]);
     let typed = guarded(
         &mut phone,
@@ -488,6 +492,7 @@ fn a_tap_by_text_takes_the_one_element_showing_it_or_refuses() {
             &tree::parse(SETTINGS_XML).unwrap(),
             &window::parse(&settings().window).unwrap(),
             false,
+            None,
         );
         table.centres[i]
     };
@@ -514,19 +519,20 @@ fn a_tap_by_text_takes_the_one_element_showing_it_or_refuses() {
     let (none, acts) = tap("Text 99");
     assert_eq!((none.reason(), acts), (Reason::Refused, 0));
     // Of several, the one that can be tapped.
-    let table = Table {
-        lines: vec![String::new(); 2],
-        centres: vec![(1, 1), (2, 2)],
-        labels: vec![vec!["Wi-Fi".to_owned()], vec!["Wi-Fi".to_owned()]],
-        hints: vec![String::new(); 2],
-        actionable: vec![false, true],
-        left_out: 0,
-        hash: 0,
-        focus: String::new(),
-        page: false,
-        loading: false,
-    };
-    assert_eq!(table.find("wi-fi"), Ok(("e2".to_owned(), (2, 2))));
+    let mut nodes = vec![tree::Node::default(); 2];
+    for node in &mut nodes {
+        node.text = "Wi-Fi".to_owned();
+        node.flags.clickable = false;
+        node.bounds = Rect::of(1, 1, 50, 50);
+    }
+    nodes[1].flags.clickable = true;
+    let table = Table::read(
+        &nodes,
+        &window::parse(&settings().window).unwrap(),
+        true,
+        None,
+    );
+    assert_eq!(table.find("wi-fi"), Ok(1));
 }
 
 /// `steps` as the daemon gets it: its JSON on the command line.
@@ -1265,8 +1271,8 @@ fn steps_look_only_where_a_later_step_reads_the_elements() {
         .filter(|r| r.starts_with("uiautomator dump"))
         .count();
     assert_eq!(
-        dumps, 2,
-        "the swipe's look, which the tap by text reads though it asked for none, and the last"
+        dumps, 3,
+        "the swipe's look, the tap's target check, and the final look"
     );
     assert!(!reply.view.is_empty());
 }
@@ -1828,4 +1834,403 @@ fn net_shows_what_was_recorded_while_chrome_was_in_front_and_runs_as_a_step() {
         &[],
     );
     assert_eq!(denied.reason(), Reason::Refused);
+}
+
+#[test]
+fn replaced_controls_are_never_tapped_even_in_the_same_window() {
+    for args in [vec!["e1"], vec!["--text", "Text 1"]] {
+        let mut phone = phone();
+        guarded(&mut phone, "look", &[]);
+        let screen = &mut device(&mut phone).screens[0].1;
+        screen.xml = Ok(xml(&[(SETTINGS, "new_id", "New row", (1, 1, 20, 20))]));
+        let reply = guarded(&mut phone, "tap", &args);
+        assert_eq!(reply.reason(), Reason::Changed);
+        assert_eq!(reply.facts["input_sent"], false);
+        assert!(reply.view.contains("New row"));
+        assert!(device(&mut phone).acts().is_empty());
+    }
+}
+
+#[test]
+fn typing_stops_when_a_tap_navigates_within_the_same_package() {
+    let mut phone = phone();
+    guarded(&mut phone, "look", &[]);
+    let reply = guarded(&mut phone, "type", &["--element", "e3", "--submit", "Text"]);
+    assert_eq!(reply.reason(), Reason::Changed);
+    assert_eq!(device(&mut phone).acts().len(), 1);
+}
+
+#[test]
+fn an_unconfirmed_launch_stops_the_batch_before_input() {
+    let mut phone = phone();
+    device(&mut phone).now = "home";
+    device(&mut phone).moves.clear();
+    let reply = steps(
+        &mut phone,
+        &json!([
+            {"cmd":"launch","package":SETTINGS,"settle_ms":0},
+            {"cmd":"key","key":"enter","settle_ms":0}
+        ]),
+    );
+    assert_eq!(reply.reason(), Reason::Bound, "{}", reply.stopped.detail);
+    assert_eq!(reply.facts["steps"]["ran"], 1);
+    assert_eq!(device(&mut phone).acts().len(), 1);
+}
+
+#[test]
+fn an_incomplete_view_cannot_confirm_text_disappeared() {
+    let mut phone = phone();
+    let mut rows = vec![(SETTINGS, "", "Text 1", (10, 10, 50, 50)); 301];
+    rows.push((SETTINGS, "", "Last row", (10, 90, 50, 130)));
+    device(&mut phone).screens[0].1.xml = Ok(xml(&rows));
+    let reply = guarded(
+        &mut phone,
+        "wait",
+        &["--gone", "Last row", "--timeout_ms", "20"],
+    );
+    assert_eq!(reply.reason(), Reason::Bound);
+    assert!(reply.stopped.detail.contains("incomplete"));
+}
+
+#[test]
+fn a_background_label_change_does_not_block_the_same_target() {
+    let mut phone = phone();
+    let rows = |label| {
+        xml(&[
+            (SETTINGS, "choose", "Choose", (10, 10, 50, 50)),
+            (SETTINGS, "clock", label, (10, 90, 50, 130)),
+        ])
+    };
+    device(&mut phone).screens[0].1.xml = Ok(rows("12:00"));
+    guarded(&mut phone, "look", &[]);
+    device(&mut phone).screens[0].1.xml = Ok(rows("12:01"));
+    let reply = guarded(&mut phone, "tap", &["--text", "Choose", "--settle_ms", "0"]);
+    assert_eq!(reply.reason(), Reason::Done);
+    assert_eq!(device(&mut phone).acts().len(), 1);
+}
+
+#[test]
+fn a_denied_overlay_blocks_a_cached_control_without_returning_its_contents() {
+    let mut phone = phone();
+    guarded(&mut phone, "look", &[]);
+    let mut windows = bars((SETTINGS, SETTINGS_TITLE, true));
+    windows.push((CHAT, "Permission", true));
+    let screen = &mut device(&mut phone).screens[0].1;
+    screen.window = fake::dumpsys(
+        SETTINGS_TITLE,
+        Some(("com.android.settings/.Settings", 41)),
+        &windows,
+        false,
+    );
+    screen.xml = Ok(xml(&[(CHAT, "", "Private", (10, 10, 50, 50))]));
+    let reply = guarded(&mut phone, "tap", &["e1"]);
+    assert_eq!(reply.reason(), Reason::Refused);
+    assert!(!reply.view.contains("Private"));
+    assert!(device(&mut phone).acts().is_empty());
+}
+
+#[test]
+fn unrelated_insertions_cannot_redirect_a_cached_tap() {
+    let nested = |prefix: &str| {
+        format!(
+            r#"<hierarchy>{prefix}<node class="Layout" bounds="[0,0][100,100]"><node text="Choose" clickable="true" bounds="[10,10][50,50]"/></node></hierarchy>"#
+        )
+    };
+    let extra = r#"<node text="Clock" bounds="[10,100][100,150]"/>"#;
+    for args in [&["e1"][..], &["--text", "Choose"]] {
+        let mut phone = phone();
+        device(&mut phone).screens[0].1.xml = Ok(nested(""));
+        guarded(&mut phone, "look", &[]);
+        device(&mut phone).screens[0].1.xml = Ok(nested(extra));
+        let reply = guarded(&mut phone, "tap", args);
+        assert_eq!(reply.reason(), Reason::Done, "{}", reply.stopped.detail);
+        assert!(
+            device(&mut phone)
+                .ran
+                .contains(&"cmd input tap 30 30".into())
+        );
+    }
+}
+
+#[test]
+fn a_duplicate_rechecked_control_withholds_a_tap_by_id() {
+    let mut phone = phone();
+    let choose = (SETTINGS, "choose", "Choose", (10, 10, 50, 50));
+    device(&mut phone).screens[0].1.xml = Ok(xml(&[choose]));
+    guarded(&mut phone, "look", &[]);
+    device(&mut phone).screens[0].1.xml = Ok(xml(&[choose, choose]));
+    let reply = guarded(&mut phone, "tap", &["e1"]);
+    assert_eq!(reply.reason(), Reason::Changed);
+    assert!(device(&mut phone).acts().is_empty());
+}
+
+fn field(name: &str, y: u32) -> String {
+    format!(
+        r#"<hierarchy><node focused="true" package="{SETTINGS}" resource-id="{name}" class="EditText" bounds="[0,{y}][100,{}]"/></hierarchy>"#,
+        y + 100
+    )
+}
+
+fn after_typing(next: Screen) -> Phone<fake::Phone> {
+    let mut phone = phone();
+    device(&mut phone).screens[0].1.xml = Ok(field("first", 0));
+    device(&mut phone).screens.push(("changed", next));
+    device(&mut phone).moves = vec![("cmd input text", "settings", "changed")];
+    phone
+}
+
+#[test]
+fn a_field_change_in_the_same_window_withholds_enter() {
+    let mut next = settings();
+    next.xml = Ok(field("second", 0));
+    for separate in [false, true] {
+        let mut phone = after_typing(next.clone());
+        let reply = if separate {
+            steps(
+                &mut phone,
+                &json!([{"cmd":"type","text":"Text","settle_ms":0}, {"cmd":"key","key":"enter"}]),
+            )
+        } else {
+            guarded(&mut phone, "type", &["--submit", "Text"])
+        };
+        assert_eq!(reply.reason(), Reason::Changed, "{}", reply.stopped.detail);
+        assert_eq!(device(&mut phone).acts().len(), 1);
+    }
+}
+
+#[test]
+fn a_keyboard_can_move_a_uniquely_identified_field_without_stealing_focus() {
+    let mut next = settings();
+    next.xml = Ok(field("first", 200));
+    let mut views = bars((SETTINGS, SETTINGS_TITLE, true));
+    views.push(("org.example.ime", "InputMethod", true));
+    next.window = fake::dumpsys(
+        SETTINGS_TITLE,
+        Some(("com.android.settings/.Settings", 41)),
+        &views,
+        false,
+    );
+    let mut phone = after_typing(next);
+    device(&mut phone).after_tree = Some("changed");
+    let reply = guarded(&mut phone, "type", &["--submit", "Text"]);
+    assert_eq!(reply.reason(), Reason::Done, "{}", reply.stopped.detail);
+    assert_eq!(device(&mut phone).acts().len(), 2);
+}
+
+#[test]
+fn a_moving_field_without_an_id_needs_the_same_unique_hint_and_nearby_bounds() {
+    let input = |hint: &str, y: u32, duplicate: bool| {
+        let other = if duplicate {
+            r#"<node class="EditText" hint="Search" bounds="[0,500][100,600]"/>"#
+        } else {
+            ""
+        };
+        format!(
+            r#"<hierarchy><node class="EditText" hint="{hint}" focused="true" bounds="[0,{y}][100,{}]"/>{other}</hierarchy>"#,
+            y + 100
+        )
+    };
+    // The original field spans y=200..300. A matching hint elsewhere
+    // on the screen can belong to another control in the same window.
+    for (hint, y, duplicate, expected) in [
+        ("Search", 150, false, Reason::Done),
+        ("Search", 250, false, Reason::Done),
+        ("Search", 149, false, Reason::Changed),
+        ("Search", 251, false, Reason::Changed),
+        ("Search", 0, false, Reason::Changed),
+        ("Search", 150, true, Reason::Changed),
+        ("Other", 150, false, Reason::Changed),
+        ("", 150, false, Reason::Changed),
+    ] {
+        let mut next = settings();
+        next.xml = Ok(input(hint, y, duplicate));
+        let mut phone = after_typing(next);
+        device(&mut phone).screens[0].1.xml = Ok(input("Search", 200, false));
+        let reply = guarded(
+            &mut phone,
+            "type",
+            &["--submit", "--settle_ms", "0", "Text"],
+        );
+        assert_eq!(reply.reason(), expected, "{}", reply.stopped.detail);
+        assert_eq!(
+            device(&mut phone).acts().len(),
+            if expected == Reason::Done { 2 } else { 1 }
+        );
+    }
+}
+
+#[test]
+fn a_truncated_native_tree_cannot_authorize_return() {
+    let mut next = settings();
+    next.xml = Ok(field("first", 0).replace("</hierarchy>", "<truncated/></hierarchy>"));
+    let mut phone = after_typing(next);
+    let reply = guarded(
+        &mut phone,
+        "type",
+        &["--submit", "--settle_ms", "0", "Text"],
+    );
+    assert_eq!(reply.reason(), Reason::Changed);
+    assert_eq!(device(&mut phone).acts().len(), 1);
+}
+
+#[test]
+fn a_failed_focus_read_after_typing_withholds_enter_without_a_policy_refusal() {
+    let mut next = settings();
+    next.xml = Err("unavailable".into());
+    let mut phone = after_typing(next);
+    let reply = guarded(&mut phone, "type", &["--submit", "Text"]);
+    assert_eq!(reply.reason(), Reason::Changed, "{}", reply.stopped.detail);
+    assert_eq!(device(&mut phone).acts().len(), 1);
+}
+
+#[test]
+fn the_fallback_hides_an_unmarked_editable_value_and_its_children() {
+    let mut phone = phone();
+    device(&mut phone).screens[0].1.xml = Ok(r#"<hierarchy>
+        <node class="android.widget.EditText" password="false" text="Private" bounds="[0,0][100,100]">
+            <node text="Private" bounds="[0,0][40,40]"/>
+        </node><node text="Public" bounds="[0,110][100,200]"/></hierarchy>"#.into());
+    let reply = guarded(&mut phone, "look", &["--all"]);
+    assert!(reply.view.contains("Public"), "{}", reply.view);
+    assert!(!reply.view.contains("Private"));
+    assert!(!phone.elements.value().unwrap().shows("Private"));
+}
+
+#[test]
+fn an_expired_listing_does_not_suggest_another_standalone_look() {
+    let mut phone = phone();
+    let tmp = tempfile::tempdir().unwrap();
+    phone.screen = Some(screen::Screen::new(&tmp.path().join("display"), Duration::ZERO).unwrap());
+    let reply = guarded(&mut phone, "tap", &["e1"]);
+    assert!(reply.stopped.detail.contains("screen_idle_ms=0"));
+}
+
+/// Use the helper for one native-only read. The fallback would redact
+/// Chrome's address bar and independently make the observation incomplete.
+fn native_chrome_read(phone: &mut Phone<fake::Phone>) {
+    let xml = device(phone).screens[0].1.xml.clone().unwrap();
+    let (mut reader, _) = with_reader(vec![Ok((xml, true))]);
+    phone.device.reader = reader.device.reader.take();
+}
+
+#[test]
+fn gone_distinguishes_ui_only_chrome_from_a_failed_page_read() {
+    let mut phone = chrome_with_a_page();
+    let args = ["--gone", "Missing", "--timeout_ms", "20"];
+    phone.device.pages = None;
+    let fallback = call(&mut phone, "wait", &args);
+    assert_eq!(fallback.reason(), Reason::Bound);
+    assert_eq!(fallback.facts["incomplete"], "editable text redacted");
+    native_chrome_read(&mut phone);
+    assert_eq!(call(&mut phone, "wait", &args).reason(), Reason::Done);
+    phone.device.reader = None;
+    phone.device.pages = Some(page::Pages::new(Box::new(page::fake::Chrome::default())));
+    let reply = call(&mut phone, "wait", &args);
+    assert_eq!(reply.reason(), Reason::Bound);
+    assert_eq!(reply.facts["incomplete"], "Chrome page unavailable");
+}
+
+#[test]
+fn a_truncated_reader_dump_cannot_confirm_absence() {
+    let mut phone = phone();
+    device(&mut phone).screens[0].1.xml =
+        Ok(xml(&[]).replace("</hierarchy>", "<truncated/></hierarchy>"));
+    let reply = guarded(
+        &mut phone,
+        "wait",
+        &["--gone", "Missing", "--timeout_ms", "20"],
+    );
+    assert_eq!(reply.reason(), Reason::Bound);
+    assert_eq!(reply.facts["incomplete"], "accessibility tree truncated");
+}
+
+#[test]
+fn labels_beyond_the_borrowing_limit_are_still_searchable() {
+    let mut phone = phone();
+    device(&mut phone).screens[0].1.xml = Ok(
+        r#"<hierarchy><node clickable="true" bounds="[0,0][500,500]">
+        <node text="One" bounds="[0,0][100,100]"/>
+        <node text="Two" bounds="[0,100][100,200]"/>
+        <node text="Three" bounds="[0,200][100,300]"/>
+        <node text="Four" bounds="[0,300][100,400]"/>
+        </node></hierarchy>"#
+            .into(),
+    );
+    let reply = guarded(
+        &mut phone,
+        "wait",
+        &["--gone", "Four", "--timeout_ms", "20"],
+    );
+    assert_eq!(reply.reason(), Reason::Bound);
+    assert!(reply.stopped.detail.contains("still on the screen"));
+}
+
+#[test]
+fn missing_chrome_page_bounds_do_not_prove_text_is_gone() {
+    let mut phone = chrome_with_a_page();
+    let screen = &mut device(&mut phone).screens[0].1;
+    screen.xml = screen
+        .xml
+        .as_ref()
+        .map(|xml| xml.replace("Web View", ""))
+        .map_err(Clone::clone);
+    let args = ["--gone", "Rust", "--timeout_ms", "20"];
+    let wait = call(&mut phone, "wait", &args);
+    assert_eq!(wait.reason(), Reason::Bound);
+    assert_eq!(wait.facts["incomplete"], "Chrome page scan incomplete");
+    phone.device.pages = None;
+    native_chrome_read(&mut phone);
+    assert_eq!(call(&mut phone, "wait", &args).reason(), Reason::Done);
+}
+
+#[test]
+fn a_partial_chrome_page_can_confirm_presence_but_not_absence() {
+    let mut phone = chrome_with_a_page();
+    let chrome = page::fake::Chrome::default();
+    {
+        let mut state = chrome.0.borrow_mut();
+        state.tabs = vec![("T1".into(), "https://example.org/".into())];
+        state.page = page::fake::page(json!([["text", "Visible", [10, 100, 50, 20], "", false]]));
+        state.page["truncated"] = json!(true);
+    }
+    phone.device.pages = Some(page::Pages::new(Box::new(chrome)));
+    let found = call(
+        &mut phone,
+        "wait",
+        &["--text", "Visible", "--timeout_ms", "20"],
+    );
+    assert_eq!(found.reason(), Reason::Done);
+    let wait = call(
+        &mut phone,
+        "wait",
+        &["--gone", "Embedded", "--timeout_ms", "20"],
+    );
+    assert_eq!(wait.reason(), Reason::Bound);
+    assert_eq!(wait.facts["incomplete"], "Chrome page scan incomplete");
+}
+
+#[test]
+fn fallback_redaction_does_not_prove_a_visible_value_is_gone() {
+    let mut phone = phone();
+    device(&mut phone).screens[0].1.xml = Ok(r#"<hierarchy><node class="android.widget.EditText" text="Loading" hint="Search" bounds="[0,0][100,100]"/></hierarchy>"#.into());
+    let reply = guarded(
+        &mut phone,
+        "wait",
+        &["--gone", "Loading", "--timeout_ms", "20"],
+    );
+    assert_eq!(reply.reason(), Reason::Bound, "{}", reply.stopped.detail);
+    assert_eq!(reply.facts["incomplete"], "editable text redacted");
+    assert!(!reply.view.contains("Loading"));
+}
+
+#[test]
+fn an_empty_fallback_field_remains_tappable_by_hint() {
+    let mut phone = phone();
+    device(&mut phone).moves.clear();
+    device(&mut phone).screens[0].1.xml = Ok(r#"<hierarchy><node class="android.widget.EditText" hint="Search" bounds="[0,0][100,100]"/></hierarchy>"#.into());
+    let view = guarded(&mut phone, "look", &[]);
+    assert!(!view.facts.contains_key("incomplete"));
+    let tap = guarded(&mut phone, "tap", &["--text", "Search", "--settle_ms", "0"]);
+    assert_eq!(tap.reason(), Reason::Done, "{}", tap.stopped.detail);
+    assert_eq!(device(&mut phone).acts().len(), 1);
 }

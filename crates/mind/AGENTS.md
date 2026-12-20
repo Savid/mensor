@@ -15,6 +15,11 @@ forks, and the `Store` trait (`src/store.rs`).
   interrupt does that. A message from the parent or a child (`from`) steers
   nothing: it joins the next request, so a chatty child cannot starve its
   parent's model.
+- A visual stall records a `stalled` note before asking for the final
+  answer. Keep the tool definitions for replay of earlier calls. Discard
+  every tool use in that answer before recording its text or dispatching.
+  A summary or reload preserves the stop. A new prompt clears it.
+  Hold background returns from the stop until the next owner prompt.
 - A `failed` item records the request's `seen`: a prompt stored from there
   on, as one that waited for a summary, is still owed an answer, and the
   mind asks once more for it.

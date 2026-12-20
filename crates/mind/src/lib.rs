@@ -30,12 +30,19 @@
 //!   child parts from its parent. Parent and children talk through tools of
 //!   their own: one tells the other, and a parent waits for its children.
 //!
+//! The mind checks for four repetitions of a visual cycle of up to four
+//! calls, identical views and results across targets, and repeated errors
+//! between unchanged views. It compares stored image digests and follows
+//! renewed references across calls. A stall ends dispatch for this turn.
+//! The model gets one visible answer. A new prompt starts a new attempt.
+//!
 //! This crate is pure: no I/O, no clock and no randomness.
 
 mod fork;
 mod item;
 mod mind;
 mod model;
+mod repetition;
 mod store;
 #[cfg(any(test, feature = "suite"))]
 pub mod suite;

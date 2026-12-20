@@ -1,14 +1,14 @@
 // What a page shows in its visual viewport: the controls one can tap or type into, and the text runs, each with its
 // box in CSS pixels from the viewport's top left. Run by android-harness in an isolated world of its own, so the
 // page's scripts never see it; it reads and changes nothing. Bounded: at most MAX items of at most TEXT characters,
-// and NODES text nodes looked at.
+// with separate bounds for text and markup so nested layout leaves room for visible text.
 (() => {
-  const MAX = 150, TEXT = 300, NODES = 6000;
+  const MAX = 150, TEXT = 300, TEXT_NODES = 6000, ELEMENTS = 24000;
   const vv = window.visualViewport;
   const left = vv ? vv.offsetLeft : 0, top = vv ? vv.offsetTop : 0;
   const width = vv ? vv.width : innerWidth, height = vv ? vv.height : innerHeight;
   const out = { v: document.visibilityState, w: width, h: height, i: [] };
-  if (out.v !== 'visible' || !document.body) return out;
+  if (out.v !== 'visible' || !document.body) return { ...out, truncated: true };
   const CONTROL = 'a[href],button,input,textarea,select,summary,[role=button],[role=link],[role=tab],' +
     '[role=menuitem],[role=checkbox],[role=switch],[role=searchbox],[role=textbox],[role=combobox],' +
     '[contenteditable=""],[contenteditable=true]';
@@ -20,7 +20,11 @@
     const x2 = Math.min(r.right - left, width), y2 = Math.min(r.bottom - top, height);
     return x2 - x1 >= 1 && y2 - y1 >= 1 ? [x1, y1, x2 - x1, y2 - y1] : null;
   };
-  const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, TEXT);
+  const clean = (s) => {
+    const value = String(s || '').replace(/\s+/g, ' ').trim();
+    if (value.length > TEXT) out.truncated = true;
+    return value.slice(0, TEXT);
+  };
   // Whether a tap at the middle of `box` reaches `e`: not something drawn over it, such as a sticky header, nor a
   // drawer kept out of sight under the page.
   const reached = (e, box) => {
@@ -29,10 +33,16 @@
   };
   const items = [];
   for (const e of document.querySelectorAll(CONTROL)) {
-    if (items.length >= MAX * 2) break;
+    if (items.length >= MAX * 2) { out.truncated = true; break; }
     const box = clip(e.getBoundingClientRect());
     if (!box || e.disabled || !shown(e) || !reached(e, box)) continue;
     const tag = e.tagName, role = e.getAttribute('role'), type = (e.getAttribute('type') || '').toLowerCase();
+    // Keep a password field's geometry, without reading its value or labels.
+    if (tag === 'INPUT' && (type === 'password' ||
+        /(?:^|\s)(?:current|new)-password(?:\s|$)/i.test(e.getAttribute('autocomplete') || ''))) {
+      items.push(['edit', '', box, '', false]);
+      continue;
+    }
     const aria = e.getAttribute('aria-label');
     let kind = tag === 'A' || role === 'link' ? 'link' : 'button', text = '', hint = '', checked = false;
     if (tag === 'INPUT' && type === 'hidden') continue;
@@ -70,10 +80,31 @@
     for (const p of path) blocks.set(p, found);
     return found;
   };
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  // The main document's text walk cannot see embedded documents or shadow trees.
+  // Keep the rest of the view usable, without certifying absence in that case.
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+  if (document.body.shadowRoot) out.truncated = true;
   const range = document.createRange();
-  let looked = 0, n;
-  while ((n = walker.nextNode()) && looked++ < NODES) {
+  let texts = 0, elements = 0, n;
+  while ((n = walker.nextNode())) {
+    if (n.nodeType === Node.ELEMENT_NODE) {
+      if (++elements > ELEMENTS) { out.truncated = true; break; }
+      if (!out.truncated && (n.shadowRoot || n.localName === 'iframe' || n.localName === 'frame' ||
+          n.localName === 'embed' || n.localName === 'object')) {
+        const rect = n.getBoundingClientRect();
+        // A tracking iframe can have a border around a single content pixel.
+        if (n.localName === 'iframe' && n.clientWidth <= 1 && n.clientHeight <= 1 &&
+            rect.width <= n.offsetWidth && rect.height <= n.offsetHeight) continue;
+        if (clip(rect) && shown(n)) out.truncated = true;
+        else if (n.shadowRoot) {
+          // A host can have no box or sit offscreen while its children are visible.
+          range.selectNodeContents(n.shadowRoot);
+          if (clip(range.getBoundingClientRect())) out.truncated = true;
+        }
+      }
+      continue;
+    }
+    if (++texts > TEXT_NODES) { out.truncated = true; break; }
     const p = n.parentElement;
     if (!p || !n.data.trim()) continue;
     range.selectNodeContents(n);
@@ -82,7 +113,7 @@
     const key = blockOf(p);
     let run = runs.get(key);
     if (!run) {
-      if (runs.size >= MAX * 2) break;
+      if (runs.size >= MAX * 2) { out.truncated = true; break; }
       run = { t: '', box, own: false };
       runs.set(key, run);
     } else {
@@ -93,6 +124,7 @@
       r[3] = y2 - r[1];
     }
     if (run.t.length < TEXT) run.t += n.data;
+    else out.truncated = true;
     if (!p.closest(CONTROL)) run.own = true;
   }
   for (const [block, run] of runs) {
@@ -100,6 +132,7 @@
     if (run.own && text && reached(block, run.box)) items.push(['text', text, run.box, '', false]);
   }
   items.sort((a, b) => a[2][1] - b[2][1] || a[2][0] - b[2][0]);
+  if (items.length > MAX) out.truncated = true;
   out.i = items.slice(0, MAX).map(([k, t, b, h, c]) => [k, t, b.map(Math.round), h, c]);
   return out;
 })()

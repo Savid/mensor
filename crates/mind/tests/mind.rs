@@ -1211,6 +1211,634 @@ fn result_texts(host: &Host) -> Vec<String> {
         .collect()
 }
 
+fn visual_round(host: &mut Host, id: u64, width: u32, target: u64, progress: u64) {
+    host.reply(vec![Block::ToolUse {
+        id: format!("use_{id}"),
+        name: "bash".into(),
+        input: json!({"cursor": format!("r{id}"), "target":target}),
+    }]);
+    let output = json!({"result":{"cursor":format!("r{}", id+1), "progress":progress}});
+    host.result_from("a1", id, Reply::shown(output, vec![picture(width, 60)]));
+}
+
+fn finishing(request: &ModelRequest) -> bool {
+    matches!(request.messages.last().and_then(|m| m.content.last()),
+        Some(Content::Text(t)) if t.contains("Tools have stopped"))
+}
+
+fn stalled() -> Host {
+    let mut host = Host::with(Settings {
+        max_images: 2,
+        ..Settings::default()
+    });
+    host.attach(&hello("boot-1"));
+    host.prompt("check progress");
+    for id in 1..=4 {
+        assert!(!finishing(host.asked.last().unwrap()));
+        visual_round(&mut host, id, 40, 1, 0);
+    }
+    host
+}
+
+#[test]
+fn visual_loop_finishes_once_even_when_references_rotate_and_images_trim() {
+    let mut host = stalled();
+    let last = host.asked.last().unwrap();
+    assert!(finishing(last) && !last.text_only);
+    host.reply(vec![text("No change was visible.")]);
+    assert_eq!(host.mind.state(), State::Idle);
+    host.prompt("new task");
+    assert!(!finishing(host.asked.last().unwrap()));
+}
+
+#[test]
+fn visual_loop_keeps_definitions_for_the_tool_history() {
+    let host = stalled();
+    let last = host.asked.last().unwrap();
+    assert!(!last.tools.is_empty());
+    assert_eq!(last.tools, host.asked[0].tools);
+    assert_eq!(result_texts(&host).len(), 4);
+}
+
+#[test]
+fn visual_loop_records_the_exact_note_it_sends() {
+    let host = stalled();
+    let Some(Item::Stalled { text }) = host.stored.last() else {
+        panic!("missing stall note");
+    };
+    assert_eq!(
+        host.last_message().content.last(),
+        Some(&Content::Text(text.clone()))
+    );
+}
+
+#[test]
+fn visual_loop_cannot_be_overridden_by_an_unrequested_tool_use() {
+    let mut host = stalled();
+    host.sent();
+    host.reply(vec![bash("unexpected", "do it again")]);
+    assert!(host.sent().is_empty());
+    assert!(matches!(host.stored.last(), Some(Item::Failed { .. })));
+}
+
+#[test]
+fn visual_loop_can_be_interrupted_by_a_new_prompt() {
+    let mut host = stalled();
+    let seen = host.asked.last().unwrap().seen;
+    host.prompt("different request");
+    assert!(host.abandoned.contains(&seen));
+    assert!(!finishing(host.asked.last().unwrap()));
+    host.sent();
+    host.reply(vec![bash("resumed", "new action")]);
+    assert!(!host.sent().is_empty());
+}
+
+#[test]
+fn visual_loop_note_stays_in_place_when_the_owner_interrupts() {
+    let mut host = stalled();
+    let previous = host.last_message().content.clone();
+    host.prompt("different request");
+    assert!(host.last_message().content.starts_with(&previous));
+}
+
+// Captured from browser-harness on a local page with a static heading and
+// button. The hand lifts media out of the output. Use a small test image.
+fn browser_screenshot() -> Value {
+    json!({
+        "code": 0,
+        "view": "tab t1: \"Fixture\"\nurl: http://127.0.0.1:8080/\nscreenshot of the view, 1280×657 px at 1.00 of CSS size\n",
+        "facts": {
+            "dialog": null,
+            "from": 0,
+            "lines": 0,
+            "loading": false,
+            "notes": [],
+            "opened": [],
+            "refs": 0,
+            "shown": 0,
+            "tab": "t1",
+            "title": {
+                "at": 152,
+                "source": "seen",
+                "value": "Fixture"
+            },
+            "url": {
+                "at": 152,
+                "source": "seen",
+                "value": "http://127.0.0.1:8080/"
+            }
+        },
+        "stopped": {
+            "reason": "done",
+            "detail": ""
+        },
+        "trace": [
+            {
+                "ms": 30,
+                "event": "screenshot",
+                "text": "the view: 1280×657 image/png"
+            }
+        ]
+    })
+}
+
+fn browser_host() -> Host {
+    let mut host = Host::new();
+    let mut hello = hello("boot-1");
+    let mut browser = capability("browser", "screenshot");
+    for action in ["wait", "click"] {
+        browser
+            .operations
+            .extend(capability("browser", action).operations);
+    }
+    hello.capabilities = vec![browser];
+    host.attach(&hello);
+    host.prompt("check the page");
+    host
+}
+
+#[test]
+fn visual_loop_sees_through_browser_traces_and_fact_timestamps() {
+    for clicking in [false, true] {
+        let mut host = browser_host();
+        let mut id = 0;
+        for at in [152, 269, 303, 420] {
+            let mut output = browser_screenshot();
+            output["facts"]["title"]["at"] = json!(at);
+            output["facts"]["url"]["at"] = json!(at);
+            if clicking {
+                id += 1;
+                host.reply(vec![own(
+                    &format!("use_{id}"),
+                    "click",
+                    json!({"ref":"r7"}),
+                )]);
+                let mut click = output.clone();
+                click["view"] = json!("button Idle");
+                click["trace"] = json!([]);
+                host.result(id, click);
+            }
+            id += 1;
+            host.reply(vec![own(&format!("use_{id}"), "screenshot", json!({}))]);
+            output["trace"][0]["ms"] = json!(at % 41);
+            host.result_from("a1", id, Reply::shown(output, vec![picture(20, 10)]));
+        }
+        assert!(finishing(host.asked.last().unwrap()));
+    }
+}
+
+#[test]
+fn visual_loop_ignores_renewed_screenshot_ids_in_the_desktop_view() {
+    for compact in [true, false] {
+        let mut host = Host::new();
+        host.attach(&hello("boot-1"));
+        host.prompt("check progress");
+        for id in 1..=4 {
+            host.reply(vec![bash(&format!("use_{id}"), "screenshot")]);
+            let facts = json!({"frame":format!("f{id}"), "height":480, "native_height":480,
+                               "native_width":640, "width":640});
+            let view = if compact {
+                "See facts".into()
+            } else {
+                facts.to_string()
+            };
+            let output = json!({"code":0, "view":view, "facts":facts, "trace":[],
+                                "stopped":{"reason":"done", "detail":""}});
+            host.result_from("a1", id, Reply::shown(output, vec![picture(640, 480)]));
+        }
+        assert!(finishing(host.asked.last().unwrap()));
+    }
+}
+
+// Reject a false stall even when all four images are identical.
+fn progressing_frames(mut sample: impl FnMut(u64) -> Value) {
+    let mut host = browser_host();
+    for id in 1..=4 {
+        host.reply(vec![own(&format!("use_{id}"), "screenshot", json!({}))]);
+        host.result_from("a1", id, Reply::shown(sample(id), vec![picture(20, 10)]));
+    }
+    assert!(!finishing(host.asked.last().unwrap()));
+}
+
+#[test]
+fn visual_loop_keeps_traces_outside_the_harness_envelope() {
+    for key in ["trace", "facts", "view", "stopped", "code"] {
+        progressing_frames(|id| {
+            let mut output = browser_screenshot();
+            output["trace"][0]["ms"] = json!(id);
+            output.as_object_mut().unwrap().remove(key);
+            if key == "trace" {
+                output["trace"] = json!(id);
+            }
+            output
+        });
+    }
+    progressing_frames(|id| {
+        let mut output = browser_screenshot();
+        if id == 2 {
+            output["trace"] = json!("new data");
+        }
+        output
+    });
+}
+
+#[test]
+fn visual_loop_only_discounts_the_view_when_both_frames_mirror_the_facts() {
+    for dimensions in [false, true] {
+        progressing_frames(|id| {
+            let mut output = browser_screenshot();
+            let mut facts = json!({"frame":format!("f{id}"), "width":20});
+            if dimensions {
+                facts["height"] = json!(10);
+            }
+            if dimensions && id == 2 {
+                output["view"] = json!("new notification");
+            } else if dimensions {
+                output["view"] = json!(facts.to_string());
+            }
+            output["facts"] = facts;
+            output
+        });
+    }
+}
+
+#[test]
+fn visual_loop_keeps_json_view_changes_outside_frame_results() {
+    progressing_frames(|id| {
+        let mut output = browser_screenshot();
+        output["facts"]["title"]["at"] = json!(id);
+        output["view"] = json!(output["facts"].to_string());
+        output
+    });
+}
+
+#[test]
+fn visual_loop_keeps_frame_numbers_in_text_only_results() {
+    let mut host = browser_host();
+    for id in 1..=4 {
+        host.reply(vec![own(&format!("click_{id}"), "click", json!({}))]);
+        let mut output = browser_screenshot();
+        output["facts"] = json!({"frame":format!("f{id}"), "width":20, "height":10});
+        host.result(2 * id - 1, output);
+        host.reply(vec![own(&format!("look_{id}"), "screenshot", json!({}))]);
+        host.result_from(
+            "a1",
+            2 * id,
+            Reply::shown(browser_screenshot(), vec![picture(20, 10)]),
+        );
+    }
+    assert!(!finishing(host.asked.last().unwrap()));
+}
+
+#[test]
+fn visual_loop_does_not_treat_a_sourced_value_as_an_issued_reference() {
+    let mut host = browser_host();
+    for id in 1..=4 {
+        host.reply(vec![own(
+            &format!("use_{id}"),
+            "screenshot",
+            json!({"value":"Fixture"}),
+        )]);
+        let mut output = browser_screenshot();
+        if id == 4 {
+            output["facts"]["title"]["value"] = json!("Next");
+        }
+        host.result_from("a1", id, Reply::shown(output, vec![picture(20, 10)]));
+    }
+    assert!(!finishing(host.asked.last().unwrap()));
+}
+
+#[test]
+fn visual_loop_preserves_a_changing_fact_or_nonstandard_clock() {
+    for field in ["source", "value", "at"] {
+        progressing_frames(|id| {
+            let mut output = browser_screenshot();
+            output["facts"]["title"][field] = json!(format!("part {id}"));
+            output
+        });
+    }
+    progressing_frames(|id| {
+        let mut output = browser_screenshot();
+        output["facts"]["playback"] = json!({"source":"seen", "at":id});
+        output
+    });
+}
+
+#[test]
+fn visual_loop_distinguishes_different_failures_in_a_cycle() {
+    let mut host = browser_host();
+    for id in 1..=4 {
+        host.reply(vec![own(&format!("click_{id}"), "click", json!({}))]);
+        host.result_from("a1", 2 * id - 1, Reply::Error(format!("error {id}")));
+        host.reply(vec![own(&format!("look_{id}"), "screenshot", json!({}))]);
+        host.result_from(
+            "a1",
+            2 * id,
+            Reply::shown(browser_screenshot(), vec![picture(20, 10)]),
+        );
+    }
+    assert!(!finishing(host.asked.last().unwrap()));
+}
+
+#[test]
+fn visual_loop_survives_reconnection_between_attempts() {
+    let mut host = browser_host();
+    for id in 1..=4 {
+        host.reply(vec![own(&format!("use_{id}"), "screenshot", json!({}))]);
+        host.attach(&hand("observer", &format!("boot_{id}")));
+        host.result_from(
+            "a1",
+            id,
+            Reply::shown(browser_screenshot(), vec![picture(20, 10)]),
+        );
+    }
+    assert!(finishing(host.asked.last().unwrap()));
+}
+
+#[test]
+fn visual_loop_allows_increasing_wait_budgets_on_a_static_screen() {
+    let mut host = browser_host();
+    for id in 1..=8 {
+        host.reply(vec![own(
+            &format!("use_{id}"),
+            "wait",
+            json!({"timeout_ms": id * 1000}),
+        )]);
+        host.result_from(
+            "a1",
+            id,
+            Reply::shown(browser_screenshot(), vec![picture(20, 10)]),
+        );
+        assert!(!finishing(host.asked.last().unwrap()));
+    }
+}
+
+#[test]
+fn visual_loop_keeps_meaningful_fact_changes_even_when_named_at() {
+    let mut host = browser_host();
+    for id in 1..=4 {
+        host.reply(vec![own(&format!("use_{id}"), "screenshot", json!({}))]);
+        let mut output = browser_screenshot();
+        output["facts"]["playback"] = json!({"at":id});
+        host.result_from("a1", id, Reply::shown(output, vec![picture(20, 10)]));
+    }
+    assert!(!finishing(host.asked.last().unwrap()));
+}
+
+#[test]
+fn visual_loop_requires_unchanged_images_and_other_results() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("check progress");
+    for id in 1..=15 {
+        let (width, target, progress) = match id {
+            1..=5 => (u32::try_from(id).unwrap(), 1, 0),
+            6..=10 => (5, id, 0),
+            _ => (5, 10, id),
+        };
+        visual_round(&mut host, id, width, target, progress);
+        assert!(!finishing(host.asked.last().unwrap()));
+    }
+}
+
+#[test]
+fn visual_loop_catches_alternating_calls_but_leaves_text_only_calls_alone() {
+    for images in [false, true] {
+        let mut host = Host::new();
+        host.attach(&hello("boot-1"));
+        host.prompt("check progress");
+        for id in 1..=8 {
+            host.reply(vec![bash(
+                &format!("use_{id}"),
+                if id % 2 == 1 { "draw" } else { "check" },
+            )]);
+            if images && id % 2 == 1 {
+                host.result_from("a1", id, Reply::shown(json!("same"), vec![picture(20, 10)]));
+            } else {
+                host.result(id, json!("same"));
+            }
+        }
+        assert_eq!(finishing(host.asked.last().unwrap()), images);
+    }
+}
+
+#[test]
+fn visual_loop_stops_different_operations_returning_the_same_guarded_view() {
+    let mut host = Host::new();
+    let mut hello = hello("boot-1");
+    hello.capabilities[0]
+        .operations
+        .extend(capability("commands", "inspect").operations);
+    host.attach(&hello);
+    host.prompt("try actions");
+    for id in 1..=4 {
+        host.reply(vec![Block::ToolUse {
+            id: format!("use_{id}"),
+            name: if id == 2 { "inspect" } else { "bash" }.into(),
+            input: json!({"target":id}),
+        }]);
+        host.result_from(
+            "a1",
+            id,
+            Reply::shown(json!("blocked"), vec![picture(20, 10)]),
+        );
+    }
+    assert!(finishing(host.asked.last().unwrap()));
+}
+
+#[test]
+fn visual_loop_stops_repeated_failures_only_while_the_view_stays_the_same() {
+    for changed in [false, true] {
+        let mut host = Host::new();
+        host.attach(&hello("boot-1"));
+        host.prompt("try actions");
+        for id in 1..=5 {
+            host.reply(vec![bash(&format!("use_{id}"), &format!("attempt {id}"))]);
+            let reply = if id % 2 == 1 {
+                Reply::Error("unavailable".into())
+            } else {
+                let width = if changed && id == 4 { 30 } else { 20 };
+                Reply::shown(json!({"ref":id}), vec![picture(width, 10)])
+            };
+            host.result_from("a1", id, reply);
+        }
+        assert_eq!(finishing(host.asked.last().unwrap()), !changed);
+    }
+}
+
+#[test]
+fn visual_loop_keeps_text_without_dispatching_an_extra_call() {
+    let mut host = stalled();
+    host.sent();
+    host.reply(vec![
+        text("The screen stayed the same."),
+        bash("blocked", "extra"),
+    ]);
+    assert!(host.sent().is_empty());
+    assert!(
+        matches!(host.stored.last(), Some(Item::Step{content,stop:Stop::EndTurn,..})
+        if *content == [text("The screen stayed the same.")])
+    );
+    assert_eq!(host.mind.state(), State::Idle);
+}
+
+#[test]
+fn visual_loop_survives_a_summary_and_reload() {
+    let settings = Settings {
+        compact_at: Some(10_000),
+        max_images: 4,
+        ..Settings::default()
+    };
+    let mut host = Host::with(settings.clone());
+    host.attach(&hello("boot-1"));
+    host.prompt("check progress");
+    for id in 1..=4 {
+        // The stop note pushes this request past the compaction threshold.
+        let read = if id == 4 { 9_960 } else { 10 };
+        host.reply_costing(vec![bash(&format!("use_{id}"), "look")], costing(read, 5));
+        host.result_from("a1", id, Reply::shown(json!("same"), vec![picture(20, 10)]));
+    }
+    let summary = host.asked.last().unwrap();
+    assert!(summary.text_only && !finishing(summary));
+    host.reply(vec![text("No change after four attempts.")]);
+    assert!(finishing(host.asked.last().unwrap()));
+    let from = tail_from(&host.stored);
+    let tail = host.stored[usize::try_from(from).unwrap()..].to_vec();
+    let mind = Mind::load(name("m"), from, tail, settings);
+    let mut host = Host::around(mind, host.stored);
+    let outputs = host.mind.start();
+    host.perform(outputs);
+    host.attach(&hello("boot-1"));
+    assert!(finishing(host.asked.last().unwrap()));
+    host.sent();
+    host.reply(vec![bash("blocked", "extra")]);
+    assert!(host.sent().is_empty());
+}
+
+#[test]
+fn visual_loop_stops_identical_results_on_changing_targets() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("try targets");
+    for id in 1..=4 {
+        host.reply(vec![bash(&format!("use_{id}"), &format!("target {id}"))]);
+        host.result_from(
+            "a1",
+            id,
+            Reply::shown(json!("blocked"), vec![picture(20, 10)]),
+        );
+    }
+    assert!(finishing(host.asked.last().unwrap()));
+}
+
+#[test]
+fn visual_loop_recognises_frames_passed_between_operations_in_a_cycle() {
+    for period in 2..=4 {
+        let mut host = Host::new();
+        host.attach(&hello("boot-1"));
+        host.prompt("cycle");
+        for id in 1..=4 * period {
+            assert!(!finishing(host.asked.last().unwrap()));
+            visual_round(&mut host, id, 40, id % period, id % period);
+        }
+        assert!(finishing(host.asked.last().unwrap()), "period {period}");
+    }
+}
+
+#[test]
+fn visual_loop_follows_a_frame_from_a_look_into_a_tap() {
+    for moving in [false, true] {
+        let mut host = Host::new();
+        host.attach(&hello("boot-1"));
+        host.prompt("try the button");
+        for id in 1..=4 {
+            let frame = format!("f{id}");
+            host.reply(vec![bash(&format!("look_{id}"), "look")]);
+            host.result_from(
+                "a1",
+                2 * id - 1,
+                Reply::shown(json!({"frame":frame}), vec![picture(20, 10)]),
+            );
+            host.reply(vec![Block::ToolUse {
+                id: format!("tap_{id}"),
+                name: "bash".into(),
+                input: json!({"frame":frame, "x": if moving { id } else { 1 }}),
+            }]);
+            host.result(2 * id, json!("sent"));
+        }
+        assert_eq!(finishing(host.asked.last().unwrap()), !moving);
+    }
+}
+
+#[test]
+fn visual_loop_leaves_unrelated_arguments_and_unconsumed_output_alone() {
+    for changes_input in [false, true] {
+        let mut host = Host::new();
+        host.attach(&hello("boot-1"));
+        host.prompt("work through a list");
+        for id in 1..=4 {
+            host.reply(vec![bash(&format!("look_{id}"), "look")]);
+            let output = if changes_input {
+                json!("same")
+            } else {
+                json!({"status":format!("step{id}")})
+            };
+            host.result_from(
+                "a1",
+                2 * id - 1,
+                Reply::shown(output, vec![picture(20, 10)]),
+            );
+            let input = if changes_input {
+                format!("item{id}")
+            } else {
+                "next".into()
+            };
+            host.reply(vec![bash(&format!("act_{id}"), &input)]);
+            host.result(2 * id, json!("sent"));
+        }
+        assert!(!finishing(host.asked.last().unwrap()));
+    }
+}
+
+#[test]
+fn visual_loop_counts_identical_views_separately_for_distinct_capabilities() {
+    let mut host = Host::new();
+    let mut hello = hello("boot-1");
+    hello.capabilities.push(capability("other", "inspect"));
+    host.attach(&hello);
+    host.prompt("check both");
+    for id in 1..=4 {
+        host.reply(vec![own(
+            &format!("use_{id}"),
+            if id % 2 == 1 { "bash" } else { "inspect" },
+            json!({}),
+        )]);
+        host.result_from("a1", id, Reply::shown(json!("same"), vec![picture(20, 10)]));
+    }
+    assert!(!finishing(host.asked.last().unwrap()));
+}
+
+#[test]
+fn visual_loop_compares_completed_batches_across_steps() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("check progress");
+    for id in 1..=4 {
+        assert!(!finishing(host.asked.last().unwrap()));
+        host.reply(vec![
+            bash(&format!("tap_{id}"), "tap"),
+            bash(&format!("look_{id}"), "look"),
+        ]);
+        host.result(2 * id - 1, json!("sent"));
+        host.result_from(
+            "a1",
+            2 * id,
+            Reply::shown(json!("same"), vec![picture(20, 10)]),
+        );
+    }
+    assert!(finishing(host.asked.last().unwrap()));
+}
+
 #[test]
 fn a_result_with_images_is_shown_with_them_and_kept_whole() {
     let mut host = Host::new();
@@ -5105,6 +5733,7 @@ enum Step {
     Finish {
         at: prop::sample::Index,
         error: bool,
+        image: bool,
     },
     /// The hand says again a result it said.
     Again(prop::sample::Index),
@@ -5150,8 +5779,8 @@ fn any_step() -> impl Strategy<Value = Step> {
         2 => any::<prop::sample::Index>().prop_map(Step::LateReply),
         2 => Just(Step::Fail),
         8 => Just(Step::Read),
-        8 => (any::<prop::sample::Index>(), prop::bool::weighted(0.2))
-            .prop_map(|(at, error)| Step::Finish { at, error }),
+        8 => (any::<prop::sample::Index>(), prop::bool::weighted(0.2), any::<bool>())
+            .prop_map(|(at, error, image)| Step::Finish { at, error, image }),
         1 => any::<prop::sample::Index>().prop_map(Step::Again),
         1 => Just(Step::Stray),
         4 => any::<prop::sample::Index>().prop_map(Step::Forget),
@@ -5325,6 +5954,19 @@ impl Play {
         let seen = request.seen;
         let stale = self.answered.contains(&seen) || self.host.abandoned.contains(&seen);
         let outputs = answer(&mut self.host.mind, &request);
+        if finishing(&request) {
+            ensure!(
+                self,
+                !outputs.iter().any(|o| matches!(
+                    o,
+                    Output::Send {
+                        message: FromMind::Call(_),
+                        ..
+                    } | Output::Append(Item::Call { .. })
+                )),
+                "a finishing answer issued a call"
+            );
+        }
         if stale {
             ensure!(
                 self,
@@ -5497,6 +6139,20 @@ impl Play {
         let stored = tool_uses(&self.host.stored);
         if let Ok(prompted) = self.host.mind.prompt(None, "go on".into(), None, None) {
             self.host.perform(prompted.outputs);
+            if let Some(request) = self.open() {
+                ensure!(
+                    self,
+                    !finishing(request),
+                    "a new prompt did not reset the visual stop"
+                );
+                if !self.host.mind.connected().is_empty() && !request.text_only {
+                    ensure!(
+                        self,
+                        !request.tools.is_empty(),
+                        "a new prompt lost the tools"
+                    );
+                }
+            }
             self.cut.extend(stored);
             self.failed = false;
             ensure!(
@@ -5675,11 +6331,13 @@ impl Play {
                     self.hand.read_next();
                 }
             }
-            Step::Finish { at, error } => {
+            Step::Finish { at, error, image } => {
                 if !self.hand.running.is_empty() {
                     let id = self.hand.running.remove(at.index(self.hand.running.len()));
                     let reply = if *error {
                         Reply::Error("failed".into())
+                    } else if *image {
+                        Reply::shown(json!("same"), vec![picture(20, 10)])
                     } else {
                         Reply::Output(json!("done"))
                     };
@@ -6549,6 +7207,46 @@ fn woken_once() -> Host {
 }
 
 #[test]
+fn a_background_return_does_not_restart_tools_after_a_visual_stop() {
+    for during_answer in [true, false] {
+        let mut host = Host::with(backgrounding());
+        host.attach(&hello("boot-1"));
+        let mut screen = hand("screen", "boot-2");
+        screen.capabilities = vec![capability("desktop", "screenshot")];
+        host.attach(&screen);
+        host.prompt("monitor progress");
+        host.reply(vec![in_background("job", "sleep 60")]);
+        for id in 2..=5 {
+            host.reply(vec![own(&format!("view_{id}"), "screenshot", json!({}))]);
+            host.result_from(
+                "screen",
+                id,
+                Reply::shown(json!("same"), vec![picture(20, 10)]),
+            );
+        }
+        assert!(finishing(host.asked.last().unwrap()));
+        if during_answer {
+            host.result(1, json!("done"));
+        }
+        host.reply(vec![text("No change.")]);
+        if !during_answer {
+            host.result(1, json!("done"));
+        }
+        assert_eq!(host.mind.state(), State::Idle);
+        assert_eq!(host.mind.status_now().held, 1);
+        host.prompt("continue");
+        assert!(
+            notes(&host)
+                .iter()
+                .any(|t| t.contains("sleep 60") && t.contains("done"))
+        );
+        host.sent();
+        host.reply(vec![bash("check", "date")]);
+        assert_eq!(host.sent(), vec![call(6, "date")]);
+    }
+}
+
+#[test]
 fn a_return_wakes_no_mind_a_failure_holds() {
     let mut host = Host::with(backgrounding());
     host.attach(&hello("boot-1"));
@@ -7012,10 +7710,28 @@ proptest! {
     #[test]
     fn whatever_a_host_does_in_whatever_order_the_mind_keeps_its_word(
         compacting in any::<bool>(),
+        visual_prefix in 0..=4usize,
         steps in prop::collection::vec(any_step(), 1..100),
         end in prop::bool::weighted(0.2),
     ) {
         let mut play = Play::new(compacting);
+        // Exercise arbitrary continuations immediately before and after a
+        // visual stop. The normal trace can interrupt, reload or reply.
+        if visual_prefix > 0 {
+            play.step(&Step::Prompt)?;
+            for _ in 0..visual_prefix {
+                play.reply(1, 1, false, None, false)?;
+                play.exchange()?;
+                play.step(&Step::Read)?;
+                if let Some(id) = play.hand.running.pop() {
+                    play.say(CallResult { id, reply: Reply::shown(json!("same"), vec![picture(20, 10)]) });
+                    play.exchange()?;
+                }
+            }
+            if visual_prefix == 4 && !compacting {
+                prop_assert!(play.open().is_some_and(finishing));
+            }
+        }
         for step in &steps {
             let abandoned = play.host.abandoned.len();
             play.step(step)?;

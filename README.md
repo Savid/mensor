@@ -125,6 +125,13 @@ curl -sN $api/m/events
     --harness android=/usr/local/bin/android-harness \
     --harness-policy android='{"allow": ["com.android.settings"]}'
   ```
+- When actions repeat without visible progress, the mind records why it
+  stopped and asks for one final answer. It runs no calls from that answer.
+  It checks cycles of up to four calls, identical views and results across
+  targets or operations, and repeated errors between unchanged views on the
+  same hand and capability. Harness traces, observation times and renewed
+  screenshot ids do not count as progress. Waits must repeat their arguments,
+  so increasing a timeout can continue. A new prompt starts a new attempt.
 - A result can include [images](docs/protocol.md#images). In
   [examples/image-hand](examples/image-hand) a hand draws a card and the
   model reads its colours.
@@ -189,7 +196,9 @@ nothing: it joins the next request. Only an interrupt, or the model's
   another's history starts afresh. Later returns are stored, shown as
   `held` in its status, and told at the owner's next prompt: a message
   from a parent or a child renews nothing. A paused or failed mind wakes
-  for no return until it is prompted.
+  for no return until it is prompted. A visual stop uses the remaining
+  wake budget. Returns arriving during or after the final answer are
+  held for the owner's next prompt.
 - A child is `<root>.<code>`, such as `m.d3342iuj`, where the root is the
   mind it descends from, and has its parent's settings. A waiting parent
   needs no hand, and survives a host restart.

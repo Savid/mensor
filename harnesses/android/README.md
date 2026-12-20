@@ -45,7 +45,7 @@ otherwise), `left_out`, and `look_failed` when an action's look could not be rea
 | `swipe` | `from_x`, `from_y`, `to_x`, `to_y`, `ms` | as tap |
 | `type` | `text` (operand: printable ASCII, no `%s`), `element`, `submit` | as tap; guard after k of n steps |
 | `key` | `key` (operand): back, home, recents, enter, delete, tab, power, wake, volume_up, volume_down | as tap |
-| `launch` | `package` (operand) | done when it is in front; changed when another app is |
+| `launch` | `package` (operand) | done when the requested package is in front, changed if another app takes focus, bound if the old app stays in front |
 | `wait` | `text` or `gone`, `no_look`, `timeout_ms` (≤ 15000) | done (the text, or no target and the screen settled); changed (no target); guard; bound |
 | `net` | `id` (operand), `url_has`, `since_ms`, `limit` (≤ 200); with `id`: `from`, `bytes` (≤ 1 MiB) | done with the requests kept, one a line, or one in full; refused when the policy denies Chrome, or no such request is kept |
 | `steps` | `steps`: 1 to 12 of the commands above, each `{"cmd": …, its fields}` | done when every step is; else the first step's that was not, its detail `step k of n: …`; guard when a step after the first is refused; bound past 120 s |
@@ -89,10 +89,13 @@ The helper works the screen too, all in the one process:
   90 KB for a full screen.
 
 Each falls back to the shell's tools (`cmd input`, `dumpsys`, `screencap`) when the helper is not
-there; an injection the helper refuses is not tried again another way.
+there. Input falls back only before delivery begins. A missing or malformed acknowledgement
+leaves delivery uncertain, so the harness stops without repeating the input.
 
-One UiAutomation can be connected at a time. If the helper fails, it is killed and waited for before
-`uiautomator dump` reads instead; after three failures in a row the daemon uses `uiautomator dump` alone for 30 s, then
+Only one UiAutomation can connect at a time. On release the daemon closes the helper's input and
+allows up to 350 ms for a clean disconnect before killing it. It waits for the helper to exit before
+another owner can acquire the display. On a failed read the daemon closes the helper before
+`uiautomator dump` reads instead. After three failures in a row the daemon uses `uiautomator dump` alone for 30 s, then
 tries the helper again, so a UiAutomation held for a while by a test or a second harness costs the helper only
 that long. The helper is the daemon's child, in its process group, and ends with it, at the end of
 its stdin, or after thirty idle minutes (the next read starts it again): while it is connected the system says
@@ -160,8 +163,36 @@ and `Network.getRequestPostData` for what it reports, and `Runtime.runIfWaitingF
 ## Element ids
 
 The daemon keeps the last look's element table, so ids from one request are used in the next. An action takes the
-ids away: after it, its own look's ids hold, or none when it did not look. A tap on an element is refused when the
-window in focus or the activity in front is not the one the look saw.
+ids away. Only the action's own look can supply new ids. Before tapping by id or text, including the
+tap in a targeted `type`, the harness reads the controls again and checks for a unique match on the control, its
+container, bounds, window and visible overlays. Inserting a row earlier in the tree can change the
+control's index without changing its identity. If they changed and a fresh read succeeds, the result is `changed` with
+`input_sent: false` and the new observation. In a batch this flag describes only the stopped step.
+A change of activity or window focus during typing stops remaining input and reports `changed`.
+For `--submit` or a `type` immediately followed by `key enter` in one batch, the harness checks the
+native focused control across typing. A unique resource id lets that field move when the keyboard
+opens. A field without an id can move vertically by at most half its height if it keeps the
+same unique hint, package, class and size. Otherwise missing or reused ids require unchanged
+bounds. Apps that never report a focused control get only the window checks. A truncated
+native tree cannot confirm focus.
+Raw coordinates and typing without an element have no control identity to compare.
+
+A URL launch confirms which app is in front. Check the returned page separately for navigation success.
+A `gone` wait searches full labels. It cannot confirm absence if rows were omitted, a scan was cut
+short, the fallback hid editable text, Chrome is loading, its page bounds are missing or a page
+read failed. Chrome's native screens can also lack page bounds. The page reader visits up to
+6,000 text nodes and 24,000 elements. Visible embedded documents and open shadow trees make
+the scan incomplete, except for unscaled iframes with at most one CSS pixel of content in
+each dimension. Closed shadow roots can go undetected.
+With `no_browser`, only the native UI is checked. A successful wait covers only the observed view.
+
+Extracted controls omit values marked by Android password flags or input types (including visible
+passwords), HTML password inputs and inputs with current-password or new-password autocomplete.
+This can also hide a username or search value in a field marked as a visible password. The shell
+fallback lacks input types, so it hides text and descriptions on native EditText and
+AutoCompleteTextView fields and their descendants. Hints remain searchable unless marked
+as passwords. A custom control without password metadata can still expose a value.
+Screenshots, recorded network traffic and text supplied by the caller remain separate data sources.
 
 
 ## Steps
@@ -196,10 +227,31 @@ without `--policy` takes the daemon's. The harness has no list of its own.
   (or a SIM PIN) is never got past: the command is refused (64) before anything is pressed. Whatever is in front once
   unlocked passes `deny` as always. `wake` is the policy's alone: no command takes it, so no request can
   turn it on.
+- Set `no_browser` to true for UI-only sessions. This disables DevTools page access and
+  network recording for the lifetime of the session.
+- `screen_lock` takes an absolute file path in a trusted directory. Run all participants as the
+  same OS user. The harness creates both lock files with owner-only permissions (0600).
+  Each request takes an exclusive advisory flock before any display access, including wake
+  and darkening. A busy display refuses the request immediately. The daemon closes the
+  accessibility helper before releasing the display and discards observations on reacquisition.
+  Reading recorded traffic with `net` is independent.
+- `screen_idle_ms` keeps the display between requests for up to 300000 ms after completion.
+  The default of 0 closes the helper and expires element ids after each request. Use `steps`
+  for a sequence under one lock, or a positive idle time to reuse ids while ownership lasts.
+  A guard or refusal releases ownership immediately.
+
+  When the display is busy and the intent file (the path plus `.intent`) is free, the session
+  reserves a retry with a shared lock on that file. The reservation lasts up to five seconds
+  even at zero idle, or less with a shorter positive idle time. An owner yields at request
+  completion, before renewal or at idle expiry. A reservation never interrupts a running
+  request. A competing check can briefly hold the intent file and prevent a new reservation.
+  Background users can yield by taking the intent file exclusively while acquiring
+  the display. A fresh acquisition stamps the file modification time. Check the kernel lock
+  for current ownership. Stop and process exit release ownership. Keep both files in place.
 - `dark` (true or false; false when left out): before each command that reads or works the screen, and after its
   wake, the physical panel's power is turned off, the way scrcpy's `--turn-screen-off` does it (`SurfaceControl`'s
   `setDisplayPowerMode`, with the display tokens from the system server's `DisplayControl` on Android 14 and later),
-  and once as the daemon starts (unless the `light` file is there), so a boot does not leave it lit until the first
+  and once as the daemon starts (unless `light` is present or `screen_lock` is configured), so a boot does not leave it lit until the first
   command.
   The display stays on for everything else: apps draw, and reads, screenshots, screen recording and acts work as on a
   lit panel, while the phone shows black. About a millisecond when the panel is already off, about a quarter of a
@@ -276,7 +328,8 @@ make check-harnesses
 
 The tests drive the harness against a fake phone that moves between screens, from sanitized fixtures (every text a
 placeholder), compare views against `tests/goldens` (`GOLDENS_WRITE=1` rewrites them), and check the built binary with
-harness-kit's conformance checker.
+harness-kit's conformance checker. The page reader tests run local HTML fixtures in headless Chromium.
+Set `CHROMIUM_BIN` to its executable and put `timeout` on the path.
 
 For the device, a static aarch64 binary, linked by rustup's `rust-lld` with no C toolchain or Docker:
 

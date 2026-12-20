@@ -178,6 +178,11 @@ pub enum Item {
         /// and the mind asks once more for it.
         seen: u64,
     },
+    /// A repeated visual exchange ended tool use for the current turn.
+    Stalled {
+        /// The instruction shown to the model for its final visible answer.
+        text: String,
+    },
     /// Older results were left out to keep requests short: from here on,
     /// each result of an outcome before `before` is shown to the model as
     /// a one-line note. The steps, and what the model said in them, stay.
@@ -237,7 +242,7 @@ pub enum Item {
         /// oldest first: those that returned after it are told as they ended.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         background: Vec<Background>,
-        /// How many returns had woken the mind since the owner last wrote.
+        /// How much of the background wake budget was used since the owner last wrote.
         #[serde(default, skip_serializing_if = "is_zero")]
         woke: usize,
     },
@@ -251,7 +256,7 @@ pub enum Quiet {
     /// The mind let it go: an interrupt, a release, a `cancel`, a prompt from
     /// outside before its hand read it, or a mind made from this one.
     LetGo,
-    /// It ended past [`Settings::max_wakes`](crate::Settings::max_wakes), and
+    /// It ended after a visual stop or the wake limit, and
     /// waits for the owner's next prompt.
     Held,
 }
@@ -366,6 +371,7 @@ impl Item {
             Self::Ended => "ended",
             Self::Paused { .. } => "paused",
             Self::Failed { .. } => "failed",
+            Self::Stalled { .. } => "stalled",
             Self::Trimmed { .. } => "trimmed",
             Self::ImagesTrimmed { .. } => "images_trimmed",
             Self::Switched { .. } => "switched",
@@ -639,6 +645,12 @@ mod tests {
                        "usage": {"input": 10, "cacheRead": 90, "cacheWritten": 5, "output": 2,
                                  "firstTokenMs": 800, "tookMs": 2100},
                        "model": "claude-sonnet-5-5", "under": "0123456789abcdef"}),
+            ),
+            (
+                Item::Stalled {
+                    text: "No progress.".into(),
+                },
+                json!({"type": "stalled", "text": "No progress."}),
             ),
             (
                 Item::Trimmed { before: 52 },

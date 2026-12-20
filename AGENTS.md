@@ -83,8 +83,9 @@ After changing `harnesses/desktop`, also run `make test-desktop` in Docker.
   at test time only. `test-mind`, in both too, builds mensor to run
   mind-harness against a real host: the one use of mensor by a harness,
   likewise.
-- The browser's tests need `CHROMIUM_BIN`, tty's need zsh and `make lint`
-  needs shellcheck, as CI has: without them `make check` fails.
+- The browser and Android page tests need `CHROMIUM_BIN`. The Android page
+  tests also use `timeout`. The tty tests need zsh and `make lint` needs
+  shellcheck. CI provides these for `make check`.
 - A harness follows its own `AGENTS.md` and `README.md` too. It takes the
   workspace lints, and is built with `--profile harness` (opt-level 3),
   not the size-built release profile.

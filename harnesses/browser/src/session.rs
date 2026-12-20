@@ -827,11 +827,11 @@ impl Session {
                 _ => {}
             }
             if Instant::now() >= until {
-                let waited = started.elapsed().as_millis();
-                out.unless_stopped(
-                    Reason::Bound,
-                    format!("waited {waited} ms and it did not happen"),
+                trace.push(
+                    "wait",
+                    &format!("waited {} ms", started.elapsed().as_millis()),
                 );
+                out.unless_stopped(Reason::Bound, "the wait ended before the condition was met");
                 return Ok(out);
             }
             // A dialog shows in the next view.

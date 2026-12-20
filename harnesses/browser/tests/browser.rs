@@ -361,10 +361,15 @@ fn tabs_keys_and_waiting_and_the_browser_goes_with_its_harness() {
         "wait",
         json!({"text": "Never on the page", "timeout_ms": 300}),
     );
+    assert_eq!(
+        not_seen.stopped.detail,
+        "the wait ended before the condition was met"
+    );
     assert!(
-        not_seen.stopped.detail.starts_with("waited 3"),
-        "{:?}",
-        not_seen.stopped
+        not_seen
+            .trace
+            .iter()
+            .any(|event| event.event == "wait" && event.ms >= 250)
     );
 
     // The browser goes with the harness.

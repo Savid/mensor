@@ -382,6 +382,7 @@ impl<'a> Notes<'a> {
                 from: Some(from),
                 ..
             } => format!("(From {from}:)\n\n{text}"),
+            Item::Stalled { text } => return Some(Said::Text(Cow::Borrowed(text))),
             Item::Paused { reason } => format!("(The turn before this was stopped: {reason}.)"),
             Item::Returned {
                 call,
