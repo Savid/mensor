@@ -171,9 +171,10 @@ control's index without changing its identity. If they changed and a fresh read 
 A change of activity or window focus during typing stops remaining input and reports `changed`.
 For `--submit` or a `type` immediately followed by `key enter` in one batch, the harness checks the
 native focused control across typing. A unique resource id lets that field move when the keyboard
-opens. A field without an id can move vertically if it keeps the same unique hint, package,
-class and size. Otherwise missing or reused ids require unchanged bounds. Apps that never
-report a focused control get only the window checks. A truncated native tree cannot confirm focus.
+opens. A field without an id can move vertically by at most half its height if it keeps the
+same unique hint, package, class and size. Otherwise missing or reused ids require unchanged
+bounds. Apps that never report a focused control get only the window checks. A truncated
+native tree cannot confirm focus.
 Raw coordinates and typing without an element have no control identity to compare.
 
 A URL launch confirms which app is in front. Check the returned page separately for navigation success.

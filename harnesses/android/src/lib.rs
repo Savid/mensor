@@ -153,8 +153,8 @@ impl Focus {
         if self.field == after.field {
             return true;
         }
-        // Some toolkits expose no resource ids. Accept a vertical shift only
-        // if a unique hint still identifies this field in both observations.
+        // A unique hint can be reused by another field. Allow a small
+        // vertical shift only while at least half the field still overlaps.
         let (Some(before), Some(now)) = (&self.field, &after.field) else {
             return false;
         };
@@ -166,6 +166,7 @@ impl Focus {
             && before.package == now.package
             && before.class == now.class
             && (a.x, a.width, a.height) == (b.x, b.width, b.height)
+            && a.y.abs_diff(b.y) <= a.height / 2
     }
 }
 

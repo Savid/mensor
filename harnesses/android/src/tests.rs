@@ -2018,7 +2018,7 @@ fn a_keyboard_can_move_a_uniquely_identified_field_without_stealing_focus() {
 }
 
 #[test]
-fn a_moving_field_without_an_id_needs_the_same_unique_hint() {
+fn a_moving_field_without_an_id_needs_the_same_unique_hint_and_nearby_bounds() {
     let input = |hint: &str, y: u32, duplicate: bool| {
         let other = if duplicate {
             r#"<node class="EditText" hint="Search" bounds="[0,500][100,600]"/>"#
@@ -2030,14 +2030,20 @@ fn a_moving_field_without_an_id_needs_the_same_unique_hint() {
             y + 100
         )
     };
-    for (hint, duplicate, expected) in [
-        ("Search", false, Reason::Done),
-        ("Search", true, Reason::Changed),
-        ("Other", false, Reason::Changed),
-        ("", false, Reason::Changed),
+    // The original field spans y=200..300. A matching hint elsewhere
+    // on the screen can belong to another control in the same window.
+    for (hint, y, duplicate, expected) in [
+        ("Search", 150, false, Reason::Done),
+        ("Search", 250, false, Reason::Done),
+        ("Search", 149, false, Reason::Changed),
+        ("Search", 251, false, Reason::Changed),
+        ("Search", 0, false, Reason::Changed),
+        ("Search", 150, true, Reason::Changed),
+        ("Other", 150, false, Reason::Changed),
+        ("", 150, false, Reason::Changed),
     ] {
         let mut next = settings();
-        next.xml = Ok(input(hint, 0, duplicate));
+        next.xml = Ok(input(hint, y, duplicate));
         let mut phone = after_typing(next);
         device(&mut phone).screens[0].1.xml = Ok(input("Search", 200, false));
         let reply = guarded(
