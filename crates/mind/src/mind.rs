@@ -3998,12 +3998,6 @@ fn not_meant(table: &Table, name: &str) -> String {
         .collect();
     if tools.is_empty() {
         format!("there is no tool named {name}")
-    } else if table.named(name).iter().all(|(tool, _)| *tool == name) {
-        // Two hands gave one name to different operations: only the hand tells them apart.
-        format!(
-            "{name} is the name of more than one tool: {}. Ask again, naming the hand.",
-            tools.join(", ")
-        )
     } else {
         format!(
             "{name} now means more than one tool: {}. Ask for one of them by its name.",

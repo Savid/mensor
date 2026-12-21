@@ -3262,36 +3262,41 @@ fn a_tool_use_that_names_no_hand_runs_on_the_only_hand_that_can_do_it() {
 }
 
 #[test]
-fn a_tool_name_two_hands_give_different_operations_is_not_routed_to_either() {
-    // a1's commands.bash and w1's remote.commands_bash both answer to
-    // commands_bash: an unnamed call cannot say which was meant.
+fn operations_that_qualify_to_one_name_are_shown_and_called_apart() {
+    // jobs.fork is jobs_fork, as fork is the mind's own, and
+    // other.jobs_fork would be jobs_fork too.
     let mut host = Host::new();
-    host.attach(&hand("a1", "boot-a"));
-    let mut remote = hand("w1", "boot-w");
-    remote.capabilities = vec![CapabilityDecl {
-        name: "remote".into(),
-        operations: ["bash", "commands_bash"]
-            .iter()
-            .map(|op| OperationDecl {
-                name: (*op).into(),
-                description: format!("remote {op}"),
-                input: json!({"type": "object"}),
-            })
-            .collect(),
-    }];
-    host.attach(&remote);
+    let mut jobs = hand("a1", "boot-a");
+    jobs.capabilities = vec![
+        capability("jobs", "fork"),
+        capability("other", "jobs_fork"),
+        capability(CLONE, CLONE),
+    ];
+    host.attach(&jobs);
     host.prompt("go");
-    host.reply(vec![Block::ToolUse {
-        id: "tu_1".into(),
-        name: "commands_bash".into(),
-        input: json!({"command": "ls"}),
-    }]);
-    assert!(host.sent().is_empty());
-    assert!(
-        matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(why) if why.contains("naming the hand") && why.contains("(a1)") && why.contains("(w1)")),
-        "{:?}",
-        outcome(&host.stored, "tu_1")
-    );
+    let shown: Vec<String> = host.asked.last().unwrap().tools[..2]
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect();
+    assert_eq!(shown, ["jobs_fork", "other_jobs_fork"]);
+
+    let operation = |name: &str| Block::ToolUse {
+        id: format!("tu_{name}"),
+        name: name.into(),
+        input: json!({}),
+    };
+    host.reply(vec![operation("jobs_fork"), operation("other_jobs_fork")]);
+    let sent = |id, capability: &str, operation: &str| {
+        FromMind::Call(Call {
+            id,
+            capability: capability.into(),
+            operation: operation.into(),
+            input: json!({}),
+        })
+    };
+    assert_eq!(host.sent(), vec![sent(1, "jobs", "fork")]);
+    host.result(1, json!("ok"));
+    assert_eq!(host.sent(), vec![ack(&[1]), sent(2, "other", "jobs_fork")]);
 }
 
 #[test]

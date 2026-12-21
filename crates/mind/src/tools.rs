@@ -15,6 +15,7 @@
 //! its children start with the same, as a spawn's do. A host may offer only
 //! some of them ([`Settings::tools`](crate::Settings::tools)).
 
+use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -359,22 +360,16 @@ impl Table {
             }
         }
 
-        let shared = |name: &str| {
-            operations
+        let names = tool_names(
+            &operations
                 .iter()
-                .filter(|(_, operation, _)| operation.name == name)
-                .count()
-                > 1
-                || MindTool::ALL.iter().any(|tool| tool.name() == name)
-        };
+                .map(|(capability, operation, _)| (*capability, operation.name.as_str()))
+                .collect::<Vec<_>>(),
+        );
         let mut entries: Vec<_> = operations
             .iter()
-            .map(|(capability, operation, holders)| {
-                let name = if shared(&operation.name) {
-                    format!("{capability}_{}", operation.name)
-                } else {
-                    operation.name.clone()
-                };
+            .zip(names)
+            .map(|((capability, operation, holders), name)| {
                 let tool = Tool {
                     name,
                     description: operation.description.clone(),
@@ -448,17 +443,9 @@ impl Table {
     /// tool it named before hands came or went, by its operation alone or
     /// as `<capability>_<operation>`.
     pub(crate) fn find_all(&self, name: &str) -> Vec<(&Does, &[Name])> {
-        // Every exact match: two hands can give one name to different
-        // operations (commands.bash and remote.commands_bash are both
-        // commands_bash), and then the name alone does not say which.
-        let exact: Vec<_> = self
-            .entries
-            .iter()
-            .filter(|(tool, ..)| tool.name == name)
-            .map(found)
-            .collect();
-        if !exact.is_empty() {
-            return exact;
+        // No two tools have one name (`tool_names`).
+        if let Some(exact) = self.entries.iter().find(|(tool, ..)| tool.name == name) {
+            return vec![found(exact)];
         }
         self.entries
             .iter()
@@ -474,6 +461,59 @@ impl Table {
             .map(found)
             .collect()
     }
+}
+
+/// The name each of `operations`, given as capability and operation, is
+/// shown by: its operation alone, or `<capability>_<operation>` when another
+/// operation or one of the mind's own tools has that name. When that still
+/// gives two the same name, a qualified name keeps it over an operation
+/// alone, and of two qualified ones the first by capability and operation
+/// keeps it. The other takes `<capability>_<operation>`, or that with the
+/// lowest number from 2 that is free. So no two tools share a name, a name
+/// changes only where two met, and names depend on the operations offered,
+/// never on which hands offer them.
+fn tool_names(operations: &[(&str, &str)]) -> Vec<String> {
+    let shared = |name: &str| {
+        operations
+            .iter()
+            .filter(|(_, operation)| *operation == name)
+            .count()
+            > 1
+            || MindTool::ALL.iter().any(|tool| tool.name() == name)
+    };
+    let qualified = |(capability, operation): (&str, &str)| format!("{capability}_{operation}");
+    let mut names: Vec<String> = operations
+        .iter()
+        .map(|&(capability, operation)| {
+            if shared(operation) {
+                qualified((capability, operation))
+            } else {
+                operation.to_owned()
+            }
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..operations.len()).collect();
+    order.sort_by_key(|&at| (!shared(operations[at].1), operations[at]));
+    let mut taken: BTreeSet<String> = MindTool::ALL
+        .iter()
+        .map(|tool| tool.name().to_owned())
+        .collect();
+    let lost: Vec<usize> = order
+        .into_iter()
+        .filter(|&at| !taken.insert(names[at].clone()))
+        .collect();
+    for at in lost {
+        let name = qualified(operations[at]);
+        let mut free = name.clone();
+        let mut number = 1;
+        while taken.contains(&free) {
+            number += 1;
+            free = format!("{name}_{number}");
+        }
+        taken.insert(free.clone());
+        names[at] = free;
+    }
+    names
 }
 
 /// What an entry does, and the hands that can do it.
