@@ -15,7 +15,7 @@
 //! its children start with the same, as a spawn's do. A host may offer only
 //! some of them ([`Settings::tools`](crate::Settings::tools)).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -320,6 +320,10 @@ pub(crate) enum Does {
 pub(crate) struct Table {
     /// Each tool, what it does, and the hands that can do it.
     entries: Vec<(Tool, Does, Vec<Name>)>,
+    /// Each name the mind's own tools had, and whether it was shown: a name
+    /// shown means that tool or nothing, never a hand tool. None for a step
+    /// stored before steps recorded them.
+    own: Option<BTreeMap<String, bool>>,
 }
 
 impl Table {
@@ -339,6 +343,46 @@ impl Table {
         parent: bool,
         children: bool,
         offered: &[MindTool],
+    ) -> Self {
+        let mut table = Self::build(hands, (parent, children), offered, &reserved());
+        table.own = Some(own(&table.tools()));
+        table
+    }
+
+    /// The tools of `hands` as a step was asked with them: of the mind's
+    /// own, those it was shown that are `offered` now, and a hand's
+    /// operation qualified when its name was one of `own`, the names the
+    /// mind's own tools had then ([`Item::Step`](crate::Item::Step)'s), so
+    /// that each name means what it did then. A step stored before steps
+    /// recorded them has the tools offered now.
+    pub(crate) fn asked<'a>(
+        hands: impl IntoIterator<Item = (&'a Name, &'a [CapabilityDecl])>,
+        kin: (bool, bool),
+        own: Option<&BTreeMap<String, bool>>,
+        offered: &[MindTool],
+    ) -> Self {
+        let Some(own) = own else {
+            return Self::build(hands, kin, offered, &reserved());
+        };
+        let shown: Vec<MindTool> = offered
+            .iter()
+            .copied()
+            .filter(|tool| own.get(tool.name()) == Some(&true))
+            .collect();
+        Self {
+            own: Some(own.clone()),
+            ..Self::build(hands, kin, &shown, own)
+        }
+    }
+
+    /// The tools, with a hand's operation named against `reserved`
+    /// (`tool_names`), and no record of which names the mind's own had.
+    /// The pair says whether the mind has a parent, and children.
+    fn build<'a>(
+        hands: impl IntoIterator<Item = (&'a Name, &'a [CapabilityDecl])>,
+        (parent, children): (bool, bool),
+        offered: &[MindTool],
+        reserved: &BTreeMap<String, bool>,
     ) -> Self {
         let mut operations: Vec<(&str, &OperationDecl, Vec<Name>)> = Vec::new();
         let mut cloners = Vec::new();
@@ -365,6 +409,7 @@ impl Table {
                 .iter()
                 .map(|(capability, operation, _)| (*capability, operation.name.as_str()))
                 .collect::<Vec<_>>(),
+            reserved,
         );
         let mut entries: Vec<_> = operations
             .iter()
@@ -406,7 +451,7 @@ impl Table {
             };
             entries.push((tool.tool(), Does::Mind(tool), holders));
         }
-        Self { entries }
+        Self { entries, own: None }
     }
 
     /// The tools, as the model is shown them.
@@ -441,8 +486,44 @@ impl Table {
 
     /// Every tool `name` may mean: the one so named, or else each hand
     /// tool it named before hands came or went, by its operation alone or
-    /// as `<capability>_<operation>`.
+    /// as `<capability>_<operation>`. A name of one of the mind's own
+    /// tools that was shown means only that tool. In a step stored before
+    /// steps recorded which were, a name that means one of the mind's own
+    /// tools now and could mean a hand's operation means none.
     pub(crate) fn find_all(&self, name: &str) -> Vec<(&Does, &[Name])> {
+        if self.own.as_ref().and_then(|own| own.get(name)) == Some(&true) {
+            return self
+                .entries
+                .iter()
+                .filter(|(_, does, _)| matches!(does, Does::Mind(tool) if tool.name() == name))
+                .map(found)
+                .collect();
+        }
+        if self.clashes(name) {
+            return Vec::new();
+        }
+        self.lookup(name)
+    }
+
+    /// Whether, in a step stored before steps recorded which of the mind's
+    /// own tools were shown, `name` means one of them now and could mean a
+    /// hand's operation too, so what it meant is not known.
+    pub(crate) fn clashes(&self, name: &str) -> bool {
+        self.own.is_none()
+            && self
+                .lookup(name)
+                .iter()
+                .any(|(does, _)| matches!(does, Does::Mind(_)))
+            && self
+                .entries
+                .iter()
+                .filter_map(operation_of)
+                .any(|entry| names_operation(entry, name))
+    }
+
+    /// The tool so named, or else each hand tool `name` named before hands
+    /// came or went.
+    fn lookup(&self, name: &str) -> Vec<(&Does, &[Name])> {
         // No two tools have one name (`tool_names`).
         if let Some(exact) = self.entries.iter().find(|(tool, ..)| tool.name == name) {
             return vec![found(exact)];
@@ -465,22 +546,16 @@ impl Table {
     fn formerly(&self, name: &str) -> Vec<&(Tool, Does, Vec<Name>)> {
         self.entries
             .iter()
-            .filter(|entry| {
-                operation_of(entry).is_some_and(|(capability, operation)| {
-                    operation == name
-                        || name
-                            .strip_prefix(capability)
-                            .and_then(|rest| rest.strip_prefix('_'))
-                            == Some(operation)
-                })
-            })
+            .filter(|entry| operation_of(entry).is_some_and(|entry| names_operation(entry, name)))
             .collect()
     }
 }
 
 /// The name each of `operations`, given as capability and operation, is
 /// shown by: its operation alone, or `<capability>_<operation>` when another
-/// operation or one of the mind's own tools has that name. When that still
+/// operation or one of the mind's own tools has that name: one of `own`,
+/// the names they had when the step was asked, never this mensor's, so a
+/// stored step keeps the names it was shown. When that still
 /// gives two the same name, one qualified only because a mind tool has its
 /// operation's name gives way to every other, so a mind tool added in a
 /// later version never hands a name the model was shown to another
@@ -490,8 +565,8 @@ impl Table {
 /// number from 2 that is free. So no two tools share a name, a name changes
 /// only where two met, and names depend on the operations offered, never on
 /// which hands offer them.
-fn tool_names(operations: &[(&str, &str)]) -> Vec<String> {
-    let reserved = |name: &str| MindTool::ALL.iter().any(|tool| tool.name() == name);
+fn tool_names(operations: &[(&str, &str)], own: &BTreeMap<String, bool>) -> Vec<String> {
+    let reserved = |name: &str| own.contains_key(name);
     let shared = |name: &str| {
         operations
             .iter()
@@ -516,10 +591,7 @@ fn tool_names(operations: &[(&str, &str)]) -> Vec<String> {
         let operation = operations[at].1;
         (reserved(operation), !shared(operation), operations[at])
     });
-    let mut taken: BTreeSet<String> = MindTool::ALL
-        .iter()
-        .map(|tool| tool.name().to_owned())
-        .collect();
+    let mut taken: BTreeSet<String> = own.keys().cloned().collect();
     let lost: Vec<usize> = order
         .into_iter()
         .filter(|&at| !taken.insert(names[at].clone()))
@@ -536,6 +608,34 @@ fn tool_names(operations: &[(&str, &str)]) -> Vec<String> {
         names[at] = free;
     }
     names
+}
+
+/// Whether `name` names the operation `(capability, operation)`, by the
+/// operation alone or as `<capability>_<operation>`.
+fn names_operation((capability, operation): (&str, &str), name: &str) -> bool {
+    operation == name
+        || name
+            .strip_prefix(capability)
+            .and_then(|rest| rest.strip_prefix('_'))
+            == Some(operation)
+}
+
+/// Every name of the mind's own tools, none of them shown.
+fn reserved() -> BTreeMap<String, bool> {
+    MindTool::ALL
+        .iter()
+        .map(|tool| (tool.name().to_owned(), false))
+        .collect()
+}
+
+/// Every name of the mind's own tools, and whether `tools`, a request's,
+/// show it: what a step records ([`Item::Step`](crate::Item::Step)'s `own`).
+pub(crate) fn own(tools: &[Tool]) -> BTreeMap<String, bool> {
+    let mut own = reserved();
+    for (name, shown) in &mut own {
+        *shown = tools.iter().any(|tool| tool.name == *name);
+    }
+    own
 }
 
 /// What an entry does, and the hands that can do it.

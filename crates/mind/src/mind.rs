@@ -581,6 +581,9 @@ struct Asking {
     images: bool,
     /// The request's fingerprint, which the step it brings is stored with.
     under: String,
+    /// Each name of the mind's own tools, and whether the request showed
+    /// it, which the step it brings is stored with.
+    own: BTreeMap<String, bool>,
 }
 
 struct Asked {
@@ -788,7 +791,7 @@ impl Mind {
             return Vec::new();
         };
         let step = self.position(at);
-        let table = self.table_at(step);
+        let table = self.table_at(step, self.own_of(at));
         for block in content {
             let Block::ToolUse { id, name, input } = block else {
                 continue;
@@ -860,8 +863,8 @@ impl Mind {
             }
         }
         if let Some((at, content)) = self.last_step() {
+            let table = self.table_at(self.position(at), self.own_of(at));
             let at = self.position(at);
-            let table = self.table_at(at);
             for block in content {
                 let Block::ToolUse { id, name, input } = block else {
                     continue;
@@ -1324,6 +1327,7 @@ impl Mind {
                 usage,
                 model,
                 under: asking.under,
+                own: Some(asking.own),
             }
         };
         let mut outputs = Vec::new();
@@ -1988,7 +1992,7 @@ impl Mind {
                 }
                 Next::Ask if self.asking.is_none() && self.may_ask() => {
                     self.trim_due(outputs);
-                    let (request, under, finishing) = self.request(outputs);
+                    let (request, under, own, finishing) = self.request(outputs);
                     self.asking = Some(Asking {
                         seen: request.seen,
                         finishing,
@@ -1997,6 +2001,7 @@ impl Mind {
                             matches!(part, Content::ToolResult { images, .. } if !images.is_empty())
                         ),
                         under,
+                        own,
                     });
                     outputs.push(Output::Ask(request));
                     return;
@@ -2448,8 +2453,8 @@ impl Mind {
         background: &[Background],
     ) -> Option<Next> {
         let stored = self.position(at);
-        let table = self.table_at(stored);
-        let asked = self.shown(seen);
+        let table = self.table_at(stored, self.own_of(at));
+        let asked = self.shown(seen, self.own_of(at));
         // Hands an earlier tool use of this step still waits on.
         let mut busy = BTreeSet::new();
         let mut waiting = false;
@@ -2493,12 +2498,13 @@ impl Mind {
             }
             let (named, rest) = split(input);
             let implicit = named.is_none();
-            let Some((does, holders)) = self.meant(&table, name, named.as_ref(), stored) else {
-                return skip(not_meant(&table, name));
-            };
-            if let Some(why) = self.meant_else(asked.as_ref(), name, named.as_ref(), does) {
+            let meant = self.meant(&table, name, named.as_ref(), stored);
+            if let Some(why) = self.meant_else(asked.as_ref(), name, named.as_ref(), meant) {
                 return skip(why);
             }
+            let Some((does, holders)) = meant else {
+                return skip(not_meant(&table, name));
+            };
             match does {
                 Does::Mind(_) if fork.is_some_and(|fork| fork != id) => {
                     return skip(ALONE.into());
@@ -2829,12 +2835,13 @@ impl Mind {
         let named = named.or(inner_named);
         let implicit = named.is_none();
         let stored = self.position(step_at);
-        let Some((does, holders)) = self.meant(table, tool, named.as_ref(), stored) else {
-            return skip(not_meant(table, tool));
-        };
-        if let Some(why) = self.meant_else(shown, tool, named.as_ref(), does) {
+        let meant = self.meant(table, tool, named.as_ref(), stored);
+        if let Some(why) = self.meant_else(shown, tool, named.as_ref(), meant) {
             return skip(why);
         }
+        let Some((does, holders)) = meant else {
+            return skip(not_meant(table, tool));
+        };
         let Does::Hand {
             capability,
             operation,
@@ -3082,43 +3089,56 @@ impl Mind {
     }
 
     /// The tools the mind's hands offered at `at` in the history: each hand
-    /// it had then, with what that hand could do then. A tool use is routed
-    /// by the table at its step, so hands that come, go or change what they
-    /// can do after its step never change where it runs; and it runs only
+    /// it had then, with what that hand could do then, and the mind's own
+    /// tools named `own`, those its step was asked with. A tool use is
+    /// routed by the table at its step, so hands that come, go or change
+    /// what they can do after its step, and a mensor or host that offers
+    /// other tools of its own, never change where it runs; and it runs only
     /// where the table the model was shown would have sent it.
-    fn table_at(&self, at: u64) -> Table {
+    fn table_at(&self, at: u64, own: Option<&BTreeMap<String, bool>>) -> Table {
         let step = at;
-        Table::new(
+        Table::asked(
             self.hands
                 .iter()
                 .filter(|(name, _)| self.had(name, at))
                 .map(|(name, hand)| (name, declared_before(hand, step))),
-            self.kin.parent.is_some(),
-            !self.kin.children.is_empty(),
+            (self.kin.parent.is_some(), !self.kin.children.is_empty()),
+            own,
             &self.settings.tools,
         )
     }
 
-    /// The tools the model was shown when it was asked, `seen` items into the
-    /// history, and `seen`; or nothing when what it was shown is no longer
-    /// known, because those items are summarised away.
-    fn shown(&self, seen: u64) -> Option<(Table, u64)> {
-        (seen >= self.before).then(|| (self.table_at(seen), seen))
+    /// The names of the mind's own tools the step at `at` among the items
+    /// was asked with, if it says.
+    fn own_of(&self, at: usize) -> Option<&BTreeMap<String, bool>> {
+        match &self.items[at] {
+            Item::Step { own, .. } => own.as_ref(),
+            _ => None,
+        }
     }
 
-    /// Why a use of `name` may not run as `does`: the tools the model was
-    /// shown when it was asked (`asked`) gave the name another meaning. A
-    /// hand the use names says only where it runs, never what.
+    /// The tools the model was shown when it was asked, `seen` items into the
+    /// history, with the mind's own tools named `own`, and `seen`; or
+    /// nothing when what it was shown is no longer known, because those
+    /// items are summarised away.
+    fn shown(&self, seen: u64, own: Option<&BTreeMap<String, bool>>) -> Option<(Table, u64)> {
+        (seen >= self.before).then(|| (self.table_at(seen, own), seen))
+    }
+
+    /// Why a use of `name` may not run as what it means `now`, or at all
+    /// when it means nothing now: the tools the model was shown when it was asked
+    /// (`asked`) gave the name another meaning. A hand the use names says
+    /// only where it runs, never what.
     fn meant_else(
         &self,
         asked: Option<&(Table, u64)>,
         name: &str,
         named: Option<&Result<Name, String>>,
-        does: &Does,
+        now: Option<(&Does, &[Name])>,
     ) -> Option<String> {
         let (shown, seen) = asked?;
         let then = self.meant(shown, name, named, *seen).map(|(then, _)| then);
-        (then != Some(does)).then(|| {
+        (then.is_some() && then != now.map(|(does, _)| does)).then(|| {
             format!(
                 "{name} meant another tool when this was asked, but the hands changed while the \
                  model answered. Ask again if it is still needed."
@@ -3269,7 +3289,10 @@ impl Mind {
     /// when the conversation has outgrown what one request may hold. The
     /// fingerprint is taken from the request as it is sent, and decides
     /// whose reasoning its messages carry.
-    fn request(&mut self, outputs: &mut Vec<Output>) -> (ModelRequest, String, bool) {
+    fn request(
+        &mut self,
+        outputs: &mut Vec<Output>,
+    ) -> (ModelRequest, String, BTreeMap<String, bool>, bool) {
         if crate::repetition::visual_loop(&self.items) {
             let text = "Repeated actions show no visible progress. Tools have stopped for this turn. \
                         Briefly report what was verified and what remains unresolved. \
@@ -3280,6 +3303,7 @@ impl Mind {
         // Keep the tool definitions for providers that validate previous tool
         // uses against this request. Only the mind can dispatch a new call.
         let under = request.fingerprint();
+        let own = crate::tools::own(&request.tools);
         let max = self.settings.max_results;
         let images = self.settings.images;
         request.messages = window(&self.items, self.before, max, images, &under);
@@ -3290,7 +3314,7 @@ impl Mind {
         // A summary precedes a visible answer. The stored stop survives it,
         // including across reloads and retries without images.
         let finishing = !request.text_only && crate::repetition::finishing(&self.items);
-        (request, under, finishing)
+        (request, under, own, finishing)
     }
 
     /// The next request with no messages yet: what its fingerprint is
@@ -3999,6 +4023,12 @@ fn moved(name: &str, then: Option<Name>, now: &Name) -> String {
 /// coming and going have made it mean several, which have names of their
 /// own.
 fn not_meant(table: &Table, name: &str) -> String {
+    if table.clashes(name) {
+        return format!(
+            "{name} was asked for under an earlier mensor, and what it meant then is not known. \
+             Ask again if it is still needed."
+        );
+    }
     let tools: Vec<String> = table
         .named(name)
         .into_iter()

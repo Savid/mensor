@@ -743,6 +743,7 @@ mod tests {
             usage: Usage::default(),
             model: None,
             under: String::new(),
+            own: None,
         }
     }
 

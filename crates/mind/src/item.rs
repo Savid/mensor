@@ -48,6 +48,15 @@ pub enum Item {
         /// system prompt and the tools. The step's reasoning goes back to
         /// the model only under the same.
         under: String,
+        /// Each name the mind's own tools had, and whether the model was
+        /// shown it. A use of one shown means that tool or nothing, and of
+        /// any other name a hand's, named as it was then, whatever a later
+        /// mensor or host calls its own tools. A step stored before steps
+        /// recorded them has none: a use of a name that means one of the
+        /// mind's own tools now and could mean a hand's operation does not
+        /// run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        own: Option<BTreeMap<String, bool>>,
     },
     /// A call to a hand, stored before it is sent.
     Call {
@@ -661,12 +670,17 @@ mod tests {
                     },
                     model: Some("claude-sonnet-5-5".into()),
                     under: "0123456789abcdef".into(),
+                    own: Some(BTreeMap::from([
+                        ("spawn".into(), false),
+                        ("wait".into(), true),
+                    ])),
                 },
                 json!({"type": "step", "seen": 1, "content": [{"type": "text", "text": "ok"}],
                        "stop": "end_turn",
                        "usage": {"input": 10, "cacheRead": 90, "cacheWritten": 5, "output": 2,
                                  "firstTokenMs": 800, "tookMs": 2100},
-                       "model": "claude-sonnet-5-5", "under": "0123456789abcdef"}),
+                       "model": "claude-sonnet-5-5", "under": "0123456789abcdef",
+                       "own": {"spawn": false, "wait": true}}),
             ),
             (
                 Item::Stalled {

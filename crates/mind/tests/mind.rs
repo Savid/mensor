@@ -3431,6 +3431,57 @@ fn a_mind_loaded_with_a_queued_tool_routes_it_as_when_it_was_asked() {
     assert_eq!(host.sent_to(), vec![("a1".into(), call(1, "ls"))]);
 }
 
+#[test]
+fn a_stored_tool_use_keeps_its_meaning_when_its_name_is_now_one_of_the_minds_own() {
+    // Asked where `spawn` is not offered, the model is shown remote's
+    // operation as `service_spawn`, and answers with `spawn`, the name a
+    // mensor without `spawn` showed it by. remote goes away before it runs.
+    let before_spawn = MindTool::DEFAULT
+        .into_iter()
+        .filter(|tool| *tool != MindTool::Spawn)
+        .collect();
+    let mut before = Host::with(Settings {
+        tools: before_spawn,
+        ..Settings::default()
+    });
+    let remote = with(
+        hand("remote", "boot-r"),
+        vec![capability("service", "spawn")],
+    );
+    before.attach(&cloning("local", "boot-l"));
+    before.attach(&remote);
+    before.prompt("start the jobs");
+    before.mind.detach(&name("remote"));
+    let prompts = json!({"prompts": ["one", "two"]});
+    before.reply(vec![Block::ToolUse {
+        id: "tu_1".into(),
+        name: "spawn".into(),
+        input: prompts.clone(),
+    }]);
+    assert_eq!(before.mind.waiting(), vec![name("remote")]);
+
+    // Loaded where `spawn` is the mind's own, it still waits for remote.
+    let mut host = Host::around(
+        Mind::load(name("m"), 0, before.stored.clone(), Settings::default()),
+        before.stored,
+    );
+    host.attach(&cloning("local", "boot-l"));
+    assert!(host.sent().is_empty(), "local is not cloned");
+    assert!(host.forks.is_empty(), "no child is spawned");
+    assert_eq!(host.mind.waiting(), vec![name("remote")]);
+    host.attach(&remote);
+    let call = Call {
+        id: 1,
+        capability: "service".into(),
+        operation: "spawn".into(),
+        input: prompts,
+    };
+    assert_eq!(
+        host.sent_to(),
+        vec![("remote".into(), FromMind::Call(call))]
+    );
+}
+
 /// A mind with `a1`, which runs commands, and `w1`, which fetches, that has
 /// asked its model and not heard back.
 fn asked_with_a1_and_w1() -> Host {
@@ -4821,6 +4872,27 @@ fn a_mind_loaded_mid_wait_watches_again_and_says_a_message_again_as_the_same_pro
     assert_eq!(later.watched, [vec![children[1].clone()]]);
     assert_eq!(later.timeout(), Duration::from_mins(10), "its full time");
     assert_eq!(later.waits[0].0, again.waits[0].0, "the same wait");
+}
+
+#[test]
+fn a_wait_stored_before_steps_recorded_their_tools_still_waits_when_loaded() {
+    let (mut host, children) = forked();
+    host.reply(vec![own("tu_2", "wait", json!({"minds": [children[1]]}))]);
+    assert_eq!(host.watched, [vec![children[1].clone()]]);
+    // As a mensor from before steps recorded their tools stored it.
+    let mut stored = host.stored.clone();
+    for item in &mut stored {
+        if let Item::Step { own, .. } = item {
+            *own = None;
+        }
+    }
+    let mut later = Host::around(
+        Mind::load(name("m"), 0, stored.clone(), Settings::default()),
+        stored,
+    );
+    let outputs = later.mind.start();
+    later.perform(outputs);
+    assert_eq!(later.watched, [vec![children[1].clone()]]);
 }
 
 #[test]

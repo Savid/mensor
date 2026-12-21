@@ -48,6 +48,15 @@ forks, and the `Store` trait (`src/store.rs`).
   it the same. A use without `hand` runs on the only hand that could do it
   then. If that hand comes back unable to do it, the use is not run: it is
   never moved to another hand.
+- What a stored use's name means is the step's too (`Step.own`): every name
+  the mind's own tools had, and whether its request showed it. A name
+  shown means that tool or nothing, and a hand's operation is named as it
+  was then, qualified by those names, never by the running mensor's. So a
+  mensor that adds a tool of the name a hand's operation had leaves a stored
+  use of it the hand's. A tool the host no longer offers (`Settings::tools`)
+  does not run. In a step stored before steps recorded `own`, a name is
+  looked up as now, and does not run only when it means one of the mind's
+  own tools and a hand at the step had an operation it could also mean.
 - A use without `hand` also runs only where the tools the model was shown
   when it was asked would have sent it (`Step.seen`, `Mind::shown_route`).
   Hands that come, go or rename a tool while the model answers make it not

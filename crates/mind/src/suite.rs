@@ -182,6 +182,7 @@ pub fn a_status_knows_the_calls_in_the_background_made_before_the_last_step(stor
             usage: Usage::default(),
             model: None,
             under: String::new(),
+            own: None,
         };
         let call = Item::Call {
             id,
@@ -221,6 +222,7 @@ pub fn a_status_knows_the_calls_in_the_background_made_before_the_last_step(stor
         usage: Usage::default(),
         model: None,
         under: String::new(),
+        own: None,
     };
     store.append(&name("b7"), &[returned, rest]).unwrap();
     let status = crate::Mind::status(name("b7"), store.recent(&name("b7")).unwrap());
@@ -286,6 +288,7 @@ pub fn a_history_is_read_a_page_at_a_time_and_from_its_last_summary(store: &dyn 
         usage: Usage::default(),
         model: None,
         under: String::new(),
+        own: None,
     };
     store.append(&name("b7"), &[prompt("6"), step]).unwrap();
     let latest = store.recent(&name("b7")).unwrap();
