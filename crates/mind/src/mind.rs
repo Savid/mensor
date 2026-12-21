@@ -2274,7 +2274,7 @@ impl Mind {
                 }
                 Does::Mind(tool) => {
                     if own.is_none() {
-                        own = Some((id, *tool, input, implicit));
+                        own = Some((id, *tool, input));
                     }
                 }
                 Does::Hand {
@@ -2322,17 +2322,16 @@ impl Mind {
         match own {
             _ if busy.iter().any(|hand| self.is_attached(hand)) => Some(Next::Await),
             _ if waiting => Some(Next::Away),
-            Some((id, tool, input, implicit)) => {
-                let asked = asked.as_ref().filter(|_| implicit);
-                Some(self.own(id, tool, input, at, &table, asked, background))
+            Some((id, tool, input)) => {
+                Some(self.own(id, tool, input, at, &table, asked.as_ref(), background))
             }
             None => None,
         }
     }
 
     /// What the mind's own tool `tool`, used as `id` with `input` in the
-    /// step at `step_at`, does next. `shown`, for a use that names no hand,
-    /// is the table the model was shown and where in the history it was;
+    /// step at `step_at`, does next. `shown` is the table the model was
+    /// shown and where in the history it was, when that is still known;
     /// `background`, the calls running in the background.
     #[expect(
         clippy::too_many_arguments,
@@ -2353,6 +2352,7 @@ impl Mind {
             why,
         };
         let (named, rest) = split(input);
+        let implicit = named.is_none();
         match tool {
             MindTool::Tell => return self.tell(id, &rest, step_at),
             MindTool::Wait => return self.wait(id, &rest, step_at),
@@ -2383,7 +2383,7 @@ impl Mind {
             Ok(hand) => hand,
             Err(why) => return skip(why),
         };
-        if let Some((shown, seen)) = shown {
+        if implicit && let Some((shown, seen)) = shown {
             let then_cloners = shown
                 .find(tool.name())
                 .map_or(&[][..], |(_, cloners)| cloners);
@@ -2563,6 +2563,9 @@ impl Mind {
         let Some((does, holders)) = self.meant(table, tool, named.as_ref(), stored) else {
             return skip(not_meant(table, tool));
         };
+        if let Some(why) = self.meant_else(shown, tool, named.as_ref(), does) {
+            return skip(why);
+        }
         let Does::Hand {
             capability,
             operation,

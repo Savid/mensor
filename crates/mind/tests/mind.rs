@@ -3202,32 +3202,48 @@ fn forking() -> (Host, CallId) {
 
 #[test]
 fn a_use_that_names_its_hand_does_not_run_as_another_tool_the_hands_changed_it_to() {
-    let mut host = Host::new();
+    let mut settings = Settings::default();
+    settings.tools.push(MindTool::Background);
+    let mut host = Host::with(settings);
     let mut a1 = cloning("a1", "boot-a");
     a1.capabilities.push(capability("process", "spawn"));
+    a1.capabilities.push(capability("documents", "read"));
     host.attach(&a1);
-    host.prompt("spawn a reviewer");
+    host.prompt("spawn a reviewer, and read in the background");
     let tools = shown(&host);
     assert!(tools.contains(&"spawn".into()) && tools.contains(&"process_spawn".into()));
-    // a1 comes back, the same process, unable to clone, while the model
-    // answers: spawn now names only process's.
+    // a1 comes back, the same process, unable to clone and reading for
+    // another capability, while the model answers: spawn now names only
+    // process's, and read other's.
     host.mind.detach(&name("a1"));
     host.attach(&Hello {
         capabilities: vec![
             capability("commands", "bash"),
             capability("process", "spawn"),
+            capability("other", "read"),
         ],
         ..hand("a1", "boot-a")
     });
     host.sent();
-    host.reply(vec![own(
-        "tu_1",
-        "spawn",
-        json!({"hand": "a1", "prompts": ["review"]}),
-    )]);
-    assert!(
-        matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(why) if why.contains("meant another tool"))
-    );
+    host.reply(vec![
+        own(
+            "tu_1",
+            "spawn",
+            json!({"hand": "a1", "prompts": ["review"]}),
+        ),
+        own(
+            "tu_2",
+            "background",
+            json!({"tool": "read", "hand": "a1", "input": {}}),
+        ),
+    ]);
+    for tool_use in ["tu_1", "tu_2"] {
+        assert!(
+            matches!(outcome(&host.stored, tool_use), Outcome::NotRun(why) if why.contains("meant another tool")),
+            "{tool_use}: {:?}",
+            outcome(&host.stored, tool_use)
+        );
+    }
     assert!(host.sent().is_empty());
 }
 

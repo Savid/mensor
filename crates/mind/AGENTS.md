@@ -40,7 +40,8 @@ forks, and the `Store` trait (`src/store.rs`).
   run, never run on a hand the model was not told of. `fork`, `spawn` and
   `clone_hand` without `hand` are checked the same. With or without
   `hand`, a use runs only as the tool its name meant in the tools shown
-  (`Mind::meant_else`): a hand it names says where it runs, never what.
+  (`Mind::meant_else`), and so does the tool `background` runs: a hand it
+  names says where it runs, never what.
 - A call in the background (`MindTool::Background`) is an `Item::Call`
   with `background`, stored together with the outcome that ends its tool
   use, before it is sent. How it ends is an `Item::Returned`. A summary
