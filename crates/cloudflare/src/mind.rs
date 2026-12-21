@@ -170,7 +170,8 @@ impl Mind {
     /// `MENSOR_COMPACT_AT` in tokens, where 0 never sums a conversation up,
     /// `MENSOR_TRIM_KEEP` and `MENSOR_TRIM_AT`, its trim, and
     /// `MENSOR_MAX_IMAGE_BYTES`, the base64 image data its window holds,
-    /// at least [`MIN_IMAGE_BYTES`].
+    /// at least [`MIN_IMAGE_BYTES`], and `MENSOR_MAX_RETRIES`, how many
+    /// times in a row it asks a model that may come back again.
     /// It is offered none of its own tools: its hand cannot clone, and it
     /// has no kin to talk to.
     fn settings(&self) -> Settings {
@@ -193,6 +194,9 @@ impl Mind {
         }
         if let Some(bytes) = var("MENSOR_MAX_IMAGE_BYTES").and_then(|bytes| bytes.parse().ok()) {
             settings.max_image_bytes = usize::max(bytes, MIN_IMAGE_BYTES);
+        }
+        if let Some(retries) = var("MENSOR_MAX_RETRIES").and_then(|retries| retries.parse().ok()) {
+            settings.max_retries = retries;
         }
         settings
     }
@@ -337,17 +341,19 @@ impl Mind {
         let object = self.known(name)?;
         self.wake(&object).await?;
         let object = object.borrow();
+        let now = object.status();
         // A mind here is never a fork, and its one hand is always with it,
         // so its turn waits for no hand.
         let status = MindStatus {
             mind: MindRecord::root(object.name().clone()),
-            state: object.state(),
+            state: now.state,
             hands: vec![Name::new(LOCAL).map_err(|error| Problem::new(500, error.to_string()))?],
             waiting: Vec::new(),
             watching: Vec::new(),
             background: Vec::new(),
             held: 0,
-            length: object.length(),
+            length: now.length,
+            retrying: now.retrying,
             switched: None,
         };
         Ok(json(200, &status)?)
@@ -428,6 +434,16 @@ impl Mind {
             return Err(error.into());
         }
         self.armed.set(true);
+        // An alarm that finds the mind waiting after its model failed is
+        // the one that wait set: the wait is over. A recovery alarm, set by
+        // a wake that failed after storing the failure, ends it early,
+        // which costs one request sooner than asked.
+        let waited = object.borrow().retrying().is_some();
+        if waited && let Err(error) = object.borrow_mut().retry() {
+            self.working.set(false);
+            self.forget();
+            return Err(error.into());
+        }
 
         // What a request the mind gave up writes is told to nobody: its
         // future may run on until the wake notices.
@@ -471,9 +487,13 @@ impl Mind {
             Ok(true) => storage.set_alarm(Duration::ZERO).await?,
             Ok(false) => {
                 // Cleared before the await, so that a prompt which arrives
-                // during it sets an alarm of its own.
+                // during it sets an alarm of its own, sooner than a wait's.
                 self.armed.set(false);
-                storage.delete_alarm().await?;
+                let retrying = object.borrow().retrying();
+                match retrying {
+                    Some(wait) => storage.set_alarm(wait).await?,
+                    None => storage.delete_alarm().await?,
+                }
             }
             Err(error) => {
                 self.forget();

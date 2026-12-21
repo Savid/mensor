@@ -6,7 +6,7 @@ use mensor_mind::{Block, Content, Media, Message, ModelReply, ModelRequest, Role
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::{CUT_OFF, Config, Credential, Failure, Post, ToolImages};
+use crate::{CUT_OFF, Config, Credential, Failure, Post, ToolImages, UNREADABLE};
 
 /// The API version every request names.
 pub const VERSION: &str = "2026-10-21";
@@ -469,7 +469,7 @@ impl Parts {
         let event = match serde_json::from_str(data) {
             Ok(event) => event,
             Err(error) => {
-                self.error = Some(format!("an event of the stream could not be read: {error}"));
+                self.error = Some(format!("{UNREADABLE}: {error}"));
                 return;
             }
         };

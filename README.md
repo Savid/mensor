@@ -219,6 +219,7 @@ nothing: it joins the next request. Only an interrupt, or the model's
 | `--no-fallbacks` | off | Turns off the API's fallback model for a request Claude declines. |
 | `--mind-tools` | `fork,spawn,clone_hand,release_hand,tell,wait` | A comma list of the mind's own tools to offer: any of those six, and `background`, which brings `cancel` with it. `''` offers none. |
 | `--max-wakes` | `5` | How many returns from the background may wake a mind at rest after the owner last wrote. `0` lets none. Those past it wait for the owner's next prompt. |
+| `--max-retries` | `10` | How many times in a row a mind asks a busy or unreachable model again by itself, after a wait of 30 seconds doubling to five minutes, or a longer `retry-after`: 28 to 37 minutes of waits by default without one. `0` stops at the first failure, as any other failure does. |
 | `--max-forks` | `64` | Total child minds under one root, forked or spawned; each fork or spawn splits what's left between parent and children. `0` none; `unlimited` leaves it to the hand's `clone`. |
 | `--max-clones` | `4` | A mind's `clone_hand` clones not yet released. |
 | `--tool-images` | the API's | Where the model is shown the images a tool returned: `tool`, in its result, or `user`, in the user's turn after the step's results. By default `tool` for the Messages and Responses APIs, and `user` for Chat Completions, which refuses an image in a tool message. |
@@ -257,9 +258,31 @@ takes 128 MB, Amazon Bedrock 20 MB, which needs `--max-image-bytes`).
 The history keeps the full results.
 Summaries use text alone. If the API refuses what a request with images
 holds (400, 413, 415 or 422), the mind leaves those images out of future
-requests and asks again at once without them. Any other failure, such as
-a bad key (401), a missing model (404), an overload or a lost connection,
-stops the turn with the images kept.
+requests and asks again at once without them. Any other failure keeps the
+images.
+
+A model that is busy, overloaded or unreachable (408, 409, 429, 5xx, a
+lost connection) is asked again a few times within the request, about 15
+seconds in all, or after the `retry-after` it asks for when that is two
+minutes at most. The API's `x-should-retry` overrides the status either
+way. If the model still fails, or asks for a longer wait, the mind waits
+and asks again by itself, so one outage does not stall a tree of forked
+minds until someone notices. It waits 30 seconds, doubling up to five
+minutes, less up to a quarter that each mind's name decides, so that
+children that failed together ask again apart; or as long as
+`retry-after` asks, up to an hour, when that is longer. Its state is
+`retrying` meanwhile, and a parent's `wait` hears it as retrying, not at
+rest. The owner's prompt or an interrupt cuts the wait short; a message
+from a parent or a child joins the request after it. A restarted host, or
+a mind that rested with no hand, waits the whole time again.
+
+After `--max-retries` such failures in a row the mind stops, as any other
+failure stops the turn until a prompt. So does at once a request that may
+have been billed: a reply cut off after the model began, or one the host
+gave up waiting for. And so do a bad key (401), a missing model (404), a
+spent account (`insufficient_quota`, or Claude's
+`enforced_spend_limit_reached`) and a request the API refuses. A reply, a
+summary or the owner's prompt renews the count.
 
 ### Long conversations
 
@@ -281,7 +304,7 @@ as `--trim-keep 8`.
 | Request | Does |
 | --- | --- |
 | `GET /v1/minds` | Every mind you may reach that has not ended. |
-| `GET /v1/minds/{m}` | `state`, `hands`, `waiting`, `watching`, `background` (the calls it runs in the background), `held` (those that ended past `--max-wakes`), `length`, `origin` and its settings. |
+| `GET /v1/minds/{m}` | `state`, `hands`, `waiting`, `watching`, `background` (the calls it runs in the background), `held` (those that ended past `--max-wakes`), `retrying` (while it waits to ask a model that failed again: `error`, `retries` in a row and `waitMs`), `length`, `origin` and its settings. |
 | `PUT /v1/minds/{m}` | Makes `m` with settings of its own: [below](#making-a-mind). |
 | `POST /v1/minds/{m}/prompt` | `{"text", "key"?}`: 202 stored, 409 if `m` ended. A `key` makes retries safe: 200 if stored already, 409 if with other text. Mid-turn, it [steers](#hands) the turn. |
 | `POST /v1/minds/{m}/interrupt` | Stops the turn, and every call in the background, at rest too. |
@@ -295,9 +318,10 @@ as `--trim-keep 8`.
 | `GET /v1/attach` | The WebSocket hands dial. |
 
 - `state` is `idle`, `thinking`, `working`, `waiting` (for a hand named in
-  `waiting`, or for its first) or `ended`. `origin` is `root`, `fork` (with
-  `parent` and `inherited`, 0 for a spawn's child) or `from` (with
-  `from`).
+  `waiting`, or for its first), `retrying` (its model failed in a way that
+  may pass, and it asks again after a wait) or `ended`. `origin` is `root`,
+  `fork` (with `parent` and `inherited`, 0 for a spawn's child) or `from`
+  (with `from`).
 - With `MENSOR_TOKEN`, send `Authorization: Bearer <token>`; `mensor token
   --mind m` makes one for `m` and its children alone. See
   [docs/security.md](docs/security.md).
