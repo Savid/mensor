@@ -479,6 +479,9 @@ fn start(args: &Args) -> std::io::Result<()> {
         .stdout(OwnedFd::from(output))
         .stderr(log)
         .spawn()?;
+    // The command keeps its own copy of the daemon's end of the socket: without this, a daemon that exits before
+    // `ready` leaves the line unanswered until the timeout.
+    drop(serve);
     let failed =
         |why: &str| std::io::Error::other(format!("the daemon {why}; see {}", paths.log.display()));
     let mut line = String::new();
