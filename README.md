@@ -392,6 +392,7 @@ The harnesses are programs of their own, in `harnesses/`, built with
 | [browser-harness](harnesses/browser) | A headless Chromium it owns |
 | [amp-harness](harnesses/amp) | Amp threads, through the Threads API |
 | [mind-harness](harnesses/mind) | Other mensor minds, through a host's API: ask one, wait for it, read it |
+| [mensor-harness](harnesses/mensor) | A mensor deployment of its own: make minds with the hands and models its policy allows, ask them, end them |
 
 ## Docs
 

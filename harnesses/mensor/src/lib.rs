@@ -1,0 +1,461 @@
+//! mensor-harness: a mensor deployment of the session's own, behind the harness contract. It starts a host, makes
+//! minds on it, each with a hand from a template and a model the policy allows, asks them and waits for their
+//! answers, and ends them; `stop` ends the host and every hand.
+
+#![forbid(unsafe_code)]
+
+mod deployment;
+mod policy;
+
+use std::fmt::Write as _;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use harness_kit::{Args, Field, Harness, Reason, Reply, Sessions, Spec};
+use minds_client::api::Failure;
+use minds_client::{CALL, Client, named};
+use serde_json::{Value, json};
+
+use deployment::{Deployment, Problem, socket_too_long};
+use policy::{Hand as Template, Model, Policy, root};
+
+/// How long `mind_make` waits for the host to start and the hand to join, unless told.
+const MAKE_MS: u64 = 60_000;
+
+/// The harness: the owner's policy, and the deployment once a mind is made.
+pub struct Mensor {
+    policy: Policy,
+    /// Where its store and logs go: a folder of its own in the session directory.
+    folder: PathBuf,
+    /// Where its hands' directories go: the policy's `dir`, or where the harness runs. A folder of its own is made in
+    /// it with the first mind.
+    hands_base: PathBuf,
+    /// That folder, made absolute, once made.
+    hands_dir: Option<PathBuf>,
+    running: Option<Deployment>,
+}
+
+impl Harness for Mensor {
+    const NAME: &'static str = "mensor-harness";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+    const ABOUT: &'static str = "A mensor deployment of this session's own: make minds, each with a hand and a model \
+the policy allows, ask them and wait for their answers, read and interrupt them, and end them.";
+
+    fn commands() -> Vec<Spec> {
+        let mind = || {
+            Field::line(
+                "mind",
+                "The mind's name, as `mind_make` gave it, or one of its children's.",
+                1,
+                64,
+            )
+            .required()
+        };
+        let mut all = vec![
+            Spec::new(
+                "mind_make",
+                "Make a mind on this deployment, starting it on the first, and give it a hand: it stops once the hand \
+has joined. Made the same way before, its hand is started again if it has stopped. `mind_ask` gives it work.",
+            )
+            .field(
+                Field::line(
+                    "name",
+                    "The mind's name: ASCII letters, digits, `-` and `_`, from a letter or digit.",
+                    1,
+                    55,
+                )
+                .required(),
+            )
+            .field(
+                Field::text(
+                    "prompt",
+                    "Its system prompt: who it is and how it works.",
+                    1,
+                    50_000,
+                )
+                .required(),
+            )
+            .field(
+                Field::line("template", "Its hand's template, one the policy's `hands` names; `minds` lists them.", 1, 55)
+                    .required(),
+            )
+            .field(
+                Field::line("model", "The model it asks, one the policy's `models` names; `minds` lists them.", 1, 200)
+                    .required(),
+            )
+            .field(Field::int(
+                "timeout_ms",
+                "How long to wait for the deployment to start and the hand to join, in ms; 60000 if not given.",
+                1000,
+                600_000,
+            )),
+        ];
+        all.extend(minds_client::commands(
+            "List the minds here, with their state, hands and length, the hands this session started, and the \
+templates and models `mind_make` may use.",
+            mind,
+        ));
+        all.push(
+            Spec::new(
+                "mind_end",
+                "End a mind and its children, and stop its hand. It takes no prompt again, and its history stays.",
+            )
+            .field(mind()),
+        );
+        all
+    }
+
+    fn policy_spec() -> Spec {
+        policy::spec()
+    }
+
+    // Each daemon starts a host of its own, in a folder of its own.
+    fn sessions(_: &Args) -> Sessions {
+        Sessions::Independent
+    }
+
+    fn open(dir: &Path, policy: &Args) -> Result<Mensor, String> {
+        undumpable()?;
+        let cwd =
+            std::env::current_dir().map_err(|e| format!("cannot tell where this runs: {e}"))?;
+        let policy = Policy::read(policy, &cwd);
+        let id = random(8)?;
+        let hands_base = policy.dir.clone().unwrap_or(cwd);
+        Ok(Mensor {
+            policy,
+            folder: dir.join(&id),
+            hands_base,
+            hands_dir: None,
+            running: None,
+        })
+    }
+
+    fn handle(&mut self, command: &str, args: &Args) -> Reply {
+        if let Some(why) = self.running.as_mut().and_then(Deployment::exited) {
+            return Reply::error(format!("{why}; `stop` ends the session"));
+        }
+        match command {
+            "mind_make" => self.make(args).unwrap_or_else(Reply::from),
+            "mind_end" => self.end(args),
+            "minds" => self.list(),
+            _ => {
+                let Some(deployment) = self.running.as_mut() else {
+                    return Reply::refused("no mind is made yet: `mind_make` makes one");
+                };
+                match named(args.text("mind").unwrap_or_default()) {
+                    Ok(mind) => deployment.client.handle(command, &mind, args),
+                    Err(why) => Reply::refused(why),
+                }
+            }
+        }
+    }
+
+    fn stop(&mut self) -> Reply {
+        match self.running.take() {
+            Some(mut deployment) => {
+                let hands = deployment.stop();
+                let store = deployment.folder.join("store.sqlite");
+                Reply::new(
+                    Reason::Done,
+                    format!(
+                        "stopped the host and {hands} hand(s); the store stays in {}",
+                        store.display()
+                    ),
+                )
+            }
+            None => Reply::new(Reason::Done, "stopped; no mind was made"),
+        }
+    }
+}
+
+impl Mensor {
+    /// `mind_make`: refused with nothing done unless the policy allows its template and model. A mind it makes and
+    /// cannot give a hand is ended, so it holds no place.
+    fn make(&mut self, args: &Args) -> Result<Reply, Problem> {
+        let (name, template, model) = allowed(&self.policy, args)?;
+        let planned = match &self.hands_dir {
+            Some(dir) => dir.clone(),
+            None => next_dir(&self.hands_base),
+        };
+        if let Some(why) = template
+            .harnesses
+            .iter()
+            .find_map(|h| socket_too_long(&planned, &name, &h.name))
+        {
+            return Err(Problem::refused(format!(
+                "{name} is too long a name for the template {}: {why}; name it shorter, or give the policy a shorter `dir`",
+                template.name
+            )));
+        }
+        let wait = args.int("timeout_ms").unwrap_or(MAKE_MS);
+        let until = Instant::now() + Duration::from_millis(wait);
+        let deployment = match &mut self.running {
+            Some(deployment) => deployment,
+            running @ None => {
+                let token = random(32).map_err(Problem::error)?;
+                let started = Deployment::start(&self.policy, &self.folder, &token, until)?;
+                running.insert(started)
+            }
+        };
+        let made = match deployment.client.api().mind(&name, until) {
+            Ok(status) => Some(status),
+            Err(Failure::Status(404, _)) => None,
+            Err(failure) => return Err(Problem::failed(&failure)),
+        };
+        match &made {
+            Some(status) if status.state == "ended" => {
+                return Err(Problem::refused(format!(
+                    "{name} has ended: name another mind"
+                )));
+            }
+            Some(_) => {
+                if let Some((_, hand, true)) =
+                    deployment.hands().into_iter().find(|(m, ..)| *m == name)
+                    && hand.template != template.name
+                {
+                    return Err(Problem::refused(format!(
+                        "{name} was made with the template {}: `mind_end` it, and make another",
+                        hand.template
+                    )));
+                }
+            }
+            None => {
+                let minds = deployment
+                    .client
+                    .api()
+                    .minds(until)
+                    .map_err(|f| Problem::failed(&f))?;
+                let roots = minds.iter().filter(|m| !m.name.contains('.')).count();
+                if roots as u64 >= self.policy.max_minds {
+                    return Err(Problem::refused(format!(
+                        "the deployment holds {roots} mind(s), as many as the policy allows: `mind_end` one first"
+                    )));
+                }
+            }
+        }
+        let hands_dir = hands_dir(&self.hands_base, &mut self.hands_dir)?;
+        let settings =
+            json!({"model": model.name, "system": args.text("prompt").unwrap_or_default()});
+        deployment
+            .client
+            .api()
+            .make(&name, &settings, until)
+            .map_err(|f| Problem::failed(&f))?;
+        let status = match deployment.hand(&self.policy.mensor, &name, template, &hands_dir, until)
+        {
+            Ok(status) => status,
+            // A hand still on its way is left to join; a mind this call made and could give no hand is ended.
+            Err(problem) if problem.0 == Reason::Bound || made.is_some() => return Err(problem),
+            Err(problem) => return Err(deployment.abandon(&name, problem)),
+        };
+        let dir = deployment
+            .hands()
+            .into_iter()
+            .find(|(m, ..)| *m == name)
+            .map(|(_, hand, _)| hand.dir.clone())
+            .unwrap_or_default();
+        let again = if made.is_some() { " again" } else { "" };
+        Ok(Reply::new(Reason::Done, "")
+            .view(format!(
+                "{name} is made{again}: it asks {}, and its hand {} has joined, working in {}",
+                model.name,
+                template.name,
+                dir.display()
+            ))
+            .facts(&json!({
+                "mind": deployment.client.fact(&status),
+                "model": model.name,
+                "hand": template.name,
+                "dir": dir,
+            })))
+    }
+
+    /// `mind_end`: the mind, which the host ends with its children, then its hand.
+    fn end(&mut self, args: &Args) -> Reply {
+        let name = match named(args.text("mind").unwrap_or_default()) {
+            Ok(name) => name,
+            Err(why) => return Reply::refused(why),
+        };
+        let Some(deployment) = self.running.as_mut() else {
+            return Reply::refused("no mind is made yet");
+        };
+        let status = match deployment.client.api().end(&name, Instant::now() + CALL) {
+            Ok(status) => status,
+            Err(failure) => return Client::failed(&failure),
+        };
+        let mut view = format!("{name} has ended, and its children with it");
+        if deployment.end_hand(&name) {
+            view.push_str("; its hand has stopped");
+        }
+        Reply::new(Reason::Done, "")
+            .view(view)
+            .facts(&json!({"mind": deployment.client.fact(&status)}))
+    }
+
+    /// `minds`: every mind here, each hand this deployment started, and the templates and models the policy allows.
+    fn list(&mut self) -> Reply {
+        let (allowed, facts) = offered(&self.policy);
+        let Some(deployment) = self.running.as_mut() else {
+            let mut reply = Reply::new(Reason::Done, "")
+                .view(format!("no mind is made yet\n{allowed}"))
+                .facts(&json!({"minds": [], "hands": []}));
+            reply.facts.extend(facts);
+            return reply;
+        };
+        let mut reply = deployment.client.list();
+        let _ = write!(reply.view, "\n{allowed}");
+        reply.facts.extend(facts);
+        let mut hands = Vec::new();
+        for (mind, hand, runs) in deployment.hands() {
+            if !runs {
+                let _ = write!(
+                    reply.view,
+                    "\n{mind}'s hand {} has stopped: `mind_make` starts it again",
+                    hand.template
+                );
+            }
+            hands.push(
+                json!({"mind": mind, "hand": hand.template, "dir": hand.dir, "running": runs}),
+            );
+        }
+        reply.facts.insert("hands".to_owned(), Value::Array(hands));
+        reply
+    }
+}
+
+/// The name, template and model `mind_make` asks for, if the policy can run and allows them.
+fn allowed<'a>(
+    policy: &'a Policy,
+    args: &Args,
+) -> Result<(String, &'a Template, &'a Model), Problem> {
+    policy
+        .check()
+        .map_err(|why| Problem::refused(format!("the policy cannot run: {why}")))?;
+    let name = root(args.text("name").unwrap_or_default()).map_err(Problem::refused)?;
+    let asked = args.text("template").unwrap_or_default();
+    let Some(template) = policy.hand(asked) else {
+        let names: Vec<&str> = policy.hands.iter().map(|h| h.name.as_str()).collect();
+        return Err(Problem::refused(format!(
+            "the policy has no template {asked:?}; it has {}",
+            listed(&names)
+        )));
+    };
+    let asked = args.text("model").unwrap_or_default();
+    let Some(model) = policy.model(asked) else {
+        let names: Vec<&str> = policy.models.iter().map(|m| m.name.as_str()).collect();
+        return Err(Problem::refused(format!(
+            "the policy allows no model {asked:?}; it allows {}",
+            listed(&names)
+        )));
+    };
+    Ok((name, template, model))
+}
+
+/// The templates and models the policy allows, for the caller: a line for the view, and facts.
+fn offered(policy: &Policy) -> (String, serde_json::Map<String, Value>) {
+    let templates: Vec<String> = policy
+        .hands
+        .iter()
+        .map(|h| {
+            let mut does: Vec<&str> = h.capabilities.iter().map(String::as_str).collect();
+            does.extend(h.harnesses.iter().map(|x| x.name.as_str()));
+            if does.is_empty() {
+                h.name.clone()
+            } else {
+                format!("{} ({})", h.name, does.join(", "))
+            }
+        })
+        .collect();
+    let models: Vec<&str> = policy.models.iter().map(|m| m.name.as_str()).collect();
+    let template_names: Vec<&str> = templates.iter().map(String::as_str).collect();
+    let line = format!(
+        "templates: {}; models: {}",
+        listed(&template_names),
+        listed(&models)
+    );
+    let mut facts = serde_json::Map::new();
+    let described: Vec<Value> = policy
+        .hands
+        .iter()
+        .map(|h| {
+            let harnesses: Vec<&str> = h.harnesses.iter().map(|x| x.name.as_str()).collect();
+            json!({"name": h.name, "capabilities": h.capabilities, "harnesses": harnesses})
+        })
+        .collect();
+    facts.insert("templates".to_owned(), Value::Array(described));
+    facts.insert("models".to_owned(), json!(models));
+    (line, facts)
+}
+
+/// The folder `hands_dir` would make in `base` now: its first number not taken.
+fn next_dir(base: &Path) -> PathBuf {
+    let base = base.canonicalize().unwrap_or_else(|_| base.to_owned());
+    (0..u32::MAX)
+        .map(|n| base.join(n.to_string()))
+        .find(|dir| !dir.exists())
+        .unwrap_or(base)
+}
+
+/// The folder the hands directories go in, made the first time: the first number not yet taken in `base`,
+/// so that two sessions never share one and its paths stay short, for the sockets of the hands' harnesses.
+fn hands_dir(base: &Path, made: &mut Option<PathBuf>) -> Result<PathBuf, Problem> {
+    if let Some(dir) = made {
+        return Ok(dir.clone());
+    }
+    let failed = |e: std::io::Error| {
+        Problem::error(format!("cannot make a folder in {}: {e}", base.display()))
+    };
+    std::fs::create_dir_all(base).map_err(failed)?;
+    let base = base.canonicalize().map_err(failed)?;
+    for n in 0..u32::MAX {
+        let dir = base.join(n.to_string());
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                *made = Some(dir.clone());
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(failed(e)),
+        }
+    }
+    Err(Problem::error(format!(
+        "{} has no folder name left",
+        base.display()
+    )))
+}
+
+/// `names` for the caller, or that there are none.
+fn listed(names: &[&str]) -> String {
+    if names.is_empty() {
+        "none".to_owned()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// Keeps this user's other processes, the commands of the hands that call this harness among them, from reading this
+/// daemon's memory, where the host's token is.
+#[cfg(target_os = "linux")]
+fn undumpable() -> Result<(), String> {
+    use rustix::process::{DumpableBehavior, set_dumpable_behavior};
+    set_dumpable_behavior(DumpableBehavior::NotDumpable)
+        .map_err(|e| format!("cannot close this process to its user's other processes: {e}"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn undumpable() -> Result<(), String> {
+    Ok(())
+}
+
+/// `bytes` random bytes as hex, from the system's random source.
+fn random(bytes: usize) -> Result<String, String> {
+    let mut read = vec![0u8; bytes];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut read))
+        .map_err(|e| format!("cannot read /dev/urandom: {e}"))?;
+    Ok(read.iter().fold(String::new(), |mut hex, b| {
+        let _ = write!(hex, "{b:02x}");
+        hex
+    }))
+}

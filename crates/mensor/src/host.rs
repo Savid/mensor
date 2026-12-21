@@ -266,6 +266,8 @@ pub async fn open(hosting: Hosting) -> Result<(Host, TcpListener), String> {
         .await
         .map_err(|error| format!("{} could not be listened on: {error}", hosting.listen))?;
     // The address bound, which names the port the system chose for `:0`.
+    // mensor-harness reads this line for it (`harnesses/mensor`'s
+    // `logged_port`): keep its words and `listen=` field.
     let listen = listener
         .local_addr()
         .map_err(|error| format!("{} has no address: {error}", hosting.listen))?;
