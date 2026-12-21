@@ -453,11 +453,11 @@ impl<'a> Notes<'a> {
             } => match self.told.insert(hand, capabilities) {
                 None => format!(
                     "(Hand {hand} joined. It can: {}.)",
-                    can(capabilities, Some(&self.table()))
+                    can(capabilities, &table(&self.hands))
                 ),
                 Some(before) if before != capabilities.as_slice() => format!(
                     "(Hand {hand} can now: {}.)",
-                    can(capabilities, Some(&self.table()))
+                    can(capabilities, &table(&self.hands))
                 ),
                 Some(_) => return None,
             },
@@ -467,16 +467,6 @@ impl<'a> Notes<'a> {
             _ => return None,
         };
         Some(Said::Text(Cow::Owned(note)))
-    }
-
-    /// The hand tools of the hands the mind has, as the model is shown them.
-    fn table(&self) -> Table {
-        Table::new(
-            self.hands.iter().map(|(name, does)| (*name, *does)),
-            false,
-            false,
-            &[],
-        )
     }
 }
 
@@ -561,10 +551,15 @@ fn summed_up(summary: &Item) -> Vec<Content> {
         return Vec::new();
     };
     let mut told = vec![Content::Text(format!("{SUMMARISED}\n\n{text}"))];
-    let kept: Vec<String> = hands
+    let kept: BTreeMap<&Name, &[CapabilityDecl]> = hands
         .iter()
         .filter(|(_, hand)| !hand.released)
-        .map(|(name, hand)| format!("{name} ({})", can(&hand.capabilities, None)))
+        .map(|(name, hand)| (name, hand.capabilities.as_slice()))
+        .collect();
+    let table = table(&kept);
+    let kept: Vec<String> = kept
+        .iter()
+        .map(|(name, does)| format!("{name} ({})", can(does, &table)))
         .collect();
     if !kept.is_empty() {
         told.push(Content::Text(format!("(Hands then: {}.)", kept.join("; "))));
@@ -592,17 +587,23 @@ fn summed_up(summary: &Item) -> Vec<Content> {
     told
 }
 
+/// The hand tools of `hands`, as the model is shown them.
+fn table(hands: &BTreeMap<&Name, &[CapabilityDecl]>) -> Table {
+    Table::new(
+        hands.iter().map(|(name, does)| (*name, *does)),
+        false,
+        false,
+        &[],
+    )
+}
+
 /// What a hand can do, as the model is told it: each operation by the name
-/// `table` shows it under, or by its own.
-fn can(capabilities: &[CapabilityDecl], table: Option<&Table>) -> String {
+/// `table`, the tools of the hands the mind has then, shows it under.
+fn can(capabilities: &[CapabilityDecl], table: &Table) -> String {
     let (operations, clones) = abilities(capabilities);
     let named: Vec<&str> = operations
         .iter()
-        .map(|&(capability, operation)| {
-            table
-                .and_then(|table| table.name_of(capability, operation))
-                .unwrap_or(operation)
-        })
+        .map(|&(capability, operation)| table.name_of(capability, operation).unwrap_or(operation))
         .collect();
     let mut can = named.join(", ");
     if clones {

@@ -6041,10 +6041,11 @@ fn a_hand_that_says_hello_again_able_to_clone_brings_the_fork_tools() {
         host.last_message()
     );
 
-    // A hand whose operation another hand's shares is told of by the names
-    // the model calls them, and so is the hand that can now do more.
+    // A hand whose operation another hand's shares, or a mind tool's, is told
+    // of by the names the model calls them, and so is the hand that can now do
+    // more.
     let mut court = hand("b1", "boot-1");
-    court.capabilities = vec![capability("court", "bash")];
+    court.capabilities = vec![capability("court", "bash"), capability("jobs", "spawn")];
     host.attach(&court);
     let mut more = cloning("a1", "boot-1");
     more.capabilities.push(capability("files", "read"));
@@ -6052,12 +6053,24 @@ fn a_hand_that_says_hello_again_able_to_clone_brings_the_fork_tools() {
     host.prompt("which bash");
     let told = &host.last_message().content;
     for note in [
-        "(Hand b1 joined. It can: court_bash.)",
+        "(Hand b1 joined. It can: court_bash, jobs_spawn.)",
         "(Hand a1 can now: commands_bash, read, and be cloned.)",
     ] {
         assert!(told.contains(&Content::Text(note.into())), "{told:?}");
     }
-    assert_eq!(shown(&host)[..3], ["commands_bash", "read", "court_bash"]);
+    assert_eq!(
+        shown(&host)[..4],
+        ["commands_bash", "read", "court_bash", "jobs_spawn"]
+    );
+
+    // A summary's hands are told of by the same names.
+    host.reply_costing(vec![text("Two.")], costing(160_000, 10));
+    host.prompt("go on");
+    host.reply(vec![text("Summed up.")]);
+    let told = &host.last_message().content;
+    let then =
+        "(Hands then: a1 (commands_bash, read, and be cloned); b1 (court_bash, jobs_spawn).)";
+    assert!(told.contains(&Content::Text(then.into())), "{told:?}");
 }
 
 #[test]
