@@ -6001,7 +6001,9 @@ fn an_ended_mind_takes_again_a_message_it_holds() {
 
 #[test]
 fn a_hand_that_says_hello_again_able_to_clone_brings_the_fork_tools() {
-    let mut host = Host::new();
+    let mut settings = Settings::default();
+    settings.tools.push(MindTool::Background);
+    let mut host = Host::with(settings);
     host.attach(&hello("boot-1"));
     host.prompt("hi");
     host.reply(vec![text("Hello.")]);
@@ -6030,7 +6032,9 @@ fn a_hand_that_says_hello_again_able_to_clone_brings_the_fork_tools() {
             "release_hand",
             "tell",
             "wait",
-            "end"
+            "end",
+            "background",
+            "cancel"
         ]
     );
     assert!(
@@ -6040,6 +6044,56 @@ fn a_hand_that_says_hello_again_able_to_clone_brings_the_fork_tools() {
         "{:?}",
         host.last_message()
     );
+
+    // A hand whose operation another hand's shares, or a mind tool's, is told
+    // of by the names the model calls them, and so is the hand that can now do
+    // more.
+    let mut court = hand("b1", "boot-1");
+    court.capabilities = vec![capability("court", "bash"), capability("jobs", "spawn")];
+    host.attach(&court);
+    let mut more = cloning("a1", "boot-1");
+    more.capabilities.push(capability("files", "read"));
+    host.attach(&more);
+    host.prompt("which bash");
+    let told = &host.last_message().content;
+    for note in [
+        "(Hand b1 joined. It can: court_bash, jobs_spawn.)",
+        "(Hand a1 can now: commands_bash, read, and be cloned.)",
+    ] {
+        assert!(told.contains(&Content::Text(note.into())), "{told:?}");
+    }
+    assert_eq!(
+        shown(&host)[..4],
+        ["commands_bash", "read", "court_bash", "jobs_spawn"]
+    );
+
+    // A summary's hands and calls in the background, and how such a call
+    // ended, are told of by the same names.
+    host.reply(vec![Block::ToolUse {
+        id: "tu_9".into(),
+        name: "background".into(),
+        input: json!({"tool": "commands_bash", "hand": "a1", "input": {"command": "sleep 9"}}),
+    }]);
+    let Some(FromMind::Call(Call { id, .. })) = host.sent().pop() else {
+        panic!("no call was sent")
+    };
+    host.reply_costing(vec![text("Two.")], costing(160_000, 10));
+    host.prompt("go on");
+    host.reply(vec![text("Summed up.")]);
+    let told = &host.last_message().content;
+    let input = json!({"command": "sleep 9"});
+    for note in [
+        "(Hands then: a1 (commands_bash, read, and be cloned); b1 (court_bash, jobs_spawn).)"
+            .to_owned(),
+        format!("(Calls in the background then: call {id}, commands_bash {input} on a1.)"),
+    ] {
+        assert!(told.contains(&Content::Text(note)), "{told:?}");
+    }
+    host.reply(vec![text("Waiting.")]);
+    host.result(id, json!("slept"));
+    let told = notes(&host);
+    let ended = format!("call {id}, commands_bash {input} on a1, which you ran in the background");
+    assert!(told.iter().any(|note| note.contains(&ended)), "{told:?}");
 }
 
 #[test]

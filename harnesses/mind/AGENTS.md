@@ -9,13 +9,13 @@ The harness asks, waits, reads and interrupts; it never creates, ends or configu
 and a default mind. `MIND_TOKEN` is read once when the daemon starts and goes to `curl` on its standard input, not in
 its arguments.
 
-A turn's end is read from the history as the mind itself tells it (`crates/mind`'s `next`): keep the two in step.
+How a mind is asked (keyed prompts, a turn's end, the event stream) is minds-client's (`harnesses/minds-client`),
+which mensor-harness shares. This crate holds the policy and which mind a command acts on: change the asking there,
+and keep these tests passing unchanged.
 
 | File | What |
 |---|---|
-| `src/lib.rs` | The commands, the policy, the harness the daemon serves, and how a turn's end is told |
-| `src/api.rs` | The minds API through `curl`: requests by a deadline, retried, answers read to a bound, and a history's events as they come |
-| `src/history.rs` | A mind's history items, read as they come, and each as a line |
+| `src/lib.rs` | The policy, the default mind, and the harness the daemon serves over minds-client |
 | `tests/fake/` | A fake host on a loopback port: minds in memory, their histories as events, every request recorded, failures on demand |
 | `tests/minds.rs` | The harness against it, and the built binary against harness-kit's conformance check |
 | `tests/serve.rs` | The harness against a real `mensor serve` with a fake model: `make test-mind` |

@@ -12,11 +12,11 @@ what they say to each other.
 
 ```bash
 make check    # fmt-check, lint, test, deny and boundary, over mensor and the harnesses: a change is done when this exits 0
-make check-mensor       # fmt-check, deny and boundary, with lint and test (test-tty and test-mind too) over mensor's crates only
-make check-harnesses    # fmt-check, deny and boundary, with lint and test over the harnesses only, test-tty and test-mind too
+make check-mensor       # fmt-check, deny and boundary, with lint and test (test-tty, test-mind and test-mensor-harness too) over mensor's crates only
+make check-harnesses    # fmt-check, deny and boundary, with lint and test over the harnesses only, test-tty, test-mind and test-mensor-harness too
 make fmt      # rustfmt
 make lint     # clippy on every target and feature (the pure crates for wasm too), pedantic, the docs, and shellcheck on every script: warnings refused
-make test     # every native test, the end-to-end ones, the real tty-harness and mind-harness against a real mensor included
+make test     # every native test, the end-to-end ones, the real tty-harness, and mind-harness and mensor-harness against a real mensor, included
 make deny     # cargo-deny: advisories, licences, duplicate versions, sources
 make tools    # installs the pinned cargo-deny and worker-build
 make build    # target/release/mensor, mensor-mind and mensor-hand
@@ -25,6 +25,7 @@ make test-cloudflare    # builds the worker and runs it on workerd under wrangle
 make test-postgres      # the Postgres store, and the end-to-end tests over it, in Docker (needs Docker)
 make test-tty           # the hand against the real tty-harness, built from harnesses/tty (in make check)
 make test-mind          # mind-harness against a real mensor serve, built from crates/mensor (in make check)
+make test-mensor-harness  # mensor-harness running a real mensor deployment with a tty-harness hand, built from this repo (in make check)
 make test-macos         # desktop-harness Swift checks on macOS without display access
 make test-desktop       # desktop-harness on isolated Wayland and X11 displays in Docker
 make build-harnesses    # the harnesses' binaries, at target/harness
@@ -67,8 +68,10 @@ After changing `harnesses/desktop`, also run `make test-desktop` in Docker.
 ## Harnesses
 
 - `harnesses/` holds harness-kit (`kit`, with the contract in `HARNESS.md`)
-  and the harnesses built on it: `tty`, `android`, `desktop`, `browser`, `amp` and `mind`.
-  Each is a program mensor runs through `--harness`, not a library it links.
+  and the harnesses built on it: `tty`, `android`, `desktop`, `browser`, `amp`, `mind`
+  and `mensor`. Each is a program mensor runs through `--harness`, not a library it
+  links. `minds-client` is the library `mind` and `mensor` share to ask a host's
+  minds.
 - Neither side depends on the other: `make boundary` checks both, over
   every dependency a crate reaches with every feature on, the relative
   paths a tracked file names, and symlinks. `make boundary-isolated`, in
@@ -80,9 +83,10 @@ After changing `harnesses/desktop`, also run `make test-desktop` in Docker.
   that adds a second version of a crate mensor uses fails `make deny`.
 - `test-tty`, in both `check-mensor` and `check-harnesses`, builds
   tty-harness to run the hand against: the one use of a harness by mensor,
-  at test time only. `test-mind`, in both too, builds mensor to run
-  mind-harness against a real host: the one use of mensor by a harness,
-  likewise.
+  at test time only. `test-mind` and `test-mensor-harness`, in both too,
+  build mensor to run mind-harness against a real host, and mensor-harness
+  running a deployment of its own: the uses of mensor by a harness. Only
+  mensor-harness runs it outside its tests, as a program.
 - The browser and Android page tests need `CHROMIUM_BIN`. The Android page
   tests also use `timeout`. The tty tests need zsh and `make lint` needs
   shellcheck. CI provides these for `make check`.
@@ -184,7 +188,9 @@ After changing `harnesses/desktop`, also run `make test-desktop` in Docker.
   anything else, so the commands it runs cannot read its environment or
   memory.
 - No credential goes into a history or a command's environment. A new
-  credential variable joins `CREDENTIALS` in `crates/mensor/src/lib.rs`.
+  credential variable joins `CREDENTIALS` in `crates/mensor/src/lib.rs`,
+  and in `harnesses/mensor/src/deployment.rs`, which keeps it from what
+  mensor-harness starts.
 - `CLOUDFLARE_INCLUDE_PROCESS_ENV=true` hands a local worker every variable
   of the shell that starts it: start it with `env -i`, and never write a
   credential to `.dev.vars`.

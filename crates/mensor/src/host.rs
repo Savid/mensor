@@ -22,6 +22,7 @@ use crate::{POSTGRES, TOKEN, stopped, token};
 #[derive(Args)]
 pub struct Hosting {
     /// The address to listen on. Anything but loopback needs `MENSOR_TOKEN`.
+    /// Port 0 takes a free one, which the log names.
     #[arg(long, default_value = "127.0.0.1:7878")]
     listen: SocketAddr,
     /// The `SQLite` file that keeps every history. `MENSOR_POSTGRES` names a
@@ -264,7 +265,13 @@ pub async fn open(hosting: Hosting) -> Result<(Host, TcpListener), String> {
     let listener = TcpListener::bind(hosting.listen)
         .await
         .map_err(|error| format!("{} could not be listened on: {error}", hosting.listen))?;
-    tracing::info!(listen = %hosting.listen, model = %hosting.model, "serving hands and the API");
+    // The address bound, which names the port the system chose for `:0`.
+    // mensor-harness reads this line for it (`harnesses/mensor`'s
+    // `logged_port`): keep its words and `listen=` field.
+    let listen = listener
+        .local_addr()
+        .map_err(|error| format!("{} has no address: {error}", hosting.listen))?;
+    tracing::info!(%listen, model = %hosting.model, "serving hands and the API");
     tokio::spawn(async {
         let mut every = tokio::time::interval(TRIM_EVERY);
         loop {

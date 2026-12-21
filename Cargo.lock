@@ -1137,6 +1137,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mensor-harness"
+version = "0.1.0"
+dependencies = [
+ "harness-kit",
+ "minds-client",
+ "rustix",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "mensor-mind"
 version = "0.1.7"
 dependencies = [
@@ -1238,9 +1249,18 @@ name = "mind-harness"
 version = "0.1.0"
 dependencies = [
  "harness-kit",
- "serde",
+ "minds-client",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "minds-client"
+version = "0.1.0"
+dependencies = [
+ "harness-kit",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

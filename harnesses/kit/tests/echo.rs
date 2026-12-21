@@ -247,3 +247,22 @@ fn stop_with_no_daemon_exits_0() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("no daemon is running"));
     assert!(!dir.exists(), "stop made a session directory");
 }
+
+#[test]
+fn a_daemon_that_cannot_open_is_reported_at_once() {
+    let dir = std::path::Path::new("/tmp").join(format!("harness-kit-fail-{}", std::process::id()));
+    let began = std::time::Instant::now();
+    let out = Command::new(echo())
+        .arg("--dir")
+        .arg(&dir)
+        .arg("look")
+        .env("ECHO_HARNESS_FAIL_OPEN", "1")
+        .output()
+        .unwrap();
+    let took = began.elapsed();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("the daemon did not start;"), "{said}");
+    assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
+}

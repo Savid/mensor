@@ -409,6 +409,15 @@ impl Table {
         Self { entries }
     }
 
+    /// The name the model is shown for `operation` of `capability`, if a
+    /// hand of the table declares it.
+    pub(crate) fn name_of(&self, capability: &str, operation: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|entry| operation_of(entry) == Some((capability, operation)))
+            .map(|(tool, ..)| tool.name.as_str())
+    }
+
     /// The tools, as the model is shown them.
     pub(crate) fn tools(&self) -> Vec<Tool> {
         self.entries.iter().map(|(tool, ..)| tool.clone()).collect()
@@ -587,9 +596,9 @@ pub(crate) fn split(input: &Value) -> (Option<Result<Name, String>>, Value) {
     (hand, Value::Object(rest))
 }
 
-/// The names of a hand's operations, as the model is told them when the
-/// hand joins.
-pub(crate) fn abilities(capabilities: &[CapabilityDecl]) -> (Vec<&str>, bool) {
+/// A hand's operations, each by its capability and its own name, and
+/// whether it can be cloned.
+pub(crate) fn abilities(capabilities: &[CapabilityDecl]) -> (Vec<(&str, &str)>, bool) {
     let operations = capabilities
         .iter()
         .filter(|capability| capability.name != CLONE)
@@ -597,7 +606,7 @@ pub(crate) fn abilities(capabilities: &[CapabilityDecl]) -> (Vec<&str>, bool) {
             capability
                 .operations
                 .iter()
-                .map(|operation| operation.name.as_str())
+                .map(|operation| (capability.name.as_str(), operation.name.as_str()))
         })
         .collect();
     let clones = capabilities

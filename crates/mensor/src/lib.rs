@@ -24,6 +24,7 @@ pub const POSTGRES: &str = "MENSOR_POSTGRES";
 /// The variables no command a hand runs is given: the host's token, and the
 /// model's credentials and the store's URL when the hand shares a process
 /// with its mind.
+/// mensor-harness keeps the same list from what it starts.
 pub const CREDENTIALS: [&str; 5] = [
     TOKEN,
     POSTGRES,

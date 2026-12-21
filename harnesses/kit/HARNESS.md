@@ -110,10 +110,13 @@ code. A session directory belongs to one caller, and stopping it ends whatever d
 ## Daemon
 
 One daemon per session directory. It owns the environment and all memory, blocks in `accept`, and serves one request
-line and one reply line per connection, in order. The request loop has no timers. A shared resource lease may
-have a one-shot expiry to release the resource when its holder goes idle. Only errors go to the log. A panic in a
-command becomes an `error` reply; the daemon serves on. The client starts it detached, in its own session and process group (see Lifecycle), and
-waits for its `ready` line.
+line and one reply line per connection, in order. The request loop has no timers. A shared resource lease may have a
+one-shot expiry to release the resource when its holder goes idle. A harness may also serve a read-only side socket
+its policy names, on threads of its own, so that its environment can be watched while a request runs. A side socket
+never changes the environment or the daemon's memory, takes no policy or command, and serves nothing a command could
+not read; it sends the daemon's secrets only to the environment the daemon started. It is mode 0600 and ends with the
+daemon. Only errors go to the log. A panic in a command becomes an `error` reply; the daemon serves on. The client
+starts it detached, in its own session and process group (see Lifecycle), and waits for its `ready` line.
 
 ## Request
 
@@ -172,7 +175,8 @@ The client exits 6 when it cannot print a reply, and 1 when it cannot reach a da
 - No async runtime or periodic idle wakeups. Block in `accept` and wait on file descriptors with a deadline.
   Within a request, a backend without change notifications may make bounded probes until the requested
   condition is met or its deadline expires. Measure time on the monotonic clock.
-- Fixed buffers, reused across requests. No cache grows without bound.
+- Fixed buffers, reused across requests. No cache grows without bound. A side socket's readers are capped in number,
+  each with one fixed buffer, its request read within one deadline and every later read and write within its own.
 - Hard cutover: one current CLI and request shape, no compatibility shims or aliases. Cut what has no user.
 - Small, flat modules. Comments say what code does or why a constraint exists.
 

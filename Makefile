@@ -13,10 +13,10 @@ NEED_HARNESSES = $(if $(strip $(HARNESSES)),,$(error no harnesses found: are car
 check: fmt-check lint test deny boundary ## Everything a change must pass: mensor and the harnesses
 
 .PHONY: check-mensor
-check-mensor: fmt-check lint-mensor test-mensor test-tty test-mind deny boundary ## What a change to mensor must pass
+check-mensor: fmt-check lint-mensor test-mensor test-tty test-mind test-mensor-harness deny boundary ## What a change to mensor must pass
 
 .PHONY: check-harnesses
-check-harnesses: fmt-check lint-harnesses test-harnesses test-tty test-mind deny boundary ## What a change to a harness must pass (browser and Android page tests need CHROMIUM_BIN, Android also needs timeout, tty needs zsh, lint needs shellcheck)
+check-harnesses: fmt-check lint-harnesses test-harnesses test-tty test-mind test-mensor-harness deny boundary ## What a change to a harness must pass (browser and Android page tests need CHROMIUM_BIN, Android also needs timeout, tty needs zsh, lint needs shellcheck)
 
 .PHONY: fmt
 fmt: ## Format every crate
@@ -47,7 +47,7 @@ lint-harnesses:
 	shellcheck $$(git ls-files 'harnesses/*.sh')
 
 .PHONY: test
-test: test-mensor test-harnesses test-tty test-mind ## Every test, the end-to-end ones, the real tty-harness and mind-harness against a real mensor included
+test: test-mensor test-harnesses test-tty test-mind test-mensor-harness ## Every test, the end-to-end ones, the real tty-harness, and mind-harness and mensor-harness against a real mensor, included
 
 .PHONY: test-mensor
 test-mensor:
@@ -123,6 +123,14 @@ test-mind: ## mind-harness against a real mensor serve, built from crates/mensor
 	[ -n "$$MENSOR_BIN" ] || cargo build --locked -p mensor
 	export MENSOR_BIN="$${MENSOR_BIN:-$$(cargo metadata --format-version 1 --no-deps --locked | jq -r .target_directory)/debug/mensor}"; \
 	cargo test --locked -p mind-harness --test serve -- --ignored
+
+.PHONY: test-mensor-harness
+test-mensor-harness: ## mensor-harness running a real mensor deployment with a tty-harness hand, built from crates/mensor and harnesses/tty unless MENSOR_BIN and TTY_HARNESS_BIN name them
+	[ -n "$$MENSOR_BIN" ] || cargo build --locked -p mensor
+	[ -n "$$TTY_HARNESS_BIN" ] || cargo build --locked -p tty-harness
+	target=$$(cargo metadata --format-version 1 --no-deps --locked | jq -r .target_directory); \
+	export MENSOR_BIN="$${MENSOR_BIN:-$$target/debug/mensor}" TTY_HARNESS_BIN="$${TTY_HARNESS_BIN:-$$target/debug/tty-harness}"; \
+	cargo test --locked -p mensor-harness --test serve -- --ignored
 
 .PHONY: test-macos
 test-macos: ## Compile and run display-free Swift tests on macOS

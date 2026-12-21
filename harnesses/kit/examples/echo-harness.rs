@@ -68,6 +68,10 @@ impl Harness for Echo {
     }
 
     fn open(_: &Path, policy: &Args) -> Result<Echo, String> {
+        // For the kit's tests only: a daemon that cannot open its environment.
+        if std::env::var_os("ECHO_HARNESS_FAIL_OPEN").is_some() {
+            return Err("told not to open".to_owned());
+        }
         Ok(Echo {
             said: Known::Unknown,
             count: 0,

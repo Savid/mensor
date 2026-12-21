@@ -210,7 +210,7 @@ model's `cancel` of a call in the background, cancels what runs.
 
 | `serve` and `run` | Default | |
 | --- | --- | --- |
-| `--listen` | `127.0.0.1:7878` | Anything else needs `MENSOR_TOKEN`. Plain HTTP: put TLS in front off loopback. |
+| `--listen` | `127.0.0.1:7878` | Anything else needs `MENSOR_TOKEN`. Plain HTTP: put TLS in front off loopback. Port `0` takes a free one, which the log names (`serving hands and the API listen=…`). |
 | `--store` | memory | A SQLite file. `MENSOR_POSTGRES` names a Postgres database instead: [docs/postgres.md](docs/postgres.md). |
 | `--model` | `claude-opus-5-5` | The model. A `messages:`, `chat:` or `responses:` prefix names its API; without one, Messages if a Claude key is set, else Chat. `--models a,responses:b` adds others a mind may be made with, on any API. |
 | `--effort` | the model's | For `--model` and the models behind its API: `low`, `medium`, `high`, `xhigh` or `max` for Claude. |
@@ -392,6 +392,7 @@ The harnesses are programs of their own, in `harnesses/`, built with
 | [browser-harness](harnesses/browser) | A headless Chromium it owns |
 | [amp-harness](harnesses/amp) | Amp threads, through the Threads API |
 | [mind-harness](harnesses/mind) | Other mensor minds, through a host's API: ask one, wait for it, read it |
+| [mensor-harness](harnesses/mensor) | A mensor deployment of its own: make minds with the hands and models its policy allows, ask them, end them |
 
 ## Docs
 

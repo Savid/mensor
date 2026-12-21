@@ -1,0 +1,31 @@
+[package]
+name = "mensor-harness"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "A harness that runs a mensor deployment of its own: make minds with hands and models a policy allows, ask them, wait for their answers and end them"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "mensor-harness"
+path = "src/main.rs"
+
+[dependencies]
+harness-kit.workspace = true
+minds-client.workspace = true
+# SIGTERM for the processes it started, and prctl to keep its memory, which holds the host's token, from its user's
+# other processes: both in rustix's `process`, as the kit's process groups are. `fs` for the umask that makes the watch
+# socket 0600 from the start.
+rustix = { workspace = true, features = ["std", "process", "fs"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
