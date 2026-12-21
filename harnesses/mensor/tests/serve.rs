@@ -291,8 +291,7 @@ fn a_deployment_makes_asks_forks_and_ends_minds_within_its_policy() {
         std::io::ErrorKind::PermissionDenied
     );
 
-    // A mind's end ends the children it forked and spawned, which share its `max_forks`, and its place is free. The
-    // host ends the children on tasks of their own, so they may be listed for a moment after.
+    // A mind's end ends the children it forked and spawned, which share its `max_forks`, and its place is free.
     let (code, forked) = session.ask("clerk", "fork please");
     assert_eq!(code, 0, "{forked}");
     let children = || {
@@ -305,7 +304,7 @@ fn a_deployment_makes_asks_forks_and_ends_minds_within_its_policy() {
     eventually("clerk never spawned", || children() == 4);
     let (code, ended) = session.run(&["mind_end", "--mind", "clerk"]);
     assert_eq!(code, 0, "{ended}");
-    eventually("clerk's children outlived it", || children() == 0);
+    assert_eq!(children(), 0);
 
     // An ended mind's hand stops.
     let hand = || processes(&dir.to_string_lossy());
@@ -547,4 +546,33 @@ fn a_mind_makes_a_mind_through_a_hand_that_runs_the_harness() {
     eventually("the deployment outlived the hand that ran it", || {
         processes(&marker.to_string_lossy()).is_empty()
     });
+}
+
+#[test]
+#[ignore = "needs mensor in MENSOR_BIN: make test-mensor-harness"]
+fn a_host_that_failed_after_it_listened_is_started_afresh() {
+    let (port, _) = model();
+    let dir = tempfile::tempdir().unwrap();
+    // A mensor whose first serve says it listens where nothing does, and then hangs: the real one from then on.
+    let mensor = dir.path().join("mensor");
+    std::fs::write(
+        &mensor,
+        format!(
+            "#!/bin/sh\nif [ ! -e \"$0.ran\" ] && [ \"$1\" = serve ]; then touch \"$0.ran\"\n\
+             echo 'INFO mensor::host: serving hands and the API listen=127.0.0.1:1 model=x' >&2; exec sleep 60; fi\n\
+             exec {} \"$@\"\n",
+            bin("MENSOR_BIN").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mensor, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let session = Session::new(json!({
+        "mensor": mensor,
+        "models": [{"name": "fake", "api": "chat", "url": format!("http://127.0.0.1:{port}/v1")}],
+        "hands": [{"name": "plain"}],
+    }));
+    let (code, failed) = session.make("judge", "plain");
+    assert_ne!(code, 0, "{failed}");
+    let (code, made) = session.make("judge", "plain");
+    assert_eq!(code, 0, "{made}");
 }

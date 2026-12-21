@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use harness_kit::{Args, Field, Harness, Reason, Reply, Sessions, Spec};
-use minds_client::api::Failure;
+use minds_client::api::{Failure, Status};
 use minds_client::{CALL, Client, named};
 use serde_json::{Value, json};
 
@@ -22,6 +22,9 @@ use policy::{Hand as Template, Model, Policy, root};
 
 /// How long `mind_make` waits for the host to start and the hand to join, unless told.
 const MAKE_MS: u64 = 60_000;
+/// How long `mind_end` waits for a mind's descendants to end, and how often it looks.
+const ENDING: Duration = Duration::from_secs(10);
+const LOOK: Duration = Duration::from_millis(100);
 
 /// The harness: the owner's policy, and the deployment once a mind is made.
 pub struct Mensor {
@@ -110,9 +113,20 @@ templates and models `mind_make` may use.",
         policy::spec()
     }
 
-    // Each daemon starts a host of its own, in a folder of its own.
-    fn sessions(_: &Args) -> Sessions {
-        Sessions::Independent
+    // Each daemon starts a host of its own, in a folder of its own; but the hands of two sessions act on the same thing
+    // when a template's harness does.
+    fn sessions(policy: &Args) -> Sessions {
+        let policy = Policy::read(policy, Path::new("."));
+        if policy
+            .hands
+            .iter()
+            .flat_map(|h| &h.harnesses)
+            .any(deployment::shared)
+        {
+            Sessions::Shared
+        } else {
+            Sessions::Independent
+        }
     }
 
     fn open(dir: &Path, policy: &Args) -> Result<Mensor, String> {
@@ -210,7 +224,7 @@ impl Mensor {
                 )));
             }
             Some(_) => {
-                if let Some((_, hand, true)) =
+                if let Some((_, hand, _)) =
                     deployment.hands().into_iter().find(|(m, ..)| *m == name)
                     && hand.template != template.name
                 {
@@ -246,7 +260,11 @@ impl Mensor {
         {
             Ok(status) => status,
             // A hand still on its way is left to join; a mind this call made and could give no hand is ended.
-            Err(problem) if problem.0 == Reason::Bound || made.is_some() => return Err(problem),
+            Err(problem)
+                if made.is_some() || (problem.0 == Reason::Bound && deployment.runs(&name)) =>
+            {
+                return Err(problem);
+            }
             Err(problem) => return Err(deployment.abandon(&name, problem)),
         };
         let dir = deployment
@@ -271,7 +289,8 @@ impl Mensor {
             })))
     }
 
-    /// `mind_end`: the mind, which the host ends with its children, then its hand.
+    /// `mind_end`: the mind, which the host ends with its descendants, then its hand; and a wait, to `ENDING`, until
+    /// those it had have ended.
     fn end(&mut self, args: &Args) -> Reply {
         let name = match named(args.text("mind").unwrap_or_default()) {
             Ok(name) => name,
@@ -280,17 +299,48 @@ impl Mensor {
         let Some(deployment) = self.running.as_mut() else {
             return Reply::refused("no mind is made yet");
         };
-        let status = match deployment.client.api().end(&name, Instant::now() + CALL) {
+        let api = deployment.client.api();
+        let before = match api.minds(Instant::now() + CALL) {
+            Ok(minds) => descendants(&minds, &name),
+            Err(failure) => return Client::failed(&failure),
+        };
+        let status = match api.end(&name, Instant::now() + CALL) {
             Ok(status) => status,
             Err(failure) => return Client::failed(&failure),
         };
-        let mut view = format!("{name} has ended, and its children with it");
-        if deployment.end_hand(&name) {
+        let stopped = deployment.end_hand(&name);
+        let api = deployment.client.api();
+        // The host ends them on tasks of their own, after it answers.
+        let until = Instant::now() + ENDING;
+        let ending = loop {
+            let ending: Vec<String> = match api.minds(until) {
+                Ok(minds) => (minds.into_iter())
+                    .map(|m| m.name)
+                    .filter(|m| before.contains(m))
+                    .collect(),
+                Err(failure) => return Client::failed(&failure),
+            };
+            if ending.is_empty() || Instant::now() >= until {
+                break ending;
+            }
+            std::thread::sleep(LOOK);
+        };
+        let mut view = match before.len() - ending.len() {
+            0 => format!("{name} has ended"),
+            n => format!("{name} has ended, and {n} descendant(s) with it"),
+        };
+        if stopped {
             view.push_str("; its hand has stopped");
         }
-        Reply::new(Reason::Done, "")
-            .view(view)
-            .facts(&json!({"mind": deployment.client.fact(&status)}))
+        let facts = json!({"mind": deployment.client.fact(&status), "ending": ending});
+        if ending.is_empty() {
+            return Reply::new(Reason::Done, "").view(view).facts(&facts);
+        }
+        let detail = format!(
+            "{name}'s descendants {} are still ending",
+            ending.join(", ")
+        );
+        Reply::new(Reason::Bound, detail).view(view).facts(&facts)
     }
 
     /// `minds`: every mind here, each hand this deployment started, and the templates and models the policy allows.
@@ -321,6 +371,27 @@ impl Mensor {
         }
         reply.facts.insert("hands".to_owned(), Value::Array(hands));
         reply
+    }
+}
+
+/// The minds among `minds` that `mind` forked or spawned, and theirs.
+fn descendants(minds: &[Status], mind: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    loop {
+        let more: Vec<String> = minds
+            .iter()
+            .filter(|m| !found.contains(&m.name))
+            .filter(|m| {
+                m.parent
+                    .as_deref()
+                    .is_some_and(|p| p == mind || found.iter().any(|f| f == p))
+            })
+            .map(|m| m.name.clone())
+            .collect();
+        if more.is_empty() {
+            return found;
+        }
+        found.extend(more);
     }
 }
 

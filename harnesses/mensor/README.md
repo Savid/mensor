@@ -36,15 +36,16 @@ mensor hand --mind chief --hand bench --capabilities '' \
 
 | Command | Input | Stops with |
 |---|---|---|
-| `mind_make` | `name`, `prompt` (its system prompt), `template` (one the policy's `hands` names), `model` (one the policy allows), `timeout_ms` (60000, at least 1000 and at most 600000) | done once its hand has joined; bound at `timeout_ms`, the hand left to join; refused, with nothing done, for a template or model the policy does not name, a name that is taken or ended, a name too long for the sockets of its template's harnesses, or a deployment that holds `max_minds`; error when its hand could not start, the mind it made then ended, so it holds no place |
+| `mind_make` | `name`, `prompt` (its system prompt), `template` (one the policy's `hands` names), `model` (one the policy allows), `timeout_ms` (60000, at least 1000 and at most 600000) | done once its hand has joined; bound at `timeout_ms`, the hand left to join, or the mind it made ended if no time was left to start one; refused, with nothing done, for a template or model the policy does not name, a name that is taken or ended, a name too long for the sockets of its template's harnesses, or a deployment that holds `max_minds`; error when its hand could not start, the mind it made then ended, so it holds no place |
 | `mind_ask`, `mind_wait`, `mind_read`, `mind_interrupt` | as [mind-harness](../mind)'s, with `mind` always named: a mind made here, or one of its children | as mind-harness's |
 | `minds` | | done: every mind here, with state, hands and length; each hand this session started, with its directory and whether it runs; and the templates and models `mind_make` may use |
-| `mind_end` | `mind` | done: the mind and its children have ended, and its hand has stopped. Their histories stay. A mind that has ended already is done again. |
+| `mind_end` | `mind` | done once the mind and every mind it forked or spawned, theirs too, have ended, and its hand has stopped. Their histories stay. A mind that has ended already is done again. bound, naming them, when some are still ending after 10 s. |
 | `stop` | | done: every hand and the host have ended. The store stays in the session directory. |
 
 A mind's `prompt` is its system prompt: who it is and how it works. `mind_ask` gives it work. `mind_make` again with
-the same name, prompt and model is done again, and starts its hand anew if it has stopped. The ask commands are
-[minds-client](../minds-client)'s, which mind-harness shares: their replies are the same.
+the same name, prompt, template and model is done again, and starts its hand anew if it has stopped; with another
+template it is refused. The ask commands are [minds-client](../minds-client)'s, which mind-harness shares: their
+replies are the same.
 
 Exit codes: 0 done, 2 bound, 3 ended, 1 error (the host or a hand did not start, with the end of its log), 64 refused.
 
@@ -68,7 +69,10 @@ A policy that names one model or hand twice, or one API at two places, makes no 
   host's store (`store.sqlite`) and the logs of the host (`serve.log`) and each hand (`<mind>.log`). When it first
   makes a mind it makes a folder for the hands' directories in `dir`, named by the first number not yet taken there: `0`,
   `1`, and so on, short for the sockets. So two sessions, or a session started again in one directory, never share
-  a store or a hand's directory: `schema` says `"sessions": "independent"`. A stopped deployment is not opened again.
+  a store or a hand's directory. A stopped deployment is not opened again. `schema` says `"sessions": "independent"`,
+  unless a template's harness acts on something that exists once: one with `share`, or whose own `schema`, under its
+  policy, does not say `independent`, as android-harness's does not. Then two sessions' hands act on the same
+  thing, and it says `shared`.
 - **The port** is one the system chooses for `mensor serve` (`--listen 127.0.0.1:0`), read from its log. No other
   process can take it first and be sent the token.
 - **No model key.** A model is at a server that needs none, such as a local one. mensor asks an API only when its

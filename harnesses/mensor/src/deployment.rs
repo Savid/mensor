@@ -14,7 +14,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use harness_kit::{Reason, Reply};
@@ -23,7 +23,7 @@ use minds_client::api::{Api, Failure, Status};
 use minds_client::history::{Item, line_of};
 use rustix::process::{Pid, Signal, kill_process};
 
-use crate::policy::{Hand as Template, Policy, variable};
+use crate::policy::{Hand as Template, HarnessUse, Policy, variable};
 
 /// The variables no process here takes from this one's environment: a host's token, a store's URL, a model's keys and
 /// where a model is. Each is set here, or not at all. mensor's own list is `CREDENTIALS` in `crates/mensor/src/lib.rs`:
@@ -52,6 +52,8 @@ const HOST_GRACE: Duration = Duration::from_secs(1);
 /// The most bytes of a log's end shown when a process fails, and of a host's log read for its address.
 const LOG_TAIL: u64 = 2048;
 const LOG_HEAD: u64 = 64 * 1024;
+/// How long a template's harness has to print its schema.
+const SCHEMA: Duration = Duration::from_secs(10);
 /// The longest path a hand takes for a harness's socket (`crates/hand-host`'s harness capability).
 const SOCKET_MAX: usize = 100;
 
@@ -147,6 +149,16 @@ impl Deployment {
                 .env(key, KEYLESS)
                 .env(variable(&model.api), &model.url);
         }
+        // The address is read from the first line that gives one: a host that failed before left its own.
+        match std::fs::remove_file(&log) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(Problem::error(format!(
+                    "cannot remove {}: {e}",
+                    log.display()
+                )));
+            }
+            _ => {}
+        }
         let mut host = spawn(&mut serve, &log, &policy.mensor)?;
         let port = match listening(&mut host, &log, until) {
             Ok(port) => port,
@@ -195,12 +207,14 @@ impl Deployment {
         hands_dir: &Path,
         until: Instant,
     ) -> Result<Status, Problem> {
-        let running = self
-            .hands
-            .get_mut(mind)
-            .is_some_and(|hand| matches!(hand.child.try_wait(), Ok(None)));
-        if !running {
-            let hand = self.start_hand(mensor, mind, template, hands_dir)?;
+        if !self.runs(mind) {
+            if Instant::now() >= until {
+                return Err(Problem(
+                    Reason::Bound,
+                    format!("no time was left to start {mind}'s hand"),
+                ));
+            }
+            let hand = self.start_hand(mensor, mind, template, hands_dir, until)?;
             self.hands.insert(mind.to_owned(), hand);
         }
         let api = self.client.api();
@@ -259,11 +273,12 @@ impl Deployment {
         mind: &str,
         template: &Template,
         hands_dir: &Path,
+        until: Instant,
     ) -> Result<Hand, Problem> {
         let dir = hands_dir.join(mind);
         std::fs::create_dir_all(&dir)
             .map_err(|e| Problem::error(format!("cannot make {}: {e}", dir.display())))?;
-        let token = self.mind_token(mensor, mind)?;
+        let token = self.mind_token(mensor, mind, until)?;
         let mut hand = orphan_proof(mensor);
         hand.arg("hand")
             .args(["--url", &format!("ws://127.0.0.1:{}/v1/attach", self.port)])
@@ -298,17 +313,18 @@ impl Deployment {
         })
     }
 
-    /// A token for `mind` and its children alone, made by `mensor token` from the host's.
-    fn mind_token(&self, mensor: &str, mind: &str) -> Result<String, Problem> {
+    /// A token for `mind` and its children alone, made by `mensor token` from the host's, by `until`.
+    fn mind_token(&self, mensor: &str, mind: &str, until: Instant) -> Result<String, Problem> {
         let mut command = Command::new(mensor);
         command.args(["token", "--mind", mind]);
-        let out = cleared(&mut command)
-            .env("MENSOR_TOKEN", &self.token)
-            .stdin(Stdio::null())
-            .stderr(Stdio::piped())
-            .stdout(Stdio::piped())
-            .output()
-            .map_err(|e| Problem::error(format!("{mensor} could not start: {e}")))?;
+        cleared(&mut command).env("MENSOR_TOKEN", &self.token);
+        let out = bounded(&mut command, until).map_err(|why| match why {
+            Some(why) => Problem::error(format!("{mensor} token: {why}")),
+            None => Problem(
+                Reason::Bound,
+                format!("{mensor} token did not end in the time given"),
+            ),
+        })?;
         let token = String::from_utf8(out.stdout).unwrap_or_default();
         let token = token.trim();
         if !out.status.success() || token.is_empty() {
@@ -350,6 +366,13 @@ impl Deployment {
             }
             None => false,
         }
+    }
+
+    /// Whether `mind`'s hand runs.
+    pub(crate) fn runs(&mut self, mind: &str) -> bool {
+        self.hands
+            .get_mut(mind)
+            .is_some_and(|hand| matches!(hand.child.try_wait(), Ok(None)))
     }
 
     /// The minds given hands here, each with its hand, and whether that still runs.
@@ -438,8 +461,11 @@ fn logged_port(log: &Path) -> Option<u16> {
 
 /// Asks each of `children` to end, and kills those that have not within `grace`.
 fn end(children: &mut [&mut Child], grace: Duration) {
-    for child in children.iter() {
-        let _ = kill_process(Pid::from_child(child), Signal::TERM);
+    // A child already reaped is not signalled: its pid may be another process's now.
+    for child in children.iter_mut() {
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = kill_process(Pid::from_child(child), Signal::TERM);
+        }
     }
     let until = Instant::now() + grace;
     while children
@@ -455,6 +481,44 @@ fn end(children: &mut [&mut Child], grace: Duration) {
         }
         let _ = child.wait();
     }
+}
+
+/// Whether `harness`'s sessions act on something that exists once: it may be cloned though they do, or its own
+/// `schema`, under its policy, does not say they are `independent`, or cannot be read in `SCHEMA`.
+pub(crate) fn shared(harness: &HarnessUse) -> bool {
+    if harness.share {
+        return true;
+    }
+    let mut schema = Command::new(&harness.path);
+    if let Some(policy) = &harness.policy {
+        schema.args(["--policy", policy]);
+    }
+    schema.arg("schema");
+    let Ok(out) = bounded(cleared(&mut schema), Instant::now() + SCHEMA) else {
+        return true;
+    };
+    let said: Option<serde_json::Value> = serde_json::from_slice(&out.stdout).ok();
+    !(out.status.success() && said.is_some_and(|s| s["sessions"] == "independent"))
+}
+
+/// What `command` printed and how it ended, its output piped, once it ends by `until`: `Err(None)` if it had not, and
+/// is killed, or why it could not run.
+pub(crate) fn bounded(command: &mut Command, until: Instant) -> Result<Output, Option<String>> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| Some(format!("could not start: {e}")))?;
+    while matches!(child.try_wait(), Ok(None)) {
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(None);
+        }
+        std::thread::sleep(PROBE);
+    }
+    child.wait_with_output().map_err(|e| Some(e.to_string()))
 }
 
 /// `command` without any credential, or any model's address, of this process's environment.

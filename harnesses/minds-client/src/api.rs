@@ -88,6 +88,9 @@ pub struct Status {
     pub waiting: Vec<String>,
     /// How many items its history holds.
     pub length: u64,
+    /// The mind that forked or spawned it, if one did.
+    #[serde(default)]
+    pub parent: Option<String>,
 }
 
 #[derive(Deserialize)]
