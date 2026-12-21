@@ -301,7 +301,7 @@ pub fn a_history_is_read_a_page_at_a_time_and_from_its_last_summary(store: &dyn 
 }
 
 /// A fork reads its parent's first items, and none its parent stores
-/// after, through any number of forks.
+/// after, through any number of forks. A spawn's child shares none.
 #[expect(
     clippy::missing_panics_doc,
     reason = "a test: panicking is how it fails"
@@ -325,6 +325,12 @@ pub fn a_fork_shares_its_parents_first_items_and_no_more(store: &dyn Store) {
     assert_eq!(texts(&read(store, "c9", 3)), ["c3"]);
     assert_eq!(texts(&read(store, "d4", 0)), ["0"]);
     assert_eq!(texts(&read(store, "e5", 0)), ["0", "1", "b2", "b3"]);
+
+    fork(store, "f6", "b7", 0);
+    assert_eq!(store.last(&name("f6"), "prompt", u64::MAX).unwrap(), None);
+    assert_eq!(store.tail(&name("f6")).unwrap(), (0, Vec::new()));
+    store.append(&name("f6"), &[prompt("f0")]).unwrap();
+    assert_eq!(texts(&read(store, "f6", 0)), ["f0"]);
 }
 
 /// What a mind knows of its hands and kin is read through its parent, from
@@ -341,6 +347,8 @@ pub fn what_a_mind_knows_is_read_through_its_parent_from_its_last_summary(store:
     let parted = Item::Parted {
         parent: name("a1"),
         left: Some(31),
+        last_call: None,
+        child: None,
     };
     store.create(&record("a1", Origin::Root), &[]).unwrap();
     store

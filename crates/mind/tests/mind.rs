@@ -3471,7 +3471,15 @@ fn the_minds_own_tools_are_offered_with_a_hand_that_can_clone() {
     host.prompt("hi");
     assert_eq!(
         shown(&host),
-        ["bash", "fork", "clone_hand", "release_hand", "tell", "wait"]
+        [
+            "bash",
+            "fork",
+            "spawn",
+            "clone_hand",
+            "release_hand",
+            "tell",
+            "wait"
+        ]
     );
     assert_eq!(
         host.last_message().content[0],
@@ -3778,7 +3786,7 @@ fn the_minds_own_tools_run_one_at_a_time_and_a_fork_runs_alone() {
         own("tu_4", "fork", json!({"hand": "a1", "prompts": ["x"]})),
     ]);
     assert!(
-        matches!(outcome(&host.stored, "tu_3"), Outcome::NotRun(why) if why.contains("forks runs none"))
+        matches!(outcome(&host.stored, "tu_3"), Outcome::NotRun(why) if why.contains("forks or spawns runs none"))
     );
     let (id, _) = clone_call(&mut host, "a1");
     host.result_from("a1", id, Reply::Output(json!({})));
@@ -3818,6 +3826,53 @@ fn forking() -> (Host, CallId) {
         .collect();
     assert_eq!((id, names), (1, vec!["m.jg6tyqm7", "m.ivlvjli6"]));
     (host, id)
+}
+
+#[test]
+fn a_use_that_names_its_hand_does_not_run_as_another_tool_the_hands_changed_it_to() {
+    let mut settings = Settings::default();
+    settings.tools.push(MindTool::Background);
+    let mut host = Host::with(settings);
+    let mut a1 = cloning("a1", "boot-a");
+    a1.capabilities.push(capability("process", "spawn"));
+    a1.capabilities.push(capability("documents", "read"));
+    host.attach(&a1);
+    host.prompt("spawn a reviewer, and read in the background");
+    let tools = shown(&host);
+    assert!(tools.contains(&"spawn".into()) && tools.contains(&"process_spawn".into()));
+    // a1 comes back, the same process, unable to clone and reading for
+    // another capability, while the model answers: spawn now names only
+    // process's, and read other's.
+    host.mind.detach(&name("a1"));
+    host.attach(&Hello {
+        capabilities: vec![
+            capability("commands", "bash"),
+            capability("process", "spawn"),
+            capability("other", "read"),
+        ],
+        ..hand("a1", "boot-a")
+    });
+    host.sent();
+    host.reply(vec![
+        own(
+            "tu_1",
+            "spawn",
+            json!({"hand": "a1", "prompts": ["review"]}),
+        ),
+        own(
+            "tu_2",
+            "background",
+            json!({"tool": "read", "hand": "a1", "input": {}}),
+        ),
+    ]);
+    for tool_use in ["tu_1", "tu_2"] {
+        assert!(
+            matches!(outcome(&host.stored, tool_use), Outcome::NotRun(why) if why.contains("meant another tool")),
+            "{tool_use}: {:?}",
+            outcome(&host.stored, tool_use)
+        );
+    }
+    assert!(host.sent().is_empty());
 }
 
 #[test]
@@ -3904,7 +3959,9 @@ fn a_fork_makes_its_children_before_it_is_stored() {
             },
             Item::Parted {
                 parent: name("m"),
-                left: Some(20)
+                left: Some(20),
+                last_call: None,
+                child: None,
             },
             Item::Prompt {
                 key: None,
@@ -3970,6 +4027,81 @@ fn a_child_works_once_its_clone_says_hello() {
 }
 
 #[test]
+fn a_spawned_child_is_asked_with_its_prompt_alone_yet_keeps_its_kin_and_share() {
+    let mut host = Host::new();
+    host.attach(&cloning("a1", "boot-a"));
+    host.attach(&hand("b2", "boot-b"));
+    host.prompt("you are the chief justice: spawn the justices, then write the ruling");
+    let outputs = host.mind.switch(terra()).unwrap();
+    host.perform(outputs);
+    let prompt = "you are a justice: rule on count one";
+    host.reply(vec![own(
+        "tu_1",
+        "spawn",
+        json!({"hand": "a1", "prompts": [prompt]}),
+    )]);
+    let (id, _) = clone_call(&mut host, "a1");
+    host.result_from("a1", id, Reply::Output(json!({})));
+    let fork = host.forks[0].clone();
+    assert_eq!((&fork.parent, fork.inherited), (&name("m"), 0));
+
+    // It waits for its clone, as a fork's child does, and
+    // that clone is a new process that may have read what its original
+    // read.
+    let mut child = Host::around(
+        Mind::load(
+            fork.name.clone(),
+            0,
+            fork.items.clone(),
+            Settings::default(),
+        ),
+        fork.items.clone(),
+    );
+    assert_eq!(child.mind.waiting(), [name("a1")]);
+    child.attach(&Hello {
+        mind: fork.name.clone(),
+        last_id: id,
+        ..cloning("a1", "boot-clone")
+    });
+    let told = notes(&child);
+    assert_eq!(told.len(), 3, "{told:?}");
+    assert_eq!(
+        told[0],
+        format!(
+            "(m spawned {0} with none of its conversation. m reads what {0} says last.)",
+            fork.name
+        )
+    );
+    assert!(told[1].starts_with("(Hand a1 joined."));
+    assert_eq!(told[2], format!("(From m:)\n\n{prompt}"));
+    assert_eq!(child.asked.last().unwrap().messages.len(), 1);
+    assert_eq!(
+        asks(&child),
+        (Some("responses:gpt-6.1-terra"), Some("high"))
+    );
+
+    // It tells its parent, and forks from its share, numbering its calls
+    // above the one that cloned its hand.
+    child.reply(vec![own(
+        "tu_2",
+        "tell",
+        json!({"mind": "m", "text": "count one stands"}),
+    )]);
+    let (to, key, _) = child.told.pop().unwrap();
+    assert_eq!(to, name("m"));
+    let outputs = child.mind.told(&key, Ok(()));
+    child.perform(outputs);
+    child.reply(vec![own("tu_3", "fork", json!({"prompts": ["check"]}))]);
+    let (grandchild, _) = clone_call(&mut child, "a1");
+    assert_eq!(grandchild, id + 1);
+    child.result_from("a1", grandchild, Reply::Output(json!({})));
+    assert!(matches!(
+        child.stored.last(),
+        Some(Item::Forked { left: Some(15), .. })
+    ));
+}
+
+#[test]
 fn a_fork_whose_result_comes_again_after_a_stop_is_made_once() {
     let (host, id) = forking();
     // The host stopped after making the children, before storing the fork:
@@ -4016,9 +4148,10 @@ fn a_mind_forks_no_more_than_its_budget_allows() {
     });
     host.attach(&cloning("a1", "boot-a"));
     host.prompt("fork");
-    host.reply(vec![own("tu_1", "fork", json!({"prompts": ["x", "y"]}))]);
+    // A spawn draws on the same budget.
+    host.reply(vec![own("tu_1", "spawn", json!({"prompts": ["x", "y"]}))]);
     assert!(
-        matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(why) if why.contains("may fork 1 more"))
+        matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(why) if why.contains("may make 1 more"))
     );
     host.reply(vec![own("tu_2", "fork", json!({"prompts": ["x"]}))]);
     let (id, _) = clone_call(&mut host, "a1");
@@ -4027,7 +4160,9 @@ fn a_mind_forks_no_more_than_its_budget_allows() {
         host.forks[0].items[1],
         Item::Parted {
             parent: name("m"),
-            left: Some(0)
+            left: Some(0),
+            last_call: None,
+            child: None,
         }
     );
     assert!(matches!(
@@ -4236,7 +4371,7 @@ fn a_mind_loaded_after_a_fork_knows_its_budget() {
     later.prompt("fork twice more");
     later.reply(vec![own("tu_2", "fork", json!({"prompts": ["x", "y"]}))]);
     assert!(
-        matches!(outcome(&later.stored, "tu_2"), Outcome::NotRun(why) if why.contains("may fork 1 more"))
+        matches!(outcome(&later.stored, "tu_2"), Outcome::NotRun(why) if why.contains("may make 1 more"))
     );
 }
 
@@ -4277,7 +4412,15 @@ fn a_parent_tells_a_child_and_waits_for_what_its_children_say() {
     let (mut host, children) = forked();
     assert_eq!(
         shown(&host),
-        ["bash", "fork", "clone_hand", "release_hand", "tell", "wait"]
+        [
+            "bash",
+            "fork",
+            "spawn",
+            "clone_hand",
+            "release_hand",
+            "tell",
+            "wait"
+        ]
     );
     host.reply(vec![
         own(
@@ -4321,7 +4464,15 @@ fn a_message_from_kin_says_whose_it_is() {
     let mut child = first_child(&host);
     assert_eq!(
         shown(&child),
-        ["bash", "fork", "clone_hand", "release_hand", "tell", "wait"]
+        [
+            "bash",
+            "fork",
+            "spawn",
+            "clone_hand",
+            "release_hand",
+            "tell",
+            "wait"
+        ]
     );
     child.reply(vec![own(
         "tu_9",
@@ -4669,7 +4820,15 @@ fn a_child_of_a_later_fork_takes_no_sibling_for_its_child() {
     let mut third = child_of(&host, 2);
     assert_eq!(
         shown(&third),
-        ["bash", "fork", "clone_hand", "release_hand", "tell", "wait"]
+        [
+            "bash",
+            "fork",
+            "spawn",
+            "clone_hand",
+            "release_hand",
+            "tell",
+            "wait"
+        ]
     );
     third.reply(vec![own(
         "tu_9",
@@ -5521,7 +5680,15 @@ fn a_hand_that_says_hello_again_able_to_clone_brings_the_fork_tools() {
     host.prompt("now fork");
     assert_eq!(
         shown(&host),
-        ["bash", "fork", "clone_hand", "release_hand", "tell", "wait"]
+        [
+            "bash",
+            "fork",
+            "spawn",
+            "clone_hand",
+            "release_hand",
+            "tell",
+            "wait"
+        ]
     );
     assert!(
         host.last_message().content.contains(&Content::Text(
@@ -5585,7 +5752,9 @@ fn a_mind_with_no_fork_limit_gives_its_children_none() {
     assert_eq!(host.forks.len(), 8);
     assert!(host.forks[0].items.contains(&Item::Parted {
         parent: name("m"),
-        left: None
+        left: None,
+        last_call: None,
+        child: None,
     }));
     assert!(matches!(
         host.stored.last(),

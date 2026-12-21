@@ -33,13 +33,14 @@ pub struct Hosting {
     /// go. Hands that join by themselves are not counted.
     #[arg(long, default_value_t = 4)]
     max_clones: usize,
-    /// How many minds a mind that starts from nothing may fork, its
-    /// children's forks included. Zero turns forking off, and `unlimited`
-    /// sets no limit: a hand's `clone` then decides whether a fork is made.
+    /// How many child minds a mind that starts from nothing may make, by
+    /// `fork` or `spawn`, its children's included. Zero turns both off, and
+    /// `unlimited` sets no limit: a hand's `clone` then decides whether
+    /// children are made.
     #[arg(long, default_value = "64", value_parser = forks)]
     max_forks: Forks,
     /// A comma list of the mind's own tools a model is offered, from
-    /// `fork`, `clone_hand`, `release_hand`, `tell`, `wait` and
+    /// `fork`, `spawn`, `clone_hand`, `release_hand`, `tell`, `wait` and
     /// `background`, which brings `cancel` with it; `''` offers none. Each
     /// is still shown only while it applies. `POST /v1/minds/{m}/release`
     /// lets a hand go whatever this says.

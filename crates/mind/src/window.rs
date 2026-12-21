@@ -409,6 +409,19 @@ impl<'a> Notes<'a> {
                     held: *quiet == Some(Quiet::Held) && !std::mem::replace(&mut self.held, true),
                 });
             }
+            // A spawned child is told who its parent is, in names: it
+            // shares nothing that says so.
+            Item::Parted {
+                parent,
+                child: Some(child),
+                ..
+            } => {
+                self.held = false;
+                format!(
+                    "({parent} spawned {child} with none of its conversation. {parent} reads \
+                     what {child} says last.)"
+                )
+            }
             // A mind made from this one starts afresh.
             Item::Parted { .. } | Item::Branched { .. } => {
                 self.held = false;

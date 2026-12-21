@@ -10,11 +10,11 @@ runs the calls the mind sends it. One mind drives several hands at once.
 - **No call runs twice.** Calls are stored before they are sent, and
   survive dropped connections and restarts. One that may have run is
   reported as unknown, never sent again.
-- **Forks run in parallel**, each child mind with the history so far and its
-  own copy of the workspace.
+- **Child minds run in parallel**, each with its own copy of the
+  workspace: a fork with the history so far, a spawn with only its prompt.
 - **A hand in any language**, over a small JSON protocol.
 
-![You prompt a mind over HTTP. The mind holds the history and calls the model. Its hand tools are whatever its hands say they can do, and run on those hands, which dial in from where they run. Of its own tools, tell and wait reach its parent or children and need no hand, fork and clone_hand have a hand clone itself, and release_hand releases one.](docs/images/overview.svg)
+![You prompt a mind over HTTP. The mind holds the history and calls the model. Its hand tools are whatever its hands say they can do, and run on those hands, which dial in from where they run. Of its own tools, tell and wait reach its parent or children and need no hand, fork, spawn and clone_hand have a hand clone itself, and release_hand releases one.](docs/images/overview.svg)
 
 ## Quick start
 
@@ -74,7 +74,7 @@ curl -sN $api/m/events
 | `commands` | `bash` | A command: 10 minutes unless `timeoutMs` says, 64 KiB of output a stream. |
 | `files` | `read`, `write`, `edit`, `list` | A relative path starts at `--dir`; nothing confines it. `read` returns at most 256 KiB. |
 | `fetch` | `fetch` | An HTTP request. Cloudflare only. |
-| `clone` | | Copies the hand, for `fork` and `clone_hand`. |
+| `clone` | | Copies the hand, for `fork`, `spawn` and `clone_hand`. |
 | a harness, `--harness NAME=PATH` | its commands | Drives one environment through a program that keeps [harness-kit](harnesses/kit/HARNESS.md)'s contract: a terminal, a phone's screen, a browser. |
 
 - Every hand tool takes `hand`, optional while only one of the mind's hands
@@ -117,8 +117,8 @@ curl -sN $api/m/events
 - A harness's `schema` says whether two sessions act on the same thing,
   such as one screen: `"sessions": "shared"`, which a harness that does not
   say is taken to be. A hand with a shared harness has no `clone`, so its
-  mind gets no `fork` or `clone_hand` for it, unless `--harness-share
-  NAME` lets it.
+  mind gets no `fork`, `spawn` or `clone_hand` for it, unless
+  `--harness-share NAME` lets it.
 
   ```bash
   mensor hand --mind m --hand phone --capabilities '' \
@@ -157,7 +157,8 @@ nothing: it joins the next request. Only an interrupt, or the model's
 
 | Tool | Does |
 | --- | --- |
-| `fork` | Takes 1 to 8 prompts. Clones a hand per prompt, and starts a child mind on each copy with the history so far and its prompt. |
+| `fork` | Takes 1 to 8 prompts. Clones a hand per prompt, and starts a child mind on each copy with the history so far and its prompt: copies of the mind that carry on as it would. |
+| `spawn` | Takes what `fork` does. Starts each child with only its prompt and a note naming its parent: a mind with a role or task of its own, which the parent's history would only lead to take on the parent's. It draws on the same `--max-forks` budget. |
 | `wait` | Waits up to `seconds` (600, at most 3600) for children to end their turns, and returns what each said or is doing. |
 | `tell` | Prompts the parent or a child, marked "(From m:)". It joins that mind's next request, and steers nothing. |
 | `clone_hand` | Clones a hand into the same mind, as another hand. |
@@ -169,7 +170,7 @@ nothing: it joins the next request. Only an interrupt, or the model's
 
 ![A parent forks two children, waits without a hand while they work, hears what each said, tells one to add a title, and waits for that one alone.](docs/images/talk.svg)
 
-- They are offered while they apply: `fork`, `clone_hand` and
+- They are offered while they apply: `fork`, `spawn`, `clone_hand` and
   `release_hand` while a hand can clone, `tell` and `wait` while a hand can
   clone or the mind has a parent or children, and `background` and
   `cancel` while a hand has a tool.
@@ -192,8 +193,8 @@ nothing: it joins the next request. Only an interrupt, or the model's
   images are noted, not shown.
 - After each prompt of the owner's, `--max-wakes` returns may wake a mind
   at rest; one that joins a busy turn wakes nothing and spends none. A
-  summary keeps the count, and a fork's child or a mind made from
-  another's history starts afresh. Later returns are stored, shown as
+  summary keeps the count, and a fork's or spawn's child, or a mind made
+  from another's history, starts afresh. Later returns are stored, shown as
   `held` in its status, and told at the owner's next prompt: a message
   from a parent or a child renews nothing. A paused or failed mind wakes
   for no return until it is prompted. A visual stop uses the remaining
@@ -216,9 +217,9 @@ nothing: it joins the next request. Only an interrupt, or the model's
 | `--compact-at` | `150000` | Tokens before the mind summarises the conversation and carries on, unless a [trim](#making-a-mind) is enough. `0` never does. |
 | `--trim-keep`, `--trim-at` | none | The [trim](#making-a-mind) of a mind made without one: `--trim-keep` results stay whole, from `--trim-at` tokens, or `--compact-at`'s. See [Long conversations](#long-conversations). |
 | `--no-fallbacks` | off | Turns off the API's fallback model for a request Claude declines. |
-| `--mind-tools` | `fork,clone_hand,release_hand,tell,wait` | A comma list of the mind's own tools to offer: any of those five, and `background`, which brings `cancel` with it. `''` offers none. |
+| `--mind-tools` | `fork,spawn,clone_hand,release_hand,tell,wait` | A comma list of the mind's own tools to offer: any of those six, and `background`, which brings `cancel` with it. `''` offers none. |
 | `--max-wakes` | `5` | How many returns from the background may wake a mind at rest after the owner last wrote. `0` lets none. Those past it wait for the owner's next prompt. |
-| `--max-forks` | `64` | Total forks under one root; each fork splits what's left between parent and children. `0` none; `unlimited` leaves it to the hand's `clone`. |
+| `--max-forks` | `64` | Total child minds under one root, forked or spawned; each fork or spawn splits what's left between parent and children. `0` none; `unlimited` leaves it to the hand's `clone`. |
 | `--max-clones` | `4` | A mind's `clone_hand` clones not yet released. |
 | `--tool-images` | the API's | Where the model is shown the images a tool returned: `tool`, in its result, or `user`, in the user's turn after the step's results. By default `tool` for the Messages and Responses APIs, and `user` for Chat Completions, which refuses an image in a tool message. |
 | `--all-thinking` | off | Send the model every step's thinking, not only the newest's. Claude takes the newest without the older; a server that reads its cache of a conversation only up to the first change, such as a local one, reads it whole with this. Only the models behind the Messages API are sent it, the host's own and those of `--models`; while a mind asks one of them, after a switch too, or a model the host no longer offers and so asks with its own, a [trim](#making-a-mind) counts that thinking in when it is due and in what it must halve. |
@@ -285,9 +286,9 @@ as `--trim-keep 8`.
 | `POST /v1/minds/{m}/prompt` | `{"text", "key"?}`: 202 stored, 409 if `m` ended. A `key` makes retries safe: 200 if stored already, 409 if with other text. Mid-turn, it [steers](#hands) the turn. |
 | `POST /v1/minds/{m}/interrupt` | Stops the turn, and every call in the background, at rest too. |
 | `POST /v1/minds/{m}/release` | `{"hand"}`: releases that hand. |
-| `PUT /v1/minds/{m}/model` | `{"model", "effort"?}`: from its next request on, `m` asks another model the host offers, at that effort or the host's. Its history, hands and turn carry on; a `switched` item records it, so a restart keeps it and a fork's children made after it ask it too. `GET` says it as `switched`. 400 a model or effort not offered, 409 if `m` ended. |
+| `PUT /v1/minds/{m}/model` | `{"model", "effort"?}`: from its next request on, `m` asks another model the host offers, at that effort or the host's. Its history, hands and turn carry on; a `switched` item records it, so a restart keeps it and the children it forks or spawns after it ask it too. `GET` says it as `switched`. 400 a model or effort not offered, 409 if `m` ended. |
 | `POST /v1/minds/{m}/trim` | `{"keep"?}`: from now on, shows every result but the newest `keep` (its own `trim`'s, or none) as a one-line note. One the model has not seen stays whole, but every image is a note. |
-| `POST /v1/minds/{m}/end` | Stops the turn, releases every hand and takes no new prompt. Ending a fork's child deletes its copy of the directory. The history stays. |
+| `POST /v1/minds/{m}/end` | Stops the turn, releases every hand and takes no new prompt. Ending a child deletes its copy of the directory. The history stays. |
 | `GET /v1/minds/{m}/history?after=` | Up to 512 items from index `after`, and the next cursor. |
 | `GET /v1/minds/{m}/events?after=` | The same as server-sent events, live, plus `writing` events that stream each reply. A reply's text comes before the step that holds it, and no text comes after the items that ended its request. Resume with `after` as the last id plus one. |
 | `GET /v1/minds/{m}/media/{at}/{i}` | The bytes of image `i` of the outcome at index `at`. Its `ETag` is its `sha256`: a private cache may keep it, and asks with `If-None-Match` each time, which a 304 answers. A history and its events describe each image (`mediaType`, `width`, `height`, `bytes`, `sha256`) and never carry it. |
@@ -295,7 +296,8 @@ as `--trim-keep 8`.
 
 - `state` is `idle`, `thinking`, `working`, `waiting` (for a hand named in
   `waiting`, or for its first) or `ended`. `origin` is `root`, `fork` (with
-  `parent` and `inherited`) or `from` (with `from`).
+  `parent` and `inherited`, 0 for a spawn's child) or `from` (with
+  `from`).
 - With `MENSOR_TOKEN`, send `Authorization: Bearer <token>`; `mensor token
   --mind m` makes one for `m` and its children alone. See
   [docs/security.md](docs/security.md).
@@ -370,7 +372,7 @@ The harnesses are programs of their own, in `harnesses/`, built with
 - [docs/protocol.md](docs/protocol.md): what a mind and its hands say.
 - [docs/security.md](docs/security.md): what commands are kept from, and tokens.
 - [docs/postgres.md](docs/postgres.md): a host on Postgres.
-- [docs/cloudflare.md](docs/cloudflare.md): a mind as one Durable Object. It cannot fork.
+- [docs/cloudflare.md](docs/cloudflare.md): a mind as one Durable Object. It cannot fork or spawn.
 - [docs/releasing.md](docs/releasing.md): verifying and cutting a release.
 - [examples/](examples): your own hand, hands in containers, opencode as a hand.
 
