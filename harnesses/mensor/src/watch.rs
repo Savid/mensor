@@ -1,6 +1,6 @@
-//! The watch socket: a Unix socket the policy names, through which whoever wrote the policy reads the deployment's minds
-//! while the daemon's request loop is busy. It forwards a `GET` of a mind's status, history or events to the host with
-//! the daemon's token, and nothing else; the token is never sent back.
+//! The watch socket: a Unix socket of the session's own, in the folder the policy names, through which whoever wrote
+//! the policy reads the deployment's minds while the daemon's request loop is busy. It forwards a `GET` of a mind's
+//! status, history or events to the host with the daemon's token, and nothing else; the token is never sent back.
 //!
 //! The kit's own socket serves one request at a time, and a `mind_wait` holds it for minutes, so this one is served
 //! apart: a thread blocked in `accept`, and a thread per watcher, at most `WATCHERS`, each with one fixed buffer, its
@@ -8,9 +8,9 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -43,28 +43,18 @@ pub(crate) struct Watch {
 }
 
 impl Watch {
-    /// Serves the watch socket at `path`, mode 0600, on threads of its own. A socket a daemon that ended left there is
-    /// replaced; anything else there is not.
-    pub(crate) fn serve(path: PathBuf) -> Result<Watch, String> {
+    /// Serves the watch socket `<folder>/<id>.sock`, mode 0600, on threads of its own, making the folder if it is not
+    /// there. `id` is the session's own, so each session's socket is its own; anything already at that path is kept.
+    pub(crate) fn serve(folder: &Path, id: &str) -> Result<Watch, String> {
+        let path = folder.join(format!("{id}.sock"));
         if path.as_os_str().len() > PATH_MAX {
             return Err(format!(
-                "the watch socket {} is a path of more than {PATH_MAX} bytes",
+                "the watch socket {} is a path of more than {PATH_MAX} bytes: give the policy a shorter `watch`",
                 path.display()
             ));
         }
-        match std::fs::symlink_metadata(&path) {
-            Ok(found) if found.file_type().is_socket() && UnixStream::connect(&path).is_err() => {
-                std::fs::remove_file(&path)
-                    .map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
-            }
-            Ok(_) => return Err(format!("{} is there already", path.display())),
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("cannot look at {}: {e}", path.display())),
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot make {}: {e}", parent.display()))?;
-        }
+        std::fs::create_dir_all(folder)
+            .map_err(|e| format!("cannot make {}: {e}", folder.display()))?;
         // Made 0600 from the start: the daemon runs no other thread yet, so the mask changes nothing else.
         let before = umask(Mode::from_raw_mode(0o177));
         let listener = UnixListener::bind(&path);
@@ -81,6 +71,11 @@ impl Watch {
             .spawn(move || accept(&listener, &served))
             .map_err(|e| format!("cannot serve {}: {e}", watch.path.display()))?;
         Ok(watch)
+    }
+
+    /// Where the socket is served.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Forwards from now on to the host on `port`, process `pid`, with its `token`; or to none.

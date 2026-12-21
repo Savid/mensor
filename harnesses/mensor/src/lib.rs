@@ -38,7 +38,7 @@ pub struct Mensor {
     /// That folder, made absolute, once made.
     hands_dir: Option<PathBuf>,
     running: Option<Deployment>,
-    /// The watch socket, when the policy names one.
+    /// Its watch socket, when the policy names a folder for one.
     watch: Option<watch::Watch>,
 }
 
@@ -98,8 +98,8 @@ has joined. Made the same way before, its hand is started again if it has stoppe
             )),
         ];
         all.extend(minds_client::commands(
-            "List the minds here, with their state, hands and length, the hands this session started, and the \
-templates and models `mind_make` may use.",
+            "List the minds here, with their state, hands and length, the hands this session started, the \
+templates and models `mind_make` may use, and this session's watch socket if the policy has one.",
             mind,
         ));
         all.push(
@@ -116,16 +116,15 @@ templates and models `mind_make` may use.",
         policy::spec()
     }
 
-    // Each daemon starts a host of its own, in a folder of its own; but two sessions share the watch socket the policy
-    // names, and their hands act on the same thing when a template's harness does.
+    // Each daemon starts a host of its own, in a folder of its own, and serves a watch socket of its own; but two
+    // sessions' hands act on the same thing when a template's harness does.
     fn sessions(policy: &Args) -> Sessions {
         let policy = Policy::read(policy, Path::new("."));
-        if policy.watch.is_some()
-            || policy
-                .hands
-                .iter()
-                .flat_map(|h| &h.harnesses)
-                .any(deployment::shared)
+        if policy
+            .hands
+            .iter()
+            .flat_map(|h| &h.harnesses)
+            .any(deployment::shared)
         {
             Sessions::Shared
         } else {
@@ -140,7 +139,9 @@ templates and models `mind_make` may use.",
         let policy = Policy::read(policy, &cwd);
         let id = random(8)?;
         let hands_base = policy.dir.clone().unwrap_or(cwd);
-        let watch = policy.watch.clone().map(watch::Watch::serve).transpose()?;
+        let watch = (policy.watch.as_deref())
+            .map(|folder| watch::Watch::serve(folder, &id))
+            .transpose()?;
         Ok(Mensor {
             policy,
             folder: dir.join(&id),
@@ -358,9 +359,13 @@ impl Mensor {
         Reply::new(Reason::Bound, detail).view(view).facts(&facts)
     }
 
-    /// `minds`: every mind here, each hand this deployment started, and the templates and models the policy allows.
+    /// `minds`: every mind here, each hand this deployment started, the templates and models the policy allows, and
+    /// this session's watch socket.
     fn list(&mut self) -> Reply {
-        let (allowed, facts) = offered(&self.policy);
+        let (allowed, mut facts) = offered(&self.policy);
+        if let Some(watch) = &self.watch {
+            facts.insert("watch".to_owned(), json!(watch.path()));
+        }
         let Some(deployment) = self.running.as_mut() else {
             let mut reply = Reply::new(Reason::Done, "")
                 .view(format!("no mind is made yet\n{allowed}"))

@@ -76,8 +76,9 @@ Models behind chat and responses share one url, and those behind messages anothe
     ))
     .field(Field::line(
         "watch",
-        "A Unix socket to serve, mode 0600, through which the minds' status, history and events are read with a GET \
-while the harness works, relative to where the harness runs; none if not given.",
+        "A folder in which each session serves a Unix socket of its own, `<session id>.sock`, mode 0600, through \
+which the minds' status, history and events are read with a GET while the harness works; `minds` says which is this \
+session's. Relative to where the harness runs; none if not given.",
         1,
         200,
     ))
@@ -137,7 +138,7 @@ pub(crate) struct Policy {
     pub(crate) mind_tools: Option<String>,
     /// Where the hands' directories go, if the policy says.
     pub(crate) dir: Option<PathBuf>,
-    /// Where the watch socket is served, if the policy says.
+    /// The folder each session serves its watch socket in, if the policy says.
     pub(crate) watch: Option<PathBuf>,
 }
 
