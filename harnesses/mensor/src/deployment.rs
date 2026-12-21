@@ -52,6 +52,8 @@ const HOST_GRACE: Duration = Duration::from_secs(1);
 /// The most bytes of a log's end shown when a process fails, and of a host's log read for its address.
 const LOG_TAIL: u64 = 2048;
 const LOG_HEAD: u64 = 64 * 1024;
+/// The most bytes of each of a bounded command's streams kept.
+const OUTPUT_MAX: u64 = 4 * 1024 * 1024;
 /// How long a template's harness has to print its schema.
 const SCHEMA: Duration = Duration::from_secs(10);
 /// The longest path a hand takes for a harness's socket (`crates/hand-host`'s harness capability).
@@ -310,6 +312,12 @@ impl Deployment {
         cleared(&mut hand)
             .env("MENSOR_TOKEN", token)
             .process_group(0);
+        if Instant::now() >= until {
+            return Err(Problem(
+                Reason::Bound,
+                format!("no time was left to start {mind}'s hand"),
+            ));
+        }
         let child = spawn(&mut hand, &self.folder.join(format!("{mind}.log")), mensor)?;
         Ok(Hand {
             child,
@@ -506,8 +514,9 @@ pub(crate) fn shared(harness: &HarnessUse) -> bool {
     !(out.status.success() && said.is_some_and(|s| s["sessions"] == "independent"))
 }
 
-/// What `command` printed and how it ended, its output piped, once it ends by `until`: `Err(None)` if it had not, and
-/// is killed, or why it could not run.
+/// What `command` printed, the first `OUTPUT_MAX` bytes of each stream, and how it ended, once it ends by `until`:
+/// `Err(None)` if it had not, and is killed, or why it could not run. Its streams are read as it writes them, on
+/// threads of their own, so a command that writes more than a pipe holds still ends.
 pub(crate) fn bounded(command: &mut Command, until: Instant) -> Result<Output, Option<String>> {
     let mut child = command
         .stdin(Stdio::null())
@@ -515,15 +524,53 @@ pub(crate) fn bounded(command: &mut Command, until: Instant) -> Result<Output, O
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| Some(format!("could not start: {e}")))?;
-    while matches!(child.try_wait(), Ok(None)) {
-        if Instant::now() >= until {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(None);
+    let read = |pipe: Option<Box<dyn Read + Send>>| {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = (&mut pipe).take(OUTPUT_MAX).read_to_end(&mut kept);
+                let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+            }
+            let _ = send.send(kept);
+        });
+        receive
+    };
+    let stdout = read(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = read(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let killed = |child: &mut Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+        Err(None)
+    };
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < until => std::thread::sleep(PROBE),
+            Ok(None) => return killed(&mut child),
+            Err(e) => return Err(Some(e.to_string())),
         }
-        std::thread::sleep(PROBE);
+    };
+    let left = || until.saturating_duration_since(Instant::now());
+    // A command that left a process holding its streams is past its time once `until` is.
+    match (stdout.recv_timeout(left()), stderr.recv_timeout(left())) {
+        (Ok(stdout), Ok(stderr)) => Ok(Output {
+            status,
+            stdout,
+            stderr,
+        }),
+        _ => Err(None),
     }
-    child.wait_with_output().map_err(|e| Some(e.to_string()))
 }
 
 /// `command` without any credential, or any model's address, of this process's environment.

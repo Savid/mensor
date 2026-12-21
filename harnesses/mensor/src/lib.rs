@@ -292,7 +292,7 @@ impl Mensor {
     }
 
     /// `mind_end`: the mind, which the host ends with its descendants, then its hand; and a wait, to `ENDING`, until
-    /// those it had have ended.
+    /// none of them is live.
     fn end(&mut self, args: &Args) -> Reply {
         let name = match named(args.text("mind").unwrap_or_default()) {
             Ok(name) => name,
@@ -301,33 +301,34 @@ impl Mensor {
         let Some(deployment) = self.running.as_mut() else {
             return Reply::refused("no mind is made yet");
         };
-        let api = deployment.client.api();
-        let before = match api.minds(Instant::now() + CALL) {
-            Ok(minds) => descendants(&minds, &name),
-            Err(failure) => return Client::failed(&failure),
-        };
-        let status = match api.end(&name, Instant::now() + CALL) {
+        let status = match deployment.client.api().end(&name, Instant::now() + CALL) {
             Ok(status) => status,
             Err(failure) => return Client::failed(&failure),
         };
         let stopped = deployment.end_hand(&name);
         let api = deployment.client.api();
-        // The host ends them on tasks of their own, after it answers.
+        // The host ends them on tasks of their own, after it answers: each listing says which are still live.
         let until = Instant::now() + ENDING;
-        let ending = loop {
-            let ending: Vec<String> = match api.minds(until) {
-                Ok(minds) => (minds.into_iter())
-                    .map(|m| m.name)
-                    .filter(|m| before.contains(m))
-                    .collect(),
-                Err(failure) => return Client::failed(&failure),
-            };
-            if ending.is_empty() || Instant::now() >= until {
-                break ending;
+        let (mut seen, mut ending) = (Vec::new(), Vec::new());
+        let failed = loop {
+            match api.minds(until) {
+                Ok(minds) => ending = descendants(&minds, &name),
+                Err(failure) => break Some(failure.describe()),
+            }
+            for mind in &ending {
+                if !seen.contains(mind) {
+                    seen.push(mind.clone());
+                }
+            }
+            if ending.is_empty() {
+                break None;
+            }
+            if Instant::now() >= until {
+                break Some("the time ran out".to_owned());
             }
             std::thread::sleep(LOOK);
         };
-        let mut view = match before.len() - ending.len() {
+        let mut view = match seen.len() - ending.len() {
             0 => format!("{name} has ended"),
             n => format!("{name} has ended, and {n} descendant(s) with it"),
         };
@@ -335,13 +336,16 @@ impl Mensor {
             view.push_str("; its hand has stopped");
         }
         let facts = json!({"mind": deployment.client.fact(&status), "ending": ending});
-        if ending.is_empty() {
-            return Reply::new(Reason::Done, "").view(view).facts(&facts);
-        }
-        let detail = format!(
-            "{name}'s descendants {} are still ending",
-            ending.join(", ")
-        );
+        let detail = match failed {
+            None => return Reply::new(Reason::Done, "").view(view).facts(&facts),
+            Some(why) if ending.is_empty() => {
+                format!("{name} has ended; whether its descendants have could not be told: {why}")
+            }
+            Some(why) => format!(
+                "{name}'s descendants {} are still ending: {why}",
+                ending.join(", ")
+            ),
+        };
         Reply::new(Reason::Bound, detail).view(view).facts(&facts)
     }
 
@@ -376,8 +380,16 @@ impl Mensor {
     }
 }
 
-/// The minds among `minds` that `mind` forked or spawned, and theirs.
+/// The minds among `minds` that `mind` forked or spawned, and theirs: for a root, every mind named after it, so that
+/// one whose parent has ended is found too.
 fn descendants(minds: &[Status], mind: &str) -> Vec<String> {
+    if !mind.contains('.') {
+        let prefix = format!("{mind}.");
+        return (minds.iter())
+            .filter(|m| m.name.starts_with(&prefix))
+            .map(|m| m.name.clone())
+            .collect();
+    }
     let mut found: Vec<String> = Vec::new();
     loop {
         let more: Vec<String> = minds
