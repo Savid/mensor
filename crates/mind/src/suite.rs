@@ -348,6 +348,7 @@ pub fn what_a_mind_knows_is_read_through_its_parent_from_its_last_summary(store:
         parent: name("a1"),
         left: Some(31),
         last_call: None,
+        child: None,
     };
     store.create(&record("a1", Origin::Root), &[]).unwrap();
     store

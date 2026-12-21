@@ -37,8 +37,10 @@ forks, and the `Store` trait (`src/store.rs`).
 - A use without `hand` also runs only where the tools the model was shown
   when it was asked would have sent it (`Step.seen`, `Mind::shown_route`).
   Hands that come, go or rename a tool while the model answers make it not
-  run, never run on a hand the model was not told of. `fork` and
-  `clone_hand` without `hand` are checked the same.
+  run, never run on a hand the model was not told of. `fork`, `spawn` and
+  `clone_hand` without `hand` are checked the same. With or without
+  `hand`, a use runs only as the tool its name meant in the tools shown
+  (`Mind::meant_else`): a hand it names says where it runs, never what.
 - A call in the background (`MindTool::Background`) is an `Item::Call`
   with `background`, stored together with the outcome that ends its tool
   use, before it is sent. How it ends is an `Item::Returned`. A summary
@@ -74,11 +76,12 @@ forks, and the `Store` trait (`src/store.rs`).
 - `spawn` makes children as `fork` does, on the same budget, but each
   shares none of its parent's history (`Origin::Fork` with `inherited` 0).
   It starts with `Parted`, whose `last_call` is the clone call's id so that
-  its calls are numbered as a fork's child's are, then what it would have
-  learned from that history (the switch in force, and the `Attached` of
-  the hand it is made on), then its prompt. The window tells it who its
-  parent is. It keeps everything else a fork gives: the clone, the
-  settings, its share and its kin.
+  its calls are numbered as a fork's child's are, and whose `child` is its
+  name, then what it would have learned from that history as it was at the
+  clone call (the switch in force, and the `Attached` of the hand it is
+  made on), then its prompt. The window writes its `Parted` with both
+  names, never "you" or "your parent". It keeps everything else a fork
+  gives: the clone, the settings, its share and its kin.
 - Which of the mind's own tools are offered is `Settings::tools`; when each
   applies is `Table::new`. A fork leaves a mind's tools as they were, and
   its children start with the same.

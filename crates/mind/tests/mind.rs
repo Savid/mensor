@@ -3201,6 +3201,37 @@ fn forking() -> (Host, CallId) {
 }
 
 #[test]
+fn a_use_that_names_its_hand_does_not_run_as_another_tool_the_hands_changed_it_to() {
+    let mut host = Host::new();
+    let mut a1 = cloning("a1", "boot-a");
+    a1.capabilities.push(capability("process", "spawn"));
+    host.attach(&a1);
+    host.prompt("spawn a reviewer");
+    let tools = shown(&host);
+    assert!(tools.contains(&"spawn".into()) && tools.contains(&"process_spawn".into()));
+    // a1 comes back, the same process, unable to clone, while the model
+    // answers: spawn now names only process's.
+    host.mind.detach(&name("a1"));
+    host.attach(&Hello {
+        capabilities: vec![
+            capability("commands", "bash"),
+            capability("process", "spawn"),
+        ],
+        ..hand("a1", "boot-a")
+    });
+    host.sent();
+    host.reply(vec![own(
+        "tu_1",
+        "spawn",
+        json!({"hand": "a1", "prompts": ["review"]}),
+    )]);
+    assert!(
+        matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(why) if why.contains("meant another tool"))
+    );
+    assert!(host.sent().is_empty());
+}
+
+#[test]
 fn a_clone_naming_no_hand_waits_for_the_only_hand_that_can_clone() {
     let mut host = Host::new();
     host.attach(&cloning("a1", "boot-a"));
@@ -3286,6 +3317,7 @@ fn a_fork_makes_its_children_before_it_is_stored() {
                 parent: name("m"),
                 left: Some(20),
                 last_call: None,
+                child: None,
             },
             Item::Prompt {
                 key: None,
@@ -3389,7 +3421,13 @@ fn a_spawned_child_is_asked_with_its_prompt_alone_yet_keeps_its_kin_and_share() 
     });
     let told = notes(&child);
     assert_eq!(told.len(), 3, "{told:?}");
-    assert!(told[0].starts_with("(You were spawned by m, your parent"));
+    assert_eq!(
+        told[0],
+        format!(
+            "(m spawned {0} with none of its conversation. m reads what {0} says last.)",
+            fork.name
+        )
+    );
     assert!(told[1].starts_with("(Hand a1 joined."));
     assert_eq!(told[2], format!("(From m:)\n\n{prompt}"));
     assert_eq!(child.asked.last().unwrap().messages.len(), 1);
@@ -3480,6 +3518,7 @@ fn a_mind_forks_no_more_than_its_budget_allows() {
             parent: name("m"),
             left: Some(0),
             last_call: None,
+            child: None,
         }
     );
     assert!(matches!(
@@ -5071,6 +5110,7 @@ fn a_mind_with_no_fork_limit_gives_its_children_none() {
         parent: name("m"),
         left: None,
         last_call: None,
+        child: None,
     }));
     assert!(matches!(
         host.stored.last(),

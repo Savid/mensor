@@ -150,6 +150,11 @@ pub enum Item {
         /// numbered above it, as a fork's child's are.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_call: Option<CallId>,
+        /// In a spawn's child, its own name: what the window tells it
+        /// names both minds, so a mind that shares this history later
+        /// reads it as true too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child: Option<Name>,
     },
     /// This mind was made from the first `at` items of `from`'s history:
     /// the first item of its own after the hands it did not keep were let
@@ -651,6 +656,17 @@ mod tests {
                 Item::Trimmed { before: 52 },
                 json!({"type": "trimmed", "before": 52}),
             ),
+            // A spawned child's parted says its name, and which call its own are numbered above.
+            (
+                Item::Parted {
+                    parent: Name::new("m").unwrap(),
+                    left: Some(31),
+                    last_call: Some(44),
+                    child: Some(Name::new("m.d3342iuj").unwrap()),
+                },
+                json!({"type": "parted", "parent": "m", "left": 31, "lastCall": 44,
+                       "child": "m.d3342iuj"}),
+            ),
         ];
         round_trip(cases);
     }
@@ -703,21 +719,13 @@ mod tests {
                 },
                 json!({"type": "forked", "children": ["m.d3342iuj"], "left": 31}),
             ),
-            // A spawned child's says which call its own are numbered above.
-            (
-                Item::Parted {
-                    parent: Name::new("m").unwrap(),
-                    left: Some(31),
-                    last_call: Some(44),
-                },
-                json!({"type": "parted", "parent": "m", "left": 31, "lastCall": 44}),
-            ),
             // A mind with no limit to its forks says nothing of one.
             (
                 Item::Parted {
                     parent: Name::new("m").unwrap(),
                     left: None,
                     last_call: None,
+                    child: None,
                 },
                 json!({"type": "parted", "parent": "m"}),
             ),

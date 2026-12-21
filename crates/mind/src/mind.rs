@@ -2027,6 +2027,7 @@ impl Mind {
                 parent: self.name.clone(),
                 left: share,
                 last_call: spawned.then_some(id),
+                child: spawned.then(|| child.clone()),
             });
             if spawned {
                 items.extend(self.learned(shared, hand));
@@ -2065,7 +2066,7 @@ impl Mind {
         let attached = self.hands.get(hand).map(|known| Item::Attached {
             hand: hand.clone(),
             boot: known.record.boot.clone(),
-            capabilities: known.record.capabilities.clone(),
+            capabilities: declared_before(known, self.position(shared)).to_vec(),
         });
         switched.into_iter().chain(attached).collect()
     }
@@ -2264,6 +2265,9 @@ impl Mind {
             let Some((does, holders)) = self.meant(&table, name, named.as_ref(), stored) else {
                 return skip(not_meant(&table, name));
             };
+            if let Some(why) = self.meant_else(asked.as_ref(), name, named.as_ref(), does) {
+                return skip(why);
+            }
             match does {
                 Does::Mind(_) if fork.is_some_and(|fork| fork != id) => {
                     return skip(ALONE.into());
@@ -2808,15 +2812,7 @@ impl Mind {
             self.hands
                 .iter()
                 .filter(|(name, _)| self.had(name, at))
-                .map(|(name, hand)| {
-                    let then = hand
-                        .declared
-                        .iter()
-                        .rev()
-                        .find(|(at, _)| *at < step)
-                        .map_or(&[][..], |(_, capabilities)| capabilities.as_slice());
-                    (name, then)
-                }),
+                .map(|(name, hand)| (name, declared_before(hand, step))),
             self.kin.parent.is_some() || !self.kin.children.is_empty(),
             &self.settings.tools,
         )
@@ -2827,6 +2823,26 @@ impl Mind {
     /// known, because those items are summarised away.
     fn shown(&self, seen: u64) -> Option<(Table, u64)> {
         (seen >= self.before).then(|| (self.table_at(seen), seen))
+    }
+
+    /// Why a use of `name` may not run as `does`: the tools the model was
+    /// shown when it was asked (`asked`) gave the name another meaning. A
+    /// hand the use names says only where it runs, never what.
+    fn meant_else(
+        &self,
+        asked: Option<&(Table, u64)>,
+        name: &str,
+        named: Option<&Result<Name, String>>,
+        does: &Does,
+    ) -> Option<String> {
+        let (shown, seen) = asked?;
+        let then = self.meant(shown, name, named, *seen).map(|(then, _)| then);
+        (then != Some(does)).then(|| {
+            format!(
+                "{name} meant another tool when this was asked, but the hands changed while the \
+                 model answered. Ask again if it is still needed."
+            )
+        })
     }
 
     /// Why a use of the hand tool `name` that names no hand may not run on
@@ -3656,6 +3672,15 @@ fn cancel(id: &str, input: &Value, background: &[Background]) -> Next {
             ),
         },
     }
+}
+
+/// What `hand` had last said it could do before index `at` in the history.
+fn declared_before(hand: &Hand, at: u64) -> &[CapabilityDecl] {
+    hand.declared
+        .iter()
+        .rev()
+        .find(|(then, _)| *then < at)
+        .map_or(&[][..], |(_, capabilities)| capabilities.as_slice())
 }
 
 /// Why a use of `name` that names no hand is not run: the model was shown
