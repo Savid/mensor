@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,13 @@ fn the_binary_keeps_the_contract_and_its_sessions_are_independent() {
     let report = harness_kit::conformance::check(Path::new(BIN));
     assert!(report.passed(), "{:#?}", report.failures());
     let out = Command::new(BIN).arg("schema").output().unwrap();
+    let schema: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(schema["sessions"], "independent");
+    // A watch socket is the session's own, so a policy with one leaves the sessions independent.
+    let out = Command::new(BIN)
+        .args(["--policy", r#"{"watch": "/w"}"#, "schema"])
+        .output()
+        .unwrap();
     let schema: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(schema["sessions"], "independent");
 }
@@ -143,10 +150,11 @@ fn a_policy_that_puts_one_api_at_two_places_makes_no_mind() {
 #[test]
 fn the_watch_socket_serves_eight_watchers_and_cuts_one_whose_request_drags() {
     let dir = tempfile::tempdir().unwrap();
-    let policy = json!({"watch": "w.sock"});
+    let policy = json!({"watch": dir.path().join("w")});
     let (code, reply, _) = harness(dir.path(), &policy, &["minds"]);
     assert_eq!(code, 0, "{reply}");
-    let socket = dir.path().join("w.sock");
+    let socket = PathBuf::from(reply["facts"]["watch"].as_str().unwrap());
+    assert_eq!(socket.parent(), Some(dir.path().join("w").as_path()));
     let began = Instant::now();
     let slow: Vec<UnixStream> = (0..8)
         .map(|_| UnixStream::connect(&socket).unwrap())
@@ -183,4 +191,41 @@ fn the_watch_socket_serves_eight_watchers_and_cuts_one_whose_request_drags() {
     let (code, _, _) = harness(dir.path(), &policy, &["stop"]);
     assert_eq!(code, 0);
     assert!(!socket.exists());
+}
+
+#[test]
+fn two_sessions_under_one_policy_each_serve_a_watch_socket_of_their_own_in_its_folder() {
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let folder = one.path().join("w");
+    let policy = json!({"watch": folder});
+    let mut sockets: Vec<PathBuf> = [one.path(), two.path()]
+        .iter()
+        .map(|dir| {
+            let (code, reply, _) = harness(dir, &policy, &["minds"]);
+            assert_eq!(code, 0, "{reply}");
+            PathBuf::from(reply["facts"]["watch"].as_str().unwrap())
+        })
+        .collect();
+    sockets.sort();
+    let mut served: Vec<PathBuf> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    served.sort();
+    assert_eq!(served, sockets);
+    assert_ne!(sockets[0], sockets[1]);
+    for socket in &sockets {
+        let mut watcher = UnixStream::connect(socket).unwrap();
+        watcher
+            .write_all(b"GET /v1/minds HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let mut answer = String::new();
+        watcher.read_to_string(&mut answer).unwrap();
+        // Served, with no host yet.
+        assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+    }
+    for dir in [one.path(), two.path()] {
+        let (code, _, _) = harness(dir, &policy, &["stop"]);
+        assert_eq!(code, 0);
+    }
 }

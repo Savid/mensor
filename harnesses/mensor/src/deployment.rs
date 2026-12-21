@@ -57,8 +57,9 @@ const LOG_TAIL: u64 = 2048;
 const LOG_HEAD: u64 = 64 * 1024;
 /// The most bytes of each of a bounded command's streams kept.
 const OUTPUT_MAX: u64 = 4 * 1024 * 1024;
-/// How long a template's harness has to print its schema.
-const SCHEMA: Duration = Duration::from_secs(10);
+/// How long every template's harness, together, has to print its schema: well inside the 10 s a hand gives this
+/// harness's own `schema` (`crates/hand-host`'s harness capability), which waits on them.
+pub(crate) const SCHEMA: Duration = Duration::from_secs(5);
 /// The longest path a hand takes for a harness's socket (`crates/hand-host`'s harness capability).
 const SOCKET_MAX: usize = 100;
 
@@ -501,8 +502,8 @@ fn end(children: &mut [&mut Child], grace: Duration) {
 }
 
 /// Whether `harness`'s sessions act on something that exists once: it may be cloned though they do, or its own
-/// `schema`, under its policy, does not say they are `independent`, or cannot be read in `SCHEMA`.
-pub(crate) fn shared(harness: &HarnessUse) -> bool {
+/// `schema`, under its policy, does not say they are `independent`, or cannot be read by `until`.
+pub(crate) fn shared(harness: &HarnessUse, until: Instant) -> bool {
     if harness.share {
         return true;
     }
@@ -511,7 +512,7 @@ pub(crate) fn shared(harness: &HarnessUse) -> bool {
         schema.args(["--policy", policy]);
     }
     schema.arg("schema");
-    let Ok(out) = bounded(cleared(&mut schema), Instant::now() + SCHEMA) else {
+    let Ok(out) = bounded(cleared(&mut schema), until) else {
         return true;
     };
     let said: Option<serde_json::Value> = serde_json::from_slice(&out.stdout).ok();

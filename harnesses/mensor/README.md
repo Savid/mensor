@@ -14,13 +14,13 @@ the host.
 cat > policy.json <<'JSON'
 {"models": [{"name": "qwen3", "api": "chat", "url": "http://basalt:8080/v1"}],
  "hands": [{"name": "justice", "capabilities": ["commands", "files"]}, {"name": "judge"}],
- "max_minds": 6, "dir": "t", "watch": "t/watch.sock"}
+ "max_minds": 6, "dir": "t", "watch": "/tmp/court"}
 JSON
 P=@policy.json
 mensor-harness --policy $P mind_make --name justice1 --template justice --model qwen3 \
   --prompt 'You are a justice of the Hot Dog Supreme Court. Write your opinions in opinion.md.'
 mensor-harness --policy $P mind_ask --mind justice1 'Is a hot dog a sandwich?'   # gives it and waits, 90 s at most
-mensor-harness --policy $P minds                         # every mind here, its hand, and the templates and models
+mensor-harness --policy $P minds                         # every mind here, its hand, the templates and models, and the watch socket
 mensor-harness --policy $P mind_end --mind justice1
 mensor-harness stop                                                            # the host and every hand
 ```
@@ -38,7 +38,7 @@ mensor hand --mind chief --hand bench --capabilities '' \
 |---|---|---|
 | `mind_make` | `name`, `prompt` (its system prompt), `template` (one the policy's `hands` names), `model` (one the policy allows), `timeout_ms` (60000, at least 1000 and at most 600000) | done once its hand has joined; bound at `timeout_ms`, the hand left to join, or the mind it made ended if no time was left to start one; refused, with nothing done, for a template or model the policy does not name, a name that is taken or ended, a name too long for the sockets of its template's harnesses, or a deployment that holds `max_minds`; error when its hand could not start, the mind it made then ended, so it holds no place |
 | `mind_ask`, `mind_wait`, `mind_read`, `mind_interrupt` | as [mind-harness](../mind)'s, with `mind` always named: a mind made here, or one of its children | as mind-harness's |
-| `minds` | | done: every mind here, with state, hands and length; each hand this session started, with its directory and whether it runs; and the templates and models `mind_make` may use |
+| `minds` | | done: every mind here, with state, hands and length; each hand this session started, with its directory and whether it runs; the templates and models `mind_make` may use; and, under `watch`, this session's watch socket |
 | `mind_end` | `mind` | done once the mind and every mind it forked or spawned, theirs too, have ended, and its hand has stopped. Their histories stay. A mind that has ended already is done again. bound, naming them, when some are still ending after 10 s, or when the host could not be asked which are. |
 | `stop` | | done: every hand and the host have ended. The store stays in the session directory. |
 
@@ -59,10 +59,11 @@ Exit codes: 0 done, 2 bound, 3 ended, 1 error (the host or a hand did not start,
 | `max_minds` | How many minds `mind_make` may have made and not ended. 4 if not given, at most 64. |
 | `max_forks` | The host's `--max-forks`: how many child minds each of those minds may make, by forking or spawning, its children's included. 0 if not given. A deployment holds at most `max_minds × (1 + max_forks)` minds. |
 | `mind_tools` | The host's `--mind-tools`, a comma list, such as `spawn,wait,end`. mensor's own default if not given; `""` for none. |
-| `watch` | A Unix socket to serve, mode 0600, relative to where the harness runs, through which the policy's writer reads the minds while the harness works: see Watching. None if not given. |
+| `watch` | A short absolute folder in which each session serves a Unix socket of its own, mode 0600, through which the policy's writer reads the minds while the harness works: see Watching. None if not given; a relative one stops the daemon from starting, since each clone of a hand runs from a folder of its own. |
 | `dir` | Where the hands' directories go, relative to where the harness runs: the calling hand's directory, which it is if not given. Keep it short when a template runs a harness: see Sockets. |
 
 A policy that names one model or hand twice, or one API at two places, makes no mind: `mind_make` is refused with why.
+The daemon does not start where it runs, `dir` or `watch` is not a UTF-8 path, since its replies name them.
 
 ## What it keeps where
 
@@ -72,8 +73,9 @@ A policy that names one model or hand twice, or one API at two places, makes no 
   `1`, and so on, short for the sockets. So two sessions, or a session started again in one directory, never share
   a store or a hand's directory. A stopped deployment is not opened again. `schema` says `"sessions": "independent"`,
   unless a template's harness acts on something that exists once: one with `share`, or whose own `schema`, under its
-  policy, does not say `independent`, as android-harness's does not, or the policy names a `watch` socket, which
-  exists once whatever the session. Then it says `shared`.
+  policy, does not say `independent`, as android-harness's does not, or has not said within 5 s, every harness
+  asked once per policy and all by one deadline. Then it says `shared`. A `watch` folder changes nothing, since each
+  session serves a socket of its own there.
 - **The port** is one the system chooses for `mensor serve` (`--listen 127.0.0.1:0`), read from its log. No other
   process can take it first and be sent the token. The watch socket forwards to it only while the host runs: once it
   has exited, its port could be anyone's.
@@ -91,7 +93,9 @@ A policy that names one model or hand twice, or one API at two places, makes no 
 
 ## Watching
 
-With `watch` set, the daemon serves that socket from its start until `stop`, which removes it. It forwards a `GET`
+With `watch` set, the daemon serves `<watch>/<id>.sock`, `<id>` being the 16 hex digits that name its own folder,
+from its start until `stop`, which removes it. Two sessions under one policy, such as a hand and its clones, each
+serve their own there. `minds` says which is this session's, under `watch` in its facts. It forwards a `GET`
 of `/v1/minds`, `/v1/minds/{m}`, `/v1/minds/{m}/history` or `/v1/minds/{m}/events`, with `?after=N` on the last two,
 to the host, with the daemon's token, and passes the host's answer back as it comes: an event stream follows the
 mind live. Any other method is answered 405, any other path 403, every request 503 until `mind_make` has started
@@ -101,12 +105,13 @@ It answers while a `mind_ask` or `mind_wait` holds the harness: it is served on 
 watchers at once, each with 5 s to send its whole request and a deadline on every read and write after. So a dashboard or a grader follows the minds as they work:
 
 ```sh
-curl --unix-socket t/watch.sock http://mensor/v1/minds                          # every mind here
-curl -N --unix-socket t/watch.sock 'http://mensor/v1/minds/justice1/events?after=0'   # justice1, as it goes
+S=$(mensor-harness --json --policy $P minds | jq -r .facts.watch)                # this session's socket
+curl --unix-socket "$S" http://mensor/v1/minds                                    # every mind here
+curl -N --unix-socket "$S" 'http://mensor/v1/minds/justice1/events?after=0'       # justice1, as it goes
 ```
 
-Its path is held to 100 bytes, as the hands' sockets are. A socket a daemon that was killed left there is replaced;
-anything else there stops the daemon from starting.
+The socket's whole path is held to 100 bytes, as the hands' sockets are, so `watch` has 78 at most.
+A daemon that was killed leaves its socket behind, refusing every connection.
 
 ## Processes
 
