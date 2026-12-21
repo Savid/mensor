@@ -338,8 +338,9 @@ struct Notes<'a> {
     /// The hands the mind has, not released, with what each can do: what
     /// names the tools a note tells of.
     hands: BTreeMap<&'a Name, &'a [CapabilityDecl]>,
-    /// What each call in the background asked, by id.
-    calls: BTreeMap<CallId, (&'a str, &'a Value)>,
+    /// What each call in the background asked, by id: its capability,
+    /// operation and input.
+    calls: BTreeMap<CallId, (&'a str, &'a str, &'a Value)>,
     /// Whether a held return was told since the owner last wrote.
     held: bool,
     /// The index before which no result is shown whole.
@@ -353,17 +354,20 @@ impl<'a> Notes<'a> {
             match item {
                 Item::Call {
                     id,
+                    capability,
                     operation,
                     input,
                     background: true,
                     ..
                 } => {
-                    calls.insert(*id, (operation.as_str(), input));
+                    calls.insert(*id, (capability.as_str(), operation.as_str(), input));
                 }
-                Item::Summary { background, .. } => calls.extend(
-                    (background.iter())
-                        .map(|call| (call.call, (call.operation.as_str(), &call.input))),
-                ),
+                Item::Summary { background, .. } => {
+                    calls.extend(background.iter().map(|call| {
+                        let asked = (call.capability.as_str(), call.operation.as_str());
+                        (call.call, (asked.0, asked.1, &call.input))
+                    }));
+                }
                 _ => {}
             }
         }
@@ -412,7 +416,10 @@ impl<'a> Notes<'a> {
                 quiet,
                 ..
             } => {
-                let (operation, input) = self.calls.get(call).copied()?;
+                let (capability, operation, input) = self.calls.get(call).copied()?;
+                let operation = table(&self.hands)
+                    .name_of(capability, operation)
+                    .map_or_else(|| operation.to_owned(), str::to_owned);
                 let left_out = index < self.left_out;
                 let shows = Shows {
                     left_out,
@@ -425,7 +432,7 @@ impl<'a> Notes<'a> {
                     _ => Some(quoted(&text)),
                 };
                 return Some(Said::Returned {
-                    what: called(*call, operation, input, hand),
+                    what: called(*call, &operation, input, hand),
                     quoted,
                     held: *quiet == Some(Quiet::Held) && !std::mem::replace(&mut self.held, true),
                 });
@@ -557,12 +564,15 @@ fn summed_up(summary: &Item) -> Vec<Content> {
         .map(|(name, hand)| (name, hand.capabilities.as_slice()))
         .collect();
     let table = table(&kept);
-    let kept: Vec<String> = kept
+    let named: Vec<String> = kept
         .iter()
         .map(|(name, does)| format!("{name} ({})", can(does, &table)))
         .collect();
-    if !kept.is_empty() {
-        told.push(Content::Text(format!("(Hands then: {}.)", kept.join("; "))));
+    if !named.is_empty() {
+        told.push(Content::Text(format!(
+            "(Hands then: {}.)",
+            named.join("; ")
+        )));
     }
     if let Some(parent) = parent {
         told.push(Content::Text(format!("(Parent then: {parent}.)")));
@@ -577,7 +587,12 @@ fn summed_up(summary: &Item) -> Vec<Content> {
     if !background.is_empty() {
         let running: Vec<String> = background
             .iter()
-            .map(|call| called(call.call, &call.operation, &call.input, &call.hand))
+            .map(|call| {
+                let operation = table
+                    .name_of(&call.capability, &call.operation)
+                    .unwrap_or(&call.operation);
+                called(call.call, operation, &call.input, &call.hand)
+            })
             .collect();
         told.push(Content::Text(format!(
             "(Calls in the background then: {}.)",
