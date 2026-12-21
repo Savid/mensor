@@ -3,9 +3,8 @@
 //! made for that mind alone.
 //!
 //! The host is in this daemon's process group, so the kit's SIGKILL of the group ends it. Each hand leads a group of its
-//! own, so that SIGKILL never reaches it before it has stopped its harnesses' sessions and its commands' groups. Both
-//! are started through `setpriv --pdeathsig TERM`, so however this daemon ends, a SIGKILL included, each is sent the
-//! SIGTERM it ends on cleanly.
+//! own, outside that SIGKILL. Both are started through `setpriv --pdeathsig TERM`, so however this daemon ends, a
+//! SIGKILL included, each is sent the SIGTERM it ends on.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -45,10 +44,14 @@ const SERVING: &str = "serving hands and the API";
 const PROBE: Duration = Duration::from_millis(50);
 /// How long a wait for a hand to join blocks on the mind's history before it looks whether the hand has exited.
 const JOINING: Duration = Duration::from_secs(1);
-/// How long the hands, and then the host, are given to end before they are killed: together within the 5 s a
+/// How long the hands, and then the host, are given to end on `stop` before they are killed: together within the 5 s a
 /// harness-kit `stop` waits for the daemon by default.
 const HANDS_GRACE: Duration = Duration::from_secs(3);
 const HOST_GRACE: Duration = Duration::from_secs(1);
+/// How long one mind's hand is given to end otherwise: past the 12 s a hand gives each of its harnesses' `stop`.
+const HAND_GRACE: Duration = Duration::from_secs(13);
+/// How long ending a mind that could be given no hand may take.
+const ABANDON: Duration = Duration::from_secs(5);
 /// The most bytes of a log's end shown when a process fails, and of a host's log read for its address.
 const LOG_TAIL: u64 = 2048;
 const LOG_HEAD: u64 = 64 * 1024;
@@ -188,6 +191,11 @@ impl Deployment {
             return Err(problem);
         }
         Ok(deployment)
+    }
+
+    /// The host's process.
+    pub(crate) fn pid(&self) -> u32 {
+        self.host.id()
     }
 
     /// The loopback port the host listens on.
@@ -356,11 +364,7 @@ impl Deployment {
     pub(crate) fn abandon(&mut self, mind: &str, problem: Problem) -> Problem {
         let Problem(reason, why) = problem;
         self.end_hand(mind);
-        let ended = match self
-            .client
-            .api()
-            .end(mind, Instant::now() + minds_client::CALL)
-        {
+        let ended = match self.client.api().end(mind, Instant::now() + ABANDON) {
             Ok(_) => format!("{mind} is ended, so it holds no place: make another"),
             Err(failure) => format!(
                 "{mind} is made and could not be ended ({}): `mind_end` it to free its place",
@@ -374,7 +378,7 @@ impl Deployment {
     pub(crate) fn end_hand(&mut self, mind: &str) -> bool {
         match self.hands.remove(mind) {
             Some(mut hand) => {
-                end(&mut [&mut hand.child], HANDS_GRACE);
+                end(&mut [&mut hand.child], HAND_GRACE);
                 true
             }
             None => false,

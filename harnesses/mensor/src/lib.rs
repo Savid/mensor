@@ -116,15 +116,16 @@ templates and models `mind_make` may use.",
         policy::spec()
     }
 
-    // Each daemon starts a host of its own, in a folder of its own; but the hands of two sessions act on the same thing
-    // when a template's harness does.
+    // Each daemon starts a host of its own, in a folder of its own; but two sessions share the watch socket the policy
+    // names, and their hands act on the same thing when a template's harness does.
     fn sessions(policy: &Args) -> Sessions {
         let policy = Policy::read(policy, Path::new("."));
-        if policy
-            .hands
-            .iter()
-            .flat_map(|h| &h.harnesses)
-            .any(deployment::shared)
+        if policy.watch.is_some()
+            || policy
+                .hands
+                .iter()
+                .flat_map(|h| &h.harnesses)
+                .any(deployment::shared)
         {
             Sessions::Shared
         } else {
@@ -151,8 +152,16 @@ templates and models `mind_make` may use.",
     }
 
     fn handle(&mut self, command: &str, args: &Args) -> Reply {
-        if let Some(why) = self.running.as_mut().and_then(Deployment::exited) {
-            return Reply::error(format!("{why}; `stop` ends the session"));
+        // The watch socket lets go of a host that has exited before it is reaped, which frees its pid.
+        if let Some(deployment) = self.running.as_mut()
+            && !watch::alive(deployment.pid())
+        {
+            if let Some(watch) = &self.watch {
+                watch.host(None);
+            }
+            if let Some(why) = deployment.exited() {
+                return Reply::error(format!("{why}; `stop` ends the session"));
+            }
         }
         match command {
             "mind_make" => self.make(args).unwrap_or_else(Reply::from),
@@ -209,7 +218,7 @@ impl Mensor {
                 let token = random(32).map_err(Problem::error)?;
                 let started = Deployment::start(&self.policy, &self.folder, &token, until)?;
                 if let Some(watch) = &self.watch {
-                    watch.host(started.port(), token);
+                    watch.host(Some((started.port(), started.pid(), token)));
                 }
                 running.insert(started)
             }
@@ -312,7 +321,7 @@ impl Mensor {
         let (mut seen, mut ending) = (Vec::new(), Vec::new());
         let failed = loop {
             match api.minds(until) {
-                Ok(minds) => ending = descendants(&minds, &name),
+                Ok(minds) => ending = descendants(&minds, &name, &seen),
                 Err(failure) => break Some(failure.describe()),
             }
             for mind in &ending {
@@ -380,9 +389,9 @@ impl Mensor {
     }
 }
 
-/// The minds among `minds` that `mind` forked or spawned, and theirs: for a root, every mind named after it, so that
-/// one whose parent has ended is found too.
-fn descendants(minds: &[Status], mind: &str) -> Vec<String> {
+/// The minds among `minds` that `mind` forked or spawned, and theirs: for a root, every mind named after it; for a
+/// child, those whose parent is it, one of them, or one `seen` before, so that one whose parent has ended is found too.
+fn descendants(minds: &[Status], mind: &str, seen: &[String]) -> Vec<String> {
     if !mind.contains('.') {
         let prefix = format!("{mind}.");
         return (minds.iter())
@@ -398,7 +407,7 @@ fn descendants(minds: &[Status], mind: &str) -> Vec<String> {
             .filter(|m| {
                 m.parent
                     .as_deref()
-                    .is_some_and(|p| p == mind || found.iter().any(|f| f == p))
+                    .is_some_and(|p| p == mind || found.iter().chain(seen).any(|f| f == p))
             })
             .map(|m| m.name.clone())
             .collect();

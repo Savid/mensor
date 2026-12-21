@@ -39,7 +39,7 @@ mensor hand --mind chief --hand bench --capabilities '' \
 | `mind_make` | `name`, `prompt` (its system prompt), `template` (one the policy's `hands` names), `model` (one the policy allows), `timeout_ms` (60000, at least 1000 and at most 600000) | done once its hand has joined; bound at `timeout_ms`, the hand left to join, or the mind it made ended if no time was left to start one; refused, with nothing done, for a template or model the policy does not name, a name that is taken or ended, a name too long for the sockets of its template's harnesses, or a deployment that holds `max_minds`; error when its hand could not start, the mind it made then ended, so it holds no place |
 | `mind_ask`, `mind_wait`, `mind_read`, `mind_interrupt` | as [mind-harness](../mind)'s, with `mind` always named: a mind made here, or one of its children | as mind-harness's |
 | `minds` | | done: every mind here, with state, hands and length; each hand this session started, with its directory and whether it runs; and the templates and models `mind_make` may use |
-| `mind_end` | `mind` | done once the mind and every mind it forked or spawned, theirs too, have ended, and its hand has stopped. Their histories stay. A mind that has ended already is done again. bound, naming them, when some are still ending after 10 s. |
+| `mind_end` | `mind` | done once the mind and every mind it forked or spawned, theirs too, have ended, and its hand has stopped. Their histories stay. A mind that has ended already is done again. bound, naming them, when some are still ending after 10 s, or when the host could not be asked which are. |
 | `stop` | | done: every hand and the host have ended. The store stays in the session directory. |
 
 A mind's `prompt` is its system prompt: who it is and how it works. `mind_ask` gives it work. `mind_make` again with
@@ -72,10 +72,11 @@ A policy that names one model or hand twice, or one API at two places, makes no 
   `1`, and so on, short for the sockets. So two sessions, or a session started again in one directory, never share
   a store or a hand's directory. A stopped deployment is not opened again. `schema` says `"sessions": "independent"`,
   unless a template's harness acts on something that exists once: one with `share`, or whose own `schema`, under its
-  policy, does not say `independent`, as android-harness's does not. Then two sessions' hands act on the same
-  thing, and it says `shared`.
+  policy, does not say `independent`, as android-harness's does not, or the policy names a `watch` socket, which
+  exists once whatever the session. Then it says `shared`.
 - **The port** is one the system chooses for `mensor serve` (`--listen 127.0.0.1:0`), read from its log. No other
-  process can take it first and be sent the token.
+  process can take it first and be sent the token. The watch socket forwards to it only while the host runs: once it
+  has exited, its port could be anyone's.
 - **No model key.** A model is at a server that needs none, such as a local one. mensor asks an API only when its
   key's variable is set, so the host is given `keyless` in it, and sends that. Every credential mensor knows of, and
   where a model is, is taken out of the environment of each process this starts, and set here or not at all.
@@ -93,11 +94,11 @@ A policy that names one model or hand twice, or one API at two places, makes no 
 With `watch` set, the daemon serves that socket from its start until `stop`, which removes it. It forwards a `GET`
 of `/v1/minds`, `/v1/minds/{m}`, `/v1/minds/{m}/history` or `/v1/minds/{m}/events`, with `?after=N` on the last two,
 to the host, with the daemon's token, and passes the host's answer back as it comes: an event stream follows the
-mind live. Any other method is answered 405, any other path 403, and every request 503 until `mind_make` has started
-the host. Nothing that comes through it prompts, ends or makes a mind, and the token is in no answer.
+mind live. Any other method is answered 405, any other path 403, every request 503 until `mind_make` has started
+the host, and 502 once it has exited. Nothing that comes through it prompts, ends or makes a mind, and the token is in no answer.
 
 It answers while a `mind_ask` or `mind_wait` holds the harness: it is served on threads of its own, at most 8
-watchers at once, each read and write with a deadline. So a dashboard or a grader follows the minds as they work:
+watchers at once, each with 5 s to send its whole request and a deadline on every read and write after. So a dashboard or a grader follows the minds as they work:
 
 ```sh
 curl --unix-socket t/watch.sock http://mensor/v1/minds                          # every mind here
@@ -113,10 +114,12 @@ The host and every hand are the daemon's children. The host is in the daemon's p
 group of its own. Both are started through `setpriv --pdeathsig TERM`, so each is sent SIGTERM when the daemon ends,
 however it ends.
 
-- **`stop`** and **`mind_end`** ask a hand to end with SIGTERM, and `stop` then the host. A hand that ends stops its
-  commands and the harness sessions it started. One that has not ended within 3 s is killed with SIGKILL, and the
-  host 1 s after it. A harness's own `stop`, which the hand runs apart, still ends the daemon the hand was stopping;
-  a hand that stops several harnesses in turn may leave those it had not reached.
+- **`mind_end`** asks the mind's hand to end with SIGTERM. A hand that ends stops its commands, and runs each of its
+  harness sessions' `stop` at once, each killed at 12 s; a hand that has not ended within 13 s is killed with
+  SIGKILL. So "its hand has stopped" holds once `mind_end` says it.
+- **`stop`** asks every hand to end the same way, and then the host, within the 5 s the kit's `stop` waits: a hand
+  that has not ended within 3 s is killed with SIGKILL, and the host 1 s after. A harness session's `stop`, which the
+  hand runs apart, still ends its daemon after the hand is killed.
 - **A `stop` during a request**, as when the hand that called it ends mid-`mind_ask`, cannot be served, since the
   daemon serves one request at a time. Past `stop --timeout`, the kit kills the daemon's group with SIGKILL: the
   host with it. The hands are outside that group, and the daemon's death sends each the SIGTERM it ends on cleanly,

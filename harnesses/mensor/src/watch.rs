@@ -3,8 +3,8 @@
 //! the daemon's token, and nothing else; the token is never sent back.
 //!
 //! The kit's own socket serves one request at a time, and a `mind_wait` holds it for minutes, so this one is served
-//! apart: a thread blocked in `accept`, and a thread per watcher, at most `WATCHERS`, each with one fixed buffer and a
-//! deadline on every read and write.
+//! apart: a thread blocked in `accept`, and a thread per watcher, at most `WATCHERS`, each with one fixed buffer, its
+//! request read within one deadline, and every later read and write within its own.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -13,7 +13,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::fs::Mode;
 use rustix::process::umask;
@@ -25,14 +25,16 @@ const WATCHERS: usize = 8;
 /// The most bytes of a watcher's request head, and the buffer each watcher is served through.
 const HEAD_MAX: usize = 8 * 1024;
 const BUFFER: usize = 16 * 1024;
-/// How long a watcher has to send its request, and to read each part of the answer.
+/// How long a watcher has to send its whole request, and to read each part of the answer.
 const ASKING: Duration = Duration::from_secs(5);
 const READING: Duration = Duration::from_secs(30);
+/// How long the accepting thread reads, and writes, a watcher it refuses.
+const REFUSING: Duration = Duration::from_millis(200);
 /// How long the host has to answer each read: its event streams say something every 15 s.
 const HOST: Duration = Duration::from_mins(1);
 
-/// Where the host is and the token it takes, once it runs.
-type Upstream = Arc<Mutex<Option<(u16, String)>>>;
+/// Where the host is, its process, and the token it takes, while it runs.
+type Upstream = Arc<Mutex<Option<(u16, u32, String)>>>;
 
 /// A watch socket being served.
 pub(crate) struct Watch {
@@ -70,21 +72,32 @@ impl Watch {
         let listener = listener.map_err(|e| format!("cannot serve {}: {e}", path.display()))?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("cannot make {} private: {e}", path.display()))?;
-        let upstream = Upstream::default();
-        let served = Arc::clone(&upstream);
-        std::thread::spawn(move || accept(&listener, &served));
-        Ok(Watch { path, upstream })
+        let watch = Watch {
+            path,
+            upstream: Upstream::default(),
+        };
+        let served = Arc::clone(&watch.upstream);
+        std::thread::Builder::new()
+            .spawn(move || accept(&listener, &served))
+            .map_err(|e| format!("cannot serve {}: {e}", watch.path.display()))?;
+        Ok(watch)
     }
 
-    /// Forwards from now on to the host on `port`, with its `token`.
-    pub(crate) fn host(&self, port: u16, token: String) {
-        *self.upstream.lock().unwrap_or_else(PoisonError::into_inner) = Some((port, token));
+    /// Forwards from now on to the host on `port`, process `pid`, with its `token`; or to none.
+    pub(crate) fn host(&self, host: Option<(u16, u32, String)>) {
+        *self.upstream.lock().unwrap_or_else(PoisonError::into_inner) = host;
     }
 
-    /// Stops serving: the socket is removed, so no watcher reaches it again.
+    /// Stops serving: nothing is forwarded, and the socket is removed, so no watcher reaches it again.
     pub(crate) fn stop(&self) {
-        *self.upstream.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.host(None);
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -95,23 +108,47 @@ fn accept(listener: &UnixListener, upstream: &Upstream) {
         let Ok(mut stream) = stream else { continue };
         if serving.fetch_add(1, Ordering::AcqRel) >= WATCHERS {
             serving.fetch_sub(1, Ordering::AcqRel);
-            let _ = stream.set_write_timeout(Some(ASKING));
-            answer(&mut stream, 503, "too many watchers at once");
+            refuse(&mut stream, "too many watchers at once");
             continue;
         }
-        let (upstream, serving) = (Arc::clone(upstream), Arc::clone(&serving));
-        std::thread::spawn(move || {
-            watcher(stream, &upstream);
+        let (upstream, served) = (Arc::clone(upstream), Arc::clone(&serving));
+        let Ok(mut refused) = stream.try_clone() else {
             serving.fetch_sub(1, Ordering::AcqRel);
+            continue;
+        };
+        let started = std::thread::Builder::new().spawn(move || {
+            watcher(stream, &upstream);
+            served.fetch_sub(1, Ordering::AcqRel);
         });
+        if started.is_err() {
+            serving.fetch_sub(1, Ordering::AcqRel);
+            refuse(&mut refused, "no thread for another watcher");
+        }
     }
+}
+
+/// Answers a watcher 503 on the accepting thread, once what it sent within `REFUSING` is read: a socket closed with a
+/// request unread is reset, and its answer lost.
+fn refuse(stream: &mut UnixStream, why: &str) {
+    let mut head = [0u8; 1024];
+    let until = Instant::now() + REFUSING;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            break;
+        }
+        match stream.read(&mut head) {
+            Ok(read) if read > 0 && !head[..read].ends_with(b"\r\n\r\n") => {}
+            _ => break,
+        }
+    }
+    let _ = stream.set_write_timeout(Some(REFUSING));
+    answer(stream, 503, why);
 }
 
 /// Answers one watcher: its request checked, then forwarded and the host's answer passed back as it comes.
 fn watcher(mut stream: UnixStream, upstream: &Upstream) {
-    if stream.set_read_timeout(Some(ASKING)).is_err()
-        || stream.set_write_timeout(Some(READING)).is_err()
-    {
+    if stream.set_write_timeout(Some(READING)).is_err() {
         return;
     }
     let mut buffer = [0u8; BUFFER];
@@ -119,13 +156,18 @@ fn watcher(mut stream: UnixStream, upstream: &Upstream) {
         Ok(target) => target,
         Err((code, why)) => return answer(&mut stream, code, why),
     };
-    let Some((port, token)) = upstream
+    let Some((port, pid, token)) = upstream
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
     else {
-        return answer(&mut stream, 503, "no host runs yet: mind_make starts one");
+        return answer(&mut stream, 503, "no host runs: mind_make starts one");
     };
+    // The host is the daemon's child, not reaped while it is upstream, so its pid is its own until then; once it has
+    // exited, its port may be anyone's.
+    if !alive(pid) {
+        return answer(&mut stream, 502, "the host has exited");
+    }
     let host = SocketAddr::from(([127, 0, 0, 1], port));
     let mut host = match TcpStream::connect_timeout(&host, ASKING) {
         Ok(host)
@@ -158,6 +200,7 @@ fn watcher(mut stream: UnixStream, upstream: &Upstream) {
 /// or events, from an `after` index if one is named. Else the status and why not.
 fn asked(stream: &mut UnixStream, buffer: &mut [u8]) -> Result<String, (u16, &'static str)> {
     let most = HEAD_MAX.min(buffer.len());
+    let until = Instant::now() + ASKING;
     let mut read = 0;
     let end = loop {
         if let Some(at) = buffer[..read].windows(4).position(|w| w == b"\r\n\r\n") {
@@ -166,7 +209,14 @@ fn asked(stream: &mut UnixStream, buffer: &mut [u8]) -> Result<String, (u16, &'s
         if read == most {
             return Err((431, "the request's head is too long"));
         }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            return Err((408, "the request did not come in time"));
+        }
         match stream.read(&mut buffer[read..most]) {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Err((408, "the request did not come in time"));
+            }
             Ok(0) | Err(_) => return Err((400, "the request ended before its head did")),
             Ok(more) => read += more,
         }
@@ -204,6 +254,17 @@ fn asked(stream: &mut UnixStream, buffer: &mut [u8]) -> Result<String, (u16, &'s
     } else {
         Err((403, "only a mind's status, history and events are watched"))
     }
+}
+
+/// Whether process `pid` runs and has not exited, by its state in `/proc/<pid>/stat`.
+pub(crate) fn alive(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let state = stat
+        .rfind(')')
+        .and_then(|at| stat[at + 1..].split_whitespace().next());
+    !matches!(state, None | Some("Z" | "X"))
 }
 
 /// A short answer of the watch socket's own.

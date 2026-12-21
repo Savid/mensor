@@ -1,8 +1,11 @@
 //! The built binary against harness-kit's conformance check, and what it refuses before it starts anything.
 
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -135,4 +138,49 @@ fn a_policy_that_puts_one_api_at_two_places_makes_no_mind() {
     assert_eq!(code, 64, "{reply}");
     assert!(detail(&reply).contains("two urls"), "{reply}");
     harness(dir.path(), &policy, &["stop"]);
+}
+
+#[test]
+fn the_watch_socket_serves_eight_watchers_and_cuts_one_whose_request_drags() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = json!({"watch": "w.sock"});
+    let (code, reply, _) = harness(dir.path(), &policy, &["minds"]);
+    assert_eq!(code, 0, "{reply}");
+    let socket = dir.path().join("w.sock");
+    let began = Instant::now();
+    let slow: Vec<UnixStream> = (0..8)
+        .map(|_| UnixStream::connect(&socket).unwrap())
+        .collect();
+    // Each sends a byte of its request at a time, never the whole of it.
+    let drips: Vec<UnixStream> = slow.iter().map(|s| s.try_clone().unwrap()).collect();
+    std::thread::spawn(move || {
+        for _ in 0..20 {
+            for mut drip in &drips {
+                let _ = drip.write_all(b"G");
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let mut ninth = UnixStream::connect(&socket).unwrap();
+    ninth.write_all(b"GET /v1/minds HTTP/1.1\r\n\r\n").unwrap();
+    let mut answer = String::new();
+    ninth.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+    for mut stream in slow {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer);
+        assert!(answer.starts_with("HTTP/1.1 408 "), "{answer:?}");
+    }
+    assert!(
+        began.elapsed() < Duration::from_secs(7),
+        "{:?}",
+        began.elapsed()
+    );
+    let (code, _, _) = harness(dir.path(), &policy, &["stop"]);
+    assert_eq!(code, 0);
+    assert!(!socket.exists());
 }

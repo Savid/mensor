@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use harness_kit::{Args, Field, Harness, Reason, Reply, Sessions, Spec};
-use minds_client::api::Api;
+use minds_client::api::{Api, NO_TOKEN};
 use minds_client::{Client, named};
 
 /// The host asked unless the policy names another.
@@ -71,13 +71,21 @@ one and wait for its answer, read its history and interrupt it.";
     }
 
     fn handle(&mut self, command: &str, args: &Args) -> Reply {
-        if command == "minds" {
-            return self.client.list();
+        let mut reply = if command == "minds" {
+            self.client.list()
+        } else {
+            match self.mind(args) {
+                Ok(mind) => self.client.handle(command, &mind, args),
+                Err(why) => Reply::refused(why),
+            }
+        };
+        // The token is this harness's MIND_TOKEN: say how a hand gives it.
+        if reply.stopped.detail == NO_TOKEN {
+            "the host wants a token, and no MIND_TOKEN was given (a hand passes it with \
+`--harness-env NAME=MIND_TOKEN`)"
+                .clone_into(&mut reply.stopped.detail);
         }
-        match self.mind(args) {
-            Ok(mind) => self.client.handle(command, &mind, args),
-            Err(why) => Reply::refused(why),
-        }
+        reply
     }
 
     fn stop(&mut self) -> Reply {
@@ -90,7 +98,10 @@ impl Minds {
     pub fn connect(policy: &Args, token: Option<String>) -> Result<Minds, String> {
         let mind = policy.text("default_mind").map(named).transpose()?;
         Ok(Minds {
-            client: Client::new(Api::new(policy.text("url").unwrap_or(URL), token)?),
+            client: Client::new(
+                Api::new(policy.text("url").unwrap_or(URL), token)
+                    .map_err(|_| "MIND_TOKEN holds a character a header cannot carry")?,
+            ),
             mind,
         })
     }

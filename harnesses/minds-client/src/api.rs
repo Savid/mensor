@@ -23,13 +23,16 @@ const ANSWER_MAX: u64 = 8 * 1024 * 1024;
 /// The most bytes of an error's body, or of `curl`'s own words, read.
 const PROBLEM_MAX: u64 = 64 * 1024;
 /// What follows an answer's body on `curl`'s output: the HTTP status.
-const STATUS_MARK: &str = "\n@@mind-harness-status ";
+const STATUS_MARK: &str = "\n@@minds-client-status ";
 /// A request that may be sent again is, this many more times, this far apart.
 const RETRIES: u32 = 2;
 /// How long to wait before asking again after a failure that may pass.
 pub const RETRY_DELAY: Duration = Duration::from_millis(500);
 /// How many events are read ahead of the caller.
 const AHEAD: usize = 16;
+
+/// What a request the host refused for want of a token is told as.
+pub const NO_TOKEN: &str = "the host wants a token, and none was given";
 
 /// Why a request got no answer it could use.
 #[derive(Debug, PartialEq, Eq)]
@@ -60,11 +63,7 @@ impl Failure {
     pub fn describe(&self) -> String {
         match self {
             Failure::Late => "the host did not answer in the time given".to_owned(),
-            Failure::NoToken => {
-                "the host wants a token, and no MIND_TOKEN was given (a hand passes it with \
-`--harness-env NAME=MIND_TOKEN`)"
-                    .to_owned()
-            }
+            Failure::NoToken => NO_TOKEN.to_owned(),
             Failure::Unreached(why) => format!("the host was not reached: {why}"),
             Failure::Garbled(why) => format!("the host's answer was {why}"),
             Failure::Status(401, _) => "the token is wrong: the host refused it (401)".to_owned(),
@@ -115,7 +114,7 @@ impl Api {
     pub fn new(base: &str, token: Option<String>) -> Result<Api, String> {
         let carried = |c: char| c.is_ascii_graphic() && c != '"' && c != '\\';
         if token.as_ref().is_some_and(|t| !t.chars().all(carried)) {
-            return Err("MIND_TOKEN holds a character a header cannot carry".to_owned());
+            return Err("the token holds a character a header cannot carry".to_owned());
         }
         Ok(Api {
             base: base.trim_end_matches('/').to_owned(),
