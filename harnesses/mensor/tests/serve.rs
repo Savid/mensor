@@ -576,3 +576,69 @@ fn a_host_that_failed_after_it_listened_is_started_afresh() {
     let (code, made) = session.make("judge", "plain");
     assert_eq!(code, 0, "{made}");
 }
+
+#[test]
+#[ignore = "needs mensor in MENSOR_BIN: make test-mensor-harness"]
+fn a_watcher_reads_a_mind_while_a_wait_blocks_and_cannot_prompt_it() {
+    let (port, _) = model();
+    let session = Session::new(json!({
+        "mensor": bin("MENSOR_BIN"),
+        "models": [{"name": "fake", "api": "chat", "url": format!("http://127.0.0.1:{port}/v1")}],
+        "hands": [{"name": "plain"}],
+        "watch": "w.sock",
+    }));
+    let (code, made) = session.make("judge", "plain");
+    assert_eq!(code, 0, "{made}");
+    let (code, asked) = session.run(&[
+        "mind_ask",
+        "--mind",
+        "judge",
+        "--timeout_ms",
+        "0",
+        "slow down",
+    ]);
+    assert_eq!(code, 0, "{asked}");
+    let mut waiting = Command::new(env!("CARGO_BIN_EXE_mensor-harness"))
+        .arg("--dir")
+        .arg(session.dir.path().join("session"))
+        .args(["--json", "--policy", &session.policy.to_string()])
+        .args(["mind_wait", "--mind", "judge", "--timeout_ms", "20000"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+
+    let socket = session.dir.path().join("w.sock");
+    let curl = |args: &[&str]| {
+        let out = Command::new("curl")
+            .args(["-s", "--max-time", "5", "--unix-socket"])
+            .arg(&socket)
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let status: Value = serde_json::from_str(&curl(&["http://watch/v1/minds/judge"])).unwrap();
+    assert_eq!(
+        (status["name"].as_str(), status["state"].as_str()),
+        (Some("judge"), Some("thinking")),
+        "{status}"
+    );
+    assert!(
+        waiting.try_wait().unwrap().is_none(),
+        "the wait ended before the watcher read"
+    );
+    let refused = curl(&[
+        "-X",
+        "POST",
+        "-d",
+        r#"{"text": "x"}"#,
+        "-o",
+        "/dev/null",
+        "-w",
+        "%{http_code}",
+        "http://watch/v1/minds/judge/prompt",
+    ]);
+    assert_eq!(refused, "405");
+    assert!(waiting.wait().unwrap().success());
+}

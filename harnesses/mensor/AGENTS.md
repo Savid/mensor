@@ -15,6 +15,9 @@ written to a file, an argument or a log. Every process it starts loses the envir
 TERM` (`orphan_proof`), so they end with the daemon however it ends; the host stays in the daemon's process group, and
 each hand leads its own, so a SIGKILL of that group never stops a hand before its harnesses' sessions.
 
+The watch socket is the one thing served beside the kit's request loop: on threads of its own, each read and write
+with a deadline, forwarding only the reads `asked` allows. It never returns, logs or writes the token.
+
 `socket_too_long` mirrors where `crates/mensor`'s hand keeps a harness's session, and hand-host's bound on its socket:
 change them together.
 
@@ -23,6 +26,7 @@ change them together.
 | `src/lib.rs` | The commands, the harness the daemon serves, and what `mind_make` and `mind_end` do |
 | `src/policy.rs` | The policy's fields, read, and what makes one that cannot run |
 | `src/deployment.rs` | The host and the hands: started, waited on until they answer or join, and stopped |
+| `src/watch.rs` | The watch socket: read-only requests forwarded to the host with its token, on threads of their own |
 | `tests/policy.rs` | The binary against harness-kit's conformance check, and what it refuses before it starts anything |
 | `tests/serve.rs` | A real `mensor serve`, `mensor hand` and tty-harness with a scripted fake model, and the harness run by a real `mensor hand`: `make test-mensor-harness` |
 

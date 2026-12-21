@@ -18,39 +18,7 @@ const APIS: &[&str] = &["chat", "responses", "messages"];
 
 /// What the policy's schema says it holds.
 pub(crate) fn spec() -> Spec {
-    let harness = vec![
-        Field::line(
-            "name",
-            "The harness's name, the capability it is offered as.",
-            1,
-            64,
-        )
-        .required(),
-        Field::line(
-            "path",
-            "The harness's program, as `mensor hand --harness NAME=PATH` takes it.",
-            1,
-            4096,
-        )
-        .required(),
-        Field::line(
-            "policy",
-            "The policy it runs under, a JSON object on one line.",
-            2,
-            16_384,
-        ),
-        Field::texts(
-            "env",
-            "Variables of this session's environment the harness is given, as `--harness-env` takes them: never a \
-token or a model's key, which `mensor hand` refuses.",
-            32,
-            (1, 128),
-        ),
-        Field::flag(
-            "share",
-            "Let the hand be cloned though the harness's sessions are shared (`--harness-share`).",
-        ),
-    ];
+    let harness = harness();
     let hand = vec![
         Field::line(
             "name",
@@ -107,12 +75,56 @@ Models behind chat and responses share one url, and those behind messages anothe
         200,
     ))
     .field(Field::line(
+        "watch",
+        "A Unix socket to serve, mode 0600, through which the minds' status, history and events are read with a GET \
+while the harness works, relative to where the harness runs; none if not given.",
+        1,
+        200,
+    ))
+    .field(Field::line(
         "dir",
         "Where the hands' directories go, relative to where the harness runs, which it is if not given. A template \
 with a harness needs it short, for the harness's socket.",
         1,
         4096,
     ))
+}
+
+/// The fields of a harness a template's hand runs.
+fn harness() -> Vec<Field> {
+    vec![
+        Field::line(
+            "name",
+            "The harness's name, the capability it is offered as.",
+            1,
+            64,
+        )
+        .required(),
+        Field::line(
+            "path",
+            "The harness's program, as `mensor hand --harness NAME=PATH` takes it.",
+            1,
+            4096,
+        )
+        .required(),
+        Field::line(
+            "policy",
+            "The policy it runs under, a JSON object on one line.",
+            2,
+            16_384,
+        ),
+        Field::texts(
+            "env",
+            "Variables of this session's environment the harness is given, as `--harness-env` takes them: never a \
+token or a model's key, which `mensor hand` refuses.",
+            32,
+            (1, 128),
+        ),
+        Field::flag(
+            "share",
+            "Let the hand be cloned though the harness's sessions are shared (`--harness-share`).",
+        ),
+    ]
 }
 
 /// The policy, read.
@@ -125,6 +137,8 @@ pub(crate) struct Policy {
     pub(crate) mind_tools: Option<String>,
     /// Where the hands' directories go, if the policy says.
     pub(crate) dir: Option<PathBuf>,
+    /// Where the watch socket is served, if the policy says.
+    pub(crate) watch: Option<PathBuf>,
 }
 
 /// A model a mind may ask.
@@ -170,6 +184,7 @@ impl Policy {
             max_forks: policy.int("max_forks").unwrap_or(0),
             mind_tools: policy.text("mind_tools").map(str::to_owned),
             dir: policy.text("dir").map(|d| cwd.join(d)),
+            watch: policy.text("watch").map(|w| cwd.join(w)),
         }
     }
 

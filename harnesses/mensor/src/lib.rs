@@ -6,6 +6,7 @@
 
 mod deployment;
 mod policy;
+mod watch;
 
 use std::fmt::Write as _;
 use std::io::Read;
@@ -37,6 +38,8 @@ pub struct Mensor {
     /// That folder, made absolute, once made.
     hands_dir: Option<PathBuf>,
     running: Option<Deployment>,
+    /// The watch socket, when the policy names one.
+    watch: Option<watch::Watch>,
 }
 
 impl Harness for Mensor {
@@ -136,12 +139,14 @@ templates and models `mind_make` may use.",
         let policy = Policy::read(policy, &cwd);
         let id = random(8)?;
         let hands_base = policy.dir.clone().unwrap_or(cwd);
+        let watch = policy.watch.clone().map(watch::Watch::serve).transpose()?;
         Ok(Mensor {
             policy,
             folder: dir.join(&id),
             hands_base,
             hands_dir: None,
             running: None,
+            watch,
         })
     }
 
@@ -166,6 +171,9 @@ templates and models `mind_make` may use.",
     }
 
     fn stop(&mut self) -> Reply {
+        if let Some(watch) = &self.watch {
+            watch.stop();
+        }
         match self.running.take() {
             Some(mut deployment) => {
                 let hands = deployment.stop();
@@ -192,16 +200,7 @@ impl Mensor {
             Some(dir) => dir.clone(),
             None => next_dir(&self.hands_base),
         };
-        if let Some(why) = template
-            .harnesses
-            .iter()
-            .find_map(|h| socket_too_long(&planned, &name, &h.name))
-        {
-            return Err(Problem::refused(format!(
-                "{name} is too long a name for the template {}: {why}; name it shorter, or give the policy a shorter `dir`",
-                template.name
-            )));
-        }
+        fits(template, &planned, &name)?;
         let wait = args.int("timeout_ms").unwrap_or(MAKE_MS);
         let until = Instant::now() + Duration::from_millis(wait);
         let deployment = match &mut self.running {
@@ -209,6 +208,9 @@ impl Mensor {
             running @ None => {
                 let token = random(32).map_err(Problem::error)?;
                 let started = Deployment::start(&self.policy, &self.folder, &token, until)?;
+                if let Some(watch) = &self.watch {
+                    watch.host(started.port(), token);
+                }
                 running.insert(started)
             }
         };
@@ -392,6 +394,17 @@ fn descendants(minds: &[Status], mind: &str) -> Vec<String> {
             return found;
         }
         found.extend(more);
+    }
+}
+
+/// Whether the sockets of `template`'s harnesses fit, for a mind `name` with its hand in `hands_dir`.
+fn fits(template: &Template, hands_dir: &Path, name: &str) -> Result<(), Problem> {
+    match (template.harnesses.iter()).find_map(|h| socket_too_long(hands_dir, name, &h.name)) {
+        Some(why) => Err(Problem::refused(format!(
+            "{name} is too long a name for the template {}: {why}; name it shorter, or give the policy a shorter `dir`",
+            template.name
+        ))),
+        None => Ok(()),
     }
 }
 

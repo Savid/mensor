@@ -188,6 +188,11 @@ impl Deployment {
         Ok(deployment)
     }
 
+    /// The loopback port the host listens on.
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
     /// Why the host is no longer running, if it is not.
     pub(crate) fn exited(&mut self) -> Option<String> {
         let status = self.host.try_wait().ok()??;

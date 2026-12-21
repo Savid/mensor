@@ -14,7 +14,7 @@ the host.
 cat > policy.json <<'JSON'
 {"models": [{"name": "qwen3", "api": "chat", "url": "http://basalt:8080/v1"}],
  "hands": [{"name": "justice", "capabilities": ["commands", "files"]}, {"name": "judge"}],
- "max_minds": 6, "dir": "t"}
+ "max_minds": 6, "dir": "t", "watch": "t/watch.sock"}
 JSON
 P=@policy.json
 mensor-harness --policy $P mind_make --name justice1 --template justice --model qwen3 \
@@ -59,6 +59,7 @@ Exit codes: 0 done, 2 bound, 3 ended, 1 error (the host or a hand did not start,
 | `max_minds` | How many minds `mind_make` may have made and not ended. 4 if not given, at most 64. |
 | `max_forks` | The host's `--max-forks`: how many child minds each of those minds may make, by forking or spawning, its children's included. 0 if not given. A deployment holds at most `max_minds × (1 + max_forks)` minds. |
 | `mind_tools` | The host's `--mind-tools`, a comma list, such as `spawn,wait,end`. mensor's own default if not given; `""` for none. |
+| `watch` | A Unix socket to serve, mode 0600, relative to where the harness runs, through which the policy's writer reads the minds while the harness works: see Watching. None if not given. |
 | `dir` | Where the hands' directories go, relative to where the harness runs: the calling hand's directory, which it is if not given. Keep it short when a template runs a harness: see Sockets. |
 
 A policy that names one model or hand twice, or one API at two places, makes no mind: `mind_make` is refused with why.
@@ -86,6 +87,25 @@ A policy that names one model or hand twice, or one API at two places, makes no 
   can trace a process of its user reads it there while a request runs.
 - **A mind's hand** holds a token for that mind and its children alone, and runs its commands without it, as every
   `mensor hand` does.
+
+## Watching
+
+With `watch` set, the daemon serves that socket from its start until `stop`, which removes it. It forwards a `GET`
+of `/v1/minds`, `/v1/minds/{m}`, `/v1/minds/{m}/history` or `/v1/minds/{m}/events`, with `?after=N` on the last two,
+to the host, with the daemon's token, and passes the host's answer back as it comes: an event stream follows the
+mind live. Any other method is answered 405, any other path 403, and every request 503 until `mind_make` has started
+the host. Nothing that comes through it prompts, ends or makes a mind, and the token is in no answer.
+
+It answers while a `mind_ask` or `mind_wait` holds the harness: it is served on threads of its own, at most 8
+watchers at once, each read and write with a deadline. So a dashboard or a grader follows the minds as they work:
+
+```sh
+curl --unix-socket t/watch.sock http://mensor/v1/minds                          # every mind here
+curl -N --unix-socket t/watch.sock 'http://mensor/v1/minds/justice1/events?after=0'   # justice1, as it goes
+```
+
+Its path is held to 100 bytes, as the hands' sockets are. A socket a daemon that was killed left there is replaced;
+anything else there stops the daemon from starting.
 
 ## Processes
 
@@ -121,4 +141,5 @@ make test-mensor-harness    # a real `mensor serve`, `mensor hand` and tty-harne
 ```
 
 It needs `mensor`, `curl` and util-linux's `setpriv`. Dependencies are harness-kit, minds-client, serde_json, and
-`rustix` (`process`): to send SIGTERM to what it started, and for `prctl`, to close its memory.
+`rustix`: `process`, to send SIGTERM to what it started, and for `prctl`, to close its memory; and `fs`, for the
+`umask` that makes the watch socket 0600 from the moment it exists.
