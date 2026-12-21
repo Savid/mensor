@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -47,7 +48,8 @@ pub(crate) enum Command {
         seen: u64,
         result: Result<ModelReply, ModelError>,
     },
-    /// A message the mind said reached the mind it was for, or could not.
+    /// A message the mind said reached the mind it was for, or an end the
+    /// child it was for, or neither could.
     Told {
         key: String,
         result: Result<(), Untold>,
@@ -81,8 +83,9 @@ pub(crate) enum Command {
         to: Switch,
         reply: oneshot::Sender<Result<(), Conflict>>,
     },
+    /// Ends the mind: [`Conflict::Ended`] when it had ended already.
     End {
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<Result<(), Conflict>>,
     },
     Status {
         reply: oneshot::Sender<Status>,
@@ -393,11 +396,7 @@ impl Task {
                 let outputs = self.mind.interrupt();
                 self.stop_turn(outputs, "the turn was interrupted").await?;
             }
-            Command::End { reply } => {
-                let outputs = self.mind.end();
-                self.stop_turn(outputs, "the mind ended").await?;
-                let _ = reply.send(());
-            }
+            Command::End { reply } => self.end(reply).await?,
             Command::Release { hand, reply } => match self.mind.release(&hand) {
                 Ok(outputs) => {
                     tracing::info!(mind = %self.name, %hand, "a hand was released");
@@ -436,6 +435,23 @@ impl Task {
         }
         self.perform(outputs).await?;
         let _ = reply.send(());
+        Ok(())
+    }
+
+    /// Ends the mind, and says so on `reply` once its end is stored:
+    /// [`Conflict::Ended`] if it had ended already.
+    async fn end(
+        &mut self,
+        reply: oneshot::Sender<Result<(), Conflict>>,
+    ) -> Result<(), StoreError> {
+        let had = self.mind.state() == State::Ended;
+        let outputs = self.mind.end();
+        self.stop_turn(outputs, "the mind ended").await?;
+        let _ = reply.send(if had {
+            Err(Conflict::Ended(self.name.clone()))
+        } else {
+            Ok(())
+        });
         Ok(())
     }
 
@@ -580,6 +596,10 @@ impl Task {
                     self.store(&mut items).await?;
                     self.tell(to, key, text);
                 }
+                Output::End { mind, key } => {
+                    self.store(&mut items).await?;
+                    self.end_child(mind, key);
+                }
                 Output::Watch {
                     key,
                     minds,
@@ -674,10 +694,34 @@ impl Task {
         let Some(host) = self.host.upgrade() else {
             return;
         };
-        let (host, from, myself) = (Host::from(host), self.name.clone(), self.myself.clone());
+        let (host, from, prompt) = (Host::from(host), self.name.clone(), key.clone());
+        self.answer(key, async move {
+            let said = host.say(&to, Some(prompt), text, Some(from)).await;
+            said.map(|_| ())
+        });
+    }
+
+    /// Ends a child on a task of its own: its end waits for nothing of
+    /// this mind's, nor this mind for its children's.
+    fn end_child(&self, child: Name, key: String) {
+        let Some(host) = self.host.upgrade() else {
+            return;
+        };
+        let host = Host::from(host);
+        tracing::info!(mind = %self.name, %child, "a child is ended");
+        self.answer(key, async move { host.end_once(&child).await });
+    }
+
+    /// Tells the mind under `key` how `done`, a message or an end, went,
+    /// once it has, from a task of its own.
+    fn answer(
+        &self,
+        key: String,
+        done: impl Future<Output = Result<(), HostError>> + Send + 'static,
+    ) {
+        let myself = self.myself.clone();
         tokio::spawn(async move {
-            let result = host.say(&to, Some(key.clone()), text, Some(from)).await;
-            let result = result.map(|_| ()).map_err(|error| match error {
+            let result = done.await.map_err(|error| match error {
                 HostError::Conflict(Conflict::Ended(mind)) => Untold::Ended(mind),
                 other => Untold::Failed(other.to_string()),
             });

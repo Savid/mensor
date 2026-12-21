@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 580" width="880" height="580" role="img" aria-label="You prompt a mind over HTTP. The mind, in the host mensor serve, holds the history, calls the model and stores every item. The model sees two kinds of tools. Hand tools are what the mind&#x27;s hands say they can do, and each runs on a hand as a call. The mind&#x27;s own tools act on the mind: tell and wait reach its parent and children with no hand, fork, spawn and clone_hand have a hand clone itself, and release_hand lets one go. Each hand dials in from wherever it runs.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 580" width="880" height="580" role="img" aria-label="You prompt a mind over HTTP. The mind, in the host mensor serve, holds the history, calls the model and stores every item. The model sees two kinds of tools. Hand tools are what the mind&#x27;s hands say they can do, and each runs on a hand as a call. The mind&#x27;s own tools act on the mind: tell and wait reach its parent and children, and end ends a child, with no hand, fork, spawn and clone_hand have a hand clone itself, and release_hand lets one go. Each hand dials in from wherever it runs.">
   <title>mensor: a mind and its hands</title>
   <style>
     svg {
@@ -127,6 +127,8 @@
   <text x="249.0" y="334.0" class="mono mind" text-anchor="middle">tell</text>
   <rect class="soft k-mind" x="276" y="320" width="42" height="20" rx="10"/>
   <text x="297.0" y="334.0" class="mono mind" text-anchor="middle">wait</text>
+  <rect class="soft k-mind" x="324" y="320" width="42" height="20" rx="10"/>
+  <text x="345.0" y="334.0" class="mono mind" text-anchor="middle">end</text>
   <text x="427" y="334" class="lbl">parent and children · no hand</text>
   <rect class="soft k-mind" x="228" y="346" width="42" height="20" rx="10"/>
   <text x="249.0" y="360.0" class="mono mind" text-anchor="middle">fork</text>

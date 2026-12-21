@@ -1,9 +1,11 @@
 //! What a fork or a spawn makes: its children's names, their shares of
 //! the fork budget, and the first items of each.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use mensor_protocol::{CallId, Name};
 
-use crate::Item;
+use crate::{Item, MindRecord, Origin};
 
 /// A child mind for the host to make, before it performs anything after.
 ///
@@ -59,6 +61,39 @@ pub(crate) fn shares(left: Option<u64>, children: u64) -> (Option<u64>, Option<u
     (Some(share), Some(remains - share * children))
 }
 
+/// The minds of `live`, those that have not ended, with a fork ancestor that
+/// has: each that a host ends before it opens. A mind ends the children it
+/// forked or spawned once its own end is stored, and they theirs, so a host
+/// that stopped in between leaves them so. `minds` is every mind, as a store
+/// lists them; a mind made from another's history has no parent.
+pub fn orphans(minds: &[MindRecord], live: &[Name]) -> Vec<Name> {
+    let live: BTreeSet<&Name> = live.iter().collect();
+    let parents: BTreeMap<&Name, &Name> = minds
+        .iter()
+        .filter_map(|mind| match &mind.origin {
+            Origin::Fork { parent, .. } => Some((&mind.name, parent)),
+            Origin::Root | Origin::From { .. } => None,
+        })
+        .collect();
+    let known: BTreeSet<&Name> = minds.iter().map(|mind| &mind.name).collect();
+    minds
+        .iter()
+        .map(|mind| &mind.name)
+        .filter(|mind| live.contains(mind))
+        .filter(|mind| {
+            let mut at = *mind;
+            while let Some(parent) = parents.get(at) {
+                if known.contains(parent) && !live.contains(parent) {
+                    return true;
+                }
+                at = parent;
+            }
+            false
+        })
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,6 +125,47 @@ mod tests {
             child_name(&longest, 1, 0).unwrap().as_str().len(),
             Name::MAX_LEN
         );
+    }
+
+    #[test]
+    fn a_host_ends_each_live_child_of_a_mind_that_ended_and_no_other() {
+        let fork = |child: &str, parent: &str| MindRecord {
+            origin: Origin::Fork {
+                parent: name(parent),
+                inherited: 3,
+            },
+            ..MindRecord::root(name(child))
+        };
+        let from = MindRecord {
+            origin: Origin::From {
+                from: crate::MadeFrom {
+                    mind: name("m"),
+                    at: 2,
+                    hand: name("a1"),
+                },
+            },
+            ..MindRecord::root(name("r"))
+        };
+        let minds = [
+            MindRecord::root(name("m")),
+            fork("m.aaaaaaaa", "m"),
+            fork("m.bbbbbbbb", "m.aaaaaaaa"),
+            fork("m.cccccccc", "m"),
+            from,
+            MindRecord::root(name("k")),
+            fork("k.aaaaaaaa", "k"),
+        ];
+        let live = |names: &[&str]| names.iter().map(|live| name(live)).collect::<Vec<_>>();
+        // m ended, and its child m.cccccccc too: its live child is ended,
+        // and that child's child with it, and a mind made from m is none.
+        let after_m = live(&["m.aaaaaaaa", "m.bbbbbbbb", "r", "k", "k.aaaaaaaa"]);
+        assert_eq!(
+            orphans(&minds, &after_m),
+            [name("m.aaaaaaaa"), name("m.bbbbbbbb")]
+        );
+        let after_child = live(&["m.bbbbbbbb", "r", "k", "k.aaaaaaaa"]);
+        assert_eq!(orphans(&minds, &after_child), [name("m.bbbbbbbb")]);
+        assert!(orphans(&minds, &live(&["r", "k", "k.aaaaaaaa"])).is_empty());
     }
 
     #[test]

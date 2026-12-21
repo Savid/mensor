@@ -14,7 +14,8 @@ const MAX_CALLS: usize = MAX_PERIOD * ATTEMPTS;
 const MAX_ITEMS: usize = MAX_CALLS * 5;
 
 /// An outstanding stop is a property of the stored turn, including while
-/// a summary is being written. A new prompt supersedes it.
+/// a summary is being written or a failure that may pass is waited out. A
+/// new prompt supersedes it.
 pub(crate) fn finishing(items: &[Item]) -> bool {
     items
         .iter()
@@ -22,6 +23,9 @@ pub(crate) fn finishing(items: &[Item]) -> bool {
         .find_map(|item| match item {
             Item::Stalled { .. } => Some(true),
             Item::Summary { .. }
+            | Item::Failed {
+                retry_ms: Some(_), ..
+            }
             | Item::Trimmed { .. }
             | Item::ImagesTrimmed { .. }
             | Item::Attached { .. }

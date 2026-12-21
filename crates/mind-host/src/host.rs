@@ -8,7 +8,7 @@ use std::time::Duration;
 use mensor_api::{Made, MindStatus, PAGE, Prompted, Token};
 use mensor_mind::{
     Conflict, Item, MadeFrom, Mind, MindRecord, MindSettings, NoHand, Origin, Report, Settings,
-    State, Store, StoreError, Switch, Unbranched, in_force,
+    State, Store, StoreError, Switch, Unbranched, in_force, orphans,
 };
 use mensor_protocol::{FromHand, Hello, InvalidName, Name, Refusal};
 use tokio::net::TcpListener;
@@ -242,8 +242,11 @@ impl std::fmt::Debug for Connection {
 impl Host {
     /// Opens a host over a store. A mind with something to do that waits
     /// for no hand is woken soon after: one saying a message, waiting for
-    /// its children, or with its model to ask and every hand let go. Every
-    /// other mind rests until a hand dials in or something is asked of it.
+    /// its children, or with its model to ask and every hand let go. One
+    /// with a fork ancestor that has ended is ended before this returns,
+    /// as that ancestor's end would have ended it had the host not stopped
+    /// first. Every other mind rests until a hand dials in or something is
+    /// asked of it.
     pub async fn open(
         store: Arc<dyn Store>,
         model: Arc<dyn Model>,
@@ -290,21 +293,30 @@ impl Host {
         let host = Self {
             inner: Arc::new(inner),
         };
+        host.end_orphans().await;
         host.resume();
         Ok(host)
     }
 
     /// Wakes, in the background, every mind that has something to do and
     /// waits for no hand. A mind whose history cannot be read is left to
-    /// rest, and fails when something wakes it.
+    /// rest, and fails when something wakes it, and so is one with a fork
+    /// ancestor that has ended, which `open` could not end.
     fn resume(&self) {
         let host = self.clone();
         tokio::spawn(async move {
+            let minds: Vec<MindRecord> = {
+                let minds = host.inner.minds.lock().await;
+                minds.values().map(|slot| slot.record.clone()).collect()
+            };
             let store = Arc::clone(&host.inner.store);
             let working = blocking(move || {
-                // A mind that has ended has nothing to do.
+                // A mind that has ended has nothing to do, and nor has one
+                // that should have.
                 let live = store.live()?;
-                let working = live.into_iter().filter(|name| match store.recent(name) {
+                let orphans = orphans(&minds, &live);
+                let live = live.into_iter().filter(|name| !orphans.contains(name));
+                let working = live.filter(|name| match store.recent(name) {
                     Ok(latest) => {
                         let status = Mind::status(name.clone(), latest);
                         matches!(
@@ -911,11 +923,22 @@ impl Host {
         Ok(())
     }
 
-    /// Ends a mind: its turn stops, every hand is let go, and from then on
-    /// it asks its model nothing and takes no prompt. Its history stays,
-    /// and so do the minds that share it. Ending one that has ended does
-    /// nothing.
+    /// Ends a mind: its turn stops, every hand is let go, and from then on it
+    /// asks its model nothing and takes no prompt. Once its end is stored,
+    /// every child it forked or spawned is ended, and theirs, each on a task
+    /// of its own; a mind made from its history is no kin, and carries on.
+    /// Its history stays. Ending one that has ended does nothing.
     pub async fn end(&self, name: &Name) -> Result<MindStatus, HostError> {
+        match self.end_once(name).await {
+            Ok(()) | Err(HostError::Conflict(Conflict::Ended(_))) => {}
+            Err(error) => return Err(error),
+        }
+        self.mind(name).await
+    }
+
+    /// Ends a mind, as [`Host::end`] does: [`Conflict::Ended`] if it had
+    /// ended already.
+    pub(crate) async fn end_once(&self, name: &Name) -> Result<(), HostError> {
         let commands = self.reach(name).await?;
         let (reply, answer) = oneshot::channel();
         let stopped = || HostError::Stopped(name.clone());
@@ -923,8 +946,34 @@ impl Host {
             .send(Command::End { reply })
             .map_err(|_| stopped())?;
         drop(commands);
-        answer.await.map_err(|_| stopped())?;
-        self.mind(name).await
+        Ok(answer.await.map_err(|_| stopped())??)
+    }
+
+    /// Ends every live mind with a fork ancestor that has ended
+    /// ([`orphans`]), as a host that stopped before a mind's end reached
+    /// its descendants leaves them, each before it runs or takes a hand.
+    async fn end_orphans(&self) {
+        let minds: Vec<MindRecord> = {
+            let minds = self.inner.minds.lock().await;
+            minds.values().map(|slot| slot.record.clone()).collect()
+        };
+        let store = Arc::clone(&self.inner.store);
+        let orphans = blocking(move || Ok(orphans(&minds, &store.live()?)))
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "the minds that have not ended could not be read");
+                Vec::new()
+            });
+        for name in orphans {
+            tracing::info!(mind = %name, "a mind whose forebear has ended is ended");
+            // One may have ended as its parent ended.
+            match self.end_once(&name).await {
+                Ok(()) | Err(HostError::Conflict(Conflict::Ended(_))) => {}
+                Err(error) => {
+                    tracing::warn!(mind = %name, %error, "a mind whose forebear has ended could not be ended");
+                }
+            }
+        }
     }
 
     /// Connects a hand that has said `hello`, over whatever carries it.
@@ -1261,6 +1310,83 @@ mod tests {
         );
         // The prompts, and one step that saw both.
         assert_eq!(status.length, 5);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_opens_ends_what_an_ended_mind_forked_before_any_of_it_runs() {
+        // The host stopped once `m`'s end was stored, before its child
+        // ended. The child's child let its one hand go, and holds a prompt
+        // it has not answered: it would ask its model as it woke.
+        let store = Arc::new(mensor_mind::MemoryStore::new());
+        let (child, grandchild) = (name("m.aaaaaaaa"), name("m.bbbbbbbb"));
+        let fork = |mind: &Name, parent: &Name| MindRecord {
+            origin: Origin::Fork {
+                parent: parent.clone(),
+                inherited: 0,
+            },
+            ..MindRecord::root(mind.clone())
+        };
+        let (parted, forked) = (
+            |parent: &Name| Item::Parted {
+                parent: parent.clone(),
+                left: None,
+                last_call: None,
+                child: None,
+            },
+            |child: &Name| Item::Forked {
+                children: vec![child.clone()],
+                left: None,
+            },
+        );
+        let asking = [
+            Item::Attached {
+                hand: name("vm"),
+                boot: "b".into(),
+                capabilities: Vec::new(),
+            },
+            Item::Released {
+                hand: name("vm"),
+                reason: "gone".into(),
+            },
+            Item::Prompt {
+                key: None,
+                text: "go on".into(),
+                from: None,
+            },
+        ];
+        let made = [
+            (
+                MindRecord::root(name("m")),
+                vec![forked(&child), Item::Ended],
+            ),
+            (
+                fork(&child, &name("m")),
+                vec![parted(&name("m")), forked(&grandchild)],
+            ),
+            (
+                fork(&grandchild, &child),
+                [vec![parted(&child)], asking.to_vec()].concat(),
+            ),
+        ];
+        for (record, items) in made {
+            store.create(&record, &items).unwrap();
+        }
+        let model = Arc::new(Stalling::default());
+        let host = Host::open(
+            store.clone(),
+            Arc::clone(&model) as Arc<dyn Model>,
+            Config::default(),
+        )
+        .await
+        .unwrap();
+        for ended in [&child, &grandchild] {
+            let history = store.read(ended, 0, usize::MAX).unwrap();
+            assert_eq!(history.last(), Some(&Item::Ended), "{ended}");
+        }
+        assert!(host.minds().await.unwrap().is_empty());
+        // Nothing woken asks anything afterwards either.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(model.seen.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
