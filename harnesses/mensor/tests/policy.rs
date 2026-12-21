@@ -39,7 +39,7 @@ fn the_binary_keeps_the_contract_and_its_sessions_are_independent() {
     assert_eq!(schema["sessions"], "independent");
     // A watch socket is the session's own, so a policy with one leaves the sessions independent.
     let out = Command::new(BIN)
-        .args(["--policy", r#"{"watch": "w"}"#, "schema"])
+        .args(["--policy", r#"{"watch": "/w"}"#, "schema"])
         .output()
         .unwrap();
     let schema: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -150,7 +150,7 @@ fn a_policy_that_puts_one_api_at_two_places_makes_no_mind() {
 #[test]
 fn the_watch_socket_serves_eight_watchers_and_cuts_one_whose_request_drags() {
     let dir = tempfile::tempdir().unwrap();
-    let policy = json!({"watch": "w"});
+    let policy = json!({"watch": dir.path().join("w")});
     let (code, reply, _) = harness(dir.path(), &policy, &["minds"]);
     assert_eq!(code, 0, "{reply}");
     let socket = PathBuf::from(reply["facts"]["watch"].as_str().unwrap());

@@ -76,9 +76,9 @@ Models behind chat and responses share one url, and those behind messages anothe
     ))
     .field(Field::line(
         "watch",
-        "A folder in which each session serves a Unix socket of its own, `<session id>.sock`, mode 0600, through \
-which the minds' status, history and events are read with a GET while the harness works; `minds` says which is this \
-session's. Relative to where the harness runs; none if not given.",
+        "A short absolute folder in which each session serves a Unix socket of its own, `<session id>.sock`, mode \
+0600, through which the minds' status, history and events are read with a GET while the harness works; `minds` says \
+which is this session's. None if not given.",
         1,
         200,
     ))
@@ -166,8 +166,18 @@ pub(crate) struct HarnessUse {
 }
 
 impl Policy {
-    /// Reads the policy the kit checked against [`spec`], relative paths from `cwd`.
-    pub(crate) fn read(policy: &Args, cwd: &Path) -> Policy {
+    /// Reads the policy the kit checked against [`spec`], a relative `dir` from `cwd`. A relative `watch` is refused:
+    /// each clone of a hand runs from a directory of its own, so it would put each copy's socket somewhere else.
+    pub(crate) fn read(policy: &Args, cwd: &Path) -> Result<Policy, String> {
+        let watch = policy.text("watch").map(PathBuf::from);
+        if let Some(watch) = &watch
+            && !watch.is_absolute()
+        {
+            return Err(format!(
+                "the policy's watch {} is not an absolute folder: give it a short absolute one",
+                watch.display()
+            ));
+        }
         let models = policy
             .objects("models")
             .iter()
@@ -177,7 +187,7 @@ impl Policy {
                 url: text(m, "url"),
             })
             .collect();
-        Policy {
+        Ok(Policy {
             mensor: policy.text("mensor").unwrap_or("mensor").to_owned(),
             models,
             hands: policy.objects("hands").iter().map(hand).collect(),
@@ -185,8 +195,8 @@ impl Policy {
             max_forks: policy.int("max_forks").unwrap_or(0),
             mind_tools: policy.text("mind_tools").map(str::to_owned),
             dir: policy.text("dir").map(|d| cwd.join(d)),
-            watch: policy.text("watch").map(|w| cwd.join(w)),
-        }
+            watch,
+        })
     }
 
     /// Why `mensor serve` and `mensor hand` could not run as the policy says, if they could not: a model or hand named

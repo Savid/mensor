@@ -14,7 +14,7 @@ the host.
 cat > policy.json <<'JSON'
 {"models": [{"name": "qwen3", "api": "chat", "url": "http://basalt:8080/v1"}],
  "hands": [{"name": "justice", "capabilities": ["commands", "files"]}, {"name": "judge"}],
- "max_minds": 6, "dir": "t", "watch": "t/watch"}
+ "max_minds": 6, "dir": "t", "watch": "/tmp/court"}
 JSON
 P=@policy.json
 mensor-harness --policy $P mind_make --name justice1 --template justice --model qwen3 \
@@ -59,10 +59,11 @@ Exit codes: 0 done, 2 bound, 3 ended, 1 error (the host or a hand did not start,
 | `max_minds` | How many minds `mind_make` may have made and not ended. 4 if not given, at most 64. |
 | `max_forks` | The host's `--max-forks`: how many child minds each of those minds may make, by forking or spawning, its children's included. 0 if not given. A deployment holds at most `max_minds × (1 + max_forks)` minds. |
 | `mind_tools` | The host's `--mind-tools`, a comma list, such as `spawn,wait,end`. mensor's own default if not given; `""` for none. |
-| `watch` | A folder, relative to where the harness runs, in which each session serves a Unix socket of its own, mode 0600, through which the policy's writer reads the minds while the harness works: see Watching. None if not given. |
+| `watch` | A short absolute folder in which each session serves a Unix socket of its own, mode 0600, through which the policy's writer reads the minds while the harness works: see Watching. None if not given; a relative one stops the daemon from starting, since each clone of a hand runs from a folder of its own. |
 | `dir` | Where the hands' directories go, relative to where the harness runs: the calling hand's directory, which it is if not given. Keep it short when a template runs a harness: see Sockets. |
 
 A policy that names one model or hand twice, or one API at two places, makes no mind: `mind_make` is refused with why.
+The daemon does not start where it runs, `dir` or `watch` is not a UTF-8 path, since its replies name them.
 
 ## What it keeps where
 
@@ -72,8 +73,9 @@ A policy that names one model or hand twice, or one API at two places, makes no 
   `1`, and so on, short for the sockets. So two sessions, or a session started again in one directory, never share
   a store or a hand's directory. A stopped deployment is not opened again. `schema` says `"sessions": "independent"`,
   unless a template's harness acts on something that exists once: one with `share`, or whose own `schema`, under its
-  policy, does not say `independent`, as android-harness's does not. Then it says `shared`. A `watch` folder
-  changes nothing, since each session serves a socket of its own there.
+  policy, does not say `independent`, as android-harness's does not, or has not said within 5 s, every harness
+  asked once per policy and all by one deadline. Then it says `shared`. A `watch` folder changes nothing, since each
+  session serves a socket of its own there.
 - **The port** is one the system chooses for `mensor serve` (`--listen 127.0.0.1:0`), read from its log. No other
   process can take it first and be sent the token. The watch socket forwards to it only while the host runs: once it
   has exited, its port could be anyone's.
@@ -108,7 +110,7 @@ curl --unix-socket "$S" http://mensor/v1/minds                                  
 curl -N --unix-socket "$S" 'http://mensor/v1/minds/justice1/events?after=0'       # justice1, as it goes
 ```
 
-The socket's whole path is held to 100 bytes, as the hands' sockets are, so `watch`, made absolute, has 78 at most.
+The socket's whole path is held to 100 bytes, as the hands' sockets are, so `watch` has 78 at most.
 A daemon that was killed leaves its socket behind, refusing every connection.
 
 ## Processes

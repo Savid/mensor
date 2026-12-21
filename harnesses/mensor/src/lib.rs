@@ -117,26 +117,44 @@ templates and models `mind_make` may use, and this session's watch socket if the
     }
 
     // Each daemon starts a host of its own, in a folder of its own, and serves a watch socket of its own; but two
-    // sessions' hands act on the same thing when a template's harness does.
+    // sessions' hands act on the same thing when a template's harness does. Each harness is asked once for each policy
+    // it runs under, all by one deadline.
     fn sessions(policy: &Args) -> Sessions {
-        let policy = Policy::read(policy, Path::new("."));
-        if policy
-            .hands
-            .iter()
-            .flat_map(|h| &h.harnesses)
-            .any(deployment::shared)
-        {
-            Sessions::Shared
-        } else {
-            Sessions::Independent
+        let Ok(policy) = Policy::read(policy, Path::new(".")) else {
+            return Sessions::Shared;
+        };
+        let until = Instant::now() + deployment::SCHEMA;
+        let mut asked = Vec::new();
+        for harness in policy.hands.iter().flat_map(|h| &h.harnesses) {
+            let probe = (harness.path.as_str(), harness.policy.as_deref());
+            if asked.contains(&probe) && !harness.share {
+                continue;
+            }
+            if deployment::shared(harness, until) {
+                return Sessions::Shared;
+            }
+            asked.push(probe);
         }
+        Sessions::Independent
     }
 
     fn open(dir: &Path, policy: &Args) -> Result<Mensor, String> {
         undumpable()?;
         let cwd =
             std::env::current_dir().map_err(|e| format!("cannot tell where this runs: {e}"))?;
-        let policy = Policy::read(policy, &cwd);
+        let policy = Policy::read(policy, &cwd)?;
+        // The facts name these paths, and a path that is not UTF-8 cannot be said in JSON.
+        for path in [Some(&cwd), policy.dir.as_ref(), policy.watch.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if path.to_str().is_none() {
+                return Err(format!(
+                    "{} is not a UTF-8 path, so no reply could name it",
+                    path.display()
+                ));
+            }
+        }
         let id = random(8)?;
         let hands_base = policy.dir.clone().unwrap_or(cwd);
         let watch = (policy.watch.as_deref())
@@ -518,6 +536,12 @@ fn hands_dir(base: &Path, made: &mut Option<PathBuf>) -> Result<PathBuf, Problem
     };
     std::fs::create_dir_all(base).map_err(failed)?;
     let base = base.canonicalize().map_err(failed)?;
+    if base.to_str().is_none() {
+        return Err(Problem::error(format!(
+            "{} is not a UTF-8 path",
+            base.display()
+        )));
+    }
     for n in 0..u32::MAX {
         let dir = base.join(n.to_string());
         match std::fs::create_dir(&dir) {
