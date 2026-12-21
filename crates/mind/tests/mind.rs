@@ -1475,6 +1475,18 @@ fn visual_loop_cannot_be_overridden_by_an_unrequested_tool_use() {
 }
 
 #[test]
+fn visual_loop_holds_through_a_failure_the_mind_waits_out() {
+    let mut host = stalled();
+    let (at, _) = fail_for_now(&mut host, None).expect("the mind waits");
+    let outputs = host.mind.retry(at);
+    host.perform(outputs);
+    assert!(finishing(host.asked.last().unwrap()));
+    host.sent();
+    host.reply(vec![bash("unexpected", "do it again")]);
+    assert!(host.sent().is_empty());
+}
+
+#[test]
 fn visual_loop_can_be_interrupted_by_a_new_prompt() {
     let mut host = stalled();
     let seen = host.asked.last().unwrap().seen;
