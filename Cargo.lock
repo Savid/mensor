@@ -1238,9 +1238,18 @@ name = "mind-harness"
 version = "0.1.0"
 dependencies = [
  "harness-kit",
- "serde",
+ "minds-client",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "minds-client"
+version = "0.1.0"
+dependencies = [
+ "harness-kit",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

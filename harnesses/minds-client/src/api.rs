@@ -159,6 +159,17 @@ impl Api {
         self.call("POST", &format!("/v1/minds/{mind}/interrupt"), None, until)
     }
 
+    /// `PUT /v1/minds/{m}` with `settings`, such as its model and system prompt: the mind as it is after. Made the same
+    /// way before, it is answered the same; made otherwise, 409.
+    pub fn make(&self, mind: &str, settings: &Value, until: Instant) -> Result<Status, Failure> {
+        self.call("PUT", &format!("/v1/minds/{mind}"), Some(settings), until)
+    }
+
+    /// `POST /v1/minds/{m}/end`: the mind as it is after. It takes no prompt from then on.
+    pub fn end(&self, mind: &str, until: Instant) -> Result<Status, Failure> {
+        self.call("POST", &format!("/v1/minds/{mind}/end"), None, until)
+    }
+
     /// `GET /v1/minds/{m}/events?after=`: the history from index `after` on, each item as it is stored, until
     /// `until`. Each event is read to a bound, so no page of them is ever too big to read.
     pub fn events(&self, mind: &str, after: u64, until: Instant) -> Result<Events, Failure> {

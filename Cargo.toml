@@ -24,6 +24,7 @@ mensor-protocol = { path = "crates/protocol" }
 mensor-store-postgres = { path = "crates/store-postgres" }
 mensor-store-sqlite = { path = "crates/store-sqlite" }
 harness-kit = { path = "harnesses/kit" }
+minds-client = { path = "harnesses/minds-client" }
 
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 # Tool images use the same base64 version as axum.
