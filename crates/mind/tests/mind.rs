@@ -3263,13 +3263,14 @@ fn a_tool_use_that_names_no_hand_runs_on_the_only_hand_that_can_do_it() {
 
 #[test]
 fn operations_that_qualify_to_one_name_are_shown_and_called_apart() {
-    // jobs.fork is jobs_fork, as fork is the mind's own, and
-    // other.jobs_fork would be jobs_fork too.
+    // jobs.spawn would be jobs_spawn, as spawn is the mind's own, and so is
+    // other.jobs_spawn: other.jobs_spawn keeps it, as it was its name before
+    // spawn was a mind tool.
     let mut host = Host::new();
     let mut jobs = hand("a1", "boot-a");
     jobs.capabilities = vec![
-        capability("jobs", "fork"),
-        capability("other", "jobs_fork"),
+        capability("jobs", "spawn"),
+        capability("other", "jobs_spawn"),
         capability(CLONE, CLONE),
     ];
     host.attach(&jobs);
@@ -3278,14 +3279,14 @@ fn operations_that_qualify_to_one_name_are_shown_and_called_apart() {
         .iter()
         .map(|tool| tool.name.clone())
         .collect();
-    assert_eq!(shown, ["jobs_fork", "other_jobs_fork"]);
+    assert_eq!(shown, ["jobs_spawn_2", "jobs_spawn"]);
 
     let operation = |name: &str| Block::ToolUse {
         id: format!("tu_{name}"),
         name: name.into(),
         input: json!({}),
     };
-    host.reply(vec![operation("jobs_fork"), operation("other_jobs_fork")]);
+    host.reply(vec![operation("jobs_spawn_2"), operation("jobs_spawn")]);
     let sent = |id, capability: &str, operation: &str| {
         FromMind::Call(Call {
             id,
@@ -3294,9 +3295,9 @@ fn operations_that_qualify_to_one_name_are_shown_and_called_apart() {
             input: json!({}),
         })
     };
-    assert_eq!(host.sent(), vec![sent(1, "jobs", "fork")]);
+    assert_eq!(host.sent(), vec![sent(1, "jobs", "spawn")]);
     host.result(1, json!("ok"));
-    assert_eq!(host.sent(), vec![ack(&[1]), sent(2, "other", "jobs_fork")]);
+    assert_eq!(host.sent(), vec![ack(&[1]), sent(2, "other", "jobs_spawn")]);
 }
 
 #[test]

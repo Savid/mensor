@@ -447,6 +447,22 @@ impl Table {
         if let Some(exact) = self.entries.iter().find(|(tool, ..)| tool.name == name) {
             return vec![found(exact)];
         }
+        self.formerly(name).into_iter().map(found).collect()
+    }
+
+    /// The names `hand`'s tools that `name` named before hands came or
+    /// went have now.
+    pub(crate) fn renamed(&self, name: &str, hand: &Name) -> Vec<&str> {
+        self.formerly(name)
+            .into_iter()
+            .filter(|(_, _, holders)| holders.contains(hand))
+            .map(|(tool, ..)| tool.name.as_str())
+            .collect()
+    }
+
+    /// Each hand tool `name` named before hands came or went, by its
+    /// operation alone or as `<capability>_<operation>`.
+    fn formerly(&self, name: &str) -> Vec<&(Tool, Does, Vec<Name>)> {
         self.entries
             .iter()
             .filter(|entry| {
@@ -458,7 +474,6 @@ impl Table {
                             == Some(operation)
                 })
             })
-            .map(found)
             .collect()
     }
 }
@@ -466,20 +481,24 @@ impl Table {
 /// The name each of `operations`, given as capability and operation, is
 /// shown by: its operation alone, or `<capability>_<operation>` when another
 /// operation or one of the mind's own tools has that name. When that still
-/// gives two the same name, a qualified name keeps it over an operation
-/// alone, and of two qualified ones the first by capability and operation
-/// keeps it. The other takes `<capability>_<operation>`, or that with the
-/// lowest number from 2 that is free. So no two tools share a name, a name
-/// changes only where two met, and names depend on the operations offered,
-/// never on which hands offer them.
+/// gives two the same name, one qualified only because a mind tool has its
+/// operation's name gives way to every other, so a mind tool added in a
+/// later version never hands a name the model was shown to another
+/// operation. Next a qualified name keeps it over an operation alone, and
+/// of two qualified ones the first by capability and operation keeps it.
+/// The other takes `<capability>_<operation>`, or that with the lowest
+/// number from 2 that is free. So no two tools share a name, a name changes
+/// only where two met, and names depend on the operations offered, never on
+/// which hands offer them.
 fn tool_names(operations: &[(&str, &str)]) -> Vec<String> {
+    let reserved = |name: &str| MindTool::ALL.iter().any(|tool| tool.name() == name);
     let shared = |name: &str| {
         operations
             .iter()
             .filter(|(_, operation)| *operation == name)
             .count()
             > 1
-            || MindTool::ALL.iter().any(|tool| tool.name() == name)
+            || reserved(name)
     };
     let qualified = |(capability, operation): (&str, &str)| format!("{capability}_{operation}");
     let mut names: Vec<String> = operations
@@ -493,7 +512,10 @@ fn tool_names(operations: &[(&str, &str)]) -> Vec<String> {
         })
         .collect();
     let mut order: Vec<usize> = (0..operations.len()).collect();
-    order.sort_by_key(|&at| (!shared(operations[at].1), operations[at]));
+    order.sort_by_key(|&at| {
+        let operation = operations[at].1;
+        (reserved(operation), !shared(operation), operations[at])
+    });
     let mut taken: BTreeSet<String> = MindTool::ALL
         .iter()
         .map(|tool| tool.name().to_owned())
@@ -587,6 +609,8 @@ pub(crate) fn abilities(capabilities: &[CapabilityDecl]) -> (Vec<&str>, bool) {
 #[cfg(test)]
 mod tests {
     use mensor_protocol::OperationDecl;
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, RngSeed};
 
     use super::*;
 
@@ -753,5 +777,95 @@ mod tests {
         assert_eq!(rest, json!({"command": "ls"}));
         assert_eq!(split(&json!({"command": "ls"})).0, None);
         assert_eq!(split(&json!({"hand": 7})).0, Some(Err("7".into())));
+    }
+
+    /// The seed every property here starts from, unless `PROPTEST_RNG_SEED`
+    /// says another: the same as the mind's tests'.
+    const PROPERTY_SEED: u64 = 0x6d65_6e73_6f72;
+
+    /// Properties run 256 cases from [`PROPERTY_SEED`], the same each run,
+    /// unless `PROPTEST_CASES` or `PROPTEST_RNG_SEED` say otherwise.
+    fn config() -> Config {
+        let mut config = Config {
+            failure_persistence: None,
+            ..Config::default()
+        };
+        if std::env::var_os("PROPTEST_CASES").is_none() {
+            config.cases = 256;
+        }
+        if std::env::var_os("PROPTEST_RNG_SEED").is_none() {
+            config.rng_seed = RngSeed::Fixed(PROPERTY_SEED);
+        }
+        config
+    }
+
+    /// Names that meet once qualified, numbered, or as a mind tool's.
+    const CAPABILITIES: [&str; 7] = ["a", "a_b", "b", "jobs", "other", "release", "x"];
+    const OPERATIONS: [&str; 15] = [
+        "b",
+        "b_c",
+        "c",
+        "a_b_c",
+        "a_b_c_2",
+        "fork",
+        "jobs_fork",
+        "jobs_fork_2",
+        "other_jobs_fork",
+        "hand",
+        "release_hand",
+        "wait",
+        "end",
+        "jobs_end",
+        "spawn",
+    ];
+
+    /// What a hand can do: some of those operations, and perhaps clone.
+    fn any_hand() -> impl Strategy<Value = Vec<CapabilityDecl>> {
+        let pairs = (0..CAPABILITIES.len(), 0..OPERATIONS.len());
+        (proptest::collection::btree_set(pairs, 0..12), any::<bool>()).prop_map(
+            |(pairs, clones)| {
+                let mut capabilities: Vec<CapabilityDecl> = CAPABILITIES
+                    .iter()
+                    .enumerate()
+                    .map(|(at, name)| {
+                        let operations: Vec<&str> = pairs
+                            .iter()
+                            .filter(|(of, _)| *of == at)
+                            .map(|(_, operation)| OPERATIONS[*operation])
+                            .collect();
+                        capability(name, &operations)
+                    })
+                    .filter(|capability| !capability.operations.is_empty())
+                    .collect();
+                if clones {
+                    capabilities.push(capability(CLONE, &[CLONE]));
+                }
+                capabilities
+            },
+        )
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn whatever_hands_offer_each_tool_has_a_name_of_its_own_that_finds_it(
+            hands in proptest::collection::vec(any_hand(), 1..4),
+        ) {
+            let named: Vec<Name> = (1..=hands.len()).map(|n| name(&format!("h{n}"))).collect();
+            let table = Table::new(
+                named.iter().zip(&hands).map(|(hand, can)| (hand, can.as_slice())),
+                true,
+                true,
+                &MindTool::ALL,
+            );
+            let shown = names(&table);
+            let unique: BTreeSet<&String> = shown.iter().collect();
+            prop_assert_eq!(unique.len(), shown.len(), "{:?}", shown);
+            for (tool, does, _) in &table.entries {
+                let found = table.find(&tool.name).map(|(found, _)| found);
+                prop_assert_eq!(found, Some(does), "{}", tool.name);
+            }
+        }
     }
 }

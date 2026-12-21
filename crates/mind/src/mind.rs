@@ -874,7 +874,7 @@ impl Mind {
                 let hand = match (split(input).0, table.find(name)) {
                     (Some(Ok(hand)), _) => Some(hand),
                     (_, Some((Does::Hand { .. }, holders))) => {
-                        self.hand_for(None, at, holders, name).ok()
+                        self.hand_for(&table, None, at, holders, name).ok()
                     }
                     (_, Some((Does::Mind(_), cloners))) => self.only_cloner(at, cloners),
                     _ => None,
@@ -2512,7 +2512,7 @@ impl Mind {
                     capability,
                     operation,
                 } => {
-                    let hand = match self.hand_for(named, stored, holders, name) {
+                    let hand = match self.hand_for(&table, named, stored, holders, name) {
                         Ok(hand) => hand,
                         Err(why) => return skip(why),
                     };
@@ -2844,7 +2844,7 @@ impl Mind {
                 "{tool} is not a hand tool: give tool as one of your hand tools"
             ));
         };
-        let hand = match self.hand_for(named, stored, holders, tool) {
+        let hand = match self.hand_for(table, named, stored, holders, tool) {
             Ok(hand) => hand,
             Err(why) => return skip(why),
         };
@@ -2981,6 +2981,7 @@ impl Mind {
     /// do the tool; or, when none of them could, the only hand it had.
     fn hand_for(
         &self,
+        table: &Table,
         named: Option<Result<Name, String>>,
         at: u64,
         holders: &[Name],
@@ -3003,8 +3004,15 @@ impl Mind {
             ));
         }
         if !holders.contains(&hand) {
+            // Hands that came since may have renamed what it meant.
+            let theirs = table.renamed(tool, &hand);
+            let now = if theirs.is_empty() {
+                String::new()
+            } else {
+                format!(" {hand}'s {tool} is now named {}.", theirs.join(", "))
+            };
             return Err(format!(
-                "{hand} cannot do {tool}. These hands can: {}.",
+                "{hand} cannot do {tool}. These hands can: {}.{now}",
                 join(holders)
             ));
         }
