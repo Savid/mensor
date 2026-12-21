@@ -6040,6 +6040,24 @@ fn a_hand_that_says_hello_again_able_to_clone_brings_the_fork_tools() {
         "{:?}",
         host.last_message()
     );
+
+    // A hand whose operation another hand's shares is told of by the names
+    // the model calls them, and so is the hand that can now do more.
+    let mut court = hand("b1", "boot-1");
+    court.capabilities = vec![capability("court", "bash")];
+    host.attach(&court);
+    let mut more = cloning("a1", "boot-1");
+    more.capabilities.push(capability("files", "read"));
+    host.attach(&more);
+    host.prompt("which bash");
+    let told = &host.last_message().content;
+    for note in [
+        "(Hand b1 joined. It can: court_bash.)",
+        "(Hand a1 can now: commands_bash, read, and be cloned.)",
+    ] {
+        assert!(told.contains(&Content::Text(note.into())), "{told:?}");
+    }
+    assert_eq!(shown(&host)[..3], ["commands_bash", "read", "court_bash"]);
 }
 
 #[test]

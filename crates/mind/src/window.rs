@@ -5,7 +5,7 @@ use mensor_protocol::{CallId, CapabilityDecl, Name};
 use serde_json::Value;
 
 use crate::model::image_tokens;
-use crate::tools::abilities;
+use crate::tools::{Table, abilities};
 use crate::{Block, Content, Image, Item, Media, Message, Outcome, Quiet, Role};
 
 /// What stands before a summary when the model is shown one.
@@ -250,6 +250,12 @@ fn conversation(
                     .iter()
                     .map(|(name, hand)| (name, hand.capabilities.as_slice())),
             );
+            notes.hands.extend(
+                hands
+                    .iter()
+                    .filter(|(_, hand)| !hand.released)
+                    .map(|(name, hand)| (name, hand.capabilities.as_slice())),
+            );
             let from = usize::try_from(from.saturating_sub(before)).unwrap_or(usize::MAX);
             (at, from.min(at))
         }
@@ -329,6 +335,9 @@ fn conversation(
 struct Notes<'a> {
     /// The hands the model has been told of, with what each can do.
     told: BTreeMap<&'a Name, &'a [CapabilityDecl]>,
+    /// The hands the mind has, not released, with what each can do: what
+    /// names the tools a note tells of.
+    hands: BTreeMap<&'a Name, &'a [CapabilityDecl]>,
     /// What each call in the background asked, by id.
     calls: BTreeMap<CallId, (&'a str, &'a Value)>,
     /// Whether a held return was told since the owner last wrote.
@@ -360,6 +369,7 @@ impl<'a> Notes<'a> {
         }
         Self {
             told: BTreeMap::new(),
+            hands: BTreeMap::new(),
             calls,
             held: false,
             left_out,
@@ -370,6 +380,17 @@ impl<'a> Notes<'a> {
     /// It depends only on `item` and those before it, so a child and its parent
     /// write the history they share alike.
     fn of(&mut self, item: &'a Item, index: u64, counted: bool) -> Option<Said<'a>> {
+        match item {
+            Item::Attached {
+                hand, capabilities, ..
+            } => {
+                self.hands.insert(hand, capabilities);
+            }
+            Item::Released { hand, .. } => {
+                self.hands.remove(hand);
+            }
+            _ => {}
+        }
         let note = match item {
             Item::Prompt {
                 text, from: None, ..
@@ -430,10 +451,14 @@ impl<'a> Notes<'a> {
             Item::Attached {
                 hand, capabilities, ..
             } => match self.told.insert(hand, capabilities) {
-                None => format!("(Hand {hand} joined. It can: {}.)", can(capabilities)),
-                Some(before) if before != capabilities.as_slice() => {
-                    format!("(Hand {hand} can now: {}.)", can(capabilities))
-                }
+                None => format!(
+                    "(Hand {hand} joined. It can: {}.)",
+                    can(capabilities, Some(&self.table()))
+                ),
+                Some(before) if before != capabilities.as_slice() => format!(
+                    "(Hand {hand} can now: {}.)",
+                    can(capabilities, Some(&self.table()))
+                ),
                 Some(_) => return None,
             },
             Item::Released { hand, reason } if counted => {
@@ -442,6 +467,16 @@ impl<'a> Notes<'a> {
             _ => return None,
         };
         Some(Said::Text(Cow::Owned(note)))
+    }
+
+    /// The hand tools of the hands the mind has, as the model is shown them.
+    fn table(&self) -> Table {
+        Table::new(
+            self.hands.iter().map(|(name, does)| (*name, *does)),
+            false,
+            false,
+            &[],
+        )
     }
 }
 
@@ -529,7 +564,7 @@ fn summed_up(summary: &Item) -> Vec<Content> {
     let kept: Vec<String> = hands
         .iter()
         .filter(|(_, hand)| !hand.released)
-        .map(|(name, hand)| format!("{name} ({})", can(&hand.capabilities)))
+        .map(|(name, hand)| format!("{name} ({})", can(&hand.capabilities, None)))
         .collect();
     if !kept.is_empty() {
         told.push(Content::Text(format!("(Hands then: {}.)", kept.join("; "))));
@@ -557,10 +592,19 @@ fn summed_up(summary: &Item) -> Vec<Content> {
     told
 }
 
-/// What a hand can do, as the model is told it.
-fn can(capabilities: &[CapabilityDecl]) -> String {
+/// What a hand can do, as the model is told it: each operation by the name
+/// `table` shows it under, or by its own.
+fn can(capabilities: &[CapabilityDecl], table: Option<&Table>) -> String {
     let (operations, clones) = abilities(capabilities);
-    let mut can = operations.join(", ");
+    let named: Vec<&str> = operations
+        .iter()
+        .map(|&(capability, operation)| {
+            table
+                .and_then(|table| table.name_of(capability, operation))
+                .unwrap_or(operation)
+        })
+        .collect();
+    let mut can = named.join(", ");
     if clones {
         can.push_str(if can.is_empty() {
             "be cloned"
