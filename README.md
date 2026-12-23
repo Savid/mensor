@@ -85,7 +85,8 @@ curl -sN $api/m/events
   and [examples/opencode](examples/opencode) do.
 - A harness is a program, not a library: `PATH schema` lists its
   commands, and each becomes an operation of the capability `NAME` with
-  the command's input schema. A call runs `PATH --dir D --json request
+  the command's input schema. No command takes a field named `hand`, which
+  the mind gives each tool itself: the hand refuses one that does. A call runs `PATH --dir D --json request
   '<input>'`, whose daemon keeps the environment between calls, and its
   reply comes back with its images. Every run of it is in `--dir`, with
   `PATH`, `HOME`, the locale and a few more of the hand's variables

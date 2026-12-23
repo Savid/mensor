@@ -50,7 +50,7 @@ The harness names no caller, and depends on nothing that calls it.
 | `serve` | Run the daemon in the foreground. The client starts it on demand. |
 
 - `--dir D` is the session directory (default `.<harness>`). It is created mode 0700, and holds `sock` (0600),
-  `sock.lock`, `lock`, `daemon.json` (0600) and `log`.
+  `sock.lock`, `lock`, `daemon.json` (0600) and `log`: a harness that keeps files there names them otherwise.
 - `--json` prints the reply object. Without it, the client prints `view`, then `[reason: detail]` when there is a
   detail.
 - `--policy` is the startup policy: a JSON object, or `@FILE` holding one. See Policy.
@@ -92,7 +92,9 @@ code. A session directory belongs to one caller, and stopping it ends whatever d
 
 - **Start.** A client that finds no daemon takes `lock`, checks again, and starts `<harness> --dir <real path> [--policy
   P] serve`. The daemon calls `setsid`, so it leads its own session and process group with no controlling terminal,
-  and everything it starts is in that group unless it moves itself out.
+  and everything it starts is in that group unless it moves itself out. It has 10 s from there to `ready`, the harness's
+  `open` included. Its environment and working directory are those of the client that started it, for its life: a later
+  client's reach it in no way.
 - **Identity.** Once it holds `sock.lock`, the daemon writes `daemon.json`, mode 0600, created exclusively (a stale one
   is removed first; holding the lock proves no daemon owns it): `{"pid", "start", "nonce"}`. `start` is the
   process's start time in clock ticks since boot (`/proc/<pid>/stat` field 22), `nonce` 128 random bits it keeps in
@@ -120,7 +122,8 @@ code. A session directory belongs to one caller, and stopping it ends whatever d
 ## Daemon
 
 One daemon per session directory. It owns the environment and all memory, blocks in `accept`, and serves one request
-line and one reply line per connection, in order. The request loop has no timers. A shared resource lease may have a
+line and one reply line per connection, in order. The request loop has no timers. An action may take 600 s at most, and a client that
+leaves before the reply does not stop it. A shared resource lease may have a
 one-shot expiry to release the resource when its holder goes idle. A harness may also serve a read-only side socket
 its policy names, on threads of its own, so that its environment can be watched while a request runs. A side socket
 never changes the environment or the daemon's memory, takes no policy or command, and serves nothing a command could

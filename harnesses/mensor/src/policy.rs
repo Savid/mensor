@@ -157,6 +157,14 @@ pub(crate) struct Template {
     pub(crate) harnesses: Vec<HarnessUse>,
 }
 
+impl Template {
+    /// Every variable its harnesses are given.
+    pub(crate) fn env(&self) -> impl Iterator<Item = &str> {
+        let every = self.harnesses.iter().flat_map(|h| &h.env);
+        every.map(String::as_str)
+    }
+}
+
 /// A harness a hand runs.
 pub(crate) struct HarnessUse {
     pub(crate) name: String,

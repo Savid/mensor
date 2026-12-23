@@ -293,8 +293,7 @@ impl Mensor {
             .api()
             .make(&name, &settings, until)
             .map_err(|f| Problem::failed(&f))?;
-        let status = match deployment.hand(&self.policy.mensor, &name, template, &hands_dir, until)
-        {
+        let status = match deployment.hand(&self.policy, &name, template, &hands_dir, until) {
             Ok(status) => status,
             // A hand still on its way is left to join; a mind this call made and could give no hand is ended.
             Err(problem)

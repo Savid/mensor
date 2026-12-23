@@ -37,6 +37,8 @@ const CREDENTIALS: [&str; 7] = [
     "ANTHROPIC_BASE_URL",
     "OPENAI_BASE_URL",
 ];
+/// What every hand is given, whichever template names it: without them its commands find nothing.
+const BASIC: [&str; 2] = ["PATH", "HOME"];
 /// What a server that needs no key is sent in place of one: `mensor serve` asks an API only when its key is set.
 const KEYLESS: &str = "keyless";
 /// What `mensor serve` logs once it listens, with the address it bound.
@@ -240,14 +242,14 @@ impl Deployment {
     /// `until`: the mind as it is then.
     pub(crate) fn hand(
         &mut self,
-        mensor: &str,
+        policy: &Policy,
         mind: &str,
         template: &Template,
         hands_dir: &Path,
         until: Instant,
     ) -> Result<Status, Problem> {
         if !self.runs(mind) {
-            let hand = self.start_hand(mensor, mind, template, hands_dir, until)?;
+            let hand = self.start_hand(policy, mind, template, hands_dir, until)?;
             self.hands.insert(mind.to_owned(), hand);
         }
         let api = self.client.api();
@@ -298,11 +300,11 @@ impl Deployment {
         }
     }
 
-    /// Starts `mensor hand` for `mind` from `template`, with a token made for that mind alone, in a process group of
-    /// its own.
+    /// Starts `mensor hand` for `mind` from `template`, one of `policy`'s, with a token made for that mind alone, in a
+    /// process group of its own.
     fn start_hand(
         &self,
-        mensor: &str,
+        policy: &Policy,
         mind: &str,
         template: &Template,
         hands_dir: &Path,
@@ -311,6 +313,7 @@ impl Deployment {
         let dir = hands_dir.join(mind);
         std::fs::create_dir_all(&dir)
             .map_err(|e| Problem::error(format!("cannot make {}: {e}", dir.display())))?;
+        let mensor = &policy.mensor;
         let token = self.mind_token(mensor, mind, until)?;
         let mut hand = orphan_proof(mensor);
         hand.arg("hand")
@@ -333,6 +336,12 @@ impl Deployment {
             }
             if harness.share {
                 hand.args(["--harness-share", name]);
+            }
+        }
+        // A variable the owner passes to one template's harness is not for another's hand, whose commands would read it.
+        for name in policy.hands.iter().flat_map(Template::env) {
+            if !BASIC.contains(&name) && !template.env().any(|own| own == name) {
+                hand.env_remove(name);
             }
         }
         cleared(&mut hand)

@@ -56,7 +56,7 @@ Exit codes: 0 done, 2 bound, 3 ended, 1 error (the host or a hand did not start,
 | `mensor` | The `mensor` binary. `mensor` on `PATH` if not given. |
 | `models` | The models a mind may be made with: `name`, `api` (`chat`, `responses` or `messages`) and `url`, the server's address as `OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL` takes it. The first is the host's own. The models behind `chat` and `responses` share one `url`, as do those behind `messages`: the host reaches each API at one place. |
 | `hands` | Named templates, which `mind_make`'s `template` names: `name`, `capabilities` (from `commands`, `files` and `clone`; none if not given), and `harnesses`, each with `name`, `path`, `policy`, `env` (as `--harness-env` takes it) and `share` (`--harness-share`). The caller picks a name, never a path or a flag. |
-| `max_minds` | How many minds `mind_make` may have made and not ended. 4 if not given, at most 64. |
+| `max_minds` | How many minds `mind_make` may have made and not ended, in one session. 4 if not given, at most 64. Each clone of the hand that runs this harness, as a fork's is, has a session of its own, and so a deployment with as many again: a hand without `clone` keeps it to one. |
 | `max_forks` | The host's `--max-forks`: how many child minds each of those minds may make, by forking or spawning, its children's included. 0 if not given. A deployment holds at most `max_minds × (1 + max_forks)` minds. |
 | `mind_tools` | The host's `--mind-tools`, a comma list, such as `spawn,wait,end`. mensor's own default if not given; `""` for none. |
 | `watch` | A short absolute folder in which each session serves a Unix socket of its own, mode 0600, through which the policy's writer reads the minds while the harness works: see Watching. None if not given; a relative one stops the daemon from starting, since each clone of a hand runs from a folder of its own. |
@@ -83,6 +83,8 @@ The daemon does not start where it runs, `dir` or `watch` is not a UTF-8 path, s
   key's variable is set, so the host is given `keyless` in it, and sends that. Every credential mensor knows of, and
   where a model is, is taken out of the environment of each process this starts, and set here or not at all.
   `--harness-env` refuses a credential, so none reaches this harness from the hand that runs it.
+- **A variable named in a harness's `env`** reaches the hands of the templates that name it, whose commands can read it
+  too, and no other's.
 - **The host's token** is in the daemon's memory, and the environments of `mensor serve` and `mensor token`, each of
   which closes itself to its user's other processes as it starts. The daemon closes itself too (`PR_SET_DUMPABLE`),
   before it makes the token, so the commands of the hands that call it, run as the same user, cannot read it. It
