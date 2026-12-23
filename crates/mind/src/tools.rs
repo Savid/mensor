@@ -142,7 +142,10 @@ impl MindTool {
                 "Fork into child minds that are copies of yourself and carry on as you would, \
                  one per prompt. Each child is given this conversation as it is now, a clone of \
                  one of your hands (a copy of it, its files included), and its own prompt, and \
-                 then works on its own: this call only starts them. Use wait to read what they \
+                 then works on its own: this call only starts them. Each copy is in a directory \
+                 of its own, which the result names: a child works there by relative paths, as a \
+                 full path from this conversation still leads to the original. You are not told \
+                 when children finish: call wait before you end your turn to read what they \
                  answer, and tell to say more to one."
             }
             Self::Spawn => {
@@ -150,16 +153,20 @@ impl MindTool {
                  should not take on yours. Each child starts from only its prompt, none of this \
                  conversation, so its prompt must say all it needs. It is given a clone of one \
                  of your hands (a copy of it, its files included), and then works on its own: \
-                 this call only starts them. Use wait to read what they answer, and tell to say \
-                 more to one. Spawned and forked children share one budget: a call that asks for \
+                 this call only starts them. Each copy is in a directory of its own: write paths \
+                 in a prompt as relative ones, as a full path leads to the original. You are not \
+                 told when children finish: call wait before you end your turn to read what they \
+                 answer, and tell to say more to one. Spawned and forked children share one budget: a call that asks for \
                  more than is left is refused."
             }
             Self::CloneHand => {
                 "Clone one of your hands. The clone is a copy of it, its files included, and \
-                 joins you as another hand, so that you can work in both at once."
+                 joins you as another hand, so that you can work in both at once. It works in a \
+                 directory of its own, which the result names: use relative paths there."
             }
             Self::ReleaseHand => {
-                "Let one of your hands go. Its process ends, and it cannot be used again."
+                "Let one of your hands go. Its process ends, and it cannot be used again. A \
+                 clone's copy is deleted, with any change in it you have not brought back first."
             }
             Self::Tell => {
                 "Send a message to your parent or to one of your children. It reaches that mind \
@@ -170,7 +177,8 @@ impl MindTool {
                  Once its seconds have passed, a child still going is reported as working, or \
                  as hands_away with the names of its own hands that are not connected: those \
                  are the child's copies, not your hands, and only whoever runs them can bring \
-                 them back. Wait again to wait longer."
+                 them back. It ends early when your parent or a child sends you a message. Wait \
+                 again to wait longer."
             }
             Self::End => {
                 "End one of your children, once its work is done or no longer needed, and \

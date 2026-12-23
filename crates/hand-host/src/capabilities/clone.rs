@@ -1,10 +1,10 @@
 //! The `clone` capability: a hand that copies its own directory and starts a
 //! hand on each copy.
 //!
-//! A mind asks for it through its own tools, `fork` and `clone_hand`, once
-//! no call runs anywhere, so the directory is copied at rest. A process a
-//! finished command left running in the background is not copied: only the
-//! files are.
+//! A mind asks for it through its own tools, `fork`, `spawn` and
+//! `clone_hand`, once no call runs anywhere, so the directory is copied at
+//! rest. A process a finished command left running in the background is not
+//! copied: only the files are.
 //!
 //! Each copy is made as `<clones>/<mind>/<hand>.<code>.part`, and takes its
 //! name, `<hand>.<code>`, once it is whole: a directory named so is a
@@ -710,7 +710,6 @@ mod tests {
         }
     }
 
-    /// Waits until `dir` holds nothing: removal happens off the runtime.
     /// Whether `dir` holds nothing, or is gone.
     fn empty(dir: &Path) -> bool {
         std::fs::read_dir(dir).map_or(true, |mut entries| entries.next().is_none())
@@ -744,9 +743,17 @@ mod tests {
             ..Spawner::default()
         });
         // Cancelled while it waits for the hand it started to stop.
-        let call = cloning.call("clone", into(&[("m.a", "a1"), ("m.b", "a1")]));
-        let cut = tokio::time::timeout(std::time::Duration::from_millis(50), call).await;
-        assert!(cut.is_err(), "the clone ended before it was cancelled");
+        let started = async {
+            while spawner.started.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            _ = cloning.call("clone", into(&[("m.a", "a1"), ("m.b", "a1")])) => {
+                panic!("the clone ended before it was cancelled")
+            }
+            () = started => {}
+        }
         assert!(spawner.stopped.lock().unwrap().is_empty());
         for _ in 0..100 {
             if !spawner.stopped.lock().unwrap().is_empty()

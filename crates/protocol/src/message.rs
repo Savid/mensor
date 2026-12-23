@@ -294,6 +294,26 @@ impl TryFrom<WireIn> for CallResult {
     }
 }
 
+/// The most levels of arrays and objects a value may nest: a result's
+/// output, a call's input or an operation's schema. What reads JSON here
+/// stops at 128, and a history wraps each value in a few levels of its own,
+/// so a deeper one could be stored and never read back.
+pub const MAX_DEPTH: usize = 100;
+
+/// Whether `value` nests more than [`MAX_DEPTH`] levels.
+pub fn too_deep(value: &Value) -> bool {
+    fn over(value: &Value, left: usize) -> bool {
+        match value {
+            Value::Array(values) => left == 0 || values.iter().any(|value| over(value, left - 1)),
+            Value::Object(fields) => {
+                left == 0 || fields.values().any(|value| over(value, left - 1))
+            }
+            _ => false,
+        }
+    }
+    over(value, MAX_DEPTH)
+}
+
 /// A call a hand would not start.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Refused {

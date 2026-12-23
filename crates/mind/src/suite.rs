@@ -275,6 +275,7 @@ pub fn a_history_is_read_a_page_at_a_time_and_from_its_last_summary(store: &dyn 
     // A page may span the two.
     assert_eq!(store.read(&name("b7"), 3, 2).unwrap().len(), 2);
     assert_eq!(store.read(&name("b7"), 4, 9).unwrap().len(), 2);
+    assert!(store.read(&name("b7"), u64::MAX, 9).unwrap().is_empty());
     // With no step in it, the latest of a history is all of it.
     assert_eq!(store.recent(&name("b7")).unwrap().from, 0);
 
@@ -349,6 +350,7 @@ pub fn what_a_mind_knows_is_read_through_its_parent_from_its_last_summary(store:
         left: Some(31),
         last_call: None,
         child: None,
+        dir: None,
     };
     store.create(&record("a1", Origin::Root), &[]).unwrap();
     store

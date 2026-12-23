@@ -206,6 +206,9 @@ impl Driver {
         let mut attempt = 0;
         // Since when the host has said the mind is not made yet.
         let mut refused_since = None;
+        // Why the last dial failed, while none has succeeded since: told
+        // once, not at every try.
+        let mut failing: Option<String> = None;
         loop {
             let hello = self.core.hello(self.config.capabilities.declare());
             let dialled = match self.dial(hello).await {
@@ -215,7 +218,8 @@ impl Driver {
             };
             let ended = match dialled {
                 Ok(link) => {
-                    tracing::debug!(%mind, %hand, "dialled the mind's host");
+                    tracing::info!(%mind, %hand, "connected to the mind's host");
+                    failing = None;
                     let ended = self.serve(link).await;
                     // A connection the host ends with a refusal was never
                     // taken: the backoff goes on.
@@ -227,7 +231,10 @@ impl Driver {
                 Err(DialError::Fail(error)) => return Err(error),
                 Err(DialError::Refused(refusal)) => Closed::Refused(refusal),
                 Err(DialError::Retry(reason)) => {
-                    tracing::debug!(%mind, %hand, %reason, "the dial failed");
+                    if failing.as_ref() != Some(&reason) {
+                        tracing::warn!(%mind, %hand, %reason, "the mind's host cannot be reached: trying again");
+                        failing = Some(reason);
+                    }
                     Closed::Dropped
                 }
             };
@@ -238,7 +245,11 @@ impl Driver {
             }
             let ended = match ended {
                 Closed::Refused(Refusal::Released) => {
-                    tracing::info!(%mind, %hand, "the mind let this hand go");
+                    tracing::info!(
+                        %mind,
+                        %hand,
+                        "the mind let this hand go, or has ended: no hand of this name joins it again"
+                    );
                     return Ok(Ended::Released);
                 }
                 Closed::Refused(refusal) if !refusal.is_final() => {
@@ -270,6 +281,8 @@ impl Driver {
 
     /// Dials the mind's host, until the dial ends or a control cuts it
     /// short: told to stop, a hand stops at once, however long a dial takes.
+    /// A call that ends meanwhile is taken once the dial has ended: `hello`
+    /// says it still runs, so its result must follow.
     async fn dial(&mut self, hello: Hello) -> Result<Result<Box<dyn Link>, DialError>, Closed> {
         let dial = Arc::clone(&self.config.dial);
         let dialling = dial.dial(hello);
@@ -277,9 +290,6 @@ impl Driver {
         loop {
             tokio::select! {
                 dialled = &mut dialling => return Ok(dialled),
-                Some((id, reply)) = self.finished.recv() => {
-                    self.finish(id, reply);
-                }
                 control = self.controls.recv(), if !self.unheld => {
                     if let Some(closed) = self.control(control.as_ref()) {
                         return Err(closed);
@@ -431,7 +441,7 @@ impl Drop for Driver {
 #[cfg(test)]
 mod tests {
     use mensor_hand::{Core, Limits};
-    use mensor_protocol::Name;
+    use mensor_protocol::{FromMind, Name};
 
     use super::*;
     use crate::BoxFuture;
@@ -443,6 +453,104 @@ mod tests {
         fn dial(&self, _: Hello) -> BoxFuture<'_, Result<Box<dyn Link>, DialError>> {
             Box::pin(std::future::pending())
         }
+    }
+
+    /// A mind's end of a hand's connections. Each dial is told in `dials`, and
+    /// answered once `answers` lets it.
+    struct Mind {
+        answers: tokio::sync::Semaphore,
+        dials: mpsc::UnboundedSender<(Hello, mpsc::UnboundedSender<Incoming>)>,
+        sent: mpsc::UnboundedSender<FromHand>,
+    }
+
+    struct Wire {
+        sent: mpsc::UnboundedSender<FromHand>,
+        incoming: mpsc::UnboundedReceiver<Incoming>,
+    }
+
+    impl Dial for Arc<Mind> {
+        fn dial(&self, hello: Hello) -> BoxFuture<'_, Result<Box<dyn Link>, DialError>> {
+            Box::pin(async move {
+                let (link, incoming) = mpsc::unbounded_channel();
+                self.dials.send((hello, link)).unwrap();
+                self.answers.acquire().await.unwrap().forget();
+                let sent = self.sent.clone();
+                Ok(Box::new(Wire { sent, incoming }) as Box<dyn Link>)
+            })
+        }
+    }
+
+    impl Link for Wire {
+        fn send(&mut self, message: FromHand) -> BoxFuture<'_, Result<(), crate::Gone>> {
+            let _ = self.sent.send(message);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn receive(&mut self) -> BoxFuture<'_, Incoming> {
+            Box::pin(async { self.incoming.recv().await.unwrap_or(Incoming::Closed) })
+        }
+    }
+
+    /// A capability whose one operation returns once it is let.
+    struct Gate(Arc<tokio::sync::Notify>);
+
+    impl mensor_hand::Capability for Gate {
+        fn declare(&self) -> mensor_protocol::CapabilityDecl {
+            mensor_protocol::CapabilityDecl {
+                name: "gate".into(),
+                operations: Vec::new(),
+            }
+        }
+
+        fn call(&self, _: &str, _: serde_json::Value) -> mensor_hand::CallFuture<'_> {
+            Box::pin(async {
+                self.0.notified().await;
+                Reply::Output(serde_json::json!("done"))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_that_ends_while_the_hand_dials_is_told_once_it_has() {
+        let (dials, mut dialled) = mpsc::unbounded_channel();
+        let (sent, mut told) = mpsc::unbounded_channel();
+        let mind = Arc::new(Mind {
+            answers: tokio::sync::Semaphore::new(1),
+            dials,
+            sent,
+        });
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let core = Core::new(
+            Name::new("m").unwrap(),
+            Name::new("a1").unwrap(),
+            boot(),
+            Limits::default(),
+        );
+        let capabilities = Capabilities::new().with(Gate(Arc::clone(&gate)));
+        let (_handle, _task) = start(core, Config::new(Arc::clone(&mind), capabilities));
+
+        let (_, link) = dialled.recv().await.unwrap();
+        let call = mensor_protocol::Call {
+            id: 1,
+            capability: "gate".into(),
+            operation: "wait".into(),
+            input: serde_json::Value::Null,
+        };
+        assert!(link.send(Incoming::Message(FromMind::Call(call))).is_ok());
+        drop(link);
+        // The hand dials again, with the call running, and it ends then.
+        let (hello, _link) = dialled.recv().await.unwrap();
+        assert_eq!(hello.running, [1]);
+        gate.notify_one();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        mind.answers.add_permits(1);
+        let result = tokio::time::timeout(Duration::from_secs(5), told.recv()).await;
+        assert!(
+            matches!(&result, Ok(Some(FromHand::Result(result))) if result.id == 1),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]

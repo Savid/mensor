@@ -16,9 +16,9 @@ results it holds.
 - A message is a JSON object with a `type`, its fields camelCase. Unknown
   fields are ignored.
 - The hand sends `hello` within 10 s, and the mind sends nothing until it
-  has settled it. The hand sends a WebSocket ping every 20 s; the host drops
-  a connection silent for 60 s. A newer connection for a mind and hand
-  replaces the older.
+  has settled it. The hand sends a WebSocket ping every 20 s, and either end
+  drops a connection that has been silent for 60 s. A newer connection for a
+  mind and hand replaces the older.
 
 ## Messages
 
@@ -35,7 +35,7 @@ results it holds.
 | --- | --- |
 | `mind`, `hand` | The mind it joins, and its name there: 1 to 64 ASCII letters, digits, `-`, `_` or `.`, starting with a letter or digit. |
 | `boot` | Random per hand process. A new one says the hand remembers no earlier call. |
-| `lastId` | The highest call id it has read, or 0. |
+| `lastId` | The highest call id it has read, or 0. The mind numbers its next call above it, so it is no higher than 2^53 - 1, or than a call this mind made. |
 | `running` | The ids of the calls still running. |
 | `held` | The results not yet acked, each as in `result`, oldest first. |
 | `capabilities` | What it can do, below. A later hello's capabilities replace the earlier ones from the mind's next step. |
@@ -48,8 +48,9 @@ results it holds.
 {"type":"result","id":43,"output":{"rolls":[6,5,6],"total":17}}
 ```
 
-Each operation becomes a tool the model can call, its `input` a JSON
-Schema, which must not have a `hand` property: the mind adds its own.
+Each operation becomes a tool the model can call, its `description` and
+its `input` both required. `input` is a JSON Schema, which must not have a
+`hand` property: the mind adds its own.
 
 The least a hand can do is the above: a fresh `boot`, `lastId` 0, empty
 lists, and a result for each call. Run again, it has a new boot, so the
@@ -104,10 +105,15 @@ at once without them. Other failures keep them.
 - **Calls outlive connections.** A dropped connection stops nothing: the
   hand dials again. mensor's hands wait 100 ms, doubling to 5 s, jittered.
 - **Retention.** One message is at most 17 MiB: four images at their 4 MiB
-  limit, and 1 MiB for the rest. mensor's hands hold 17 MiB less 64 KiB of
+  limit, and 1 MiB for the rest. A longer one ends the connection, with no
+  close code. mensor's hands hold 17 MiB less 64 KiB of
   results, images included, and drop the oldest past that,
   which then settle as unknown. A result with images is held and sent
   again like any other, `media` and all.
+- **Depth.** An `output` nests at most 100 levels of arrays and objects: a
+  deeper one is stored as an error for its call, and mensor's hands send
+  that error themselves. An operation's `input` nests no deeper either, or
+  the hello is closed with 4000, as is a message too deep to read at all.
 
 ## Settling a hello
 
@@ -143,8 +149,10 @@ mind with an empty history. Anything else is closed with a code below.
 ```
 
 The hand copies itself once per target, all or none, and each copy says
-hello to its mind. On success the host makes each child, sharing the
-history up to the call, and only then stores the fork. A `spawn` makes
+hello to its mind. Its output names them, as
+`{"clones":[{"mind","hand","dir"}]}`: the mind tells whoever gets a copy
+the directory it is in, if `dir` says one. On success the host makes each
+child, sharing the history up to the call, and only then stores the fork. A `spawn` makes
 children the same way, but they share none of it: each starts with its
 prompt alone. Either way a child numbers its calls above the clone call,
 so a copy that remembers what its original read reads them as new. A
@@ -163,6 +171,6 @@ as new.
 | 4000 | It broke the protocol: no hello in 10 s, a second hello, a `refused`, an `input` with `hand`, an unknown message, or a message that is not the JSON shown here. That includes a result with neither `output` nor `error` (`{"id"}` alone), and one with `output` beside an `error` that is not `null` | ends |
 | 4001 | Its mind is a fork's child not made yet | dials again, for up to 2 minutes |
 | 4002 | A newer connection has this mind and hand | ends |
-| 4003 | Its mind released it, or ended | ends |
+| 4003 | Its mind released it, or ended: no hand of its name joins it again | ends |
 | 4004 | A new mind's name is over 55 bytes | ends |
 | 4005 | Its token was made for another mind | ends |

@@ -214,20 +214,24 @@ impl Launch {
     /// printed no JSON.
     pub fn schema(&self) -> Result<Value, String> {
         let mut command = self.command();
-        command.arg("schema").stdout(Stdio::piped());
+        command
+            .arg("schema")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let within = self.schema_timeout;
         let read = async move {
             let mut child = command
                 .spawn()
                 .map_err(|error| format!("it could not start: {error}"))?;
             let stdout = child.stdout.take().ok_or("its output could not be read")?;
+            let stderr = child.stderr.take().ok_or("its errors could not be read")?;
             // Dropping the child on the deadline kills it.
             let ran = timeout(within, async move {
-                let read = bounded(stdout, MAX_SCHEMA).await;
+                let read = tokio::join!(bounded(stdout, MAX_SCHEMA), bounded(stderr, MAX_STDERR));
                 (read, child.wait().await)
             })
             .await;
-            let Ok(((bytes, cut), status)) = ran else {
+            let Ok((((bytes, cut), (said, _)), status)) = ran else {
                 return Err(format!(
                     "it did not print its schema and exit within {} s",
                     within.as_secs()
@@ -235,7 +239,11 @@ impl Launch {
             };
             let status = status.map_err(|error| format!("it could not be waited on: {error}"))?;
             if !status.success() {
-                return Err(format!("its schema command failed: {status}"));
+                let said = String::from_utf8_lossy(&said);
+                return Err(match said.trim() {
+                    "" => format!("its schema command failed: {status}"),
+                    said => format!("its schema command failed: {said}"),
+                });
             }
             if cut {
                 return Err(format!("its schema is more than {MAX_SCHEMA} bytes"));

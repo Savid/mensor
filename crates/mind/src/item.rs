@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use mensor_protocol::{CallId, CapabilityDecl, MAX_MEDIA, Media, Name, Reply};
+use mensor_protocol::{CallId, CapabilityDecl, MAX_DEPTH, MAX_MEDIA, Media, Name, Reply, too_deep};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -155,6 +155,10 @@ pub enum Item {
         /// reads it as true too.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         child: Option<Name>,
+        /// In a spawn's child, the directory its hand works in, if the hand
+        /// that was cloned said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dir: Option<String>,
     },
     /// This mind was made from the first `at` items of `from`'s history:
     /// the first item of its own after the hands it did not keep were let
@@ -474,12 +478,16 @@ pub enum Outcome {
 }
 
 impl From<Reply> for Outcome {
-    /// What a hand returned, as the history keeps it. A result with an
-    /// image that is not valid, which no hand of mensor's sends, is an
-    /// error that says what is wrong with it: a model refuses an image it
-    /// cannot read, and every request after would carry it.
+    /// What a hand returned, as the history keeps it. A result nested too
+    /// deep to be read back, or with an image that is not valid, neither of
+    /// which a hand of mensor's sends, is an error that says what is wrong
+    /// with it: a model refuses an image it cannot read, and every request
+    /// after would carry it.
     fn from(reply: Reply) -> Self {
         match reply {
+            Reply::Output(output) | Reply::Shown { output, .. } if too_deep(&output) => {
+                Self::Error(format!("the result nests over {MAX_DEPTH} levels deep"))
+            }
             Reply::Output(output) => Self::Output(output),
             Reply::Shown { media, .. } if media.len() > MAX_MEDIA => {
                 Self::Error(format!("a result has more than {MAX_MEDIA} images"))
@@ -685,9 +693,10 @@ mod tests {
                     left: Some(31),
                     last_call: Some(44),
                     child: Some(Name::new("m.d3342iuj").unwrap()),
+                    dir: Some("/w.clones/m.d3342iuj/a1".into()),
                 },
                 json!({"type": "parted", "parent": "m", "left": 31, "lastCall": 44,
-                       "child": "m.d3342iuj"}),
+                       "child": "m.d3342iuj", "dir": "/w.clones/m.d3342iuj/a1"}),
             ),
         ];
         round_trip(cases);
@@ -748,6 +757,7 @@ mod tests {
                     left: None,
                     last_call: None,
                     child: None,
+                    dir: None,
                 },
                 json!({"type": "parted", "parent": "m"}),
             ),

@@ -3,12 +3,10 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Extension, FromRequest, FromRequestParts, Path, Query, Request, State};
-use axum::http::header::{
-    AUTHORIZATION, CONTENT_TYPE, ETAG, HOST, HeaderName, IF_NONE_MATCH, ORIGIN,
-};
+use axum::extract::{Extension, FromRequest, FromRequestParts, Path, RawQuery, Request, State};
+use axum::http::header::{CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -18,14 +16,13 @@ use futures_util::stream::{self, Stream};
 use futures_util::{SinkExt, StreamExt};
 use mensor_api::{
     Access, History, Listed, MEDIA_HEADERS, MakeBody, MindStatus, PAGE, Problem, PromptBody,
-    PromptReply, ReleaseBody, SwitchBody, Token, TrimBody, Writing, cross_site, local, media_place,
+    PromptReply, ReleaseBody, SwitchBody, TrimBody, Writing, media_place,
 };
 use mensor_mind::{Item, MindSettings, StoreError};
-use mensor_protocol::{FromHand, Hello, MAX_FRAME_BYTES, NOT_LOCAL, Name, Refusal};
-use serde::Deserialize;
+use mensor_protocol::{FromHand, Hello, MAX_FRAME_BYTES, Name, Refusal};
 use serde::de::DeserializeOwned;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::host::{Host, HostError, Rejected};
 use crate::task::{Outgoing, Told, stopped};
@@ -46,13 +43,18 @@ impl Host {
             .route("/v1/minds/{name}/history", get(history))
             .route("/v1/minds/{name}/events", get(events))
             .route("/v1/minds/{name}/media/{at}/{index}", get(media))
+            .fallback(async |uri: Uri| {
+                let detail = format!("nothing is served at {}", uri.path());
+                problem(StatusCode::NOT_FOUND, detail)
+            })
+            .method_not_allowed_fallback(async |method: Method, uri: Uri| {
+                let detail = format!("{} takes no {method}", uri.path());
+                problem(StatusCode::METHOD_NOT_ALLOWED, detail)
+            })
             .layer(middleware::from_fn_with_state(self.clone(), guard))
             .with_state(self.clone())
     }
 }
-
-/// The relationship between the requesting site and this host.
-const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 
 fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
     let body = Problem::new(status.as_u16(), detail);
@@ -86,33 +88,15 @@ impl IntoResponse for HostError {
 /// With a token, a request carries it, or one made from it for one mind
 /// ([`mensor_api::mind_token`]), as a bearer token. A host with no token trusts
 /// whoever reaches it, so it serves only requests from its own machine
-/// ([`mensor_api::local`]).
+/// ([`Access::of_request`]).
 async fn guard(State(host): State<Host>, mut request: Request, next: Next) -> Response {
-    match access(host.config().token.as_ref(), request.headers()) {
+    let header = |name: &str| request.headers().get(name)?.to_str().ok();
+    match Access::of_request(host.config().token.as_ref(), header) {
         Ok(access) => {
             request.extensions_mut().insert(access);
             next.run(request).await
         }
-        Err((status, detail)) => problem(status, detail),
-    }
-}
-
-/// What a request with these headers reaches on a host whose token is
-/// `token`, or the status and the reason it is turned away with.
-fn access(
-    token: Option<&Token>,
-    headers: &HeaderMap,
-) -> Result<Access, (StatusCode, &'static str)> {
-    let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
-    match token {
-        Some(token) => Access::of(token, header(AUTHORIZATION)).ok_or((
-            StatusCode::UNAUTHORIZED,
-            "this host requires its bearer token",
-        )),
-        None if local(header(HOST), header(ORIGIN)) && !cross_site(header(SEC_FETCH_SITE)) => {
-            Ok(Access::Host)
-        }
-        None => Err((StatusCode::FORBIDDEN, NOT_LOCAL)),
+        Err(refused) => refused_with(&refused),
     }
 }
 
@@ -250,19 +234,17 @@ async fn switch(
     Ok(Json(host.switch(&name, body.model, body.effort).await?))
 }
 
-#[derive(Deserialize)]
-struct Cursor {
-    #[serde(default)]
-    after: u64,
-}
-
 async fn history(
     State(host): State<Host>,
     Reached(name): Reached,
-    Query(cursor): Query<Cursor>,
+    RawQuery(query): RawQuery,
 ) -> Result<Response, HostError> {
-    let items = read(&host, &name, cursor.after).await?;
-    Ok(Json(History::from(cursor.after, &items)).into_response())
+    let after = match mensor_api::after(query.as_deref()) {
+        Ok(after) => after,
+        Err(refused) => return Ok(refused_with(&refused)),
+    };
+    let items = read(&host, &name, after).await?;
+    Ok(Json(History::from(after, &items)).into_response())
 }
 
 /// One image of an outcome, by the outcome's index in the history and the
@@ -341,11 +323,15 @@ async fn read(host: &Host, name: &Name, from: u64) -> Result<Vec<Item>, HostErro
 async fn events(
     State(host): State<Host>,
     Reached(name): Reached,
-    Query(cursor): Query<Cursor>,
+    RawQuery(query): RawQuery,
 ) -> Result<Response, HostError> {
+    let after = match mensor_api::after(query.as_deref()) {
+        Ok(after) => after,
+        Err(refused) => return Ok(refused_with(&refused)),
+    };
     let told = host.follow(&name).await?;
     // The history is read once at the start, and again whenever it grew.
-    let state = (host, name, cursor.after, VecDeque::new(), told, true);
+    let state = (host, name, after, VecDeque::new(), told, true);
     let events = stream::unfold(
         state,
         |(host, name, mut next, mut ready, mut told, mut grew)| async move {
@@ -402,6 +388,7 @@ async fn attach(
 ) -> Response {
     upgrade
         .max_message_size(MAX_FRAME_BYTES)
+        .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| serve(host, socket, access))
 }
 
@@ -434,45 +421,48 @@ async fn serve(host: Host, mut socket: WebSocket, access: Access) {
     let idle = host.config().idle_timeout;
     let mut stopping = host.stopping();
     let (mut sink, mut frames) = socket.split();
-    loop {
+    let mut heard = Instant::now();
+    // What ends the connection, unless the hand has gone. A hand that takes
+    // nothing for as long as it may say nothing has gone too.
+    let last = loop {
         tokio::select! {
-            () = stopped(&mut stopping) => {
-                let frame = CloseFrame { code: 1001, reason: "the host stopped".into() };
-                let _ = sink.send(Message::Close(Some(frame))).await;
-                break;
-            }
+            () = stopped(&mut stopping) => break Some((1001, "the host stopped")),
             out = connection.next() => match out {
                 Some(Outgoing::Message(message)) => {
-                    if sink.send(Message::Text(message.encode().into())).await.is_err() {
-                        break;
+                    let sent = timeout(idle, sink.send(Message::Text(message.encode().into())));
+                    if !matches!(sent.await, Ok(Ok(()))) {
+                        break None;
                     }
                 }
-                Some(Outgoing::Close(refusal)) => {
-                    let frame = CloseFrame { code: refusal.code(), reason: refusal.reason().into() };
-                    let _ = sink.send(Message::Close(Some(frame))).await;
-                    break;
-                }
-                None => break,
+                Some(Outgoing::Close(refusal)) => break Some((refusal.code(), refusal.reason())),
+                None => break None,
             },
-            frame = timeout(idle, frames.next()) => match frame {
-                Ok(Some(Ok(Message::Text(text)))) => match FromHand::decode(&text) {
-                    Ok(message) => {
-                        if !connection.send(message) {
-                            break;
+            frame = timeout_at(heard + idle, frames.next()) => {
+                heard = Instant::now();
+                match frame {
+                    Ok(Some(Ok(Message::Text(text)))) => match FromHand::decode(&text) {
+                        Ok(message) => {
+                            if !connection.send(message) {
+                                break None;
+                            }
                         }
-                    }
-                    Err(error) => {
-                        tracing::warn!(%mind, %hand, %error, "a hand sent what the protocol does not define");
-                        let refusal = Refusal::Protocol;
-                        let frame = CloseFrame { code: refusal.code(), reason: refusal.reason().into() };
-                        let _ = sink.send(Message::Close(Some(frame))).await;
-                        break;
-                    }
-                },
-                Ok(Some(Ok(Message::Close(_)) | Err(_)) | None) | Err(_) => break,
-                Ok(Some(Ok(_))) => {}
-            },
+                        Err(error) => {
+                            tracing::warn!(%mind, %hand, %error, "a hand sent what the protocol does not define");
+                            break Some((Refusal::Protocol.code(), Refusal::Protocol.reason()));
+                        }
+                    },
+                    Ok(Some(Ok(Message::Close(_)) | Err(_)) | None) | Err(_) => break None,
+                    Ok(Some(Ok(_))) => {}
+                }
+            }
         }
+    };
+    if let Some((code, reason)) = last {
+        let frame = CloseFrame {
+            code,
+            reason: reason.into(),
+        };
+        let _ = timeout(idle, sink.send(Message::Close(Some(frame)))).await;
     }
 }
 
@@ -585,13 +575,9 @@ mod tests {
 
         // A follower that reads nothing of its events until the turn is
         // over: everything told meanwhile waits for it.
-        let response = events(
-            State(host.clone()),
-            Reached(name.clone()),
-            Query(Cursor { after: 0 }),
-        )
-        .await
-        .unwrap();
+        let response = events(State(host.clone()), Reached(name.clone()), RawQuery(None))
+            .await
+            .unwrap();
         host.prompt(&name, None, "first".into()).await.unwrap();
         for _ in 0..400 {
             if model.wrote_first.load(Ordering::SeqCst) {

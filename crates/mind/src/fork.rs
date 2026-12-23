@@ -27,24 +27,30 @@ pub struct Fork {
 }
 
 /// The name of child `index` of a fork by the call `call` of the mind
-/// `parent`: `<root>.<code>`, where `<root>` is `parent` up to its first `.`
-/// and `<code>` eight base-32 characters of a hash of all three. The same
-/// fork names its children the same way every time, and a name stays the
-/// same length at any depth.
-pub(crate) fn child_name(parent: &Name, call: CallId, index: usize) -> Option<Name> {
+/// `parent`, made on a hand whose boot is `boot`: `<root>.<code>`, where
+/// `<root>` is `parent` up to its first `.` and `<code>` eight base-32
+/// characters of a hash of all four. The same fork names its children the
+/// same way every time, and a name stays the same length at any depth. The
+/// boot tells apart the same fork of a mind made anew under the same name,
+/// whose hand may still hold copies made for the last one's children.
+pub(crate) fn child_name(parent: &Name, boot: &str, call: CallId, index: usize) -> Option<Name> {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
-    // FNV-1a, 64 bits: fixed, so a name never depends on a build.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let index = u64::try_from(index).unwrap_or(u64::MAX);
     let bytes = parent.as_str().bytes().chain([0]);
-    for byte in bytes.chain(call.to_le_bytes()).chain(index.to_le_bytes()) {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let bytes = bytes.chain(boot.bytes()).chain([0]);
+    let hash = fnv1a(bytes.chain(call.to_le_bytes()).chain(index.to_le_bytes()));
     let code: String = (0..8)
         .map(|at| char::from(ALPHABET[usize::try_from((hash >> (at * 5)) & 31).unwrap_or(0)]))
         .collect();
     Name::new(format!("{}.{code}", parent.root())).ok()
+}
+
+/// The 64-bit FNV-1a hash of `bytes`: fixed, so what is made from it never
+/// depends on a build.
+pub(crate) fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> u64 {
+    bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 /// How a mind with `left` forks shares what remains after it forks
@@ -104,25 +110,27 @@ mod tests {
 
     #[test]
     fn a_child_is_named_from_its_root_the_same_way_every_time() {
-        let first = child_name(&name("m"), 7, 0).unwrap();
-        assert_eq!(first, child_name(&name("m"), 7, 0).unwrap());
+        let first = child_name(&name("m"), "b", 7, 0).unwrap();
+        assert_eq!(first, child_name(&name("m"), "b", 7, 0).unwrap());
+        // Nor do those of a mind made anew, on a hand started since.
+        assert_ne!(first, child_name(&name("m"), "c", 7, 0).unwrap());
         // No two children of one mind's forks share a name.
         let mut names = std::collections::BTreeSet::new();
         for call in 1..=64 {
             for index in 0..16 {
-                assert!(names.insert(child_name(&name("m"), call, index).unwrap()));
+                assert!(names.insert(child_name(&name("m"), "b", call, index).unwrap()));
             }
         }
         assert!(first.as_str().starts_with("m.") && first.as_str().len() == 10);
 
         // A grandchild keeps the root and the length.
-        let grandchild = child_name(&first, 3, 0).unwrap();
+        let grandchild = child_name(&first, "b", 3, 0).unwrap();
         assert!(grandchild.as_str().starts_with("m.") && grandchild.as_str().len() == 10);
         assert_ne!(grandchild, first);
 
         let longest = name(&"x".repeat(Name::ROOT_MAX_LEN));
         assert_eq!(
-            child_name(&longest, 1, 0).unwrap().as_str().len(),
+            child_name(&longest, "b", 1, 0).unwrap().as_str().len(),
             Name::MAX_LEN
         );
     }

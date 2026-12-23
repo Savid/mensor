@@ -9,6 +9,7 @@ pub mod host;
 pub mod local;
 
 use std::future::Future;
+use std::io::IsTerminal as _;
 use std::process::ExitCode;
 
 use tokio::signal::unix::{SignalKind, signal};
@@ -65,8 +66,13 @@ fn undumpable() -> bool {
     true
 }
 
+/// How long what still runs on the runtime has to end once the work is done.
+const ENDING: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Runs `work` on a runtime `runtime` builds, and ends the runtime with
-/// everything still on it once `work` is done.
+/// everything still on it once `work` is done. A thread that never returns,
+/// such as one reading a file no disk answers for, does not keep the
+/// process.
 pub fn block_on(
     mut runtime: tokio::runtime::Builder,
     work: impl Future<Output = Result<(), String>>,
@@ -75,7 +81,9 @@ pub fn block_on(
         .enable_all()
         .build()
         .map_err(|error| format!("the runtime could not start: {error}"))?;
-    runtime.block_on(work)
+    let ended = runtime.block_on(work);
+    runtime.shutdown_timeout(ENDING);
+    ended
 }
 
 /// Sends logs to standard error, at `info` unless `MENSOR_LOG` names
@@ -83,10 +91,17 @@ pub fn block_on(
 fn log() {
     let level = std::env::var("MENSOR_LOG").ok();
     let level = level.and_then(|level| level.parse().ok());
-    tracing_subscriber::fmt()
+    let mut logs = tracing_subscriber::fmt()
         .with_max_level(level.unwrap_or(tracing_subscriber::filter::LevelFilter::INFO))
         .with_writer(std::io::stderr)
-        .init();
+        // Told of a line it cannot write, it panics if standard error is
+        // gone, as when its terminal closes, and ends the task that logged.
+        .log_internal_errors(false);
+    // On a terminal, coloured unless `NO_COLOR` says not to be.
+    if !std::io::stderr().is_terminal() {
+        logs = logs.with_ansi(false);
+    }
+    logs.init();
 }
 
 /// How a binary exits once its command has ended. An error is told to the
@@ -101,16 +116,38 @@ pub fn exit(ended: Result<(), String>) -> ExitCode {
     }
 }
 
-/// Resolves when the process is asked to stop.
+/// Resolves when the process is asked to stop, by its terminal closing too:
+/// what a hand started runs in sessions of its own, which outlive that
+/// terminal unless the hand ends them.
 pub async fn stopped() {
-    let mut terminate = signal(SignalKind::terminate()).ok();
+    let received = async |kind| match signal(kind) {
+        Ok(mut signals) => {
+            signals.recv().await;
+        }
+        Err(_) => std::future::pending().await,
+    };
+    let hangup = async {
+        if takes_hangup() {
+            received(SignalKind::hangup()).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
-        () = async {
-            match terminate.as_mut() {
-                Some(terminate) => { terminate.recv().await; }
-                None => std::future::pending().await,
-            }
-        } => {}
+        () = received(SignalKind::terminate()) => {}
+        () = hangup => {}
     }
+}
+
+/// Whether a hangup is to be handled: not one the process was started
+/// ignoring, as `nohup` does, nor where that cannot be told, as off Linux.
+fn takes_hangup() -> bool {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let ignored = status
+        .lines()
+        .find_map(|line| line.strip_prefix("SigIgn:"))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok());
+    // Signal n is bit n - 1, and SIGHUP is 1.
+    ignored.is_some_and(|ignored| ignored & 1 == 0)
 }

@@ -26,9 +26,9 @@ mod refusal;
 mod settle;
 
 pub use message::{
-    Call, CallId, CallResult, CapabilityDecl, DecodeError, FromHand, FromMind, Hello,
+    Call, CallId, CallResult, CapabilityDecl, DecodeError, FromHand, FromMind, Hello, MAX_DEPTH,
     MAX_FRAME_BYTES, MAX_MEDIA, MAX_MEDIA_BYTES, MAX_MEDIA_SIDE, Media, OperationDecl, Refused,
-    Reply,
+    Reply, too_deep,
 };
 pub use name::{InvalidName, Name};
 pub use refusal::Refusal;

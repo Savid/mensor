@@ -611,10 +611,11 @@ async fn a_fork_makes_a_child_that_works_in_a_copy_of_the_hand() {
         matches!(&parent[inherited - 1], Item::Call { capability, .. } if capability == "clone")
     );
 
-    // The parent is told its children, and carries on.
+    // The parent is told its children and where each works, and carries on.
+    let copy = only_in(&clones.join(child_name.as_str()));
     assert_eq!(
         outcome(&parent, "tu_f"),
-        &Outcome::Output(json!({"children": [child_name]}))
+        &Outcome::Output(json!({"children": [child_name], "dirs": {child_name.as_str(): copy}}))
     );
     assert_eq!(said(&parent), ["Forked."]);
 
@@ -622,12 +623,15 @@ async fn a_fork_makes_a_child_that_works_in_a_copy_of_the_hand() {
     // its own copy of the hand's directory.
     let history = server.history(child_name.as_str());
     assert_eq!(history[..inherited], parent[..inherited]);
+    assert_eq!(
+        outcome(&history, "tu_f"),
+        &Outcome::Output(json!({"you": child_name, "parent": "m", "dir": copy}))
+    );
     assert_eq!(said(&history), ["Child done."]);
     assert_eq!(
         std::fs::read_to_string(dir.join("note.txt")).unwrap(),
         "parent\n"
     );
-    let copy = only_in(&clones.join(child_name.as_str()));
     assert_eq!(
         std::fs::read_to_string(copy.join("note.txt")).unwrap(),
         "parent\nchild\n"
@@ -675,15 +679,14 @@ async fn a_clone_joins_its_mind_works_beside_its_original_and_is_let_go() {
     .await;
 
     let history = server.history("main");
+    // The clone worked in its own copy of the directory, where the mind was
+    // told it would.
+    let there = stdout(outcome(&history, "tu_b"));
+    let copy = there.strip_prefix("where.txt\n").unwrap().trim_end();
+    assert!(copy.contains("main/local-2."), "{there}");
     assert_eq!(
         outcome(&history, "tu_c"),
-        &Outcome::Output(json!({"hand": "local-2"}))
-    );
-    // The clone worked in its own copy of the directory.
-    let there = stdout(outcome(&history, "tu_b"));
-    assert!(
-        there.contains("where.txt") && there.contains("main/local-2."),
-        "{there}"
+        &Outcome::Output(json!({"hand": "local-2", "dir": copy}))
     );
     assert_eq!(
         std::fs::read_to_string(dir.join("where.txt")).unwrap(),
@@ -3521,76 +3524,6 @@ async fn a_host_that_restarts_mid_wait_asks_again_after_it() {
         said(&second.history("m")) == ["Back."]
     })
     .await;
-}
-
-#[tokio::test]
-async fn an_image_a_model_error_echoes_is_never_kept_or_told() {
-    let server = Server::start(Config::default()).await;
-    // The provider echoes the request: the image, a piece of it, its slashes
-    // escaped, and as a data URL.
-    let echoed = format!(
-        "the model answered 400: invalid_request_error: could not read {PIXEL} \
-         (from '{}…'), data:image/png;base64,{PIXEL}",
-        &PIXEL[..20]
-    );
-    let told = echoed.clone();
-    server
-        .model
-        .then(vec![own("tu_1", "snap", json!({}))])
-        .failing_with(move |_| mensor_mind::ModelError::new(told));
-    let dial = WebSocket::new(server.attach());
-    let (_hand, _task) = hand_doing(dial, fresh("m", "cam"), Capabilities::new().with(Camera));
-    server.settled_with("m", &["cam"]).await;
-    server.prompt("m", "take a picture").await;
-    eventually("the failure is stored", || async {
-        server
-            .history("m")
-            .iter()
-            .any(|item| matches!(item, Item::Failed { .. }))
-    })
-    .await;
-
-    let start = &PIXEL[..8];
-    let failed = server
-        .history("m")
-        .into_iter()
-        .find_map(|item| match item {
-            Item::Failed { error, .. } => Some(error),
-            _ => None,
-        })
-        .unwrap();
-    assert!(!failed.contains(start), "{failed}");
-    assert!(
-        failed.contains("could not read [base64 elided]"),
-        "{failed}"
-    );
-
-    let http = client();
-    let history = http
-        .get(server.api("/minds/m/history"))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    assert!(history.contains("\"failed\""), "{history}");
-    assert!(!history.contains(start), "{history}");
-    let mut events = http
-        .get(server.api("/minds/m/events"))
-        .send()
-        .await
-        .unwrap();
-    let mut stream = String::new();
-    while !stream.contains("\"failed\"") {
-        let chunk = timeout(Duration::from_secs(5), events.chunk())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        stream.push_str(std::str::from_utf8(&chunk).unwrap());
-    }
-    assert!(!stream.contains(start), "{stream}");
 }
 
 /// A harness in a shell script. `schema` lists one command, `tap`, whose

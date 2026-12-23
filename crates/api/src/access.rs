@@ -12,8 +12,10 @@
 use std::fmt::{self, Write};
 
 use hmac::{Hmac, Mac};
-use mensor_protocol::Name;
+use mensor_protocol::{NOT_LOCAL, Name};
 use sha2::{Digest, Sha256};
+
+use crate::Problem;
 
 /// A host's token: the secret every request must carry, as a bearer token
 /// or as the key of one made for a mind. It is never empty, and it shows as
@@ -38,7 +40,7 @@ impl fmt::Debug for Token {
 /// Whether a request's `Authorization` header carries `token` as a bearer
 /// token. The two are compared as SHA-256 digests, in a time that depends
 /// on neither what they hold nor how long the token is.
-pub fn authorized(token: &Token, authorization: Option<&str>) -> bool {
+fn authorized(token: &Token, authorization: Option<&str>) -> bool {
     let given = authorization.and_then(|value| value.strip_prefix("Bearer "));
     given.is_some_and(|given| {
         let (given, token) = (Sha256::digest(given), Sha256::digest(&token.0));
@@ -75,6 +77,25 @@ impl Access {
         expected.update(root.as_str().as_bytes());
         expected.verify_slice(&mac).ok()?;
         Some(Self::Root(root))
+    }
+
+    /// What a request with these headers, each found by its lowercase name,
+    /// reaches on a host whose token is `token`, or the problem it is
+    /// refused with. A host with no token serves only its own machine.
+    pub fn of_request<'a>(
+        token: Option<&Token>,
+        header: impl Fn(&str) -> Option<&'a str>,
+    ) -> Result<Self, Problem> {
+        match token {
+            Some(token) => Self::of(token, header("authorization"))
+                .ok_or_else(|| Problem::new(401, "this host requires its bearer token")),
+            None if local(header("host"), header("origin"))
+                && !cross_site(header("sec-fetch-site")) =>
+            {
+                Ok(Self::Host)
+            }
+            None => Err(Problem::new(403, NOT_LOCAL)),
+        }
     }
 
     /// Whether the mind `name` is within reach.
@@ -140,7 +161,7 @@ fn unhex(hex: &str) -> Option<Vec<u8>> {
 /// machine directly, which a browser lets any page do, a WebSocket
 /// included. A hand or a client outside a browser sends no `Origin`. Both
 /// stop browsers only: any process on the machine may say what it likes.
-pub fn local(host: Option<&str>, origin: Option<&str>) -> bool {
+fn local(host: Option<&str>, origin: Option<&str>) -> bool {
     let from_here = |origin: &str| {
         origin
             .split_once("://")
@@ -152,7 +173,7 @@ pub fn local(host: Option<&str>, origin: Option<&str>) -> bool {
 /// Whether `Sec-Fetch-Site` identifies a cross-site request. A page can
 /// load an image without sending an `Origin`, so a host without a token
 /// checks this header too.
-pub fn cross_site(fetch_site: Option<&str>) -> bool {
+fn cross_site(fetch_site: Option<&str>) -> bool {
     fetch_site.is_some_and(|site| site.eq_ignore_ascii_case("cross-site"))
 }
 
@@ -330,6 +351,31 @@ mod tests {
         for site in [None, Some("same-origin"), Some("same-site"), Some("none")] {
             assert!(!cross_site(site), "{site:?}");
         }
+    }
+
+    #[test]
+    fn a_host_with_no_token_serves_its_own_machine_and_one_with_a_token_who_carries_it() {
+        let asked = |token: Option<&Token>, given: &[(&str, &str)]| {
+            let header = |name: &str| {
+                given
+                    .iter()
+                    .find(|(held, _)| *held == name)
+                    .map(|(_, v)| *v)
+            };
+            Access::of_request(token, header).map_err(|problem| problem.status)
+        };
+        let page = ("sec-fetch-site", "cross-site");
+        assert_eq!(asked(None, &[("host", "localhost")]), Ok(Access::Host));
+        assert_eq!(asked(None, &[("host", "localhost"), page]), Err(403));
+        assert_eq!(asked(None, &[("host", "a.example")]), Err(403));
+        let evil = ("origin", "https://evil.example");
+        assert_eq!(asked(None, &[("host", "localhost"), evil]), Err(403));
+
+        let host = token("s3cret");
+        let right = ("authorization", "Bearer s3cret");
+        let remote = [("host", "a.example"), evil, page, right];
+        assert_eq!(asked(Some(&host), &remote), Ok(Access::Host));
+        assert_eq!(asked(Some(&host), &[("host", "localhost")]), Err(401));
     }
 
     #[test]

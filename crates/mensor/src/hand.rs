@@ -149,9 +149,8 @@ impl Does {
     /// When the directory cannot be read, or a clone's is no copy's.
     pub fn state(&self) -> Result<PathBuf, String> {
         if self.clone {
-            let id = clone_id(&self.dir)
-                .ok_or_else(|| format!("{} is no clone's copy", self.dir.display()))?;
-            return Ok(self.clones()?.join(".state").join(id));
+            return clone_state(&self.dir)
+                .ok_or_else(|| format!("{} is no clone's copy", self.dir.display()));
         }
         let dir = self.dir()?;
         // FNV-1a: the same folder for the same directory, run after run.
@@ -232,7 +231,7 @@ impl Does {
     /// that fails to start, or never drives it, touches none. A clone's
     /// harnesses own theirs from the start, in its private state. `clone` starts each clone through `spawn`, and is
     /// left out while a harness's sessions are shared and not let be, so
-    /// the mind offers neither `fork` nor `clone_hand` with this hand.
+    /// the mind offers no `fork`, `spawn` or `clone_hand` with this hand.
     ///
     /// # Errors
     ///
@@ -475,6 +474,9 @@ struct Inner {
     count: watch::Sender<usize>,
     /// How the first hand started ended, once it has.
     first: Mutex<Option<Result<(), String>>>,
+    /// The clones directory, locked once it is there, until the hands have
+    /// ended: each process starts a hand on every copy in it.
+    claimed: Mutex<Option<std::fs::File>>,
 }
 
 #[derive(Default)]
@@ -499,6 +501,7 @@ impl Hands {
                 next: AtomicU64::new(0),
                 count: watch::Sender::new(0),
                 first: Mutex::default(),
+                claimed: Mutex::default(),
             }),
         }
     }
@@ -515,6 +518,7 @@ impl Hands {
     pub fn start(&self, mind: Name, hand: Name) -> Result<(), String> {
         let does = &self.inner.does;
         let clones = does.clones()?;
+        self.inner.claim()?;
         self.inner.retry_leftovers();
         let mut found = copies(&clones, mind.root())
             .map_err(|error| format!("{} cannot be read: {error}", clones.display()))?;
@@ -533,6 +537,8 @@ impl Hands {
             !marked
         });
         self.run(mind, hand, does, None)?;
+        // Made just now, if the hand has a harness.
+        self.inner.claim()?;
         for copy in found {
             tracing::info!(mind = %copy.mind, hand = %copy.hand, dir = %copy.dir.display(), "a clone starts again");
             // The hand runs whatever a copy cannot, such as one whose
@@ -563,10 +569,14 @@ impl Hands {
     }
 
     /// Waits until every hand has ended, and says how the first one
-    /// started did.
+    /// started did. The clones directory is another process's to take then.
     pub async fn ended(&self) -> Result<(), String> {
         let mut count = self.inner.count.subscribe();
         let _ = count.wait_for(|count| *count == 0).await;
+        // Unlocked, not only closed: a command being started has a copy of it.
+        if let Some(folder) = self.inner.claimed().take() {
+            let _ = folder.unlock();
+        }
         let first = self
             .inner
             .first
@@ -587,13 +597,6 @@ impl Hands {
     ) -> Result<(Handle, watch::Receiver<Option<bool>>), String> {
         let spawn: Arc<dyn Spawn> = Arc::new(self.clone());
         let (capabilities, sessions) = does.capabilities(&spawn)?;
-        let state = match copy.as_ref().map(|_| does.state()) {
-            Some(Err(error)) => {
-                tracing::warn!(%mind, %hand, %error, "a clone's state cannot be found: it is kept");
-                None
-            }
-            state => state.and_then(Result::ok),
-        };
         let (done, ended_rx) = watch::channel(None);
         let core = Core::new(mind.clone(), hand.clone(), boot(), Limits::default());
         let config = Config::over(Arc::clone(&self.inner.dial), capabilities);
@@ -622,10 +625,10 @@ impl Hands {
             let mut ended_all = stop_all(&sessions).await;
             // A clone's state may hold a session of a harness it no longer
             // has, which nothing here can stop.
-            if copy.is_some() {
+            if let Some(copy) = &copy {
                 let known: Vec<&str> = sessions.iter().map(Harness::name).collect();
-                ended_all &= state.as_ref().is_some_and(|state| {
-                    unknown_sessions(state, &known).is_ok_and(|unknown| unknown.is_empty())
+                ended_all &= clone_state(copy).is_some_and(|state| {
+                    unknown_sessions(&state, &known).is_ok_and(|unknown| unknown.is_empty())
                 });
             }
             // A clone its mind let go is done with its copy and its state,
@@ -635,15 +638,9 @@ impl Hands {
             // child's work is in it.
             if let Some(copy) = copy.filter(|_| matches!(ended, Ok(Ended::Released))) {
                 if ended_all {
-                    let _ =
-                        tokio::task::spawn_blocking(move || remove_clone(state.as_deref(), &copy))
-                            .await;
+                    let _ = tokio::task::spawn_blocking(move || remove_clone(&copy)).await;
                 } else {
-                    keep(
-                        state.as_deref(),
-                        &copy,
-                        "a session it ran may not have ended",
-                    );
+                    keep(&copy, "a session it ran may not have ended");
                 }
             }
             inner.running().hands.remove(&id);
@@ -662,6 +659,10 @@ impl Inner {
     fn running(&self) -> std::sync::MutexGuard<'_, Running> {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn claimed(&self) -> std::sync::MutexGuard<'_, Option<std::fs::File>> {
+        self.claimed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Spawn for Hands {
@@ -672,14 +673,13 @@ impl Spawn for Hands {
         dir: PathBuf,
     ) -> BoxFuture<'_, Result<Box<dyn Started>, String>> {
         Box::pin(async move {
+            self.inner.claim()?;
             let does = self.inner.does.of_clone(dir.clone())?;
-            let state = does.state().ok();
             let (handle, ended) = self.run(mind.clone(), hand.clone(), &does, Some(dir.clone()))?;
             tracing::info!(%mind, %hand, "a clone was started");
             Ok(Box::new(Spawned {
                 handle,
                 ended,
-                state,
                 copy: dir,
             }) as Box<dyn Started>)
         })
@@ -688,7 +688,7 @@ impl Spawn for Hands {
     /// Marks the copy's state left over, made if need be: outside the
     /// copy's own folder, so it can be written when that cannot.
     fn keep(&self, copy: &std::path::Path) -> bool {
-        keep(None, copy, "a clone undone could not be removed")
+        keep(copy, "a clone undone could not be removed")
     }
 }
 
@@ -701,8 +701,6 @@ struct Spawned {
     handle: Handle,
     /// Once the hand has ended, whether every session it drove ended too.
     ended: watch::Receiver<Option<bool>>,
-    /// The clone's state, its sessions' folders.
-    state: Option<PathBuf>,
     /// The copy it works in.
     copy: PathBuf,
 }
@@ -716,7 +714,6 @@ impl Started for Spawned {
         let Self {
             handle,
             mut ended,
-            state,
             copy,
         } = *self;
         Box::pin(async move {
@@ -731,15 +728,11 @@ impl Started for Spawned {
                 false
             });
             if ended_all {
-                tokio::task::spawn_blocking(move || remove_clone(state.as_deref(), &copy))
+                tokio::task::spawn_blocking(move || remove_clone(&copy))
                     .await
                     .unwrap_or(false)
             } else {
-                keep(
-                    state.as_deref(),
-                    &copy,
-                    "a session it ran may not have ended",
-                );
+                keep(&copy, "a session it ran may not have ended");
                 false
             }
         })
@@ -762,6 +755,12 @@ fn clone_id(copy: &std::path::Path) -> Option<String> {
     Name::new(mind).ok()?;
     copy_of(name)?;
     Some(format!("{mind}~{name}"))
+}
+
+/// The state of the clone working in `copy`: `<clones>/.state/<ID>`.
+fn clone_state(copy: &std::path::Path) -> Option<PathBuf> {
+    let clones = copy.parent()?.parent()?;
+    Some(clones.join(".state").join(clone_id(copy)?))
 }
 
 /// The mind and the copy's name a clone's state ID is, if it is one: a
@@ -837,17 +836,12 @@ fn unknown_sessions(state: &std::path::Path, known: &[&str]) -> std::io::Result<
 /// work in the copy, with harness-kit's record of it in the state. A
 /// marker in the state, made if need be, keeps the copy from being started
 /// and tells the next start to try again: true once it is written.
-fn keep(state: Option<&std::path::Path>, copy: &std::path::Path, why: &str) -> bool {
+fn keep(copy: &std::path::Path, why: &str) -> bool {
     tracing::warn!(
-        state = ?state.map(std::path::Path::display),
         copy = %copy.display(),
         "a clone is left over, its state and copy kept for the next start: {why}"
     );
-    let state = state.map(std::path::Path::to_owned).or_else(|| {
-        let clones = copy.parent()?.parent()?;
-        Some(clones.join(".state").join(clone_id(copy)?))
-    });
-    let marked = state
+    let marked = clone_state(copy)
         .ok_or_else(|| std::io::Error::other("no state"))
         .and_then(|state| {
             private(&state)?;
@@ -863,29 +857,47 @@ fn keep(state: Option<&std::path::Path>, copy: &std::path::Path, why: &str) -> b
 /// all ended: true once both are gone. If either cannot be removed, what is
 /// left is kept, marked, for the next start: a copy is never started again
 /// for its marker having gone first.
-fn remove_clone(state: Option<&std::path::Path>, copy: &std::path::Path) -> bool {
+fn remove_clone(copy: &std::path::Path) -> bool {
     if let Err(error) = remove_tree(copy) {
-        keep(
-            state,
-            copy,
-            &format!("its copy could not be removed: {error}"),
-        );
+        keep(copy, &format!("its copy could not be removed: {error}"));
         return false;
     }
-    if let Some(state) = state
-        && let Err(error) = remove_tree(state)
+    if let Some(state) = clone_state(copy)
+        && let Err(error) = remove_tree(&state)
     {
-        keep(
-            Some(state),
-            copy,
-            &format!("its state could not be removed: {error}"),
-        );
+        keep(copy, &format!("its state could not be removed: {error}"));
         return false;
     }
     true
 }
 
 impl Inner {
+    /// Takes the clones directory for this process, if it is there and not
+    /// taken yet.
+    ///
+    /// # Errors
+    ///
+    /// When another process has it: it would start a second hand on each of
+    /// that one's copies, which would take the live one's place.
+    fn claim(&self) -> Result<(), String> {
+        let clones = self.does.clones()?;
+        let mut claimed = self.claimed();
+        if claimed.is_some() || !clones.is_dir() {
+            return Ok(());
+        }
+        let cannot = |error| format!("{} cannot be used: {error}", clones.display());
+        let folder = std::fs::File::open(&clones).map_err(cannot)?;
+        folder.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => format!(
+                "another process keeps its clones in {}: give this one its own with --clones",
+                clones.display()
+            ),
+            std::fs::TryLockError::Error(error) => cannot(error),
+        })?;
+        *claimed = Some(folder);
+        Ok(())
+    }
+
     /// Asks again the sessions of each clone left over in this hand's
     /// clones folder to end, and removes its state and copy once every one
     /// has. A clone left over is one whose state, `<clones>/.state/<ID>`,
@@ -960,7 +972,7 @@ impl Inner {
                     copy = %copy.display(),
                     "a clone left over could still not be stopped, and is kept"
                 );
-            } else if remove_clone(Some(&state), &copy) {
+            } else if remove_clone(&copy) {
                 tracing::info!(copy = %copy.display(), "a clone left over was stopped and removed");
             }
         }
@@ -1310,7 +1322,7 @@ exit 0
         let state = clones.join(".state").join(clone_id(&copy).unwrap());
         assert_eq!(state.file_name().unwrap(), "m.a~a1.0123abcd");
         std::fs::create_dir_all(state.join("a")).unwrap();
-        keep(Some(&state), &copy, "a session it ran may not have ended");
+        keep(&copy, "a session it ran may not have ended");
         (copy, state)
     }
 
@@ -1501,7 +1513,20 @@ exit 0
         hands.ended().await.unwrap_or_default();
     }
 
-    /// Whether this runs as root, which removes what modes forbid.
+    #[tokio::test]
+    async fn a_second_process_on_the_same_clones_is_refused_until_the_first_has_ended() {
+        let (_root, does) = with_harness("independent", &[]);
+        let (first, second) = (hands(does.clone()), hands(does));
+        first.start(name("m"), name("a1")).unwrap();
+        let refused = second.start(name("m"), name("w1")).unwrap_err();
+        assert!(refused.contains("--clones"), "{refused}");
+        first.stop();
+        first.ended().await.unwrap_or_default();
+        second.start(name("m"), name("w1")).unwrap();
+        second.stop();
+        second.ended().await.unwrap_or_default();
+    }
+
     /// Refuses to run as root, who reads and removes what modes forbid, so
     /// a test of a folder that cannot be would pass without showing it. CI
     /// runs as a user.
@@ -1591,15 +1616,15 @@ exit 0
         std::fs::create_dir_all(state.join("a")).unwrap();
         {
             let _read_only = Mode::set(&clones.join("m"), 0o555);
-            assert!(!remove_clone(Some(&state), &copy));
+            assert!(!remove_clone(&copy));
             // The state, removed last, is untouched but for the marker.
             assert!(copy.exists() && state.join("a").exists() && state.join(LEFT_OVER).exists());
             // A clone whose state is not there yet is marked all the same.
             std::fs::remove_dir_all(&state).unwrap();
-            assert!(!remove_clone(None, &copy));
+            assert!(!remove_clone(&copy));
             assert!(state.join(LEFT_OVER).exists());
         }
-        assert!(remove_clone(Some(&state), &copy));
+        assert!(remove_clone(&copy));
         assert!(!copy.exists() && !state.exists());
     }
 

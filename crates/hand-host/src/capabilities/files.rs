@@ -1,6 +1,13 @@
+use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
 
+use tokio::io::AsyncReadExt as _;
+
 use mensor_hand::{FileSystem, FsFuture};
+
+/// The most bytes of a file that are read: a read takes the whole of it into
+/// memory, whichever lines are asked for.
+const MAX_FILE: u64 = 64 * 1024 * 1024;
 
 /// A hand's files on its own machine's disk, for the `files` capability.
 ///
@@ -28,7 +35,26 @@ impl Disk {
 impl FileSystem for Disk {
     fn read(&self, path: &str) -> FsFuture<'_, Vec<u8>> {
         let path = self.path(path);
-        Box::pin(async move { tokio::fs::read(path).await.map_err(said) })
+        Box::pin(async move {
+            // A pipe or a terminal may never end, or never open.
+            let kind = tokio::fs::metadata(&path).await.map_err(said)?;
+            if !kind.is_file() {
+                return Err("it is not a regular file".into());
+            }
+            let file = tokio::fs::File::open(path).await.map_err(said)?;
+            let mut content = Vec::new();
+            file.take(MAX_FILE + 1)
+                .read_to_end(&mut content)
+                .await
+                .map_err(said)?;
+            if content.len() as u64 > MAX_FILE {
+                return Err(format!(
+                    "it is over {} MiB: use a command to read or change part of it",
+                    MAX_FILE >> 20
+                ));
+            }
+            Ok(content)
+        })
     }
 
     fn write(&self, path: &str, content: Vec<u8>) -> FsFuture<'_, ()> {
@@ -36,6 +62,11 @@ impl FileSystem for Disk {
         Box::pin(async move {
             if let Some(parent) = path.parent() {
                 tokio::fs::create_dir_all(parent).await.map_err(said)?;
+            }
+            // Opening a pipe nobody reads would never end.
+            let there = tokio::fs::metadata(&path).await;
+            if there.is_ok_and(|there| there.file_type().is_fifo()) {
+                return Err("it is a named pipe".into());
             }
             tokio::fs::write(&path, content).await.map_err(said)
         })

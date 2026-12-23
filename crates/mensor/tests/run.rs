@@ -99,6 +99,35 @@ async fn mensor_run_serves_on_once_its_hand_is_let_go() {
     assert!(work.exists(), "the hand's own directory is kept");
 }
 
+#[tokio::test]
+async fn mensor_run_ends_though_nobody_is_left_to_read_its_log() {
+    let work = tempfile::tempdir().unwrap();
+    let listen = listen();
+    // As when the terminal it logs to has closed.
+    let (read, log) = std::io::pipe().unwrap();
+    let mut running = common::spawn_logging(
+        env!("CARGO_BIN_EXE_mensor"),
+        &[
+            "run",
+            "--listen",
+            &listen,
+            "--dir",
+            work.path().to_str().unwrap(),
+        ],
+        &[("ANTHROPIC_API_KEY", "not-a-key")],
+        log,
+    );
+    let (client, main) = (client(), format!("http://{listen}/v1/minds/main"));
+    until("local has joined main", async || {
+        get(&client, &main, None)
+            .await
+            .is_some_and(|status| status["hands"] == json!(["local"]))
+    })
+    .await;
+    drop(read);
+    assert!(running.terminate().success());
+}
+
 /// A Messages API whose model asks for `command` once, then ends its turn.
 #[cfg(target_os = "linux")]
 async fn model(command: &'static str) -> String {

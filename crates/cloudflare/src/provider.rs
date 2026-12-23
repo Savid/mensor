@@ -12,7 +12,8 @@ use mensor_model::{Answer, Api, Config, Exchange, Next};
 use mensor_object::Model;
 use worker::wasm_bindgen::JsValue;
 use worker::{
-    AbortController, Delay, Env, Fetch, Headers, Method, Request, RequestInit, console_warn,
+    AbortController, Delay, Env, Fetch, Headers, Method, Request, RequestInit, RequestRedirect,
+    console_warn,
 };
 
 /// How long one request to the model may take. It is shorter than a
@@ -98,7 +99,10 @@ async fn send(
             headers.set(name, value)?;
         }
         let mut init = RequestInit::new();
+        // Followed, a redirect would take the credential and the
+        // conversation wherever it says.
         init.with_method(Method::Post)
+            .with_redirect(RequestRedirect::Manual)
             .with_headers(headers)
             .with_body(Some(JsValue::from_str(&post.body)));
         let request = Request::new_with_init(&post.url, &init)?;
@@ -124,14 +128,9 @@ async fn send(
                     }
                 }
             }
-            // Once the model began to answer, the request may be billed.
-            let began = reading.began();
-            match (broke, reading.finish()) {
-                (None, Ok(body)) => body,
-                (Some(lost), _) | (None, Err(lost)) if began => {
-                    return Ok(Answer::BrokeOff(lost));
-                }
-                (Some(lost), _) | (None, Err(lost)) => return Ok(Answer::Unreachable(lost)),
+            match reading.finish(broke) {
+                Ok(body) => body,
+                Err(lost) => return Ok(lost),
             }
         } else {
             response.text().await?

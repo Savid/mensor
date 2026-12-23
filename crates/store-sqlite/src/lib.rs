@@ -22,6 +22,7 @@
 //! own, kept once however many minds share them.
 
 use std::collections::HashMap;
+use std::fs::{File, TryLockError};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -86,6 +87,17 @@ pub struct SqliteStore {
     appends: Mutex<Appends>,
     /// Signalled when a commit has ended.
     committed: Condvar,
+    /// The file beside the database, locked until this is dropped.
+    held: Option<File>,
+}
+
+impl Drop for SqliteStore {
+    /// Unlocks, not only closes: a command being started has a copy of it.
+    fn drop(&mut self) {
+        if let Some(held) = &self.held {
+            let _ = held.unlock();
+        }
+    }
 }
 
 /// The appends of every thread, between their arrival and their return.
@@ -119,9 +131,29 @@ struct Row {
 
 impl SqliteStore {
     /// Opens the database at `path`, making it if it is not there.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be, or another process has it open: a host keeps its
+    /// minds in memory, so two over one file would each number the same
+    /// calls. The lock is on a file of its own, `<path>-lock`, so whatever
+    /// only reads the database still can.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
-        let mut store = Self::prepare(Connection::open(path).map_err(backend)?)?;
+        // One file has one lock, whatever link leads to it.
+        let file = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        let mut beside = file.into_os_string();
+        beside.push("-lock");
+        let lock = File::create(&beside)
+            .map_err(|error| backend(format!("{}: {error}", beside.display())))?;
+        lock.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => StoreError::Backend(format!(
+                "another mensor host holds {}: one host keeps its histories in a file at a time",
+                path.display()
+            )),
+            TryLockError::Error(error) => backend(error),
+        })?;
+        let mut store = Self::prepare(Connection::open(path).map_err(backend)?, Some(lock))?;
         let reader = Connection::open(path).map_err(backend)?;
         reader
             .execute_batch("PRAGMA query_only = ON;")
@@ -132,12 +164,12 @@ impl SqliteStore {
 
     /// A database in memory, which nothing outlives.
     pub fn in_memory() -> Result<Self, StoreError> {
-        Self::prepare(Connection::open_in_memory().map_err(backend)?)
+        Self::prepare(Connection::open_in_memory().map_err(backend)?, None)
     }
 
     /// Makes the tables in a new file. A file that holds other tables, or
     /// another mensor's, is refused: its rows are not these.
-    fn prepare(connection: Connection) -> Result<Self, StoreError> {
+    fn prepare(connection: Connection, held: Option<File>) -> Result<Self, StoreError> {
         connection.execute_batch(SETTINGS).map_err(backend)?;
         let count = |sql: &str| -> Result<i64, StoreError> {
             connection
@@ -164,6 +196,7 @@ impl SqliteStore {
             reader: None,
             appends: Mutex::default(),
             committed: Condvar::new(),
+            held,
         })
     }
 
@@ -361,7 +394,7 @@ fn last(
     );
     let mut select = connection.prepare_cached(&query).map_err(backend)?;
     for (mind, start, end) in lineage {
-        let (start, end) = (signed(*start)?, i64::try_from(*end).unwrap_or(i64::MAX));
+        let (start, end) = (saturated(*start), saturated(*end));
         let row = |row: &rusqlite::Row<'_>| row.get::<_, String>(0);
         let found = match value {
             Some(value) => select.query_row(params![mind.as_str(), start, end, value], row),
@@ -388,9 +421,9 @@ fn known(
         if start >= *end {
             continue;
         }
-        let end = i64::try_from(*end).unwrap_or(i64::MAX);
+        let end = saturated(*end);
         let rows = select
-            .query_map(params![mind.as_str(), signed(start)?, end], |row| {
+            .query_map(params![mind.as_str(), saturated(start), end], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(backend)?;
@@ -434,9 +467,9 @@ fn items(
         if start >= *end || left == 0 {
             continue;
         }
-        let end = i64::try_from(*end).unwrap_or(i64::MAX);
+        let end = saturated(*end);
         let mut rows = select
-            .query(params![mind.as_str(), signed(start)?, end, left])
+            .query(params![mind.as_str(), saturated(start), end, left])
             .map_err(backend)?;
         while let Some(row) = rows.next().map_err(backend)? {
             let text = row.get_ref(0).map_err(backend)?.as_str().map_err(backend)?;
@@ -676,6 +709,11 @@ fn signed(index: u64) -> Result<i64, StoreError> {
     i64::try_from(index).map_err(backend)
 }
 
+/// An index to read from or to: one past `i64::MAX` is past every row.
+fn saturated(index: u64) -> i64 {
+    i64::try_from(index).unwrap_or(i64::MAX)
+}
+
 fn unsigned(index: i64) -> Result<u64, StoreError> {
     u64::try_from(index).map_err(backend)
 }
@@ -772,6 +810,24 @@ mod tests {
         // The connection that reads writes nothing.
         let refused = store.reading().execute("DELETE FROM items", []);
         assert!(refused.is_err());
+    }
+
+    #[test]
+    fn a_file_another_host_holds_is_refused_until_it_lets_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mensor.sqlite");
+        let first = SqliteStore::open(&path).unwrap();
+        let link = dir.path().join("link.sqlite");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        for name in [&path, &link] {
+            let refused = SqliteStore::open(name).unwrap_err();
+            assert!(
+                refused.to_string().contains("another mensor host"),
+                "{refused}"
+            );
+        }
+        drop(first);
+        SqliteStore::open(&path).unwrap();
     }
 
     #[test]

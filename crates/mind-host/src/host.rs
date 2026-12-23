@@ -397,7 +397,10 @@ impl Host {
         let mut statuses = Vec::with_capacity(known.len());
         for known in known {
             if let Ok(status) = self.status(known).await {
-                statuses.push(status);
+                statuses.push(MindStatus {
+                    report: None,
+                    ..status
+                });
             }
         }
         Ok(statuses)
@@ -430,6 +433,7 @@ impl Host {
             background: status.background,
             held: status.held,
             length: status.length,
+            report: status.report,
             retrying: status.retrying,
             switched: status.switched,
         })
@@ -1332,6 +1336,7 @@ mod tests {
                 left: None,
                 last_call: None,
                 child: None,
+                dir: None,
             },
             |child: &Name| Item::Forked {
                 children: vec![child.clone()],

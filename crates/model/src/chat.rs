@@ -245,11 +245,13 @@ fn user<'a>(messages: &mut Vec<Said<'a>>, message: &'a Message, placed: ToolImag
 }
 
 /// A tool's input as JSON in a string, as this API and the Responses API
-/// take it: one that was not JSON goes back as the model wrote it.
+/// take it: an empty object for one that is none, which a server that reads
+/// it would refuse in every request from then on.
 pub(crate) fn arguments(input: &Value) -> String {
-    match input {
-        Value::String(written) => written.clone(),
-        input => input.to_string(),
+    if input.is_object() {
+        input.to_string()
+    } else {
+        "{}".into()
     }
 }
 
@@ -425,8 +427,8 @@ pub(crate) fn reply(body: &str) -> Result<ModelReply, String> {
 }
 
 /// A tool's input, from the JSON a model wrote in a string. Nothing at all
-/// is an empty object. What is not JSON is kept as the string it is, and
-/// the capability it reaches says what is wrong with it.
+/// is an empty object. What is not JSON is kept as the string it is, which
+/// the mind does not run.
 pub(crate) fn input(arguments: String) -> Value {
     if arguments.trim().is_empty() {
         return Value::Object(Map::new());
@@ -512,7 +514,7 @@ impl Parts {
             }
         };
         if let Some(error) = chunk.error {
-            self.error = Some(crate::said(&json!({"error": error}).to_string(), &[]));
+            self.error = Some(crate::said(&json!({"error": error}).to_string()));
             return;
         }
         if chunk.usage.is_some() {
@@ -667,7 +669,7 @@ mod tests {
         );
 
         // A turn of calls alone has no content; arguments that were not
-        // JSON go back as the model wrote them.
+        // JSON go back as an empty object, which any server reads.
         let turn = &mut request.messages[1].content;
         turn.retain(|content| !matches!(content, Content::Text(_)));
         if let Content::ToolUse { input, .. } = &mut turn[3] {
@@ -681,7 +683,7 @@ mod tests {
                 "function": {"name": "bash", "arguments": r#"{"command":"ls"}"#},
             }, {
                 "id": "tu_2", "type": "function",
-                "function": {"name": "bash", "arguments": "cat x"},
+                "function": {"name": "bash", "arguments": "{}"},
             }]})
         );
     }

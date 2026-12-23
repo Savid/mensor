@@ -17,7 +17,8 @@ die with it. Still open:
 
 - a process of the same user already running, which can catch a binary as
   it starts;
-- jobs left by a hand killed with SIGKILL;
+- jobs left by a hand killed with SIGKILL, or that a command put in a
+  session of their own, as `setsid` does;
 - root with `CAP_SYS_PTRACE`, and macOS, where a process can read its
   user's other processes' environments;
 - whatever holds the variables around mensor: a shell script, an init such

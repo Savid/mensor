@@ -167,7 +167,8 @@ pub struct Config {
     pub model: String,
     /// The most tokens one reply through the Messages API may hold,
     /// reasoning included: that API needs a cap. A reply that reaches it is
-    /// cut off, and the mind asks again. The other APIs are sent none.
+    /// cut off: its last tool use does not run and the mind asks again, or
+    /// its text is all the mind says. The other APIs are sent none.
     pub max_tokens: u32,
     /// How hard the model works, in the API's own words: for Claude `low`,
     /// `medium`, `high`, `xhigh` or `max`, unless a request says. `None`
@@ -253,7 +254,13 @@ impl Config {
         let (api, model) = match Api::named(named) {
             (Some(api), model) => (api, model),
             (None, model) if claude.is_some() => (Api::Messages, model),
-            (None, model) => (Api::Chat, model),
+            (None, model) if set("OPENAI_API_KEY").is_some() => (Api::Chat, model),
+            (None, model) => {
+                return Err(ModelError::new(format!(
+                    "set ANTHROPIC_API_KEY (Claude) or OPENAI_API_KEY (Chat Completions) to reach \
+                     {model}"
+                )));
+            }
         };
         if model.is_empty() {
             return Err(ModelError::new(format!("{named} names no model")));
@@ -416,14 +423,25 @@ impl<'a> Exchange<'a> {
     /// sent again once without them.
     ///
     /// Every error this gives, of any kind and from any path, is first
-    /// told the request's own images ([`tidy_error`]): an API may echo
-    /// what it was sent in an error status, a reply that says it failed,
-    /// or a stream, and only this request knows which images it held.
+    /// told the request's own images ([`tidy_error`]) and credential: an API
+    /// may echo what it was sent in an error status, a reply that says it
+    /// failed, or a stream, and only this request knows what it held.
     pub fn answered(&mut self, answer: Answer) -> Next {
         let images = self.request.image_data();
-        let tidy = |error: ModelError| ModelError {
-            message: tidy_error(&error.message, &images),
-            ..error
+        let (Credential::ApiKey(secret) | Credential::Token(secret)) = &self.config.credential;
+        let tidy = |error: ModelError| {
+            // One this short is a placeholder for a server that takes any.
+            let message = if secret.len() < 16 {
+                error.message
+            } else {
+                error
+                    .message
+                    .replace(secret.as_str(), "[credential elided]")
+            };
+            ModelError {
+                message: tidy_error(&message, &images),
+                ..error
+            }
         };
         match self.answered_as_told(answer) {
             Next::Done(Err(error)) => Next::Done(Err(tidy(error))),
@@ -462,16 +480,11 @@ impl<'a> Exchange<'a> {
                     Some("false") => Some(false),
                     _ => None,
                 },
-                detail: said(&body, &self.request.image_data()),
+                detail: said(&body),
                 request_id,
                 spent: false,
             },
-            Answer::Unreachable(detail) => Failure {
-                // An event the API wrote that cannot be read is the
-                // model's own, and the same reply would be written again.
-                spent: detail.starts_with(UNREADABLE),
-                ..Failure::lost(detail)
-            },
+            Answer::Unreachable(detail) => Failure::lost(detail),
             Answer::BrokeOff(detail) => Failure {
                 spent: true,
                 ..Failure::lost(detail)
@@ -578,14 +591,24 @@ impl Reading {
     }
 
     /// The body the stream amounts to, as an API that does not stream
-    /// would have sent it, for [`Answer::Response`]. An error is a reply
-    /// that never ended, which is told as [`Answer::Unreachable`].
-    pub fn finish(self) -> Result<String, String> {
-        match self.parts {
-            Parts::Messages(parts) => parts.finish(),
-            Parts::Chat(parts) => parts.finish(),
-            Parts::Responses(parts) => parts.finish(),
-        }
+    /// would have sent it, for [`Answer::Response`], or the answer that
+    /// says none came: `lost` is why the connection broke, if it did.
+    pub fn finish(self, lost: Option<String>) -> Result<String, Answer> {
+        let began = self.began();
+        let whole = match (lost, self.parts) {
+            (Some(lost), _) => Err(lost),
+            (None, Parts::Messages(parts)) => parts.finish(),
+            (None, Parts::Chat(parts)) => parts.finish(),
+            (None, Parts::Responses(parts)) => parts.finish(),
+        };
+        // An event the API wrote that cannot be read is the model's own.
+        whole.map_err(|lost| {
+            if began || lost.starts_with(UNREADABLE) {
+                Answer::BrokeOff(lost)
+            } else {
+                Answer::Unreachable(lost)
+            }
+        })
     }
 }
 
@@ -662,6 +685,11 @@ impl From<Failure> for ModelError {
     fn from(failure: Failure) -> Self {
         let (transient, refused) = (failure.may_pass(), failure.refused());
         let mut error = match failure.status {
+            // Followed, it would take the key and the conversation along.
+            Some(status @ 300..400) => format!(
+                "the model answered {status}: it redirects, which is not followed: set its base URL to \
+                 where it points"
+            ),
             Some(status) => format!("the model answered {status}: {}", failure.detail),
             None => format!("the model could not be reached: {}", failure.detail),
         };
@@ -692,13 +720,12 @@ fn backoff(attempt: u32) -> Duration {
     Duration::from_secs(1 << attempt.min(5)).min(Duration::from_secs(30))
 }
 
-/// The message of an API error body, or the body itself when it is not one,
-/// as [`tidy_error`] leaves it: a server may echo the request it refused,
-/// `images` and all, and this goes in logs and the history. Both APIs write
+/// The message of an API error body, or the body itself when it is not one.
+/// Both APIs write
 /// `{"error": {"type", "message"}}`, the type sometimes left out. Claude
 /// tells one cause of a type from another in `details.error_code`, as its
 /// spend cap from a rate limit: the code follows the type.
-fn said(body: &str, images: &[&str]) -> String {
+fn said(body: &str) -> String {
     #[derive(Deserialize)]
     struct Body {
         error: Error,
@@ -727,11 +754,11 @@ fn said(body: &str, images: &[&str]) -> String {
                 Some(code) => format!("{kind} ({code})"),
                 None => kind,
             };
-            tidy_error(&format!("{kind}: {message}"), images)
+            format!("{kind}: {message}")
         }
-        Ok(Body { error }) => tidy_error(&error.message, images),
+        Ok(Body { error }) => error.message,
         // A body that is no error of the API's, such as a proxy's page.
-        Err(_) => tidy_error(body, images).chars().take(500).collect(),
+        Err(_) => body.to_owned(),
     }
 }
 
@@ -1019,8 +1046,9 @@ mod tests {
         // What may have been billed: the model began, the host stopped
         // waiting, or it wrote what no retry reads differently.
         assert!(!transient(Answer::BrokeOff(CUT_OFF.into())));
-        let unreadable = format!("{UNREADABLE}: expected value at line 1");
-        assert!(!transient(Answer::Unreachable(unreadable)));
+        let mut reading = Exchange::new(&config, &request).reading();
+        reading.read(b"data: {oops\n\n", &mut |_, _| {});
+        assert!(!transient(reading.finish(None).unwrap_err()));
     }
 
     #[test]
@@ -1234,12 +1262,16 @@ mod tests {
     }
 
     #[test]
-    fn an_error_that_echoes_the_requests_image_is_told_without_it() {
+    fn an_error_that_echoes_the_requests_image_or_key_is_told_without_it() {
         let request = request_with_pixel();
         let mut config = config();
+        config.credential = Credential::ApiKey("sk-ant-0123456789".into());
         config.max_retries = 0;
         let mut exchange = Exchange::new(&config, &request);
-        let echoed = format!("image source {PIXEL} is not valid, data:image/png;base64,{PIXEL}");
+        let echoed = format!(
+            "image source {PIXEL} is not valid, data:image/png;base64,{PIXEL}, \
+             x-api-key: sk-ant-0123456789"
+        );
         let rejected = answer(400, &error("invalid_request_error", &echoed));
         let Next::Done(Err(error)) = exchange.answered(rejected) else {
             panic!("the call should be over");
@@ -1247,9 +1279,25 @@ mod tests {
         assert_eq!(
             error.message,
             "the model answered 400: invalid_request_error: image source [base64 elided] \
-             is not valid, data:image/png;base64,[base64 elided]"
+             is not valid, data:image/png;base64,[base64 elided], x-api-key: [credential elided]"
         );
         assert!(error.refused);
+
+        // A page that is no error of the API's is not cut through the key.
+        let Credential::ApiKey(key) = &config.credential else {
+            unreachable!()
+        };
+        let page = Answer::Response {
+            status: 502,
+            retry_after: None,
+            should_retry: None,
+            request_id: None,
+            body: format!("{} {key}", "x".repeat(495)),
+        };
+        let Next::Done(Err(error)) = Exchange::new(&config, &request).answered(page) else {
+            panic!("the call should be over");
+        };
+        assert!(!error.message.contains(&key[..5]), "{error}");
     }
 
     #[test]
@@ -1350,7 +1398,11 @@ mod tests {
         for bytes in stream.as_bytes().chunks(size) {
             reading.read(bytes, &mut |at, text| written.push((at, text.to_owned())));
         }
-        (written, reading.finish())
+        let whole = reading.finish(None).map_err(|lost| match lost {
+            Answer::BrokeOff(lost) | Answer::Unreachable(lost) => lost,
+            Answer::Response { .. } => unreachable!(),
+        });
+        (written, whole)
     }
 
     /// The Responses API's event for an output item that has ended.
@@ -1396,6 +1448,11 @@ mod tests {
             json!({"type": "content_block_delta", "index": 2,
                    "delta": {"type": "input_json_delta", "partial_json": "and\":\"ls\"}"}}),
             json!({"type": "content_block_stop", "index": 2}),
+            json!({"type": "content_block_start", "index": 3,
+                   "content_block": {"type": "tool_use", "id": "tu_2", "name": "bash", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 3,
+                   "delta": {"type": "input_json_delta", "partial_json": "{\"command\": \\x"}}),
+            json!({"type": "content_block_stop", "index": 3}),
             // Counts so far, each replacing the last, but for a null.
             json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"},
                    "usage": {"input_tokens": 12, "cache_creation_input_tokens": null,
@@ -1408,6 +1465,8 @@ mod tests {
                 {"type": "thinking", "thinking": "Hm", "signature": "sig"},
                 {"type": "text", "text": "Looking é."},
                 {"type": "tool_use", "id": "tu_1", "name": "bash", "input": {"command": "ls"}},
+                // What is not JSON is kept as it was written, not lost.
+                {"type": "tool_use", "id": "tu_2", "name": "bash", "input": "{\"command\": \\x"},
             ],
             "stop_reason": "tool_use",
             "usage": {"input_tokens": 12, "cache_creation_input_tokens": 5,
@@ -1436,7 +1495,7 @@ mod tests {
         let Next::Done(Ok(reply)) = exchange.answered(answer_of(body.unwrap())) else {
             panic!("the call should be over");
         };
-        assert_eq!(reply.content.len(), 3);
+        assert_eq!(reply.content.len(), 4);
         assert_eq!(
             reply.usage,
             Usage {

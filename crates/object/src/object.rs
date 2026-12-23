@@ -22,7 +22,8 @@ fn local() -> Name {
 ///
 /// A model retries what is worth retrying itself, for a while. An error
 /// that may pass has the mind [wait](Object::retrying) and ask again; any
-/// other ends its turn until the next prompt.
+/// other ends its turn until the next prompt. An error is kept as it is, so
+/// it holds no image the request did ([`mensor_mind::tidy_error`]).
 pub trait Model {
     /// Asks the model once.
     fn ask(&self, request: &ModelRequest) -> impl Future<Output = Result<ModelReply, ModelError>>;
@@ -150,12 +151,6 @@ impl<S: Storage> Object<S> {
     /// is read from the storage: the object holds only its end.
     pub fn read(&self, from: u64, limit: usize) -> Result<Vec<Item>, StorageError> {
         self.storage.read(from, limit)
-    }
-
-    /// As [`Object::read`], with the data of every image left out: what a
-    /// history page or an event needs.
-    pub fn listed(&self, from: u64, limit: usize) -> Result<Vec<Item>, StorageError> {
-        self.storage.listed(from, limit)
     }
 
     /// What the mind is doing.

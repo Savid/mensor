@@ -3,11 +3,11 @@ use std::time::Duration;
 
 use mensor_protocol::{
     Call, CallId, CallResult, CapabilityDecl, FromMind, Hello, Name, Refusal, Reply, Settled,
-    settle,
+    settle, too_deep,
 };
 use serde_json::{Value, json};
 
-use crate::fork::{Fork, child_name, shares};
+use crate::fork::{Fork, child_name, fnv1a, shares};
 use crate::tools::{CLONE, Does, HAND, MindTool, Table, children, split, wait_time};
 use crate::window::{
     after_images, image_bytes, image_trim, images_trimmed, sent, to_summarise, trimmed, window,
@@ -459,6 +459,10 @@ const LONGEST_RETRY: Duration = Duration::from_mins(5);
 /// The longest wait an API may ask a mind for before it asks again.
 const LONGEST_ASKED: Duration = Duration::from_hours(1);
 
+/// The highest `lastId` a hello may say: the largest whole number every
+/// JSON reader keeps, far above any id a mind reaches.
+const LAST_ID: CallId = (1 << 53) - 1;
+
 /// How long the mind `name` waits at least before it asks its model again
 /// for the `retry`th time in a row, from 0: `first`, doubling up to
 /// [`LONGEST_RETRY`], less up to a quarter that its name and `retry`
@@ -469,10 +473,7 @@ fn retry_wait(name: &Name, first: Duration, retry: usize) -> Duration {
         .saturating_mul(1 << retry.min(4))
         .min(LONGEST_RETRY.max(first));
     let seed = format!("{name}/{retry}");
-    let hash = seed.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    });
-    let thousandths = u32::try_from(hash % 1000).unwrap_or(0);
+    let thousandths = u32::try_from(fnv1a(seed.bytes()) % 1000).unwrap_or(0);
     full.saturating_sub(full / 4 * thousandths / 1000)
 }
 
@@ -527,6 +528,10 @@ pub struct Mind {
     /// The index of the failure whose wait the host was told of
     /// ([`Output::Retry`]), and whether that wait is over.
     retrying: Option<(u64, bool)>,
+    /// The highest `lastId` a hello has said: a hand starts no call at or
+    /// below its own, even one a history the mind does not hold gave it. A
+    /// hand says hello before it is sent anything, so none is stored.
+    read: CallId,
 }
 
 /// What a history records of the minds a mind is kin to.
@@ -797,8 +802,7 @@ impl Mind {
                 continue;
             }
             let (named, rest) = split(input);
-            if let Some((Does::Mind(MindTool::Wait), _)) =
-                self.meant(&table, name, named.as_ref(), step)
+            if let Some((Does::Mind(MindTool::Wait), _)) = Self::meant(&table, name, named.as_ref())
             {
                 let heard = self
                     .watching
@@ -829,14 +833,19 @@ impl Mind {
             State::Idle => {}
         }
         let last = self.items.iter().rev().find_map(|item| match item {
-            Item::Step { content, .. } => {
-                let said: Vec<&str> = content
+            Item::Step { content, stop, .. } => {
+                let mut said: Vec<&str> = content
                     .iter()
                     .filter_map(|block| match block {
                         Block::Text { text } => Some(text.as_str()),
                         Block::ToolUse { .. } | Block::Other { .. } => None,
                     })
                     .collect();
+                match stop {
+                    Stop::MaxTokens => said.push("(Its reply was cut off here: it was too long.)"),
+                    Stop::Refusal => said.push("(Its model declined to go on.)"),
+                    Stop::EndTurn | Stop::ToolUse | Stop::Other => {}
+                }
                 let said = said.join("\n\n");
                 Some(match background {
                     0 => Report::Said(said),
@@ -874,9 +883,9 @@ impl Mind {
                 let hand = match (split(input).0, table.find(name)) {
                     (Some(Ok(hand)), _) => Some(hand),
                     (_, Some((Does::Hand { .. }, holders))) => {
-                        self.hand_for(&table, None, at, holders, name).ok()
+                        self.hand_for(&table, None, holders, name).ok()
                     }
-                    (_, Some((Does::Mind(_), cloners))) => self.only_cloner(at, cloners),
+                    (_, Some((Does::Mind(_), cloners))) => Self::only_cloner(cloners),
                     _ => None,
                 };
                 if let Some(hand) = hand.filter(|hand| !self.is_attached(hand)) {
@@ -930,14 +939,7 @@ impl Mind {
         earlier: Option<&str>,
     ) -> Result<Prompted, Conflict> {
         if let Some(key) = &key {
-            let held = self.items.iter().find_map(|item| match item {
-                Item::Prompt {
-                    key: Some(held),
-                    text,
-                    ..
-                } if held == key => Some(text.as_str()),
-                _ => None,
-            });
+            let held = crate::prompt_under(&self.items, key);
             match held.or(earlier) {
                 Some(held) if held == text => {
                     return Ok(Prompted {
@@ -955,6 +957,9 @@ impl Mind {
         let mut outputs = Vec::new();
         if from.is_none() {
             self.steer(&mut outputs);
+        } else {
+            // It may be a question the child cannot go on without.
+            self.hear_the_rest(BTreeMap::new());
         }
         self.append(Item::Prompt { key, text, from }, &mut outputs);
         self.drive(&mut outputs);
@@ -972,7 +977,8 @@ impl Mind {
     ///   the request given up is dropped when it comes. A request for a
     ///   summary is not: the prompt follows it.
     /// - A `wait` in progress ends at once with what it has heard, as when
-    ///   it runs out of time: it has nothing to undo.
+    ///   it runs out of time: it has nothing to undo. A message from the
+    ///   parent or a child does this alone of these.
     /// - Every tool use of the step that has not started does not run. What
     ///   has started runs on: calls on hands, and a `tell` or an `end` on
     ///   its way. A call a hand was sent and has not started does not run
@@ -1035,6 +1041,7 @@ impl Mind {
         if let Some(refusal) = self.refusal(hello) {
             return Err(refusal);
         }
+        self.read = self.read.max(hello.last_id);
         let hand = hello.hand.clone();
         let background = self
             .background()
@@ -1168,7 +1175,14 @@ impl Mind {
             .capabilities
             .iter()
             .flat_map(|capability| &capability.operations);
-        if operations.any(|operation| operation.input["properties"].get(HAND).is_some()) {
+        if operations.any(|operation| {
+            operation.input["properties"].get(HAND).is_some() || too_deep(&operation.input)
+        }) {
+            return Some(Refusal::Protocol);
+        }
+        // Calls are numbered above it, and it is no number JSON keeps. One this
+        // mind gave, once a hand said the highest there is, is its own.
+        if hello.last_id > LAST_ID.max(self.last_call()) {
             return Some(Refusal::Protocol);
         }
         let released = self
@@ -1284,9 +1298,23 @@ impl Mind {
                 })
                 .collect();
             let text = said.join("\n\n");
-            if text.trim().is_empty() {
+            // What it wrote replaces the conversation: never half of it, nor
+            // what it says before a tool use.
+            let unfinished = match stop {
+                Stop::MaxTokens => Some(
+                    "the summary of the conversation was cut short: it reached the most tokens a \
+                     reply may hold (--max-tokens on the Messages API), or the model's window",
+                ),
+                Stop::ToolUse => Some("the model asked for a tool in place of a summary"),
+                Stop::Refusal => Some("the model declined to write a summary"),
+                Stop::EndTurn | Stop::Other => text
+                    .trim()
+                    .is_empty()
+                    .then_some("the model wrote no summary of the conversation"),
+            };
+            if let Some(error) = unfinished {
                 Item::Failed {
-                    error: "the model wrote no summary of the conversation".into(),
+                    error: error.into(),
                     seen,
                     retry_ms: None,
                 }
@@ -1319,7 +1347,7 @@ impl Mind {
         } else {
             Item::Step {
                 seen,
-                content,
+                content: kept(content),
                 stop,
                 usage,
                 model,
@@ -1345,9 +1373,8 @@ impl Mind {
     /// more without them, even when a trim since has left them out
     /// already. That request shows no image, so if it fails too, the mind
     /// stops. Any other failure keeps its images, and the mind
-    /// stops. The error is kept as [`tidy_error`](crate::tidy_error) leaves
-    /// it, told the images the mind holds, which include those the request
-    /// showed; the host logs it either way.
+    /// stops. The error is kept as it is: whoever asked the model leaves
+    /// image data out of it ([`tidy_error`](crate::tidy_error)).
     ///
     /// A failure that may pass ([`ModelError::transient`]) does not stop
     /// the mind while [`Settings::max_retries`] allows another retry: it
@@ -1375,9 +1402,8 @@ impl Mind {
             let asked = error.retry_after.unwrap_or_default().min(LONGEST_ASKED);
             u64::try_from(asked.max(backoff).as_millis()).unwrap_or(u64::MAX)
         });
-        let error = self.tidy_error(&error.message);
         let item = Item::Failed {
-            error,
+            error: error.message.clone(),
             seen,
             retry_ms,
         };
@@ -1436,29 +1462,6 @@ impl Mind {
             retries: self.retries(),
             wait_ms: u64::try_from(after.as_millis()).unwrap_or(u64::MAX),
         })
-    }
-
-    /// `error` as [`tidy_error`](crate::tidy_error) leaves it, told the
-    /// images the mind holds: as a host may log a model's error.
-    pub fn tidy_error(&self, error: &str) -> String {
-        crate::tidy_error(error, &self.held_images())
-    }
-
-    /// The base64 data of every image the mind holds.
-    fn held_images(&self) -> Vec<&str> {
-        self.items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Outcome {
-                    outcome: Outcome::Shown { media, .. },
-                    ..
-                } => Some(media),
-                _ => None,
-            })
-            .flatten()
-            .map(|image| image.media.data.as_str())
-            .filter(|data| !data.is_empty())
-            .collect()
     }
 
     /// Leaves out of every request from now on each image the window shows,
@@ -1840,6 +1843,7 @@ impl Mind {
             watching: None,
             switched: None,
             retrying: None,
+            read: 0,
         };
         for (at, item) in known {
             note(&mut mind.hands, &mut mind.kin, &mut mind.ended, item, *at);
@@ -1937,10 +1941,15 @@ impl Mind {
                     into,
                 } => {
                     let id = self.last_call() + 1;
+                    let boot = self
+                        .hands
+                        .get(&hand)
+                        .map(|known| known.record.boot.clone())
+                        .unwrap_or_default();
                     let into: Vec<Value> = match into {
                         Target::Hand(clone) => vec![json!({"mind": self.name, "hand": clone})],
                         Target::Children(count) => (0..count)
-                            .map_while(|child| child_name(&self.name, id, child))
+                            .map_while(|child| child_name(&self.name, &boot, id, child))
                             .map(|child| json!({"mind": child, "hand": hand}))
                             .collect(),
                     };
@@ -2096,7 +2105,8 @@ impl Mind {
             _ => None,
         });
         let outcome = match (clone, reply) {
-            (Some((hand, input)), Reply::Output(_) | Reply::Shown { .. }) => {
+            (Some((hand, input)), Reply::Output(output) | Reply::Shown { output, .. }) => {
+                let dirs = copied_to(&output);
                 let into: Vec<(Name, Name)> = input["into"]
                     .as_array()
                     .into_iter()
@@ -2116,8 +2126,8 @@ impl Mind {
                         };
                         self.append(item, outputs);
                     }
-                    let clone = into.first().map(|(_, clone)| clone);
-                    Outcome::Output(json!({ "hand": clone }))
+                    let told = json!({ "hand": into.first().map(|(_, clone)| clone) });
+                    Outcome::Output(with(told, "dir", dirs.get(&self.name)))
                 } else {
                     let children: Vec<Name> = into
                         .into_iter()
@@ -2127,7 +2137,7 @@ impl Mind {
                     if children.is_empty() {
                         Outcome::Unknown("the clone was for minds that are not this one's".into())
                     } else {
-                        self.forked(id, &tool_use, &hand, &children, outputs);
+                        self.forked(id, &tool_use, &hand, &children, &dirs, outputs);
                         return;
                     }
                 }
@@ -2158,6 +2168,7 @@ impl Mind {
         tool_use: &str,
         hand: &Name,
         children: &[Name],
+        dirs: &BTreeMap<Name, String>,
         outputs: &mut Vec<Output>,
     ) {
         let used = self
@@ -2199,23 +2210,21 @@ impl Mind {
         // clone call: every one but the cloned stays with the parent.
         let others: Vec<Name> = self
             .hands
-            .iter()
-            .filter(|(name, known)| {
-                *name != hand
-                    && known.joined < inherited
-                    && known.released.is_none_or(|released| released >= inherited)
-            })
-            .map(|(name, _)| name.clone())
+            .keys()
+            .filter(|name| *name != hand && self.had(name, inherited))
+            .cloned()
             .collect();
         for (child, prompt) in children.iter().zip(prompts) {
+            let dir = dirs.get(child);
             let mut items = Vec::new();
             // What it shares refers to the fork, and to hands and calls
             // that stay with the parent.
             if !spawned {
+                let told = json!({"you": child, "parent": self.name});
                 items.push(Item::Outcome {
                     tool_use: tool_use.to_owned(),
                     call: Some(id),
-                    outcome: Outcome::Output(json!({"you": child, "parent": self.name})),
+                    outcome: Outcome::Output(with(told, "dir", dir)),
                 });
                 let why = format!(
                     "it stayed with {} when this mind was forked from it",
@@ -2238,6 +2247,7 @@ impl Mind {
                 left: share,
                 last_call: spawned.then_some(id),
                 child: spawned.then(|| child.clone()),
+                dir: dir.filter(|_| spawned).cloned(),
             });
             if spawned {
                 items.extend(self.learned(shared, hand));
@@ -2254,10 +2264,12 @@ impl Mind {
                 items,
             }));
         }
+        let told = json!({ "children": children });
+        let dirs = Some(dirs).filter(|dirs| !dirs.is_empty());
         let item = Item::Outcome {
             tool_use: tool_use.to_owned(),
             call: Some(id),
-            outcome: Outcome::Output(json!({ "children": children })),
+            outcome: Outcome::Output(with(told, "dirs", dirs)),
         };
         self.append(item, outputs);
         let item = Item::Forked {
@@ -2449,7 +2461,9 @@ impl Mind {
     ) -> Option<Next> {
         let stored = self.position(at);
         let table = self.table_at(stored);
-        let asked = self.shown(seen);
+        let asked = self.table_at(seen);
+        // Read once: a step may hold thousands of uses.
+        let (ended, called) = self.uses_begun();
         // Hands an earlier tool use of this step still waits on.
         let mut busy = BTreeSet::new();
         let mut waiting = false;
@@ -2460,10 +2474,10 @@ impl Mind {
         // has not ended, or is a call.
         let fork = content.iter().find_map(|block| match block {
             Block::ToolUse { id, name, input }
-                if self.outcome_of(id).is_none() || self.call_of(id).is_some() =>
+                if !ended.contains(id.as_str()) || called.contains_key(id.as_str()) =>
             {
                 let named = split(input).0;
-                let meant = self.meant(&table, name, named.as_ref(), stored);
+                let meant = Self::meant(&table, name, named.as_ref());
                 matches!(meant, Some((Does::Mind(tool), _)) if tool.makes_minds()).then_some(id)
             }
             Block::ToolUse { .. } | Block::Text { .. } | Block::Other { .. } => None,
@@ -2472,13 +2486,13 @@ impl Mind {
             let Block::ToolUse { id, name, input } = block else {
                 continue;
             };
-            if self.outcome_of(id).is_some() {
+            if ended.contains(id.as_str()) {
                 continue;
             }
             // A use that became a call is the call's, whatever the tools are
             // called now: it waits for its result on its hand.
-            if let Some(hand) = self.called(id) {
-                busy.insert(hand);
+            if let Some(hand) = called.get(id.as_str()) {
+                busy.insert((*hand).clone());
                 waiting = true;
                 continue;
             }
@@ -2488,15 +2502,15 @@ impl Mind {
                     why,
                 })
             };
-            if stop != Stop::ToolUse {
-                return skip("the model stopped before it finished asking for this call".into());
+            if let Some(why) = unasked(stop, input) {
+                return skip(why.into());
             }
             let (named, rest) = split(input);
             let implicit = named.is_none();
-            let Some((does, holders)) = self.meant(&table, name, named.as_ref(), stored) else {
+            let Some((does, holders)) = Self::meant(&table, name, named.as_ref()) else {
                 return skip(not_meant(&table, name));
             };
-            if let Some(why) = self.meant_else(asked.as_ref(), name, named.as_ref(), does) {
+            if let Some(why) = Self::meant_else(&asked, name, named.as_ref(), does) {
                 return skip(why);
             }
             match does {
@@ -2512,14 +2526,11 @@ impl Mind {
                     capability,
                     operation,
                 } => {
-                    let hand = match self.hand_for(&table, named, stored, holders, name) {
+                    let hand = match self.hand_for(&table, named, holders, name) {
                         Ok(hand) => hand,
                         Err(why) => return skip(why),
                     };
-                    if implicit
-                        && let Some(why) =
-                            self.moved_since(asked.as_ref(), name, &hand, capability, operation)
-                    {
+                    if implicit && let Some(why) = Self::moved_since(&asked, name, &hand) {
                         return skip(why);
                     }
                     if let Some(why) = self.occupied(background, &hand) {
@@ -2554,7 +2565,7 @@ impl Mind {
             _ if busy.iter().any(|hand| self.is_attached(hand)) => Some(Next::Await),
             _ if waiting => Some(Next::Away),
             Some((id, tool, input)) => {
-                Some(self.own(id, tool, input, at, &table, asked.as_ref(), background))
+                Some(self.own(id, tool, input, at, &table, &asked, background))
             }
             None => None,
         }
@@ -2575,7 +2586,7 @@ impl Mind {
         input: &Value,
         step_at: usize,
         table: &Table,
-        shown: Option<&(Table, u64)>,
+        shown: &Table,
         background: &[Background],
     ) -> Next {
         let skip = |why: String| Next::Skip {
@@ -2589,8 +2600,7 @@ impl Mind {
             MindTool::Wait => return self.wait(id, &rest, step_at),
             MindTool::End => return self.end_child(id, &rest, step_at),
             MindTool::Background => {
-                let at = (step_at, table, shown);
-                return self.in_background(id, named, &rest, at, background);
+                return self.in_background(id, named, &rest, (table, shown), background);
             }
             MindTool::Cancel => return cancel(id, &rest, background),
             MindTool::Fork | MindTool::Spawn | MindTool::CloneHand | MindTool::ReleaseHand => {}
@@ -2611,18 +2621,12 @@ impl Mind {
         let cloners = table
             .find(tool.name())
             .map_or(&[][..], |(_, cloners)| cloners);
-        let hand = match self.clone_source(named, self.position(step_at), cloners) {
+        let hand = match self.clone_source(named, cloners) {
             Ok(hand) => hand,
             Err(why) => return skip(why),
         };
-        if implicit && let Some((shown, seen)) = shown {
-            let then_cloners = shown
-                .find(tool.name())
-                .map_or(&[][..], |(_, cloners)| cloners);
-            let then = self.only_cloner(*seen, then_cloners);
-            if then.as_ref() != Some(&hand) {
-                return skip(moved(tool.name(), then, &hand));
-            }
+        if implicit && let Some(why) = Self::moved_since(shown, tool.name(), &hand) {
+            return skip(why);
         }
         let into = if tool.makes_minds() {
             let count = match children(&rest) {
@@ -2675,14 +2679,12 @@ impl Mind {
         }
     }
 
-    /// The hand a `fork` or `clone_hand` use in the step at `step_at`
-    /// clones: the one it names, or the only one of `cloners` the mind had
-    /// then. It is routed by what the hands could do when the step was
-    /// stored, but runs only on a hand the mind still has.
+    /// The hand a `fork`, `spawn` or `clone_hand` use clones: the one it
+    /// names, or the only one of `cloners`, the hands that could be when the
+    /// step was stored. It runs only on a hand the mind still has.
     fn clone_source(
         &self,
         named: Option<Result<Name, String>>,
-        at: u64,
         cloners: &[Name],
     ) -> Result<Name, String> {
         let listed = join(cloners);
@@ -2694,8 +2696,7 @@ impl Mind {
                     self.hands_line()
                 ));
             }
-            None => self
-                .only_cloner(at, cloners)
+            None => Self::only_cloner(cloners)
                 .ok_or_else(|| format!("say which hand to clone: {listed}"))?,
         };
         if !cloners.contains(&hand) {
@@ -2712,10 +2713,12 @@ impl Mind {
         Ok(hand)
     }
 
-    /// The only one of `cloners` the mind had at `at` in the history.
-    fn only_cloner(&self, at: u64, cloners: &[Name]) -> Option<Name> {
-        let mut then = cloners.iter().filter(|hand| self.had(hand, at));
-        then.next().filter(|_| then.next().is_none()).cloned()
+    /// The hand a clone that names none is of: the only one that could be.
+    fn only_cloner(cloners: &[Name]) -> Option<Name> {
+        match cloners {
+            [only] => Some(only.clone()),
+            _ => None,
+        }
     }
 
     /// What `tell`, used as `id` with `input` in the step at `step_at`,
@@ -2802,7 +2805,7 @@ impl Mind {
         id: &str,
         named: Option<Result<Name, String>>,
         input: &Value,
-        (step_at, table, shown): (usize, &Table, Option<&(Table, u64)>),
+        (table, shown): (&Table, &Table),
         background: &[Background],
     ) -> Next {
         let skip = |why: String| Next::Skip {
@@ -2819,7 +2822,7 @@ impl Mind {
         };
         let (inner_named, inner) = match given {
             Value::Null if !input["input"].is_string() => (None, json!({})),
-            object @ Value::Object(_) => split(&object),
+            object @ Value::Object(_) if !too_deep(&object) => split(&object),
             _ => {
                 return skip(format!(
                     "give input as an object of what {tool} takes, such as {{\"command\": \"ls\"}} for bash"
@@ -2828,11 +2831,10 @@ impl Mind {
         };
         let named = named.or(inner_named);
         let implicit = named.is_none();
-        let stored = self.position(step_at);
-        let Some((does, holders)) = self.meant(table, tool, named.as_ref(), stored) else {
+        let Some((does, holders)) = Self::meant(table, tool, named.as_ref()) else {
             return skip(not_meant(table, tool));
         };
-        if let Some(why) = self.meant_else(shown, tool, named.as_ref(), does) {
+        if let Some(why) = Self::meant_else(shown, tool, named.as_ref(), does) {
             return skip(why);
         }
         let Does::Hand {
@@ -2844,11 +2846,11 @@ impl Mind {
                 "{tool} is not a hand tool: give tool as one of your hand tools"
             ));
         };
-        let hand = match self.hand_for(table, named, stored, holders, tool) {
+        let hand = match self.hand_for(table, named, holders, tool) {
             Ok(hand) => hand,
             Err(why) => return skip(why),
         };
-        if implicit && let Some(why) = self.moved_since(shown, tool, &hand, capability, operation) {
+        if implicit && let Some(why) = Self::moved_since(shown, tool, &hand) {
             return skip(why);
         }
         if let Some(why) = self.occupied(background, &hand) {
@@ -2895,7 +2897,12 @@ impl Mind {
                 tool_use: id.to_owned(),
                 key: format!("{}/{id}", self.before + index(step_at)),
                 minds,
-                timeout,
+                // A message the step had not seen ends the wait at once.
+                timeout: if self.told_since(step_at) {
+                    Duration::ZERO
+                } else {
+                    timeout
+                },
             };
         };
         let reports: Option<BTreeMap<Name, Report>> = minds
@@ -2912,6 +2919,18 @@ impl Mind {
             },
             None => Next::Await,
         }
+    }
+
+    /// Whether the parent or a child has said anything the model had not
+    /// read when it was asked for the step at `step_at`.
+    fn told_since(&self, step_at: usize) -> bool {
+        let Some(Item::Step { seen, .. }) = self.items.get(step_at) else {
+            return false;
+        };
+        self.items
+            .iter()
+            .skip(self.local(*seen))
+            .any(|item| matches!(item, Item::Prompt { from: Some(_), .. }))
     }
 
     /// The children a `wait` with `input` is for: those it names, or all.
@@ -2983,7 +3002,6 @@ impl Mind {
         &self,
         table: &Table,
         named: Option<Result<Name, String>>,
-        at: u64,
         holders: &[Name],
         tool: &str,
     ) -> Result<Name, String> {
@@ -2995,7 +3013,7 @@ impl Mind {
                     join(holders)
                 ));
             }
-            None => self.only_hand(at, holders, tool)?,
+            None => Self::only_hand(holders, tool)?,
         };
         if !self.is_known(&hand) {
             return Err(format!(
@@ -3019,52 +3037,36 @@ impl Mind {
         Ok(hand)
     }
 
-    /// The hand a use of `tool` that names none meant at `at` in the
-    /// history: the only one of `holders` the mind had then, or, when it had
-    /// none of them, the only hand it had.
-    fn only_hand(&self, at: u64, holders: &[Name], tool: &str) -> Result<Name, String> {
-        let mut able = holders.iter().filter(|hand| self.had(hand, at));
-        let mut then = self.hands.keys().filter(|hand| self.had(hand, at));
-        let ambiguous = || {
-            format!(
+    /// The hand a use of `tool` that names none means: the only one of
+    /// `holders`, the hands that could do it when the step was stored.
+    fn only_hand(holders: &[Name], tool: &str) -> Result<Name, String> {
+        match holders {
+            [only] => Ok(only.clone()),
+            _ => Err(format!(
                 "say which hand runs this. These hands can do {tool}: {}.",
                 join(holders)
-            )
-        };
-        match (able.next(), able.next()) {
-            (Some(only), None) => Ok(only.clone()),
-            (Some(_), Some(_)) => Err(ambiguous()),
-            (None, _) => match (then.next(), then.next()) {
-                (Some(only), None) => Ok(only.clone()),
-                (None, _) => Err("there was no hand to run this".into()),
-                (Some(_), Some(_)) => Err(ambiguous()),
-            },
+            )),
         }
     }
 
     /// The tool a use named `name` means. A name that hands coming or going
     /// have made mean more than one tool means the one of the hand the use
-    /// names, or of the one hand the mind had when the step was stored.
+    /// names.
     fn meant<'t>(
-        &self,
         table: &'t Table,
         name: &str,
         named: Option<&Result<Name, String>>,
-        at: u64,
     ) -> Option<(&'t Does, &'t [Name])> {
         let found = table.find_all(name);
         if let [only] = found.as_slice() {
             return Some(*only);
         }
-        let hand = if let Some(Ok(hand)) = named {
-            hand.clone()
-        } else {
-            let mut then = self.hands.keys().filter(|hand| self.had(hand, at));
-            then.next().filter(|_| then.next().is_none()).cloned()?
+        let Some(Ok(hand)) = named else {
+            return None;
         };
         let mut theirs = found
             .into_iter()
-            .filter(|(_, holders)| holders.contains(&hand));
+            .filter(|(_, holders)| holders.contains(hand));
         theirs.next().filter(|_| theirs.next().is_none())
     }
 
@@ -3087,37 +3089,27 @@ impl Mind {
     /// can do after its step never change where it runs; and it runs only
     /// where the table the model was shown would have sent it.
     fn table_at(&self, at: u64) -> Table {
-        let step = at;
         Table::new(
             self.hands
                 .iter()
                 .filter(|(name, _)| self.had(name, at))
-                .map(|(name, hand)| (name, declared_before(hand, step))),
+                .map(|(name, hand)| (name, declared_before(hand, at))),
             self.kin.parent.is_some(),
             !self.kin.children.is_empty(),
             &self.settings.tools,
         )
     }
 
-    /// The tools the model was shown when it was asked, `seen` items into the
-    /// history, and `seen`; or nothing when what it was shown is no longer
-    /// known, because those items are summarised away.
-    fn shown(&self, seen: u64) -> Option<(Table, u64)> {
-        (seen >= self.before).then(|| (self.table_at(seen), seen))
-    }
-
     /// Why a use of `name` may not run as `does`: the tools the model was
     /// shown when it was asked (`asked`) gave the name another meaning. A
     /// hand the use names says only where it runs, never what.
     fn meant_else(
-        &self,
-        asked: Option<&(Table, u64)>,
+        asked: &Table,
         name: &str,
         named: Option<&Result<Name, String>>,
         does: &Does,
     ) -> Option<String> {
-        let (shown, seen) = asked?;
-        let then = self.meant(shown, name, named, *seen).map(|(then, _)| then);
+        let then = Self::meant(asked, name, named).map(|(then, _)| then);
         (then != Some(does)).then(|| {
             format!(
                 "{name} meant another tool when this was asked, but the hands changed while the \
@@ -3126,45 +3118,15 @@ impl Mind {
         })
     }
 
-    /// Why a use of the hand tool `name` that names no hand may not run on
-    /// `hand` as `operation` of `capability`: the tools the model was shown
-    /// when it was asked (`asked`) would have sent it elsewhere, or nowhere.
-    fn moved_since(
-        &self,
-        asked: Option<&(Table, u64)>,
-        name: &str,
-        hand: &Name,
-        capability: &str,
-        operation: &str,
-    ) -> Option<String> {
-        let (table, at) = asked?;
-        let then = self.shown_route(table, *at, name);
-        let same = then
-            .as_ref()
-            .is_some_and(|(then, then_capability, then_operation)| {
-                then == hand && *then_capability == capability && *then_operation == operation
-            });
-        (!same).then(|| moved(name, then.map(|(then, ..)| then), hand))
-    }
-
-    /// The hand, capability and operation a hand tool named `name` that
-    /// names no hand would have run as, by the tools the model was shown.
-    fn shown_route<'t>(
-        &self,
-        shown: &'t Table,
-        seen: u64,
-        name: &str,
-    ) -> Option<(Name, &'t String, &'t String)> {
-        let (does, holders) = self.meant(shown, name, None, seen)?;
-        let Does::Hand {
-            capability,
-            operation,
-        } = does
-        else {
-            return None;
+    /// Why a use of `name` that names no hand may not run on `hand`: the tools
+    /// the model was shown when it was asked would have sent it elsewhere, or
+    /// nowhere. What it means is [`meant_else`](Self::meant_else)'s to check.
+    fn moved_since(asked: &Table, name: &str, hand: &Name) -> Option<String> {
+        let then = match Self::meant(asked, name, None) {
+            Some((_, [only])) => Some(only),
+            _ => None,
         };
-        let hand = self.only_hand(seen, holders, name).ok()?;
-        Some((hand, capability, operation))
+        (then != Some(hand)).then(|| moved(name, then.cloned(), hand))
     }
 
     /// Whether `hand` can do `operation` of `capability` now.
@@ -3253,15 +3215,7 @@ impl Mind {
     }
 
     fn table(&self) -> Table {
-        Table::new(
-            self.hands
-                .iter()
-                .filter(|(_, hand)| hand.released.is_none())
-                .map(|(name, hand)| (name, hand.record.capabilities.as_slice())),
-            self.kin.parent.is_some(),
-            !self.kin.children.is_empty(),
-            &self.settings.tools,
-        )
+        self.table_at(self.length())
     }
 
     /// Record a new visual stop before building the next request and its
@@ -3527,6 +3481,24 @@ impl Mind {
             })
     }
 
+    /// The tool uses of the round that have an outcome, and the hand of each
+    /// that became a call.
+    fn uses_begun(&self) -> (BTreeSet<&str>, BTreeMap<&str, &Name>) {
+        let (mut ended, mut called) = (BTreeSet::new(), BTreeMap::new());
+        for item in self.round() {
+            match item {
+                Item::Outcome { tool_use, .. } => {
+                    ended.insert(tool_use.as_str());
+                }
+                Item::Call { tool_use, hand, .. } => {
+                    called.insert(tool_use.as_str(), hand);
+                }
+                _ => {}
+            }
+        }
+        (ended, called)
+    }
+
     fn outcome_of(&self, tool_use: &str) -> Option<&Outcome> {
         self.round().iter().find_map(|item| match item {
             Item::Outcome {
@@ -3534,16 +3506,6 @@ impl Mind {
                 outcome,
                 ..
             } if of == tool_use => Some(outcome),
-            _ => None,
-        })
-    }
-
-    /// The hand a tool use's call went to, while the call has no outcome.
-    fn called(&self, tool_use: &str) -> Option<Name> {
-        self.round().iter().find_map(|item| match item {
-            Item::Call {
-                hand, tool_use: of, ..
-            } if of == tool_use => Some(hand.clone()),
             _ => None,
         })
     }
@@ -3735,7 +3697,8 @@ impl Mind {
             .collect()
     }
 
-    /// The id of the last call made, or 0: ids only grow, so the last is
+    /// The id calls are numbered above: of the last call made, or the
+    /// highest a hand says it has read, or 0. Ids only grow, so the last is
     /// the highest. A summary says what it was when it was written, a mind
     /// made from another's history what the other's was then, and a spawn's
     /// child the id of the call that cloned its hand.
@@ -3749,12 +3712,10 @@ impl Mind {
             Item::Summary { last_call, .. } | Item::Branched { last_call, .. } => Some(*last_call),
             _ => None,
         });
-        last.unwrap_or(0)
+        last.unwrap_or(0).max(self.read)
     }
 }
 
-/// What an item at index `at` changes in what a mind knows of its hands,
-/// its kin, and whether it has ended.
 /// The model a switch left the mind of a history's end asking, `items`
 /// being that end as a store's [`tail`](crate::Store::tail) gives it: its
 /// last switch, or the one its last summary carries from before it. None
@@ -3807,6 +3768,73 @@ fn note_attached(
     }
 }
 
+/// The directory of each copy a clone made, by the mind it was made for, as
+/// a hand that says so says it: `{"clones": [{"mind", "hand", "dir"}]}`.
+fn copied_to(output: &Value) -> BTreeMap<Name, String> {
+    let clones = output["clones"].as_array().into_iter().flatten();
+    clones
+        .filter_map(|clone| {
+            let mind = Name::new(clone["mind"].as_str()?).ok()?;
+            Some((mind, clone["dir"].as_str()?.to_owned()))
+        })
+        .collect()
+}
+
+/// The object `told` with `value` as its `key`, if there is one.
+fn with(mut told: Value, key: &str, value: Option<impl serde::Serialize>) -> Value {
+    if let Some(value) = value {
+        told[key] = json!(value);
+    }
+    told
+}
+
+/// A reply's `content` as the history keeps it: each tool use under an id
+/// no other of the reply has, as its outcome is found by that, and nothing
+/// that nests too deep to be read back. An input that does is kept as the
+/// JSON it was written as, in a string, which does not run. The item a use
+/// was read from goes back to its API in the use's place, so one whose id
+/// or arguments are not what is kept is left out.
+fn kept(content: Vec<Block>) -> Vec<Block> {
+    let mut ids = BTreeSet::new();
+    let mut kept = Vec::with_capacity(content.len());
+    for block in content {
+        match block {
+            Block::Other { value } if too_deep(&value) => {}
+            Block::ToolUse {
+                mut id,
+                name,
+                mut input,
+            } => {
+                let given = id.clone();
+                let mut stale = !input.is_object();
+                if input.is_null() {
+                    input = json!({});
+                } else if too_deep(&input) {
+                    input = Value::String(input.to_string());
+                }
+                let mut n = 1;
+                while id.is_empty() || !ids.insert(id.clone()) {
+                    n += 1;
+                    let given = if given.is_empty() { "use" } else { &given };
+                    id = format!("{given}_{n}");
+                    stale = true;
+                }
+                if stale {
+                    // Not the reasoning before it, which has no call's id.
+                    kept.pop_if(|block| {
+                        matches!(block, Block::Other { value } if value.get("call_id").is_some())
+                    });
+                }
+                kept.push(Block::ToolUse { id, name, input });
+            }
+            block => kept.push(block),
+        }
+    }
+    kept
+}
+
+/// What an item at index `at` changes in what a mind knows of its hands,
+/// its kin, and whether it has ended.
 fn note(hands: &mut BTreeMap<Name, Hand>, kin: &mut Kin, ended: &mut bool, item: &Item, at: u64) {
     match item {
         // What a summary carries is what the mind knew when it was written.
@@ -3980,6 +4008,25 @@ fn declared_before(hand: &Hand, at: u64) -> &[CapabilityDecl] {
         .rev()
         .find(|(then, _)| *then < at)
         .map_or(&[][..], |(_, capabilities)| capabilities.as_slice())
+}
+
+/// Why a tool use with `input`, in a reply that stopped for `stop`, was not
+/// asked for whole, so does not run.
+fn unasked(stop: Stop, input: &Value) -> Option<&'static str> {
+    match stop {
+        Stop::ToolUse if input.is_object() => None,
+        Stop::ToolUse => Some(
+            "its input was not a JSON object, or nested too deep to keep. Ask again with one if \
+             it is still needed.",
+        ),
+        Stop::MaxTokens => Some(
+            "your reply reached the most tokens it may hold before this call was whole. Ask for \
+             less at a time, such as a file written in parts.",
+        ),
+        Stop::EndTurn | Stop::Refusal | Stop::Other => {
+            Some("the model stopped before it finished asking for this call")
+        }
+    }
 }
 
 /// Why a use of `name` that names no hand is not run: the model was shown

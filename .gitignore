@@ -1,6 +1,7 @@
 /target
 /build
 *.sqlite
+*.sqlite-lock
 *.sqlite-shm
 *.sqlite-wal
 /crates/cloudflare/build

@@ -1,8 +1,8 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use mensor_protocol::{
-    Call, CallId, CallResult, CapabilityDecl, FromHand, FromMind, Hello, MAX_FRAME_BYTES,
-    MAX_MEDIA, Media, Name, Refused, Reply,
+    Call, CallId, CallResult, CapabilityDecl, FromHand, FromMind, Hello, MAX_DEPTH,
+    MAX_FRAME_BYTES, MAX_MEDIA, Media, Name, Refused, Reply, too_deep,
 };
 use serde::{Deserialize, Serialize};
 
@@ -156,15 +156,18 @@ impl Core {
     /// mind is connected. The core holds the result either way, until the
     /// mind acks it. `None` when the call is not running.
     ///
-    /// A result too large to hold, or with images the protocol does not
-    /// take, is replaced by an error that says so. When
-    /// the held results pass [`Limits::max_held_bytes`], the oldest are
+    /// A result too large to hold, nested too deep or with images the
+    /// protocol does not take is replaced by an error that says so. When the
+    /// held results pass [`Limits::max_held_bytes`], the oldest are
     /// forgotten, and the mind settles them as unknown.
     pub fn finished(&mut self, id: CallId, reply: Reply) -> Option<CallResult> {
         if !self.running.remove(&id) {
             return None;
         }
         let reply = match reply {
+            Reply::Output(output) | Reply::Shown { output, .. } if too_deep(&output) => {
+                Reply::Error(format!("the result nests over {MAX_DEPTH} levels deep"))
+            }
             Reply::Shown { media, .. } if media.len() > MAX_MEDIA => Reply::Error(format!(
                 "the result had {} images, more than the {MAX_MEDIA} a result carries",
                 media.len()

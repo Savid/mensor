@@ -45,7 +45,6 @@ npx wrangler@4.160.1 deploy
 | `MENSOR_FALLBACKS` | on | `off` turns off the API's fallback model for a request Claude declines. |
 | `MENSOR_COMPACT_AT` | `150000` | Tokens before the mind summarises; `0` never does. |
 | `MENSOR_TRIM_KEEP`, `MENSOR_TRIM_AT` | none | The mind's trim, as a host's `--trim-keep` and `--trim-at`. |
-| `MENSOR_MAX_IMAGE_BYTES` | `25165824` (24 MiB) | The base64 image data a mind keeps in its window, as a host's `--max-image-bytes`; at least 1 MiB. |
 | `MENSOR_MAX_RETRIES` | `10` | How many times in a row the mind asks a busy or unreachable model again, as a host's `--max-retries`. |
 | `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` | the API's | Another address for the API. |
 | `MENSOR_RECOVERY_MS` | `30000` | How soon an object stopped mid-work is woken. |
@@ -94,8 +93,6 @@ which the worker does not wake for.
 | a `fetch` call ran | It may have run, so its outcome is unknown and it is not made again. |
 
 A row holds at most 2 MB, so one history item or file is smaller. The
-worker's own hand returns no images, so no outcome here carries one. Should
-one, the data of its images is kept in a `media` table of its own: history
-pages and events read the `items` table alone, and an object that wakes
-loads the data of only the images its window can still show. Recovery is
-tested on workerd, not on Cloudflare's network.
+worker's own hand returns no images, so no outcome here carries one, and
+nothing serves `/media`. Recovery is tested on workerd, not on Cloudflare's
+network.
