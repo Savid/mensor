@@ -1,4 +1,4 @@
-//! The key escape syntax every harness's input uses: `\e` Escape, `\r` Enter, `\n`, `\t`, `\\`, and `\xHH` for any
+//! The key escape syntax of `send`: `\e` Escape, `\r` Enter, `\n`, `\t`, `\\`, and `\xHH` for any
 //! byte. Other characters stand for their UTF-8 bytes.
 
 const ESCAPES: [(u8, u8); 5] = [

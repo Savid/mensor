@@ -202,8 +202,7 @@ impl Conn {
         })
     }
 
-    /// Sends `method` with `params`, to `session` when one is given, if [`page::allowed`] lets it; its id, for its
-    /// answer.
+    /// Sends `method` with `params`, to `session` when one is given; its id, for its answer.
     fn send(
         &mut self,
         session: Option<&str>,

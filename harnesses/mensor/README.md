@@ -39,7 +39,7 @@ mensor hand --mind chief --hand bench --capabilities '' \
 | `mind_make` | `name`, `prompt` (its system prompt), `template` (one the policy's `hands` names), `model` (one the policy allows), `timeout_ms` (60000, at least 1000 and at most 600000) | done once its hand has joined; bound at `timeout_ms`, the hand left to join, or the mind it made ended if no time was left to start one; refused, with nothing done, for a template or model the policy does not name, a name that is taken or ended, a name too long for the sockets of its template's harnesses, or a deployment that holds `max_minds`; error when its hand could not start, the mind it made then ended, so it holds no place |
 | `mind_ask`, `mind_wait`, `mind_read`, `mind_interrupt` | as [mind-harness](../mind)'s, with `mind` always named: a mind made here, or one of its children | as mind-harness's |
 | `minds` | | done: every mind here, with state, hands and length; each hand this session started, with its directory and whether it runs; the templates and models `mind_make` may use; and, under `watch`, this session's watch socket |
-| `mind_end` | `mind` | done once the mind and every mind it forked or spawned, theirs too, have ended, and its hand has stopped. Their histories stay. A mind that has ended already is done again. bound, naming them, when some are still ending after 10 s, or when the host could not be asked which are. |
+| `mind_end` | `mind` | done once the mind and every mind it forked or spawned, theirs too, have ended, and its hand has stopped. Their histories stay. A mind that has ended already is done again. bound, naming them, when some are still ending after 10 s, or when the host could not be asked which are; and naming a session of its hand's harnesses that may still run. |
 | `stop` | | done: every hand and the host have ended. The store stays in the session directory. |
 
 A mind's `prompt` is its system prompt: who it is and how it works. `mind_ask` gives it work. `mind_make` again with
@@ -56,7 +56,7 @@ Exit codes: 0 done, 2 bound, 3 ended, 1 error (the host or a hand did not start,
 | `mensor` | The `mensor` binary. `mensor` on `PATH` if not given. |
 | `models` | The models a mind may be made with: `name`, `api` (`chat`, `responses` or `messages`) and `url`, the server's address as `OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL` takes it. The first is the host's own. The models behind `chat` and `responses` share one `url`, as do those behind `messages`: the host reaches each API at one place. |
 | `hands` | Named templates, which `mind_make`'s `template` names: `name`, `capabilities` (from `commands`, `files` and `clone`; none if not given), and `harnesses`, each with `name`, `path`, `policy`, `env` (as `--harness-env` takes it) and `share` (`--harness-share`). The caller picks a name, never a path or a flag. |
-| `max_minds` | How many minds `mind_make` may have made and not ended. 4 if not given, at most 64. |
+| `max_minds` | How many minds `mind_make` may have made and not ended, in one session. 4 if not given, at most 64. Each clone of the hand that runs this harness, as a fork's is, has a session of its own, and so a deployment with as many again: a hand without `clone` keeps it to one. |
 | `max_forks` | The host's `--max-forks`: how many child minds each of those minds may make, by forking or spawning, its children's included. 0 if not given. A deployment holds at most `max_minds × (1 + max_forks)` minds. |
 | `mind_tools` | The host's `--mind-tools`, a comma list, such as `spawn,wait,end`. mensor's own default if not given; `""` for none. |
 | `watch` | A short absolute folder in which each session serves a Unix socket of its own, mode 0600, through which the policy's writer reads the minds while the harness works: see Watching. None if not given; a relative one stops the daemon from starting, since each clone of a hand runs from a folder of its own. |
@@ -83,11 +83,15 @@ The daemon does not start where it runs, `dir` or `watch` is not a UTF-8 path, s
   key's variable is set, so the host is given `keyless` in it, and sends that. Every credential mensor knows of, and
   where a model is, is taken out of the environment of each process this starts, and set here or not at all.
   `--harness-env` refuses a credential, so none reaches this harness from the hand that runs it.
+- **A variable named in a harness's `env`** reaches the hands of the templates that name it, whose commands can read it
+  too, and no other's.
 - **The host's token** is in the daemon's memory, and the environments of `mensor serve` and `mensor token`, each of
   which closes itself to its user's other processes as it starts. The daemon closes itself too (`PR_SET_DUMPABLE`),
   before it makes the token, so the commands of the hands that call it, run as the same user, cannot read it. It
   goes to `curl` on its standard input, as mind-harness's token does, and `curl` is not closed so: a command that
-  can trace a process of its user reads it there while a request runs.
+  can trace a process of its user reads it there while a request runs. `curl` is given no credential of the daemon's
+  environment, and no proxy, the host being here; it asks only while the host runs. The client a caller runs is closed
+  to nobody: whoever holds a credential in the shell that starts it shows it to its user's other processes.
 - **A mind's hand** holds a token for that mind and its children alone, and runs its commands without it, as every
   `mensor hand` does.
 
@@ -121,10 +125,14 @@ however it ends.
 
 - **`mind_end`** asks the mind's hand to end with SIGTERM. A hand that ends stops its commands, and runs each of its
   harness sessions' `stop` at once, each killed at 12 s; a hand that has not ended within 13 s is killed with
-  SIGKILL. So "its hand has stopped" holds once `mind_end` says it.
+  SIGKILL. A hand that died before, or is killed so, leaves its harness sessions running: `mind_end` runs the `stop` of
+  each, the hand's clones' too, and is bound, naming them, when one could not be made sure of. A command such a hand was
+  running may still run, as `mind_end` says: `stop` ends it, unless the daemon has to be killed.
+- **The host's end**, if it dies by itself, ends its hands at once, and the request under way with an error. Every request after
+  it says so too, until `stop`.
 - **`stop`** asks every hand to end the same way, and then the host, within the 5 s the kit's `stop` waits: a hand
-  that has not ended within 3 s is killed with SIGKILL, and the host 1 s after. A harness session's `stop`, which the
-  hand runs apart, still ends its daemon after the hand is killed.
+  that has not ended within 3 s is killed with SIGKILL, and the host 1 s after. Beside the host, the harness sessions of
+  hands that died are stopped, and one that could not be made sure of is named.
 - **A `stop` during a request**, as when the hand that called it ends mid-`mind_ask`, cannot be served, since the
   daemon serves one request at a time. Past `stop --timeout`, the kit kills the daemon's group with SIGKILL: the
   host with it. The hands are outside that group, and the daemon's death sends each the SIGTERM it ends on cleanly,
@@ -150,4 +158,4 @@ make test-mensor-harness    # a real `mensor serve`, `mensor hand` and tty-harne
 
 It needs `mensor`, `curl` and util-linux's `setpriv`. Dependencies are harness-kit, minds-client, serde_json, and
 `rustix`: `process`, to send SIGTERM to what it started, and for `prctl`, to close its memory; and `fs`, for the
-`umask` that makes the watch socket 0600 from the moment it exists.
+`umask` that makes the watch socket 0600 from the moment it exists; and `event`, to see a watcher leave.

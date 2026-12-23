@@ -73,8 +73,10 @@ pub(crate) struct Snapshot {
     pub(crate) text: String,
     /// Every ref in the whole tree, shown or not.
     pub(crate) refs: HashSet<i64>,
-    /// Every line, uncut, to look for text in.
+    /// Every element, a line each, its text and address whole, to look for text in, and for a change.
     pub(crate) whole: String,
+    /// What the page says, without this harness's words for it: its running text, then each name and value.
+    pub(crate) said: String,
     /// How many lines the whole page has, and how many are shown.
     pub(crate) lines: usize,
     pub(crate) shown: usize,
@@ -104,6 +106,24 @@ const PLAIN: &[&str] = &[
     "sectionfooter",
 ];
 
+/// Nodes whose text runs on in the line around them; any other begins and ends one of its own. A `span` is no node.
+const INLINE: &[&str] = &[
+    "StaticText",
+    "InlineTextBox",
+    "LabelText",
+    "link",
+    "strong",
+    "emphasis",
+    "code",
+    "mark",
+    "time",
+    "superscript",
+    "subscript",
+    "insertion",
+    "deletion",
+    "Abbr",
+];
+
 /// Roles the caller can act on, whether or not they can take focus.
 const ACTIVE: &[&str] = &[
     "button",
@@ -127,6 +147,10 @@ const ACTIVE: &[&str] = &[
     "TextField",
 ];
 
+/// The most characters of an element's name or value shown, and of a line of text: a longer text takes more lines.
+const NAME: usize = 200;
+const TEXT: usize = 300;
+
 /// How deep the tree is followed. A page deeper than this is shown to here.
 const MAX_DEPTH: usize = 256;
 
@@ -143,6 +167,9 @@ pub(crate) fn render(nodes: &[AxNode], from: usize, limits: Limits) -> Snapshot 
         by_id: &by_id,
         lines: Vec::new(),
         refs: HashSet::new(),
+        whole: String::new(),
+        texts: String::new(),
+        names: String::new(),
     };
     if let Some(root) = nodes
         .iter()
@@ -186,15 +213,11 @@ pub(crate) fn render(nodes: &[AxNode], from: usize, limits: Limits) -> Snapshot 
     if total == 0 {
         text.push_str("(the page has nothing to show)\n");
     }
-    let mut whole = String::new();
-    for line in &walk.lines {
-        whole.push_str(&line.text);
-        whole.push('\n');
-    }
     Snapshot {
         text,
         refs: walk.refs,
-        whole,
+        whole: walk.whole,
+        said: format!("{}\n{}", clean(&walk.texts), walk.names),
         lines: total,
         shown: end - from.min(total),
     }
@@ -204,52 +227,75 @@ struct Walk<'a> {
     by_id: &'a HashMap<&'a str, &'a AxNode>,
     lines: Vec<Line>,
     refs: HashSet<i64>,
+    whole: String,
+    texts: String,
+    names: String,
 }
 
 impl Walk<'_> {
     /// Adds the lines of `node` and its children at `depth`. `above` is the
-    /// name of the nearest node shown above it.
+    /// name of the nearest node shown above it, if it is shown whole.
     fn node(&mut self, node: &AxNode, depth: usize, above: &str, level: usize) {
         if level > MAX_DEPTH {
             return;
         }
         let role = text_of(node.role.as_ref());
-        if DROPPED.contains(&role.as_str()) {
-            return;
+        let line = node.ignored || !INLINE.contains(&role.as_str());
+        if line {
+            self.texts.push('\n');
         }
-        let name = clean(&text_of(node.name.as_ref()), 200);
+        if !DROPPED.contains(&role.as_str()) {
+            self.show(node, &role, depth, above, level);
+        }
+        if line {
+            self.texts.push('\n');
+        }
+    }
+
+    /// [`Walk::node`], for a node of a `role` that is not left out.
+    fn show(&mut self, node: &AxNode, role: &str, depth: usize, above: &str, level: usize) {
+        let full = clean(&text_of(node.name.as_ref()));
+        let name = cut(&full, NAME);
         // The page itself is not a line: its title heads the result.
         if node.ignored
             || role == "RootWebArea"
-            || (name.is_empty() && PLAIN.contains(&role.as_str()))
+            || (name.is_empty() && PLAIN.contains(&role) && !flag(node, "focusable"))
         {
             self.children(node, depth, above, level);
             return;
         }
         if role == "StaticText" {
-            if !name.is_empty() && name != above {
-                self.lines.push(Line {
-                    depth,
-                    text: format!("- text: {}", clean(&text_of(node.name.as_ref()), 300)),
-                    has_ref: false,
-                });
+            // As it is, a space at either end included.
+            self.texts.push_str(&text_of(node.name.as_ref()));
+            if !full.is_empty() && full != above {
+                let _ = writeln!(self.whole, "- text: {full}");
+                self.lines
+                    .extend(pieces(&full, TEXT).into_iter().map(|piece| Line {
+                        depth,
+                        text: format!("- text: {piece}"),
+                        has_ref: false,
+                    }));
             }
             return;
         }
 
+        let value = clean(&text_of(node.value.as_ref()));
         let mut line = format!("- {role}");
-        if !name.is_empty() {
-            let _ = write!(line, " \"{}\"", name.replace('"', "\\\""));
-        }
-        let value = clean(&text_of(node.value.as_ref()), 200);
-        if !value.is_empty() && value != name {
-            let _ = write!(line, " value=\"{}\"", value.replace('"', "\\\""));
+        self.whole.push_str(&line);
+        for (what, text) in [("", &full), ("value=", &value)] {
+            if !text.is_empty() && (what.is_empty() || value != full) {
+                self.names.push_str(text);
+                self.names.push('\n');
+                let shown = cut(text, NAME).replace('"', "\\\"");
+                let _ = write!(line, " {what}\"{shown}\"");
+                let _ = write!(self.whole, " {what}\"{text}\"");
+            }
         }
         for state in states(node) {
-            line.push(' ');
-            line.push_str(&state);
+            let _ = write!(line, " {state}");
+            let _ = write!(self.whole, " {state}");
         }
-        let active = ACTIVE.contains(&role.as_str()) || flag(node, "focusable");
+        let active = ACTIVE.contains(&role) || flag(node, "focusable");
         let id = node.backend_dom_node_id.filter(|_| active);
         if let Some(id) = id {
             self.refs.insert(id);
@@ -258,8 +304,11 @@ impl Walk<'_> {
         if role == "link"
             && let Some(url) = property(node, "url").and_then(Value::as_str)
         {
-            let _ = write!(line, " -> {}", clean(url, 120));
+            let url = clean(url);
+            let _ = write!(line, " -> {}", cut(&url, 120));
+            let _ = write!(self.whole, " -> {url}");
         }
+        self.whole.push('\n');
 
         let at = self.lines.len();
         self.lines.push(Line {
@@ -267,7 +316,8 @@ impl Walk<'_> {
             text: line,
             has_ref: id.is_some(),
         });
-        self.children(node, depth + 1, &name, level);
+        let above = if name == full { &full } else { "" };
+        self.children(node, depth + 1, above, level);
         // A node with no name and one line of text under it reads better as
         // one line: `- listitem: Apple`.
         if name.is_empty() && self.lines.len() == at + 2 {
@@ -343,20 +393,34 @@ fn text_of(value: Option<&AxValue>) -> String {
     }
 }
 
-/// `text` on one line, its runs of whitespace made one space, and cut to
-/// `max` characters.
-fn clean(text: &str, max: usize) -> String {
-    let mut out = String::new();
-    for (count, word) in text.split_whitespace().enumerate() {
-        if count > 0 {
-            out.push(' ');
-        }
-        out.push_str(word);
+/// `text` on one line, its runs of whitespace made one space.
+pub(crate) fn clean(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `text` cut to `max` characters.
+fn cut(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
     }
-    if out.chars().count() > max {
-        out = out.chars().take(max).collect::<String>() + "…";
+}
+
+/// `text`, on one line, in pieces of at most `max` characters, each ending with a word where one ends in it.
+fn pieces(text: &str, max: usize) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut rest = text;
+    while let Some((end, _)) = rest.char_indices().nth(max) {
+        let end = if rest[end..].starts_with(' ') {
+            end
+        } else {
+            rest[..end].rfind(' ').unwrap_or(end)
+        };
+        pieces.push(&rest[..end]);
+        rest = rest[end..].trim_start();
     }
-    out
+    pieces.push(rest);
+    pieces
 }
 
 #[cfg(test)]
@@ -377,21 +441,6 @@ mod tests {
         let snapshot = render(&fixture(), 0, Limits::default());
         let goldens = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens");
         harness_kit::golden::check(&goldens, "form.snapshot", &snapshot.text).unwrap();
-        assert_eq!(
-            snapshot.text,
-            "- heading \"Find a fruit\" level=1\n\
-             - text: Type a fruit and press Search.\n\
-             - form\n\
-             \x20 - text: Fruit\n\
-             \x20 - textbox \"Fruit\" [r3]\n\
-             \x20 - button \"Search\" [r15]\n\
-             - navigation\n\
-             \x20 - link \"About this page\" [r18] -> http://127.0.0.1:8765/about\n\
-             - list\n\
-             \x20 - listitem: Apple\n\
-             \x20 - listitem: Pear\n\
-             - checkbox \"Ripe only\" checked [r4]\n"
-        );
         assert_eq!(snapshot.refs, HashSet::from([3, 15, 18, 4]));
     }
 
@@ -474,9 +523,11 @@ mod tests {
     }
 
     #[test]
-    fn whitespace_is_folded_and_long_names_cut() {
-        assert_eq!(clean("  a \n\t b ", 10), "a b");
-        assert_eq!(clean("abcdef", 3), "abc…");
+    fn whitespace_is_folded_long_names_are_cut_and_long_text_split() {
+        assert_eq!(clean("  a \n\t b "), "a b");
+        assert_eq!(cut("abcdef", 3), "abc…");
+        assert_eq!(pieces("ab cd é fghijk", 5), ["ab cd", "é", "fghij", "k"]);
+        assert_eq!(pieces("éééé éé", 3), ["ééé", "é", "éé"]);
         assert_eq!(
             render(&[], 0, Limits::default()).text,
             "(the page has nothing to show)\n"

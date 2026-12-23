@@ -162,6 +162,24 @@ pub(crate) struct RemoteObject {
     pub(crate) kind: String,
     pub(crate) value: Option<Value>,
     pub(crate) description: Option<String>,
+    #[serde(rename = "objectId")]
+    pub(crate) object_id: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CallFunctionOn<'a> {
+    pub(crate) function_declaration: &'a str,
+    pub(crate) object_id: &'a str,
+    pub(crate) arguments: [CallArgument<'a>; 1],
+    pub(crate) return_by_value: bool,
+    pub(crate) user_gesture: bool,
+}
+method!("Runtime.callFunctionOn", CallFunctionOn<'_> => Evaluated);
+
+#[derive(Serialize)]
+pub(crate) struct CallArgument<'a> {
+    pub(crate) value: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -303,6 +321,18 @@ pub(crate) struct AxTree {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct ResolveNode {
+    pub(crate) backend_node_id: i64,
+}
+method!("DOM.resolveNode", ResolveNode => Resolved);
+
+#[derive(Deserialize)]
+pub(crate) struct Resolved {
+    pub(crate) object: RemoteObject,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ScrollIntoViewIfNeeded {
     pub(crate) backend_node_id: i64,
 }
@@ -389,4 +419,6 @@ pub(crate) struct DialogOpening {
     pub(crate) message: String,
     #[serde(rename = "type", default)]
     pub(crate) kind: String,
+    #[serde(rename = "defaultPrompt", default)]
+    pub(crate) default_prompt: String,
 }

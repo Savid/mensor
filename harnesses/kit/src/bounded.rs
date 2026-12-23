@@ -1,4 +1,4 @@
-//! The bounded loop every action runs: act, observe, judge, and stop when the action is done, a bound runs out, or
+//! A bounded loop for an action of many steps: act, observe, judge, and stop when the action is done, a bound runs out, or
 //! the environment changed in a way the caller may want to decide on. The harness supplies the environment; the kit
 //! enforces the bounds and says why the action stopped.
 

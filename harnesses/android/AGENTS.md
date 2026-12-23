@@ -13,7 +13,7 @@ goldens hold no real screen text: every text, description and hint is a placehol
 |---|---|
 | `src/lib.rs` | The commands, their specs, the session the bounded loop drives, the element table, the facts |
 | `src/guard.rs` | The policy: the deny list, on every read and act |
-| `src/device.rs` | The device through `/system/bin`: window, elements, capture, settings, home app, fragments, acts |
+| `src/device.rs` | The device through `/system/bin`: window, elements, capture, the lock screen, the panel, acts |
 | `src/run.rs` | Running a tool with a time limit and a cap on its output, into a reused buffer |
 | `src/window.rs` | `dumpsys window -a`: focus, the app in front, visible windows, and lists that cannot be trusted |
 | `src/tree.rs` | `uiautomator dump`'s XML: the elements, which to show, and their lines |

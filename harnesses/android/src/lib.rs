@@ -43,7 +43,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::device::{Act, Android, Incomplete, Key, UNSETTLED};
-use crate::guard::{Guard, Policy, Problem};
+use crate::guard::{Policy, Problem};
 use crate::image::Frame;
 use crate::run::{Run, System};
 use crate::units::{MAX_EDGE, Rect, Units};
@@ -453,7 +453,6 @@ impl Settle {
 /// The device as the bounded loop drives it.
 struct Session<'a, R: Run> {
     device: &'a mut Android<R>,
-    guard: &'a mut Guard,
     policy: &'a Policy,
     /// The elements the caller last saw, for a step that taps one.
     table: Option<&'a Table>,
@@ -503,7 +502,7 @@ impl<R: Run> Session<'_, R> {
     }
 
     fn read_look(&mut self, window: &Window) -> Look {
-        match self.guard.tree(self.device, self.policy, self.all, window) {
+        match self.policy.tree(self.device, self.all, window) {
             Ok(nodes) => Look::Read(Table::read(
                 &nodes,
                 window,
@@ -521,7 +520,7 @@ impl<R: Run> Session<'_, R> {
         let Some(window) = self.last.as_ref().map(|obs| &obs.window) else {
             return Err(self.stale());
         };
-        let nodes = match self.guard.tree(self.device, self.policy, false, window) {
+        let nodes = match self.policy.tree(self.device, false, window) {
             Ok(nodes) => nodes,
             Err(Problem::Refused(why)) => return Err(self.stop(Reason::Refused, why)),
             Err(Problem::Failed(why)) => {
@@ -538,7 +537,7 @@ impl<R: Run> Session<'_, R> {
                 return Err(self.stop(Reason::Changed, format!("Cannot verify focus: {why}")));
             }
         };
-        if let Err(Problem::Refused(why)) = self.guard.may_act(self.policy, &now) {
+        if let Err(Problem::Refused(why)) = self.policy.may_act(&now) {
             return Err(self.stop(Reason::Refused, why));
         }
         if self.device.incomplete == Some(Incomplete::Tree)
@@ -608,7 +607,7 @@ impl<R: Run> Session<'_, R> {
         if window != old.window.as_ref() {
             return Err(self.stale());
         }
-        let nodes = match self.guard.tree(self.device, self.policy, old.all, window) {
+        let nodes = match self.policy.tree(self.device, old.all, window) {
             Ok(nodes) => nodes,
             Err(Problem::Refused(why)) => return Err(self.stop(Reason::Refused, why)),
             Err(Problem::Failed(why)) => {
@@ -778,7 +777,7 @@ impl<R: Run> Env for Session<'_, R> {
         self.check_submission(&act)?;
         // What is in front was read by the view just before this step, with nothing done since.
         let seen = self.last.as_ref().map(|obs| &obs.window);
-        match self.guard.act(self.device, self.policy, &act, seen) {
+        match self.policy.act(self.device, &act, seen) {
             Ok(()) => {}
             Err(Problem::Refused(why)) => return Err(self.stop(Reason::Refused, why)),
             Err(Problem::Failed(why)) => return Err(why),
@@ -824,7 +823,7 @@ impl<R: Run> Env for Session<'_, R> {
         match &self.mode {
             Mode::Act(expect) => {
                 // What the action brought in front may not be worked: the steps left are not taken.
-                if let Err(Problem::Refused(why)) = self.guard.may_act(self.policy, &after.window) {
+                if let Err(Problem::Refused(why)) = self.policy.may_act(&after.window) {
                     let why = match self.steps - self.done {
                         0 => why,
                         _ => format!("after {} of {} steps ran: {why}", self.done, self.steps),
@@ -942,7 +941,6 @@ fn is_zero(n: &usize) -> bool {
 /// The screen of the device, and what the harness knows of it.
 pub struct Phone<R: Run = System> {
     device: Android<R>,
-    guard: Guard,
     /// The policy's deny list.
     pub policy: Policy,
     started: Instant,
@@ -967,17 +965,6 @@ pub struct Phone<R: Run = System> {
     pub net: Option<net::Net>,
 }
 
-/// The commands that read or work the screen, and so may wake it first.
-const COMMANDS: [&str; 8] = [
-    "look",
-    "screenshot",
-    "tap",
-    "swipe",
-    "type",
-    "key",
-    "launch",
-    "wait",
-];
 /// What a step of `steps` may be: the commands that read or work the screen, and `net`.
 const STEP_COMMANDS: [&str; 9] = [
     "look",
@@ -1006,7 +993,6 @@ impl<R: Run> Phone<R> {
     pub fn with(run: R) -> Phone<R> {
         Phone {
             device: Android::new(run),
-            guard: Guard,
             policy: Policy::default(),
             started: Instant::now(),
             foreground: Known::Unknown,
@@ -1078,7 +1064,7 @@ impl<R: Run> Phone<R> {
             net.expect();
         }
         let mut woken = Trace::new();
-        let woke = if self.wake && COMMANDS.contains(&command) {
+        let woke = if self.wake {
             match self.wake_up(&mut woken) {
                 Ok(woke) => woke,
                 Err(Unwoken::Secure) => return Reply::refused(SECURE).trace(woken),
@@ -1087,7 +1073,7 @@ impl<R: Run> Phone<R> {
         } else {
             false
         };
-        if self.dark && COMMANDS.contains(&command) {
+        if self.dark {
             self.keep_dark(woke, &mut woken);
         }
         let mut reply = self.run_command(command, &policy, args);
@@ -1452,7 +1438,6 @@ impl<R: Run> Phone<R> {
         let capture = matches!(self.submission, Submission::Capture);
         let mut session = Session {
             device: &mut self.device,
-            guard: &mut self.guard,
             policy,
             table: self.elements.value(),
             mode,
@@ -1640,10 +1625,6 @@ impl<R: Run> Phone<R> {
                 value: value.lines.as_slice(),
                 at: *at,
             },
-            Known::Told { value, at } => Known::Told {
-                value: value.lines.as_slice(),
-                at: *at,
-            },
             Known::Unknown => Known::Unknown,
         };
         Facts {
@@ -1751,17 +1732,15 @@ impl<R: Run> Phone<R> {
         };
         let frame = &mut self.frame;
         // A JPEG from the fast reader (a fifth of a second); else `screencap`'s frame, shrunk here into a PNG.
-        let taken = self
-            .guard
-            .capture(&mut self.device, policy, |device, window| {
-                let (units, crop, width, height) = crop_of(window.size);
-                let cut = region.map(|_| [crop.x, crop.y, crop.width, crop.height]);
-                if let Some(shot) = device.shot(width, height, cut) {
-                    return Ok((units, Some(shot)));
-                }
-                device.capture(frame)?;
-                Ok((Units::new((frame.width, frame.height)), None))
-            });
+        let taken = policy.capture(&mut self.device, |device, window| {
+            let (units, crop, width, height) = crop_of(window.size);
+            let cut = region.map(|_| [crop.x, crop.y, crop.width, crop.height]);
+            if let Some(shot) = device.shot(width, height, cut) {
+                return Ok((units, Some(shot)));
+            }
+            device.capture(frame)?;
+            Ok((Units::new((frame.width, frame.height)), None))
+        });
         let ((units, shot), window) = match taken {
             Ok(taken) => taken,
             Err(Problem::Refused(why)) => return Reply::refused(why),
@@ -2211,6 +2190,8 @@ impl Harness for Phone {
     const NAME: &'static str = "android-harness";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const ABOUT: &'static str = "The screen of the Android device it runs on: look, screenshot, tap, swipe, type, keys, launch and wait, and steps of them in one request; and net, Chrome's traffic recorded while it is in front. Coordinates are screen units, the pixels of a full screenshot (longer edge at most 1568).";
+    const STOPS: &'static str =
+        "End this session with the phone. Its screen and apps are left as they are.";
 
     fn commands() -> Vec<Spec> {
         let mut commands = screen_commands();

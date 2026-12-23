@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use harness_kit::session::kill_session;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::ioctl_fionbio;
 use rustix::process::{
     Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, kill_process_group, pidfd_open, waitid,
 };
@@ -111,6 +113,9 @@ impl Pty {
         env: &[(&str, String)],
     ) -> Result<Pty, String> {
         let (program, rest) = argv.split_first().ok_or("no program to start")?;
+        if let Some(cwd) = cwd.filter(|cwd| !cwd.is_dir()) {
+            return Err(format!("{} is not a directory to start in", cwd.display()));
+        }
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
             .map_err(|e| format!("cannot open a pseudo-terminal: {e}"))?;
         grantpt(&master).map_err(|e| format!("grantpt: {e}"))?;
@@ -126,6 +131,8 @@ impl Pty {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        // A program that reads nothing leaves no room for more keys: a write then waits by a deadline, not for ever.
+        ioctl_fionbio(&master, true).map_err(|e| format!("cannot unblock the terminal: {e}"))?;
         tcsetwinsize(&master, size).map_err(|e| format!("cannot size the terminal: {e}"))?;
         let slave = OpenOptions::new()
             .read(true)
@@ -202,21 +209,33 @@ impl Pty {
         self.status
     }
 
-    /// Writes all of `bytes` to the program.
-    pub fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
-        self.master
-            .write_all(bytes)
-            .map_err(|e| format!("cannot write to the terminal: {e}"))
+    /// Writes `bytes` to the program as it makes room for them, until `until` at the latest: how many went.
+    pub fn write(&mut self, bytes: &[u8], until: Instant) -> Result<usize, String> {
+        let mut sent = 0;
+        while let Some(rest) = bytes.get(sent..).filter(|rest| !rest.is_empty()) {
+            match self.master.write(rest) {
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if Instant::now() >= until {
+                        break;
+                    }
+                    let mut fds = [PollFd::new(&self.master, PollFlags::OUT)];
+                    match poll(&mut fds, Some(&timeout(until))) {
+                        Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                        Err(e) => return Err(format!("cannot wait on the terminal: {e}")),
+                    }
+                }
+                Err(e) => return Err(format!("cannot write to the terminal: {e}")),
+            }
+        }
+        Ok(sent)
     }
 
     /// Reads what the program wrote into `buf`, waiting until `until` at the latest for something to arrive or for
     /// the program to exit.
     pub fn read(&mut self, buf: &mut [u8], until: Instant) -> Result<Got, String> {
-        let wait = until.saturating_duration_since(Instant::now());
-        let timeout = Timespec::try_from(wait).unwrap_or(Timespec {
-            tv_sec: i64::MAX,
-            tv_nsec: 0,
-        });
+        let timeout = timeout(until);
         let (output, exited) = {
             let mut fds = vec![PollFd::new(&self.master, PollFlags::IN)];
             if let Some(pidfd) = self.pidfd.as_ref().filter(|_| self.status.is_none()) {
@@ -244,7 +263,9 @@ impl Pty {
             Ok(n) => Got::Bytes(n),
             // Linux answers EIO once the last process holding the terminal has closed it.
             Err(e) if e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) => Got::Closed,
-            Err(e) if e.kind() == ErrorKind::Interrupted => Got::Nothing,
+            Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {
+                Got::Nothing
+            }
             Err(e) => return Err(format!("cannot read the terminal: {e}")),
         };
         if got == Got::Closed {
@@ -259,10 +280,8 @@ impl Pty {
         while self.status().is_none() && Instant::now() < until {
             match &self.pidfd {
                 Some(pidfd) => {
-                    let wait = until.saturating_duration_since(Instant::now());
-                    let timeout = Timespec::try_from(wait).unwrap_or_default();
                     let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
-                    if poll(&mut fds, Some(&timeout)).is_err() {
+                    if poll(&mut fds, Some(&timeout(until))).is_err() {
                         break;
                     }
                 }
@@ -288,11 +307,7 @@ impl Pty {
             self.wait_exit(Instant::now() + HANGUP_GRACE);
         }
         // Whatever else the session started may outlive its leader.
-        for group in session_groups(pid.as_raw_nonzero().get()) {
-            if let Some(group) = Pid::from_raw(group) {
-                let _ = kill_process_group(group, Signal::KILL);
-            }
-        }
+        kill_session(pid);
         let _ = kill_process_group(pid, Signal::KILL);
         let waited = self.child.wait();
         self.reaped = true;
@@ -304,28 +319,12 @@ impl Pty {
     }
 }
 
-/// The process groups of every process in session `sid`, from `/proc/<pid>/stat` fields 5 and 6.
-fn session_groups(sid: i32) -> Vec<i32> {
-    let mut groups = Vec::new();
-    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let Ok(text) = std::fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        // The command name, field 2, may hold anything; the fields after its last `)` start at 3.
-        let Some(rest) = text.rfind(')').and_then(|i| text.get(i + 1..)) else {
-            continue;
-        };
-        let mut fields = rest.split_whitespace().skip(2);
-        if let (Some(Ok(group)), Some(Ok(session))) = (
-            fields.next().map(str::parse::<i32>),
-            fields.next().map(str::parse::<i32>),
-        ) && session == sid
-            && !groups.contains(&group)
-        {
-            groups.push(group);
-        }
-    }
-    groups
+/// The time left until `until`, as `poll` takes it.
+fn timeout(until: Instant) -> Timespec {
+    Timespec::try_from(until.saturating_duration_since(Instant::now())).unwrap_or(Timespec {
+        tv_sec: i64::MAX,
+        tv_nsec: 0,
+    })
 }
 
 impl Drop for Pty {

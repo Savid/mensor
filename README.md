@@ -83,15 +83,17 @@ curl -sN $api/m/events
 - A new capability is a `mensor_hand::Capability`. A hand in another
   language speaks the protocol, as [examples/own-hand](examples/own-hand)
   and [examples/opencode](examples/opencode) do.
-- A harness is a program, not a library: `PATH schema` lists its
-  commands, and each becomes an operation of the capability `NAME` with
-  the command's input schema. A call runs `PATH --dir D --json request
-  '<input>'`, whose daemon keeps the environment between calls, and its
-  reply comes back with its images. Every run of it is in `--dir`, with
-  `PATH`, `HOME`, the locale and a few more of the hand's variables
-  (Android's own on Android), and those `--harness-env NAME=VAR` names.
-  Give a key, such as amp-harness's `--harness-env amp=AMP_API_KEY`, to a
-  hand with `--capabilities ''`, so that no shell beside it can read it.
+- A harness is a program, not a library: `PATH schema` lists its commands,
+  and each becomes an operation of the capability `NAME` with the command's
+  input schema. No command takes a field named `hand`, which the mind gives
+  each tool itself: the hand refuses one that does. A call runs `PATH --dir
+  D --json request '<input>'`, whose daemon keeps the environment between
+  calls, and its reply comes back with its images. Every run of it is in
+  `--dir`, with `PATH`, `HOME`, the locale and a few more of the hand's
+  variables (Android's own on Android), and those `--harness-env NAME=VAR`
+  names. Give a key, such as amp-harness's `--harness-env amp=AMP_API_KEY`,
+  to a hand with `--capabilities ''`, so that no shell beside it can read
+  it.
 - `--harness-policy NAME=JSON|@FILE` sets what the harness may do, such as
   a deny list. It is passed as `--policy` every time: the daemon starts
   under it and keeps it. A harness that declares no policy is refused one.
@@ -123,7 +125,7 @@ curl -sN $api/m/events
   ```bash
   mensor hand --mind m --hand phone --capabilities '' \
     --harness android=/usr/local/bin/android-harness \
-    --harness-policy android='{"allow": ["com.android.settings"]}'
+    --harness-policy android='{"deny": ["com.example.bank"]}'
   ```
 - When actions repeat without visible progress, the mind records why it
   stopped and asks for one final answer. It runs no calls from that answer.
@@ -282,12 +284,13 @@ from a parent or a child joins the request after it. A restarted host, or
 a mind that rested with no hand, waits the whole time again.
 
 After `--max-retries` such failures in a row the mind stops, as any other
-failure stops the turn until a prompt. So does, once the host has sent it a
-few times over some 15 seconds, a request that may have been billed: a reply
-cut off after the model began, or one the host gave up waiting for. And so do a bad key (401), a missing model (404), a
-spent account (`insufficient_quota`, or Claude's
-`enforced_spend_limit_reached`) and a request the API refuses. A reply, a
-summary or the owner's prompt renews the count.
+failure stops the turn until a prompt. So does, once the host has sent it
+a few times over some 15 seconds, a request that may have been billed: a
+reply cut off after the model began, or one the host gave up waiting for.
+And so do a bad key (401), a missing model (404), a spent account
+(`insufficient_quota`, or Claude's `enforced_spend_limit_reached`) and a
+request the API refuses. A reply, a summary or the owner's prompt renews
+the count.
 
 ### Long conversations
 

@@ -11,18 +11,25 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
+use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use harness_kit::session::kill_strays;
 use harness_kit::{Reason, Reply};
 use minds_client::Client;
 use minds_client::api::{Api, Failure, Status};
 use minds_client::history::{Item, line_of};
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::io::Errno;
+use rustix::process::{Pid, PidfdFlags, Signal, kill_process, pidfd_open, pidfd_send_signal};
 
-use crate::policy::{Hand as Template, HarnessUse, Policy, variable};
+use crate::policy::{HarnessUse, Policy, Template, variable};
+use crate::{MAY_RUN, watch};
 
 /// The variables no process here takes from this one's environment: a host's token, a store's URL, a model's keys and
 /// where a model is. Each is set here, or not at all. mensor's own list is `CREDENTIALS` in `crates/mensor/src/lib.rs`:
@@ -36,6 +43,8 @@ const CREDENTIALS: [&str; 7] = [
     "ANTHROPIC_BASE_URL",
     "OPENAI_BASE_URL",
 ];
+/// What every hand is given, whichever template names it: without them its commands find nothing.
+const BASIC: [&str; 2] = ["PATH", "HOME"];
 /// What a server that needs no key is sent in place of one: `mensor serve` asks an API only when its key is set.
 const KEYLESS: &str = "keyless";
 /// What `mensor serve` logs once it listens, with the address it bound.
@@ -50,6 +59,10 @@ const HANDS_GRACE: Duration = Duration::from_secs(3);
 const HOST_GRACE: Duration = Duration::from_secs(1);
 /// How long one mind's hand is given to end otherwise: past the 12 s a hand gives each of its harnesses' `stop`.
 const HAND_GRACE: Duration = Duration::from_secs(13);
+/// How long a harness session left by a hand that is gone is asked to end before its kit kills it, and how long that may
+/// take in all: on `mind_end`, and on `stop`, beside the host's `HOST_GRACE`.
+const SESSIONS: (Duration, Duration) = (Duration::from_secs(5), Duration::from_secs(9));
+const SESSIONS_AT_STOP: (Duration, Duration) = (Duration::from_millis(500), Duration::from_secs(1));
 /// How long ending a mind that could be given no hand may take.
 const ABANDON: Duration = Duration::from_secs(5);
 /// The most bytes of a log's end shown when a process fails, and of a host's log read for its address.
@@ -97,9 +110,35 @@ pub(crate) struct Deployment {
     /// standard input, and never written down.
     token: String,
     pub(crate) client: Client,
+    /// Whether the host is not known to have exited: once it is reaped, its pid may be another process's.
+    unreaped: Arc<AtomicBool>,
     /// Where its store and logs are.
     pub(crate) folder: PathBuf,
     hands: BTreeMap<String, Hand>,
+    following: Following,
+}
+
+/// The hands to end as soon as the host has exited, each by a descriptor that names no other process, its mind's name
+/// beside it: none once it has, when one started since is ended at once.
+type Following = Arc<Mutex<Option<BTreeMap<String, OwnedFd>>>>;
+
+/// Ends the hands in the list this gives as soon as the host, process `pid` and not reaped yet, has exited, from a
+/// thread that blocks until then: each would dial its port, which may be anyone's, with its mind's token, and do what it
+/// is told there. Without such descriptors (before Linux 5.3) they end with the next request.
+fn follow(pid: Pid) -> Following {
+    let following: Following = Arc::new(Mutex::new(Some(BTreeMap::new())));
+    let hands = Arc::clone(&following);
+    if let Ok(host) = pidfd_open(pid, PidfdFlags::empty()) {
+        std::thread::spawn(move || {
+            let mut fds = [PollFd::new(&host, PollFlags::IN)];
+            while poll(&mut fds, None) == Err(Errno::INTR) {}
+            let hands = hands.lock().unwrap_or_else(PoisonError::into_inner).take();
+            for hand in hands.into_iter().flat_map(BTreeMap::into_values) {
+                let _ = pidfd_send_signal(&hand, Signal::TERM);
+            }
+        });
+    }
+    following
 }
 
 /// A mind's hand: the process, the template it was started from, and where it works.
@@ -107,6 +146,24 @@ pub(crate) struct Hand {
     child: Child,
     pub(crate) template: String,
     pub(crate) dir: PathBuf,
+    /// Its harnesses, each by name and program.
+    harnesses: Vec<(String, String)>,
+}
+
+impl Hand {
+    /// Each session of its harnesses, its clones' too, that still has a socket, as one left by a hand that died does:
+    /// the harness's program and the session's directory.
+    fn sessions(&self) -> Vec<(String, PathBuf)> {
+        let states = std::fs::read_dir(state(&self.dir));
+        let states = states.into_iter().flatten().flatten();
+        states
+            .flat_map(|state| {
+                (self.harnesses.iter())
+                    .map(move |(name, path)| (path.clone(), state.path().join(name)))
+            })
+            .filter(|(_, session)| session.join("sock").exists())
+            .collect()
+    }
 }
 
 impl Deployment {
@@ -173,15 +230,22 @@ impl Deployment {
                 return Err(problem);
             }
         };
+        let unreaped = Arc::new(AtomicBool::new(true));
+        let (pid, up) = (host.id(), Arc::clone(&unreaped));
+        // Its port may be anyone's once it has exited, and each request carries its token.
         let api = Api::new(&format!("http://127.0.0.1:{port}"), Some(token.to_owned()))
-            .map_err(Problem::error)?;
+            .map_err(Problem::error)?
+            .only_while(move || up.load(Ordering::Acquire) && watch::alive(pid));
+        let following = follow(Pid::from_child(&host));
         let mut deployment = Deployment {
             host,
             port,
             token: token.to_owned(),
             client: Client::new(api),
+            unreaped,
             folder: folder.to_owned(),
             hands: BTreeMap::new(),
+            following,
         };
         if let Err(failure) = deployment.client.api().minds(until) {
             let problem = match deployment.exited() {
@@ -204,8 +268,22 @@ impl Deployment {
         self.port
     }
 
+    /// Whether the host runs still.
+    pub(crate) fn up(&self) -> bool {
+        self.unreaped.load(Ordering::Acquire) && watch::alive(self.host.id())
+    }
+
+    /// Waits for every hand of a host that has exited to end, as [`follow`] asked it to, or here.
+    pub(crate) fn end_hands(&mut self) {
+        let mut children: Vec<&mut Child> = self.hands.values_mut().map(|h| &mut h.child).collect();
+        end(&mut children, HANDS_GRACE);
+    }
+
     /// Why the host is no longer running, if it is not.
     pub(crate) fn exited(&mut self) -> Option<String> {
+        if !self.up() {
+            self.unreaped.store(false, Ordering::Release);
+        }
         let status = self.host.try_wait().ok()??;
         Some(format!(
             "the host has exited ({status}): {}",
@@ -217,20 +295,24 @@ impl Deployment {
     /// `until`: the mind as it is then.
     pub(crate) fn hand(
         &mut self,
-        mensor: &str,
+        policy: &Policy,
         mind: &str,
         template: &Template,
         hands_dir: &Path,
         until: Instant,
     ) -> Result<Status, Problem> {
         if !self.runs(mind) {
-            if Instant::now() >= until {
-                return Err(Problem(
-                    Reason::Bound,
-                    format!("no time was left to start {mind}'s hand"),
-                ));
+            let hand = self.start_hand(policy, mind, template, hands_dir, until)?;
+            if let Ok(fd) = pidfd_open(Pid::from_child(&hand.child), PidfdFlags::empty()) {
+                let mut following = self
+                    .following
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                match following.as_mut() {
+                    Some(hands) => drop(hands.insert(mind.to_owned(), fd)),
+                    None => drop(pidfd_send_signal(&fd, Signal::TERM)),
+                }
             }
-            let hand = self.start_hand(mensor, mind, template, hands_dir, until)?;
             self.hands.insert(mind.to_owned(), hand);
         }
         let api = self.client.api();
@@ -281,11 +363,11 @@ impl Deployment {
         }
     }
 
-    /// Starts `mensor hand` for `mind` from `template`, with a token made for that mind alone, in a process group of
-    /// its own.
+    /// Starts `mensor hand` for `mind` from `template`, one of `policy`'s, with a token made for that mind alone, in a
+    /// process group of its own.
     fn start_hand(
         &self,
-        mensor: &str,
+        policy: &Policy,
         mind: &str,
         template: &Template,
         hands_dir: &Path,
@@ -294,6 +376,7 @@ impl Deployment {
         let dir = hands_dir.join(mind);
         std::fs::create_dir_all(&dir)
             .map_err(|e| Problem::error(format!("cannot make {}: {e}", dir.display())))?;
+        let mensor = &policy.mensor;
         let token = self.mind_token(mensor, mind, until)?;
         let mut hand = orphan_proof(mensor);
         hand.arg("hand")
@@ -318,6 +401,12 @@ impl Deployment {
                 hand.args(["--harness-share", name]);
             }
         }
+        // A variable the owner passes to one template's harness is not for another's hand, whose commands would read it.
+        for name in policy.hands.iter().flat_map(Template::env) {
+            if !BASIC.contains(&name) && !template.env().any(|own| own == name) {
+                hand.env_remove(name);
+            }
+        }
         cleared(&mut hand)
             .env("MENSOR_TOKEN", token)
             .process_group(0);
@@ -332,6 +421,9 @@ impl Deployment {
             child,
             template: template.name.clone(),
             dir,
+            harnesses: (template.harnesses.iter())
+                .map(|h| (h.name.clone(), h.path.clone()))
+                .collect(),
         })
     }
 
@@ -363,10 +455,16 @@ impl Deployment {
     /// Ends `mind`, which a `mind_make` made and could give no hand, and its hand, so it holds no place: `problem`,
     /// saying so.
     pub(crate) fn abandon(&mut self, mind: &str, problem: Problem) -> Problem {
-        let Problem(reason, why) = problem;
-        self.end_hand(mind);
+        let Problem(reason, mut why) = problem;
+        if let Some((_, left)) = self.end_hand(mind)
+            && !left.is_empty()
+        {
+            let _ = write!(why, "; {MAY_RUN}: {}", left.join(", "));
+        }
         let ended = match self.client.api().end(mind, Instant::now() + ABANDON) {
             Ok(_) => format!("{mind} is ended, so it holds no place: make another"),
+            // The request that would have made it came to nothing.
+            Err(Failure::Status(404, _)) => return Problem(reason, why),
             Err(failure) => format!(
                 "{mind} is made and could not be ended ({}): `mind_end` it to free its place",
                 failure.describe()
@@ -375,15 +473,20 @@ impl Deployment {
         Problem(reason, format!("{why}; {ended}"))
     }
 
-    /// Stops `mind`'s hand, if it has one here: whether it had.
-    pub(crate) fn end_hand(&mut self, mind: &str) -> bool {
-        match self.hands.remove(mind) {
-            Some(mut hand) => {
-                end(&mut [&mut hand.child], HAND_GRACE);
-                true
-            }
-            None => false,
+    /// Stops `mind`'s hand, if it has one here, and what it left if it had died: whether it had, and each of its harness
+    /// sessions that may still run.
+    pub(crate) fn end_hand(&mut self, mind: &str) -> Option<(bool, Vec<String>)> {
+        let mut hand = self.hands.remove(mind)?;
+        if let Some(hands) = (self.following.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            hands.remove(mind);
         }
+        // One whose mind let it go has ended by itself, and what it ran with it.
+        let died = matches!(hand.child.try_wait(), Ok(Some(status)) if !status.success());
+        end(&mut [&mut hand.child], HAND_GRACE);
+        Some((died, end_sessions(&hand.sessions(), SESSIONS)))
     }
 
     /// Whether `mind`'s hand runs.
@@ -404,24 +507,70 @@ impl Deployment {
             .collect()
     }
 
-    /// Stops every hand, then the host: how many hands there were.
-    pub(crate) fn stop(&mut self) -> usize {
-        let count = self.hands.len();
-        let mut children: Vec<&mut Child> = self.hands.values_mut().map(|h| &mut h.child).collect();
+    /// Stops every hand, then the host and what a hand that had died left: how many hands there were, and each of their
+    /// harness sessions that may still run.
+    pub(crate) fn stop(&mut self) -> (usize, Vec<String>) {
+        let mut hands: Vec<Hand> = std::mem::take(&mut self.hands).into_values().collect();
+        let mut children: Vec<&mut Child> = hands.iter_mut().map(|h| &mut h.child).collect();
         end(&mut children, HANDS_GRACE);
-        self.hands.clear();
-        end(&mut [&mut self.host], HOST_GRACE);
-        count
+        let left: Vec<_> = hands.iter().flat_map(Hand::sessions).collect();
+        let left = std::thread::scope(|scope| {
+            let left = scope.spawn(|| end_sessions(&left, SESSIONS_AT_STOP));
+            end(&mut [&mut self.host], HOST_GRACE);
+            left.join().unwrap_or_default()
+        });
+        // The commands of a hand that died, each in a process group of its own.
+        kill_strays();
+        (hands.len(), left)
     }
 }
 
+/// Where the hand working in `dir` keeps its harnesses' sessions, and its clones', each hand's in a folder of its own, as
+/// `crates/mensor`'s hand puts them.
+fn state(dir: &Path) -> PathBuf {
+    let mut state = dir.as_os_str().to_owned();
+    state.push(".clones/.state");
+    PathBuf::from(state)
+}
+
+/// Runs the `stop` of each session, its program and its directory, all at once, each given `asked` to end and `within`
+/// in all: those it could not make sure of. A harness's kit owns its daemon, so nothing here signals one.
+fn end_sessions(
+    sessions: &[(String, PathBuf)],
+    (asked, within): (Duration, Duration),
+) -> Vec<String> {
+    let until = Instant::now() + within;
+    let asked = asked.as_millis().to_string();
+    std::thread::scope(|scope| {
+        let stops: Vec<_> = sessions
+            .iter()
+            .map(|(program, session)| {
+                let mut stop = Command::new(program);
+                stop.arg("--dir").arg(session);
+                stop.args(["stop", "--timeout", &asked]);
+                let stop = scope.spawn(move || bounded(cleared(&mut stop), until));
+                (session, stop)
+            })
+            .collect();
+        stops
+            .into_iter()
+            .filter_map(|(session, stop)| match stop.join() {
+                Ok(Ok(out)) if out.status.success() => None,
+                _ => Some(session.display().to_string()),
+            })
+            .collect()
+    })
+}
+
 /// Why the socket of a session of `harness` that a hand for `mind` working in `hands_dir` would run is too long a path,
-/// if it is. A hand's sessions are in `<dir>.clones/.state/<12 hex digits>/<harness>`, with `<dir>` its directory made
-/// absolute, as `crates/mensor`'s hand puts them.
+/// if it is. A hand's sessions are in `<12 hex digits>/<harness>` of its [`state`], with its directory made absolute.
 pub(crate) fn socket_too_long(hands_dir: &Path, mind: &str, harness: &str) -> Option<String> {
-    let dir = hands_dir.join(mind);
-    let length =
-        dir.as_os_str().len() + ".clones/.state/".len() + 12 + 1 + harness.len() + "/sock".len();
+    let length = state(&hands_dir.join(mind)).as_os_str().len()
+        + "/".len()
+        + 12
+        + "/".len()
+        + harness.len()
+        + "/sock".len();
     (length > SOCKET_MAX).then(|| {
         format!(
             "its harness {harness} would have a socket path of {length} bytes, past the {SOCKET_MAX} a hand takes"

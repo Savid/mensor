@@ -210,6 +210,120 @@ fn wait_for_text_and_for_quiet() {
     assert_eq!((code, detail(&r)), (0, "quiet".to_owned()), "{r}");
     let (code, r) = s.call(&["wait", "--text", "NEVER", "--timeout_ms", "200"]);
     assert_eq!((code, reason(&r)), (2, "bound"));
+    let (code, r) = s.call(&["wait", "--text", "NEVER", "--quiet_ms", "100"]);
+    assert_eq!((code, detail(&r)), (0, "quiet".to_owned()), "{r}");
+    // With nothing named: at once at a prompt with nothing new, and at once with what came since the last reply.
+    let (code, r) = s.call(&["wait"]);
+    let at_prompt = "the shell is at its prompt".to_owned();
+    assert_eq!((code, detail(&r)), (0, at_prompt), "{r}");
+    s.call(&["send", "--quiet_ms", "10", "sleep 0.3; echo LATE\\r"]);
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let (_, r) = s.call(&["wait"]);
+    assert_eq!(reason(&r), "changed", "{r}");
+    assert!(view(&r).contains("\nLATE\n"), "{r}");
+    // A program that has ended still shows its text.
+    s.call(&["send", "echo BYE; exit\\r"]);
+    let (_, r) = s.call(&["wait", "--text", "BYE"]);
+    assert_eq!(reason(&r), "done", "{r}");
+    let (_, r) = s.call(&["wait", "--text", "NEVER"]);
+    assert_eq!(reason(&r), "ended", "{r}");
+}
+
+#[test]
+fn keys_a_program_does_not_read_are_given_up_on_in_time() {
+    let s = Session::new("unread");
+    s.call(&["start", "sh", "-c", "stty raw -echo; sleep 100"]);
+    let keys = "k".repeat(4096);
+    let began = std::time::Instant::now();
+    // The terminal holds some 64 KiB for it first.
+    let cut = (0..40)
+        .map(|_| s.call(&["send", "--quiet_ms", "10", "--timeout_ms", "300", &keys]))
+        .find(|(code, _)| *code != 0);
+    let (code, r) = cut.expect("the terminal took every key");
+    assert_eq!((code, reason(&r)), (2, "bound"), "{r}");
+    assert!(detail(&r).contains("were not sent"), "{r}");
+    assert!(began.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn output_that_never_stops_holds_up_nothing_else() {
+    let s = Session::new("steady");
+    s.start_bash();
+    let started = std::time::Instant::now();
+    let (_, r) = s.call(&["run", "(while sleep 0.005; do echo noise; done) &"]);
+    assert_eq!(detail(&r), "exit 0", "{r}");
+    let (code, r) = s.call(&["wait", "--text", "noise", "--quiet_ms", "5000"]);
+    assert_eq!(
+        (code, detail(&r)),
+        (0, "\"noise\" is on the screen".to_owned())
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+}
+
+#[test]
+fn a_guard_sees_a_prompt_that_wrapped_and_one_that_is_open_already() {
+    let s = Session::new("wrapped");
+    s.start_bash();
+    let question = format!("read -p 'Overwrite {}? ' answer", "x".repeat(50));
+    let (_, r) = s.call(&["run", "--guard", "overwrite", &question]);
+    assert_eq!(reason(&r), "guard", "{r}");
+    let (_, r) = s.call(&["send", "--guard", "overwrite", "y\\r"]);
+    assert_eq!(reason(&r), "guard", "{r}");
+    let started = std::time::Instant::now();
+    let (_, r) = s.call(&["wait", "--guard", "overwrite"]);
+    assert_eq!(reason(&r), "guard", "{r}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+}
+
+#[test]
+fn a_guard_lets_output_that_passes_by_pass() {
+    let s = Session::new("passing");
+    s.start_bash();
+    let log = "seq -f 'line %.0f will overwrite' 1 20000";
+    for _ in 0..3 {
+        let (_, r) = s.call(&["run", "--guard", "overwrite", log]);
+        assert_eq!(detail(&r), "exit 0", "{r}");
+    }
+}
+
+#[test]
+fn run_adds_nothing_to_keys_typed_ahead_of_the_prompt() {
+    let s = Session::new("ahead");
+    s.start_bash();
+    s.call(&["send", "--quiet_ms", "10", "sleep 0.3\\r"]);
+    s.call(&["send", "--quiet_ms", "10", "ls"]);
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let (code, r) = s.call(&["run", "echo hi"]);
+    assert_eq!(code, 64, "{r}");
+    s.call(&["send", "\\x03"]);
+    let (_, r) = s.call(&["run", "echo hi"]);
+    assert_eq!(detail(&r), "exit 0", "{r}");
+    // A background job that writes at the prompt types nothing.
+    s.call(&["run", "(sleep 0.2; echo $((40+2)) up) &"]);
+    let (_, r) = s.call(&["wait", "--text", "42 up"]);
+    assert_eq!(reason(&r), "done", "{r}");
+    let (_, r) = s.call(&["run", "echo hi"]);
+    assert_eq!(detail(&r), "exit 0", "{r}");
+}
+
+#[test]
+fn a_prompt_the_users_own_hook_writes_each_time_is_still_marked() {
+    for (shell, hook) in [
+        ("bash", "PROMPT_COMMAND='hook;'\n"),
+        ("zsh", "precmd_functions=(hook)\n"),
+    ] {
+        let s = Session::new(&format!("hook-{shell}"));
+        let rc = format!("hook() {{ PS1=\"<$?> \"; }}\n{hook}");
+        std::fs::write(s.root.join(format!("home/.{shell}rc")), rc).unwrap();
+        let (_, r) = s.call(&["start", shell]);
+        assert_eq!(detail(&r), "ready at its prompt", "{r}");
+        let (_, r) = s.call(&["run", "false"]);
+        assert_eq!(detail(&r), "exit 1", "{r}");
+        assert!(view(&r).contains("<1>"), "{r}");
+        // A shell it starts is not marked as if it were this one.
+        let (_, r) = s.call(&["run", "--timeout_ms", "700", shell]);
+        assert_eq!(reason(&r), "bound", "{r}");
+    }
 }
 
 #[test]
@@ -278,11 +392,10 @@ fn a_program_gets_the_signals_its_launcher_ignored_at_their_defaults() {
     assert_eq!(ignored & 0b11, 0, "{r}");
 }
 
-#[test]
-fn stop_ends_the_whole_session_and_is_idempotent() {
-    let s = Session::new("stop");
+/// Starts a plain job, a disowned one and a nohup one, which bash passes its hangup to none of but the first: their
+/// pids.
+fn start_jobs(s: &Session) -> Vec<String> {
     s.start_bash();
-    // A plain job, a disowned one and a nohup one: bash passes its hangup to none but the first.
     let (_, r) = s.call(&[
         "run",
         "sleep 100 & a=$!; sleep 101 & disown; b=$!; nohup sleep 102 >/dev/null 2>&1 & c=$!; echo pids=$a,$b,$c",
@@ -295,16 +408,47 @@ fn stop_ends_the_whole_session_and_is_idempotent() {
         .map(str::to_owned)
         .collect();
     assert_eq!(pids.len(), 3);
-    let (code, r) = s.call(&["stop"]);
-    assert_eq!(code, 0, "{r}");
+    pids
+}
+
+fn assert_ended(pids: &[String]) {
     std::thread::sleep(std::time::Duration::from_millis(200));
-    for pid in &pids {
+    for pid in pids {
         let alive = std::fs::read_to_string(Path::new("/proc").join(pid).join("stat"))
             .is_ok_and(|stat| !stat.contains(") Z "));
         assert!(!alive, "job {pid} outlived stop");
     }
+}
+
+#[test]
+fn stop_ends_the_whole_session_and_is_idempotent() {
+    let s = Session::new("stop");
+    let pids = start_jobs(&s);
+    let (code, r) = s.call(&["stop"]);
+    assert_eq!(code, 0, "{r}");
+    assert_ended(&pids);
     let (code, r) = s.call(&["stop"]);
     assert_eq!((code, detail(&r)), (0, "no daemon is running".to_owned()));
+}
+
+#[test]
+fn stop_during_a_command_ends_the_whole_session_too() {
+    let s = Session::new("stop-busy");
+    let pids = start_jobs(&s);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            Command::new(BIN)
+                .arg("--dir")
+                .arg(s.root.join("s"))
+                .args(["run", "sleep", "100"])
+                .output()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let (code, r) = s.call(&["stop", "--timeout", "200"]);
+        assert_eq!(code, 0, "{r}");
+        assert!(detail(&r).starts_with("killed"), "{r}");
+    });
+    assert_ended(&pids);
 }
 
 #[test]

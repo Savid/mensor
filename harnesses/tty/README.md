@@ -7,7 +7,7 @@ watches the screen and stops when something a caller would decide on might have 
 ```sh
 tty-harness start bash                       # a bash at its prompt, integrated
 tty-harness run 'make test'                  # [done: exit 0] or [done: exit 2]
-tty-harness run --guard 'Are you sure' 'rm -ri build'   # [guard: …] at that prompt; it is left open
+tty-harness run --guard 'descend into' 'rm -ri build'   # [guard: …] at that prompt; it is left open
 tty-harness send 'y\r'                       # the caller answers
 tty-harness run --timeout_ms 5000 'sleep 60' # [bound: the command still runs after 5000 ms]
 tty-harness wait --text READY                # until READY is on the screen
@@ -24,9 +24,9 @@ With `--json` every reply is the contract's envelope: `view` is the screen; `fac
 |---|---|---|
 | `start` | `argv` (operand), `rows` 2–200, `cols` 10–500, `cwd`, `plain`, `clean`, `timeout_ms` | done at the prompt (integrated shells) or once output is quiet; ended; bound |
 | `look` | | done |
-| `send` | `keys` (operand, escapes `\e \r \n \t \\ \xHH`), `guard`, `quiet_ms`, `timeout_ms` | done; guard (keys after the prompt are not sent); ended; bound |
+| `send` | `keys` (operand, escapes `\e \r \n \t \\ \xHH`), `guard`, `quiet_ms`, `timeout_ms` | done; guard (keys after the prompt are not sent); ended; bound (also when the program takes no more keys, saying how many went) |
 | `run` | `line` (operand), `guard`, `timeout_ms` | done with `exit N`; guard; bound (still running); ended |
-| `wait` | `text`, `gone`, `quiet_ms`, `guard`, `timeout_ms` | done; changed (with no target); guard; ended; bound |
+| `wait` | `text`, `gone`, `quiet_ms`, `guard`, `timeout_ms` | done, saying which; guard; ended; bound. With no target: changed once the screen is not the one last shown, at once if it is not already; done at once when an integrated shell is at its prompt with nothing new |
 | `stop` | | done |
 
 Exit codes: 0 done, 2 changed, guard or bound, 3 ended, 64 refused, 1 error.
@@ -41,8 +41,9 @@ two sessions never touch each other.
 `start bash` and `start zsh` load the user's own startup files and then add the semantic-prompt marks (OSC 133:
 prompt start and end, command start, command end with its status) and the working directory (OSC 7). bash gets
 `--rcfile <session>/bashrc`; zsh gets `ZDOTDIR=<session>/zsh`. `run` needs them: it waits for the command's end mark,
-not for a guess at quiet. `--plain`, or arguments that choose other startup files (`--norc`, `--rcfile`, `-f`) or a
-script, leave the shell as it is; `send` and `wait` still work.
+not for a guess at quiet. A prompt the user's own hook writes anew each time, as starship's and powerlevel10k's do, is marked each time.
+`--plain`, or arguments that choose other startup files (`--norc`, `--rcfile`, `-f`, and for bash `-l` and `--posix`) or
+a script, leave the shell as it is; `send` and `wait` still work.
 
 Use `start --clean bash` or `start --clean zsh` (JSON `"clean": true`) to keep command
 tracking while skipping the user's startup files and persistent shell history. The
@@ -57,13 +58,13 @@ Login Bash would bypass the startup file that installs command tracking.
 
 ## The pseudo-terminal
 
-The terminal comes from `rustix` (`openpt`, `grantpt`, `unlockpt`, `ptsname`). The crate's one `unsafe`, through
-`libc`, resets SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU and SIGPIPE to their defaults between fork and exec: a signal
-ignored at exec stays ignored, so a harness started under `nohup` or as a script's background job would otherwise
-give every program a Ctrl-C that does nothing. Making it the program's controlling terminal needs
-`setsid()` and `TIOCSCTTY` between fork and exec, which safe Rust cannot do: the harness runs the program through
-`setsid -c` (util-linux; toybox on Android has it too). Without `setsid` the program runs in its own process group with
-no controlling terminal, and `facts.ctty` is false: Ctrl-C typed as `\x03` then reaches nothing.
+The terminal comes from `rustix` (`openpt`, `grantpt`, `unlockpt`, `ptsname`). The crate's one `unsafe`, through `libc`,
+resets SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU and SIGPIPE to their defaults between fork and exec: a signal
+ignored at exec stays ignored, so a harness started under `nohup` or as a script's background job would otherwise give
+every program a Ctrl-C that does nothing. Making it the program's controlling terminal needs `setsid()` and `TIOCSCTTY`
+between fork and exec, which safe Rust cannot do: the harness runs the program through `setsid -c` (util-linux; toybox
+on Android has it too). Without `setsid` the program runs in its own process group with no controlling terminal, and
+`facts.ctty` is false: Ctrl-C typed as `\x03` then reaches nothing.
 
 The program's exit is waited for on a pidfd (Linux 5.3 and later), with a short bounded retry on older kernels.
 `stop` sends SIGHUP to the program's process group, then SIGKILL to what is left, so background jobs end with it.

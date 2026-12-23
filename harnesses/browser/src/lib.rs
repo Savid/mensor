@@ -131,14 +131,10 @@ impl Browser {
         let until =
             Instant::now() + Duration::from_millis(args.int("timeout_ms").unwrap_or(default_ms));
         let session = self.session(trace)?;
+        session.until = until;
         let text = |name: &str| args.text(name);
         match command {
-            "open" => session.open(
-                text("url").unwrap_or_default(),
-                args.flag("new_tab"),
-                until,
-                trace,
-            ),
+            "open" => session.open(text("url").unwrap_or_default(), args.flag("new_tab"), trace),
             "tabs" => Ok(session.tabs(trace)),
             "tab" => session.switch(text("id").unwrap_or_default(), trace),
             "close" => session.close_tab(text("id"), trace),
@@ -146,19 +142,17 @@ impl Browser {
                 let from = usize::try_from(args.int("from").unwrap_or(0)).unwrap_or(usize::MAX);
                 session.snapshot(from, trace)
             }
-            "click" => session.click(text("ref").unwrap_or_default(), until, trace),
+            "click" => session.click(text("ref").unwrap_or_default(), trace),
             "type" => session.type_in(
                 text("ref").unwrap_or_default(),
                 text("text").unwrap_or_default(),
                 args.flag("append"),
                 args.flag("submit"),
-                until,
                 trace,
             ),
             "key" => session.key(
                 text("key").unwrap_or_default(),
                 &args.texts("modifiers"),
-                until,
                 trace,
             ),
             "scroll" => {
@@ -170,11 +164,11 @@ impl Browser {
                 session.scroll(if args.flag("up") { -px } else { px }, text("ref"), trace)
             }
             "screenshot" => session.screenshot(args.flag("full"), text("ref"), trace),
-            "back" => session.history(-1, until, trace),
-            "forward" => session.history(1, until, trace),
-            "wait" => session.wait(text("text"), text("gone"), until, trace),
-            "dialog" => session.dialog(args.flag("accept"), text("text"), until, trace),
-            "eval" => session.eval(text("js").unwrap_or_default(), until, trace),
+            "back" => session.history(-1, trace),
+            "forward" => session.history(1, trace),
+            "wait" => session.wait(text("text"), text("gone"), trace),
+            "dialog" => session.dialog(args.flag("accept"), text("text"), trace),
+            "eval" => session.eval(text("js").unwrap_or_default(), trace),
             other => Err(Fail(
                 Reason::Refused,
                 format!("there is no command {other}"),
@@ -188,6 +182,8 @@ impl Harness for Browser {
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const ABOUT: &'static str = "A headless Chromium the daemon owns: pages read as accessibility trees with refs to \
                                  act on, screenshots, tabs and history.";
+    const STOPS: &'static str =
+        "Close the browser, with every tab. The next command starts another.";
 
     fn commands() -> Vec<Spec> {
         vec![
@@ -210,11 +206,16 @@ impl Harness for Browser {
             Spec::new(
                 "snapshot",
                 "The current page as text: its accessibility tree, one line an element, each element you can act on \
-                 marked with a ref such as [r15]. A long page is cut: ask again with from for the rest.",
+                 marked with a ref such as [r15]. A long page is cut: ask again with from for the rest, and what acts on \
+                 the page then shows it from there. What is in a frame is not shown: open its URL to read it.",
             )
             .field(Field::int("from", "The first line to show.", 0, 1_000_000)),
             loads(
-                Spec::new("click", "Click an element, wait for any page it opens, and show the snapshot.")
+                Spec::new(
+                    "click",
+                    "Click an element, wait for any page it opens, and show the snapshot. Clicking an option selects it \
+                     in its select, or in one that takes several, turns it on or off.",
+                )
                     .field(Field::line("ref", REF, 2, 24).required())
                     .operand("ref"),
             ),
@@ -222,7 +223,7 @@ impl Harness for Browser {
                 Spec::new(
                     "type",
                     "Type text into an element, replacing what it holds unless append, and press Enter after if \
-                     submit; show the snapshot.",
+                     submit; show the snapshot. A date or time input takes its value whole, as 2026-05-12 or 14:30.",
                 )
                 .field(Field::text("text", "The text.", 0, 16_384).required())
                 .field(Field::line("ref", REF, 2, 24).required())
@@ -240,7 +241,11 @@ impl Harness for Browser {
                 .field(Field::texts("modifiers", "Held while it is pressed: alt, ctrl, meta, shift.", 4, (3, 7)))
                 .operand("key"),
             ),
-            Spec::new("scroll", "Scroll the page, or the element with ref, and show the snapshot.")
+            Spec::new(
+                "scroll",
+                "Scroll the page, or the element with ref, and show the snapshot: that is of the whole page, wherever it \
+                 is scrolled, so scroll for a screenshot, or for a page that loads more as it goes.",
+            )
                 .field(Field::int("px", "How far, in CSS pixels (600 unless set).", 1, 100_000))
                 .field(Field::flag("up", "Scroll up, not down."))
                 .field(Field::line("ref", REF, 2, 24)),
@@ -255,8 +260,8 @@ impl Harness for Browser {
             loads(Spec::new("forward", "Go forward a page in the current tab, and show it.")),
             Spec::new(
                 "wait",
-                "Wait until text appears in, or gone disappears from, the page's text and title; with neither, until \
-                 the page changes. Show the snapshot.",
+                "Wait until text is in, and gone is not in, the page's text and title; with neither, until the page is not \
+                 as last shown: at once if it is not already. Show the snapshot.",
             )
             .field(Field::line("text", "Text to wait for.", 1, 200))
             .field(Field::line("gone", "Text to wait to be gone.", 1, 200))
@@ -323,6 +328,12 @@ impl Harness for Browser {
         if let Some(why) = &gone {
             trace.push("ended", why);
             self.session = None;
+        }
+        if let Some(session) = self.session.as_mut()
+            && let Some(read) = session.read.take()
+            && result.is_ok()
+        {
+            session.shown = Some(read);
         }
         match result {
             Ok(out) => Reply::new(out.reason.unwrap_or(Reason::Done), out.detail)

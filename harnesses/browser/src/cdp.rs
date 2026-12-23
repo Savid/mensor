@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// How long a request waits for its answer.
 pub(crate) const ANSWER: Duration = Duration::from_mins(1);
@@ -25,6 +25,9 @@ const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 
 /// Bytes read from the pipe at a time.
 const CHUNK: usize = 64 * 1024;
+
+/// How long a closed pipe waits for the browser's exit to be told instead: past the last words `launch` waits for.
+const EXITING: Duration = Duration::from_millis(500);
 
 /// One CDP request: its parameters, its method's name, and what it answers.
 pub(crate) trait Method: Serialize {
@@ -330,11 +333,14 @@ impl Client {
 #[derive(Default)]
 pub(crate) struct Framer {
     buffer: Vec<u8>,
+    /// Inside a message past the limit, whose rest is passed over.
+    over: bool,
 }
 
 impl Framer {
-    /// Takes `bytes`, and gives each message they end to `each`. Errors when a message grows past the limit.
-    pub(crate) fn push(&mut self, bytes: &[u8], mut each: impl FnMut(&[u8])) -> Result<(), String> {
+    /// Takes `bytes`, and gives each message they end to `each`. One that grows past the limit is given as an error
+    /// of its request, and the rest of it is passed over.
+    pub(crate) fn push(&mut self, bytes: &[u8], mut each: impl FnMut(&[u8])) {
         let mut start = 0;
         let mut scan = self.buffer.len();
         self.buffer.extend_from_slice(bytes);
@@ -344,17 +350,31 @@ impl Framer {
             .and_then(|rest| rest.iter().position(|&b| b == 0))
         {
             let end = scan + at;
-            if let Some(message) = self.buffer.get(start..end) {
+            if let Some(message) = self.buffer.get(start..end)
+                && !std::mem::take(&mut self.over)
+            {
                 each(message);
             }
             start = end + 1;
             scan = start;
         }
         self.buffer.drain(..start);
-        if self.buffer.len() > MAX_MESSAGE {
-            return Err("the browser sent a message too large to read".to_owned());
+        if self.over {
+            self.buffer.clear();
+        } else if self.buffer.len() > MAX_MESSAGE {
+            // An answer begins with its request's id.
+            let id = std::str::from_utf8(self.buffer.get(..32).unwrap_or_default())
+                .ok()
+                .and_then(|start| start.strip_prefix("{\"id\":")?.split(',').next())
+                .and_then(|id| id.parse::<u64>().ok());
+            if let Some(id) = id {
+                let error =
+                    json!({"id": id, "error": {"message": "the answer is too large to read"}});
+                each(error.to_string().as_bytes());
+            }
+            self.over = true;
+            self.buffer = Vec::new();
         }
-        Ok(())
     }
 }
 
@@ -391,11 +411,10 @@ pub(crate) fn over_pipe(
                     Err(_) => break,
                 };
                 let bytes = chunk.get(..read).unwrap_or_default();
-                if let Err(why) = framer.push(bytes, |message| reading.receive(message)) {
-                    reading.close(&why);
-                    return;
-                }
+                framer.push(bytes, |message| reading.receive(message));
             }
+            // A browser that exits closes its pipe first: what watches it says how it exited, and its last words.
+            std::thread::sleep(EXITING);
             reading.close("the browser closed its pipe");
         })
         .map_err(|e| format!("no thread for the browser's pipe: {e}"))?;
@@ -508,12 +527,10 @@ mod tests {
     fn messages_are_split_on_nul_bytes_however_they_are_read() {
         let mut framer = Framer::default();
         let mut got = Vec::new();
-        framer
-            .push(b"{\"method\":\"A.b\"}\0{\"method\":\"C", |m| {
-                got.push(m.to_vec());
-            })
-            .unwrap();
-        framer.push(b".d\"}\0\0", |m| got.push(m.to_vec())).unwrap();
+        framer.push(b"{\"method\":\"A.b\"}\0{\"method\":\"C", |m| {
+            got.push(m.to_vec());
+        });
+        framer.push(b".d\"}\0\0", |m| got.push(m.to_vec()));
         assert_eq!(
             got,
             [
@@ -562,7 +579,7 @@ mod tests {
             .chunks(4096)
             .chain(small.as_bytes().chunks(4096))
         {
-            framer.push(chunk, |_| count += 1).unwrap();
+            framer.push(chunk, |_| count += 1);
         }
         assert_eq!(count, 2001);
         // Scanning the whole buffer on each read took minutes for this.

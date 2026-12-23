@@ -233,48 +233,9 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// The bytes of standard base64, padded or not; `None` when it is not base64.
-pub fn unbase64(text: &str) -> Option<Vec<u8>> {
-    let digit = |c: u8| -> Option<u32> {
-        Some(u32::from(match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        }))
-    };
-    let body = text.trim_end_matches('=').as_bytes();
-    if text.len() - body.len() > 2 || body.len() % 4 == 1 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(body.len() * 3 / 4);
-    for group in body.chunks(4) {
-        let mut n = 0u32;
-        for (i, &c) in group.iter().enumerate() {
-            n |= digit(c)? << (18 - 6 * i);
-        }
-        for i in 0..group.len() - 1 {
-            out.push((n >> (16 - 8 * i) & 0xff) as u8);
-        }
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn base64_goes_both_ways() {
-        for text in ["", "a", "ab", "abc", "abcd", "zen_mode ✓ 2"] {
-            assert_eq!(unbase64(&base64(text.as_bytes())).unwrap(), text.as_bytes());
-        }
-        assert_eq!(unbase64("Mg").unwrap(), b"2");
-        assert!(unbase64("M").is_none());
-        assert!(unbase64("M!==").is_none());
-    }
 
     fn read(raw: &[u8]) -> Result<Frame, String> {
         let mut frame = Frame::default();

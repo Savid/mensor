@@ -37,16 +37,16 @@ A real reply, from `browser-harness --json open https://example.org`:
 |---|---|---|
 | `open` | `url` (operand, any scheme), `new_tab`, `timeout_ms` | done once loaded; error (it could not be loaded); changed (a dialog); bound (still loading) |
 | `tabs` | | done; starts no browser |
-| `tab` | `id` (operand) | done; refused (no such tab) |
+| `tab` | `id` (operand) | done, once a tab a page has just opened shows its document; bound (it has not within 20 s); refused (no such tab) |
 | `close` | `id` (operand, the current tab unless given) | done |
 | `snapshot` | `from` | done |
-| `click` | `ref` (operand), `timeout_ms` | done; changed (a tab opened, a dialog); bound; refused (a ref not in the last snapshot of this document) |
-| `type` | `text` (operand), `ref`, `append`, `submit`, `timeout_ms` | as `click` |
+| `click` | `ref` (operand; an option of a select is selected, or in a `multiple` one turned on or off), `timeout_ms` | done; changed (a tab opened, a dialog); bound; refused (a ref not in the last snapshot of this document) |
+| `type` | `text` (operand), `ref`, `append`, `submit`, `timeout_ms` | as `click`; refused for a select, a button, a box or a file, and for a value a date, time, colour or range does not take |
 | `key` | `key` (operand), `modifiers`, `timeout_ms` | as `click` |
 | `scroll` | `px` (600), `up`, `ref` | done, with `facts.scroll` |
 | `screenshot` | `full`, `ref` | done, with one PNG (JPEG past 4 MiB); refused while a dialog is open |
 | `back`, `forward` | `timeout_ms` | done; refused (no page there) |
-| `wait` | `text`, `gone`, `timeout_ms` (5000) | done; changed (no target: the first change); bound |
+| `wait` | `text`, `gone`, `timeout_ms` (5000) | done, saying which; changed (no target: once the page is not as the last reply showed it, at once if it is not already); bound |
 | `dialog` | `accept`, `text`, `timeout_ms` | done; refused (no dialog open) |
 | `eval` | `js` (operand), `timeout_ms` | done; error (it threw); bound (still running: it is stopped) |
 | `stop` | | done: closes the browser, then the daemon |
@@ -54,8 +54,19 @@ A real reply, from `browser-harness --json open https://example.org`:
 Exit codes: 0 done, 2 changed or bound, 3 ended, 64 refused, 1 error.
 
 A page's JavaScript dialog (`alert`, `confirm`, `prompt`, `beforeunload`) holds up the page. The action that set it
-off stops `changed`, and the dialog is in `facts.dialog` and the view until the caller answers it with `dialog`. The
-harness never answers one itself.
+off stops `changed`, and the dialog is in `facts.dialog` and the view until the caller answers it with `dialog`: any
+other action on that page is refused, since it would only wait. The harness never answers one itself.
+
+An action on a page that does not answer, as one whose script never ends, is bound at its time (`timeout_ms`, or 20 s).
+One whose page still loads then takes up to 2 s more to show what there is. `close` closes a tab that never answers.
+
+A click goes to the middle of its element, as a pointer would. When something else is on top there, the detail says what
+took it. An element no click can reach, such as one placed off the page, is refused.
+
+The snapshot is of the whole page, a long text on several lines and a name cut at 200 characters; past 24 KiB or 400
+refs it is cut, and `from` shows the rest. An action on the same document shows it from the line `snapshot` last did.
+`wait` looks in all of it, uncut, as a person reads it: `Total: 42 items` is found though the 42 is bold, and a role is
+no text. What is in a frame (`iframe`) is not read: open the frame's own URL for it.
 
 ## Policy
 
@@ -93,9 +104,10 @@ browser, and they would share cookies and logins.
   name (`name (2)` if it is taken); the next view notes `downloaded: name`.
 - **`eval`** awaits a promise; a script still running at its bound is stopped (`Runtime.terminateExecution`), so the
   tab answers the next command.
-- **Waiting** is on events, never on a timer: a load is the load of the navigation's own loader; a move within a
+- **Waiting** is on events: a load is the load of the navigation's own loader; a move within a
   document counts; history restored from the back-forward cache waits on a promise for `load`; `wait` waits on a
-  `MutationObserver` promise between reads; a scroll waits two animation frames (`--disable-smooth-scrolling`).
+  `MutationObserver` promise between reads, for 500 ms at most, since a value a script sets or a shadow root tells it
+  nothing; a scroll waits two animation frames (`--disable-smooth-scrolling`).
 
 ## Building
 

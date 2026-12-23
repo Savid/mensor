@@ -1,7 +1,7 @@
 # browser-harness
 
 Follow harness-kit's `HARNESS.md` and `AGENTS.md`: mechanism, not policy of its own; policy comes from `--policy`; stop when a decision might change; never answer a dialog; bound every input and every wait;
-no `unsafe`, no `unwrap` or `expect` outside tests; no polling.
+no `unsafe`, no `unwrap` or `expect` outside tests; no polling but the look `wait` takes every 500 ms, for what no event tells.
 
 | File | What |
 |---|---|

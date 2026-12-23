@@ -1,4 +1,4 @@
-//! Where a fact came from: on screen now, observed earlier, said by the caller, or not known.
+//! Where a fact came from: on screen now, observed earlier, or not known.
 
 use serde::{Deserialize, Serialize};
 
@@ -20,13 +20,6 @@ pub enum Known<T> {
         /// When it was last observed.
         at: u64,
     },
-    /// Said by the caller, not observed.
-    Told {
-        /// The fact.
-        value: T,
-        /// When the caller said it.
-        at: u64,
-    },
     /// Not known.
     #[default]
     Unknown,
@@ -36,9 +29,7 @@ impl<T> Known<T> {
     /// The value, unless it is unknown.
     pub fn value(&self) -> Option<&T> {
         match self {
-            Known::Seen { value, .. }
-            | Known::Remembered { value, .. }
-            | Known::Told { value, .. } => Some(value),
+            Known::Seen { value, .. } | Known::Remembered { value, .. } => Some(value),
             Known::Unknown => None,
         }
     }
@@ -82,9 +73,5 @@ mod tests {
             }
         );
         assert_eq!(aged.value(), Some(&"/tmp"));
-        assert_eq!(
-            Known::Told { value: 1, at: 0 }.aged(),
-            Known::Told { value: 1, at: 0 }
-        );
     }
 }

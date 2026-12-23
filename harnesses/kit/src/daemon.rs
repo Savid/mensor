@@ -1,19 +1,22 @@
 //! The daemon: one thread blocked in `accept` on `<dir>/sock`, answering one JSON request line with one JSON reply
 //! line per connection, in order. It holds the harness and all its memory, has no timers, and writes only its log,
-//! which is standard error, on errors.
+//! which is standard error, on errors. Another thread blocks until the session directory is removed, and ends it.
 
 use std::cell::Cell;
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::net::Shutdown;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use rustix::fs::inotify;
 use serde_json::{Map, Value};
 
-use crate::session::Record;
+use crate::session::{Record, STOP_TIMEOUT_MS};
 use crate::spec::Spec;
 use crate::{Harness, Reply, policy, specs};
 
@@ -75,8 +78,8 @@ impl Rules {
     }
 }
 
-/// Serves `H` in the session directory `dir`, with the startup `policy`, until a `stop` or a reply that closes the
-/// session. Writes `ready` and a newline to `ready` once listening.
+/// Serves `H` in the session directory `dir`, with the startup `policy`, until a `stop`.
+/// Writes `ready` and a newline to `ready` once listening.
 pub fn serve<H: Harness>(dir: &Path, policy: Value, ready: &mut dyn Write) -> std::io::Result<()> {
     let rules = Rules::new::<H>(policy).map_err(std::io::Error::other)?;
     let paths = Paths::new(dir);
@@ -89,20 +92,22 @@ pub fn serve<H: Harness>(dir: &Path, policy: Value, ready: &mut dyn Write) -> st
             format!("cannot write {}: {e}", paths.record.display()),
         ));
     }
-    let leave = |paths: &Paths| {
-        let _ = std::fs::remove_file(&paths.socket);
-        record.remove_if_mine(paths);
-    };
     let mut harness = match H::open(dir, &rules.policy_args) {
         Ok(h) => h,
         Err(why) => {
-            leave(&paths);
+            record.leave(&paths);
             return Err(std::io::Error::other(why));
         }
     };
     if let Err(e) = ready.write_all(b"ready\n").and_then(|()| ready.flush()) {
-        leave(&paths);
+        record.leave(&paths);
         return Err(e);
+    }
+    if let Err(e) = end_with_directory(dir, &paths, &listener, record.clone()) {
+        log(format_args!(
+            "cannot watch {}, so the daemon would outlive it: {e}",
+            dir.display()
+        ));
     }
     let mut line = Vec::with_capacity(1024);
     let mut out = Vec::with_capacity(64 * 1024);
@@ -113,12 +118,61 @@ pub fn serve<H: Harness>(dir: &Path, policy: Value, ready: &mut dyn Write) -> st
             }
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => break Err(e),
+            Err(e) => {
+                let _ = guarded(|| harness.stop());
+                break Err(e);
+            }
         }
     };
     drop(harness);
-    leave(&paths);
+    record.leave(&paths);
     result
+}
+
+/// Ends the daemon once its session directory is removed, from a thread that blocks until then: no `stop` finds it any
+/// more. No request is taken from then on, so the session ends as on `stop`, unless a request holds it for longer than
+/// `stop` would wait: then the daemon is killed as `stop` kills it.
+fn end_with_directory(
+    dir: &Path,
+    paths: &Paths,
+    listener: &UnixListener,
+    record: Record,
+) -> std::io::Result<()> {
+    let watch = inotify::init(inotify::CreateFlags::CLOEXEC)?;
+    // A directory something still works in is deleted only once that ends, so its files are watched too.
+    inotify::add_watch(
+        &watch,
+        dir,
+        inotify::WatchFlags::DELETE | inotify::WatchFlags::DELETE_SELF,
+    )?;
+    let mut watch = File::from(watch);
+    // Shutting a listening socket ends its `accept`; std shuts down only a stream.
+    let listener = UnixStream::from(OwnedFd::from(listener.try_clone()?));
+    let held = paths.socket_lock.clone();
+    let file = |path: &Path| {
+        let found = path.symlink_metadata().ok()?;
+        Some((found.dev(), found.ino()))
+    };
+    let mine = file(&held);
+    std::thread::Builder::new().spawn(move || {
+        let mut events = [0u8; 4096];
+        // The lock this daemon holds is removed by nobody else while it runs. Another at its path is another daemon's,
+        // in a directory made since.
+        while mine.is_some() && file(&held) == mine {
+            match watch.read(&mut events) {
+                Err(e) if e.kind() != ErrorKind::Interrupted => {
+                    return log(format_args!("cannot watch the session directory: {e}"));
+                }
+                _ => {}
+            }
+        }
+        let _ = listener.shutdown(Shutdown::Both);
+        std::thread::sleep(Duration::from_millis(STOP_TIMEOUT_MS));
+        if let Err(why) = record.kill() {
+            log(format_args!("{why}"));
+        }
+    })?;
+    Ok(())
 }
 
 /// Answers the one request on `stream`; true when the daemon is to exit.
@@ -129,11 +183,15 @@ fn answer<H: Harness>(
     line: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) -> bool {
+    let mut stopped = false;
     let reply = match read_line(stream, line) {
         // A connection that sends nothing, such as a liveness probe, gets no reply.
         Ok(0) => return false,
         Ok(_) => match parse(line, rules) {
-            Ok((name, _)) if name == "stop" => guarded(|| harness.stop().closing()),
+            Ok((name, _)) if name == "stop" => {
+                stopped = true;
+                guarded(|| harness.stop())
+            }
             Ok((name, args)) => guarded(|| harness.handle(&name, &args)),
             Err(why) => Reply::refused(why),
         },
@@ -142,13 +200,13 @@ fn answer<H: Harness>(
     out.clear();
     if let Err(e) = serde_json::to_writer(&mut *out, &reply) {
         log(format_args!("cannot encode a reply: {e}"));
-        return false;
+        return stopped;
     }
     out.push(b'\n');
     if let Err(e) = write_all(stream, out) {
         log(format_args!("cannot write a reply: {e}"));
     }
-    reply.close
+    stopped
 }
 
 /// Decodes one request line, checks its policy, if it has one, is the daemon's, and checks it against its command's
@@ -322,7 +380,7 @@ mod tests {
             specs: vec![
                 Spec::new("look", "Look."),
                 Spec::new("wait", "Wait.").field(Field::int("ms", "How long.", 1, 10).required()),
-                crate::stop_spec(),
+                crate::stop_spec("Stop."),
             ],
             policy_args: crate::policy::check(&policy_spec, &policy).unwrap(),
             policy_spec,

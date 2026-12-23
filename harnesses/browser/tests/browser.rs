@@ -112,6 +112,16 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
             format!("Location: http://localhost:{port}/elsewhere\r\n"),
             String::new(),
         ),
+        "/bounce" => ok(page(
+            "Bounce",
+            "<script>location.replace('/elsewhere')</script>",
+        )),
+        "/covered" => ok(page(
+            "Covered",
+            "<button onclick=\"document.title = 'Bought'\">Buy</button>\
+             <p>Total: <b>42</b> items</p><p>Pay $<i>42</i>.00</p><p>Was $<span title=old>50</span>.00</p><div>one</div><div>two</div>\
+             <div id=\"over\" style=\"position: fixed; inset: 0\">Cookies?</div>",
+        )),
         "/elsewhere" => ok(page("Elsewhere", "<h1>Elsewhere</h1>")),
         "/download" => ok(page(
             "Download",
@@ -143,10 +153,17 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
         "/long" => ok(page(
             &"T".repeat(5000),
             &format!(
-                "<h1>Long</h1>{}<p>End marker</p>\
+                "<h1>Long</h1><a href=\"/\">{words}past the link's cut</a><p>{words}past the text's cut</p>{}\
+                 <p>End marker</p>\
                  <script>history.replaceState(null, '', '/long?' + 'a'.repeat(100000));</script>",
-                "<p>Line</p>".repeat(3000)
+                "<p>Line</p>".repeat(3000),
+                words = "word ".repeat(100),
             ),
+        )),
+        "/fields" => ok(page(
+            "Fields",
+            "<select aria-label=\"Fruit\" onchange=\"document.title = value\"><option>Apple</option>\
+             <option>Pear</option></select><input aria-label=\"Day\" type=\"date\">",
         )),
         "/frame" => ok(page(
             "Framed",
@@ -296,6 +313,12 @@ fn a_page_is_read_filled_in_and_shown() {
         json!({"ref": ref_of(&page, "link \"New tab\"")}),
     );
     assert_eq!(new_tab.facts["opened"], json!(["t2"]));
+    let opened = Instant::now();
+    assert!(
+        h.ok("tab", json!({"id": "t2"}))
+            .contains("heading \"Elsewhere\"")
+    );
+    assert!(opened.elapsed() < Duration::from_secs(5));
     h.ok("tab", json!({"id": "t1"}));
 
     let shot = h.expect(Reason::Done, "screenshot", json!({}));
@@ -318,6 +341,14 @@ fn a_page_is_read_filled_in_and_shown() {
     assert!(w < 200 && hgt < 100, "{w}×{hgt}");
     let full = h.expect(Reason::Done, "screenshot", json!({"full": true}));
     assert!(full.media[0].width.max(full.media[0].height) <= 1568);
+
+    // A page that sends the tab on as it loads is waited for where it leads.
+    let bounced = Instant::now();
+    assert!(
+        h.ok("open", json!({"url": format!("{site}/bounce")}))
+            .contains("heading \"Elsewhere\"")
+    );
+    assert!(bounced.elapsed() < Duration::from_secs(5));
 
     // Nothing is held back: another host by a redirect, in a frame, and any scheme.
     assert!(
@@ -402,7 +433,8 @@ fn eval_runs_is_stopped_past_its_time_and_a_dead_browser_starts_again() {
         "eval",
         json!({"js": "throw new Error('boom')"}),
     );
-    assert!(thrown.view.contains("boom"), "{}", thrown.view);
+    let detail = &thrown.stopped.detail;
+    assert!(detail.contains("Error: boom"), "{detail}");
     // A script that never ends is stopped at its bound, and the tab answers at once after.
     h.expect(
         Reason::Bound,
@@ -493,6 +525,15 @@ fn moving_within_a_page_is_quick_and_wait_reads_all_of_it() {
     assert!(!long.view.contains("End marker"), "the page was not cut");
     assert!(long.facts["shown"].as_u64() < long.facts["lines"].as_u64());
     h.ok("wait", json!({"text": "End marker", "timeout_ms": 2000}));
+    // Nor is what a long name or a long text would be cut to.
+    assert!(
+        long.view.contains("past the text's cut"),
+        "a text was not shown whole"
+    );
+    for text in ["past the link's cut", "past the text's cut"] {
+        let whole = "word ".to_owned() + text;
+        h.ok("wait", json!({"text": whole, "timeout_ms": 2000}));
+    }
     h.expect(
         Reason::Bound,
         "wait",
@@ -528,6 +569,77 @@ fn shift_types_a_capital() {
 }
 
 #[test]
+fn a_select_is_chosen_from_and_a_date_is_written_whole() {
+    needs_chromium();
+    let (mut h, port) = start("fields", json!({}));
+    let site = format!("http://127.0.0.1:{port}");
+    let page = h.ok("open", json!({"url": format!("{site}/fields")}));
+    let fruit = ref_of(&page, "\"Fruit\"");
+    let refused = h.expect(
+        Reason::Refused,
+        "type",
+        json!({"ref": fruit, "text": "Pear"}),
+    );
+    assert!(refused.stopped.detail.contains("click one of its options"));
+    let chosen = h.ok("click", json!({"ref": ref_of(&page, "option \"Pear\"")}));
+    // The page heard of it.
+    assert!(chosen.starts_with("tab t1: \"Pear\""), "{chosen}");
+
+    let day = ref_of(&page, "\"Day\"");
+    let value = |h: &mut Harnessed| {
+        h.ok(
+            "eval",
+            json!({"js": "document.querySelector('input').value"}),
+        )
+    };
+    h.ok("type", json!({"ref": day, "text": "2026-05-12"}));
+    let refused = h.expect(
+        Reason::Refused,
+        "type",
+        json!({"ref": day, "text": "12 May"}),
+    );
+    assert!(refused.stopped.detail.contains("write it as 2026-05-12"));
+    assert!(value(&mut h).ends_with("\"2026-05-12\"\n"));
+}
+
+#[test]
+fn a_click_says_what_took_it_and_wait_reads_a_line_as_a_person_does() {
+    needs_chromium();
+    let (mut h, port) = start("covered", json!({}));
+    let site = format!("http://127.0.0.1:{port}");
+    let page = h.ok("open", json!({"url": format!("{site}/covered")}));
+    let buy = json!({"ref": ref_of(&page, "\"Buy\"")});
+    let clicked = h.expect(Reason::Done, "click", buy.clone());
+    let detail = &clicked.stopped.detail;
+    assert!(
+        detail.contains("landed on <div id=\"over\"> \"Cookies?\""),
+        "{detail}"
+    );
+    h.ok(
+        "eval",
+        json!({"js": "document.getElementById('over').remove()"}),
+    );
+    let clicked = h.expect(Reason::Done, "click", buy);
+    assert_eq!(clicked.stopped.detail, "");
+    assert!(clicked.view.contains("\"Bought\""), "{}", clicked.view);
+
+    for text in ["Total: 42 items", "Pay $42.00", "Was $50.00", "one two"] {
+        h.ok("wait", json!({"text": text}));
+        h.expect(
+            Reason::Bound,
+            "wait",
+            json!({"gone": text, "timeout_ms": 100}),
+        );
+    }
+    // The role is the harness's word, not the page's.
+    h.expect(
+        Reason::Bound,
+        "wait",
+        json!({"text": "button", "timeout_ms": 300}),
+    );
+}
+
+#[test]
 fn a_dialog_stops_the_action_and_waits_for_the_caller() {
     needs_chromium();
     let (mut h, port) = start("dialog", json!({}));
@@ -560,6 +672,13 @@ fn a_dialog_stops_the_action_and_waits_for_the_caller() {
     h.ok("click", json!({"ref": ref_of(&page, "button \"Later\"")}));
     let changed = h.expect(Reason::Changed, "wait", json!({"timeout_ms": 5000}));
     assert!(changed.view.contains("Arrived late"), "{}", changed.view);
+    // Nor need it change a text: a box is ticked.
+    let tick = "document.body.append(Object.assign(document.createElement('input'), {type: 'checkbox'})); \
+                setTimeout(() => document.querySelector('input').checked = true, 600)";
+    h.ok("eval", json!({"js": tick}));
+    h.ok("snapshot", json!({}));
+    let ticked = h.expect(Reason::Changed, "wait", json!({"timeout_ms": 5000}));
+    assert!(ticked.view.contains("checkbox checked"), "{}", ticked.view);
 }
 
 #[test]

@@ -19,13 +19,15 @@ use minds_client::{CALL, Client, named};
 use serde_json::{Value, json};
 
 use deployment::{Deployment, Problem, socket_too_long};
-use policy::{Hand as Template, Model, Policy, root};
+use policy::{Model, Policy, Template, root};
 
 /// How long `mind_make` waits for the host to start and the hand to join, unless told.
 const MAKE_MS: u64 = 60_000;
 /// How long `mind_end` waits for a mind's descendants to end, and how often it looks.
 const ENDING: Duration = Duration::from_secs(10);
 const LOOK: Duration = Duration::from_millis(100);
+/// What the harness sessions a hand left, and could not be stopped, are told as.
+const MAY_RUN: &str = "harness sessions that may still run";
 
 /// The harness: the owner's policy, and the deployment once a mind is made.
 pub struct Mensor {
@@ -47,6 +49,8 @@ impl Harness for Mensor {
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const ABOUT: &'static str = "A mensor deployment of this session's own: make minds, each with a hand and a model \
 the policy allows, ask them and wait for their answers, read and interrupt them, and end them.";
+    const STOPS: &'static str = "End the whole deployment: its host, every mind on it, at work or not, and their \
+hands. Their directories and histories stay on disk, and no session opens them again. `mind_end` ends one mind.";
 
     fn commands() -> Vec<Spec> {
         let mind = || {
@@ -171,18 +175,10 @@ templates and models `mind_make` may use, and this session's watch socket if the
     }
 
     fn handle(&mut self, command: &str, args: &Args) -> Reply {
-        // The watch socket lets go of a host that has exited before it is reaped, which frees its pid.
-        if let Some(deployment) = self.running.as_mut()
-            && !watch::alive(deployment.pid())
-        {
-            if let Some(watch) = &self.watch {
-                watch.host(None);
-            }
-            if let Some(why) = deployment.exited() {
-                return Reply::error(format!("{why}; `stop` ends the session"));
-            }
+        if let Some(why) = self.exited() {
+            return Reply::error(why);
         }
-        match command {
+        let reply = match command {
             "mind_make" => self.make(args).unwrap_or_else(Reply::from),
             "mind_end" => self.end(args),
             "minds" => self.list(),
@@ -195,21 +191,28 @@ templates and models `mind_make` may use, and this session's watch socket if the
                     Err(why) => Reply::refused(why),
                 }
             }
+        };
+        match self.exited() {
+            Some(why) if reply.reason() == Reason::Error => Reply::error(why),
+            _ => reply,
         }
     }
 
     fn stop(&mut self) -> Reply {
-        if let Some(watch) = &self.watch {
-            watch.stop();
-        }
+        self.watch = None;
         match self.running.take() {
             Some(mut deployment) => {
-                let hands = deployment.stop();
+                let (hands, left) = deployment.stop();
                 let store = deployment.folder.join("store.sqlite");
+                let left = if left.is_empty() {
+                    String::new()
+                } else {
+                    format!("; {MAY_RUN}: {}", left.join(", "))
+                };
                 Reply::new(
                     Reason::Done,
                     format!(
-                        "stopped the host and {hands} hand(s); the store stays in {}",
+                        "stopped the host and {hands} hand(s){left}; the store stays in {}",
                         store.display()
                     ),
                 )
@@ -220,6 +223,18 @@ templates and models `mind_make` may use, and this session's watch socket if the
 }
 
 impl Mensor {
+    /// Why the host has exited, if it has: then its hands are ended too.
+    fn exited(&mut self) -> Option<String> {
+        let deployment = self.running.as_mut().filter(|d| !d.up())?;
+        // The watch socket lets go of it before it is reaped, which frees its pid.
+        if let Some(watch) = &self.watch {
+            watch.host(watch::Host::Exited);
+        }
+        let why = deployment.exited()?;
+        deployment.end_hands();
+        Some(format!("{why}; `stop` ends the session"))
+    }
+
     /// `mind_make`: refused with nothing done unless the policy allows its template and model. A mind it makes and
     /// cannot give a hand is ended, so it holds no place.
     fn make(&mut self, args: &Args) -> Result<Reply, Problem> {
@@ -237,7 +252,7 @@ impl Mensor {
                 let token = random(32).map_err(Problem::error)?;
                 let started = Deployment::start(&self.policy, &self.folder, &token, until)?;
                 if let Some(watch) = &self.watch {
-                    watch.host(Some((started.port(), started.pid(), token)));
+                    watch.host(watch::Host::Up(started.port(), started.pid(), token));
                 }
                 running.insert(started)
             }
@@ -281,13 +296,16 @@ impl Mensor {
         let hands_dir = hands_dir(&self.hands_base, &mut self.hands_dir)?;
         let settings =
             json!({"model": model.name, "system": args.text("prompt").unwrap_or_default()});
-        deployment
-            .client
-            .api()
-            .make(&name, &settings, until)
-            .map_err(|f| Problem::failed(&f))?;
-        let status = match deployment.hand(&self.policy.mensor, &name, template, &hands_dir, until)
-        {
+        if let Err(failure) = deployment.client.api().make(&name, &settings, until) {
+            let problem = Problem::failed(&failure);
+            // One the host did not answer may have been made all the same.
+            return Err(match failure {
+                Failure::Status(..) => problem,
+                _ if made.is_some() => problem,
+                _ => deployment.abandon(&name, problem),
+            });
+        }
+        let status = match deployment.hand(&self.policy, &name, template, &hands_dir, until) {
             Ok(status) => status,
             // A hand still on its way is left to join; a mind this call made and could give no hand is ended.
             Err(problem)
@@ -334,6 +352,7 @@ impl Mensor {
             Err(failure) => return Client::failed(&failure),
         };
         let stopped = deployment.end_hand(&name);
+        let stopped_here = stopped.is_some();
         let api = deployment.client.api();
         // The host ends them on tasks of their own, after it answers: each listing says which are still live.
         let until = Instant::now() + ENDING;
@@ -360,21 +379,35 @@ impl Mensor {
             0 => format!("{name} has ended"),
             n => format!("{name} has ended, and {n} descendant(s) with it"),
         };
-        if stopped {
+        let (died, left) = stopped.unwrap_or_default();
+        if died {
+            view.push_str("; its hand had died: a command it ran may still run, until `stop`");
+        } else if stopped_here {
             view.push_str("; its hand has stopped");
         }
         let facts = json!({"mind": deployment.client.fact(&status), "ending": ending});
-        let detail = match failed {
-            None => return Reply::new(Reason::Done, "").view(view).facts(&facts),
-            Some(why) if ending.is_empty() => {
-                format!("{name} has ended; whether its descendants have could not be told: {why}")
-            }
-            Some(why) => format!(
+        let mut unsure = Vec::new();
+        match failed {
+            None => {}
+            Some(why) if ending.is_empty() => unsure.push(format!(
+                "{name} has ended; whether its descendants have could not be told: {why}"
+            )),
+            Some(why) => unsure.push(format!(
                 "{name}'s descendants {} are still ending: {why}",
                 ending.join(", ")
-            ),
+            )),
+        }
+        if !left.is_empty() {
+            unsure.push(format!("{MAY_RUN}: {}", left.join(", ")));
+        }
+        let reason = if unsure.is_empty() {
+            Reason::Done
+        } else {
+            Reason::Bound
         };
-        Reply::new(Reason::Bound, detail).view(view).facts(&facts)
+        Reply::new(reason, unsure.join("; "))
+            .view(view)
+            .facts(&facts)
     }
 
     /// `minds`: every mind here, each hand this deployment started, the templates and models the policy allows, and
@@ -519,9 +552,9 @@ fn offered(policy: &Policy) -> (String, serde_json::Map<String, Value>) {
 /// The folder `hands_dir` would make in `base` now: its first number not taken.
 fn next_dir(base: &Path) -> PathBuf {
     let base = base.canonicalize().unwrap_or_else(|_| base.to_owned());
-    (0..u32::MAX)
+    (0..u64::MAX)
         .map(|n| base.join(n.to_string()))
-        .find(|dir| !dir.exists())
+        .find(|dir| dir.symlink_metadata().is_err())
         .unwrap_or(base)
 }
 
@@ -542,21 +575,18 @@ fn hands_dir(base: &Path, made: &mut Option<PathBuf>) -> Result<PathBuf, Problem
             base.display()
         )));
     }
-    for n in 0..u32::MAX {
-        let dir = base.join(n.to_string());
+    loop {
+        let dir = next_dir(&base);
         match std::fs::create_dir(&dir) {
             Ok(()) => {
                 *made = Some(dir.clone());
                 return Ok(dir);
             }
+            // Another session took it since.
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(failed(e)),
         }
     }
-    Err(Problem::error(format!(
-        "{} has no folder name left",
-        base.display()
-    )))
 }
 
 /// `names` for the caller, or that there are none.
