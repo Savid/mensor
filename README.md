@@ -238,7 +238,7 @@ model's `cancel` of a call in the background, cancels what runs.
 | `--url` | `ws://127.0.0.1:7878/v1/attach` | Where the host is. `hand` only. |
 | `--mind`, `--hand` | | Its mind and its name in it. `run` uses `--mind main` and the hand `local`. |
 | `--dir` | `.` | Where commands run. |
-| `--clones` | `<dir>.clones` | Where clones are copied. A process starts a hand on every copy there for its mind, so each needs its own, and a second is refused. |
+| `--clones` | `<dir>.clones` | Where clones are copied. A process starts a hand on every copy there for its mind, so each needs its own, and a second is refused once the folder is there: when the first has cloned, or runs a harness. |
 | `--capabilities` | `commands,files,clone` | What it can do. `''` is none, for a hand of harnesses alone. |
 | `--harness` | none | `NAME=PATH`: a [harness](#hands) to offer as the capability `NAME`. Repeat it for more. |
 | `--harness-policy` | none | `NAME=JSON` or `NAME=@FILE`: the policy that harness runs under. |
@@ -282,9 +282,9 @@ from a parent or a child joins the request after it. A restarted host, or
 a mind that rested with no hand, waits the whole time again.
 
 After `--max-retries` such failures in a row the mind stops, as any other
-failure stops the turn until a prompt. So does at once a request that may
-have been billed: a reply cut off after the model began, or one the host
-gave up waiting for. And so do a bad key (401), a missing model (404), a
+failure stops the turn until a prompt. So does, once the host has sent it a
+few times over some 15 seconds, a request that may have been billed: a reply
+cut off after the model began, or one the host gave up waiting for. And so do a bad key (401), a missing model (404), a
 spent account (`insufficient_quota`, or Claude's
 `enforced_spend_limit_reached`) and a request the API refuses. A reply, a
 summary or the owner's prompt renews the count.
