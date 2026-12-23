@@ -523,10 +523,10 @@ impl Store for PostgresStore {
         })
     }
 
-    fn tail(&self, name: &Name) -> Result<(u64, Vec<Item>), StoreError> {
+    fn tail_at(&self, name: &Name, at: u64) -> Result<(u64, Vec<Item>), StoreError> {
         let name = name.clone();
         self.reader.run(move |session| {
-            let lineage = Lineage::of(session, &name)?;
+            let lineage = Lineage::of(session, &name)?.before(at);
             let from = lineage.summary_from(session)?;
             // Read without images, then again whole from where the window
             // may show one: the data of the rest is never sent.
@@ -559,15 +559,6 @@ impl Store for PostgresStore {
                 from,
                 items: lineage.read(session, (from, usize::MAX), LISTED)?,
             })
-        })
-    }
-
-    fn known(&self, name: &Name) -> Result<Vec<(u64, Item)>, StoreError> {
-        let name = name.clone();
-        self.reader.run(move |session| {
-            let lineage = Lineage::of(session, &name)?;
-            let from = lineage.summary_from(session)?;
-            lineage.known(session, from)
         })
     }
 
