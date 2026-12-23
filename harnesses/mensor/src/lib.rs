@@ -26,6 +26,8 @@ const MAKE_MS: u64 = 60_000;
 /// How long `mind_end` waits for a mind's descendants to end, and how often it looks.
 const ENDING: Duration = Duration::from_secs(10);
 const LOOK: Duration = Duration::from_millis(100);
+/// What the harness sessions a hand left, and could not be stopped, are told as.
+const MAY_RUN: &str = "harness sessions that may still run";
 
 /// The harness: the owner's policy, and the deployment once a mind is made.
 pub struct Mensor {
@@ -204,12 +206,17 @@ templates and models `mind_make` may use, and this session's watch socket if the
         self.watch = None;
         match self.running.take() {
             Some(mut deployment) => {
-                let hands = deployment.stop();
+                let (hands, left) = deployment.stop();
                 let store = deployment.folder.join("store.sqlite");
+                let left = if left.is_empty() {
+                    String::new()
+                } else {
+                    format!("; {MAY_RUN}: {}", left.join(", "))
+                };
                 Reply::new(
                     Reason::Done,
                     format!(
-                        "stopped the host and {hands} hand(s); the store stays in {}",
+                        "stopped the host and {hands} hand(s){left}; the store stays in {}",
                         store.display()
                     ),
                 )
@@ -360,21 +367,33 @@ impl Mensor {
             0 => format!("{name} has ended"),
             n => format!("{name} has ended, and {n} descendant(s) with it"),
         };
-        if stopped {
+        if stopped.is_some() {
             view.push_str("; its hand has stopped");
         }
         let facts = json!({"mind": deployment.client.fact(&status), "ending": ending});
-        let detail = match failed {
-            None => return Reply::new(Reason::Done, "").view(view).facts(&facts),
-            Some(why) if ending.is_empty() => {
-                format!("{name} has ended; whether its descendants have could not be told: {why}")
-            }
-            Some(why) => format!(
+        let mut unsure = Vec::new();
+        match failed {
+            None => {}
+            Some(why) if ending.is_empty() => unsure.push(format!(
+                "{name} has ended; whether its descendants have could not be told: {why}"
+            )),
+            Some(why) => unsure.push(format!(
                 "{name}'s descendants {} are still ending: {why}",
                 ending.join(", ")
-            ),
+            )),
+        }
+        let left = stopped.unwrap_or_default();
+        if !left.is_empty() {
+            unsure.push(format!("{MAY_RUN}: {}", left.join(", ")));
+        }
+        let reason = if unsure.is_empty() {
+            Reason::Done
+        } else {
+            Reason::Bound
         };
-        Reply::new(Reason::Bound, detail).view(view).facts(&facts)
+        Reply::new(reason, unsure.join("; "))
+            .view(view)
+            .facts(&facts)
     }
 
     /// `minds`: every mind here, each hand this deployment started, the templates and models the policy allows, and

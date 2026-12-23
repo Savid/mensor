@@ -22,6 +22,7 @@ use minds_client::api::{Api, Failure, Status};
 use minds_client::history::{Item, line_of};
 use rustix::process::{Pid, Signal, kill_process};
 
+use crate::MAY_RUN;
 use crate::policy::{HarnessUse, Policy, Template, variable};
 
 /// The variables no process here takes from this one's environment: a host's token, a store's URL, a model's keys and
@@ -50,6 +51,10 @@ const HANDS_GRACE: Duration = Duration::from_secs(3);
 const HOST_GRACE: Duration = Duration::from_secs(1);
 /// How long one mind's hand is given to end otherwise: past the 12 s a hand gives each of its harnesses' `stop`.
 const HAND_GRACE: Duration = Duration::from_secs(13);
+/// How long a harness session left by a hand that is gone is asked to end before its kit kills it, and how long that may
+/// take in all: on `mind_end`, and on `stop`, beside the host's `HOST_GRACE`.
+const SESSIONS: (Duration, Duration) = (Duration::from_secs(5), Duration::from_secs(9));
+const SESSIONS_AT_STOP: (Duration, Duration) = (Duration::from_millis(500), Duration::from_secs(1));
 /// How long ending a mind that could be given no hand may take.
 const ABANDON: Duration = Duration::from_secs(5);
 /// The most bytes of a log's end shown when a process fails, and of a host's log read for its address.
@@ -107,6 +112,24 @@ pub(crate) struct Hand {
     child: Child,
     pub(crate) template: String,
     pub(crate) dir: PathBuf,
+    /// Its harnesses, each by name and program.
+    harnesses: Vec<(String, String)>,
+}
+
+impl Hand {
+    /// Each session of its harnesses, its clones' too, that still has a socket, as one left by a hand that died does:
+    /// the harness's program and the session's directory.
+    fn sessions(&self) -> Vec<(String, PathBuf)> {
+        let states = std::fs::read_dir(state(&self.dir));
+        let states = states.into_iter().flatten().flatten();
+        states
+            .flat_map(|state| {
+                (self.harnesses.iter())
+                    .map(move |(name, path)| (path.clone(), state.path().join(name)))
+            })
+            .filter(|(_, session)| session.join("sock").exists())
+            .collect()
+    }
 }
 
 impl Deployment {
@@ -326,6 +349,9 @@ impl Deployment {
             child,
             template: template.name.clone(),
             dir,
+            harnesses: (template.harnesses.iter())
+                .map(|h| (h.name.clone(), h.path.clone()))
+                .collect(),
         })
     }
 
@@ -357,8 +383,12 @@ impl Deployment {
     /// Ends `mind`, which a `mind_make` made and could give no hand, and its hand, so it holds no place: `problem`,
     /// saying so.
     pub(crate) fn abandon(&mut self, mind: &str, problem: Problem) -> Problem {
-        let Problem(reason, why) = problem;
-        self.end_hand(mind);
+        let Problem(reason, mut why) = problem;
+        if let Some(left) = self.end_hand(mind)
+            && !left.is_empty()
+        {
+            let _ = write!(why, "; {MAY_RUN}: {}", left.join(", "));
+        }
         let ended = match self.client.api().end(mind, Instant::now() + ABANDON) {
             Ok(_) => format!("{mind} is ended, so it holds no place: make another"),
             Err(failure) => format!(
@@ -369,15 +399,12 @@ impl Deployment {
         Problem(reason, format!("{why}; {ended}"))
     }
 
-    /// Stops `mind`'s hand, if it has one here: whether it had.
-    pub(crate) fn end_hand(&mut self, mind: &str) -> bool {
-        match self.hands.remove(mind) {
-            Some(mut hand) => {
-                end(&mut [&mut hand.child], HAND_GRACE);
-                true
-            }
-            None => false,
-        }
+    /// Stops `mind`'s hand, if it has one here, and what it left if it had died: each of its harness sessions that may
+    /// still run.
+    pub(crate) fn end_hand(&mut self, mind: &str) -> Option<Vec<String>> {
+        let mut hand = self.hands.remove(mind)?;
+        end(&mut [&mut hand.child], HAND_GRACE);
+        Some(end_sessions(&hand.sessions(), SESSIONS))
     }
 
     /// Whether `mind`'s hand runs.
@@ -398,24 +425,68 @@ impl Deployment {
             .collect()
     }
 
-    /// Stops every hand, then the host: how many hands there were.
-    pub(crate) fn stop(&mut self) -> usize {
-        let count = self.hands.len();
-        let mut children: Vec<&mut Child> = self.hands.values_mut().map(|h| &mut h.child).collect();
+    /// Stops every hand, then the host and what a hand that had died left: how many hands there were, and each of their
+    /// harness sessions that may still run.
+    pub(crate) fn stop(&mut self) -> (usize, Vec<String>) {
+        let mut hands: Vec<Hand> = std::mem::take(&mut self.hands).into_values().collect();
+        let mut children: Vec<&mut Child> = hands.iter_mut().map(|h| &mut h.child).collect();
         end(&mut children, HANDS_GRACE);
-        self.hands.clear();
-        end(&mut [&mut self.host], HOST_GRACE);
-        count
+        let left: Vec<_> = hands.iter().flat_map(Hand::sessions).collect();
+        let left = std::thread::scope(|scope| {
+            let left = scope.spawn(|| end_sessions(&left, SESSIONS_AT_STOP));
+            end(&mut [&mut self.host], HOST_GRACE);
+            left.join().unwrap_or_default()
+        });
+        (hands.len(), left)
     }
 }
 
+/// Where the hand working in `dir` keeps its harnesses' sessions, and its clones', each hand's in a folder of its own, as
+/// `crates/mensor`'s hand puts them.
+fn state(dir: &Path) -> PathBuf {
+    let mut state = dir.as_os_str().to_owned();
+    state.push(".clones/.state");
+    PathBuf::from(state)
+}
+
+/// Runs the `stop` of each session, its program and its directory, all at once, each given `asked` to end and `within`
+/// in all: those it could not make sure of. A harness's kit owns its daemon, so nothing here signals one.
+fn end_sessions(
+    sessions: &[(String, PathBuf)],
+    (asked, within): (Duration, Duration),
+) -> Vec<String> {
+    let until = Instant::now() + within;
+    let asked = asked.as_millis().to_string();
+    std::thread::scope(|scope| {
+        let stops: Vec<_> = sessions
+            .iter()
+            .map(|(program, session)| {
+                let mut stop = Command::new(program);
+                stop.arg("--dir").arg(session);
+                stop.args(["stop", "--timeout", &asked]);
+                let stop = scope.spawn(move || bounded(cleared(&mut stop), until));
+                (session, stop)
+            })
+            .collect();
+        stops
+            .into_iter()
+            .filter_map(|(session, stop)| match stop.join() {
+                Ok(Ok(out)) if out.status.success() => None,
+                _ => Some(session.display().to_string()),
+            })
+            .collect()
+    })
+}
+
 /// Why the socket of a session of `harness` that a hand for `mind` working in `hands_dir` would run is too long a path,
-/// if it is. A hand's sessions are in `<dir>.clones/.state/<12 hex digits>/<harness>`, with `<dir>` its directory made
-/// absolute, as `crates/mensor`'s hand puts them.
+/// if it is. A hand's sessions are in `<12 hex digits>/<harness>` of its [`state`], with its directory made absolute.
 pub(crate) fn socket_too_long(hands_dir: &Path, mind: &str, harness: &str) -> Option<String> {
-    let dir = hands_dir.join(mind);
-    let length =
-        dir.as_os_str().len() + ".clones/.state/".len() + 12 + 1 + harness.len() + "/sock".len();
+    let length = state(&hands_dir.join(mind)).as_os_str().len()
+        + "/".len()
+        + 12
+        + "/".len()
+        + harness.len()
+        + "/sock".len();
     (length > SOCKET_MAX).then(|| {
         format!(
             "its harness {harness} would have a socket path of {length} bytes, past the {SOCKET_MAX} a hand takes"

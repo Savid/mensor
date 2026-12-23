@@ -438,6 +438,25 @@ fn a_daemon_that_ends_mid_request_takes_its_hosts_hands_and_harnesses_with_it() 
         (0, "no daemon is running"),
         "{stopped}"
     );
+    drop(session);
+
+    // A hand killed so stops no session of its harnesses: the end of its mind does, and so does `stop`.
+    for ending in [&["mind_end", "--mind", "w12345678901"][..], &["stop"]] {
+        let session = sleeping(port);
+        let hand = (session.running().into_iter()).find(|(_, line)| line.contains(" hand --url "));
+        let hand = hand.unwrap().0.to_string();
+        let killed = Command::new("kill").args(["-KILL", &hand]).status();
+        assert!(killed.unwrap().success());
+        let (code, ended) = session.run(ending);
+        assert_eq!(code, 0, "{ended}");
+        let left = leftovers(&session);
+        assert!(
+            !left
+                .iter()
+                .any(|(_, l)| l.contains("tty-harness --dir ") || l.contains(SLEEP)),
+            "{left:#?}"
+        );
+    }
 }
 
 /// Processes killed when dropped.

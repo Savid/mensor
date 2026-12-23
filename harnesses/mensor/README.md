@@ -39,7 +39,7 @@ mensor hand --mind chief --hand bench --capabilities '' \
 | `mind_make` | `name`, `prompt` (its system prompt), `template` (one the policy's `hands` names), `model` (one the policy allows), `timeout_ms` (60000, at least 1000 and at most 600000) | done once its hand has joined; bound at `timeout_ms`, the hand left to join, or the mind it made ended if no time was left to start one; refused, with nothing done, for a template or model the policy does not name, a name that is taken or ended, a name too long for the sockets of its template's harnesses, or a deployment that holds `max_minds`; error when its hand could not start, the mind it made then ended, so it holds no place |
 | `mind_ask`, `mind_wait`, `mind_read`, `mind_interrupt` | as [mind-harness](../mind)'s, with `mind` always named: a mind made here, or one of its children | as mind-harness's |
 | `minds` | | done: every mind here, with state, hands and length; each hand this session started, with its directory and whether it runs; the templates and models `mind_make` may use; and, under `watch`, this session's watch socket |
-| `mind_end` | `mind` | done once the mind and every mind it forked or spawned, theirs too, have ended, and its hand has stopped. Their histories stay. A mind that has ended already is done again. bound, naming them, when some are still ending after 10 s, or when the host could not be asked which are. |
+| `mind_end` | `mind` | done once the mind and every mind it forked or spawned, theirs too, have ended, and its hand has stopped. Their histories stay. A mind that has ended already is done again. bound, naming them, when some are still ending after 10 s, or when the host could not be asked which are; and naming a session of its hand's harnesses that may still run. |
 | `stop` | | done: every hand and the host have ended. The store stays in the session directory. |
 
 A mind's `prompt` is its system prompt: who it is and how it works. `mind_ask` gives it work. `mind_make` again with
@@ -121,10 +121,11 @@ however it ends.
 
 - **`mind_end`** asks the mind's hand to end with SIGTERM. A hand that ends stops its commands, and runs each of its
   harness sessions' `stop` at once, each killed at 12 s; a hand that has not ended within 13 s is killed with
-  SIGKILL. So "its hand has stopped" holds once `mind_end` says it.
+  SIGKILL. A hand that died before, or is killed so, leaves its harness sessions running: `mind_end` runs the `stop` of
+  each, the hand's clones' too, and is bound, naming them, when one could not be made sure of.
 - **`stop`** asks every hand to end the same way, and then the host, within the 5 s the kit's `stop` waits: a hand
-  that has not ended within 3 s is killed with SIGKILL, and the host 1 s after. A harness session's `stop`, which the
-  hand runs apart, still ends its daemon after the hand is killed.
+  that has not ended within 3 s is killed with SIGKILL, and the host 1 s after. Beside the host, the harness sessions of
+  hands that died are stopped, and one that could not be made sure of is named.
 - **A `stop` during a request**, as when the hand that called it ends mid-`mind_ask`, cannot be served, since the
   daemon serves one request at a time. Past `stop --timeout`, the kit kills the daemon's group with SIGKILL: the
   host with it. The hands are outside that group, and the daemon's death sends each the SIGTERM it ends on cleanly,
