@@ -1,6 +1,7 @@
 //! Checks a harness binary against the contract: its schema bounds every input, the daemon refuses what breaks the
 //! schema, every reply has the contract's shape and the code its reason gives, the session is private, `stop` is
-//! idempotent, and the startup policy is declared, held to, and only tightened by requests. `harness-kit-conformance <binary>` runs it; a harness's tests can call [`check`].
+//! idempotent, and the startup policy is declared and held to: a request with another is refused.
+//! `harness-kit-conformance <binary>` runs it; a harness's tests can call [`check`].
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;

@@ -377,21 +377,6 @@ mod tests {
         let snapshot = render(&fixture(), 0, Limits::default());
         let goldens = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens");
         harness_kit::golden::check(&goldens, "form.snapshot", &snapshot.text).unwrap();
-        assert_eq!(
-            snapshot.text,
-            "- heading \"Find a fruit\" level=1\n\
-             - text: Type a fruit and press Search.\n\
-             - form\n\
-             \x20 - text: Fruit\n\
-             \x20 - textbox \"Fruit\" [r3]\n\
-             \x20 - button \"Search\" [r15]\n\
-             - navigation\n\
-             \x20 - link \"About this page\" [r18] -> http://127.0.0.1:8765/about\n\
-             - list\n\
-             \x20 - listitem: Apple\n\
-             \x20 - listitem: Pear\n\
-             - checkbox \"Ripe only\" checked [r4]\n"
-        );
         assert_eq!(snapshot.refs, HashSet::from([3, 15, 18, 4]));
     }
 

@@ -166,7 +166,7 @@ pub struct Android<R> {
     pub run: R,
     /// The fast reader of the elements, when there is one; `uiautomator dump` otherwise, or when it fails.
     pub reader: Option<Box<dyn Reader>>,
-    /// Reads in a row the reader failed; at [`READER_TRIES`] it is given up for the daemon's life.
+    /// Reads in a row the reader failed; at [`READER_TRIES`] it is given up for [`READER_RETRY`].
     reader_failed: u32,
     /// When the fast reader was last given up: it is tried again [`READER_RETRY`] later, since what made it fail
     /// (another `UiAutomation` connected for a while, say) may have passed.

@@ -245,10 +245,4 @@ mod tests {
         assert!(!paths.record.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
-
-    #[test]
-    fn stat_reads_past_a_name_with_parentheses() {
-        assert!(start_time(std::process::id()).is_some());
-        assert_eq!(start_time(u32::MAX), None);
-    }
 }

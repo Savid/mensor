@@ -58,7 +58,7 @@ Login Bash would bypass the startup file that installs command tracking.
 ## The pseudo-terminal
 
 The terminal comes from `rustix` (`openpt`, `grantpt`, `unlockpt`, `ptsname`). The crate's one `unsafe`, through
-`libc`, resets SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU and SIGPIPE to their defaults between fork and exec: a signal
+`libc`, resets SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU and SIGPIPE to their defaults between fork and exec: a signal
 ignored at exec stays ignored, so a harness started under `nohup` or as a script's background job would otherwise
 give every program a Ctrl-C that does nothing. Making it the program's controlling terminal needs
 `setsid()` and `TIOCSCTTY` between fork and exec, which safe Rust cannot do: the harness runs the program through

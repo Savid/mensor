@@ -123,7 +123,7 @@ curl -sN $api/m/events
   ```bash
   mensor hand --mind m --hand phone --capabilities '' \
     --harness android=/usr/local/bin/android-harness \
-    --harness-policy android='{"allow": ["com.android.settings"]}'
+    --harness-policy android='{"deny": ["com.example.bank"]}'
   ```
 - When actions repeat without visible progress, the mind records why it
   stopped and asks for one final answer. It runs no calls from that answer.

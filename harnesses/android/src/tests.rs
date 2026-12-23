@@ -601,7 +601,7 @@ fn every_step_is_checked_before_any_runs_and_each_under_the_policy() {
         reply.stopped.detail
     );
     assert!(device(&mut phone).acts().is_empty());
-    // A step carries no lists of its own: only the request's, within the startup policy, apply.
+    // A step carries no policy: only the daemon's applies.
     let specs = harness_kit::specs::<Phone>();
     let spec = specs.iter().find(|s| s.name == "steps").unwrap();
     let widened = json!({"steps": [{"cmd": "look", "allow": [CHAT]}]});
@@ -1287,10 +1287,7 @@ fn a_launch_is_marked_in_the_reader_and_waits_for_its_app() {
     assert_eq!(reply.reason(), Reason::Done, "{}", reply.stopped.detail);
     let asked = fake.asked.lock().unwrap().clone();
     assert_eq!(
-        asked
-            .iter()
-            .filter(|a| !a.starts_with("setting"))
-            .collect::<Vec<_>>(),
+        asked,
         ["mark", "settle 3000 Some(\"com.android.settings\")"]
     );
 }

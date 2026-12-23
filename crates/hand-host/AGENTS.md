@@ -23,7 +23,7 @@ the machine.
     deadline that covers its exit. Exit codes 0, 2 and 3 are results, 64 a
     refusal and anything else a failure.
   - The policy is enforced by the harness, which harness-kit makes refuse a
-    request that loosens it; the hand never edits requests for it.
+    request under another; the hand never edits requests for it.
   - A cancelled call kills the client, never the daemon, which finishes
     its action.
   - A hand owns a session of its own only once it has sent a request
