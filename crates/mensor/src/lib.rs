@@ -91,11 +91,14 @@ pub fn block_on(
 fn log() {
     let level = std::env::var("MENSOR_LOG").ok();
     let level = level.and_then(|level| level.parse().ok());
-    tracing_subscriber::fmt()
+    let mut logs = tracing_subscriber::fmt()
         .with_max_level(level.unwrap_or(tracing_subscriber::filter::LevelFilter::INFO))
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal())
-        .init();
+        .with_writer(std::io::stderr);
+    // On a terminal, coloured unless `NO_COLOR` says not to be.
+    if !std::io::stderr().is_terminal() {
+        logs = logs.with_ansi(false);
+    }
+    logs.init();
 }
 
 /// How a binary exits once its command has ended. An error is told to the

@@ -3790,7 +3790,9 @@ fn with(mut told: Value, key: &str, value: Option<impl serde::Serialize>) -> Val
 /// A reply's `content` as the history keeps it: each tool use under an id
 /// no other of the reply has, as its outcome is found by that, and nothing
 /// that nests too deep to be read back. An input that does is kept as the
-/// JSON it was written as, in a string, which does not run.
+/// JSON it was written as, in a string, which does not run. The item a use
+/// was read from goes back to its API in the use's place, so one whose id
+/// or arguments are not what is kept is left out.
 fn kept(content: Vec<Block>) -> Vec<Block> {
     let mut ids = BTreeSet::new();
     let mut kept = Vec::with_capacity(content.len());
@@ -3802,20 +3804,25 @@ fn kept(content: Vec<Block>) -> Vec<Block> {
                 name,
                 mut input,
             } => {
+                let given = id.clone();
+                let mut stale = !input.is_object();
                 if input.is_null() {
                     input = json!({});
                 } else if too_deep(&input) {
                     input = Value::String(input.to_string());
                 }
-                if id.is_empty() || !ids.insert(id.clone()) {
-                    // The block it was read from, if any, has the old id.
-                    kept.pop_if(|block| matches!(block, Block::Other { .. }));
-                    let given = if id.is_empty() { "use" } else { &id }.to_owned();
-                    let mut n = 1;
-                    while id.is_empty() || !ids.insert(id.clone()) {
-                        n += 1;
-                        id = format!("{given}_{n}");
-                    }
+                let mut n = 1;
+                while id.is_empty() || !ids.insert(id.clone()) {
+                    n += 1;
+                    let given = if given.is_empty() { "use" } else { &given };
+                    id = format!("{given}_{n}");
+                    stale = true;
+                }
+                if stale {
+                    // Not the reasoning before it, which has no call's id.
+                    kept.pop_if(|block| {
+                        matches!(block, Block::Other { value } if value.get("call_id").is_some())
+                    });
                 }
                 kept.push(Block::ToolUse { id, name, input });
             }

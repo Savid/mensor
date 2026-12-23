@@ -753,7 +753,7 @@ fn said(body: &str) -> String {
         }
         Ok(Body { error }) => error.message,
         // A body that is no error of the API's, such as a proxy's page.
-        Err(_) => body.chars().take(500).collect(),
+        Err(_) => body.to_owned(),
     }
 }
 
@@ -1277,6 +1277,22 @@ mod tests {
              is not valid, data:image/png;base64,[base64 elided], x-api-key: [credential elided]"
         );
         assert!(error.refused);
+
+        // A page that is no error of the API's is not cut through the key.
+        let Credential::ApiKey(key) = &config.credential else {
+            unreachable!()
+        };
+        let page = Answer::Response {
+            status: 502,
+            retry_after: None,
+            should_retry: None,
+            request_id: None,
+            body: format!("{} {key}", "x".repeat(495)),
+        };
+        let Next::Done(Err(error)) = Exchange::new(&config, &request).answered(page) else {
+            panic!("the call should be over");
+        };
+        assert!(!error.message.contains(&key[..5]), "{error}");
     }
 
     #[test]

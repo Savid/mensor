@@ -1174,6 +1174,42 @@ fn tool_uses_that_share_an_id_or_have_none_each_run() {
 }
 
 #[test]
+fn an_item_a_use_was_read_from_is_kept_only_while_it_says_the_same() {
+    let other = |value: Value| Block::Other { value };
+    let item = |id: &str| other(json!({"type": "function_call", "call_id": id}));
+    let thinking = || other(json!({"type": "thinking", "signature": "sig"}));
+    let broken = Block::ToolUse {
+        id: "b".into(),
+        name: "bash".into(),
+        input: json!("{\"command\": \"ls"),
+    };
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("list the files");
+    host.reply(vec![
+        thinking(),
+        bash("", "a"),
+        item("a"),
+        bash("a", "a"),
+        item("a"),
+        bash("a", "b"),
+        item("b"),
+        broken,
+    ]);
+    let others = host.stored.iter().find_map(|stored| match stored {
+        Item::Step { content, .. } => Some(
+            content
+                .iter()
+                .filter(|block| matches!(block, Block::Other { .. }))
+                .cloned()
+                .collect::<Vec<_>>(),
+        ),
+        _ => None,
+    });
+    assert_eq!(others.unwrap(), [thinking(), item("a")]);
+}
+
+#[test]
 fn a_block_the_mind_does_not_read_goes_back_to_the_model_as_it_came() {
     let reasoning = json!({"type": "thinking", "thinking": "", "signature": "sig"});
     let mut host = Host::new();

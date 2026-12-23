@@ -152,7 +152,7 @@ impl Dial for WebSocket {
                 .max_message_size(Some(MAX_FRAME_BYTES))
                 .max_frame_size(Some(MAX_FRAME_BYTES));
             let connecting = connect_async_with_config(request, Some(limits), false);
-            let mut socket = match timeout(self.connect_timeout, connecting).await {
+            let socket = match timeout(self.connect_timeout, connecting).await {
                 Ok(Ok((socket, _))) => socket,
                 Ok(Err(tungstenite::Error::Http(response)))
                     if response.status() == StatusCode::UNAUTHORIZED =>
@@ -176,14 +176,14 @@ impl Dial for WebSocket {
                 Err(_) => return Err(DialError::Retry("the dial timed out".into())),
             };
             let hello = FromHand::Hello(Box::new(hello)).encode();
-            socket
-                .send(Message::text(hello))
-                .await
-                .map_err(|error| DialError::Retry(error.to_string()))?;
-            Ok(Box::new(Socket {
+            let mut socket = Socket {
                 socket,
                 heard: Instant::now(),
-            }) as Box<dyn Link>)
+            };
+            // It may hold megabytes of results, which a dead host takes none of.
+            let sent = socket.put(Message::text(hello)).await;
+            sent.map_err(|Gone| DialError::Retry("the host did not take the hello".into()))?;
+            Ok(Box::new(socket) as Box<dyn Link>)
         })
     }
 }
