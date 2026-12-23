@@ -1,8 +1,8 @@
 //! The `clone` capability: a hand that copies its own directory and starts a
 //! hand on each copy.
 //!
-//! A mind asks for it through its own tools, `fork` and `clone_hand`, once
-//! no call runs anywhere, so the directory is copied at rest. A process a
+//! A mind asks for it through its own tools, `fork`, `spawn` and
+//! `clone_hand`, once no call runs anywhere, so the directory is copied at rest. A process a
 //! finished command left running in the background is not copied: only the
 //! files are.
 //!
@@ -710,7 +710,6 @@ mod tests {
         }
     }
 
-    /// Waits until `dir` holds nothing: removal happens off the runtime.
     /// Whether `dir` holds nothing, or is gone.
     fn empty(dir: &Path) -> bool {
         std::fs::read_dir(dir).map_or(true, |mut entries| entries.next().is_none())

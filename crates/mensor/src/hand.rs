@@ -232,7 +232,7 @@ impl Does {
     /// that fails to start, or never drives it, touches none. A clone's
     /// harnesses own theirs from the start, in its private state. `clone` starts each clone through `spawn`, and is
     /// left out while a harness's sessions are shared and not let be, so
-    /// the mind offers neither `fork` nor `clone_hand` with this hand.
+    /// the mind offers no `fork`, `spawn` or `clone_hand` with this hand.
     ///
     /// # Errors
     ///
@@ -1501,7 +1501,6 @@ exit 0
         hands.ended().await.unwrap_or_default();
     }
 
-    /// Whether this runs as root, which removes what modes forbid.
     /// Refuses to run as root, who reads and removes what modes forbid, so
     /// a test of a folder that cannot be would pass without showing it. CI
     /// runs as a user.

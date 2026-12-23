@@ -33,18 +33,21 @@ pub struct Fork {
 /// same length at any depth.
 pub(crate) fn child_name(parent: &Name, call: CallId, index: usize) -> Option<Name> {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
-    // FNV-1a, 64 bits: fixed, so a name never depends on a build.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let index = u64::try_from(index).unwrap_or(u64::MAX);
     let bytes = parent.as_str().bytes().chain([0]);
-    for byte in bytes.chain(call.to_le_bytes()).chain(index.to_le_bytes()) {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let hash = fnv1a(bytes.chain(call.to_le_bytes()).chain(index.to_le_bytes()));
     let code: String = (0..8)
         .map(|at| char::from(ALPHABET[usize::try_from((hash >> (at * 5)) & 31).unwrap_or(0)]))
         .collect();
     Name::new(format!("{}.{code}", parent.root())).ok()
+}
+
+/// The 64-bit FNV-1a hash of `bytes`: fixed, so what is made from it never
+/// depends on a build.
+pub(crate) fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> u64 {
+    bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 /// How a mind with `left` forks shares what remains after it forks

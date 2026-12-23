@@ -49,7 +49,7 @@ forks, and the `Store` trait (`src/store.rs`).
   then. If that hand comes back unable to do it, the use is not run: it is
   never moved to another hand.
 - A use without `hand` also runs only where the tools the model was shown
-  when it was asked would have sent it (`Step.seen`, `Mind::shown_route`).
+  when it was asked would have sent it (`Step.seen`, `Mind::moved_since`).
   Hands that come, go or rename a tool while the model answers make it not
   run, never run on a hand the model was not told of. `fork`, `spawn` and
   `clone_hand` without `hand` are checked the same. With or without

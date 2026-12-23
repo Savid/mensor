@@ -7,7 +7,7 @@ use mensor_protocol::{
 };
 use serde_json::{Value, json};
 
-use crate::fork::{Fork, child_name, shares};
+use crate::fork::{Fork, child_name, fnv1a, shares};
 use crate::tools::{CLONE, Does, HAND, MindTool, Table, children, split, wait_time};
 use crate::window::{
     after_images, image_bytes, image_trim, images_trimmed, sent, to_summarise, trimmed, window,
@@ -469,10 +469,7 @@ fn retry_wait(name: &Name, first: Duration, retry: usize) -> Duration {
         .saturating_mul(1 << retry.min(4))
         .min(LONGEST_RETRY.max(first));
     let seed = format!("{name}/{retry}");
-    let hash = seed.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    });
-    let thousandths = u32::try_from(hash % 1000).unwrap_or(0);
+    let thousandths = u32::try_from(fnv1a(seed.bytes()) % 1000).unwrap_or(0);
     full.saturating_sub(full / 4 * thousandths / 1000)
 }
 
@@ -797,8 +794,7 @@ impl Mind {
                 continue;
             }
             let (named, rest) = split(input);
-            if let Some((Does::Mind(MindTool::Wait), _)) =
-                self.meant(&table, name, named.as_ref(), step)
+            if let Some((Does::Mind(MindTool::Wait), _)) = Self::meant(&table, name, named.as_ref())
             {
                 let heard = self
                     .watching
@@ -874,9 +870,9 @@ impl Mind {
                 let hand = match (split(input).0, table.find(name)) {
                     (Some(Ok(hand)), _) => Some(hand),
                     (_, Some((Does::Hand { .. }, holders))) => {
-                        self.hand_for(&table, None, at, holders, name).ok()
+                        self.hand_for(&table, None, holders, name).ok()
                     }
-                    (_, Some((Does::Mind(_), cloners))) => self.only_cloner(at, cloners),
+                    (_, Some((Does::Mind(_), cloners))) => Self::only_cloner(cloners),
                     _ => None,
                 };
                 if let Some(hand) = hand.filter(|hand| !self.is_attached(hand)) {
@@ -930,14 +926,7 @@ impl Mind {
         earlier: Option<&str>,
     ) -> Result<Prompted, Conflict> {
         if let Some(key) = &key {
-            let held = self.items.iter().find_map(|item| match item {
-                Item::Prompt {
-                    key: Some(held),
-                    text,
-                    ..
-                } if held == key => Some(text.as_str()),
-                _ => None,
-            });
+            let held = crate::prompt_under(&self.items, key);
             match held.or(earlier) {
                 Some(held) if held == text => {
                     return Ok(Prompted {
@@ -2449,7 +2438,7 @@ impl Mind {
     ) -> Option<Next> {
         let stored = self.position(at);
         let table = self.table_at(stored);
-        let asked = self.shown(seen);
+        let asked = self.table_at(seen);
         // Hands an earlier tool use of this step still waits on.
         let mut busy = BTreeSet::new();
         let mut waiting = false;
@@ -2463,7 +2452,7 @@ impl Mind {
                 if self.outcome_of(id).is_none() || self.call_of(id).is_some() =>
             {
                 let named = split(input).0;
-                let meant = self.meant(&table, name, named.as_ref(), stored);
+                let meant = Self::meant(&table, name, named.as_ref());
                 matches!(meant, Some((Does::Mind(tool), _)) if tool.makes_minds()).then_some(id)
             }
             Block::ToolUse { .. } | Block::Text { .. } | Block::Other { .. } => None,
@@ -2493,10 +2482,10 @@ impl Mind {
             }
             let (named, rest) = split(input);
             let implicit = named.is_none();
-            let Some((does, holders)) = self.meant(&table, name, named.as_ref(), stored) else {
+            let Some((does, holders)) = Self::meant(&table, name, named.as_ref()) else {
                 return skip(not_meant(&table, name));
             };
-            if let Some(why) = self.meant_else(asked.as_ref(), name, named.as_ref(), does) {
+            if let Some(why) = Self::meant_else(&asked, name, named.as_ref(), does) {
                 return skip(why);
             }
             match does {
@@ -2512,14 +2501,11 @@ impl Mind {
                     capability,
                     operation,
                 } => {
-                    let hand = match self.hand_for(&table, named, stored, holders, name) {
+                    let hand = match self.hand_for(&table, named, holders, name) {
                         Ok(hand) => hand,
                         Err(why) => return skip(why),
                     };
-                    if implicit
-                        && let Some(why) =
-                            self.moved_since(asked.as_ref(), name, &hand, capability, operation)
-                    {
+                    if implicit && let Some(why) = Self::moved_since(&asked, name, &hand) {
                         return skip(why);
                     }
                     if let Some(why) = self.occupied(background, &hand) {
@@ -2554,7 +2540,7 @@ impl Mind {
             _ if busy.iter().any(|hand| self.is_attached(hand)) => Some(Next::Await),
             _ if waiting => Some(Next::Away),
             Some((id, tool, input)) => {
-                Some(self.own(id, tool, input, at, &table, asked.as_ref(), background))
+                Some(self.own(id, tool, input, at, &table, &asked, background))
             }
             None => None,
         }
@@ -2575,7 +2561,7 @@ impl Mind {
         input: &Value,
         step_at: usize,
         table: &Table,
-        shown: Option<&(Table, u64)>,
+        shown: &Table,
         background: &[Background],
     ) -> Next {
         let skip = |why: String| Next::Skip {
@@ -2589,8 +2575,7 @@ impl Mind {
             MindTool::Wait => return self.wait(id, &rest, step_at),
             MindTool::End => return self.end_child(id, &rest, step_at),
             MindTool::Background => {
-                let at = (step_at, table, shown);
-                return self.in_background(id, named, &rest, at, background);
+                return self.in_background(id, named, &rest, (table, shown), background);
             }
             MindTool::Cancel => return cancel(id, &rest, background),
             MindTool::Fork | MindTool::Spawn | MindTool::CloneHand | MindTool::ReleaseHand => {}
@@ -2611,18 +2596,12 @@ impl Mind {
         let cloners = table
             .find(tool.name())
             .map_or(&[][..], |(_, cloners)| cloners);
-        let hand = match self.clone_source(named, self.position(step_at), cloners) {
+        let hand = match self.clone_source(named, cloners) {
             Ok(hand) => hand,
             Err(why) => return skip(why),
         };
-        if implicit && let Some((shown, seen)) = shown {
-            let then_cloners = shown
-                .find(tool.name())
-                .map_or(&[][..], |(_, cloners)| cloners);
-            let then = self.only_cloner(*seen, then_cloners);
-            if then.as_ref() != Some(&hand) {
-                return skip(moved(tool.name(), then, &hand));
-            }
+        if implicit && let Some(why) = Self::moved_since(shown, tool.name(), &hand) {
+            return skip(why);
         }
         let into = if tool.makes_minds() {
             let count = match children(&rest) {
@@ -2675,14 +2654,12 @@ impl Mind {
         }
     }
 
-    /// The hand a `fork` or `clone_hand` use in the step at `step_at`
-    /// clones: the one it names, or the only one of `cloners` the mind had
-    /// then. It is routed by what the hands could do when the step was
-    /// stored, but runs only on a hand the mind still has.
+    /// The hand a `fork`, `spawn` or `clone_hand` use clones: the one it
+    /// names, or the only one of `cloners`, the hands that could be when the
+    /// step was stored. It runs only on a hand the mind still has.
     fn clone_source(
         &self,
         named: Option<Result<Name, String>>,
-        at: u64,
         cloners: &[Name],
     ) -> Result<Name, String> {
         let listed = join(cloners);
@@ -2694,8 +2671,7 @@ impl Mind {
                     self.hands_line()
                 ));
             }
-            None => self
-                .only_cloner(at, cloners)
+            None => Self::only_cloner(cloners)
                 .ok_or_else(|| format!("say which hand to clone: {listed}"))?,
         };
         if !cloners.contains(&hand) {
@@ -2712,10 +2688,12 @@ impl Mind {
         Ok(hand)
     }
 
-    /// The only one of `cloners` the mind had at `at` in the history.
-    fn only_cloner(&self, at: u64, cloners: &[Name]) -> Option<Name> {
-        let mut then = cloners.iter().filter(|hand| self.had(hand, at));
-        then.next().filter(|_| then.next().is_none()).cloned()
+    /// The hand a clone that names none is of: the only one that could be.
+    fn only_cloner(cloners: &[Name]) -> Option<Name> {
+        match cloners {
+            [only] => Some(only.clone()),
+            _ => None,
+        }
     }
 
     /// What `tell`, used as `id` with `input` in the step at `step_at`,
@@ -2802,7 +2780,7 @@ impl Mind {
         id: &str,
         named: Option<Result<Name, String>>,
         input: &Value,
-        (step_at, table, shown): (usize, &Table, Option<&(Table, u64)>),
+        (table, shown): (&Table, &Table),
         background: &[Background],
     ) -> Next {
         let skip = |why: String| Next::Skip {
@@ -2828,11 +2806,10 @@ impl Mind {
         };
         let named = named.or(inner_named);
         let implicit = named.is_none();
-        let stored = self.position(step_at);
-        let Some((does, holders)) = self.meant(table, tool, named.as_ref(), stored) else {
+        let Some((does, holders)) = Self::meant(table, tool, named.as_ref()) else {
             return skip(not_meant(table, tool));
         };
-        if let Some(why) = self.meant_else(shown, tool, named.as_ref(), does) {
+        if let Some(why) = Self::meant_else(shown, tool, named.as_ref(), does) {
             return skip(why);
         }
         let Does::Hand {
@@ -2844,11 +2821,11 @@ impl Mind {
                 "{tool} is not a hand tool: give tool as one of your hand tools"
             ));
         };
-        let hand = match self.hand_for(table, named, stored, holders, tool) {
+        let hand = match self.hand_for(table, named, holders, tool) {
             Ok(hand) => hand,
             Err(why) => return skip(why),
         };
-        if implicit && let Some(why) = self.moved_since(shown, tool, &hand, capability, operation) {
+        if implicit && let Some(why) = Self::moved_since(shown, tool, &hand) {
             return skip(why);
         }
         if let Some(why) = self.occupied(background, &hand) {
@@ -2983,7 +2960,6 @@ impl Mind {
         &self,
         table: &Table,
         named: Option<Result<Name, String>>,
-        at: u64,
         holders: &[Name],
         tool: &str,
     ) -> Result<Name, String> {
@@ -2995,7 +2971,7 @@ impl Mind {
                     join(holders)
                 ));
             }
-            None => self.only_hand(at, holders, tool)?,
+            None => Self::only_hand(holders, tool)?,
         };
         if !self.is_known(&hand) {
             return Err(format!(
@@ -3019,52 +2995,36 @@ impl Mind {
         Ok(hand)
     }
 
-    /// The hand a use of `tool` that names none meant at `at` in the
-    /// history: the only one of `holders` the mind had then, or, when it had
-    /// none of them, the only hand it had.
-    fn only_hand(&self, at: u64, holders: &[Name], tool: &str) -> Result<Name, String> {
-        let mut able = holders.iter().filter(|hand| self.had(hand, at));
-        let mut then = self.hands.keys().filter(|hand| self.had(hand, at));
-        let ambiguous = || {
-            format!(
+    /// The hand a use of `tool` that names none means: the only one of
+    /// `holders`, the hands that could do it when the step was stored.
+    fn only_hand(holders: &[Name], tool: &str) -> Result<Name, String> {
+        match holders {
+            [only] => Ok(only.clone()),
+            _ => Err(format!(
                 "say which hand runs this. These hands can do {tool}: {}.",
                 join(holders)
-            )
-        };
-        match (able.next(), able.next()) {
-            (Some(only), None) => Ok(only.clone()),
-            (Some(_), Some(_)) => Err(ambiguous()),
-            (None, _) => match (then.next(), then.next()) {
-                (Some(only), None) => Ok(only.clone()),
-                (None, _) => Err("there was no hand to run this".into()),
-                (Some(_), Some(_)) => Err(ambiguous()),
-            },
+            )),
         }
     }
 
     /// The tool a use named `name` means. A name that hands coming or going
     /// have made mean more than one tool means the one of the hand the use
-    /// names, or of the one hand the mind had when the step was stored.
+    /// names.
     fn meant<'t>(
-        &self,
         table: &'t Table,
         name: &str,
         named: Option<&Result<Name, String>>,
-        at: u64,
     ) -> Option<(&'t Does, &'t [Name])> {
         let found = table.find_all(name);
         if let [only] = found.as_slice() {
             return Some(*only);
         }
-        let hand = if let Some(Ok(hand)) = named {
-            hand.clone()
-        } else {
-            let mut then = self.hands.keys().filter(|hand| self.had(hand, at));
-            then.next().filter(|_| then.next().is_none()).cloned()?
+        let Some(Ok(hand)) = named else {
+            return None;
         };
         let mut theirs = found
             .into_iter()
-            .filter(|(_, holders)| holders.contains(&hand));
+            .filter(|(_, holders)| holders.contains(hand));
         theirs.next().filter(|_| theirs.next().is_none())
     }
 
@@ -3087,37 +3047,27 @@ impl Mind {
     /// can do after its step never change where it runs; and it runs only
     /// where the table the model was shown would have sent it.
     fn table_at(&self, at: u64) -> Table {
-        let step = at;
         Table::new(
             self.hands
                 .iter()
                 .filter(|(name, _)| self.had(name, at))
-                .map(|(name, hand)| (name, declared_before(hand, step))),
+                .map(|(name, hand)| (name, declared_before(hand, at))),
             self.kin.parent.is_some(),
             !self.kin.children.is_empty(),
             &self.settings.tools,
         )
     }
 
-    /// The tools the model was shown when it was asked, `seen` items into the
-    /// history, and `seen`; or nothing when what it was shown is no longer
-    /// known, because those items are summarised away.
-    fn shown(&self, seen: u64) -> Option<(Table, u64)> {
-        (seen >= self.before).then(|| (self.table_at(seen), seen))
-    }
-
     /// Why a use of `name` may not run as `does`: the tools the model was
     /// shown when it was asked (`asked`) gave the name another meaning. A
     /// hand the use names says only where it runs, never what.
     fn meant_else(
-        &self,
-        asked: Option<&(Table, u64)>,
+        asked: &Table,
         name: &str,
         named: Option<&Result<Name, String>>,
         does: &Does,
     ) -> Option<String> {
-        let (shown, seen) = asked?;
-        let then = self.meant(shown, name, named, *seen).map(|(then, _)| then);
+        let then = Self::meant(asked, name, named).map(|(then, _)| then);
         (then != Some(does)).then(|| {
             format!(
                 "{name} meant another tool when this was asked, but the hands changed while the \
@@ -3126,45 +3076,15 @@ impl Mind {
         })
     }
 
-    /// Why a use of the hand tool `name` that names no hand may not run on
-    /// `hand` as `operation` of `capability`: the tools the model was shown
-    /// when it was asked (`asked`) would have sent it elsewhere, or nowhere.
-    fn moved_since(
-        &self,
-        asked: Option<&(Table, u64)>,
-        name: &str,
-        hand: &Name,
-        capability: &str,
-        operation: &str,
-    ) -> Option<String> {
-        let (table, at) = asked?;
-        let then = self.shown_route(table, *at, name);
-        let same = then
-            .as_ref()
-            .is_some_and(|(then, then_capability, then_operation)| {
-                then == hand && *then_capability == capability && *then_operation == operation
-            });
-        (!same).then(|| moved(name, then.map(|(then, ..)| then), hand))
-    }
-
-    /// The hand, capability and operation a hand tool named `name` that
-    /// names no hand would have run as, by the tools the model was shown.
-    fn shown_route<'t>(
-        &self,
-        shown: &'t Table,
-        seen: u64,
-        name: &str,
-    ) -> Option<(Name, &'t String, &'t String)> {
-        let (does, holders) = self.meant(shown, name, None, seen)?;
-        let Does::Hand {
-            capability,
-            operation,
-        } = does
-        else {
-            return None;
+    /// Why a use of `name` that names no hand may not run on `hand`: the tools
+    /// the model was shown when it was asked would have sent it elsewhere, or
+    /// nowhere. What it means is [`meant_else`](Self::meant_else)'s to check.
+    fn moved_since(asked: &Table, name: &str, hand: &Name) -> Option<String> {
+        let then = match Self::meant(asked, name, None) {
+            Some((_, [only])) => Some(only),
+            _ => None,
         };
-        let hand = self.only_hand(seen, holders, name).ok()?;
-        Some((hand, capability, operation))
+        (then != Some(hand)).then(|| moved(name, then.cloned(), hand))
     }
 
     /// Whether `hand` can do `operation` of `capability` now.
@@ -3253,15 +3173,7 @@ impl Mind {
     }
 
     fn table(&self) -> Table {
-        Table::new(
-            self.hands
-                .iter()
-                .filter(|(_, hand)| hand.released.is_none())
-                .map(|(name, hand)| (name, hand.record.capabilities.as_slice())),
-            self.kin.parent.is_some(),
-            !self.kin.children.is_empty(),
-            &self.settings.tools,
-        )
+        self.table_at(self.length())
     }
 
     /// Record a new visual stop before building the next request and its
@@ -3753,8 +3665,6 @@ impl Mind {
     }
 }
 
-/// What an item at index `at` changes in what a mind knows of its hands,
-/// its kin, and whether it has ended.
 /// The model a switch left the mind of a history's end asking, `items`
 /// being that end as a store's [`tail`](crate::Store::tail) gives it: its
 /// last switch, or the one its last summary carries from before it. None
@@ -3807,6 +3717,8 @@ fn note_attached(
     }
 }
 
+/// What an item at index `at` changes in what a mind knows of its hands,
+/// its kin, and whether it has ended.
 fn note(hands: &mut BTreeMap<Name, Hand>, kin: &mut Kin, ended: &mut bool, item: &Item, at: u64) {
     match item {
         // What a summary carries is what the mind knew when it was written.

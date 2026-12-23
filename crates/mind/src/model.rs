@@ -44,10 +44,7 @@ impl ModelRequest {
             .collect();
         let sent = serde_json::to_string(&(&self.model, system, tools))
             .expect("strings and JSON values are always written");
-        let hash = sent.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-        });
-        format!("{hash:016x}")
+        format!("{:016x}", crate::fork::fnv1a(sent.bytes()))
     }
 }
 
