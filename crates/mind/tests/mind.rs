@@ -4303,6 +4303,7 @@ fn a_fork_makes_its_children_before_it_is_stored() {
                 left: Some(20),
                 last_call: None,
                 child: None,
+                dir: None,
             },
             Item::Prompt {
                 key: None,
@@ -4504,6 +4505,7 @@ fn a_mind_forks_no_more_than_its_budget_allows() {
             left: Some(0),
             last_call: None,
             child: None,
+            dir: None,
         }
     );
     assert!(matches!(
@@ -5366,6 +5368,38 @@ fn a_wait_that_runs_out_of_time_says_what_each_child_still_going_is_doing() {
         outcome(&host.stored, "tu_3"),
         &Outcome::Output(json!({children[1].as_str(): "working"}))
     );
+}
+
+#[test]
+fn a_message_from_a_child_ends_a_wait_however_early_it_comes() {
+    let (mut host, children) = forked();
+    let asks = |host: &mut Host, key: &str| {
+        let from = Some(children[0].clone());
+        let prompted = host
+            .mind
+            .prompt(Some(key.into()), "A or B?".into(), from, None);
+        host.perform(prompted.unwrap().outputs);
+    };
+    host.reply(vec![own("tu_2", "wait", json!({}))]);
+    let asked = host.asked();
+    asks(&mut host, "k1");
+    assert_eq!(
+        outcome(&host.stored, "tu_2"),
+        &Outcome::Output(json!({children[0].as_str(): "working", children[1].as_str(): "working"}))
+    );
+    assert_eq!(host.asked(), asked + 1, "the parent can answer it");
+
+    // One that comes before the wait begins gives up nothing, and the wait
+    // is over as soon as its host has said what each child is doing.
+    asks(&mut host, "k2");
+    assert_eq!(host.asked(), asked + 1);
+    host.reply(vec![own("tu_3", "wait", json!({}))]);
+    assert_eq!(host.timeout(), Duration::ZERO);
+    host.time_out(BTreeMap::new());
+
+    // Read, it ends no other.
+    host.reply(vec![own("tu_4", "wait", json!({"seconds": 30}))]);
+    assert_eq!(host.timeout(), Duration::from_secs(30));
 }
 
 #[test]
@@ -6270,6 +6304,7 @@ fn a_mind_with_no_fork_limit_gives_its_children_none() {
         left: None,
         last_call: None,
         child: None,
+        dir: None,
     }));
     assert!(matches!(
         host.stored.last(),

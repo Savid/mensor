@@ -323,6 +323,31 @@ impl Task {
         true
     }
 
+    /// Gives the mind what the model answered the request that carried
+    /// `seen`, and logs why it was no answer.
+    fn answered(&mut self, seen: u64, result: Result<ModelReply, ModelError>) -> Vec<Output> {
+        // Shut before the reply is stored: a follower that has told the step
+        // tells none of the text that came before it.
+        if let Some(answered) = self.asking.take_if(|asked| asked.seen == seen) {
+            answered.wanted.store(false, Ordering::Release);
+        }
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(error) => {
+                tracing::warn!(mind = %self.name, error = %error.message, "the model could not be asked");
+                return self.mind.failed(seen, &error);
+            }
+        };
+        let outputs = self.mind.replied(seen, reply);
+        // As a summary that was none.
+        for output in &outputs {
+            if let Output::Append(Item::Failed { error, .. }) = output {
+                tracing::warn!(mind = %self.name, %error, "the model's reply was no answer");
+            }
+        }
+        outputs
+    }
+
     async fn handle(&mut self, command: Command) -> Result<(), StoreError> {
         match command {
             Command::Prompt {
@@ -364,18 +389,7 @@ impl Task {
             }
             Command::FromHand { .. } | Command::Detached { .. } => {}
             Command::Model { seen, result } => {
-                // Shut before the reply is stored: a follower that has told
-                // the step tells none of the text that came before it.
-                if let Some(answered) = self.asking.take_if(|asked| asked.seen == seen) {
-                    answered.wanted.store(false, Ordering::Release);
-                }
-                let outputs = match result {
-                    Ok(reply) => self.mind.replied(seen, reply),
-                    Err(error) => {
-                        tracing::warn!(mind = %self.name, error = %error.message, "the model could not be asked");
-                        self.mind.failed(seen, &error)
-                    }
-                };
+                let outputs = self.answered(seen, result);
                 self.perform(outputs).await?;
             }
             Command::Told { key, result } => {
@@ -504,7 +518,7 @@ impl Task {
                 if let Some(old) = self.links.insert(hand.clone(), link) {
                     let _ = old.outbound.send(Outgoing::Close(Refusal::Replaced));
                 }
-                tracing::info!(mind = %self.name, %hand, boot = %hello.boot, last_id = hello.last_id, "a hand attached");
+                tracing::info!(mind = %self.name, %hand, boot = ?hello.boot, last_id = hello.last_id, "a hand attached");
                 self.perform(outputs).await
             }
             Err(refusal) => {

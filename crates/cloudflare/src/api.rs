@@ -63,20 +63,6 @@ pub(crate) fn route(method: &str, path: &str) -> Result<Route, Problem> {
     }
 }
 
-/// The `after` of a request's query, or 0.
-pub(crate) fn after(query: Option<&str>) -> Result<u64, Problem> {
-    let Some(value) = query
-        .into_iter()
-        .flat_map(|query| query.split('&'))
-        .find_map(|pair| pair.strip_prefix("after="))
-    else {
-        return Ok(0);
-    };
-    value
-        .parse()
-        .map_err(|_| Problem::new(400, "after is the index of an item"))
-}
-
 /// One item as a server-sent event whose id is the item's index, its
 /// images described and not carried: [`Listed`].
 pub(crate) fn event(index: u64, item: &Item) -> Vec<u8> {
@@ -129,14 +115,6 @@ mod tests {
         assert_eq!(status("GET", "/v1/minds/not a name"), 404);
         assert_eq!(status("GET", "/v1/minds/a1/prompt"), 405);
         assert_eq!(status("POST", "/v1/minds/a1"), 405);
-    }
-
-    #[test]
-    fn a_cursor_is_read_from_the_query() {
-        assert_eq!(after(None), Ok(0));
-        assert_eq!(after(Some("x=1")), Ok(0));
-        assert_eq!(after(Some("x=1&after=42")), Ok(42));
-        assert_eq!(after(Some("after=-1")).unwrap_err().status, 400);
     }
 
     #[test]

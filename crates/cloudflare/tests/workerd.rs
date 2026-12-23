@@ -567,7 +567,8 @@ async fn the_api_is_the_one_a_server_has() {
     assert_eq!(
         status,
         json!({"name": "a1", "origin": "root", "state": "idle", "hands": ["local"], "waiting": [],
-               "watching": [], "background": [], "held": 0, "length": 3})
+               "watching": [], "background": [], "held": 0, "length": 3,
+               "report": {"said": "Hello."}})
     );
 
     // The same prompt under its key is not a second prompt.

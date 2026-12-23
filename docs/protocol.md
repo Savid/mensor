@@ -17,8 +17,8 @@ results it holds.
   fields are ignored.
 - The hand sends `hello` within 10 s, and the mind sends nothing until it
   has settled it. The hand sends a WebSocket ping every 20 s, and either end
-  drops a connection that has been silent for 60 s. A newer connection for a mind and hand
-  replaces the older.
+  drops a connection that has been silent for 60 s. A newer connection for a
+  mind and hand replaces the older.
 
 ## Messages
 
@@ -147,8 +147,10 @@ mind with an empty history. Anything else is closed with a code below.
 ```
 
 The hand copies itself once per target, all or none, and each copy says
-hello to its mind. On success the host makes each child, sharing the
-history up to the call, and only then stores the fork. A `spawn` makes
+hello to its mind. Its output names them, as
+`{"clones":[{"mind","hand","dir"}]}`: the mind tells whoever gets a copy
+the directory it is in, if `dir` says one. On success the host makes each
+child, sharing the history up to the call, and only then stores the fork. A `spawn` makes
 children the same way, but they share none of it: each starts with its
 prompt alone. Either way a child numbers its calls above the clone call,
 so a copy that remembers what its original read reads them as new. A
@@ -167,6 +169,6 @@ as new.
 | 4000 | It broke the protocol: no hello in 10 s, a second hello, a `refused`, an `input` with `hand`, an unknown message, or a message that is not the JSON shown here. That includes a result with neither `output` nor `error` (`{"id"}` alone), and one with `output` beside an `error` that is not `null` | ends |
 | 4001 | Its mind is a fork's child not made yet | dials again, for up to 2 minutes |
 | 4002 | A newer connection has this mind and hand | ends |
-| 4003 | Its mind released it, or ended | ends |
+| 4003 | Its mind released it, or ended: no hand of its name joins it again | ends |
 | 4004 | A new mind's name is over 55 bytes | ends |
 | 4005 | Its token was made for another mind | ends |

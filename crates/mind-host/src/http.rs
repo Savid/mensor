@@ -3,10 +3,10 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Extension, FromRequest, FromRequestParts, Path, Query, Request, State};
+use axum::extract::{Extension, FromRequest, FromRequestParts, Path, RawQuery, Request, State};
 use axum::http::header::{CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -20,7 +20,6 @@ use mensor_api::{
 };
 use mensor_mind::{Item, MindSettings, StoreError};
 use mensor_protocol::{FromHand, Hello, MAX_FRAME_BYTES, Name, Refusal};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -44,6 +43,14 @@ impl Host {
             .route("/v1/minds/{name}/history", get(history))
             .route("/v1/minds/{name}/events", get(events))
             .route("/v1/minds/{name}/media/{at}/{index}", get(media))
+            .fallback(async |uri: Uri| {
+                let detail = format!("nothing is served at {}", uri.path());
+                problem(StatusCode::NOT_FOUND, detail)
+            })
+            .method_not_allowed_fallback(async |method: Method, uri: Uri| {
+                let detail = format!("{} takes no {method}", uri.path());
+                problem(StatusCode::METHOD_NOT_ALLOWED, detail)
+            })
             .layer(middleware::from_fn_with_state(self.clone(), guard))
             .with_state(self.clone())
     }
@@ -227,19 +234,17 @@ async fn switch(
     Ok(Json(host.switch(&name, body.model, body.effort).await?))
 }
 
-#[derive(Deserialize)]
-struct Cursor {
-    #[serde(default)]
-    after: u64,
-}
-
 async fn history(
     State(host): State<Host>,
     Reached(name): Reached,
-    Query(cursor): Query<Cursor>,
+    RawQuery(query): RawQuery,
 ) -> Result<Response, HostError> {
-    let items = read(&host, &name, cursor.after).await?;
-    Ok(Json(History::from(cursor.after, &items)).into_response())
+    let after = match mensor_api::after(query.as_deref()) {
+        Ok(after) => after,
+        Err(refused) => return Ok(refused_with(&refused)),
+    };
+    let items = read(&host, &name, after).await?;
+    Ok(Json(History::from(after, &items)).into_response())
 }
 
 /// One image of an outcome, by the outcome's index in the history and the
@@ -318,11 +323,15 @@ async fn read(host: &Host, name: &Name, from: u64) -> Result<Vec<Item>, HostErro
 async fn events(
     State(host): State<Host>,
     Reached(name): Reached,
-    Query(cursor): Query<Cursor>,
+    RawQuery(query): RawQuery,
 ) -> Result<Response, HostError> {
+    let after = match mensor_api::after(query.as_deref()) {
+        Ok(after) => after,
+        Err(refused) => return Ok(refused_with(&refused)),
+    };
     let told = host.follow(&name).await?;
     // The history is read once at the start, and again whenever it grew.
-    let state = (host, name, cursor.after, VecDeque::new(), told, true);
+    let state = (host, name, after, VecDeque::new(), told, true);
     let events = stream::unfold(
         state,
         |(host, name, mut next, mut ready, mut told, mut grew)| async move {
@@ -566,13 +575,9 @@ mod tests {
 
         // A follower that reads nothing of its events until the turn is
         // over: everything told meanwhile waits for it.
-        let response = events(
-            State(host.clone()),
-            Reached(name.clone()),
-            Query(Cursor { after: 0 }),
-        )
-        .await
-        .unwrap();
+        let response = events(State(host.clone()), Reached(name.clone()), RawQuery(None))
+            .await
+            .unwrap();
         host.prompt(&name, None, "first".into()).await.unwrap();
         for _ in 0..400 {
             if model.wrote_first.load(Ordering::SeqCst) {

@@ -442,12 +442,17 @@ impl<'a> Notes<'a> {
             Item::Parted {
                 parent,
                 child: Some(child),
+                dir,
                 ..
             } => {
                 self.held = false;
+                let works = dir
+                    .as_ref()
+                    .map(|dir| format!(" {child} works in {dir}, a copy of its own."))
+                    .unwrap_or_default();
                 format!(
                     "({parent} spawned {child} with none of its conversation. {parent} reads \
-                     what {child} says last.)"
+                     what {child} says last.{works})"
                 )
             }
             // A mind made from this one starts afresh.

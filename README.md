@@ -140,6 +140,7 @@ curl -sN $api/m/events
 
 The mind asks its model only while a hand is connected, or once it has
 released every hand: release a dead one with `POST /v1/minds/{m}/release`.
+Its name is then used up for good: start its replacement under another.
 
 A prompt that comes mid-turn steers it. The model's answer in progress is
 dropped, and nobody is told more of it, and the model is asked again at
@@ -150,7 +151,7 @@ call waiting for a hand that is away, nor one a hand was sent and never
 read, once that is known: a hand reads a call already on its way and runs
 it. A summary being written is not dropped: the prompt follows it, and is
 answered even if the summary fails. A message from the parent or a child
-steers nothing: it joins the next request. Only an interrupt, or the
+only ends a `wait`: it joins the next request. Only an interrupt, or the
 model's `cancel` of a call in the background, cancels what runs.
 
 ## The mind's own tools
@@ -159,8 +160,8 @@ model's `cancel` of a call in the background, cancels what runs.
 | --- | --- |
 | `fork` | Takes 1 to 8 prompts. Clones a hand per prompt, and starts a child mind on each copy with the history so far and its prompt: copies of the mind that carry on as it would. |
 | `spawn` | Takes what `fork` does. Starts each child with only its prompt and a note naming its parent: a mind with a role or task of its own, which the parent's history would only lead to take on the parent's. It draws on the same `--max-forks` budget. |
-| `wait` | Waits up to `seconds` (600, at most 3600) for children to end their turns, and returns what each said or is doing. |
-| `tell` | Prompts the parent or a child, marked "(From m:)". It joins that mind's next request, and steers nothing. |
+| `wait` | Waits up to `seconds` (600, at most 3600) for children to end their turns, or until one of them or the parent sends a message, and returns what each said or is doing. A mind is not told when its children finish. |
+| `tell` | Prompts the parent or a child, marked "(From m:)". It joins that mind's next request, and ends a `wait` it is in, but steers nothing else. |
 | `end` | Ends one of the mind's own children, as `{"mind"}`, and every mind that child forked or spawned, as `POST /v1/minds/{m}/end` does. One whose child has ended already says it ended. An `end` of the mind itself, its parent or any other mind does not run. |
 | `clone_hand` | Clones a hand into the same mind, as another hand. |
 | `release_hand` | Releases a hand. A clone's copy is deleted. |
@@ -183,7 +184,8 @@ model's `cancel` of a call in the background, cancels what runs.
   to watch a command or a file while it works, give it a second hand on
   the same directory, as
   `mensor hand --mind m --hand w1 --dir <dir> --clones <dir>.w1`. Each hand
-  needs its own `--clones`, which also makes a harness's screen its alone.
+  needs a `--clones` of its own, which also keeps its harnesses' screens its
+  own.
 - A prompt leaves a call in the background running; `cancel` stops one,
   and an interrupt, a release or the mind's end stops them all, without
   waking it. A cancelled harness call stops its client, not its daemon,
@@ -248,8 +250,8 @@ model's `cancel` of a call in the background, cancels what runs.
 | --- | --- | --- |
 | `MENSOR_TOKEN` | none | The host's bearer token, or a hand's. |
 | `MENSOR_POSTGRES` | none | A Postgres URL, in place of `--store`. |
-| `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` | none | Claude's Messages API. The auth token goes as a plain bearer, for a gateway. `ANTHROPIC_BASE_URL` moves it. |
-| `OPENAI_API_KEY` | none | Chat Completions (OpenAI, OpenRouter, most others) and OpenAI's Responses API. `OPENAI_BASE_URL` moves it. |
+| `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` | none | Claude's Messages API. The auth token goes as a plain bearer, for a gateway. `ANTHROPIC_BASE_URL` moves it, without the `/v1`. |
+| `OPENAI_API_KEY` | none | Chat Completions (OpenAI, OpenRouter, most others) and OpenAI's Responses API. `OPENAI_BASE_URL` moves it, `/v1` included. |
 | `MENSOR_LOG` | `info` | The log level, on standard error. |
 
 The Messages API needs Claude 4.6 or later. The model sees at most 96 KiB
@@ -306,10 +308,10 @@ as `--trim-keep 8`.
 
 | Request | Does |
 | --- | --- |
-| `GET /v1/minds` | Every mind you may reach that has not ended. |
-| `GET /v1/minds/{m}` | `state`, `hands`, `waiting`, `watching`, `background` (the calls it runs in the background), `held` (those that ended past `--max-wakes`), `retrying` (while it waits to ask a model that failed again: `error`, `retries` in a row and `waitMs`), `length`, `origin` and its settings. |
+| `GET /v1/minds` | Every mind you may reach that has not ended, without its `report`. |
+| `GET /v1/minds/{m}` | `state`, `hands`, `waiting`, `watching`, `background` (the calls it runs in the background), `held` (those that ended past `--max-wakes`), `retrying` (while it waits to ask a model that failed again: `error`, `retries` in a row and `waitMs`), `length`, `report` (at rest: what it `said`, or why it `failed` or `paused`), `origin` and its settings. |
 | `PUT /v1/minds/{m}` | Makes `m` with settings of its own: [below](#making-a-mind). |
-| `POST /v1/minds/{m}/prompt` | `{"text", "key"?}`: 202 stored, 409 if `m` ended. A `key` makes retries safe: 200 if stored already, 409 if with other text. Mid-turn, it [steers](#hands) the turn. |
+| `POST /v1/minds/{m}/prompt` | `{"text", "key"?}`: 202 stored, 409 if `m` ended. A `key` makes retries safe: 200 if stored already, 409 if with other text. A mind forked or made `from` another keeps that one's keys. Mid-turn, it [steers](#hands) the turn. |
 | `POST /v1/minds/{m}/interrupt` | Stops the turn, and every call in the background, at rest too. |
 | `POST /v1/minds/{m}/release` | `{"hand"}`: releases that hand. |
 | `PUT /v1/minds/{m}/model` | `{"model", "effort"?}`: from its next request on, `m` asks another model the host offers, at that effort or the host's. Its history, hands and turn carry on; a `switched` item records it, so a restart keeps it and the children it forks or spawns after it ask it too. `GET` says it as `switched`. 400 a model or effort not offered, 409 if `m` ended. |

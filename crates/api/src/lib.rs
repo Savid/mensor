@@ -13,8 +13,8 @@ pub mod access;
 pub use access::{Access, NotRoot, Token, mind_token};
 
 use mensor_mind::{
-    Background, Image, Item, MadeFrom, MindRecord, MindSettings, Outcome, Retrying, State, Switch,
-    Trim,
+    Background, Image, Item, MadeFrom, MindRecord, MindSettings, Outcome, Report, Retrying, State,
+    Switch, Trim,
 };
 use mensor_protocol::{CallId, Name};
 use serde::{Deserialize, Serialize, Serializer};
@@ -136,6 +136,21 @@ impl Made {
     }
 }
 
+/// The `after` of a request's query, the index its history is read from,
+/// or 0.
+pub fn after(query: Option<&str>) -> Result<u64, Problem> {
+    let Some(value) = query
+        .into_iter()
+        .flat_map(|query| query.split('&'))
+        .find_map(|pair| pair.strip_prefix("after="))
+    else {
+        return Ok(0);
+    };
+    value
+        .parse()
+        .map_err(|_| Problem::new(400, "after is the index of an item"))
+}
+
 /// A mind and what it is doing: the answer to `GET /v1/minds/{name}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MindStatus {
@@ -158,6 +173,10 @@ pub struct MindStatus {
     pub held: usize,
     /// How many items its history holds.
     pub length: u64,
+    /// How its last turn ended, while it is at rest: what it said, or why
+    /// it failed or stopped. Left out of a list of minds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<Report>,
     /// The failure of its model it waits out before it asks again, while
     /// it does.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -444,6 +463,7 @@ mod tests {
             background: Vec::new(),
             held: 0,
             length: 3,
+            report: None,
             retrying: None,
             switched: None,
         };
@@ -661,6 +681,7 @@ mod tests {
             background: Vec::new(),
             held: 0,
             length: 44,
+            report: None,
             retrying: None,
             switched: None,
         };
@@ -684,6 +705,14 @@ mod tests {
             written["switched"],
             json!({"model": "openai-codex/gpt-6.1-terra", "effort": "high"})
         );
+    }
+
+    #[test]
+    fn a_cursor_is_read_from_the_query() {
+        assert_eq!(after(None), Ok(0));
+        assert_eq!(after(Some("x=1")), Ok(0));
+        assert_eq!(after(Some("x=1&after=42")), Ok(42));
+        assert_eq!(after(Some("after=-1")).unwrap_err().status, 400);
     }
 
     #[test]

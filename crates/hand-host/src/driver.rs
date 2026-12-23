@@ -206,6 +206,9 @@ impl Driver {
         let mut attempt = 0;
         // Since when the host has said the mind is not made yet.
         let mut refused_since = None;
+        // Why the last dial failed, while none has succeeded since: told
+        // once, not at every try.
+        let mut failing: Option<String> = None;
         loop {
             let hello = self.core.hello(self.config.capabilities.declare());
             let dialled = match self.dial(hello).await {
@@ -215,7 +218,8 @@ impl Driver {
             };
             let ended = match dialled {
                 Ok(link) => {
-                    tracing::debug!(%mind, %hand, "dialled the mind's host");
+                    tracing::info!(%mind, %hand, "connected to the mind's host");
+                    failing = None;
                     let ended = self.serve(link).await;
                     // A connection the host ends with a refusal was never
                     // taken: the backoff goes on.
@@ -227,7 +231,10 @@ impl Driver {
                 Err(DialError::Fail(error)) => return Err(error),
                 Err(DialError::Refused(refusal)) => Closed::Refused(refusal),
                 Err(DialError::Retry(reason)) => {
-                    tracing::debug!(%mind, %hand, %reason, "the dial failed");
+                    if failing.as_ref() != Some(&reason) {
+                        tracing::warn!(%mind, %hand, %reason, "the mind's host cannot be reached: trying again");
+                        failing = Some(reason);
+                    }
                     Closed::Dropped
                 }
             };
@@ -238,7 +245,11 @@ impl Driver {
             }
             let ended = match ended {
                 Closed::Refused(Refusal::Released) => {
-                    tracing::info!(%mind, %hand, "the mind let this hand go");
+                    tracing::info!(
+                        %mind,
+                        %hand,
+                        "the mind let this hand go, or has ended: no hand of this name joins it again"
+                    );
                     return Ok(Ended::Released);
                 }
                 Closed::Refused(refusal) if !refusal.is_final() => {

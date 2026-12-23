@@ -155,6 +155,10 @@ pub enum Item {
         /// reads it as true too.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         child: Option<Name>,
+        /// In a spawn's child, the directory its hand works in, if the hand
+        /// that was cloned said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dir: Option<String>,
     },
     /// This mind was made from the first `at` items of `from`'s history:
     /// the first item of its own after the hands it did not keep were let
@@ -689,9 +693,10 @@ mod tests {
                     left: Some(31),
                     last_call: Some(44),
                     child: Some(Name::new("m.d3342iuj").unwrap()),
+                    dir: Some("/w.clones/m.d3342iuj/a1".into()),
                 },
                 json!({"type": "parted", "parent": "m", "left": 31, "lastCall": 44,
-                       "child": "m.d3342iuj"}),
+                       "child": "m.d3342iuj", "dir": "/w.clones/m.d3342iuj/a1"}),
             ),
         ];
         round_trip(cases);
@@ -752,6 +757,7 @@ mod tests {
                     left: None,
                     last_call: None,
                     child: None,
+                    dir: None,
                 },
                 json!({"type": "parted", "parent": "m"}),
             ),

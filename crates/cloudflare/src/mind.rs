@@ -348,6 +348,7 @@ impl Mind {
             background: Vec::new(),
             held: 0,
             length: now.length,
+            report: now.report,
             retrying: now.retrying,
             switched: None,
         };
@@ -359,7 +360,7 @@ impl Mind {
         name: &Name,
         query: Option<&str>,
     ) -> std::result::Result<Response, Unserved> {
-        let after = api::after(query)?;
+        let after = mensor_api::after(query)?;
         let object = self.known(name)?;
         self.wake(&object).await?;
         let items = object.borrow().read(after, PAGE)?;
@@ -375,7 +376,7 @@ impl Mind {
         name: &Name,
         query: Option<&str>,
     ) -> std::result::Result<Response, Unserved> {
-        let after = api::after(query)?;
+        let after = mensor_api::after(query)?;
         let object = self.known(name)?;
         self.wake(&object).await?;
         let (watcher, told) = unbounded();

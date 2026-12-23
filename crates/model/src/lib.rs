@@ -254,7 +254,13 @@ impl Config {
         let (api, model) = match Api::named(named) {
             (Some(api), model) => (api, model),
             (None, model) if claude.is_some() => (Api::Messages, model),
-            (None, model) => (Api::Chat, model),
+            (None, model) if set("OPENAI_API_KEY").is_some() => (Api::Chat, model),
+            (None, model) => {
+                return Err(ModelError::new(format!(
+                    "set ANTHROPIC_API_KEY (Claude) or OPENAI_API_KEY (Chat Completions) to reach \
+                     {model}"
+                )));
+            }
         };
         if model.is_empty() {
             return Err(ModelError::new(format!("{named} names no model")));

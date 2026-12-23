@@ -459,14 +459,6 @@ const LONGEST_RETRY: Duration = Duration::from_mins(5);
 /// The longest wait an API may ask a mind for before it asks again.
 const LONGEST_ASKED: Duration = Duration::from_hours(1);
 
-/// Why a tool use cut off by the output limit does not run.
-const TOO_LONG: &str = "your reply reached the most tokens it may hold before this call was whole. \
-     Ask for less at a time, such as a file written in parts.";
-
-/// Why a tool use whose input cannot be read does not run.
-const NOT_AN_OBJECT: &str = "its input was not a JSON object, or nested too deep to keep. \
-     Ask again with one if it is still needed.";
-
 /// The highest `lastId` a hello may say: the largest whole number every
 /// JSON reader keeps, far above any id a mind reaches.
 const LAST_ID: CallId = (1 << 53) - 1;
@@ -965,6 +957,9 @@ impl Mind {
         let mut outputs = Vec::new();
         if from.is_none() {
             self.steer(&mut outputs);
+        } else {
+            // It may be a question the child cannot go on without.
+            self.hear_the_rest(BTreeMap::new());
         }
         self.append(Item::Prompt { key, text, from }, &mut outputs);
         self.drive(&mut outputs);
@@ -982,7 +977,8 @@ impl Mind {
     ///   the request given up is dropped when it comes. A request for a
     ///   summary is not: the prompt follows it.
     /// - A `wait` in progress ends at once with what it has heard, as when
-    ///   it runs out of time: it has nothing to undo.
+    ///   it runs out of time: it has nothing to undo. A message from the
+    ///   parent or a child does this alone of these.
     /// - Every tool use of the step that has not started does not run. What
     ///   has started runs on: calls on hands, and a `tell` or an `end` on
     ///   its way. A call a hand was sent and has not started does not run
@@ -2108,7 +2104,8 @@ impl Mind {
             _ => None,
         });
         let outcome = match (clone, reply) {
-            (Some((hand, input)), Reply::Output(_) | Reply::Shown { .. }) => {
+            (Some((hand, input)), Reply::Output(output) | Reply::Shown { output, .. }) => {
+                let dirs = copied_to(&output);
                 let into: Vec<(Name, Name)> = input["into"]
                     .as_array()
                     .into_iter()
@@ -2128,8 +2125,8 @@ impl Mind {
                         };
                         self.append(item, outputs);
                     }
-                    let clone = into.first().map(|(_, clone)| clone);
-                    Outcome::Output(json!({ "hand": clone }))
+                    let told = json!({ "hand": into.first().map(|(_, clone)| clone) });
+                    Outcome::Output(with(told, "dir", dirs.get(&self.name)))
                 } else {
                     let children: Vec<Name> = into
                         .into_iter()
@@ -2139,7 +2136,7 @@ impl Mind {
                     if children.is_empty() {
                         Outcome::Unknown("the clone was for minds that are not this one's".into())
                     } else {
-                        self.forked(id, &tool_use, &hand, &children, outputs);
+                        self.forked(id, &tool_use, &hand, &children, &dirs, outputs);
                         return;
                     }
                 }
@@ -2170,6 +2167,7 @@ impl Mind {
         tool_use: &str,
         hand: &Name,
         children: &[Name],
+        dirs: &BTreeMap<Name, String>,
         outputs: &mut Vec<Output>,
     ) {
         let used = self
@@ -2211,23 +2209,21 @@ impl Mind {
         // clone call: every one but the cloned stays with the parent.
         let others: Vec<Name> = self
             .hands
-            .iter()
-            .filter(|(name, known)| {
-                *name != hand
-                    && known.joined < inherited
-                    && known.released.is_none_or(|released| released >= inherited)
-            })
-            .map(|(name, _)| name.clone())
+            .keys()
+            .filter(|name| *name != hand && self.had(name, inherited))
+            .cloned()
             .collect();
         for (child, prompt) in children.iter().zip(prompts) {
+            let dir = dirs.get(child);
             let mut items = Vec::new();
             // What it shares refers to the fork, and to hands and calls
             // that stay with the parent.
             if !spawned {
+                let told = json!({"you": child, "parent": self.name});
                 items.push(Item::Outcome {
                     tool_use: tool_use.to_owned(),
                     call: Some(id),
-                    outcome: Outcome::Output(json!({"you": child, "parent": self.name})),
+                    outcome: Outcome::Output(with(told, "dir", dir)),
                 });
                 let why = format!(
                     "it stayed with {} when this mind was forked from it",
@@ -2250,6 +2246,7 @@ impl Mind {
                 left: share,
                 last_call: spawned.then_some(id),
                 child: spawned.then(|| child.clone()),
+                dir: dir.filter(|_| spawned).cloned(),
             });
             if spawned {
                 items.extend(self.learned(shared, hand));
@@ -2266,10 +2263,12 @@ impl Mind {
                 items,
             }));
         }
+        let told = json!({ "children": children });
+        let dirs = Some(dirs).filter(|dirs| !dirs.is_empty());
         let item = Item::Outcome {
             tool_use: tool_use.to_owned(),
             call: Some(id),
-            outcome: Outcome::Output(json!({ "children": children })),
+            outcome: Outcome::Output(with(told, "dirs", dirs)),
         };
         self.append(item, outputs);
         let item = Item::Forked {
@@ -2463,18 +2462,7 @@ impl Mind {
         let table = self.table_at(stored);
         let asked = self.table_at(seen);
         // Read once: a step may hold thousands of uses.
-        let (mut ended, mut called) = (BTreeSet::new(), BTreeMap::new());
-        for item in self.round() {
-            match item {
-                Item::Outcome { tool_use, .. } => {
-                    ended.insert(tool_use.as_str());
-                }
-                Item::Call { tool_use, hand, .. } => {
-                    called.insert(tool_use.as_str(), hand);
-                }
-                _ => {}
-            }
-        }
+        let (ended, called) = self.uses_begun();
         // Hands an earlier tool use of this step still waits on.
         let mut busy = BTreeSet::new();
         let mut waiting = false;
@@ -2513,17 +2501,8 @@ impl Mind {
                     why,
                 })
             };
-            match stop {
-                Stop::ToolUse => {}
-                Stop::MaxTokens => return skip(TOO_LONG.into()),
-                _ => {
-                    return skip(
-                        "the model stopped before it finished asking for this call".into(),
-                    );
-                }
-            }
-            if !input.is_object() {
-                return skip(NOT_AN_OBJECT.into());
+            if let Some(why) = unasked(stop, input) {
+                return skip(why.into());
             }
             let (named, rest) = split(input);
             let implicit = named.is_none();
@@ -2917,7 +2896,12 @@ impl Mind {
                 tool_use: id.to_owned(),
                 key: format!("{}/{id}", self.before + index(step_at)),
                 minds,
-                timeout,
+                // A message the step had not seen ends the wait at once.
+                timeout: if self.told_since(step_at) {
+                    Duration::ZERO
+                } else {
+                    timeout
+                },
             };
         };
         let reports: Option<BTreeMap<Name, Report>> = minds
@@ -2934,6 +2918,18 @@ impl Mind {
             },
             None => Next::Await,
         }
+    }
+
+    /// Whether the parent or a child has said anything the model had not
+    /// read when it was asked for the step at `step_at`.
+    fn told_since(&self, step_at: usize) -> bool {
+        let Some(Item::Step { seen, .. }) = self.items.get(step_at) else {
+            return false;
+        };
+        self.items
+            .iter()
+            .skip(self.local(*seen))
+            .any(|item| matches!(item, Item::Prompt { from: Some(_), .. }))
     }
 
     /// The children a `wait` with `input` is for: those it names, or all.
@@ -3484,6 +3480,24 @@ impl Mind {
             })
     }
 
+    /// The tool uses of the round that have an outcome, and the hand of each
+    /// that became a call.
+    fn uses_begun(&self) -> (BTreeSet<&str>, BTreeMap<&str, &Name>) {
+        let (mut ended, mut called) = (BTreeSet::new(), BTreeMap::new());
+        for item in self.round() {
+            match item {
+                Item::Outcome { tool_use, .. } => {
+                    ended.insert(tool_use.as_str());
+                }
+                Item::Call { tool_use, hand, .. } => {
+                    called.insert(tool_use.as_str(), hand);
+                }
+                _ => {}
+            }
+        }
+        (ended, called)
+    }
+
     fn outcome_of(&self, tool_use: &str) -> Option<&Outcome> {
         self.round().iter().find_map(|item| match item {
             Item::Outcome {
@@ -3753,6 +3767,26 @@ fn note_attached(
     }
 }
 
+/// The directory of each copy a clone made, by the mind it was made for, as
+/// a hand that says so says it: `{"clones": [{"mind", "hand", "dir"}]}`.
+fn copied_to(output: &Value) -> BTreeMap<Name, String> {
+    let clones = output["clones"].as_array().into_iter().flatten();
+    clones
+        .filter_map(|clone| {
+            let mind = Name::new(clone["mind"].as_str()?).ok()?;
+            Some((mind, clone["dir"].as_str()?.to_owned()))
+        })
+        .collect()
+}
+
+/// The object `told` with `value` as its `key`, if there is one.
+fn with(mut told: Value, key: &str, value: Option<impl serde::Serialize>) -> Value {
+    if let Some(value) = value {
+        told[key] = json!(value);
+    }
+    told
+}
+
 /// A reply's `content` as the history keeps it: each tool use under an id
 /// no other of the reply has, as its outcome is found by that, and nothing
 /// that nests too deep to be read back. An input that does is kept as the
@@ -3776,11 +3810,12 @@ fn kept(content: Vec<Block>) -> Vec<Block> {
                 if id.is_empty() || !ids.insert(id.clone()) {
                     // The block it was read from, if any, has the old id.
                     kept.pop_if(|block| matches!(block, Block::Other { .. }));
-                    let given = if id.is_empty() { "use" } else { &id };
-                    id = (2_u64..)
-                        .map(|n| format!("{given}_{n}"))
-                        .find(|id| ids.insert(id.clone()))
-                        .unwrap_or_default();
+                    let given = if id.is_empty() { "use" } else { &id }.to_owned();
+                    let mut n = 1;
+                    while id.is_empty() || !ids.insert(id.clone()) {
+                        n += 1;
+                        id = format!("{given}_{n}");
+                    }
                 }
                 kept.push(Block::ToolUse { id, name, input });
             }
@@ -3965,6 +4000,25 @@ fn declared_before(hand: &Hand, at: u64) -> &[CapabilityDecl] {
         .rev()
         .find(|(then, _)| *then < at)
         .map_or(&[][..], |(_, capabilities)| capabilities.as_slice())
+}
+
+/// Why a tool use with `input`, in a reply that stopped for `stop`, was not
+/// asked for whole, so does not run.
+fn unasked(stop: Stop, input: &Value) -> Option<&'static str> {
+    match stop {
+        Stop::ToolUse if input.is_object() => None,
+        Stop::ToolUse => Some(
+            "its input was not a JSON object, or nested too deep to keep. Ask again with one if \
+             it is still needed.",
+        ),
+        Stop::MaxTokens => Some(
+            "your reply reached the most tokens it may hold before this call was whole. Ask for \
+             less at a time, such as a file written in parts.",
+        ),
+        Stop::EndTurn | Stop::Refusal | Stop::Other => {
+            Some("the model stopped before it finished asking for this call")
+        }
+    }
 }
 
 /// Why a use of `name` that names no hand is not run: the model was shown

@@ -14,8 +14,9 @@ forks, and the `Store` trait (`src/store.rs`).
   What has started runs on: calls on hands, and a `tell` or an `end` on
   its way. A summary is never given up, and nothing started is cancelled:
   only an interrupt does that. A message from the parent or a child
-  (`from`) steers nothing: it joins the next request, so a chatty child
-  cannot starve its parent's model.
+  (`from`) ends a `wait`, or one that starts with it unread, and nothing
+  else: it joins the next request, so a chatty child cannot starve its
+  parent's model.
 - A visual stall records a `stalled` note before asking for the final
   answer. Keep the tool definitions for replay of earlier calls. Discard
   every tool use in that answer before recording its text or dispatching.
@@ -102,8 +103,9 @@ forks, and the `Store` trait (`src/store.rs`).
   its calls are numbered as a fork's child's are, and whose `child` is its
   name, then what it would have learned from that history as it was at the
   clone call (the switch in force, and the `Attached` of the hand it is
-  made on), then its prompt. The window writes its `Parted` with both
-  names, never "you" or "your parent". It keeps everything else a fork
+  made on), then its prompt. The directory a hand says it copied itself
+  to is told to whoever gets the copy (`copied_to`). The window writes its
+  `Parted` with both names, never "you" or "your parent". It keeps everything else a fork
   gives: the clone, the settings, its share and its kin.
 - Which of the mind's own tools are offered is `Settings::tools`; when each
   applies is `Table::new`. A fork leaves a mind's tools as they were, and
