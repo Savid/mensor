@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use harness_kit::session::kill_session;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{
     Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, kill_process_group, pidfd_open, waitid,
@@ -288,11 +289,7 @@ impl Pty {
             self.wait_exit(Instant::now() + HANGUP_GRACE);
         }
         // Whatever else the session started may outlive its leader.
-        for group in session_groups(pid.as_raw_nonzero().get()) {
-            if let Some(group) = Pid::from_raw(group) {
-                let _ = kill_process_group(group, Signal::KILL);
-            }
-        }
+        kill_session(pid);
         let _ = kill_process_group(pid, Signal::KILL);
         let waited = self.child.wait();
         self.reaped = true;
@@ -302,30 +299,6 @@ impl Pty {
             self.status = status.code().or_else(|| status.signal().map(|s| 128 + s));
         }
     }
-}
-
-/// The process groups of every process in session `sid`, from `/proc/<pid>/stat` fields 5 and 6.
-fn session_groups(sid: i32) -> Vec<i32> {
-    let mut groups = Vec::new();
-    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let Ok(text) = std::fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        // The command name, field 2, may hold anything; the fields after its last `)` start at 3.
-        let Some(rest) = text.rfind(')').and_then(|i| text.get(i + 1..)) else {
-            continue;
-        };
-        let mut fields = rest.split_whitespace().skip(2);
-        if let (Some(Ok(group)), Some(Ok(session))) = (
-            fields.next().map(str::parse::<i32>),
-            fields.next().map(str::parse::<i32>),
-        ) && session == sid
-            && !groups.contains(&group)
-        {
-            groups.push(group);
-        }
-    }
-    groups
 }
 
 impl Drop for Pty {

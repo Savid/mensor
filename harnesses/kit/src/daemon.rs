@@ -1,19 +1,22 @@
 //! The daemon: one thread blocked in `accept` on `<dir>/sock`, answering one JSON request line with one JSON reply
 //! line per connection, in order. It holds the harness and all its memory, has no timers, and writes only its log,
-//! which is standard error, on errors.
+//! which is standard error, on errors. Another thread blocks until the session directory is removed, and ends it.
 
 use std::cell::Cell;
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read, Write};
+use std::net::Shutdown;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use rustix::fs::inotify;
 use serde_json::{Map, Value};
 
-use crate::session::Record;
+use crate::session::{Record, STOP_TIMEOUT_MS};
 use crate::spec::Spec;
 use crate::{Harness, Reply, policy, specs};
 
@@ -104,6 +107,12 @@ pub fn serve<H: Harness>(dir: &Path, policy: Value, ready: &mut dyn Write) -> st
         leave(&paths);
         return Err(e);
     }
+    if let Err(e) = end_with_directory(dir, &paths, &listener, record.clone()) {
+        log(format_args!(
+            "cannot watch {}, so the daemon would outlive it: {e}",
+            dir.display()
+        ));
+    }
     let mut line = Vec::with_capacity(1024);
     let mut out = Vec::with_capacity(64 * 1024);
     let result = loop {
@@ -113,12 +122,55 @@ pub fn serve<H: Harness>(dir: &Path, policy: Value, ready: &mut dyn Write) -> st
             }
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => break Err(e),
+            Err(e) => {
+                let _ = guarded(|| harness.stop());
+                break Err(e);
+            }
         }
     };
     drop(harness);
     leave(&paths);
     result
+}
+
+/// Ends the daemon once its session directory is removed, from a thread that blocks until then: no `stop` finds it any
+/// more. No request is taken from then on, so the session ends as on `stop`, unless a request holds it for longer than
+/// `stop` would wait: then the daemon is killed as `stop` kills it.
+fn end_with_directory(
+    dir: &Path,
+    paths: &Paths,
+    listener: &UnixListener,
+    record: Record,
+) -> std::io::Result<()> {
+    let watch = inotify::init(inotify::CreateFlags::CLOEXEC)?;
+    // A directory something still works in is deleted only once that ends, so its files are watched too.
+    inotify::add_watch(
+        &watch,
+        dir,
+        inotify::WatchFlags::DELETE | inotify::WatchFlags::DELETE_SELF,
+    )?;
+    let mut watch = File::from(watch);
+    // Shutting a listening socket ends its `accept`; std shuts down only a stream.
+    let listener = UnixStream::from(OwnedFd::from(listener.try_clone()?));
+    let held = paths.socket_lock.clone();
+    std::thread::Builder::new().spawn(move || {
+        let mut events = [0u8; 4096];
+        // The lock this daemon holds is removed by nobody else while it runs.
+        while held.symlink_metadata().is_ok() {
+            match watch.read(&mut events) {
+                Err(e) if e.kind() != ErrorKind::Interrupted => {
+                    return log(format_args!("cannot watch the session directory: {e}"));
+                }
+                _ => {}
+            }
+        }
+        let _ = listener.shutdown(Shutdown::Both);
+        std::thread::sleep(Duration::from_millis(STOP_TIMEOUT_MS));
+        if let Err(why) = record.kill() {
+            log(format_args!("{why}"));
+        }
+    })?;
+    Ok(())
 }
 
 /// Answers the one request on `stream`; true when the daemon is to exit.

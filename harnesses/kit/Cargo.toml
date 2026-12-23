@@ -17,8 +17,8 @@ path = "src/bin/conformance.rs"
 
 [dependencies]
 # Process groups: setsid for the daemon, and getpgid and kill for `stop`, without unsafe or a `kill` binary whose
-# options differ between toybox, busybox and util-linux.
-rustix = { workspace = true, features = ["std", "process"] }
+# options differ between toybox, busybox and util-linux. `fs` for inotify, which tells the daemon its directory is gone.
+rustix = { workspace = true, features = ["std", "process", "fs"] }
 serde.workspace = true
 serde_json.workspace = true
 

@@ -278,11 +278,10 @@ fn a_program_gets_the_signals_its_launcher_ignored_at_their_defaults() {
     assert_eq!(ignored & 0b11, 0, "{r}");
 }
 
-#[test]
-fn stop_ends_the_whole_session_and_is_idempotent() {
-    let s = Session::new("stop");
+/// Starts a plain job, a disowned one and a nohup one, which bash passes its hangup to none of but the first: their
+/// pids.
+fn start_jobs(s: &Session) -> Vec<String> {
     s.start_bash();
-    // A plain job, a disowned one and a nohup one: bash passes its hangup to none but the first.
     let (_, r) = s.call(&[
         "run",
         "sleep 100 & a=$!; sleep 101 & disown; b=$!; nohup sleep 102 >/dev/null 2>&1 & c=$!; echo pids=$a,$b,$c",
@@ -295,16 +294,47 @@ fn stop_ends_the_whole_session_and_is_idempotent() {
         .map(str::to_owned)
         .collect();
     assert_eq!(pids.len(), 3);
-    let (code, r) = s.call(&["stop"]);
-    assert_eq!(code, 0, "{r}");
+    pids
+}
+
+fn assert_ended(pids: &[String]) {
     std::thread::sleep(std::time::Duration::from_millis(200));
-    for pid in &pids {
+    for pid in pids {
         let alive = std::fs::read_to_string(Path::new("/proc").join(pid).join("stat"))
             .is_ok_and(|stat| !stat.contains(") Z "));
         assert!(!alive, "job {pid} outlived stop");
     }
+}
+
+#[test]
+fn stop_ends_the_whole_session_and_is_idempotent() {
+    let s = Session::new("stop");
+    let pids = start_jobs(&s);
+    let (code, r) = s.call(&["stop"]);
+    assert_eq!(code, 0, "{r}");
+    assert_ended(&pids);
     let (code, r) = s.call(&["stop"]);
     assert_eq!((code, detail(&r)), (0, "no daemon is running".to_owned()));
+}
+
+#[test]
+fn stop_during_a_command_ends_the_whole_session_too() {
+    let s = Session::new("stop-busy");
+    let pids = start_jobs(&s);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            Command::new(BIN)
+                .arg("--dir")
+                .arg(s.root.join("s"))
+                .args(["run", "sleep", "100"])
+                .output()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let (code, r) = s.call(&["stop", "--timeout", "200"]);
+        assert_eq!(code, 0, "{r}");
+        assert!(detail(&r).starts_with("killed"), "{r}");
+    });
+    assert_ended(&pids);
 }
 
 #[test]

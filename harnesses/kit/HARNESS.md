@@ -100,14 +100,20 @@ code. A session directory belongs to one caller, and stopping it ends whatever d
 - **Stop.** A harness says what its `stop` ends and what it leaves, as the command's description. `stop [--timeout
   MS]`, 5000 by default, at most 600000, with any policy:
   1. Asks the daemon over the socket, and waits until no one holds `sock.lock` and the recorded process is gone.
-  2. Past the deadline, kills the daemon's process group (or the daemon alone, if it leads none) with `SIGKILL`, when
-     the record's pid still runs with the record's start time, so a reused pid is never killed; otherwise `stop` says
-     why and exits 1.
+  2. Past the deadline, kills each session a child of the daemon leads, such as a terminal's, then the daemon's process
+     group (or the daemon alone, if it leads none), with `SIGKILL`. It does so only when the record's pid still runs
+     with the record's start time, so a reused pid is never killed; otherwise `stop` says why and exits 1.
   3. Under `lock`, removes `sock`, `sock.lock` and `daemon.json` once no daemon holds the lock. `lock` and `log`
      stay: removing a lock file others may be waiting on would let two clients start two daemons.
 
   The reply is the daemon's own `stop` reply, `killed: …` or `no daemon is running`, all exit 0; exit 1 carries the
   reason in `detail`. A client waiting on the killed daemon gets an error (1).
+
+  The daemon serves one request at a time, so a `stop` during an action waits for it, and past the deadline kills: the
+  harness then does not end its environment itself, and what it started in a session or a group of its own must end
+  with the daemon.
+- **Directory removed.** A daemon whose session directory is removed ends itself, since no `stop` can find it: it takes
+  no more requests and ends the session as on `stop`, and is killed the same way when an action holds it for 5 s more.
 - **Signals without `unsafe`.** `setsid`, `getpgid` and `kill` come from `rustix` (see Engineering), not from a `kill`
   binary, whose options differ between toybox, busybox and util-linux.
 
@@ -173,7 +179,7 @@ The client exits 6 when it cannot print a reply, and 1 when it cannot reach a da
 - Rust 2024, the toolchain pinned in `rust-toolchain.toml`, and the workspace's lints, pedantic clippy included.
   `#![forbid(unsafe_code)]`, but for tty-harness's one reviewed exception. No `unwrap` or `expect`
   outside tests.
-- Dependencies: std, serde and serde_json, and in the kit `rustix` (`process` only), for `setsid`, `getpgid` and
+- Dependencies: std, serde and serde_json, and in the kit `rustix`: `process`, for `setsid`, `getpgid` and
   `kill` without `unsafe`. A harness that needs another crate lists it in its README with the reason
   (`tty-harness`: `rustix`, for the pseudo-terminal, and `libc`, for its one `unsafe`: resetting the signals a
   program inherits).

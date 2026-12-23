@@ -4,8 +4,9 @@
 //! time in clock ticks since boot (`/proc/<pid>/stat` field 22) and a random nonce it keeps in memory, so it removes
 //! only its own record when it exits.
 //!
-//! `stop` asks the daemon to end and waits for it to go. Past its deadline it kills the daemon's process group, when
-//! the record's pid still runs with the record's start time, so a reused pid is never killed.
+//! `stop` asks the daemon to end and waits for it to go. Past its deadline it kills the daemon's process group, and
+//! each session a child of the daemon leads, when the record's pid still runs with the record's start time, so a reused
+//! pid is never killed. A daemon whose session directory is removed ends itself the same way, since no `stop` finds it.
 
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Write};
@@ -96,18 +97,67 @@ impl Record {
         }
     }
 
-    /// Kills the daemon's process group, or the daemon alone when it leads none. Only after `verify`.
-    fn kill(&self) -> Result<(), String> {
+    /// Kills each session a child of the daemon leads, then the daemon's process group, or the daemon alone when it
+    /// leads none. Only after `verify`.
+    pub(crate) fn kill(&self) -> Result<(), String> {
         let pid = i32::try_from(self.pid)
             .ok()
             .and_then(Pid::from_raw)
             .ok_or("the record's pid is not a process id")?;
+        // A child that leads a session of its own, such as a terminal's shell, is outside the daemon's group. It is
+        // killed first, while the daemon has not reaped it, so its id is still its own.
+        let daemon = pid.as_raw_nonzero().get();
+        for child in processes().filter(|p| p.parent == daemon && p.session == p.pid) {
+            if let Some(session) = Pid::from_raw(child.pid) {
+                kill_session(session);
+            }
+        }
         let killed = if getpgid(Some(pid)).is_ok_and(|group| group == pid) {
             kill_process_group(pid, Signal::KILL)
         } else {
             kill_process(pid, Signal::KILL)
         };
         killed.map_err(|e| format!("cannot kill process {}: {e}", self.pid))
+    }
+}
+
+/// A process, from fields 1 and 4 to 6 of its `/proc/<pid>/stat`.
+struct Process {
+    pid: i32,
+    parent: i32,
+    group: i32,
+    session: i32,
+}
+
+/// Every process there is.
+fn processes() -> impl Iterator<Item = Process> {
+    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    all.filter_map(|entry| {
+        let pid = entry.file_name().to_str()?.parse().ok()?;
+        let text = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+        // Past its name, which may hold anything, and its state.
+        let mut fields = text[text.rfind(')')? + 1..].split_whitespace().skip(1);
+        let mut next = || fields.next()?.parse().ok();
+        Some(Process {
+            pid,
+            parent: next()?,
+            group: next()?,
+            session: next()?,
+        })
+    })
+}
+
+/// Kills every process group in `session`, a shell's background jobs in groups of their own included. Only while its
+/// leader is unreaped, so its id cannot name another.
+pub fn kill_session(session: Pid) {
+    let id = session.as_raw_nonzero().get();
+    let mut groups: Vec<i32> = (processes().filter(|p| p.session == id))
+        .map(|p| p.group)
+        .collect();
+    groups.sort_unstable();
+    groups.dedup();
+    for group in groups.into_iter().filter_map(Pid::from_raw) {
+        let _ = kill_process_group(group, Signal::KILL);
     }
 }
 

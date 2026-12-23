@@ -243,6 +243,20 @@ fn stop_never_kills_a_reused_pid() {
 }
 
 #[test]
+fn a_daemon_ends_with_its_directory_even_while_a_request_holds_it() {
+    let wedged = Wedged::start("removed");
+    std::fs::remove_dir_all(&wedged.dir).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while alive(wedged.pid()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "it outlived its directory"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[test]
 fn stop_with_no_daemon_exits_0() {
     let dir = std::path::Path::new("/tmp").join(format!("harness-kit-none-{}", std::process::id()));
     let out = Command::new(echo())
