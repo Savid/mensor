@@ -4,9 +4,7 @@ use std::sync::Arc;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, FromRequest, FromRequestParts, Path, Query, Request, State};
-use axum::http::header::{
-    AUTHORIZATION, CONTENT_TYPE, ETAG, HOST, HeaderName, IF_NONE_MATCH, ORIGIN,
-};
+use axum::http::header::{CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -18,10 +16,10 @@ use futures_util::stream::{self, Stream};
 use futures_util::{SinkExt, StreamExt};
 use mensor_api::{
     Access, History, Listed, MEDIA_HEADERS, MakeBody, MindStatus, PAGE, Problem, PromptBody,
-    PromptReply, ReleaseBody, SwitchBody, Token, TrimBody, Writing, cross_site, local, media_place,
+    PromptReply, ReleaseBody, SwitchBody, TrimBody, Writing, media_place,
 };
 use mensor_mind::{Item, MindSettings, StoreError};
-use mensor_protocol::{FromHand, Hello, MAX_FRAME_BYTES, NOT_LOCAL, Name, Refusal};
+use mensor_protocol::{FromHand, Hello, MAX_FRAME_BYTES, Name, Refusal};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::broadcast::error::RecvError;
@@ -50,9 +48,6 @@ impl Host {
             .with_state(self.clone())
     }
 }
-
-/// The relationship between the requesting site and this host.
-const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 
 fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
     let body = Problem::new(status.as_u16(), detail);
@@ -86,33 +81,15 @@ impl IntoResponse for HostError {
 /// With a token, a request carries it, or one made from it for one mind
 /// ([`mensor_api::mind_token`]), as a bearer token. A host with no token trusts
 /// whoever reaches it, so it serves only requests from its own machine
-/// ([`mensor_api::local`]).
+/// ([`Access::of_request`]).
 async fn guard(State(host): State<Host>, mut request: Request, next: Next) -> Response {
-    match access(host.config().token.as_ref(), request.headers()) {
+    let header = |name: &str| request.headers().get(name)?.to_str().ok();
+    match Access::of_request(host.config().token.as_ref(), header) {
         Ok(access) => {
             request.extensions_mut().insert(access);
             next.run(request).await
         }
-        Err((status, detail)) => problem(status, detail),
-    }
-}
-
-/// What a request with these headers reaches on a host whose token is
-/// `token`, or the status and the reason it is turned away with.
-fn access(
-    token: Option<&Token>,
-    headers: &HeaderMap,
-) -> Result<Access, (StatusCode, &'static str)> {
-    let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
-    match token {
-        Some(token) => Access::of(token, header(AUTHORIZATION)).ok_or((
-            StatusCode::UNAUTHORIZED,
-            "this host requires its bearer token",
-        )),
-        None if local(header(HOST), header(ORIGIN)) && !cross_site(header(SEC_FETCH_SITE)) => {
-            Ok(Access::Host)
-        }
-        None => Err((StatusCode::FORBIDDEN, NOT_LOCAL)),
+        Err(refused) => refused_with(&refused),
     }
 }
 

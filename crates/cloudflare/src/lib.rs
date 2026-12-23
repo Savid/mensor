@@ -29,7 +29,7 @@ mod web;
 use serde::Serialize;
 use worker::{Context, Env, Request, Response, Result, event};
 
-use mensor_api::{Problem, Token};
+use mensor_api::{Access, Problem, Token};
 
 /// The binding of the mind objects, as `wrangler.toml` names it.
 const MINDS: &str = "MINDS";
@@ -42,19 +42,17 @@ async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response
         .var("MENSOR_TOKEN")
         .ok()
         .and_then(|token| Token::new(token.to_string()));
-    let authorization = request.headers().get("authorization")?;
-    let origin = request.headers().get("origin")?;
-    let fetch_site = request.headers().get("sec-fetch-site")?;
-    let host = url.host_str().unwrap_or_default();
-    let permitted = api::permitted(
-        token.as_ref(),
-        authorization.as_deref(),
-        host,
-        origin.as_deref(),
-        fetch_site.as_deref(),
-    );
-    if let Err(refused) = permitted {
-        return problem(&refused);
+    let mut given = std::collections::BTreeMap::new();
+    for name in ["authorization", "origin", "sec-fetch-site"] {
+        given.insert(name, request.headers().get(name)?);
+    }
+    given.insert("host", url.host_str().map(str::to_owned));
+    match Access::of_request(token.as_ref(), |name| given.get(name)?.as_deref()) {
+        Ok(Access::Host) => {}
+        Ok(Access::Root(_)) => {
+            return problem(&Problem::new(401, "this host takes no token for one mind"));
+        }
+        Err(refused) => return problem(&refused),
     }
     match api::route(request.method().as_ref(), url.path()) {
         Ok(route) => {

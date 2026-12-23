@@ -2,9 +2,9 @@
 //! what, and who may ask. The bodies of its requests and answers are
 //! [`mensor_api`]'s, the ones `mensor serve` uses.
 
-use mensor_api::{Listed, Problem, Token, Writing, authorized, cross_site, local};
+use mensor_api::{Listed, Problem, Writing};
 use mensor_mind::Item;
-use mensor_protocol::{NOT_LOCAL, Name};
+use mensor_protocol::Name;
 
 /// What a request asks of one mind.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,27 +60,6 @@ pub(crate) fn route(method: &str, path: &str) -> Result<Route, Problem> {
         Ok(route)
     } else {
         Err(Problem::new(405, format!("{path} takes {allowed}")))
-    }
-}
-
-/// Whether a request may be served, or the problem it is refused with.
-///
-/// With a token, the request must carry it as a bearer token. Without one,
-/// only a request from this machine is served ([`local`]), and none a page
-/// of another site makes ([`cross_site`]), which is how a worker runs under
-/// local development and never how it is reached once deployed.
-pub(crate) fn permitted(
-    token: Option<&Token>,
-    authorization: Option<&str>,
-    host: &str,
-    origin: Option<&str>,
-    fetch_site: Option<&str>,
-) -> Result<(), Problem> {
-    match token {
-        Some(token) if authorized(token, authorization) => Ok(()),
-        Some(_) => Err(Problem::new(401, "this host requires its bearer token")),
-        None if local(Some(host), origin) && !cross_site(fetch_site) => Ok(()),
-        None => Err(Problem::new(403, NOT_LOCAL)),
     }
 }
 
@@ -150,60 +129,6 @@ mod tests {
         assert_eq!(status("GET", "/v1/minds/not a name"), 404);
         assert_eq!(status("GET", "/v1/minds/a1/prompt"), 405);
         assert_eq!(status("POST", "/v1/minds/a1"), 405);
-    }
-
-    /// The status a request is refused with, or 200.
-    fn answer(
-        token: Option<&str>,
-        authorization: Option<&str>,
-        host: &str,
-        origin: Option<&str>,
-    ) -> u16 {
-        let token = token.and_then(Token::new);
-        permitted(token.as_ref(), authorization, host, origin, None)
-            .map_or_else(|problem| problem.status, |()| 200)
-    }
-
-    #[test]
-    fn without_a_token_no_page_of_another_site_is_served() {
-        let asked = |site| permitted(None, None, "localhost", None, site).map_err(|p| p.status);
-        assert_eq!(asked(Some("cross-site")), Err(403));
-        assert_eq!(asked(Some("same-origin")), Ok(()));
-        let token = Token::new("s3cret");
-        let with = permitted(
-            token.as_ref(),
-            Some("Bearer s3cret"),
-            "a",
-            None,
-            Some("cross-site"),
-        );
-        assert_eq!(with, Ok(()), "a token says who asks, whatever the page");
-    }
-
-    #[test]
-    fn a_token_is_required_wherever_one_is_set() {
-        let token = Some("s3cret");
-        assert_eq!(
-            answer(token, Some("Bearer s3cret"), "example.com", None),
-            200
-        );
-        assert_eq!(answer(token, Some("Bearer s3cres"), "localhost", None), 401);
-        assert_eq!(answer(token, Some("s3cret"), "localhost", None), 401);
-        assert_eq!(answer(token, None, "localhost", None), 401);
-    }
-
-    #[test]
-    fn without_a_token_only_this_machine_is_served() {
-        for host in ["localhost", "127.0.0.1", "[::1]"] {
-            assert_eq!(answer(None, None, host, None), 200, "{host}");
-        }
-        assert_eq!(answer(None, None, "mensor.example.workers.dev", None), 403);
-        assert_eq!(
-            answer(None, Some("Bearer anything"), "example.com", None),
-            403
-        );
-        let from_elsewhere = Some("https://evil.example");
-        assert_eq!(answer(None, None, "localhost", from_elsewhere), 403);
     }
 
     #[test]
