@@ -1334,9 +1334,8 @@ impl Mind {
     /// more without them, even when a trim since has left them out
     /// already. That request shows no image, so if it fails too, the mind
     /// stops. Any other failure keeps its images, and the mind
-    /// stops. The error is kept as [`tidy_error`](crate::tidy_error) leaves
-    /// it, told the images the mind holds, which include those the request
-    /// showed; the host logs it either way.
+    /// stops. The error is kept as it is: whoever asked the model leaves
+    /// image data out of it ([`tidy_error`](crate::tidy_error)).
     ///
     /// A failure that may pass ([`ModelError::transient`]) does not stop
     /// the mind while [`Settings::max_retries`] allows another retry: it
@@ -1364,9 +1363,8 @@ impl Mind {
             let asked = error.retry_after.unwrap_or_default().min(LONGEST_ASKED);
             u64::try_from(asked.max(backoff).as_millis()).unwrap_or(u64::MAX)
         });
-        let error = self.tidy_error(&error.message);
         let item = Item::Failed {
-            error,
+            error: error.message.clone(),
             seen,
             retry_ms,
         };
@@ -1425,29 +1423,6 @@ impl Mind {
             retries: self.retries(),
             wait_ms: u64::try_from(after.as_millis()).unwrap_or(u64::MAX),
         })
-    }
-
-    /// `error` as [`tidy_error`](crate::tidy_error) leaves it, told the
-    /// images the mind holds: as a host may log a model's error.
-    pub fn tidy_error(&self, error: &str) -> String {
-        crate::tidy_error(error, &self.held_images())
-    }
-
-    /// The base64 data of every image the mind holds.
-    fn held_images(&self) -> Vec<&str> {
-        self.items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Outcome {
-                    outcome: Outcome::Shown { media, .. },
-                    ..
-                } => Some(media),
-                _ => None,
-            })
-            .flatten()
-            .map(|image| image.media.data.as_str())
-            .filter(|data| !data.is_empty())
-            .collect()
     }
 
     /// Leaves out of every request from now on each image the window shows,

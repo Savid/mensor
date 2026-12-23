@@ -512,7 +512,7 @@ impl Parts {
             }
         };
         if let Some(error) = chunk.error {
-            self.error = Some(crate::said(&json!({"error": error}).to_string(), &[]));
+            self.error = Some(crate::said(&json!({"error": error}).to_string()));
             return;
         }
         if chunk.usage.is_some() {

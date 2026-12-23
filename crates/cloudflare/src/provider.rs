@@ -124,14 +124,9 @@ async fn send(
                     }
                 }
             }
-            // Once the model began to answer, the request may be billed.
-            let began = reading.began();
-            match (broke, reading.finish()) {
-                (None, Ok(body)) => body,
-                (Some(lost), _) | (None, Err(lost)) if began => {
-                    return Ok(Answer::BrokeOff(lost));
-                }
-                (Some(lost), _) | (None, Err(lost)) => return Ok(Answer::Unreachable(lost)),
+            match reading.finish(broke) {
+                Ok(body) => body,
+                Err(lost) => return Ok(lost),
             }
         } else {
             response.text().await?

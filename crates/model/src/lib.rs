@@ -462,16 +462,11 @@ impl<'a> Exchange<'a> {
                     Some("false") => Some(false),
                     _ => None,
                 },
-                detail: said(&body, &self.request.image_data()),
+                detail: said(&body),
                 request_id,
                 spent: false,
             },
-            Answer::Unreachable(detail) => Failure {
-                // An event the API wrote that cannot be read is the
-                // model's own, and the same reply would be written again.
-                spent: detail.starts_with(UNREADABLE),
-                ..Failure::lost(detail)
-            },
+            Answer::Unreachable(detail) => Failure::lost(detail),
             Answer::BrokeOff(detail) => Failure {
                 spent: true,
                 ..Failure::lost(detail)
@@ -578,14 +573,24 @@ impl Reading {
     }
 
     /// The body the stream amounts to, as an API that does not stream
-    /// would have sent it, for [`Answer::Response`]. An error is a reply
-    /// that never ended, which is told as [`Answer::Unreachable`].
-    pub fn finish(self) -> Result<String, String> {
-        match self.parts {
-            Parts::Messages(parts) => parts.finish(),
-            Parts::Chat(parts) => parts.finish(),
-            Parts::Responses(parts) => parts.finish(),
-        }
+    /// would have sent it, for [`Answer::Response`], or the answer that
+    /// says none came: `lost` is why the connection broke, if it did.
+    pub fn finish(self, lost: Option<String>) -> Result<String, Answer> {
+        let began = self.began();
+        let whole = match (lost, self.parts) {
+            (Some(lost), _) => Err(lost),
+            (None, Parts::Messages(parts)) => parts.finish(),
+            (None, Parts::Chat(parts)) => parts.finish(),
+            (None, Parts::Responses(parts)) => parts.finish(),
+        };
+        // An event the API wrote that cannot be read is the model's own.
+        whole.map_err(|lost| {
+            if began || lost.starts_with(UNREADABLE) {
+                Answer::BrokeOff(lost)
+            } else {
+                Answer::Unreachable(lost)
+            }
+        })
     }
 }
 
@@ -692,13 +697,12 @@ fn backoff(attempt: u32) -> Duration {
     Duration::from_secs(1 << attempt.min(5)).min(Duration::from_secs(30))
 }
 
-/// The message of an API error body, or the body itself when it is not one,
-/// as [`tidy_error`] leaves it: a server may echo the request it refused,
-/// `images` and all, and this goes in logs and the history. Both APIs write
+/// The message of an API error body, or the body itself when it is not one.
+/// Both APIs write
 /// `{"error": {"type", "message"}}`, the type sometimes left out. Claude
 /// tells one cause of a type from another in `details.error_code`, as its
 /// spend cap from a rate limit: the code follows the type.
-fn said(body: &str, images: &[&str]) -> String {
+fn said(body: &str) -> String {
     #[derive(Deserialize)]
     struct Body {
         error: Error,
@@ -727,11 +731,11 @@ fn said(body: &str, images: &[&str]) -> String {
                 Some(code) => format!("{kind} ({code})"),
                 None => kind,
             };
-            tidy_error(&format!("{kind}: {message}"), images)
+            format!("{kind}: {message}")
         }
-        Ok(Body { error }) => tidy_error(&error.message, images),
+        Ok(Body { error }) => error.message,
         // A body that is no error of the API's, such as a proxy's page.
-        Err(_) => tidy_error(body, images).chars().take(500).collect(),
+        Err(_) => body.chars().take(500).collect(),
     }
 }
 
@@ -1019,8 +1023,9 @@ mod tests {
         // What may have been billed: the model began, the host stopped
         // waiting, or it wrote what no retry reads differently.
         assert!(!transient(Answer::BrokeOff(CUT_OFF.into())));
-        let unreadable = format!("{UNREADABLE}: expected value at line 1");
-        assert!(!transient(Answer::Unreachable(unreadable)));
+        let mut reading = Exchange::new(&config, &request).reading();
+        reading.read(b"data: {oops\n\n", &mut |_, _| {});
+        assert!(!transient(reading.finish(None).unwrap_err()));
     }
 
     #[test]
@@ -1350,7 +1355,11 @@ mod tests {
         for bytes in stream.as_bytes().chunks(size) {
             reading.read(bytes, &mut |at, text| written.push((at, text.to_owned())));
         }
-        (written, reading.finish())
+        let whole = reading.finish(None).map_err(|lost| match lost {
+            Answer::BrokeOff(lost) | Answer::Unreachable(lost) => lost,
+            Answer::Response { .. } => unreachable!(),
+        });
+        (written, whole)
     }
 
     /// The Responses API's event for an output item that has ended.

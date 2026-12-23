@@ -85,20 +85,17 @@ impl Provider {
         // in part, and billed: one that never connected was not.
         let lost = |error: reqwest::Error| {
             let billed = error.is_timeout() && !error.is_connect();
-            (error.without_url().to_string(), billed)
+            let detail = error.without_url().to_string();
+            if billed {
+                Answer::BrokeOff(detail)
+            } else {
+                Answer::Unreachable(detail)
+            }
         };
         let sent = Instant::now();
         let mut response = match sending.send().await {
             Ok(response) => response,
-            Err(error) => {
-                let (detail, billed) = lost(error);
-                let answer = if billed {
-                    Answer::BrokeOff(detail)
-                } else {
-                    Answer::Unreachable(detail)
-                };
-                return Ok((answer, (None, sent.elapsed())));
-            }
+            Err(error) => return Ok((lost(error), (None, sent.elapsed()))),
         };
         let status = response.status();
         let header = |name: &str| {
@@ -119,8 +116,10 @@ impl Provider {
                             first.get_or_insert_with(|| sent.elapsed());
                         }
                     }
-                    Ok(None) => break reading.finish().map_err(|lost| (lost, false)),
-                    Err(error) => break Err(lost(error)),
+                    Ok(None) => break reading.finish(None),
+                    // One given up on in time may have been billed.
+                    Err(error) if error.is_timeout() => break Err(lost(error)),
+                    Err(error) => break reading.finish(Some(error.without_url().to_string())),
                 }
             }
         } else {
@@ -134,9 +133,7 @@ impl Provider {
                 request_id,
                 body,
             },
-            // The model began to answer: the reply's first token came.
-            Err((lost, billed)) if billed || first.is_some() => Answer::BrokeOff(lost),
-            Err((lost, _)) => Answer::Unreachable(lost),
+            Err(lost) => lost,
         };
         Ok((answer, (first, sent.elapsed())))
     }

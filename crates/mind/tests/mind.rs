@@ -2168,10 +2168,10 @@ fn a_request_with_images_that_is_refused_is_asked_again_once_without_them() {
     assert_eq!(shown_images(&host), vec![vec![30]]);
     let asked = host.asked.len();
 
-    // The model refuses the image, and says so with all of it.
+    // The model refuses the image.
     let seen = host.asked.last().unwrap().seen;
-    let echoed = format!("400: could not read {}", "QUJD".repeat(100));
-    let outputs = host.mind.failed(seen, &ModelError::refused(echoed.clone()));
+    let refused = ModelError::refused("400: could not read the image");
+    let outputs = host.mind.failed(seen, &refused);
     host.perform(outputs);
     assert!(matches!(
         host.stored.last(),
@@ -2198,12 +2198,12 @@ fn a_request_with_images_that_is_refused_is_asked_again_once_without_them() {
 
     // Refused again, with no image to blame, the mind stops.
     let seen = host.asked.last().unwrap().seen;
-    let outputs = host.mind.failed(seen, &ModelError::refused(echoed));
+    let outputs = host.mind.failed(seen, &refused);
     host.perform(outputs);
     assert_eq!(
         host.stored.last(),
         Some(&Item::Failed {
-            error: "400: could not read [base64 elided]".into(),
+            error: refused.message,
             seen,
             retry_ms: None,
         })

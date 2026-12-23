@@ -22,7 +22,8 @@ fn local() -> Name {
 ///
 /// A model retries what is worth retrying itself, for a while. An error
 /// that may pass has the mind [wait](Object::retrying) and ask again; any
-/// other ends its turn until the next prompt.
+/// other ends its turn until the next prompt. An error is kept as it is, so
+/// it holds no image the request did ([`mensor_mind::tidy_error`]).
 pub trait Model {
     /// Asks the model once.
     fn ask(&self, request: &ModelRequest) -> impl Future<Output = Result<ModelReply, ModelError>>;
