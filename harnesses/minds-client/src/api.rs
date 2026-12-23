@@ -39,6 +39,8 @@ pub enum Failure {
     Status(u16, String),
     /// The answer ran past `ANSWER_MAX` bytes, or was not what the API answers.
     Garbled(String),
+    /// The host is known to have exited: nothing was sent.
+    Exited,
 }
 
 impl Failure {
@@ -47,7 +49,7 @@ impl Failure {
         match self {
             Failure::Unreached(_) => true,
             Failure::Status(code, _) => curl::retriable(*code),
-            Failure::Late | Failure::NoToken | Failure::Garbled(_) => false,
+            Failure::Late | Failure::NoToken | Failure::Garbled(_) | Failure::Exited => false,
         }
     }
 
@@ -56,6 +58,7 @@ impl Failure {
         match self {
             Failure::Late => "the host did not answer in the time given".to_owned(),
             Failure::NoToken => NO_TOKEN.to_owned(),
+            Failure::Exited => "the host has exited".to_owned(),
             Failure::Unreached(why) => format!("the host was not reached: {why}"),
             Failure::Garbled(why) => format!("the host's answer was {why}"),
             Failure::Status(401, _) => "the token is wrong: the host refused it (401)".to_owned(),
@@ -120,6 +123,13 @@ impl Api {
             curl: Curl::new(base, token)
                 .ok_or("the token holds a character a header cannot carry")?,
         })
+    }
+
+    /// The same API, asked only while `up` says its host runs.
+    #[must_use]
+    pub fn only_while(mut self, up: impl Fn() -> bool + Send + 'static) -> Api {
+        self.curl.only_while(up);
+        self
     }
 
     /// The same API through another `curl`, for tests that look at how it is run.
@@ -216,6 +226,7 @@ impl From<curl::Failure> for Failure {
     fn from(failure: curl::Failure) -> Failure {
         match failure {
             curl::Failure::Late => Failure::Late,
+            curl::Failure::Down => Failure::Exited,
             curl::Failure::Unreached(why) => Failure::Unreached(crate::history::line_of(&why, 300)),
             curl::Failure::TooLong => Failure::Garbled(format!("more than {ANSWER_MAX} bytes")),
         }

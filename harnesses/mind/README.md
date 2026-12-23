@@ -38,7 +38,7 @@ session serves one call at a time: a wait holds its session until it ends, even 
 |---|---|---|
 | `minds` | | done: each mind the token reaches |
 | `mind_ask` | `text` (operand), `mind`, `timeout_ms` (90000, at least 1000 and at most 600000; 0 gives the prompt and does not wait), `chars` (4000) | as `mind_wait`, for the turn the prompt starts; done at once with `timeout_ms` 0; ended, with no prompt given, when the mind has |
-| `mind_wait` | `mind`, `timeout_ms` (90000, at least 1000), `chars` | done when the turn rests; changed when it paused, could not ask its model, rested with another caller's prompt in it, or the mind came to wait for a hand; ended when the mind has; bound at `timeout_ms`, with how far it got |
+| `mind_wait` | `mind`, `timeout_ms` (90000, at least 1000), `chars` | done when the turn rests; changed when it paused, could not ask its model, rested with another caller's prompt in it, or the mind came to wait for a hand; ended when the mind has; bound at `timeout_ms`, with how far it got; the first look at the mind may take 30 s of a host that does not answer, whatever the time given |
 | `mind_read` | `mind`, `from`, `limit` (20, at most 512), `chars` | done: its items from `from`, or its newest, as many whole as `chars` holds, or the first cut, and `next` |
 | `mind_interrupt` | `mind` | done: its state after |
 | `stop` | | done: the daemon ends; the minds carry on |

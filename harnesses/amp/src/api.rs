@@ -264,6 +264,7 @@ impl From<curl::Failure> for Failure {
                 Failure::Unreached(harness_kit::reply::clip(&why, 300).to_owned())
             }
             curl::Failure::TooLong => Failure::TooLong,
+            curl::Failure::Down => Failure::Unreached("it has ended".to_owned()),
         }
     }
 }

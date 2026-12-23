@@ -20,8 +20,8 @@ harness-kit.workspace = true
 minds-client.workspace = true
 # SIGTERM for the processes it started, and prctl to keep its memory, which holds the host's token, from its user's
 # other processes: both in rustix's `process`, as the kit's process groups are. `fs` for the umask that makes the watch
-# socket 0600 from the start.
-rustix = { workspace = true, features = ["std", "process", "fs"] }
+# socket 0600 from the start, and `event` to wait on a watcher and the host at once.
+rustix = { workspace = true, features = ["std", "event", "process", "fs"] }
 serde_json.workspace = true
 
 [dev-dependencies]

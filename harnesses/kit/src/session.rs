@@ -13,7 +13,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::{Duration, Instant};
 
-use rustix::process::{Pid, Signal, getpgid, kill_process, kill_process_group};
+use rustix::process::{Pid, Signal, getpgid, getpid, getsid, kill_process, kill_process_group};
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::{Paths, serving};
@@ -158,6 +158,24 @@ fn processes() -> impl Iterator<Item = Process> {
 pub fn kill_session(session: Pid) {
     let id = session.as_raw_nonzero().get();
     let mut groups: Vec<i32> = (processes().filter(|p| p.session == id))
+        .map(|p| p.group)
+        .collect();
+    groups.sort_unstable();
+    groups.dedup();
+    for group in groups.into_iter().filter_map(Pid::from_raw) {
+        let _ = kill_process_group(group, Signal::KILL);
+    }
+}
+
+/// Kills what is left in this daemon's session outside its own process group, as a process it started leaves when it
+/// dies without ending what it ran itself. Nothing, for a daemon that leads no session: the rest of it is another's.
+pub fn kill_strays() {
+    let me = getpid();
+    if getsid(None) != Ok(me) {
+        return;
+    }
+    let id = me.as_raw_nonzero().get();
+    let mut groups: Vec<i32> = (processes().filter(|p| p.session == id && p.group != id))
         .map(|p| p.group)
         .collect();
     groups.sort_unstable();

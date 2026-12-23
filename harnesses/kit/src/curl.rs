@@ -14,6 +14,25 @@ const REQUEST: Duration = Duration::from_secs(30);
 const LEAST: Duration = Duration::from_millis(100);
 /// The most bytes of one answer read.
 pub const ANSWER_MAX: u64 = 8 * 1024 * 1024;
+/// The variables `curl` is given: what it finds itself, a proxy and certificates by. No credential in this process's
+/// environment is among them, as another process of its user could read it there.
+const PASSED: [&str; 15] = [
+    "PATH",
+    "LD_LIBRARY_PATH",
+    "HOME",
+    "TMPDIR",
+    "CURL_CA_BUNDLE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "http_proxy",
+    "https_proxy",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+    "ANDROID_ROOT",
+];
 /// What follows an answer's body on `curl`'s output: the HTTP status.
 const STATUS_MARK: &str = "\n@@harness-status ";
 
@@ -26,6 +45,8 @@ pub enum Failure {
     Unreached(String),
     /// The answer ran past `ANSWER_MAX`.
     TooLong,
+    /// What was asked is known to have ended, so nothing was sent.
+    Down,
 }
 
 /// Whether a request answered `code` may be sent again.
@@ -38,6 +59,7 @@ pub struct Curl {
     base: String,
     token: Option<String>,
     program: String,
+    up: Option<Box<dyn Fn() -> bool + Send>>,
 }
 
 impl Curl {
@@ -54,6 +76,7 @@ impl Curl {
             base: base.trim_end_matches('/').to_owned(),
             token,
             program: "curl".to_owned(),
+            up: None,
         })
     }
 
@@ -61,6 +84,19 @@ impl Curl {
     #[doc(hidden)]
     pub fn program(&mut self, program: &str) {
         program.clone_into(&mut self.program);
+    }
+
+    /// Asks from now on only while `up` says what is asked still runs: past its end its port may be anyone's, who would
+    /// be sent the token.
+    pub fn only_while(&mut self, up: impl Fn() -> bool + Send + 'static) {
+        self.up = Some(Box::new(up));
+    }
+
+    /// Whether the API is on this machine, where no proxy reaches it.
+    fn local(&self) -> bool {
+        ["http://127.", "http://localhost", "http://[::1]"]
+            .iter()
+            .any(|local| self.base.starts_with(local))
     }
 
     /// `curl` asking, its output piped, until `until`.
@@ -76,6 +112,9 @@ impl Curl {
         if left < LEAST {
             return Err(Failure::Late);
         }
+        if self.up.as_ref().is_some_and(|up| !up()) {
+            return Err(Failure::Down);
+        }
         let mut config = String::new();
         if let Some(token) = &self.token {
             let _ = writeln!(config, "header = \"Authorization: Bearer {token}\"");
@@ -84,8 +123,14 @@ impl Curl {
             config.push_str("header = \"Content-Type: application/json\"\n");
             let _ = writeln!(config, "data-binary = \"{}\"", quoted(&body.to_string()));
         }
+        let mut command = Command::new(&self.program);
+        command.env_clear().envs(
+            PASSED
+                .iter()
+                .filter_map(|name| Some((name, std::env::var_os(name)?))),
+        );
         // `-q` only works first: it keeps `curl` from reading a `.curlrc`, which could change what it prints.
-        let mut child = Command::new(&self.program)
+        command
             .args([
                 "-q",
                 "--globoff",
@@ -100,7 +145,11 @@ impl Curl {
             .arg(format!("{}{path}", self.base))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        if self.local() {
+            command.args(["--noproxy", "*"]);
+        }
+        let mut child = command
             .spawn()
             .map_err(|e| Failure::Unreached(format!("curl could not start: {e}")))?;
         if let Some(mut stdin) = child.stdin.take() {

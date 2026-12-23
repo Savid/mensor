@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::Mode;
+use rustix::io::Errno;
 use rustix::process::umask;
 
 /// The longest path a Unix socket takes, as the hands' sockets are held to.
@@ -32,8 +34,19 @@ const REFUSING: Duration = Duration::from_millis(200);
 /// How long the host has to answer each read: its event streams say something every 15 s.
 const HOST: Duration = Duration::from_mins(1);
 
-/// Where the host is, its process, and the token it takes, while it runs.
-type Upstream = Arc<Mutex<Option<(u16, u32, String)>>>;
+/// The host requests are forwarded to.
+#[derive(Clone, Default)]
+pub(crate) enum Host {
+    /// Not started yet.
+    #[default]
+    None,
+    /// Its port, its process and the token it takes.
+    Up(u16, u32, String),
+    /// Gone.
+    Exited,
+}
+
+type Upstream = Arc<Mutex<Host>>;
 
 /// A watch socket being served.
 pub(crate) struct Watch {
@@ -75,8 +88,8 @@ impl Watch {
         &self.path
     }
 
-    /// Forwards from now on to the host on `port`, process `pid`, with its `token`; or to none.
-    pub(crate) fn host(&self, host: Option<(u16, u32, String)>) {
+    /// Forwards from now on to `host`.
+    pub(crate) fn host(&self, host: Host) {
         *self.upstream.lock().unwrap_or_else(PoisonError::into_inner) = host;
     }
 }
@@ -84,7 +97,7 @@ impl Watch {
 /// Stops serving: nothing is forwarded, and the socket is removed, so no watcher reaches it again.
 impl Drop for Watch {
     fn drop(&mut self) {
-        self.host(None);
+        self.host(Host::Exited);
         let _ = std::fs::remove_file(&self.path);
     }
 }
@@ -144,18 +157,17 @@ fn watcher(mut stream: UnixStream, upstream: &Upstream) {
         Ok(target) => target,
         Err((code, why)) => return answer(&mut stream, code, why),
     };
-    let Some((port, pid, token)) = upstream
+    let upstream = upstream
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-    else {
-        return answer(&mut stream, 503, "no host runs: mind_make starts one");
+        .clone();
+    let (port, token) = match upstream {
+        Host::None => return answer(&mut stream, 503, "no host runs: mind_make starts one"),
+        // The host is the daemon's child, not reaped while it is upstream, so its pid is its own until then; once it
+        // has exited, its port may be anyone's.
+        Host::Up(port, pid, token) if alive(pid) => (port, token),
+        Host::Up(..) | Host::Exited => return answer(&mut stream, 502, "the host has exited"),
     };
-    // The host is the daemon's child, not reaped while it is upstream, so its pid is its own until then; once it has
-    // exited, its port may be anyone's.
-    if !alive(pid) {
-        return answer(&mut stream, 502, "the host has exited");
-    }
     let host = SocketAddr::from(([127, 0, 0, 1], port));
     let mut host = match TcpStream::connect_timeout(&host, ASKING) {
         Ok(host)
@@ -173,6 +185,9 @@ fn watcher(mut stream: UnixStream, upstream: &Upstream) {
         return answer(&mut stream, 502, "the host was not reached");
     }
     loop {
+        if !waits(&host, &stream) {
+            return;
+        }
         match host.read(&mut buffer) {
             Ok(0) | Err(_) => return,
             Ok(read) => {
@@ -182,6 +197,26 @@ fn watcher(mut stream: UnixStream, upstream: &Upstream) {
             }
         }
     }
+}
+
+/// Waits until the host says something: false when the watcher, who has nothing more to say, goes first, so it holds no
+/// place until then, or when the host is silent past `HOST`.
+fn waits(host: &TcpStream, watcher: &UnixStream) -> bool {
+    let mut fds = [
+        PollFd::new(host, PollFlags::IN),
+        // A hang-up is always told; a watcher that only writes no more still reads.
+        PollFd::new(watcher, PollFlags::empty()),
+    ];
+    let timeout = Timespec {
+        tv_sec: i64::try_from(HOST.as_secs()).unwrap_or(i64::MAX),
+        tv_nsec: 0,
+    };
+    while let Err(e) = poll(&mut fds, Some(&timeout)) {
+        if e != Errno::INTR {
+            return false;
+        }
+    }
+    fds[1].revents().is_empty() && !fds[0].revents().is_empty()
 }
 
 /// The target of a watcher's request, if it may be forwarded: a `GET` of `/v1/minds`, or of a mind's status, history

@@ -14,16 +14,19 @@ use std::net::SocketAddr;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use harness_kit::session::kill_strays;
 use harness_kit::{Reason, Reply};
 use minds_client::Client;
 use minds_client::api::{Api, Failure, Status};
 use minds_client::history::{Item, line_of};
 use rustix::process::{Pid, Signal, kill_process};
 
-use crate::MAY_RUN;
 use crate::policy::{HarnessUse, Policy, Template, variable};
+use crate::{MAY_RUN, watch};
 
 /// The variables no process here takes from this one's environment: a host's token, a store's URL, a model's keys and
 /// where a model is. Each is set here, or not at all. mensor's own list is `CREDENTIALS` in `crates/mensor/src/lib.rs`:
@@ -104,6 +107,8 @@ pub(crate) struct Deployment {
     /// standard input, and never written down.
     token: String,
     pub(crate) client: Client,
+    /// Whether the host is not known to have exited: once it is reaped, its pid may be another process's.
+    unreaped: Arc<AtomicBool>,
     /// Where its store and logs are.
     pub(crate) folder: PathBuf,
     hands: BTreeMap<String, Hand>,
@@ -198,13 +203,18 @@ impl Deployment {
                 return Err(problem);
             }
         };
+        let unreaped = Arc::new(AtomicBool::new(true));
+        let (pid, up) = (host.id(), Arc::clone(&unreaped));
+        // Its port may be anyone's once it has exited, and each request carries its token.
         let api = Api::new(&format!("http://127.0.0.1:{port}"), Some(token.to_owned()))
-            .map_err(Problem::error)?;
+            .map_err(Problem::error)?
+            .only_while(move || up.load(Ordering::Acquire) && watch::alive(pid));
         let mut deployment = Deployment {
             host,
             port,
             token: token.to_owned(),
             client: Client::new(api),
+            unreaped,
             folder: folder.to_owned(),
             hands: BTreeMap::new(),
         };
@@ -229,8 +239,22 @@ impl Deployment {
         self.port
     }
 
+    /// Whether the host runs still.
+    pub(crate) fn up(&self) -> bool {
+        self.unreaped.load(Ordering::Acquire) && watch::alive(self.host.id())
+    }
+
+    /// Ends every hand of a host that has exited: each would dial its port for ever, with its mind's token.
+    pub(crate) fn end_hands(&mut self) {
+        let mut children: Vec<&mut Child> = self.hands.values_mut().map(|h| &mut h.child).collect();
+        end(&mut children, HANDS_GRACE);
+    }
+
     /// Why the host is no longer running, if it is not.
     pub(crate) fn exited(&mut self) -> Option<String> {
+        if !self.up() {
+            self.unreaped.store(false, Ordering::Release);
+        }
         let status = self.host.try_wait().ok()??;
         Some(format!(
             "the host has exited ({status}): {}",
@@ -393,13 +417,15 @@ impl Deployment {
     /// saying so.
     pub(crate) fn abandon(&mut self, mind: &str, problem: Problem) -> Problem {
         let Problem(reason, mut why) = problem;
-        if let Some(left) = self.end_hand(mind)
+        if let Some((_, left)) = self.end_hand(mind)
             && !left.is_empty()
         {
             let _ = write!(why, "; {MAY_RUN}: {}", left.join(", "));
         }
         let ended = match self.client.api().end(mind, Instant::now() + ABANDON) {
             Ok(_) => format!("{mind} is ended, so it holds no place: make another"),
+            // The request that would have made it came to nothing.
+            Err(Failure::Status(404, _)) => return Problem(reason, why),
             Err(failure) => format!(
                 "{mind} is made and could not be ended ({}): `mind_end` it to free its place",
                 failure.describe()
@@ -408,12 +434,14 @@ impl Deployment {
         Problem(reason, format!("{why}; {ended}"))
     }
 
-    /// Stops `mind`'s hand, if it has one here, and what it left if it had died: each of its harness sessions that may
-    /// still run.
-    pub(crate) fn end_hand(&mut self, mind: &str) -> Option<Vec<String>> {
+    /// Stops `mind`'s hand, if it has one here, and what it left if it had died: whether it had, and each of its harness
+    /// sessions that may still run.
+    pub(crate) fn end_hand(&mut self, mind: &str) -> Option<(bool, Vec<String>)> {
         let mut hand = self.hands.remove(mind)?;
+        // One whose mind let it go has ended by itself, and what it ran with it.
+        let died = matches!(hand.child.try_wait(), Ok(Some(status)) if !status.success());
         end(&mut [&mut hand.child], HAND_GRACE);
-        Some(end_sessions(&hand.sessions(), SESSIONS))
+        Some((died, end_sessions(&hand.sessions(), SESSIONS)))
     }
 
     /// Whether `mind`'s hand runs.
@@ -446,6 +474,8 @@ impl Deployment {
             end(&mut [&mut self.host], HOST_GRACE);
             left.join().unwrap_or_default()
         });
+        // The commands of a hand that died, each in a process group of its own.
+        kill_strays();
         (hands.len(), left)
     }
 }

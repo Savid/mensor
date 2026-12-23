@@ -89,7 +89,9 @@ The daemon does not start where it runs, `dir` or `watch` is not a UTF-8 path, s
   which closes itself to its user's other processes as it starts. The daemon closes itself too (`PR_SET_DUMPABLE`),
   before it makes the token, so the commands of the hands that call it, run as the same user, cannot read it. It
   goes to `curl` on its standard input, as mind-harness's token does, and `curl` is not closed so: a command that
-  can trace a process of its user reads it there while a request runs.
+  can trace a process of its user reads it there while a request runs. `curl` is given no credential of the daemon's
+  environment, and no proxy, the host being here; it asks only while the host runs. The client a caller runs is closed
+  to nobody: whoever holds a credential in the shell that starts it shows it to its user's other processes.
 - **A mind's hand** holds a token for that mind and its children alone, and runs its commands without it, as every
   `mensor hand` does.
 
@@ -124,7 +126,10 @@ however it ends.
 - **`mind_end`** asks the mind's hand to end with SIGTERM. A hand that ends stops its commands, and runs each of its
   harness sessions' `stop` at once, each killed at 12 s; a hand that has not ended within 13 s is killed with
   SIGKILL. A hand that died before, or is killed so, leaves its harness sessions running: `mind_end` runs the `stop` of
-  each, the hand's clones' too, and is bound, naming them, when one could not be made sure of.
+  each, the hand's clones' too, and is bound, naming them, when one could not be made sure of. A command such a hand was
+  running may still run, as `mind_end` says: `stop` ends it.
+- **The host's end**, if it dies by itself, ends its hands, and the request under way with an error. Every request after
+  it says so too, until `stop`.
 - **`stop`** asks every hand to end the same way, and then the host, within the 5 s the kit's `stop` waits: a hand
   that has not ended within 3 s is killed with SIGKILL, and the host 1 s after. Beside the host, the harness sessions of
   hands that died are stopped, and one that could not be made sure of is named.
@@ -153,4 +158,4 @@ make test-mensor-harness    # a real `mensor serve`, `mensor hand` and tty-harne
 
 It needs `mensor`, `curl` and util-linux's `setpriv`. Dependencies are harness-kit, minds-client, serde_json, and
 `rustix`: `process`, to send SIGTERM to what it started, and for `prctl`, to close its memory; and `fs`, for the
-`umask` that makes the watch socket 0600 from the moment it exists.
+`umask` that makes the watch socket 0600 from the moment it exists; and `event`, to see a watcher leave.
