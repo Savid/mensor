@@ -2,18 +2,11 @@
 //! goes to `curl` on its standard input as a config line, not in its arguments. Every request ends by a deadline.
 
 use std::fmt::Write as _;
-use std::io::{Read, Write};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use harness_kit::curl::{self, ANSWER_MAX, Curl};
 use serde_json::Value;
 
-/// How long one HTTP request may take, its connection included.
-const REQUEST: Duration = Duration::from_secs(30);
-/// The most bytes of one answer kept.
-const ANSWER_MAX: u64 = 8 * 1024 * 1024;
-/// What follows an answer's body on `curl`'s output: the HTTP status.
-const STATUS_MARK: &str = "\n@@amp-harness-status ";
 /// A request that may be sent again is, this many more times, this far apart.
 const RETRIES: u32 = 2;
 const RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -38,7 +31,7 @@ impl Failure {
     pub fn retriable(&self) -> bool {
         match self {
             Failure::Unreached(_) => true,
-            Failure::Status(code, _) => matches!(code, 408 | 429) || *code >= 500,
+            Failure::Status(code, _) => curl::retriable(*code),
             Failure::NoKey | Failure::Late | Failure::TooLong => false,
         }
     }
@@ -118,37 +111,33 @@ pub(crate) struct Page<T> {
 
 /// Amp's API at one base URL, asked with one key, through `curl`.
 pub struct Api {
-    base: String,
     origin: String,
-    key: Option<String>,
-    curl: String,
+    /// `None` without a key.
+    curl: Option<Curl>,
 }
 
 impl Api {
     /// The API at `base`, such as `https://ampcode.com/api/v2`, asked with `key`. A base with no scheme, or a key
     /// holding a character a config line cannot carry, is refused.
     pub fn new(base: &str, key: Option<String>) -> Result<Api, String> {
-        let carried = |c: char| c.is_ascii_graphic() && c != '"' && c != '\\';
-        if key
-            .as_ref()
-            .is_some_and(|k| k.is_empty() || !k.chars().all(carried))
-        {
-            return Err("AMP_API_KEY holds a character a header cannot carry".to_owned());
-        }
+        let curl = match key {
+            None => None,
+            Some(key) => Some(
+                Curl::new(base, Some(key))
+                    .ok_or("AMP_API_KEY holds a character a header cannot carry")?,
+            ),
+        };
         let origin = origin(base)?;
-        Ok(Api {
-            base: base.trim_end_matches('/').to_owned(),
-            origin,
-            key,
-            curl: "curl".to_owned(),
-        })
+        Ok(Api { origin, curl })
     }
 
     /// The same API through another `curl`, for tests that look at how it is run.
     #[doc(hidden)]
     #[must_use]
     pub fn with_curl(mut self, curl: &str) -> Api {
-        curl.clone_into(&mut self.curl);
+        if let Some(ours) = &mut self.curl {
+            ours.program(curl);
+        }
         self
     }
 
@@ -244,8 +233,7 @@ impl Api {
         Err(Failure::TooLong)
     }
 
-    /// One request, sent up to `retries` more times while it fails retriably and time is left. The retries are here
-    /// and not `curl --retry`'s, whose attempts each take their own `--max-time` and so can outlast the deadline.
+    /// One request, sent up to `retries` more times while it may be: its JSON answer on a 2xx status, else why not.
     fn call(
         &self,
         method: &str,
@@ -254,120 +242,29 @@ impl Api {
         until: Instant,
         retries: u32,
     ) -> Result<Value, Failure> {
-        let mut tries = 0;
-        loop {
-            match self.once(method, path, body, until) {
-                Err(failure)
-                    if failure.retriable()
-                        && tries < retries
-                        && until.saturating_duration_since(Instant::now()) > RETRY_DELAY =>
-                {
-                    tries += 1;
-                    std::thread::sleep(RETRY_DELAY);
-                }
-                other => return other,
-            }
-        }
-    }
-
-    /// One request: its JSON answer on a 2xx status, else why not.
-    fn once(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<&Value>,
-        until: Instant,
-    ) -> Result<Value, Failure> {
-        let key = self.key.as_deref().ok_or(Failure::NoKey)?;
-        let left = until.saturating_duration_since(Instant::now()).min(REQUEST);
-        if left < Duration::from_millis(100) {
-            return Err(Failure::Late);
-        }
-        let mut config = format!(
-            "header = \"Authorization: Bearer {key}\"\nheader = \"Accept: application/json\"\n"
-        );
-        if let Some(body) = body {
-            config.push_str("header = \"Content-Type: application/json\"\n");
-            let _ = writeln!(config, "data-binary = \"{}\"", quoted(&body.to_string()));
-        }
-        // `-q` only works first: it keeps `curl` from reading a `.curlrc`, which could change what it prints.
-        let mut child = Command::new(&self.curl)
-            .args([
-                "-q",
-                "--globoff",
-                "--config",
-                "-",
-                "--silent",
-                "--show-error",
-            ])
-            .args(["--max-time", &format!("{:.3}", left.as_secs_f64())])
-            .args(["--max-filesize", &ANSWER_MAX.to_string()])
-            .args(["--request", method])
-            .args(["--write-out", &format!("{STATUS_MARK}%{{http_code}}")])
-            .arg(format!("{}{path}", self.base))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| Failure::Unreached(format!("curl could not start: {e}")))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(config.as_bytes())
-                .map_err(|e| Failure::Unreached(format!("curl took no config: {e}")))?;
-        }
-        // `--max-filesize` misses an answer whose size is not given ahead, such as a chunked one, so the output is cut
-        // here too: the body at its bound, the status mark and a status, and one byte more to tell it went past.
-        let mut stdout = Vec::new();
-        let most = ANSWER_MAX + STATUS_MARK.len() as u64 + 3;
-        let read = match child.stdout.take() {
-            Some(pipe) => pipe.take(most + 1).read_to_end(&mut stdout).map(drop),
-            None => Ok(()),
-        };
-        if read.is_err() || stdout.len() as u64 > most {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(match read {
-                Err(e) => Failure::Unreached(format!("curl's output was not read: {e}")),
-                Ok(()) => Failure::TooLong,
-            });
-        }
-        let mut out = child
-            .wait_with_output()
-            .map_err(|e| Failure::Unreached(format!("curl failed: {e}")))?;
-        out.stdout = stdout;
-        let unreached = || {
-            if Instant::now() >= until {
-                Failure::Late
-            } else {
-                let why = String::from_utf8_lossy(&out.stderr);
-                Failure::Unreached(harness_kit::reply::clip(why.trim(), 300).to_owned())
-            }
-        };
-        // 63: `--max-filesize` stopped it.
-        if out.status.code() == Some(63) {
-            return Err(Failure::TooLong);
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let Some((body, code)) = text.rsplit_once(STATUS_MARK) else {
-            return Err(unreached());
-        };
-        let code: u16 = code.trim().parse().unwrap_or(0);
-        if !out.status.success() || code == 0 {
-            return Err(unreached());
-        }
-        let answer: Value = if body.trim().is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_str(body).unwrap_or(Value::Null)
-        };
+        let curl = self.curl.as_ref().ok_or(Failure::NoKey)?;
+        let (code, body) = curl.ask(method, path, body, until, retries, RETRY_DELAY)?;
+        let answer: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         if (200..300).contains(&code) {
             return Ok(answer);
         }
         let why = answer["error"].as_str().map_or_else(
-            || harness_kit::reply::clip(body, 300).to_owned(),
+            || harness_kit::reply::clip(&String::from_utf8_lossy(&body), 300).to_owned(),
             str::to_owned,
         );
         Err(Failure::Status(code, why))
+    }
+}
+
+impl From<curl::Failure> for Failure {
+    fn from(failure: curl::Failure) -> Failure {
+        match failure {
+            curl::Failure::Late => Failure::Late,
+            curl::Failure::Unreached(why) => {
+                Failure::Unreached(harness_kit::reply::clip(&why, 300).to_owned())
+            }
+            curl::Failure::TooLong => Failure::TooLong,
+        }
     }
 }
 
@@ -403,22 +300,6 @@ fn next(answer: &Value) -> Option<String> {
         .as_str()
         .filter(|c| !c.is_empty())
         .map(str::to_owned)
-}
-
-/// `text` inside a curl config's double quotes: backslash and quote escaped, and the line breaks JSON never holds raw.
-fn quoted(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 16);
-    for c in text.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 #[cfg(test)]

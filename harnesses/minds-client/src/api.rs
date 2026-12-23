@@ -2,28 +2,20 @@
 //! token goes to `curl` on its standard input as a config line, not in its arguments. Every request ends by a
 //! deadline, and an answer, or each event of a history, is read to a bound.
 
-use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, Read, Write as _};
-use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
+use std::io::{BufRead, BufReader, Read};
+use std::process::{Child, ChildStderr, ChildStdout};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
+use harness_kit::curl::{self, ANSWER_MAX, Curl};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::history::Entry;
 
-/// How long one HTTP request may take, its connection included.
-const REQUEST: Duration = Duration::from_secs(30);
-/// The least time left a request is sent with.
-const LEAST: Duration = Duration::from_millis(100);
-/// The most bytes of one answer, or of one event of a history, read.
-const ANSWER_MAX: u64 = 8 * 1024 * 1024;
 /// The most bytes of an error's body, or of `curl`'s own words, read.
 const PROBLEM_MAX: u64 = 64 * 1024;
-/// What follows an answer's body on `curl`'s output: the HTTP status.
-const STATUS_MARK: &str = "\n@@minds-client-status ";
 /// A request that may be sent again is, this many more times, this far apart.
 const RETRIES: u32 = 2;
 /// How long to wait before asking again after a failure that may pass.
@@ -54,7 +46,7 @@ impl Failure {
     pub fn retriable(&self) -> bool {
         match self {
             Failure::Unreached(_) => true,
-            Failure::Status(code, _) => matches!(code, 408 | 429) || *code >= 500,
+            Failure::Status(code, _) => curl::retriable(*code),
             Failure::Late | Failure::NoToken | Failure::Garbled(_) => false,
         }
     }
@@ -104,22 +96,17 @@ struct Prompted {
 
 /// A host's minds API, asked with a token if it has one.
 pub struct Api {
-    base: String,
-    token: Option<String>,
-    curl: String,
+    curl: Curl,
+    tokened: bool,
 }
 
 impl Api {
     /// The host at `base`, such as `http://127.0.0.1:7878`, asked with `token`.
     pub fn new(base: &str, token: Option<String>) -> Result<Api, String> {
-        let carried = |c: char| c.is_ascii_graphic() && c != '"' && c != '\\';
-        if token.as_ref().is_some_and(|t| !t.chars().all(carried)) {
-            return Err("the token holds a character a header cannot carry".to_owned());
-        }
         Ok(Api {
-            base: base.trim_end_matches('/').to_owned(),
-            token,
-            curl: "curl".to_owned(),
+            tokened: token.is_some(),
+            curl: Curl::new(base, token)
+                .ok_or("the token holds a character a header cannot carry")?,
         })
     }
 
@@ -127,7 +114,7 @@ impl Api {
     #[doc(hidden)]
     #[must_use]
     pub fn with_curl(mut self, curl: &str) -> Api {
-        curl.clone_into(&mut self.curl);
+        self.curl.program(curl);
         self
     }
 
@@ -176,12 +163,14 @@ impl Api {
     /// `until`. Each event is read to a bound, so no page of them is ever too big to read.
     pub fn events(&self, mind: &str, after: u64, until: Instant) -> Result<Events, Failure> {
         let path = format!("/v1/minds/{mind}/events?after={after}");
-        let mut child = self.spawn("GET", &path, None, until, &["--include", "--no-buffer"])?;
+        let mut child =
+            self.curl
+                .spawn("GET", &path, None, until, &["--include", "--no-buffer"])?;
         let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
             return Err(Failure::Unreached("curl's output was not piped".to_owned()));
         };
         let (send, receive) = mpsc::sync_channel(AHEAD);
-        let tokened = self.token.is_some();
+        let tokened = self.tokened;
         std::thread::spawn(move || {
             let failure = follow(out, err, &send, tokened);
             let _ = send.send(Err(failure));
@@ -192,7 +181,7 @@ impl Api {
         })
     }
 
-    /// One request, sent again up to `RETRIES` times while it fails retriably and time is left.
+    /// One request, sent again up to `RETRIES` times while it may be and time is left.
     fn call<T: DeserializeOwned>(
         &self,
         method: &str,
@@ -200,145 +189,24 @@ impl Api {
         body: Option<&Value>,
         until: Instant,
     ) -> Result<T, Failure> {
-        let mut tries = 0;
-        let answer = loop {
-            match self.once(method, path, body, until) {
-                Err(failure)
-                    if failure.retriable()
-                        && tries < RETRIES
-                        && until.saturating_duration_since(Instant::now()) > RETRY_DELAY =>
-                {
-                    tries += 1;
-                    std::thread::sleep(RETRY_DELAY);
-                }
-                other => break other?,
-            }
-        };
+        let (code, answer) = self
+            .curl
+            .ask(method, path, body, until, RETRIES, RETRY_DELAY)?;
+        if !(200..300).contains(&code) {
+            return Err(problem(code, &answer, self.tokened));
+        }
         serde_json::from_slice(&answer)
             .map_err(|e| Failure::Garbled(format!("not understood: {e}")))
     }
+}
 
-    /// `curl` asking `method path` with the token and `body`, by `until` and within `REQUEST` unless `extra` says
-    /// more, its output piped.
-    fn spawn(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<&Value>,
-        until: Instant,
-        extra: &[&str],
-    ) -> Result<Child, Failure> {
-        let left = until.saturating_duration_since(Instant::now());
-        if left < LEAST {
-            return Err(Failure::Late);
+impl From<curl::Failure> for Failure {
+    fn from(failure: curl::Failure) -> Failure {
+        match failure {
+            curl::Failure::Late => Failure::Late,
+            curl::Failure::Unreached(why) => Failure::Unreached(crate::history::line_of(&why, 300)),
+            curl::Failure::TooLong => Failure::Garbled(format!("more than {ANSWER_MAX} bytes")),
         }
-        let mut config = String::new();
-        if let Some(token) = &self.token {
-            let _ = writeln!(config, "header = \"Authorization: Bearer {token}\"");
-        }
-        if let Some(body) = body {
-            config.push_str("header = \"Content-Type: application/json\"\n");
-            let _ = writeln!(config, "data-binary = \"{}\"", quoted(&body.to_string()));
-        }
-        // `-q` only works first: it keeps `curl` from reading a `.curlrc`, which could change what it prints.
-        let mut child = Command::new(&self.curl)
-            .args([
-                "-q",
-                "--globoff",
-                "--config",
-                "-",
-                "--silent",
-                "--show-error",
-            ])
-            .args(["--max-time", &format!("{:.3}", left.as_secs_f64())])
-            .args(["--request", method])
-            .args(extra)
-            .arg(format!("{}{path}", self.base))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| Failure::Unreached(format!("curl could not start: {e}")))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(config.as_bytes())
-                .map_err(|e| Failure::Unreached(format!("curl took no config: {e}")))?;
-        }
-        Ok(child)
-    }
-
-    /// One request: its body on a 2xx status, else why not.
-    fn once(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<&Value>,
-        until: Instant,
-    ) -> Result<Vec<u8>, Failure> {
-        // A request cut at `REQUEST` with the caller's time left is one that got no answer, not one that came late.
-        let mut child = self.spawn(
-            method,
-            path,
-            body,
-            until.min(Instant::now() + REQUEST),
-            &[
-                "--header",
-                "Accept: application/json",
-                "--max-filesize",
-                &ANSWER_MAX.to_string(),
-                "--write-out",
-                &format!("{STATUS_MARK}%{{http_code}}"),
-            ],
-        )?;
-        // `--max-filesize` misses an answer whose size is not given ahead, such as a chunked one, so the output is cut
-        // here too: the body at its bound, the status mark and a status, and one byte more to tell it went past.
-        let mut stdout = Vec::new();
-        let most = ANSWER_MAX + STATUS_MARK.len() as u64 + 3;
-        let read = match child.stdout.take() {
-            Some(pipe) => pipe.take(most + 1).read_to_end(&mut stdout).map(drop),
-            None => Ok(()),
-        };
-        if read.is_err() || stdout.len() as u64 > most {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(match read {
-                Err(e) => Failure::Unreached(format!("curl's output was not read: {e}")),
-                Ok(()) => Failure::Garbled(format!("more than {ANSWER_MAX} bytes")),
-            });
-        }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| Failure::Unreached(format!("curl failed: {e}")))?;
-        let unreached = || {
-            if Instant::now() >= until {
-                Failure::Late
-            } else {
-                let why = String::from_utf8_lossy(&out.stderr);
-                Failure::Unreached(crate::history::line_of(&why, 300))
-            }
-        };
-        let Some(at) = stdout
-            .windows(STATUS_MARK.len())
-            .rposition(|w| w == STATUS_MARK.as_bytes())
-        else {
-            return Err(unreached());
-        };
-        let code: u16 = std::str::from_utf8(&stdout[at + STATUS_MARK.len()..])
-            .ok()
-            .and_then(|c| c.trim().parse().ok())
-            .unwrap_or(0);
-        // 63: past `--max-filesize`.
-        if out.status.code() == Some(63) {
-            return Err(Failure::Garbled(format!("more than {ANSWER_MAX} bytes")));
-        }
-        if !out.status.success() || code == 0 {
-            return Err(unreached());
-        }
-        stdout.truncate(at);
-        if (200..300).contains(&code) {
-            return Ok(stdout);
-        }
-        Err(problem(code, &stdout, self.token.is_some()))
     }
 }
 
@@ -468,20 +336,4 @@ fn problem(code: u16, body: &[u8], tokened: bool) -> Failure {
     let why = serde_json::from_slice::<Problem>(body)
         .map_or_else(|_| String::from_utf8_lossy(body).into_owned(), |p| p.detail);
     Failure::Status(code, crate::history::line_of(&why, 300))
-}
-
-/// `text` inside a curl config's double quotes: backslash and quote escaped, and the line breaks JSON never holds raw.
-fn quoted(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 16);
-    for c in text.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out
 }

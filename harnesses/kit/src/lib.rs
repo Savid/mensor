@@ -8,6 +8,7 @@
 pub mod bounded;
 pub mod cli;
 pub mod conformance;
+pub mod curl;
 pub mod daemon;
 pub mod golden;
 pub mod known;

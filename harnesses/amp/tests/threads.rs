@@ -637,7 +637,7 @@ fn an_answer_past_its_bound_is_an_error_even_when_curl_passes_it_on() {
     let script = dir.0.join("curl");
     std::fs::write(
         &script,
-        "#!/bin/sh\ncat > /dev/null\nhead -c 9000000 /dev/zero | tr '\\0' a\nprintf '\\n@@amp-harness-status 200'\n",
+        "#!/bin/sh\ncat > /dev/null\nhead -c 9000000 /dev/zero | tr '\\0' a\nprintf '\\n@@harness-status 200'\n",
     )
     .unwrap();
     std::process::Command::new("chmod")

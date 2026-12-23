@@ -15,6 +15,7 @@ A harness implements `Harness` (`commands`, optionally `policy_spec`, `open(dir,
 | `reply` | The envelope: `view`, `facts`, `stopped` (reason and detail), a bounded `trace`, and `media` |
 | `bounded` | A loop for an action of many steps: act, observe, judge, stop on done, change, guard or bound |
 | `known` | `Known<T>`: seen, remembered or unknown |
+| `curl` | A bearer-token HTTP API through `curl`: each request ended by a deadline and sent again when it may be, each answer read to a bound |
 | `golden` | Golden files of observations, rewritten with `GOLDENS_WRITE=1` |
 | `conformance` | `harness-kit-conformance <binary>` checks any harness against the contract |
 
