@@ -23,7 +23,7 @@ use mensor_protocol::{FromHand, Hello, MAX_FRAME_BYTES, Name, Refusal};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::host::{Host, HostError, Rejected};
 use crate::task::{Outgoing, Told, stopped};
@@ -379,6 +379,7 @@ async fn attach(
 ) -> Response {
     upgrade
         .max_message_size(MAX_FRAME_BYTES)
+        .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| serve(host, socket, access))
 }
 
@@ -411,45 +412,48 @@ async fn serve(host: Host, mut socket: WebSocket, access: Access) {
     let idle = host.config().idle_timeout;
     let mut stopping = host.stopping();
     let (mut sink, mut frames) = socket.split();
-    loop {
+    let mut heard = Instant::now();
+    // What ends the connection, unless the hand has gone. A hand that takes
+    // nothing for as long as it may say nothing has gone too.
+    let last = loop {
         tokio::select! {
-            () = stopped(&mut stopping) => {
-                let frame = CloseFrame { code: 1001, reason: "the host stopped".into() };
-                let _ = sink.send(Message::Close(Some(frame))).await;
-                break;
-            }
+            () = stopped(&mut stopping) => break Some((1001, "the host stopped")),
             out = connection.next() => match out {
                 Some(Outgoing::Message(message)) => {
-                    if sink.send(Message::Text(message.encode().into())).await.is_err() {
-                        break;
+                    let sent = timeout(idle, sink.send(Message::Text(message.encode().into())));
+                    if !matches!(sent.await, Ok(Ok(()))) {
+                        break None;
                     }
                 }
-                Some(Outgoing::Close(refusal)) => {
-                    let frame = CloseFrame { code: refusal.code(), reason: refusal.reason().into() };
-                    let _ = sink.send(Message::Close(Some(frame))).await;
-                    break;
-                }
-                None => break,
+                Some(Outgoing::Close(refusal)) => break Some((refusal.code(), refusal.reason())),
+                None => break None,
             },
-            frame = timeout(idle, frames.next()) => match frame {
-                Ok(Some(Ok(Message::Text(text)))) => match FromHand::decode(&text) {
-                    Ok(message) => {
-                        if !connection.send(message) {
-                            break;
+            frame = timeout_at(heard + idle, frames.next()) => {
+                heard = Instant::now();
+                match frame {
+                    Ok(Some(Ok(Message::Text(text)))) => match FromHand::decode(&text) {
+                        Ok(message) => {
+                            if !connection.send(message) {
+                                break None;
+                            }
                         }
-                    }
-                    Err(error) => {
-                        tracing::warn!(%mind, %hand, %error, "a hand sent what the protocol does not define");
-                        let refusal = Refusal::Protocol;
-                        let frame = CloseFrame { code: refusal.code(), reason: refusal.reason().into() };
-                        let _ = sink.send(Message::Close(Some(frame))).await;
-                        break;
-                    }
-                },
-                Ok(Some(Ok(Message::Close(_)) | Err(_)) | None) | Err(_) => break,
-                Ok(Some(Ok(_))) => {}
-            },
+                        Err(error) => {
+                            tracing::warn!(%mind, %hand, %error, "a hand sent what the protocol does not define");
+                            break Some((Refusal::Protocol.code(), Refusal::Protocol.reason()));
+                        }
+                    },
+                    Ok(Some(Ok(Message::Close(_)) | Err(_)) | None) | Err(_) => break None,
+                    Ok(Some(Ok(_))) => {}
+                }
+            }
         }
+    };
+    if let Some((code, reason)) = last {
+        let frame = CloseFrame {
+            code,
+            reason: reason.into(),
+        };
+        let _ = timeout(idle, sink.send(Message::Close(Some(frame)))).await;
     }
 }
 

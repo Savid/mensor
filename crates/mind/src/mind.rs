@@ -459,6 +459,10 @@ const LONGEST_RETRY: Duration = Duration::from_mins(5);
 /// The longest wait an API may ask a mind for before it asks again.
 const LONGEST_ASKED: Duration = Duration::from_hours(1);
 
+/// The highest `lastId` a hello may say: the largest whole number every
+/// JSON reader keeps, far above any id a mind reaches.
+const LAST_ID: CallId = (1 << 53) - 1;
+
 /// How long the mind `name` waits at least before it asks its model again
 /// for the `retry`th time in a row, from 0: `first`, doubling up to
 /// [`LONGEST_RETRY`], less up to a quarter that its name and `retry`
@@ -524,6 +528,10 @@ pub struct Mind {
     /// The index of the failure whose wait the host was told of
     /// ([`Output::Retry`]), and whether that wait is over.
     retrying: Option<(u64, bool)>,
+    /// The highest `lastId` a hello has said: a hand starts no call at or
+    /// below its own, even one a history the mind does not hold gave it. A
+    /// hand says hello before it is sent anything, so none is stored.
+    read: CallId,
 }
 
 /// What a history records of the minds a mind is kin to.
@@ -1024,6 +1032,7 @@ impl Mind {
         if let Some(refusal) = self.refusal(hello) {
             return Err(refusal);
         }
+        self.read = self.read.max(hello.last_id);
         let hand = hello.hand.clone();
         let background = self
             .background()
@@ -1158,6 +1167,10 @@ impl Mind {
             .iter()
             .flat_map(|capability| &capability.operations);
         if operations.any(|operation| operation.input["properties"].get(HAND).is_some()) {
+            return Some(Refusal::Protocol);
+        }
+        // Calls are numbered above it, and it is no number JSON keeps.
+        if hello.last_id > LAST_ID {
             return Some(Refusal::Protocol);
         }
         let released = self
@@ -1804,6 +1817,7 @@ impl Mind {
             watching: None,
             switched: None,
             retrying: None,
+            read: 0,
         };
         for (at, item) in known {
             note(&mut mind.hands, &mut mind.kin, &mut mind.ended, item, *at);
@@ -1901,10 +1915,15 @@ impl Mind {
                     into,
                 } => {
                     let id = self.last_call() + 1;
+                    let boot = self
+                        .hands
+                        .get(&hand)
+                        .map(|known| known.record.boot.clone())
+                        .unwrap_or_default();
                     let into: Vec<Value> = match into {
                         Target::Hand(clone) => vec![json!({"mind": self.name, "hand": clone})],
                         Target::Children(count) => (0..count)
-                            .map_while(|child| child_name(&self.name, id, child))
+                            .map_while(|child| child_name(&self.name, &boot, id, child))
                             .map(|child| json!({"mind": child, "hand": hand}))
                             .collect(),
                     };
@@ -3622,7 +3641,8 @@ impl Mind {
             .collect()
     }
 
-    /// The id of the last call made, or 0: ids only grow, so the last is
+    /// The id calls are numbered above: of the last call made, or the
+    /// highest a hand says it has read, or 0. Ids only grow, so the last is
     /// the highest. A summary says what it was when it was written, a mind
     /// made from another's history what the other's was then, and a spawn's
     /// child the id of the call that cloned its hand.
@@ -3636,7 +3656,7 @@ impl Mind {
             Item::Summary { last_call, .. } | Item::Branched { last_call, .. } => Some(*last_call),
             _ => None,
         });
-        last.unwrap_or(0)
+        last.unwrap_or(0).max(self.read)
     }
 }
 

@@ -72,7 +72,7 @@ curl -sN $api/m/events
 | Capability | Tools | Does |
 | --- | --- | --- |
 | `commands` | `bash` | A command: 10 minutes unless `timeoutMs` says, 64 KiB of output a stream. |
-| `files` | `read`, `write`, `edit`, `list` | A relative path starts at `--dir`; nothing confines it. `read` returns at most 256 KiB. |
+| `files` | `read`, `write`, `edit`, `list` | A relative path starts at `--dir`; nothing confines it. `read` returns at most 256 KiB, of a file of at most 64 MiB. |
 | `fetch` | `fetch` | An HTTP request. Cloudflare only. |
 | `clone` | | Copies the hand, for `fork`, `spawn` and `clone_hand`. |
 | a harness, `--harness NAME=PATH` | its commands | Drives one environment through a program that keeps [harness-kit](harnesses/kit/HARNESS.md)'s contract: a terminal, a phone's screen, a browser. |
@@ -181,8 +181,9 @@ model's `cancel` of a call in the background, cancels what runs.
   until it returns. Its hand runs nothing else until then. A mind with one
   hand, as `mensor run` makes, uses no hand tool until the call returns;
   to watch a command or a file while it works, give it a second hand on
-  the same directory, as `mensor hand --mind m --hand w1 --dir <dir>`. A
-  harness's screen is its own hand's alone.
+  the same directory, as
+  `mensor hand --mind m --hand w1 --dir <dir> --clones <dir>.w1`. Each hand
+  needs its own `--clones`, which also makes a harness's screen its alone.
 - A prompt leaves a call in the background running; `cancel` stops one,
   and an interrupt, a release or the mind's end stops them all, without
   waking it. A cancelled harness call stops its client, not its daemon,
@@ -211,7 +212,7 @@ model's `cancel` of a call in the background, cancels what runs.
 | `serve` and `run` | Default | |
 | --- | --- | --- |
 | `--listen` | `127.0.0.1:7878` | Anything else needs `MENSOR_TOKEN`. Plain HTTP: put TLS in front off loopback. Port `0` takes a free one, which the log names (`serving hands and the API listen=…`). |
-| `--store` | memory | A SQLite file. `MENSOR_POSTGRES` names a Postgres database instead: [docs/postgres.md](docs/postgres.md). |
+| `--store` | memory | A SQLite file, which one host holds at a time. `MENSOR_POSTGRES` names a Postgres database instead: [docs/postgres.md](docs/postgres.md). |
 | `--model` | `claude-opus-5-5` | The model. A `messages:`, `chat:` or `responses:` prefix names its API; without one, Messages if a Claude key is set, else Chat. `--models a,responses:b` adds others a mind may be made with, on any API. |
 | `--effort` | the model's | For `--model` and the models behind its API: `low`, `medium`, `high`, `xhigh` or `max` for Claude. |
 | `--system-file` | none | The system prompt. |
@@ -234,8 +235,8 @@ model's `cancel` of a call in the background, cancels what runs.
 | --- | --- | --- |
 | `--url` | `ws://127.0.0.1:7878/v1/attach` | Where the host is. `hand` only. |
 | `--mind`, `--hand` | | Its mind and its name in it. `run` uses `--mind main` and the hand `local`. |
-| `--dir` | `.` | Where commands run. One process per directory. |
-| `--clones` | `<dir>.clones` | Where clones are copied. A process starts a hand on every copy there for its mind, so give each process its own. |
+| `--dir` | `.` | Where commands run. |
+| `--clones` | `<dir>.clones` | Where clones are copied. A process starts a hand on every copy there for its mind, so each needs its own, and a second is refused. |
 | `--capabilities` | `commands,files,clone` | What it can do. `''` is none, for a hand of harnesses alone. |
 | `--harness` | none | `NAME=PATH`: a [harness](#hands) to offer as the capability `NAME`. Repeat it for more. |
 | `--harness-policy` | none | `NAME=JSON` or `NAME=@FILE`: the policy that harness runs under. |

@@ -6,7 +6,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use mensor_protocol::{FromHand, FromMind, Hello, MAX_FRAME_BYTES, NOT_LOCAL, Refusal};
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
@@ -180,27 +180,45 @@ impl Dial for WebSocket {
                 .send(Message::text(hello))
                 .await
                 .map_err(|error| DialError::Retry(error.to_string()))?;
-            Ok(Box::new(Socket(socket)) as Box<dyn Link>)
+            Ok(Box::new(Socket {
+                socket,
+                heard: Instant::now(),
+            }) as Box<dyn Link>)
         })
     }
 }
 
-struct Socket(WebSocketStream<MaybeTlsStream<TcpStream>>);
+/// How long a connection may bring nothing, or take nothing it is sent,
+/// before it is given up. The host answers each ping, so one that lives is
+/// heard from well within it.
+const SILENT: Duration = Duration::from_mins(1);
+
+struct Socket {
+    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    /// When anything last came.
+    heard: Instant,
+}
+
+impl Socket {
+    async fn put(&mut self, message: Message) -> Result<(), Gone> {
+        match timeout(SILENT, self.socket.send(message)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) | Err(_) => Err(Gone),
+        }
+    }
+}
 
 impl Link for Socket {
     fn send(&mut self, message: FromHand) -> BoxFuture<'_, Result<(), Gone>> {
-        Box::pin(async move {
-            self.0
-                .send(Message::text(message.encode()))
-                .await
-                .map_err(|_| Gone)
-        })
+        Box::pin(self.put(Message::text(message.encode())))
     }
 
     fn receive(&mut self) -> BoxFuture<'_, Incoming> {
         Box::pin(async move {
             loop {
-                match self.0.next().await {
+                let frame = self.socket.next().await;
+                self.heard = Instant::now();
+                match frame {
                     Some(Ok(Message::Text(text))) => {
                         return match FromMind::decode(text.as_str()) {
                             Ok(message) => Incoming::Message(message),
@@ -223,16 +241,16 @@ impl Link for Socket {
 
     fn ping(&mut self) -> BoxFuture<'_, Result<(), Gone>> {
         Box::pin(async move {
-            self.0
-                .send(Message::Ping(Vec::new().into()))
-                .await
-                .map_err(|_| Gone)
+            if self.heard.elapsed() > SILENT {
+                return Err(Gone);
+            }
+            self.put(Message::Ping(Vec::new().into())).await
         })
     }
 
     fn close(mut self: Box<Self>) -> BoxFuture<'static, ()> {
         Box::pin(async move {
-            let _ = self.0.close(None).await;
+            let _ = timeout(SILENT, self.socket.close(None)).await;
         })
     }
 }

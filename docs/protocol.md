@@ -16,8 +16,8 @@ results it holds.
 - A message is a JSON object with a `type`, its fields camelCase. Unknown
   fields are ignored.
 - The hand sends `hello` within 10 s, and the mind sends nothing until it
-  has settled it. The hand sends a WebSocket ping every 20 s; the host drops
-  a connection silent for 60 s. A newer connection for a mind and hand
+  has settled it. The hand sends a WebSocket ping every 20 s, and either end
+  drops a connection that has been silent for 60 s. A newer connection for a mind and hand
   replaces the older.
 
 ## Messages
@@ -35,7 +35,7 @@ results it holds.
 | --- | --- |
 | `mind`, `hand` | The mind it joins, and its name there: 1 to 64 ASCII letters, digits, `-`, `_` or `.`, starting with a letter or digit. |
 | `boot` | Random per hand process. A new one says the hand remembers no earlier call. |
-| `lastId` | The highest call id it has read, or 0. |
+| `lastId` | The highest call id it has read, or 0. The mind numbers its next call above it. |
 | `running` | The ids of the calls still running. |
 | `held` | The results not yet acked, each as in `result`, oldest first. |
 | `capabilities` | What it can do, below. A later hello's capabilities replace the earlier ones from the mind's next step. |

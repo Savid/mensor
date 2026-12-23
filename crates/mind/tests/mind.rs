@@ -4065,7 +4065,7 @@ fn forking() -> (Host, CallId) {
         .iter()
         .filter_map(|target| target["mind"].as_str())
         .collect();
-    assert_eq!((id, names), (1, vec!["m.jg6tyqm7", "m.ivlvjli6"]));
+    assert_eq!((id, names), (1, vec!["m.xnujhajm", "m.w4bly2el"]));
     (host, id)
 }
 
@@ -5738,6 +5738,24 @@ fn a_mind_made_from_another_numbers_its_calls_above_every_one_the_other_made() {
         matches!(made.sent().as_slice(), [FromMind::Call(Call { id: 4, .. })]),
         "the call is numbered above the 3 the hand has read"
     );
+}
+
+#[test]
+fn a_mind_that_starts_over_numbers_its_calls_above_what_its_hand_has_read() {
+    let mut host = Host::new();
+    let read = |last_id| Hello {
+        last_id,
+        ..hello("boot-1")
+    };
+    host.attach(&read(7));
+    host.prompt("list the files");
+    host.reply(vec![bash("tu_1", "ls")]);
+    assert!(
+        matches!(host.sent().as_slice(), [FromMind::Call(Call { id: 8, .. })]),
+        "a hand starts no call at or below its lastId"
+    );
+    // One that leaves no number above it is no id a mind gave.
+    assert_eq!(host.mind.attach(&read(u64::MAX)), Err(Refusal::Protocol));
 }
 
 #[test]

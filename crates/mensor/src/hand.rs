@@ -474,6 +474,9 @@ struct Inner {
     count: watch::Sender<usize>,
     /// How the first hand started ended, once it has.
     first: Mutex<Option<Result<(), String>>>,
+    /// The clones directory, locked once it is there, until the hands have
+    /// ended: each process starts a hand on every copy in it.
+    claimed: Mutex<Option<std::fs::File>>,
 }
 
 #[derive(Default)]
@@ -498,6 +501,7 @@ impl Hands {
                 next: AtomicU64::new(0),
                 count: watch::Sender::new(0),
                 first: Mutex::default(),
+                claimed: Mutex::default(),
             }),
         }
     }
@@ -514,6 +518,7 @@ impl Hands {
     pub fn start(&self, mind: Name, hand: Name) -> Result<(), String> {
         let does = &self.inner.does;
         let clones = does.clones()?;
+        self.inner.claim()?;
         self.inner.retry_leftovers();
         let mut found = copies(&clones, mind.root())
             .map_err(|error| format!("{} cannot be read: {error}", clones.display()))?;
@@ -532,6 +537,8 @@ impl Hands {
             !marked
         });
         self.run(mind, hand, does, None)?;
+        // Made just now, if the hand has a harness.
+        self.inner.claim()?;
         for copy in found {
             tracing::info!(mind = %copy.mind, hand = %copy.hand, dir = %copy.dir.display(), "a clone starts again");
             // The hand runs whatever a copy cannot, such as one whose
@@ -562,10 +569,11 @@ impl Hands {
     }
 
     /// Waits until every hand has ended, and says how the first one
-    /// started did.
+    /// started did. The clones directory is another process's to take then.
     pub async fn ended(&self) -> Result<(), String> {
         let mut count = self.inner.count.subscribe();
         let _ = count.wait_for(|count| *count == 0).await;
+        *self.inner.claimed() = None;
         let first = self
             .inner
             .first
@@ -648,6 +656,10 @@ impl Inner {
     fn running(&self) -> std::sync::MutexGuard<'_, Running> {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn claimed(&self) -> std::sync::MutexGuard<'_, Option<std::fs::File>> {
+        self.claimed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Spawn for Hands {
@@ -658,6 +670,7 @@ impl Spawn for Hands {
         dir: PathBuf,
     ) -> BoxFuture<'_, Result<Box<dyn Started>, String>> {
         Box::pin(async move {
+            self.inner.claim()?;
             let does = self.inner.does.of_clone(dir.clone())?;
             let (handle, ended) = self.run(mind.clone(), hand.clone(), &does, Some(dir.clone()))?;
             tracing::info!(%mind, %hand, "a clone was started");
@@ -856,6 +869,32 @@ fn remove_clone(copy: &std::path::Path) -> bool {
 }
 
 impl Inner {
+    /// Takes the clones directory for this process, if it is there and not
+    /// taken yet.
+    ///
+    /// # Errors
+    ///
+    /// When another process has it: it would start a second hand on each of
+    /// that one's copies, which would take the live one's place.
+    fn claim(&self) -> Result<(), String> {
+        let clones = self.does.clones()?;
+        let mut claimed = self.claimed();
+        if claimed.is_some() || !clones.is_dir() {
+            return Ok(());
+        }
+        let cannot = |error| format!("{} cannot be used: {error}", clones.display());
+        let folder = std::fs::File::open(&clones).map_err(cannot)?;
+        folder.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => format!(
+                "another process keeps its clones in {}: give this one its own with --clones",
+                clones.display()
+            ),
+            std::fs::TryLockError::Error(error) => cannot(error),
+        })?;
+        *claimed = Some(folder);
+        Ok(())
+    }
+
     /// Asks again the sessions of each clone left over in this hand's
     /// clones folder to end, and removes its state and copy once every one
     /// has. A clone left over is one whose state, `<clones>/.state/<ID>`,
@@ -1469,6 +1508,20 @@ exit 0
         assert!(left.exists());
         hands.stop();
         hands.ended().await.unwrap_or_default();
+    }
+
+    #[tokio::test]
+    async fn a_second_process_on_the_same_clones_is_refused_until_the_first_has_ended() {
+        let (_root, does) = with_harness("independent", &[]);
+        let (first, second) = (hands(does.clone()), hands(does));
+        first.start(name("m"), name("a1")).unwrap();
+        let refused = second.start(name("m"), name("w1")).unwrap_err();
+        assert!(refused.contains("--clones"), "{refused}");
+        first.stop();
+        first.ended().await.unwrap_or_default();
+        second.start(name("m"), name("w1")).unwrap();
+        second.stop();
+        second.ended().await.unwrap_or_default();
     }
 
     /// Refuses to run as root, who reads and removes what modes forbid, so

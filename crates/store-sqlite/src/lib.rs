@@ -22,6 +22,7 @@
 //! own, kept once however many minds share them.
 
 use std::collections::HashMap;
+use std::fs::{File, TryLockError};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -86,6 +87,8 @@ pub struct SqliteStore {
     appends: Mutex<Appends>,
     /// Signalled when a commit has ended.
     committed: Condvar,
+    /// The lock on a file beside the database, held until this is dropped.
+    _lock: Option<File>,
 }
 
 /// The appends of every thread, between their arrival and their return.
@@ -119,9 +122,26 @@ struct Row {
 
 impl SqliteStore {
     /// Opens the database at `path`, making it if it is not there.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be, or another process has it open: a host keeps its
+    /// minds in memory, so two over one file would each number the same
+    /// calls. The lock is on a file of its own, `<path>-lock`, so whatever
+    /// only reads the database still can.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
-        let mut store = Self::prepare(Connection::open(path).map_err(backend)?)?;
+        let mut beside = path.as_os_str().to_owned();
+        beside.push("-lock");
+        let lock = File::create(beside).map_err(backend)?;
+        lock.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => StoreError::Backend(format!(
+                "another mensor host holds {}: one host keeps its histories in a file at a time",
+                path.display()
+            )),
+            TryLockError::Error(error) => backend(error),
+        })?;
+        let mut store = Self::prepare(Connection::open(path).map_err(backend)?, Some(lock))?;
         let reader = Connection::open(path).map_err(backend)?;
         reader
             .execute_batch("PRAGMA query_only = ON;")
@@ -132,12 +152,12 @@ impl SqliteStore {
 
     /// A database in memory, which nothing outlives.
     pub fn in_memory() -> Result<Self, StoreError> {
-        Self::prepare(Connection::open_in_memory().map_err(backend)?)
+        Self::prepare(Connection::open_in_memory().map_err(backend)?, None)
     }
 
     /// Makes the tables in a new file. A file that holds other tables, or
     /// another mensor's, is refused: its rows are not these.
-    fn prepare(connection: Connection) -> Result<Self, StoreError> {
+    fn prepare(connection: Connection, lock: Option<File>) -> Result<Self, StoreError> {
         connection.execute_batch(SETTINGS).map_err(backend)?;
         let count = |sql: &str| -> Result<i64, StoreError> {
             connection
@@ -164,6 +184,7 @@ impl SqliteStore {
             reader: None,
             appends: Mutex::default(),
             committed: Condvar::new(),
+            _lock: lock,
         })
     }
 
@@ -772,6 +793,20 @@ mod tests {
         // The connection that reads writes nothing.
         let refused = store.reading().execute("DELETE FROM items", []);
         assert!(refused.is_err());
+    }
+
+    #[test]
+    fn a_file_another_host_holds_is_refused_until_it_lets_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mensor.sqlite");
+        let first = SqliteStore::open(&path).unwrap();
+        let refused = SqliteStore::open(&path).unwrap_err();
+        assert!(
+            refused.to_string().contains("another mensor host"),
+            "{refused}"
+        );
+        drop(first);
+        SqliteStore::open(&path).unwrap();
     }
 
     #[test]

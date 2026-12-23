@@ -61,7 +61,8 @@ const SCHEMA: &str = "
     CREATE INDEX knowing ON items (mind, at)
         WHERE kind IN ('summary', 'attached', 'cloned', 'released', 'forked', 'parted',
                        'branched', 'ended', 'call', 'returned');
-    CREATE INDEX keys ON items (mind, key) WHERE key IS NOT NULL;
+    -- Hashed: a key may be longer than an ordered index takes.
+    CREATE INDEX keys ON items USING hash (key) WHERE key IS NOT NULL;
     CREATE TABLE hold (
         taken bigint NOT NULL -- one more each time a host takes the schema
     );
