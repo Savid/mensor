@@ -38,6 +38,8 @@ pub trait Harness: Sized {
     const VERSION: &'static str;
     /// One sentence on what the harness drives.
     const ABOUT: &'static str;
+    /// What `stop` ends and what it leaves, as its description: a caller must be able to tell before it asks.
+    const STOPS: &'static str;
 
     /// The harness's commands. The kit adds `stop`.
     fn commands() -> Vec<Spec>;
@@ -88,13 +90,9 @@ impl Sessions {
     }
 }
 
-/// The `stop` command every harness has.
-pub fn stop_spec() -> Spec {
-    Spec::new(
-        "stop",
-        "End the session and its daemon: ask it, and kill it if it has not ended within `timeout` ms. Exits 0 once no daemon remains, 1 if it cannot make sure.",
-    )
-    .field(Field::int(
+/// The `stop` command every harness has, which does what `about` says.
+pub fn stop_spec(about: &'static str) -> Spec {
+    Spec::new("stop", about).field(Field::int(
         "timeout",
         "How long to wait for the daemon to end before killing it, in ms; 5000 if not given.",
         0,
@@ -105,7 +103,7 @@ pub fn stop_spec() -> Spec {
 /// Every command, the harness's and the kit's.
 pub fn specs<H: Harness>() -> Vec<Spec> {
     let mut all = H::commands();
-    all.push(stop_spec());
+    all.push(stop_spec(H::STOPS));
     all
 }
 

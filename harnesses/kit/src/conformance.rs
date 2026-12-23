@@ -189,7 +189,7 @@ fn past(s: &Value) -> Value {
     }
 }
 
-/// Whether the schema's policy, if it has one, is a closed, bounded object.
+/// Whether the schema's policy, if it has one, is a closed, bounded object that needs no field.
 fn policy_shape(policy: &Value) -> Result<(), String> {
     let Some(props) = policy["properties"].as_object() else {
         return Err("it has no properties".to_owned());
@@ -197,43 +197,21 @@ fn policy_shape(policy: &Value) -> Result<(), String> {
     if policy["type"] != "object" || policy["additionalProperties"] != false {
         return Err("it is not a closed object".to_owned());
     }
+    if let Some(field) = policy["required"].as_array().and_then(|r| r.first()) {
+        return Err(format!(
+            "it requires {field}, and a daemon started with no policy has none"
+        ));
+    }
     props
         .iter()
         .find_map(|(p, s)| unbounded(p, s))
         .map_or(Ok(()), Err)
 }
 
-/// The policy the check starts its daemon with: each required field at its smallest.
-fn strict_policy(policy: &Value) -> Value {
-    let required: Vec<&str> = policy["required"]
-        .as_array()
-        .map(|r| r.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let out: Map<String, Value> = policy["properties"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(name, _)| required.contains(&name.as_str()))
-        .map(|(name, s)| (name.clone(), smallest(s)))
-        .collect();
-    Value::Object(out)
-}
-
-/// Another valid policy than `strict`: one optional field taken out, or put in at its smallest.
-fn other_policy(policy: &Value, strict: &Value) -> Option<Value> {
-    let required: Vec<&str> = policy["required"]
-        .as_array()
-        .map(|r| r.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let (name, s) = policy["properties"]
-        .as_object()?
-        .iter()
-        .find(|(name, _)| !required.contains(&name.as_str()))?;
-    let mut other = strict.as_object()?.clone();
-    if other.remove(name).is_none() {
-        other.insert(name.clone(), smallest(s));
-    }
-    Some(Value::Object(other))
+/// A valid policy other than `{}`, which the check starts its daemon with: one field at its smallest.
+fn other_policy(policy: &Value) -> Option<Value> {
+    let (name, s) = policy["properties"].as_object()?.iter().next()?;
+    Some(json!({name: smallest(s)}))
 }
 
 /// Sends one request line straight to the daemon's socket and returns its reply object.
@@ -371,9 +349,7 @@ fn check_in(bin: &Path, root: &Path, report: &mut Report) {
         "the policy is in the schema: closed and bounded",
         policy.map_or(Ok(()), policy_shape),
     );
-    let strict = policy.map_or_else(|| json!({}), strict_policy);
-    let strict_arg = strict.to_string();
-    let other = policy.and_then(|p| other_policy(p, &strict));
+    let other = policy.and_then(other_policy);
 
     let dir = root.join("session");
     let dir_arg = dir.to_string_lossy().into_owned();
@@ -392,7 +368,7 @@ fn check_in(bin: &Path, root: &Path, report: &mut Report) {
     let request = json!({"cmd": probe_name}).to_string();
     let mut start = vec!["--dir", &dir_arg, "--json"];
     if policy.is_some() {
-        start.extend(["--policy", &strict_arg]);
+        start.extend(["--policy", "{}"]);
     }
     start.extend(["request", &request]);
     match run(bin, &start) {
@@ -467,7 +443,7 @@ fn check_in(bin: &Path, root: &Path, report: &mut Report) {
     );
     report.record(
         "a request with the daemon's policy is taken",
-        held(send(&socket, &json!({"cmd": probe_name, "policy": strict}))),
+        held(send(&socket, &json!({"cmd": probe_name, "policy": {}}))),
     );
     for c in &commands {
         let name = c["name"].as_str().unwrap_or("?");
@@ -597,15 +573,14 @@ mod tests {
     }
 
     #[test]
-    fn the_strict_policy_holds_only_what_is_required() {
-        let policy = json!({"type": "object", "additionalProperties": false, "required": ["r"], "properties": {
-            "r": {"type": "integer", "minimum": 2, "maximum": 4},
-            "q": {"type": "boolean"},
+    fn a_policy_is_closed_and_requires_nothing() {
+        let mut policy = json!({"type": "object", "additionalProperties": false, "required": [], "properties": {
+            "n": {"type": "integer", "minimum": 2, "maximum": 4},
         }});
-        let strict = strict_policy(&policy);
-        assert_eq!(strict, json!({"r": 2}));
-        assert_ne!(other_policy(&policy, &strict).unwrap(), strict);
-        assert!(policy_shape(&policy).is_ok());
+        assert_eq!(policy_shape(&policy), Ok(()));
+        assert_eq!(other_policy(&policy), Some(json!({"n": 2})));
+        policy["required"] = json!(["n"]);
+        assert!(policy_shape(&policy).unwrap_err().contains("requires"));
     }
 
     #[test]

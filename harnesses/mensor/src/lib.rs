@@ -47,6 +47,8 @@ impl Harness for Mensor {
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const ABOUT: &'static str = "A mensor deployment of this session's own: make minds, each with a hand and a model \
 the policy allows, ask them and wait for their answers, read and interrupt them, and end them.";
+    const STOPS: &'static str = "End the whole deployment: its host, every mind on it, at work or not, and their \
+hands. Their directories and histories stay on disk, and no session opens them again. `mind_end` ends one mind.";
 
     fn commands() -> Vec<Spec> {
         let mind = || {

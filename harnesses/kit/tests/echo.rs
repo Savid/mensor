@@ -88,7 +88,15 @@ fn the_daemon_keeps_its_startup_policy() {
         out.contains("the daemon runs with another policy; stop it first"),
         "{out}"
     );
-    assert_eq!(run(&["--policy", &at, "stop"]).0, Some(0));
+    // Even one the policy schema does not take, which refuses every other command, and says so in JSON too.
+    let broken = r#"{"deny":[1]}"#;
+    let (code, out, _) = run(&["--json", "--policy", broken, "look"]);
+    let refused: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!((code, &refused["code"]), (Some(64), &Value::from(64)));
+    assert_eq!(
+        run(&["--policy", broken, "stop"]),
+        (Some(0), "[done: stopped]\n".to_owned(), String::new())
+    );
     // The next daemon starts with the file's policy.
     assert_eq!(run(&["--policy", &at, "say", "you"]).0, Some(0));
     assert_eq!(run(&["say", "no"]).0, Some(64));
@@ -263,6 +271,9 @@ fn a_daemon_that_cannot_open_is_reported_at_once() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(out.status.code(), Some(1));
     let said = String::from_utf8_lossy(&out.stderr);
-    assert!(said.contains("the daemon did not start;"), "{said}");
+    assert!(
+        said.contains("the daemon did not start: echo-harness: told not to open"),
+        "{said}"
+    );
     assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
 }

@@ -83,10 +83,7 @@ pub fn parse<H: Harness>(args: &[String]) -> Result<Args, String> {
             }
             Some("--json") => json = true,
             Some("--policy") => {
-                let text = rest.next().ok_or("--policy needs a JSON object or @FILE")?;
-                let value = policy::read(text)?;
-                policy::check(&H::policy_spec(), &value)?;
-                policy = Some(value);
+                policy = Some(rest.next().ok_or("--policy needs a JSON object or @FILE")?);
             }
             Some(option) if option.starts_with("--") => return Err(format!("no option {option}")),
             Some(command) => break command,
@@ -124,6 +121,15 @@ pub fn parse<H: Harness>(args: &[String]) -> Result<Args, String> {
             What::Request(value)
         }
     };
+    // `stop` ends a daemon whatever the policy, so one that is not valid does not keep it from that.
+    let policy = match policy {
+        Some(text) if !stops(&what) => {
+            let value = policy::read(text)?;
+            policy::check(&H::policy_spec(), &value)?;
+            Some(value)
+        }
+        _ => None,
+    };
     Ok(Args {
         dir,
         json,
@@ -132,22 +138,47 @@ pub fn parse<H: Harness>(args: &[String]) -> Result<Args, String> {
     })
 }
 
+/// Whether it asks for the daemon's end.
+fn stops(what: &What) -> bool {
+    matches!(what, What::Request(request) if request["cmd"] == "stop")
+}
+
 /// The whole program for harness `H`: parses `std::env::args`, runs, and returns the exit code.
 pub fn main<H: Harness>() -> i32 {
     let mut args = Vec::new();
     for arg in std::env::args_os().skip(1) {
         match arg.into_string() {
             Ok(arg) => args.push(arg),
-            Err(_) => return usage::<H>("arguments must be UTF-8; write other bytes as \\xHH"),
+            Err(_) => {
+                return usage::<H>(&args, "arguments must be UTF-8; write other bytes as \\xHH");
+            }
         }
     }
     match parse::<H>(&args) {
         Ok(args) => run::<H>(&args),
-        Err(why) => usage::<H>(&why),
+        Err(why) => usage::<H>(&args, &why),
     }
 }
 
-fn usage<H: Harness>(why: &str) -> i32 {
+/// Whether the options among `args`, which did not parse, ask for JSON.
+fn json_asked(args: &[String]) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" => return true,
+            "--dir" | "--policy" => drop(args.next()),
+            option if option.starts_with("--") => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Refuses a command line: how the harness is used, for a person, and with `--json` the refusal as a reply too.
+fn usage<H: Harness>(args: &[String], why: &str) -> i32 {
+    if json_asked(args) {
+        print_reply(&Reply::refused(why));
+    }
     let _ = writeln!(
         std::io::stderr(),
         "{}: {why}\n{}",
@@ -201,7 +232,7 @@ fn absent(e: &std::io::Error) -> bool {
 }
 
 fn client<H: Harness>(args: &Args, request: &Value) -> i32 {
-    if request.get("cmd").and_then(Value::as_str) == Some("stop") {
+    if stops(&args.what) {
         return stop::<H>(args, request);
     }
     let line = match ask(args, request) {
@@ -209,13 +240,7 @@ fn client<H: Harness>(args: &Args, request: &Value) -> i32 {
         Err(why) => {
             let code = fail::<H>(format_args!("{why}"));
             if args.json {
-                let reply = Reply::error(why);
-                if let Ok(text) = serde_json::to_string(&reply) {
-                    let _ = write_out(
-                        &mut std::io::stdout().lock(),
-                        format!("{text}\n").as_bytes(),
-                    );
-                }
+                print_reply(&Reply::error(why));
             }
             return code;
         }
@@ -262,18 +287,18 @@ pub fn human(reply: &Reply) -> String {
 /// Sends one request and reads its reply line, starting a daemon if none answers.
 fn ask(args: &Args, request: &Value) -> Result<String, String> {
     let paths = Paths::new(&args.dir);
+    // What the log held before is no part of why this request fails.
+    let before = std::fs::metadata(&paths.log).map_or(0, |log| log.len());
     let stream = connect(args).map_err(|e| format!("cannot reach the daemon: {e}"))?;
     exchange(&stream, args, request, REPLY_TIMEOUT).map_err(|why| match why {
         Exchange::Closed => format!(
-            "the daemon closed the connection without a reply; the end of {}: {}",
-            paths.log.display(),
-            log_tail(&paths.log)
+            "the daemon closed the connection without a reply; its log since: {}",
+            log_tail(&paths.log, before)
         ),
         Exchange::Late => format!(
-            "the daemon did not answer within {} s; the end of {}: {}",
+            "the daemon did not answer within {} s; its log since: {}",
             REPLY_TIMEOUT.as_secs(),
-            paths.log.display(),
-            log_tail(&paths.log)
+            log_tail(&paths.log, before)
         ),
         Exchange::Failed(why) => why,
     })
@@ -353,11 +378,7 @@ fn stop<H: Harness>(args: &Args, request: &Value) -> i32 {
             Err(why) => {
                 let code = fail::<H>(format_args!("{why}"));
                 if args.json {
-                    let _ = write_out(
-                        &mut std::io::stdout().lock(),
-                        (serde_json::to_string(&Reply::error(why)).unwrap_or_default() + "\n")
-                            .as_bytes(),
-                    );
+                    print_reply(&Reply::error(why));
                 }
                 return code;
             }
@@ -394,11 +415,11 @@ fn stop<H: Harness>(args: &Args, request: &Value) -> i32 {
     }
 }
 
-/// The daemon log's last lines, at most `LOG_TAIL` bytes of them joined with ` | `.
-fn log_tail(path: &Path) -> String {
+/// The daemon log's last lines past its first `from` bytes, at most `LOG_TAIL` bytes of them joined with ` | `.
+fn log_tail(path: &Path, from: u64) -> String {
     let read = std::fs::File::open(path).and_then(|mut file| {
         let len = file.seek(SeekFrom::End(0))?;
-        file.seek(SeekFrom::Start(len.saturating_sub(LOG_TAIL)))?;
+        file.seek(SeekFrom::Start(len.saturating_sub(LOG_TAIL).max(from)))?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         Ok(bytes)
@@ -464,6 +485,7 @@ fn start(args: &Args) -> std::io::Result<()> {
         .create(true)
         .append(true)
         .open(&paths.log)?;
+    let before = log.metadata()?.len();
     // The daemon's output is a socket, so its `ready` line can be awaited with a timeout.
     let (ready, output) = UnixStream::pair()?;
     ready.set_read_timeout(Some(START_TIMEOUT))?;
@@ -482,8 +504,12 @@ fn start(args: &Args) -> std::io::Result<()> {
     // The command keeps its own copy of the daemon's end of the socket: without this, a daemon that exits before
     // `ready` leaves the line unanswered until the timeout.
     drop(serve);
-    let failed =
-        |why: &str| std::io::Error::other(format!("the daemon {why}; see {}", paths.log.display()));
+    let failed = |why: &str| {
+        std::io::Error::other(format!(
+            "the daemon {why}: {}",
+            log_tail(&paths.log, before)
+        ))
+    };
     let mut line = String::new();
     match BufReader::new(&ready).read_line(&mut line) {
         Ok(_) if line.trim_end() == "ready" => Ok(()),
@@ -499,6 +525,16 @@ fn start(args: &Args) -> std::io::Result<()> {
             let _ = child.wait();
             Err(failed("did not start"))
         }
+    }
+}
+
+/// Prints a reply of the client's own as JSON; what cannot be printed is lost.
+fn print_reply(reply: &Reply) {
+    if let Ok(text) = serde_json::to_string(reply) {
+        let _ = write_out(
+            &mut std::io::stdout().lock(),
+            format!("{text}\n").as_bytes(),
+        );
     }
 }
 
@@ -521,6 +557,7 @@ mod tests {
         const NAME: &'static str = "fake-harness";
         const VERSION: &'static str = "0";
         const ABOUT: &'static str = "A fake.";
+        const STOPS: &'static str = "End it.";
 
         fn commands() -> Vec<Spec> {
             vec![

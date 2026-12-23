@@ -2190,6 +2190,8 @@ impl Harness for Phone {
     const NAME: &'static str = "android-harness";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const ABOUT: &'static str = "The screen of the Android device it runs on: look, screenshot, tap, swipe, type, keys, launch and wait, and steps of them in one request; and net, Chrome's traffic recorded while it is in front. Coordinates are screen units, the pixels of a full screenshot (longer edge at most 1568).";
+    const STOPS: &'static str =
+        "End this session with the phone. Its screen and apps are left as they are.";
 
     fn commands() -> Vec<Spec> {
         let mut commands = screen_commands();

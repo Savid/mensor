@@ -37,6 +37,7 @@ impl Harness for Echo {
     const NAME: &'static str = "echo-harness";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const ABOUT: &'static str = "Says back what it is told.";
+    const STOPS: &'static str = "End the session: what was said is forgotten.";
 
     fn commands() -> Vec<Spec> {
         let mut commands = vec![

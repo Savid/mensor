@@ -326,7 +326,7 @@ mod tests {
             specs: vec![
                 Spec::new("look", "Look."),
                 Spec::new("wait", "Wait.").field(Field::int("ms", "How long.", 1, 10).required()),
-                crate::stop_spec(),
+                crate::stop_spec("Stop."),
             ],
             policy_args: crate::policy::check(&policy_spec, &policy).unwrap(),
             policy_spec,

@@ -188,6 +188,8 @@ impl Harness for Browser {
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const ABOUT: &'static str = "A headless Chromium the daemon owns: pages read as accessibility trees with refs to \
                                  act on, screenshots, tabs and history.";
+    const STOPS: &'static str =
+        "Close the browser, with every tab. The next command starts another.";
 
     fn commands() -> Vec<Spec> {
         vec![

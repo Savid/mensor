@@ -26,6 +26,9 @@ const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 /// Bytes read from the pipe at a time.
 const CHUNK: usize = 64 * 1024;
 
+/// How long a closed pipe waits for the browser's exit to be told instead: past the last words `launch` waits for.
+const EXITING: Duration = Duration::from_millis(500);
+
 /// One CDP request: its parameters, its method's name, and what it answers.
 pub(crate) trait Method: Serialize {
     /// Such as `Page.navigate`.
@@ -396,6 +399,8 @@ pub(crate) fn over_pipe(
                     return;
                 }
             }
+            // A browser that exits closes its pipe first: what watches it says how it exited, and its last words.
+            std::thread::sleep(EXITING);
             reading.close("the browser closed its pipe");
         })
         .map_err(|e| format!("no thread for the browser's pipe: {e}"))?;

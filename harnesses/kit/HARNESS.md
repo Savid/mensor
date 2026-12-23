@@ -54,6 +54,8 @@ The harness names no caller, and depends on nothing that calls it.
 - `--json` prints the reply object. Without it, the client prints `view`, then `[reason: detail]` when there is a
   detail.
 - `--policy` is the startup policy: a JSON object, or `@FILE` holding one. See Policy.
+- A command line that asks for nothing the harness has exits 64 with nothing done, and says why and how it is used on
+  standard error; with `--json`, it prints that refusal as a reply too.
 - A command's fields are `--name value`; a list repeats its option; a flag takes no value. One field may be the
   command's operand: after the first operand, every argument is an operand, so operands may start with `-`.
 
@@ -62,12 +64,13 @@ The harness names no caller, and depends on nothing that calls it.
 Policy values come from the caller's configuration, once, when the daemon starts.
 
 - A harness declares its policy's fields like a command's. `schema` prints them as a top-level `"policy"`: a closed
-  JSON Schema object, every field bounded. A harness with no policy has no `"policy"`.
+  JSON Schema object, every field bounded and none required, since `{}` is a policy too. A harness with no policy has
+  no `"policy"`.
 - A daemon started on demand gets the client's `--policy`, checked against that schema, and keeps it for its life.
   Started without one, its policy is `{}`.
 - The client gives the same `--policy` on every call, and sends it in the request as `"policy"`. A daemon running
   with another refuses the request (64, `the daemon runs with another policy; stop it first`). Without `--policy`,
-  a client takes whatever policy the daemon runs with. `stop` goes through with any policy.
+  a client takes whatever policy the daemon runs with. `stop` goes through with any policy, valid or not.
 
 ## Sessions
 
@@ -94,7 +97,8 @@ code. A session directory belongs to one caller, and stopping it ends whatever d
   is removed first; holding the lock proves no daemon owns it): `{"pid", "start", "nonce"}`. `start` is the
   process's start time in clock ticks since boot (`/proc/<pid>/stat` field 22), `nonce` 128 random bits it keeps in
   memory. On exit it removes the record only if the nonce is still its own.
-- **Stop.** `stop [--timeout MS]`, 5000 by default, at most 600000, with any policy:
+- **Stop.** A harness says what its `stop` ends and what it leaves, as the command's description. `stop [--timeout
+  MS]`, 5000 by default, at most 600000, with any policy:
   1. Asks the daemon over the socket, and waits until no one holds `sock.lock` and the recorded process is gone.
   2. Past the deadline, kills the daemon's process group (or the daemon alone, if it leads none) with `SIGKILL`, when
      the record's pid still runs with the record's start time, so a reused pid is never killed; otherwise `stop` says
@@ -116,7 +120,8 @@ its policy names, on threads of its own, so that its environment can be watched 
 never changes the environment or the daemon's memory, takes no policy or command, and serves nothing a command could
 not read; it sends the daemon's secrets only to the environment the daemon started. It is mode 0600 and ends with the
 daemon. Only errors go to the log. A panic in a command becomes an `error` reply; the daemon serves on. The client
-starts it detached, in its own session and process group (see Lifecycle), and waits for its `ready` line.
+starts it detached, in its own session and process group (see Lifecycle), and waits for its `ready` line; when that
+does not come, it exits 1 with what the daemon logged.
 
 ## Request
 
@@ -153,8 +158,8 @@ bytes; the whole request line is bounded in bytes, at 64 KiB.
 
 The client exits 6 when it cannot print a reply, and 1 when it cannot reach a daemon. The code is always the reason's.
 
-- `trace` holds at most 200 events of at most 400 bytes of text each. A last `dropped` event counts what did not
-  fit.
+- `trace` holds at most 200 events of at most 400 bytes of text each. Past them the oldest go, and a first `dropped`
+  event counts those.
 - `media` holds at most 4 images, each `image/png`, `image/jpeg` or `image/webp` and at most 4 MiB of standard
   base64.
 - The reply line, newline included, is at most 17 MiB: the media at their bound and 1 MiB for the rest. The
@@ -186,7 +191,7 @@ The client exits 6 when it cannot print a reply, and 1 when it cannot reach a da
   `GOLDENS_WRITE=1 cargo test -p <harness>` and review the diff.
 - Fakes stand in for the environment where a real one is slow or unavailable; real ones run where they are cheap.
 - `harness-kit-conformance <binary>` checks any harness against this contract: the schema bounds every input and
-  the policy, `sessions` is `independent` or `shared`, out-of-bounds requests are refused, the reply's shape and
+  the policy, which requires no field, `sessions` is `independent` or `shared`, out-of-bounds requests are refused, the reply's shape and
   codes, that `stop` exits 0, leaves no socket, lock or record and is idempotent, and that a request with another
   policy is refused.
 - The kit's own tests wedge a daemon (the echo example's `hang`, offered only with `ECHO_HARNESS_HANG` set) and

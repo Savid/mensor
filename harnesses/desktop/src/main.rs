@@ -124,6 +124,8 @@ impl Harness for Desktop {
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const ABOUT: &'static str =
         "A shared desktop. Look for accessible elements or take a screenshot before input.";
+    const STOPS: &'static str =
+        "End this session with the desktop. Its windows are left as they are.";
 
     fn commands() -> Vec<Spec> {
         spec::commands()

@@ -114,6 +114,7 @@ impl Harness for Amp {
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const ABOUT: &'static str = "Amp threads, each an agent working on its own in a cloud sandbox (an orb) on a project: \
 start one, follow it up, wait for it to settle and read its answer.";
+    const STOPS: &'static str = "End this session. Every thread it started keeps running.";
 
     fn commands() -> Vec<Spec> {
         let thread = || Field::line("thread", "The thread, `T-…`.", 3, 80).required();

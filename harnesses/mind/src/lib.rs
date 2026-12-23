@@ -24,6 +24,7 @@ impl Harness for Minds {
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const ABOUT: &'static str = "mensor minds, each a model with hands that works through prompts: list them, ask \
 one and wait for its answer, read its history and interrupt it.";
+    const STOPS: &'static str = "End this session with the host. Every mind carries on.";
 
     fn commands() -> Vec<Spec> {
         minds_client::commands(

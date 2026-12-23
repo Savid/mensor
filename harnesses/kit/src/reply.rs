@@ -93,7 +93,7 @@ pub struct Event {
     pub text: String,
 }
 
-/// What happened during an action, bounded: past `TRACE_EVENTS` events, the rest are counted, and the reply ends
+/// What happened during an action, bounded: past `TRACE_EVENTS` events, the oldest are dropped, and the reply begins
 /// with one `dropped` event that says how many.
 #[derive(Debug)]
 pub struct Trace {
@@ -120,9 +120,10 @@ impl Trace {
 
     /// Records one event; its text is cut to `TRACE_TEXT` bytes at a character boundary.
     pub fn push(&mut self, event: &str, text: &str) {
+        // Room is kept for the `dropped` event.
         if self.events.len() + 1 >= TRACE_EVENTS {
+            self.events.remove(0);
             self.dropped += 1;
-            return;
         }
         self.events.push(Event {
             ms: u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -143,11 +144,12 @@ impl Trace {
 
     fn finish(mut self) -> Vec<Event> {
         if self.dropped > 0 {
-            self.events.push(Event {
-                ms: u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            let dropped = Event {
+                ms: 0,
                 event: "dropped".to_owned(),
-                text: format!("{} more events", self.dropped),
-            });
+                text: format!("{} earlier events", self.dropped),
+            };
+            self.events.insert(0, dropped);
         }
         self.events
     }
@@ -345,11 +347,12 @@ mod tests {
         let events = Reply::new(Reason::Done, "").trace(trace).trace;
         assert_eq!(events.len(), TRACE_EVENTS);
         assert!(events.iter().all(|e| e.text.len() <= TRACE_TEXT));
-        let last = events.last().unwrap();
         assert_eq!(
-            (last.event.as_str(), last.text.as_str()),
-            ("dropped", "11 more events")
+            (events[0].event.as_str(), events[0].text.as_str()),
+            ("dropped", "11 earlier events")
         );
+        assert!(events[1].text.starts_with("11é"));
+        assert!(events[TRACE_EVENTS - 1].text.starts_with("209é"));
     }
 
     #[test]

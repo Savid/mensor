@@ -662,6 +662,8 @@ impl Harness for Tty {
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const ABOUT: &'static str =
         "Any program in a pseudo-terminal: a shell, a REPL, an installer, a full-screen program.";
+    const STOPS: &'static str = "End the terminal: its program, and every process still running in it, background jobs \
+included. The next command begins with no program.";
 
     fn commands() -> Vec<Spec> {
         vec![
@@ -685,7 +687,7 @@ impl Harness for Tty {
                 "send",
                 "Type keys, a line at a time: after each Enter, wait until output is quiet, and stop at a guarded prompt before typing more. Escapes: \\e Escape, \\r Enter, \\n, \\t, \\\\ and \\xHH (\\x03 is Ctrl-C).",
             )
-            .field(Field::line("keys", "The keys, in escape syntax.", 1, KEYS_MAX).required())
+            .field(Field::text("keys", "The keys, in escape syntax.", 1, KEYS_MAX).required())
             .field(guard_field())
             .field(Field::int("quiet_ms", "How long output must be quiet after each line (default 200).", 10, QUIET_MAX_MS))
             .field(timeout_field(SEND_TIMEOUT_MS))
