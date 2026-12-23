@@ -280,7 +280,7 @@ impl Client {
         let wait = args.int("timeout_ms").unwrap_or(WAIT_MS).max(LEAST_WAIT_MS);
         let until = began + Duration::from_millis(wait);
         let chars = chars(args);
-        let mut status = match self.api.mind(mind, began + CALL) {
+        let mut status = match self.api.mind(mind, until.max(began + CALL)) {
             Ok(status) => status,
             Err(failure) => return Self::failed(&failure),
         };

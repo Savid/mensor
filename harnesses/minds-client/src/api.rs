@@ -275,12 +275,12 @@ impl Api {
         body: Option<&Value>,
         until: Instant,
     ) -> Result<Vec<u8>, Failure> {
-        let until = until.min(Instant::now() + REQUEST);
+        // A request cut at `REQUEST` with the caller's time left is one that got no answer, not one that came late.
         let mut child = self.spawn(
             method,
             path,
             body,
-            until,
+            until.min(Instant::now() + REQUEST),
             &[
                 "--header",
                 "Accept: application/json",
