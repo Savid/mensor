@@ -8,8 +8,8 @@
 //! append are written in a transaction of their own.
 
 use mensor_hand::{Core, FileSystem, FsFuture};
-use mensor_mind::{Item, Outcome};
-use mensor_object::{Storage, StorageError, Stored, image_data, rows, window, with_image_data};
+use mensor_mind::Item;
+use mensor_object::{Storage, StorageError, Stored, rows};
 use worker::{
     Date, SqlStorage, SqlStorageValue, State,
     js_sys::{Function, Reflect},
@@ -18,14 +18,11 @@ use worker::{
 
 /// The tables, made when an object is first constructed. Beside an item
 /// its row holds when it was stored, its type, and the key of a prompt
-/// that has one. The data of the images an item carries is kept apart, in
-/// `media`, as a JSON array with one string for each: a history page or an
-/// event reads `items` alone.
+/// that has one.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS items (
     at INTEGER PRIMARY KEY, time INTEGER NOT NULL, kind TEXT NOT NULL, key TEXT, item TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS media (at INTEGER PRIMARY KEY, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS summaries ON items (at) WHERE kind = 'summary';
 CREATE INDEX IF NOT EXISTS keys ON items (key) WHERE key IS NOT NULL;
 CREATE TABLE IF NOT EXISTS hand (id INTEGER PRIMARY KEY CHECK (id = 0), core TEXT NOT NULL);
@@ -59,32 +56,11 @@ fn text(value: Option<SqlStorageValue>) -> Result<String, String> {
     }
 }
 
-/// Whether `item` is a result that shows images, whose data `media` holds.
-fn shows_images(item: &Item) -> bool {
-    matches!(
-        item,
-        Item::Outcome {
-            outcome: Outcome::Shown { .. },
-            ..
-        }
-    )
-}
-
-/// One item, from the first column of a row, with the data of its images
-/// from the second when the query selects one. A null there is an item with
-/// no `media` row: one with no images.
+/// One item, from the first column of a row.
 fn item(row: Vec<SqlStorageValue>) -> Result<Item, StorageError> {
-    let mut columns = row.into_iter();
-    let item = text(columns.next()).map_err(StorageError)?;
-    let item: Item = serde_json::from_str(&item)
-        .map_err(|error| StorageError(format!("a stored item is not one: {error}")))?;
-    match columns.next() {
-        Some(SqlStorageValue::Null) if shows_images(&item) => Err(StorageError(
-            "the data of a stored item's images is missing".into(),
-        )),
-        None | Some(SqlStorageValue::Null) => Ok(item),
-        data => with_image_data(item, &text(data).map_err(StorageError)?),
-    }
+    let item = text(row.into_iter().next()).map_err(StorageError)?;
+    serde_json::from_str(&item)
+        .map_err(|error| StorageError(format!("a stored item is not one: {error}")))
 }
 
 /// What the history is kept in: statements, and transactions of them.
@@ -199,7 +175,7 @@ impl<D: Database> Storage for SqlStore<D> {
             Some(Item::Summary { from, .. }) => *from,
             _ => 0,
         };
-        let items = window(self, from)?;
+        let items = self.read(from, usize::MAX)?;
 
         let hand = self
             .db
@@ -224,49 +200,29 @@ impl<D: Database> Storage for SqlStore<D> {
         let now = self.db.now();
         let mut rows = Vec::with_capacity(items.len());
         for (at, item) in (self.length..).zip(items) {
-            let data = image_data(item);
-            let bare = data.as_ref().map(|_| item.without_image_data());
-            let written = serde_json::to_string(bare.as_ref().unwrap_or(item))
+            let written = serde_json::to_string(item)
                 .map_err(|error| StorageError(format!("an item could not be written: {error}")))?;
             let key = item.key().map_or(SqlStorageValue::Null, Into::into);
-            rows.push((at, item.kind(), key, written, data));
+            rows.push((at, item.kind(), key, written));
         }
         let count = i64::try_from(rows.len()).unwrap_or(i64::MAX);
         let db = &self.db;
         let mut rows = Some(rows);
         let mut write = || -> Result<(), String> {
-            for (at, kind, key, written, data) in rows.take().unwrap_or_default() {
+            for (at, kind, key, written) in rows.take().unwrap_or_default() {
                 db.run(
                     "INSERT INTO items (at, time, kind, key, item) VALUES (?, ?, ?, ?, ?)",
                     vec![at.into(), now.into(), kind.into(), key, written.into()],
                 )?;
-                if let Some(data) = data {
-                    db.run(
-                        "INSERT INTO media (at, data) VALUES (?, ?)",
-                        vec![at.into(), data.into()],
-                    )?;
-                }
             }
             Ok(())
         };
-        // An item kept without the media row it names would be read with
-        // no image data: both are written, or neither.
         self.db.atomically(&mut write).map_err(StorageError)?;
         self.length += count;
         Ok(())
     }
 
     fn read(&self, from: u64, limit: usize) -> Result<Vec<Item>, StorageError> {
-        let from = i64::try_from(from).unwrap_or(i64::MAX);
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        self.items(
-            "SELECT items.item, media.data FROM items LEFT JOIN media ON media.at = items.at \
-             WHERE items.at >= ? ORDER BY items.at LIMIT ?",
-            vec![from.into(), limit.into()],
-        )
-    }
-
-    fn listed(&self, from: u64, limit: usize) -> Result<Vec<Item>, StorageError> {
         let from = i64::try_from(from).unwrap_or(i64::MAX);
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         self.items(
@@ -386,50 +342,39 @@ impl FileSystem for SqlFiles {
 mod tests {
     use std::cell::RefCell;
 
-    use mensor_mind::Image;
-    use mensor_protocol::Media;
-
     use super::*;
 
-    /// Rows by table, and the most image data a `media` row takes, as a
+    /// The places of the items kept, and the longest an item may be, as a
     /// Durable Object's `SQLite` refuses a value over 2 MB.
-    #[derive(Default)]
     struct Fake {
         items: RefCell<Vec<i64>>,
-        media: RefCell<Vec<i64>>,
         largest: usize,
     }
 
     impl Database for Fake {
         fn run(
             &self,
-            query: &str,
+            _query: &str,
             bindings: Vec<SqlStorageValue>,
         ) -> Result<Vec<Vec<SqlStorageValue>>, String> {
-            let at = match bindings.first() {
-                Some(SqlStorageValue::Integer(at)) => *at,
-                _ => return Ok(Vec::new()),
-            };
-            if query.starts_with("INSERT INTO items") {
-                self.items.borrow_mut().push(at);
-            } else if query.starts_with("INSERT INTO media") {
-                match bindings.get(1) {
-                    Some(SqlStorageValue::String(data)) if data.len() > self.largest => {
-                        return Err("string or blob too big: SQLITE_TOOBIG".into());
-                    }
-                    _ => self.media.borrow_mut().push(at),
+            match (bindings.first(), bindings.last()) {
+                (_, Some(SqlStorageValue::String(item))) if item.len() > self.largest => {
+                    Err("string or blob too big: SQLITE_TOOBIG".into())
                 }
+                (Some(SqlStorageValue::Integer(at)), _) => {
+                    self.items.borrow_mut().push(*at);
+                    Ok(Vec::new())
+                }
+                _ => Ok(Vec::new()),
             }
-            Ok(Vec::new())
         }
 
         /// As `transactionSync` does: what failed work wrote is undone.
         fn atomically(&self, work: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
-            let before = (self.items.borrow().clone(), self.media.borrow().clone());
+            let before = self.items.borrow().clone();
             let ran = work();
             if ran.is_err() {
-                *self.items.borrow_mut() = before.0;
-                *self.media.borrow_mut() = before.1;
+                *self.items.borrow_mut() = before;
             }
             ran
         }
@@ -439,55 +384,22 @@ mod tests {
         }
     }
 
-    fn shown(data: &str) -> Item {
-        Item::Outcome {
-            tool_use: "tu_1".into(),
-            call: Some(1),
-            outcome: Outcome::Shown {
-                output: serde_json::json!({"drawn": true}),
-                media: vec![Image {
-                    bytes: 3,
-                    sha256: String::new(),
-                    media: Media {
-                        media_type: "image/png".into(),
-                        width: 1,
-                        height: 1,
-                        data: data.into(),
-                    },
-                }],
-            },
-        }
-    }
-
     #[test]
-    fn an_item_whose_image_data_cannot_be_stored_is_not_stored_either() {
+    fn items_appended_together_are_all_stored_or_none_is() {
+        let ended = |tool_use: String| Item::Outcome {
+            tool_use,
+            call: Some(1),
+            outcome: mensor_mind::Outcome::Output(serde_json::Value::Null),
+        };
         let mut store = SqlStore::new(Fake {
-            largest: 8,
-            ..Fake::default()
+            items: RefCell::default(),
+            largest: 200,
         });
-        let failed = store.append(&[Item::Trimmed { before: 0 }, shown(&"A".repeat(16))]);
+        let failed = store.append(&[ended("tu_1".into()), ended("x".repeat(200))]);
         assert!(failed.is_err());
         assert_eq!(*store.db.items.borrow(), Vec::<i64>::new());
-        assert_eq!(*store.db.media.borrow(), Vec::<i64>::new());
         // The next append takes the place the failed one did not.
-        store.append(&[shown("AAAA")]).unwrap();
+        store.append(&[ended("tu_1".into())]).unwrap();
         assert_eq!(*store.db.items.borrow(), [0]);
-        assert_eq!(*store.db.media.borrow(), [0]);
-    }
-
-    #[test]
-    fn an_item_read_without_the_data_of_its_images_is_refused() {
-        let bare = serde_json::to_string(&shown("AAAA").without_image_data()).unwrap();
-        let read = item(vec![bare.clone().into(), SqlStorageValue::Null]);
-        assert_eq!(
-            read,
-            Err(StorageError(
-                "the data of a stored item's images is missing".into()
-            ))
-        );
-        // Listed alone, with no column for the data, it is read as it is.
-        assert!(item(vec![bare.into()]).is_ok());
-        let none = serde_json::to_string(&Item::Trimmed { before: 0 }).unwrap();
-        assert!(item(vec![none.into(), SqlStorageValue::Null]).is_ok());
     }
 }

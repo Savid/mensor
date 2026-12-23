@@ -152,12 +152,6 @@ impl<S: Storage> Object<S> {
         self.storage.read(from, limit)
     }
 
-    /// As [`Object::read`], with the data of every image left out: what a
-    /// history page or an event needs.
-    pub fn listed(&self, from: u64, limit: usize) -> Result<Vec<Item>, StorageError> {
-        self.storage.listed(from, limit)
-    }
-
     /// What the mind is doing.
     pub fn state(&self) -> State {
         self.mind.state()

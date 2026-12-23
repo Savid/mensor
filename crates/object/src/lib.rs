@@ -56,6 +56,4 @@ pub mod rows;
 mod storage;
 
 pub use object::{LOCAL, Model, Object, PromptError, Work, step};
-pub use storage::{
-    MemoryStorage, Storage, StorageError, Stored, image_data, window, with_image_data,
-};
+pub use storage::{MemoryStorage, Storage, StorageError, Stored};
