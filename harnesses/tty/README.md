@@ -24,9 +24,9 @@ With `--json` every reply is the contract's envelope: `view` is the screen; `fac
 |---|---|---|
 | `start` | `argv` (operand), `rows` 2–200, `cols` 10–500, `cwd`, `plain`, `clean`, `timeout_ms` | done at the prompt (integrated shells) or once output is quiet; ended; bound |
 | `look` | | done |
-| `send` | `keys` (operand, escapes `\e \r \n \t \\ \xHH`), `guard`, `quiet_ms`, `timeout_ms` | done; guard (keys after the prompt are not sent); ended; bound |
+| `send` | `keys` (operand, escapes `\e \r \n \t \\ \xHH`), `guard`, `quiet_ms`, `timeout_ms` | done; guard (keys after the prompt are not sent); ended; bound (also when the program takes no more keys, saying how many went) |
 | `run` | `line` (operand), `guard`, `timeout_ms` | done with `exit N`; guard; bound (still running); ended |
-| `wait` | `text`, `gone`, `quiet_ms`, `guard`, `timeout_ms` | done; changed (with no target); guard; ended; bound |
+| `wait` | `text`, `gone`, `quiet_ms`, `guard`, `timeout_ms` | done, saying which; guard; ended; bound. With no target: changed once the screen is not the one last shown, at once if it is not already; done at once when an integrated shell is at its prompt with nothing new |
 | `stop` | | done |
 
 Exit codes: 0 done, 2 changed, guard or bound, 3 ended, 64 refused, 1 error.

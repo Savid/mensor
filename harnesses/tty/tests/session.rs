@@ -210,6 +210,39 @@ fn wait_for_text_and_for_quiet() {
     assert_eq!((code, detail(&r)), (0, "quiet".to_owned()), "{r}");
     let (code, r) = s.call(&["wait", "--text", "NEVER", "--timeout_ms", "200"]);
     assert_eq!((code, reason(&r)), (2, "bound"));
+    let (code, r) = s.call(&["wait", "--text", "NEVER", "--quiet_ms", "100"]);
+    assert_eq!((code, detail(&r)), (0, "quiet".to_owned()), "{r}");
+    // With nothing named: at once at a prompt with nothing new, and at once with what came since the last reply.
+    let (code, r) = s.call(&["wait"]);
+    let at_prompt = "the shell is at its prompt".to_owned();
+    assert_eq!((code, detail(&r)), (0, at_prompt), "{r}");
+    s.call(&["send", "--quiet_ms", "10", "sleep 0.3; echo LATE\\r"]);
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let (_, r) = s.call(&["wait"]);
+    assert_eq!(reason(&r), "changed", "{r}");
+    assert!(view(&r).contains("\nLATE\n"), "{r}");
+    // A program that has ended still shows its text.
+    s.call(&["send", "echo BYE; exit\\r"]);
+    let (_, r) = s.call(&["wait", "--text", "BYE"]);
+    assert_eq!(reason(&r), "done", "{r}");
+    let (_, r) = s.call(&["wait", "--text", "NEVER"]);
+    assert_eq!(reason(&r), "ended", "{r}");
+}
+
+#[test]
+fn keys_a_program_does_not_read_are_given_up_on_in_time() {
+    let s = Session::new("unread");
+    s.call(&["start", "sh", "-c", "stty raw -echo; sleep 100"]);
+    let keys = "k".repeat(4096);
+    let began = std::time::Instant::now();
+    // The terminal holds some 64 KiB for it first.
+    let cut = (0..40)
+        .map(|_| s.call(&["send", "--quiet_ms", "10", "--timeout_ms", "300", &keys]))
+        .find(|(code, _)| *code != 0);
+    let (code, r) = cut.expect("the terminal took every key");
+    assert_eq!((code, reason(&r)), (2, "bound"), "{r}");
+    assert!(detail(&r).contains("of 4096 bytes"), "{r}");
+    assert!(began.elapsed() < std::time::Duration::from_secs(5));
 }
 
 #[test]

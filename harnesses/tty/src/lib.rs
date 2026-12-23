@@ -75,11 +75,13 @@ pub struct Tty {
     started: Instant,
     program: Option<Program>,
     buf: Vec<u8>,
+    /// The screen the last reply showed the caller.
+    shown: String,
 }
 
 /// How an action waits, and what stops it besides its plan, a guard, its bounds and the program's end.
 #[derive(Clone, Copy, Debug)]
-enum Mode {
+enum Mode<'a> {
     /// Gather output until none has come for this long.
     Quiet(Duration),
     /// Stop when the command line just typed has ended and the prompt is back.
@@ -91,10 +93,34 @@ enum Mode {
         )]
         ended: Option<Option<i32>>,
     },
-    /// Stop at any output.
-    Change,
+    /// Stop as a `wait` was asked to.
+    Wait(Target<'a>),
     /// Watch output; the plan decides.
     Watch,
+}
+
+/// What ends a `wait`, whichever is first; with none, a screen that is not the one last shown to the caller.
+#[derive(Clone, Copy, Debug)]
+struct Target<'a> {
+    text: Option<&'a str>,
+    gone: Option<&'a str>,
+    quiet: Option<Duration>,
+}
+
+impl Target<'_> {
+    /// Whether nothing is named, so any change ends it.
+    fn any(&self) -> bool {
+        self.text.is_none() && self.gone.is_none() && self.quiet.is_none()
+    }
+
+    /// Which text `screen` has, or does not, as was waited for.
+    fn met(&self, screen: &str) -> Option<String> {
+        if let Some(text) = self.text.filter(|t| screen.contains(t)) {
+            return Some(format!("{text:?} is on the screen"));
+        }
+        let gone = self.gone.filter(|g| !screen.contains(g))?;
+        Some(format!("{gone:?} is not on the screen"))
+    }
 }
 
 /// One step of an action.
@@ -116,18 +142,36 @@ struct Obs {
     /// The row the cursor is on, where a program waits for an answer.
     cursor_row: String,
     screen: String,
+    /// An integrated shell is at its prompt, with nothing on the screen its caller has not seen.
+    resting: bool,
 }
 
 /// The program as the bounded loop drives it.
 struct Session<'a> {
     p: &'a mut Program,
     buf: &'a mut Vec<u8>,
-    mode: Mode,
+    mode: Mode<'a>,
     guards: Guards<'a>,
+    shown: &'a str,
     started: Instant,
+    deadline: Instant,
+    /// Of the keys of the last step, how many went and how many there were, when the program took no more in time.
+    cut: Option<(usize, usize)>,
 }
 
 impl Session<'_> {
+    /// Whether there is something to tell already, so that waiting for more output would only delay it.
+    fn told(&mut self) -> bool {
+        if self.cut.is_some() || self.p.pty.status().is_some() {
+            return true;
+        }
+        let Mode::Wait(target) = self.mode else {
+            return false;
+        };
+        let screen = self.p.vt.grid().text();
+        target.met(&screen).is_some() || target.any() && screen != self.shown
+    }
+
     fn at(&self) -> u64 {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
@@ -136,7 +180,8 @@ impl Session<'_> {
     fn absorb(&mut self, obs: &mut Obs, trace: &mut Trace) -> Result<(), String> {
         let answers = self.p.vt.take_answers();
         if !answers.is_empty() {
-            self.p.pty.write(&answers)?;
+            // A program that takes no answer does not wait for one.
+            self.p.pty.write(&answers, Instant::now())?;
         }
         let at = self.at();
         let oscs: Vec<String> = self.p.vt.take_oscs().collect();
@@ -183,6 +228,7 @@ impl Session<'_> {
     fn gather(&mut self, obs: &mut Obs, trace: &mut Trace, until: Instant) -> Result<(), String> {
         let quiet = match self.mode {
             Mode::Quiet(q) => Some(q),
+            Mode::Wait(target) => target.quiet,
             _ => None,
         };
         let mut wait_until = match quiet {
@@ -218,7 +264,7 @@ impl Env for Session<'_> {
 
     fn observe(&mut self, trace: &mut Trace, until: Instant) -> Result<Obs, String> {
         let mut obs = Obs::default();
-        if until > Instant::now() {
+        if until > Instant::now() && !self.told() {
             self.gather(&mut obs, trace, until)?;
         } else {
             // What is there now, without waiting, for at most a burst: a program that never stops writing would
@@ -239,28 +285,44 @@ impl Env for Session<'_> {
         self.p.vt.grid().row_text(self.p.vt.cursor().y, &mut row);
         row.trim_end().clone_into(&mut obs.cursor_row);
         obs.screen = self.p.vt.grid().text();
+        obs.resting = self.p.at_prompt && obs.screen == self.shown;
         Ok(obs)
     }
 
     fn act(&mut self, step: Step, trace: &mut Trace) -> Result<(), String> {
         match step {
             Step::Keys(keys) => {
-                trace.push("sent", &keys::escape(&keys));
                 if let Mode::Command { .. } = self.mode {
                     self.p.at_prompt = false;
                 }
-                self.p.pty.write(&keys)
+                let sent = self.p.pty.write(&keys, self.deadline)?;
+                trace.push("sent", &keys::escape(&keys[..sent]));
+                self.cut = (sent < keys.len()).then_some((sent, keys.len()));
+                Ok(())
             }
             Step::Idle => Ok(()),
         }
     }
 
     fn judge(&mut self, _: &Obs, after: &Obs, trace: &mut Trace) -> Verdict {
+        let target = match self.mode {
+            Mode::Wait(target) => Some(target),
+            _ => None,
+        };
+        if let Some(met) = target.and_then(|t| t.met(&after.screen)) {
+            return Verdict::Stop(Reason::Done, met);
+        }
         if let Some(status) = after.ended {
             trace.push("ended", &format!("status {status}"));
             return Verdict::Stop(
                 Reason::Ended,
                 format!("the program ended with status {status}"),
+            );
+        }
+        if let Some((sent, all)) = self.cut {
+            return Verdict::Stop(
+                Reason::Bound,
+                format!("the program took {sent} of {all} bytes in time; the rest were not sent"),
             );
         }
         for mark in &after.marks {
@@ -280,7 +342,7 @@ impl Env for Session<'_> {
                 format!("stopped at a prompt that contains {guard:?}; it is left open"),
             );
         }
-        if matches!(self.mode, Mode::Change) && after.output {
+        if target.is_some_and(|t| t.any()) && after.screen != self.shown {
             return Verdict::Stop(Reason::Changed, "the screen changed".to_owned());
         }
         Verdict::Same
@@ -391,7 +453,7 @@ impl Tty {
     /// action that reached its target without saying more.
     fn act(
         &mut self,
-        mode: Mode,
+        mode: Mode<'_>,
         guards: Guards<'_>,
         deadline: Instant,
         steps: u32,
@@ -402,16 +464,19 @@ impl Tty {
         let Some(program) = self.program.as_mut() else {
             return Reply::refused("no program; start one");
         };
+        let bounds = Bounds {
+            steps,
+            deadline: deadline.min(Instant::now() + Duration::from_millis(ACTION_MAX_MS)),
+        };
         let mut session = Session {
             p: program,
             buf: &mut self.buf,
             mode,
             guards,
+            shown: &self.shown,
             started: self.started,
-        };
-        let bounds = Bounds {
-            steps,
-            deadline: deadline.min(Instant::now() + Duration::from_millis(ACTION_MAX_MS)),
+            deadline: bounds.deadline,
+            cut: None,
         };
         let outcome = bounded::run(&mut session, &mut trace, bounds, plan);
         let detail = match (outcome.reason, outcome.detail.is_empty()) {
@@ -594,45 +659,32 @@ impl Tty {
             "",
             move |_| Some(keys.take().map_or(Step::Idle, Step::Keys)),
         );
-        if reply.reason() == Reason::Bound {
+        if reply.stopped.detail == bounded::OUT_OF_TIME {
             reply.stopped.detail = format!("the command still runs after {timeout} ms");
         }
         reply
     }
 
     fn wait(&mut self, args: &Args) -> Reply {
-        if let Some(reply) = self.not_running() {
-            return reply;
-        }
         let timeout = args.int("timeout_ms").unwrap_or(WAIT_TIMEOUT_MS);
         let deadline = Instant::now() + Duration::from_millis(timeout);
-        let text = args.text("text").map(str::to_owned);
-        let gone = args.text("gone").map(str::to_owned);
-        let quiet = args.int("quiet_ms").map(Duration::from_millis);
-        let mode = match (&text, &gone, quiet) {
-            (None, None, None) => Mode::Change,
-            (_, _, Some(quiet)) => Mode::Quiet(quiet),
-            _ => Mode::Watch,
+        let target = Target {
+            text: args.text("text"),
+            gone: args.text("gone"),
+            quiet: args.int("quiet_ms").map(Duration::from_millis),
         };
-        let done = match (&text, &gone) {
-            (Some(t), _) => format!("{t:?} is on the screen"),
-            (_, Some(g)) => format!("{g:?} is gone from the screen"),
-            _ => "quiet".to_owned(),
-        };
-        let mut first = true;
+        let any = target.any();
         self.act(
-            mode,
+            Mode::Wait(target),
             Guards::new(args.texts("guard")),
             deadline,
             u32::MAX,
-            &done,
-            move |obs| {
-                let seen = text.as_deref().is_some_and(|t| obs.screen.contains(t));
-                let left = gone.as_deref().is_some_and(|g| !obs.screen.contains(g));
-                let quiet_now = !first && obs.quiet;
-                first = false;
-                (!(seen || left || quiet_now)).then_some(Step::Idle)
+            if any {
+                "the shell is at its prompt"
+            } else {
+                "quiet"
             },
+            move |obs| (!(obs.quiet || any && obs.resting)).then_some(Step::Idle),
         )
     }
 }
@@ -646,14 +698,7 @@ fn guard_field() -> Field {
     )
 }
 
-fn timeout_field(default: u64) -> Field {
-    let about: &'static str = match default {
-        START_TIMEOUT_MS => "Longest to wait for the program to be ready, in ms (default 10000).",
-        RUN_TIMEOUT_MS => {
-            "Longest the command may run before the action stops; it keeps running (default 30000)."
-        }
-        _ => "Longest the action may take, in ms (default 10000).",
-    };
+fn timeout_field(about: &'static str) -> Field {
     Field::int("timeout_ms", about, 1, ACTION_MAX_MS)
 }
 
@@ -680,7 +725,7 @@ included. The next command begins with no program.";
             .field(Field::line("cwd", "The directory to start in.", 1, ARG_MAX))
             .field(Field::flag("plain", "Do not integrate a bash or zsh."))
             .field(Field::flag("clean", "Start integrated non-login bash or zsh without the user's startup file or saved history. Accepts only -i and bash --noprofile. Incompatible with plain."))
-            .field(timeout_field(START_TIMEOUT_MS))
+            .field(timeout_field("Longest to wait for the program to be ready, in ms (default 10000)."))
             .operand("argv"),
             Spec::new("look", "Show the screen and what is known of the program, taking what it wrote since the last action; waits for nothing."),
             Spec::new(
@@ -690,7 +735,7 @@ included. The next command begins with no program.";
             .field(Field::text("keys", "The keys, in escape syntax.", 1, KEYS_MAX).required())
             .field(guard_field())
             .field(Field::int("quiet_ms", "How long output must be quiet after each line (default 200).", 10, QUIET_MAX_MS))
-            .field(timeout_field(SEND_TIMEOUT_MS))
+            .field(timeout_field("Longest the keys may take to send and the output to go quiet, in ms (default 10000)."))
             .operand("keys"),
             Spec::new(
                 "run",
@@ -698,17 +743,17 @@ included. The next command begins with no program.";
             )
             .field(Field::line("line", "The command line.", 1, KEYS_MAX).required())
             .field(guard_field())
-            .field(timeout_field(RUN_TIMEOUT_MS))
+            .field(timeout_field("Longest the command may run before the action stops, in ms; it keeps running (default 30000)."))
             .operand("line"),
             Spec::new(
                 "wait",
-                "Wait until text is on the screen, or gone from it, or output is quiet for quiet_ms; with none of them, until the screen changes. Stops at a guarded prompt or when the program ends.",
+                "Wait until text is on the screen, or gone is not, or output is quiet for quiet_ms, whichever is first. With none of them, wait until the screen is not the one last shown: at once if it is not already, or if an integrated shell is at its prompt, so wait for a background job by its text. Stops at a guarded prompt or when the program ends.",
             )
             .field(Field::line("text", "Text to wait for.", 1, TEXT_MAX))
             .field(Field::line("gone", "Text to wait to leave the screen.", 1, TEXT_MAX))
             .field(Field::int("quiet_ms", "How long output must be quiet.", 10, QUIET_MAX_MS))
             .field(guard_field())
-            .field(timeout_field(WAIT_TIMEOUT_MS)),
+            .field(timeout_field("Longest to wait, in ms (default 10000).")),
         ]
     }
 
@@ -723,19 +768,25 @@ included. The next command begins with no program.";
             started: Instant::now(),
             program: None,
             buf: vec![0; READ_CHUNK],
+            shown: String::new(),
         })
     }
 
     fn handle(&mut self, command: &str, args: &Args) -> Reply {
         self.age();
-        match command {
+        let reply = match command {
             "start" => self.start(args),
             "look" => self.look(),
             "send" => self.send(args),
             "run" => self.run(args),
             "wait" => self.wait(args),
             other => Reply::refused(format!("no command {other:?}")),
+        };
+        // A reply with facts shows the screen; a refusal without them does not.
+        if !reply.facts.is_empty() {
+            self.shown.clone_from(&reply.view);
         }
+        reply
     }
 
     fn stop(&mut self) -> Reply {
