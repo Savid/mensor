@@ -278,7 +278,12 @@ impl Mind {
         name: Name,
         mut request: Request,
     ) -> std::result::Result<Response, Unserved> {
-        let Ok(body) = request.json::<PromptBody>().await else {
+        // As the native host reads it: `request.json` takes fields it does not know.
+        let body = request
+            .text()
+            .await
+            .map(|body| serde_json::from_str::<PromptBody>(&body));
+        let Ok(Ok(body)) = body else {
             let detail = "a prompt is JSON with a text, and may have a key";
             return Err(Problem::new(400, detail).into());
         };

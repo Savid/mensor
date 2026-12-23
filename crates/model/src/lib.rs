@@ -685,6 +685,11 @@ impl From<Failure> for ModelError {
     fn from(failure: Failure) -> Self {
         let (transient, refused) = (failure.may_pass(), failure.refused());
         let mut error = match failure.status {
+            // Followed, it would take the key and the conversation along.
+            Some(status @ 300..400) => format!(
+                "the model answered {status}: it redirects, which is not followed: set its base URL to \
+                 where it points"
+            ),
             Some(status) => format!("the model answered {status}: {}", failure.detail),
             None => format!("the model could not be reached: {}", failure.detail),
         };

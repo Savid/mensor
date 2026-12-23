@@ -362,7 +362,8 @@ pub(crate) fn reply(body: &str) -> Result<ModelReply, String> {
     let stop = match reply.stop_reason.as_deref() {
         Some("end_turn") => Stop::EndTurn,
         Some("tool_use") => Stop::ToolUse,
-        Some("max_tokens") => Stop::MaxTokens,
+        // The second is a reply cut by the model's window, whatever it was let write.
+        Some("max_tokens" | "model_context_window_exceeded") => Stop::MaxTokens,
         Some("refusal") => Stop::Refusal,
         _ => Stop::Other,
     };
@@ -831,6 +832,10 @@ mod tests {
         };
         assert_eq!(stop(json!("end_turn")), Stop::EndTurn);
         assert_eq!(stop(json!("max_tokens")), Stop::MaxTokens);
+        assert_eq!(
+            stop(json!("model_context_window_exceeded")),
+            Stop::MaxTokens
+        );
         assert_eq!(stop(json!("refusal")), Stop::Refusal);
         assert_eq!(stop(json!("pause_turn")), Stop::Other);
         assert_eq!(stop(Value::Null), Stop::Other);

@@ -309,7 +309,7 @@ as `--trim-keep 8`.
 | Request | Does |
 | --- | --- |
 | `GET /v1/minds` | Every mind you may reach that has not ended, without its `report`. |
-| `GET /v1/minds/{m}` | `state`, `hands`, `waiting`, `watching`, `background` (the calls it runs in the background), `held` (those that ended past `--max-wakes`), `retrying` (while it waits to ask a model that failed again: `error`, `retries` in a row and `waitMs`), `length`, `report` (at rest: what it `said`, or why it `failed` or `paused`), `origin` and its settings. |
+| `GET /v1/minds/{m}` | `state`, `hands`, `waiting`, `watching`, `background` (the calls it runs in the background), `held` (those that ended past `--max-wakes`), `retrying` (while it waits to ask a model that failed again: `error`, `retries` in a row and `waitMs`), `length`, `report` (at rest: what it `said`, or why it `failed` or `paused`; with calls in the background, `resting`, with what it `said` and how many in `background`; `"ended"` once it has), `origin` and its settings. |
 | `PUT /v1/minds/{m}` | Makes `m` with settings of its own: [below](#making-a-mind). |
 | `POST /v1/minds/{m}/prompt` | `{"text", "key"?}`: 202 stored, 409 if `m` ended. A `key` makes retries safe: 200 if stored already, 409 if with other text. A mind forked or made `from` another keeps that one's keys. Mid-turn, it [steers](#hands) the turn. |
 | `POST /v1/minds/{m}/interrupt` | Stops the turn, and every call in the background, at rest too. |

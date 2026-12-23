@@ -5926,6 +5926,18 @@ fn a_mind_that_starts_over_numbers_its_calls_above_what_its_hand_has_read() {
     );
     // One that leaves no number above it is no id a mind gave.
     assert_eq!(host.mind.attach(&read(u64::MAX)), Err(Refusal::Protocol));
+
+    // The highest a hand may say: the call after it is past that, and is no
+    // reason to turn away the hand that has read it.
+    let highest = (1 << 53) - 1;
+    let mut host = Host::new();
+    host.attach(&read(highest));
+    host.prompt("list the files");
+    host.reply(vec![bash("tu_1", "ls")]);
+    assert!(
+        matches!(host.sent().as_slice(), [FromMind::Call(Call { id, .. })] if *id == highest + 1)
+    );
+    assert!(host.mind.attach(&read(highest + 1)).is_ok());
 }
 
 #[test]
