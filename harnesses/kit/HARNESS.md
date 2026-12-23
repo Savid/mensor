@@ -32,8 +32,8 @@ The harness names no caller, and depends on nothing that calls it.
   matter, such as a progress counter or a moving pet, do not stop it.
 - **Report what happened on the way**, not only where it ended: the prompts passed, the output that scrolled by, the
   events that did not stop it. That is the `trace`.
-- **Know where each fact came from.** On screen now (`seen`), observed earlier (`remembered`), or `unknown`.
-  `Known<T>` carries it.
+- **Know where each fact came from.** On screen now (`seen`), observed earlier (`remembered`), or `unknown`. `Known<T>`
+  carries it.
 
 ## Command line
 
@@ -99,8 +99,8 @@ code. A session directory belongs to one caller, and stopping it ends whatever d
   is removed first; holding the lock proves no daemon owns it): `{"pid", "start", "nonce"}`. `start` is the
   process's start time in clock ticks since boot (`/proc/<pid>/stat` field 22), `nonce` 128 random bits it keeps in
   memory. On exit it removes the record only if the nonce is still its own.
-- **Stop.** A harness says what its `stop` ends and what it leaves, as the command's description. `stop [--timeout
-  MS]`, 5000 by default, at most 600000, with any policy:
+- **Stop.** A harness says what its `stop` ends and what it leaves, as the command's description. `stop [--timeout MS]`,
+  5000 by default, at most 600000, with any policy:
   1. Asks the daemon over the socket, and waits until no one holds `sock.lock` and the recorded process is gone.
   2. Past the deadline, kills each session a child of the daemon leads, such as a terminal's, then the daemon's process
      group (or the daemon alone, if it leads none), with `SIGKILL`. It does so only when the record's pid still runs
@@ -122,15 +122,15 @@ code. A session directory belongs to one caller, and stopping it ends whatever d
 ## Daemon
 
 One daemon per session directory. It owns the environment and all memory, blocks in `accept`, and serves one request
-line and one reply line per connection, in order. The request loop has no timers. An action may take 600 s at most, and a client that
-leaves before the reply does not stop it. A shared resource lease may have a
-one-shot expiry to release the resource when its holder goes idle. A harness may also serve a read-only side socket
-its policy names, on threads of its own, so that its environment can be watched while a request runs. A side socket
-never changes the environment or the daemon's memory, takes no policy or command, and serves nothing a command could
-not read; it sends the daemon's secrets only to the environment the daemon started. It is mode 0600 and ends with the
-daemon. Only errors go to the log. A panic in a command becomes an `error` reply; the daemon serves on. The client
-starts it detached, in its own session and process group (see Lifecycle), and waits for its `ready` line; when that
-does not come, it exits 1 with what the daemon logged.
+line and one reply line per connection, in order. The request loop has no timers. An action may take 600 s at most, and
+a client that leaves before the reply does not stop it. A shared resource lease may have a one-shot expiry to release
+the resource when its holder goes idle. A harness may also serve a read-only side socket its policy names, on threads of
+its own, so that its environment can be watched while a request runs. A side socket never changes the environment or the
+daemon's memory, takes no policy or command, and serves nothing a command could not read; it sends the daemon's secrets
+only to the environment the daemon started. It is mode 0600 and ends with the daemon. Only errors go to the log. A panic
+in a command becomes an `error` reply; the daemon serves on. The client starts it detached, in its own session and
+process group (see Lifecycle), and waits for its `ready` line; when that does not come, it exits 1 with what the daemon
+logged.
 
 ## Request
 
@@ -175,18 +175,18 @@ The client exits 6 when it cannot print a reply, and 1 when it cannot reach a da
 - The reply line, newline included, is at most 17 MiB: the media at their bound and 1 MiB for the rest. The
   client reads no further, and exits 1 with an error that says the reply was too long.
 - `facts` is an object. A fact whose source matters is a `Known`: `{"source": "seen", "value": …, "at": …}`,
-  `remembered` likewise, or `{"source": "unknown"}`. `at` is the harness's own clock: a turn, or
-  milliseconds since the session began.
+  `remembered` likewise, or `{"source": "unknown"}`. `at` is the harness's own clock: a turn, or milliseconds since the
+  session began.
 
 ## Engineering
 
 - Rust 2024, the toolchain pinned in `rust-toolchain.toml`, and the workspace's lints, pedantic clippy included.
   `#![forbid(unsafe_code)]`, but for tty-harness's one reviewed exception. No `unwrap` or `expect`
   outside tests.
-- Dependencies: std, serde and serde_json, and in the kit `rustix`: `process`, for `setsid`, `getpgid` and
-  `kill` without `unsafe`. A harness that needs another crate lists it in its README with the reason
-  (`tty-harness`: `rustix`, for the pseudo-terminal, and `libc`, for its one `unsafe`: resetting the signals a
-  program inherits).
+- Dependencies: std, serde and serde_json, and in the kit `rustix`: `process`, for `setsid`, `getpgid` and `kill`
+  without `unsafe`, and `fs`, for the inotify that tells a daemon its directory is gone. A harness that needs another
+  crate lists it in its README with the reason (`tty-harness`: `rustix`, for the pseudo-terminal, and `libc`, for its
+  one `unsafe`: resetting the signals a program inherits).
 - No async runtime or periodic idle wakeups. Block in `accept` and wait on file descriptors with a deadline.
   Within a request, a backend without change notifications may make bounded probes until the requested
   condition is met or its deadline expires. Measure time on the monotonic clock.
@@ -200,9 +200,9 @@ The client exits 6 when it cannot print a reply, and 1 when it cannot reach a da
 - Goldens record **observations**, never preferred actions: a screen in, a view out. Rewrite them with
   `GOLDENS_WRITE=1 cargo test -p <harness>` and review the diff.
 - Fakes stand in for the environment where a real one is slow or unavailable; real ones run where they are cheap.
-- `harness-kit-conformance <binary>` checks any harness against this contract: the schema bounds every input and
-  the policy, which requires no field, `sessions` is `independent` or `shared`, out-of-bounds requests are refused, the reply's shape and
-  codes, that `stop` exits 0, leaves no socket, lock or record and is idempotent, and that a request with another
-  policy is refused.
+- `harness-kit-conformance <binary>` checks any harness against this contract: the schema bounds every input and the
+  policy, which requires no field, `sessions` is `independent` or `shared`, out-of-bounds requests are refused, the
+  reply's shape and codes, that `stop` exits 0, leaves no socket, lock or record and is idempotent, and that a request
+  with another policy is refused.
 - The kit's own tests wedge a daemon (the echo example's `hang`, offered only with `ECHO_HARNESS_HANG` set) and
   check that `stop` kills it within its timeout, and never kills a pid whose start time is not the record's.

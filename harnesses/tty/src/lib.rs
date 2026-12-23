@@ -53,6 +53,8 @@ const BURST: Duration = Duration::from_millis(15);
 /// The default screen.
 const ROWS_DEFAULT: u64 = 30;
 const COLS_DEFAULT: u64 = 100;
+/// How the detail begins when a program did not read all the keys.
+const CUT: &str = "the program took";
 /// Bytes read from the terminal at a time.
 const READ_CHUNK: usize = 16 * 1024;
 
@@ -155,14 +157,15 @@ struct Session<'a> {
     shown: &'a str,
     started: Instant,
     deadline: Instant,
-    /// Of the keys of the last step, how many went and how many there were, when the program took no more in time.
-    cut: Option<(usize, usize)>,
+    /// How many bytes of this action's keys went, and whether the program took no more in time.
+    sent: usize,
+    cut: bool,
 }
 
 impl Session<'_> {
     /// Whether there is something to tell already, so that waiting for more output would only delay it.
     fn told(&mut self) -> bool {
-        if self.cut.is_some() || self.p.pty.status().is_some() {
+        if self.cut || self.p.pty.status().is_some() {
             return true;
         }
         let Mode::Wait(target) = self.mode else {
@@ -297,7 +300,8 @@ impl Env for Session<'_> {
                 }
                 let sent = self.p.pty.write(&keys, self.deadline)?;
                 trace.push("sent", &keys::escape(&keys[..sent]));
-                self.cut = (sent < keys.len()).then_some((sent, keys.len()));
+                self.sent += sent;
+                self.cut = sent < keys.len();
                 Ok(())
             }
             Step::Idle => Ok(()),
@@ -319,11 +323,12 @@ impl Env for Session<'_> {
                 format!("the program ended with status {status}"),
             );
         }
-        if let Some((sent, all)) = self.cut {
-            return Verdict::Stop(
-                Reason::Bound,
-                format!("the program took {sent} of {all} bytes in time; the rest were not sent"),
+        if self.cut {
+            let detail = format!(
+                "{CUT} the first {} bytes of the keys in time; the rest were not sent",
+                self.sent
             );
+            return Verdict::Stop(Reason::Bound, detail);
         }
         for mark in &after.marks {
             match (&mut self.mode, mark) {
@@ -476,7 +481,8 @@ impl Tty {
             shown: &self.shown,
             started: self.started,
             deadline: bounds.deadline,
-            cut: None,
+            sent: 0,
+            cut: false,
         };
         let outcome = bounded::run(&mut session, &mut trace, bounds, plan);
         let detail = match (outcome.reason, outcome.detail.is_empty()) {
@@ -659,7 +665,7 @@ impl Tty {
             "",
             move |_| Some(keys.take().map_or(Step::Idle, Step::Keys)),
         );
-        if reply.stopped.detail == bounded::OUT_OF_TIME {
+        if reply.reason() == Reason::Bound && !reply.stopped.detail.starts_with(CUT) {
             reply.stopped.detail = format!("the command still runs after {timeout} ms");
         }
         reply

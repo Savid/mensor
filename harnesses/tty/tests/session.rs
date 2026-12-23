@@ -241,7 +241,7 @@ fn keys_a_program_does_not_read_are_given_up_on_in_time() {
         .find(|(code, _)| *code != 0);
     let (code, r) = cut.expect("the terminal took every key");
     assert_eq!((code, reason(&r)), (2, "bound"), "{r}");
-    assert!(detail(&r).contains("of 4096 bytes"), "{r}");
+    assert!(detail(&r).contains("were not sent"), "{r}");
     assert!(began.elapsed() < std::time::Duration::from_secs(5));
 }
 

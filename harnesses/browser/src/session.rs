@@ -47,7 +47,8 @@ const CHOOSE: &str = "function () {
     const select = this.tagName === 'OPTION' && this.closest('select');
     if (!select) return '';
     if (select.matches(':disabled') || this.matches(':disabled')) return 'disabled';
-    this.selected = select.multiple ? !this.selected : true;
+    if (this.selected && !select.multiple) return 'chosen';
+    this.selected = !this.selected;
     for (const kind of ['input', 'change']) select.dispatchEvent(new Event(kind, {bubbles: true}));
     return 'chosen';
 }";

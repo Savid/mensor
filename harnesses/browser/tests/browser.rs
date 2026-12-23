@@ -611,6 +611,13 @@ fn a_dialog_stops_the_action_and_waits_for_the_caller() {
     h.ok("click", json!({"ref": ref_of(&page, "button \"Later\"")}));
     let changed = h.expect(Reason::Changed, "wait", json!({"timeout_ms": 5000}));
     assert!(changed.view.contains("Arrived late"), "{}", changed.view);
+    // Nor need it change a text: a box is ticked.
+    let tick = "document.body.append(Object.assign(document.createElement('input'), {type: 'checkbox'})); \
+                setTimeout(() => document.querySelector('input').checked = true, 600)";
+    h.ok("eval", json!({"js": tick}));
+    h.ok("snapshot", json!({}));
+    let ticked = h.expect(Reason::Changed, "wait", json!({"timeout_ms": 5000}));
+    assert!(ticked.view.contains("checkbox checked"), "{}", ticked.view);
 }
 
 #[test]

@@ -73,7 +73,7 @@ pub(crate) struct Snapshot {
     pub(crate) text: String,
     /// Every ref in the whole tree, shown or not.
     pub(crate) refs: HashSet<i64>,
-    /// Every element, a line each, its text whole, to look for text in.
+    /// Every element, a line each, its text whole and its states, to look for text in, and for a change.
     pub(crate) whole: String,
     /// How many lines the whole page has, and how many are shown.
     pub(crate) lines: usize,
@@ -251,11 +251,11 @@ impl Walk<'_> {
                 let _ = write!(self.whole, " {what}\"{text}\"");
             }
         }
-        self.whole.push('\n');
         for state in states(node) {
-            line.push(' ');
-            line.push_str(&state);
+            let _ = write!(line, " {state}");
+            let _ = write!(self.whole, " {state}");
         }
+        self.whole.push('\n');
         let active = ACTIVE.contains(&role.as_str()) || flag(node, "focusable");
         let id = node.backend_dom_node_id.filter(|_| active);
         if let Some(id) = id {

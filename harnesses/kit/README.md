@@ -30,5 +30,5 @@ make check-harnesses          # rustfmt, clippy and the tests of every harness, 
 cargo test -p harness-kit     # the kit alone
 ```
 
-The toolchain is pinned in the root's `rust-toolchain.toml`. Dependencies are std, serde, serde_json and rustix (process groups for `stop`, and inotify for a removed
-session directory, without `unsafe`).
+The toolchain is pinned in the root's `rust-toolchain.toml`. Dependencies are std, serde, serde_json and rustix (process
+groups for `stop`, and inotify for a removed session directory, without `unsafe`).

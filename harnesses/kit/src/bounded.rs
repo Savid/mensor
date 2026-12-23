@@ -53,9 +53,6 @@ pub struct Outcome<O> {
     pub last: Option<O>,
 }
 
-/// The detail of an action that its deadline stopped.
-pub const OUT_OF_TIME: &str = "ran out of time";
-
 /// Runs one action. `plan` gives the next step from the latest observation, or `None` once the target is reached.
 pub fn run<E: Env>(
     env: &mut E,
@@ -87,7 +84,7 @@ pub fn run<E: Env>(
             return stop(Reason::Bound, &detail, obs);
         }
         if Instant::now() >= bounds.deadline {
-            return stop(Reason::Bound, OUT_OF_TIME, obs);
+            return stop(Reason::Bound, "ran out of time", obs);
         }
         if let Err(e) = env.act(action, trace) {
             return Outcome {

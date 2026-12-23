@@ -7,9 +7,9 @@ The harness asks, waits, reads and interrupts; it never creates, ends or configu
 and a default mind. `MIND_TOKEN` is read once when the daemon starts and goes to `curl` on its standard input, not in
 its arguments.
 
-How a mind is asked and waited for (keyed prompts, a turn's end, the event stream) is minds-client's (`harnesses/minds-client`),
-which mensor-harness shares. This crate holds the policy and which mind a command acts on: change the asking there,
-and keep these tests passing unchanged.
+How a mind is asked and waited for (keyed prompts, a turn's end, the event stream) is minds-client's
+(`harnesses/minds-client`), which mensor-harness shares. This crate holds the policy and which mind a command acts on:
+change the asking there, and keep these tests passing unchanged.
 
 | File | What |
 |---|---|
