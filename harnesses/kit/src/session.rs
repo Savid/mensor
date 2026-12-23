@@ -72,9 +72,11 @@ impl Record {
         serde_json::from_str(&text).ok()
     }
 
-    /// Removes the record if it is still this one, as the daemon does when it exits.
-    pub fn remove_if_mine(&self, paths: &Paths) {
+    /// Removes the socket and the record if the record is still this one, as the daemon does when it exits: a directory
+    /// removed and made again may hold another's.
+    pub fn leave(&self, paths: &Paths) {
         if Record::read(paths).is_some_and(|r| r.nonce == self.nonce) {
+            let _ = std::fs::remove_file(&paths.socket);
             let _ = std::fs::remove_file(&paths.record);
         }
     }
@@ -117,7 +119,11 @@ impl Record {
         } else {
             kill_process(pid, Signal::KILL)
         };
-        killed.map_err(|e| format!("cannot kill process {}: {e}", self.pid))
+        match killed {
+            // It may end by itself meanwhile, as when the program it waited on was killed above.
+            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+            Err(e) => Err(format!("cannot kill process {}: {e}", self.pid)),
+        }
     }
 }
 
@@ -289,10 +295,11 @@ mod tests {
         assert!(later.verify().unwrap_err().contains("started at"));
         me.write(&paths).unwrap();
         assert_eq!(Record::read(&paths), Some(me.clone()));
-        later.remove_if_mine(&paths);
-        assert!(paths.record.exists());
-        me.remove_if_mine(&paths);
-        assert!(!paths.record.exists());
+        std::fs::write(&paths.socket, "").unwrap();
+        later.leave(&paths);
+        assert!(paths.record.exists() && paths.socket.exists());
+        me.leave(&paths);
+        assert!(!paths.record.exists() && !paths.socket.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

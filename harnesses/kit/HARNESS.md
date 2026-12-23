@@ -98,7 +98,7 @@ code. A session directory belongs to one caller, and stopping it ends whatever d
 - **Identity.** Once it holds `sock.lock`, the daemon writes `daemon.json`, mode 0600, created exclusively (a stale one
   is removed first; holding the lock proves no daemon owns it): `{"pid", "start", "nonce"}`. `start` is the
   process's start time in clock ticks since boot (`/proc/<pid>/stat` field 22), `nonce` 128 random bits it keeps in
-  memory. On exit it removes the record only if the nonce is still its own.
+  memory. On exit it removes `sock` and the record only if the nonce is still its own.
 - **Stop.** A harness says what its `stop` ends and what it leaves, as the command's description. `stop [--timeout MS]`,
   5000 by default, at most 600000, with any policy:
   1. Asks the daemon over the socket, and waits until no one holds `sock.lock` and the recorded process is gone.

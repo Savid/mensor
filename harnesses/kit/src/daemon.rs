@@ -92,19 +92,15 @@ pub fn serve<H: Harness>(dir: &Path, policy: Value, ready: &mut dyn Write) -> st
             format!("cannot write {}: {e}", paths.record.display()),
         ));
     }
-    let leave = |paths: &Paths| {
-        let _ = std::fs::remove_file(&paths.socket);
-        record.remove_if_mine(paths);
-    };
     let mut harness = match H::open(dir, &rules.policy_args) {
         Ok(h) => h,
         Err(why) => {
-            leave(&paths);
+            record.leave(&paths);
             return Err(std::io::Error::other(why));
         }
     };
     if let Err(e) = ready.write_all(b"ready\n").and_then(|()| ready.flush()) {
-        leave(&paths);
+        record.leave(&paths);
         return Err(e);
     }
     if let Err(e) = end_with_directory(dir, &paths, &listener, record.clone()) {
@@ -129,7 +125,7 @@ pub fn serve<H: Harness>(dir: &Path, policy: Value, ready: &mut dyn Write) -> st
         }
     };
     drop(harness);
-    leave(&paths);
+    record.leave(&paths);
     result
 }
 
