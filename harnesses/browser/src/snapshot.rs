@@ -75,6 +75,8 @@ pub(crate) struct Snapshot {
     pub(crate) refs: HashSet<i64>,
     /// Every element, a line each, its text and address whole, to look for text in, and for a change.
     pub(crate) whole: String,
+    /// What the page says, without this harness's words for it: its running text, then each name and value.
+    pub(crate) said: String,
     /// How many lines the whole page has, and how many are shown.
     pub(crate) lines: usize,
     pub(crate) shown: usize,
@@ -148,6 +150,8 @@ pub(crate) fn render(nodes: &[AxNode], from: usize, limits: Limits) -> Snapshot 
         lines: Vec::new(),
         refs: HashSet::new(),
         whole: String::new(),
+        texts: String::new(),
+        names: String::new(),
     };
     if let Some(root) = nodes
         .iter()
@@ -195,6 +199,7 @@ pub(crate) fn render(nodes: &[AxNode], from: usize, limits: Limits) -> Snapshot 
         text,
         refs: walk.refs,
         whole: walk.whole,
+        said: format!("{}\n{}", clean(&walk.texts), walk.names),
         lines: total,
         shown: end - from.min(total),
     }
@@ -205,6 +210,8 @@ struct Walk<'a> {
     lines: Vec<Line>,
     refs: HashSet<i64>,
     whole: String,
+    texts: String,
+    names: String,
 }
 
 impl Walk<'_> {
@@ -223,12 +230,14 @@ impl Walk<'_> {
         // The page itself is not a line: its title heads the result.
         if node.ignored
             || role == "RootWebArea"
-            || (name.is_empty() && PLAIN.contains(&role.as_str()))
+            || (name.is_empty() && PLAIN.contains(&role.as_str()) && !flag(node, "focusable"))
         {
             self.children(node, depth, above, level);
             return;
         }
         if role == "StaticText" {
+            self.texts.push_str(&full);
+            self.texts.push(' ');
             if !full.is_empty() && full != above {
                 let _ = writeln!(self.whole, "- text: {full}");
                 self.lines
@@ -246,6 +255,8 @@ impl Walk<'_> {
         self.whole.push_str(&line);
         for (what, text) in [("", &full), ("value=", &value)] {
             if !text.is_empty() && (what.is_empty() || value != full) {
+                self.names.push_str(text);
+                self.names.push('\n');
                 let shown = cut(text, NAME).replace('"', "\\\"");
                 let _ = write!(line, " {what}\"{shown}\"");
                 let _ = write!(self.whole, " {what}\"{text}\"");

@@ -110,7 +110,15 @@ impl Session {
         if let Some((kind, message)) = &tab.dialog {
             let _ = writeln!(
                 out.view,
-                "dialog: a {kind} dialog holds up the page: \"{message}\""
+                "dialog: a {kind} dialog holds up the page: \"{message}\"{}",
+                if tab.prompt.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ", its answer filled in as \"{}\"",
+                        field(&tab.prompt, MAX_FIELD)
+                    )
+                }
             );
             trace.push("dialog", &format!("{kind} \"{message}\""));
             out.facts.dialog = Some(Dialog {
@@ -127,8 +135,8 @@ impl Session {
     }
 
     /// Fills `out` with the page in `tab` from snapshot line `from`, or if none is given, from where this document was
-    /// shown last, and gives the whole page as text, uncut, to look in. A page a dialog holds up is not read: reading
-    /// it would wait for the dialog.
+    /// shown last, and gives all the page says, uncut, to look in. A page a dialog holds up is not read: reading it
+    /// would wait for the dialog.
     pub(crate) fn view(
         &mut self,
         out: &mut Outcome,
@@ -136,18 +144,29 @@ impl Session {
         from: Option<usize>,
         trace: &mut Trace,
     ) -> Result<String, Fail> {
-        self.header(out, tab, trace)?;
         if tab.dialog.is_some() {
+            self.header(out, tab, trace)?;
             return Ok(String::new());
         }
-        let (loader, last) = self
-            .tab(&tab.target)
-            .map(|kept| (kept.loader, kept.from))
-            .unwrap_or_default();
-        let tree = self
-            .client
-            .send_within(Some(&tab.session), &GetFullAxTree {}, self.reading());
-        let tree = self.answered(tree)?;
+        let shows = |session: &Session| {
+            let kept = session.tab(&tab.target);
+            kept.map(|kept| (kept.loader, kept.from))
+                .unwrap_or_default()
+        };
+        let mut tries = 0;
+        let (tree, loader, last) = loop {
+            let (loader, last) = shows(self);
+            let tree =
+                self.client
+                    .send_within(Some(&tab.session), &GetFullAxTree {}, self.reading());
+            let tree = self.answered(tree)?;
+            tries += 1;
+            // A document that came meanwhile has none of these refs: it is read instead.
+            if shows(self).0 == loader || tries == 3 {
+                break (tree, loader, last);
+            }
+        };
+        self.header(out, tab, trace)?;
         let mut from = from.unwrap_or(last);
         let mut snapshot = snapshot::render(&tree.nodes, from, self.limits);
         if from == last && from >= snapshot.lines {
@@ -159,7 +178,6 @@ impl Session {
         out.facts.from = from.min(snapshot.lines);
         out.facts.shown = snapshot.shown;
         self.shared.change(|state| {
-            // A document that came while the tree was read has none of these refs.
             if let Some(kept) = state.tab_mut(&tab.target)
                 && kept.loader == loader
             {
@@ -169,9 +187,8 @@ impl Session {
         });
         out.view.push_str(&snapshot.text);
         let title = out.facts.title.value().cloned().unwrap_or_default();
-        let whole = format!("{title}\n{}", snapshot.whole);
-        self.read = Some((tab.target.clone(), whole.clone()));
-        Ok(whole)
+        self.read = Some((tab.target.clone(), format!("{title}\n{}", snapshot.whole)));
+        Ok(format!("{title}\n{}", snapshot.said))
     }
 
     /// The HTTP status of the page in `tab`, where the browser knows it.
@@ -268,7 +285,15 @@ impl Session {
                 height: size.height.clamp(1.0, 16_384.0),
                 scale: 1.0,
             };
-            return Ok((clip, "the whole page".to_owned()));
+            let what = if size.height > clip.height {
+                format!(
+                    "the top {:.0} of the page's {:.0} px",
+                    clip.height, size.height
+                )
+            } else {
+                "the whole page".to_owned()
+            };
+            return Ok((clip, what));
         }
         let clip = Clip {
             x: view.page_x,

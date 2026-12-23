@@ -112,6 +112,16 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
             format!("Location: http://localhost:{port}/elsewhere\r\n"),
             String::new(),
         ),
+        "/bounce" => ok(page(
+            "Bounce",
+            "<script>location.replace('/elsewhere')</script>",
+        )),
+        "/covered" => ok(page(
+            "Covered",
+            "<button onclick=\"document.title = 'Bought'\">Buy</button>\
+             <p>Total: <b>42</b> items</p>\
+             <div id=\"over\" style=\"position: fixed; inset: 0\">Cookies?</div>",
+        )),
         "/elsewhere" => ok(page("Elsewhere", "<h1>Elsewhere</h1>")),
         "/download" => ok(page(
             "Download",
@@ -303,6 +313,12 @@ fn a_page_is_read_filled_in_and_shown() {
         json!({"ref": ref_of(&page, "link \"New tab\"")}),
     );
     assert_eq!(new_tab.facts["opened"], json!(["t2"]));
+    let opened = Instant::now();
+    assert!(
+        h.ok("tab", json!({"id": "t2"}))
+            .contains("heading \"Elsewhere\"")
+    );
+    assert!(opened.elapsed() < Duration::from_secs(5));
     h.ok("tab", json!({"id": "t1"}));
 
     let shot = h.expect(Reason::Done, "screenshot", json!({}));
@@ -325,6 +341,14 @@ fn a_page_is_read_filled_in_and_shown() {
     assert!(w < 200 && hgt < 100, "{w}×{hgt}");
     let full = h.expect(Reason::Done, "screenshot", json!({"full": true}));
     assert!(full.media[0].width.max(full.media[0].height) <= 1568);
+
+    // A page that sends the tab on as it loads is waited for where it leads.
+    let bounced = Instant::now();
+    assert!(
+        h.ok("open", json!({"url": format!("{site}/bounce")}))
+            .contains("heading \"Elsewhere\"")
+    );
+    assert!(bounced.elapsed() < Duration::from_secs(5));
 
     // Nothing is held back: another host by a redirect, in a frame, and any scheme.
     assert!(
@@ -576,6 +600,36 @@ fn a_select_is_chosen_from_and_a_date_is_written_whole() {
     );
     assert!(refused.stopped.detail.contains("write it as 2026-05-12"));
     assert!(value(&mut h).ends_with("\"2026-05-12\"\n"));
+}
+
+#[test]
+fn a_click_says_what_took_it_and_wait_reads_a_line_as_a_person_does() {
+    needs_chromium();
+    let (mut h, port) = start("covered", json!({}));
+    let site = format!("http://127.0.0.1:{port}");
+    let page = h.ok("open", json!({"url": format!("{site}/covered")}));
+    let buy = json!({"ref": ref_of(&page, "\"Buy\"")});
+    let clicked = h.expect(Reason::Done, "click", buy.clone());
+    let detail = &clicked.stopped.detail;
+    assert!(
+        detail.contains("landed on <div id=\"over\"> \"Cookies?\""),
+        "{detail}"
+    );
+    h.ok(
+        "eval",
+        json!({"js": "document.getElementById('over').remove()"}),
+    );
+    let clicked = h.expect(Reason::Done, "click", buy);
+    assert_eq!(clicked.stopped.detail, "");
+    assert!(clicked.view.contains("\"Bought\""), "{}", clicked.view);
+
+    h.ok("wait", json!({"text": "Total: 42 items"}));
+    // The role is the harness's word, not the page's.
+    h.expect(
+        Reason::Bound,
+        "wait",
+        json!({"text": "button", "timeout_ms": 300}),
+    );
 }
 
 #[test]

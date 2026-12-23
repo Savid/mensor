@@ -41,7 +41,7 @@ A real reply, from `browser-harness --json open https://example.org`:
 | `close` | `id` (operand, the current tab unless given) | done |
 | `snapshot` | `from` | done |
 | `click` | `ref` (operand; an option of a select is selected, or in a `multiple` one turned on or off), `timeout_ms` | done; changed (a tab opened, a dialog); bound; refused (a ref not in the last snapshot of this document) |
-| `type` | `text` (operand), `ref`, `append`, `submit`, `timeout_ms` | as `click`; refused for a select, and for a value a date or time input does not take |
+| `type` | `text` (operand), `ref`, `append`, `submit`, `timeout_ms` | as `click`; refused for a select, a button, a box or a file, and for a value a date, time, colour or range does not take |
 | `key` | `key` (operand), `modifiers`, `timeout_ms` | as `click` |
 | `scroll` | `px` (600), `up`, `ref` | done, with `facts.scroll` |
 | `screenshot` | `full`, `ref` | done, with one PNG (JPEG past 4 MiB); refused while a dialog is open |
@@ -57,12 +57,16 @@ A page's JavaScript dialog (`alert`, `confirm`, `prompt`, `beforeunload`) holds 
 off stops `changed`, and the dialog is in `facts.dialog` and the view until the caller answers it with `dialog`: any
 other action on that page is refused, since it would only wait. The harness never answers one itself.
 
-An action on a page that does not answer, as one whose script never ends, is bound at its time (`timeout_ms`, or 20 s),
-and the page is not read after it.
+An action on a page that does not answer, as one whose script never ends, is bound at its time (`timeout_ms`, or 20 s).
+One whose page still loads then takes up to 2 s more to show what there is. `close` closes a tab that never answers.
+
+A click goes to the middle of its element, as a pointer would. When something else is on top there, the detail says what
+took it. An element no click can reach, such as one placed off the page, is refused.
 
 The snapshot is of the whole page, a long text on several lines and a name cut at 200 characters; past 24 KiB or 400
 refs it is cut, and `from` shows the rest. An action on the same document shows it from the line `snapshot` last did.
-`wait` looks in all of it, uncut.
+`wait` looks in all of it, uncut, as a person reads it: `Total: 42 items` is found though the 42 is bold, and a role is
+no text. What is in a frame (`iframe`) is not read: open the frame's own URL for it.
 
 ## Policy
 
@@ -100,9 +104,10 @@ browser, and they would share cookies and logins.
   name (`name (2)` if it is taken); the next view notes `downloaded: name`.
 - **`eval`** awaits a promise; a script still running at its bound is stopped (`Runtime.terminateExecution`), so the
   tab answers the next command.
-- **Waiting** is on events, never on a timer: a load is the load of the navigation's own loader; a move within a
+- **Waiting** is on events: a load is the load of the navigation's own loader; a move within a
   document counts; history restored from the back-forward cache waits on a promise for `load`; `wait` waits on a
-  `MutationObserver` promise between reads; a scroll waits two animation frames (`--disable-smooth-scrolling`).
+  `MutationObserver` promise between reads, for 500 ms at most, since a value a script sets or a shadow root tells it
+  nothing; a scroll waits two animation frames (`--disable-smooth-scrolling`).
 
 ## Building
 

@@ -419,4 +419,6 @@ pub(crate) struct DialogOpening {
     pub(crate) message: String,
     #[serde(rename = "type", default)]
     pub(crate) kind: String,
+    #[serde(rename = "defaultPrompt", default)]
+    pub(crate) default_prompt: String,
 }

@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use serde::Deserialize;
 
-use crate::cdp::{Client, Event, Hook, lock};
+use crate::cdp::{ANSWER, Client, Event, Got, Hook, lock};
 use crate::downloads::Downloads;
 use crate::methods::{
     AttachedToTarget, DetachedFromTarget, DialogOpening, DownloadProgress, DownloadWillBegin,
@@ -35,6 +35,8 @@ pub(crate) struct Tab {
     pub(crate) from: usize,
     /// A JavaScript dialog the page opened and no one has answered: its kind and message.
     pub(crate) dialog: Option<(String, String)>,
+    /// What a prompt's box holds to begin with.
+    pub(crate) prompt: String,
 }
 
 #[derive(Default)]
@@ -159,6 +161,7 @@ fn take(client: &Client, shared: &Arc<Shared>, event: &Event) {
                     if let Some(tab) = state.by_session(session) {
                         tab.dialog =
                             Some((dialog.kind, crate::field(&dialog.message, crate::MAX_FIELD)));
+                        tab.prompt = dialog.default_prompt;
                     }
                 });
             }
@@ -219,6 +222,7 @@ fn attach(client: &Client, shared: &Arc<Shared>, attached: AttachedToTarget) {
                 refs: HashSet::new(),
                 from: 0,
                 dialog: None,
+                prompt: String::new(),
             });
         });
     }
@@ -226,8 +230,9 @@ fn attach(client: &Client, shared: &Arc<Shared>, attached: AttachedToTarget) {
     let shared = Arc::clone(shared);
     let setup = move || {
         let session = Some(attached.session_id.as_str());
-        let loads = LOADS.contains(&kind.as_str());
-        if loads {
+        let answers = client.subscribe();
+        // A target held back answers nothing until it runs, so all is asked, in order, before any answer is waited for.
+        if LOADS.contains(&kind.as_str()) {
             // Frames of other sites and workers are targets of their own: they wait, as this one did, until they
             // are set up.
             let nested = SetAutoAttach {
@@ -235,13 +240,23 @@ fn attach(client: &Client, shared: &Arc<Shared>, attached: AttachedToTarget) {
                 wait_for_debugger_on_start: true,
                 flatten: true,
             };
-            let _ = client.send(session, &nested);
+            client.post(session, &nested);
         }
-        if page {
-            let _ = client.send(session, &Enable {});
-        }
+        let enabled = if page {
+            client.send_into(session, &Enable {}, &answers).ok()
+        } else {
+            None
+        };
         if attached.waiting_for_debugger {
-            let _ = client.send(session, &RunIfWaitingForDebugger {});
+            client.post(session, &RunIfWaitingForDebugger {});
+        }
+        if let Some(enabled) = enabled {
+            let until = Instant::now() + ANSWER;
+            while let Some(got) = answers.next(until) {
+                if matches!(got, Got::Answer(id, _) if id == enabled) {
+                    break;
+                }
+            }
         }
         shared.change(|state| {
             if let Some(tab) = state

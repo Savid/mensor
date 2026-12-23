@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::cdp::{Event, Events};
 use crate::methods::{FrameEvent, FrameNavigated};
-use crate::watch::{Shared, Tab};
+use crate::watch::Tab;
 
 /// How long after an action a navigation it started is looked for.
 const SETTLE: Duration = Duration::from_millis(400);
@@ -54,61 +54,60 @@ pub(crate) fn dialog_opened(event: &Event, tab: &Tab) -> bool {
 }
 
 /// Waits until the page in `tab` has loaded, or moved within its document, or `until`. With `loader`, only the
-/// document of that loader counts: an error page of an earlier navigation may finish loading first.
+/// document of that loader counts, or one it sent the tab on to: an error page of an earlier navigation may finish
+/// loading first.
 pub(crate) fn loaded(
     watch: &mut Watch,
     tab: &Tab,
-    shared: &Shared,
     loader: Option<&str>,
     until: Instant,
 ) -> Settled {
+    let mut ours = loader.is_none();
     while let Some(event) = watch.next_event(until) {
         if dialog_opened(&event, tab) {
             return Settled::Dialog;
         }
+        ours = ours || shown(&event, tab).is_some_and(|l| Some(l.as_str()) == loader);
         let done = match event.method.as_str() {
             "Page.loadEventFired" => event.session.as_deref() == Some(tab.session.as_str()),
             // A move within the document loads nothing, and a frame that stops loading is as loaded as it gets.
             "Page.navigatedWithinDocument" | "Page.frameStoppedLoading" => main_frame(&event, tab),
             _ => false,
         };
-        // The hook has noted each new document before the event comes here.
-        let ours = || {
-            loader.is_none_or(|l| {
-                shared
-                    .state()
-                    .tab(&tab.target)
-                    .is_some_and(|t| t.loader == l)
-            })
-        };
-        if done && ours() {
+        if done && ours {
             return Settled::Done;
         }
     }
     Settled::Loading
 }
 
+/// The loader of the new document `event` says `tab` shows, if it does.
+fn shown(event: &Event, tab: &Tab) -> Option<String> {
+    if event.method != "Page.frameNavigated"
+        || event.session.as_deref() != Some(tab.session.as_str())
+    {
+        return None;
+    }
+    let navigated = serde_json::from_value::<FrameNavigated>(event.params.clone()).ok()?;
+    (navigated.frame.id == tab.target).then_some(navigated.frame.loader_id)
+}
+
 /// Waits until the main frame of `tab` shows a new document, or a new place in its document, or `until`.
-pub(crate) fn navigated(watch: &mut Watch, tab: &Tab, until: Instant) -> bool {
+pub(crate) fn navigated(watch: &mut Watch, tab: &Tab, until: Instant) -> Settled {
     while let Some(event) = watch.next_event(until) {
-        let shown = match event.method.as_str() {
-            "Page.frameNavigated" => {
-                event.session.as_deref() == Some(tab.session.as_str())
-                    && serde_json::from_value::<FrameNavigated>(event.params)
-                        .is_ok_and(|n| n.frame.id == tab.target)
-            }
-            "Page.navigatedWithinDocument" => main_frame(&event, tab),
-            _ => false,
-        };
-        if shown {
-            return true;
+        if dialog_opened(&event, tab) {
+            return Settled::Dialog;
+        }
+        let within = event.method == "Page.navigatedWithinDocument" && main_frame(&event, tab);
+        if within || shown(&event, tab).is_some() {
+            return Settled::Done;
         }
     }
-    false
+    Settled::Loading
 }
 
 /// After an action: if it started loading a new page in `tab`, waits for it to load, until `until`.
-pub(crate) fn settle(watch: &mut Watch, tab: &Tab, shared: &Shared, until: Instant) -> Settled {
+pub(crate) fn settle(watch: &mut Watch, tab: &Tab, until: Instant) -> Settled {
     let look = (Instant::now() + SETTLE).min(until);
     while let Some(event) = watch.next_event(look) {
         if dialog_opened(&event, tab) {
@@ -119,7 +118,7 @@ pub(crate) fn settle(watch: &mut Watch, tab: &Tab, shared: &Shared, until: Insta
             "Page.frameRequestedNavigation" | "Page.frameStartedLoading"
                 if main_frame(&event, tab) =>
             {
-                return loaded(watch, tab, shared, None, until);
+                return loaded(watch, tab, None, until);
             }
             _ => {}
         }
