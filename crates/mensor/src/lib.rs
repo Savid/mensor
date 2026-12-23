@@ -93,7 +93,10 @@ fn log() {
     let level = level.and_then(|level| level.parse().ok());
     let mut logs = tracing_subscriber::fmt()
         .with_max_level(level.unwrap_or(tracing_subscriber::filter::LevelFilter::INFO))
-        .with_writer(std::io::stderr);
+        .with_writer(std::io::stderr)
+        // Told of a line it cannot write, it panics if standard error is
+        // gone, as when its terminal closes, and ends the task that logged.
+        .log_internal_errors(false);
     // On a terminal, coloured unless `NO_COLOR` says not to be.
     if !std::io::stderr().is_terminal() {
         logs = logs.with_ansi(false);

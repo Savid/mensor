@@ -1180,8 +1180,9 @@ impl Mind {
         }) {
             return Some(Refusal::Protocol);
         }
-        // Calls are numbered above it, and it is no number JSON keeps.
-        if hello.last_id > LAST_ID {
+        // Calls are numbered above it, and it is no number JSON keeps. One this
+        // mind gave, once a hand said the highest there is, is its own.
+        if hello.last_id > LAST_ID.max(self.last_call()) {
             return Some(Refusal::Protocol);
         }
         let released = self
@@ -1301,8 +1302,8 @@ impl Mind {
             // what it says before a tool use.
             let unfinished = match stop {
                 Stop::MaxTokens => Some(
-                    "the summary of the conversation reached the most tokens a reply may hold \
-                     (--max-tokens)",
+                    "the summary of the conversation was cut short: it reached the most tokens a \
+                     reply may hold (--max-tokens on the Messages API), or the model's window",
                 ),
                 Stop::ToolUse => Some("the model asked for a tool in place of a summary"),
                 Stop::Refusal => Some("the model declined to write a summary"),

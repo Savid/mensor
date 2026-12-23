@@ -35,7 +35,7 @@ results it holds.
 | --- | --- |
 | `mind`, `hand` | The mind it joins, and its name there: 1 to 64 ASCII letters, digits, `-`, `_` or `.`, starting with a letter or digit. |
 | `boot` | Random per hand process. A new one says the hand remembers no earlier call. |
-| `lastId` | The highest call id it has read, or 0. The mind numbers its next call above it. |
+| `lastId` | The highest call id it has read, or 0. The mind numbers its next call above it, so it is no higher than 2^53 - 1, or than a call this mind made. |
 | `running` | The ids of the calls still running. |
 | `held` | The results not yet acked, each as in `result`, oldest first. |
 | `capabilities` | What it can do, below. A later hello's capabilities replace the earlier ones from the mind's next step. |
@@ -48,8 +48,9 @@ results it holds.
 {"type":"result","id":43,"output":{"rolls":[6,5,6],"total":17}}
 ```
 
-Each operation becomes a tool the model can call, its `input` a JSON
-Schema, which must not have a `hand` property: the mind adds its own.
+Each operation becomes a tool the model can call, its `description` and
+its `input` both required. `input` is a JSON Schema, which must not have a
+`hand` property: the mind adds its own.
 
 The least a hand can do is the above: a fresh `boot`, `lastId` 0, empty
 lists, and a result for each call. Run again, it has a new boot, so the
@@ -104,7 +105,8 @@ at once without them. Other failures keep them.
 - **Calls outlive connections.** A dropped connection stops nothing: the
   hand dials again. mensor's hands wait 100 ms, doubling to 5 s, jittered.
 - **Retention.** One message is at most 17 MiB: four images at their 4 MiB
-  limit, and 1 MiB for the rest. mensor's hands hold 17 MiB less 64 KiB of
+  limit, and 1 MiB for the rest. A longer one ends the connection, with no
+  close code. mensor's hands hold 17 MiB less 64 KiB of
   results, images included, and drop the oldest past that,
   which then settle as unknown. A result with images is held and sent
   again like any other, `media` and all.

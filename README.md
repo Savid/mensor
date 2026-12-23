@@ -239,7 +239,7 @@ model's `cancel` of a call in the background, cancels what runs.
 | `--url` | `ws://127.0.0.1:7878/v1/attach` | Where the host is. `hand` only. |
 | `--mind`, `--hand` | | Its mind and its name in it. `run` uses `--mind main` and the hand `local`. |
 | `--dir` | `.` | Where commands run. |
-| `--clones` | `<dir>.clones` | Where clones are copied. A process starts a hand on every copy there for its mind, so each needs its own, and a second is refused. |
+| `--clones` | `<dir>.clones` | Where clones are copied. A process starts a hand on every copy there for its mind, so each needs its own, and a second is refused once the folder is there: when the first has cloned, or runs a harness. |
 | `--capabilities` | `commands,files,clone` | What it can do. `''` is none, for a hand of harnesses alone. |
 | `--harness` | none | `NAME=PATH`: a [harness](#hands) to offer as the capability `NAME`. Repeat it for more. |
 | `--harness-policy` | none | `NAME=JSON` or `NAME=@FILE`: the policy that harness runs under. |
@@ -283,9 +283,9 @@ from a parent or a child joins the request after it. A restarted host, or
 a mind that rested with no hand, waits the whole time again.
 
 After `--max-retries` such failures in a row the mind stops, as any other
-failure stops the turn until a prompt. So does at once a request that may
-have been billed: a reply cut off after the model began, or one the host
-gave up waiting for. And so do a bad key (401), a missing model (404), a
+failure stops the turn until a prompt. So does, once the host has sent it a
+few times over some 15 seconds, a request that may have been billed: a reply
+cut off after the model began, or one the host gave up waiting for. And so do a bad key (401), a missing model (404), a
 spent account (`insufficient_quota`, or Claude's
 `enforced_spend_limit_reached`) and a request the API refuses. A reply, a
 summary or the owner's prompt renews the count.
@@ -310,7 +310,7 @@ as `--trim-keep 8`.
 | Request | Does |
 | --- | --- |
 | `GET /v1/minds` | Every mind you may reach that has not ended, without its `report`. |
-| `GET /v1/minds/{m}` | `state`, `hands`, `waiting`, `watching`, `background` (the calls it runs in the background), `held` (those that ended past `--max-wakes`), `retrying` (while it waits to ask a model that failed again: `error`, `retries` in a row and `waitMs`), `length`, `report` (at rest: what it `said`, or why it `failed` or `paused`), `origin` and its settings. |
+| `GET /v1/minds/{m}` | `state`, `hands`, `waiting`, `watching`, `background` (the calls it runs in the background), `held` (those that ended past `--max-wakes`), `retrying` (while it waits to ask a model that failed again: `error`, `retries` in a row and `waitMs`), `length`, `report` (at rest: what it `said`, or why it `failed` or `paused`; with calls in the background, `resting`, with what it `said` and how many in `background`; `"ended"` once it has), `origin` and its settings. |
 | `PUT /v1/minds/{m}` | Makes `m` with settings of its own: [below](#making-a-mind). |
 | `POST /v1/minds/{m}/prompt` | `{"text", "key"?}`: 202 stored, 409 if `m` ended. A `key` makes retries safe: 200 if stored already, 409 if with other text. A mind forked or made `from` another keeps that one's keys. Mid-turn, it [steers](#hands) the turn. |
 | `POST /v1/minds/{m}/interrupt` | Stops the turn, and every call in the background, at rest too. |
