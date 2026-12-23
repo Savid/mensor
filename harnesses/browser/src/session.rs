@@ -16,10 +16,11 @@ use crate::downloads::Downloads;
 use crate::keys;
 use crate::launch::{self, Owned};
 use crate::methods::{
-    ActivateTarget, BrowserClose, CaptureScreenshot, Clip, CloseTarget, CreateTarget,
-    DispatchKeyEvent, DispatchMouseEvent, Evaluate, Focus, GetLayoutMetrics, GetNavigationHistory,
-    GetTargetInfo, HandleJavaScriptDialog, InsertText, Navigate, NavigateToHistoryEntry,
-    ScrollIntoViewIfNeeded, SetAutoAttach, SetDownloadBehavior, TerminateExecution,
+    ActivateTarget, BrowserClose, CallArgument, CallFunctionOn, CaptureScreenshot, Clip,
+    CloseTarget, CreateTarget, DispatchKeyEvent, DispatchMouseEvent, Evaluate, Focus,
+    GetLayoutMetrics, GetNavigationHistory, GetTargetInfo, HandleJavaScriptDialog, InsertText,
+    Navigate, NavigateToHistoryEntry, ResolveNode, SetAutoAttach, SetDownloadBehavior,
+    TerminateExecution,
 };
 use crate::outcome::{Fail, Outcome, Scroll, TabFact, refused};
 use crate::page::{evaluate, node};
@@ -34,11 +35,38 @@ pub(crate) const MAX_EDGE: u32 = 1568;
 /// How long a new tab may take to be set up.
 const TAB_READY: Duration = Duration::from_secs(10);
 
-/// How long reading a page may take.
-pub(crate) const READ: Duration = Duration::from_secs(15);
+/// How long reading a page may still take once an action has used up its time.
+pub(crate) const READ_LATE: Duration = Duration::from_secs(2);
 
 /// The most bytes of an `eval` result kept.
 const MAX_EVAL: usize = 16 * 1024;
+
+/// Selects the option it is run on, or in a select of several, turns it on or off, as a person's choice does: "" for
+/// anything but an option of a select.
+const CHOOSE: &str = "function () {
+    const select = this.tagName === 'OPTION' && this.closest('select');
+    if (!select) return '';
+    if (select.matches(':disabled') || this.matches(':disabled')) return 'disabled';
+    this.selected = select.multiple ? !this.selected : true;
+    for (const kind of ['input', 'change']) select.dispatchEvent(new Event(kind, {bubbles: true}));
+    return 'chosen';
+}";
+
+/// Gives the date or time input it is run on the value `text`, which no typed key would write whole; a value it does
+/// not take changes nothing, and is answered with one it does: "" for what is typed into.
+const FILL: &str = "function (text) {
+    if (this.tagName === 'SELECT') return 'select';
+    const form = this.tagName === 'INPUT' && {date: '2026-05-12', time: '14:30', month: '2026-05', week: '2026-W20',
+        'datetime-local': '2026-05-12T14:30'}[this.type];
+    if (!form) return '';
+    if (this.matches(':disabled') || this.readOnly) return 'fixed';
+    const {set} = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+    const before = this.value;
+    set.call(this, text);
+    if (text && !this.value) { set.call(this, before); return 'form ' + form; }
+    for (const kind of ['input', 'change']) this.dispatchEvent(new Event(kind, {bubbles: true}));
+    return 'filled';
+}";
 
 /// How the browser is started: the startup policy, read.
 #[derive(Clone, Debug)]
@@ -61,6 +89,19 @@ pub(crate) struct Session {
     pub(crate) started: Instant,
     /// The last page seen, for facts when the page cannot be read: url, title, when.
     pub(crate) last: Option<(String, String, u64)>,
+    /// When the command being answered stops waiting.
+    pub(crate) until: Instant,
+    /// The page this command read last, and the one the last reply showed: the tab, and all its text.
+    pub(crate) read: Option<(String, String)>,
+    pub(crate) shown: Option<(String, String)>,
+}
+
+/// A page that did not answer while there was time.
+fn late() -> Fail {
+    Fail(
+        Reason::Bound,
+        "the page did not answer in time: it may be busy".to_owned(),
+    )
 }
 
 impl Drop for Session {
@@ -107,6 +148,9 @@ impl Session {
             runtime: runtime.to_path_buf(),
             started,
             last: None,
+            until: started,
+            read: None,
+            shown: None,
         };
         session.client.send(
             None,
@@ -186,12 +230,52 @@ impl Session {
             })
     }
 
-    /// The current tab, or a new one if there is none.
-    fn current(&mut self) -> Result<Tab, String> {
+    /// The current tab, or a new one if there is none, brought to the front: a page behind another draws nothing, and
+    /// answers no input.
+    fn current(&mut self) -> Result<Tab, Fail> {
         if let Some(tab) = self.current.as_deref().and_then(|target| self.tab(target)) {
+            let front = ActivateTarget {
+                target_id: &tab.target,
+            };
+            self.answered(self.client.send_within(None, &front, self.left()))?;
             return Ok(tab);
         }
-        self.new_tab()
+        Ok(self.new_tab()?)
+    }
+
+    /// The current tab, for an action on its page: refused while a dialog holds the page up.
+    fn page(&mut self) -> Result<Tab, Fail> {
+        let tab = self.current()?;
+        match &tab.dialog {
+            Some((kind, message)) => Err(refused(format!(
+                "a {kind} dialog holds up the page: \"{message}\"; answer it with dialog first"
+            ))),
+            None => Ok(tab),
+        }
+    }
+
+    /// How long this command has left.
+    pub(crate) fn left(&self) -> Duration {
+        self.until.saturating_duration_since(Instant::now())
+    }
+
+    /// `answer`, whose absence once this command's time is up is no failure of the browser's: the page is busy.
+    pub(crate) fn answered<T>(&self, answer: Result<T, String>) -> Result<T, Fail> {
+        answer.map_err(|why| {
+            if self.left().is_zero() && self.gone().is_none() {
+                late()
+            } else {
+                Fail::from(why)
+            }
+        })
+    }
+
+    /// Asks the page in `tab`, in the time this command has left.
+    pub(crate) fn send<M: Method>(&self, tab: &Tab, params: &M) -> Result<M::Response, Fail> {
+        let answer = self
+            .client
+            .send_within(Some(&tab.session), params, self.left());
+        self.answered(answer)
     }
 
     fn new_tab(&mut self) -> Result<Tab, String> {
@@ -246,18 +330,54 @@ impl Session {
         }
     }
 
-    /// [`Session::ask`], where a dialog or the time running out is an error of the action.
+    /// [`Session::ask`] for input to the page: none when a dialog holds it up. A page that has not answered in time is
+    /// not read after: that would wait for it again.
     fn input<M: Method>(
         &self,
         watch: &mut Watch,
         tab: &Tab,
         params: &M,
-    ) -> Result<Option<M::Response>, String> {
-        match self.ask(watch, tab, params, Instant::now() + cdp::ANSWER)? {
+    ) -> Result<Option<M::Response>, Fail> {
+        match self.ask(watch, tab, params, self.until)? {
             Asked::Answer(answer) => Ok(Some(answer)),
             Asked::Dialog => Ok(None),
-            Asked::Late => Err(format!("the browser did not answer {} in time", M::NAME)),
+            Asked::Late => {
+                let Fail(reason, why) = late();
+                Err(Fail(
+                    reason,
+                    format!("{why}; what was sent may still take effect"),
+                ))
+            }
         }
+    }
+
+    /// Runs `function` on `node`, given `text`: what it returns, or none when a dialog it opened holds up the page.
+    fn on_node(
+        &self,
+        watch: &mut Watch,
+        tab: &Tab,
+        node: i64,
+        function: &str,
+        text: &str,
+    ) -> Result<Option<String>, Fail> {
+        let resolved = self.send(
+            tab,
+            &ResolveNode {
+                backend_node_id: node,
+            },
+        )?;
+        let call = CallFunctionOn {
+            function_declaration: function,
+            object_id: resolved.object.object_id.as_deref().unwrap_or_default(),
+            arguments: [CallArgument { value: text }],
+            return_by_value: true,
+            user_gesture: true,
+        };
+        let done = self.input(watch, tab, &call)?;
+        Ok(done.map(|done| match done.result.value {
+            Some(Value::String(said)) => said,
+            _ => String::new(),
+        }))
     }
 
     // Commands.
@@ -266,17 +386,16 @@ impl Session {
         &mut self,
         url: &str,
         new_tab: bool,
-        until: Instant,
         trace: &mut Trace,
     ) -> Result<Outcome, Fail> {
         if new_tab {
             self.new_tab()?;
         }
-        let tab = self.current()?;
+        let tab = self.page()?;
         let mut watch = self.watch();
         trace.push("navigate", &field(url, MAX_FIELD));
         let mut out = Outcome::default();
-        let navigated = match self.ask(&mut watch, &tab, &Navigate { url }, until)? {
+        let navigated = match self.ask(&mut watch, &tab, &Navigate { url }, self.until)? {
             Asked::Answer(navigated) => navigated,
             Asked::Dialog => return Ok(self.finish(out, &tab, Settled::Dialog, &[], trace)),
             Asked::Late => return Ok(self.finish(out, &tab, Settled::Loading, &[], trace)),
@@ -290,7 +409,7 @@ impl Session {
         }
         let settled = match navigated.loader_id.as_deref() {
             None => Settled::Done,
-            Some(loader) => loaded(&mut watch, &tab, &self.shared, Some(loader), until),
+            Some(loader) => loaded(&mut watch, &tab, &self.shared, Some(loader), self.until),
         };
         let mut out = self.finish(out, &tab, settled, &[], trace);
         if out.facts.view_failed.is_none() {
@@ -302,21 +421,31 @@ impl Session {
     pub(crate) fn snapshot(&mut self, from: usize, trace: &mut Trace) -> Result<Outcome, Fail> {
         let tab = self.current()?;
         let mut out = Outcome::default();
-        self.view(&mut out, &tab, from, trace)?;
+        self.view(&mut out, &tab, Some(from), trace)?;
         Ok(out)
     }
 
-    pub(crate) fn click(
-        &mut self,
-        target: &str,
-        until: Instant,
-        trace: &mut Trace,
-    ) -> Result<Outcome, Fail> {
-        let tab = self.current()?;
+    pub(crate) fn click(&mut self, target: &str, trace: &mut Trace) -> Result<Outcome, Fail> {
+        let tab = self.page()?;
         let node = node(&tab, target)?;
-        let (x, y) = self.point(&tab, node)?;
         let before = self.page_tabs();
         let mut watch = self.watch();
+        // The options of a select are drawn by the browser, not in the page, where a pointer could reach them.
+        let chosen = self.on_node(&mut watch, &tab, node, CHOOSE, "")?;
+        match chosen.as_deref() {
+            Some("") => {}
+            Some("disabled") => return Err(refused(format!("r{node} is disabled"))),
+            chosen => {
+                trace.push("select", &format!("r{node}"));
+                let settled = match chosen {
+                    Some(_) => settle(&mut watch, &tab, &self.shared, self.until),
+                    None => Settled::Dialog,
+                };
+                let opened = self.opened(&before);
+                return Ok(self.finish(Outcome::default(), &tab, settled, &opened, trace));
+            }
+        }
+        let (x, y) = self.point(&tab, node)?;
         trace.push("click", &format!("r{node} at {x:.0},{y:.0}"));
         let mut settled = Settled::Done;
         for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
@@ -336,7 +465,7 @@ impl Session {
             }
         }
         if settled == Settled::Done {
-            settled = settle(&mut watch, &tab, &self.shared, until);
+            settled = settle(&mut watch, &tab, &self.shared, self.until);
         }
         let opened = self.opened(&before);
         Ok(self.finish(Outcome::default(), &tab, settled, &opened, trace))
@@ -350,7 +479,7 @@ impl Session {
         key: &keys::Key,
         modifiers: u8,
         commands: &[&str],
-    ) -> Result<bool, String> {
+    ) -> Result<bool, Fail> {
         // Text is typed only by a key alone or with shift; shift makes a letter a capital.
         let shift = modifiers == 8;
         let upper = key
@@ -394,32 +523,44 @@ impl Session {
         text: &str,
         append: bool,
         submit: bool,
-        until: Instant,
         trace: &mut Trace,
     ) -> Result<Outcome, Fail> {
-        let tab = self.current()?;
+        let tab = self.page()?;
         let node = node(&tab, target)?;
-        let _ = self.client.send(
-            Some(&tab.session),
-            &ScrollIntoViewIfNeeded {
-                backend_node_id: node,
-            },
-        );
-        self.client.send(
-            Some(&tab.session),
+        let mut watch = self.watch();
+        let before = self.page_tabs();
+        let filled = self.on_node(&mut watch, &tab, node, FILL, text)?;
+        match filled.as_deref() {
+            Some("select") => {
+                return Err(refused(format!(
+                    "r{node} is a select: click one of its options instead"
+                )));
+            }
+            Some("fixed") => return Err(refused(format!("r{node} cannot be changed"))),
+            Some(form) if form.starts_with("form ") => {
+                return Err(refused(format!(
+                    "{:?} is not a value r{node} takes: write it as {}",
+                    field(text, 40),
+                    &form["form ".len()..]
+                )));
+            }
+            _ => {}
+        }
+        self.reveal(&tab, node);
+        self.send(
+            &tab,
             &Focus {
                 backend_node_id: node,
             },
         )?;
-        let mut watch = self.watch();
-        let before = self.page_tabs();
         let named = |name: &str| keys::key(name).ok_or_else(|| format!("{name} is not a key"));
-        let mut held = false;
-        if !append {
+        let mut held = filled.is_none();
+        let by_keys = filled.as_deref() == Some("");
+        if by_keys && !append {
             held = !self.press(&mut watch, &tab, &named("a")?, 2, &["selectAll"])?
                 || !self.press(&mut watch, &tab, &named("Backspace")?, 0, &[])?;
         }
-        if !held && !text.is_empty() {
+        if !held && by_keys && !text.is_empty() {
             held = self
                 .input(&mut watch, &tab, &InsertText { text })?
                 .is_none();
@@ -432,7 +573,7 @@ impl Session {
         let settled = if held {
             Settled::Dialog
         } else {
-            settle(&mut watch, &tab, &self.shared, until)
+            settle(&mut watch, &tab, &self.shared, self.until)
         };
         let opened = self.opened(&before);
         Ok(self.finish(Outcome::default(), &tab, settled, &opened, trace))
@@ -442,10 +583,9 @@ impl Session {
         &mut self,
         name: &str,
         modifiers: &[&str],
-        until: Instant,
         trace: &mut Trace,
     ) -> Result<Outcome, Fail> {
-        let tab = self.current()?;
+        let tab = self.page()?;
         let key =
             keys::key(name).ok_or_else(|| refused(format!("{name} is not a key this knows")))?;
         let names: Vec<String> = modifiers.iter().map(|&m| m.to_owned()).collect();
@@ -457,7 +597,7 @@ impl Session {
             &field(&[modifiers.join("+"), name.to_owned()].join("+"), 60),
         );
         let settled = if self.press(&mut watch, &tab, &key, bits, &[])? {
-            settle(&mut watch, &tab, &self.shared, until)
+            settle(&mut watch, &tab, &self.shared, self.until)
         } else {
             Settled::Dialog
         };
@@ -471,15 +611,12 @@ impl Session {
         target: Option<&str>,
         trace: &mut Trace,
     ) -> Result<Outcome, Fail> {
-        let tab = self.current()?;
+        let tab = self.page()?;
         let (x, y) = if let Some(target) = target {
             let node = node(&tab, target)?;
             self.point(&tab, node)?
         } else {
-            let view = self
-                .client
-                .send(Some(&tab.session), &GetLayoutMetrics {})?
-                .css_visual_viewport;
+            let view = self.send(&tab, &GetLayoutMetrics {})?.css_visual_viewport;
             (view.client_width / 2.0, view.client_height / 2.0)
         };
         let mut watch = self.watch();
@@ -501,12 +638,9 @@ impl Session {
         if settled == Settled::Done {
             // The scroll shows once the page has drawn twice.
             let frames = "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))";
-            if let Asked::Dialog = self.ask(
-                &mut watch,
-                &tab,
-                &evaluate(frames, true),
-                Instant::now() + READ,
-            )? {
+            if let Asked::Dialog =
+                self.ask(&mut watch, &tab, &evaluate(frames, true), self.until)?
+            {
                 settled = Settled::Dialog;
             }
         }
@@ -514,7 +648,7 @@ impl Session {
         if out.facts.dialog.is_none()
             && let Ok(metrics) =
                 self.client
-                    .send_within(Some(&tab.session), &GetLayoutMetrics {}, READ)
+                    .send_within(Some(&tab.session), &GetLayoutMetrics {}, self.reading())
         {
             out.facts.scroll = Some(Scroll {
                 y: metrics.css_visual_viewport.page_y,
@@ -537,12 +671,7 @@ impl Session {
         target: Option<&str>,
         trace: &mut Trace,
     ) -> Result<Outcome, Fail> {
-        let tab = self.current()?;
-        if let Some((kind, message)) = tab.dialog.as_ref() {
-            return Err(refused(format!(
-                "a {kind} dialog holds up the page: \"{message}\"; answer it with dialog first"
-            )));
-        }
+        let tab = self.page()?;
         let (mut clip, what) = self.area(&tab, full, target)?;
         let capture = |clip: Clip, format: &'static str, quality: Option<u8>| CaptureScreenshot {
             format,
@@ -553,10 +682,7 @@ impl Session {
         let mut png = String::new();
         let mut size = (0, 0);
         for _ in 0..3 {
-            png = self
-                .client
-                .send(Some(&tab.session), &capture(clip, "png", None))?
-                .data;
+            png = self.send(&tab, &capture(clip, "png", None))?.data;
             size = keys::png_size(&png)
                 .ok_or_else(|| "the browser's screenshot is not a PNG".to_owned())?;
             let long = size.0.max(size.1);
@@ -582,10 +708,7 @@ impl Session {
             if media.data.len() <= MEDIA_BYTES {
                 break;
             }
-            media.data = self
-                .client
-                .send(Some(&tab.session), &capture(clip, "jpeg", Some(quality)))?
-                .data;
+            media.data = self.send(&tab, &capture(clip, "jpeg", Some(quality)))?.data;
             "image/jpeg".clone_into(&mut media.media_type);
         }
         if media.data.len() > MEDIA_BYTES {
@@ -680,7 +803,7 @@ impl Session {
         self.current = Some(tab.target.clone());
         trace.push("tab", &tab.short);
         let mut out = Outcome::default();
-        self.view(&mut out, &tab, 0, trace)?;
+        self.view(&mut out, &tab, None, trace)?;
         Ok(out)
     }
 
@@ -717,16 +840,9 @@ impl Session {
         Ok(out)
     }
 
-    pub(crate) fn history(
-        &mut self,
-        step: i64,
-        until: Instant,
-        trace: &mut Trace,
-    ) -> Result<Outcome, Fail> {
-        let tab = self.current()?;
-        let history = self
-            .client
-            .send(Some(&tab.session), &GetNavigationHistory {})?;
+    pub(crate) fn history(&mut self, step: i64, trace: &mut Trace) -> Result<Outcome, Fail> {
+        let tab = self.page()?;
+        let history = self.send(&tab, &GetNavigationHistory {})?;
         let index = i64::try_from(history.current_index).unwrap_or(i64::MAX) + step;
         let Some(entry) = usize::try_from(index)
             .ok()
@@ -747,13 +863,13 @@ impl Session {
             &mut watch,
             &tab,
             &NavigateToHistoryEntry { entry_id: entry.id },
-            until,
+            self.until,
         )? {
             Asked::Answer(_) => {
                 // A page restored from the back-forward cache fires no load event: wait for the tab to show it,
                 // then for it to be complete.
-                if navigated(&mut watch, &tab, until) {
-                    self.complete(&mut watch, &tab, until)?
+                if navigated(&mut watch, &tab, self.until) {
+                    self.complete(&mut watch, &tab, self.until)?
                 } else {
                     Settled::Loading
                 }
@@ -791,17 +907,19 @@ impl Session {
         &mut self,
         text: Option<&str>,
         gone: Option<&str>,
-        until: Instant,
         trace: &mut Trace,
     ) -> Result<Outcome, Fail> {
         let tab = self.current()?;
         let started = Instant::now();
         let mut watch = self.watch();
-        let mut first = None;
+        // Without a target, any change from the page the last reply showed ends it.
+        let mut first = (self.shown.clone())
+            .filter(|(target, _)| *target == tab.target)
+            .map(|(_, whole)| whole);
         loop {
             let mut out = Outcome::default();
             let tab = self.tab(&tab.target).unwrap_or_else(|| tab.clone());
-            let whole = self.view(&mut out, &tab, 0, trace)?;
+            let whole = self.view(&mut out, &tab, None, trace)?;
             if out.facts.dialog.is_some() {
                 out.unless_stopped(
                     Reason::Changed,
@@ -809,24 +927,29 @@ impl Session {
                 );
                 return Ok(out);
             }
-            let appeared = text.is_none_or(|t| whole.contains(t));
-            let went = gone.is_none_or(|g| !whole.contains(g));
-            match (text, gone) {
-                (None, None) => {
-                    // Without a target, a wait stops at the first change.
-                    if first.as_ref().is_some_and(|first: &String| *first != whole) {
+            let met: Option<Vec<String>> = [
+                text.map(|t| (whole.contains(t), format!("{t:?} is on the page"))),
+                gone.map(|g| (!whole.contains(g), format!("{g:?} is not on the page"))),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|(met, said)| met.then_some(said))
+            .collect();
+            match met {
+                Some(said) if said.is_empty() => {
+                    if first.as_ref().is_some_and(|first| *first != whole) {
                         out.unless_stopped(Reason::Changed, "the page changed");
                         return Ok(out);
                     }
                     first.get_or_insert(whole);
                 }
-                _ if appeared && went => {
-                    out.unless_stopped(Reason::Done, "");
+                Some(said) => {
+                    out.unless_stopped(Reason::Done, said.join(", and "));
                     return Ok(out);
                 }
-                _ => {}
+                None => {}
             }
-            if Instant::now() >= until {
+            if Instant::now() >= self.until {
                 trace.push(
                     "wait",
                     &format!("waited {} ms", started.elapsed().as_millis()),
@@ -835,7 +958,7 @@ impl Session {
                 return Ok(out);
             }
             // A dialog shows in the next view.
-            self.changes(&mut watch, &tab, until)?;
+            self.changes(&mut watch, &tab, self.until)?;
         }
     }
 
@@ -866,13 +989,8 @@ impl Session {
         }
     }
 
-    pub(crate) fn eval(
-        &mut self,
-        js: &str,
-        until: Instant,
-        trace: &mut Trace,
-    ) -> Result<Outcome, Fail> {
-        let tab = self.current()?;
+    pub(crate) fn eval(&mut self, js: &str, trace: &mut Trace) -> Result<Outcome, Fail> {
+        let tab = self.page()?;
         let mut watch = self.watch();
         trace.push("eval", &field(js, MAX_FIELD));
         let script = Evaluate {
@@ -882,7 +1000,7 @@ impl Session {
             user_gesture: true,
         };
         let mut out = Outcome::default();
-        let evaluated = match self.ask(&mut watch, &tab, &script, until)? {
+        let evaluated = match self.ask(&mut watch, &tab, &script, self.until)? {
             Asked::Answer(evaluated) => evaluated,
             Asked::Dialog => return Ok(self.finish(out, &tab, Settled::Dialog, &[], trace)),
             Asked::Late => {
@@ -901,9 +1019,10 @@ impl Session {
                 .and_then(|e| e.description)
                 .unwrap_or_default();
             let thrown = format!("{} {detail}", exception.text);
-            out.view.push_str(&field(thrown.trim(), 2000));
-            out.view.push('\n');
-            out.unless_stopped(Reason::Error, "the script threw");
+            out.unless_stopped(
+                Reason::Error,
+                format!("the script threw: {}", field(thrown.trim(), 2000)),
+            );
             return Ok(out);
         }
         let result = evaluated.result;
@@ -926,7 +1045,6 @@ impl Session {
         &mut self,
         accept: bool,
         text: Option<&str>,
-        until: Instant,
         trace: &mut Trace,
     ) -> Result<Outcome, Fail> {
         let tab = self.current()?;
@@ -939,7 +1057,7 @@ impl Session {
             accept,
             prompt_text: text,
         };
-        self.client.send(Some(&tab.session), &answer)?;
+        self.send(&tab, &answer)?;
         trace.push(
             "dialog",
             &format!(
@@ -955,7 +1073,7 @@ impl Session {
                     || client.gone().is_some())
                 .then_some(())
             });
-        let settled = settle(&mut watch, &tab, &self.shared, until);
+        let settled = settle(&mut watch, &tab, &self.shared, self.until);
         let opened = self.opened(&before);
         Ok(self.finish(Outcome::default(), &tab, settled, &opened, trace))
     }

@@ -164,6 +164,7 @@ bytes; the whole request line is bounded in bytes, at 64 KiB.
 
 The client exits 6 when it cannot print a reply, and 1 when it cannot reach a daemon. The code is always the reason's.
 
+- A caller may pass on only the `detail` of an `error` or a `refused`, so it says all there is to say.
 - `trace` holds at most 200 events of at most 400 bytes of text each. Past them the oldest go, and a first `dropped`
   event counts those.
 - `media` holds at most 4 images, each `image/png`, `image/jpeg` or `image/webp` and at most 4 MiB of standard

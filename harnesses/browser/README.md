@@ -40,13 +40,13 @@ A real reply, from `browser-harness --json open https://example.org`:
 | `tab` | `id` (operand) | done; refused (no such tab) |
 | `close` | `id` (operand, the current tab unless given) | done |
 | `snapshot` | `from` | done |
-| `click` | `ref` (operand), `timeout_ms` | done; changed (a tab opened, a dialog); bound; refused (a ref not in the last snapshot of this document) |
-| `type` | `text` (operand), `ref`, `append`, `submit`, `timeout_ms` | as `click` |
+| `click` | `ref` (operand; an option of a select is selected, or in a `multiple` one turned on or off), `timeout_ms` | done; changed (a tab opened, a dialog); bound; refused (a ref not in the last snapshot of this document) |
+| `type` | `text` (operand), `ref`, `append`, `submit`, `timeout_ms` | as `click`; refused for a select, and for a value a date or time input does not take |
 | `key` | `key` (operand), `modifiers`, `timeout_ms` | as `click` |
 | `scroll` | `px` (600), `up`, `ref` | done, with `facts.scroll` |
 | `screenshot` | `full`, `ref` | done, with one PNG (JPEG past 4 MiB); refused while a dialog is open |
 | `back`, `forward` | `timeout_ms` | done; refused (no page there) |
-| `wait` | `text`, `gone`, `timeout_ms` (5000) | done; changed (no target: the first change); bound |
+| `wait` | `text`, `gone`, `timeout_ms` (5000) | done, saying which; changed (no target: once the page is not as the last reply showed it, at once if it is not already); bound |
 | `dialog` | `accept`, `text`, `timeout_ms` | done; refused (no dialog open) |
 | `eval` | `js` (operand), `timeout_ms` | done; error (it threw); bound (still running: it is stopped) |
 | `stop` | | done: closes the browser, then the daemon |
@@ -54,8 +54,15 @@ A real reply, from `browser-harness --json open https://example.org`:
 Exit codes: 0 done, 2 changed or bound, 3 ended, 64 refused, 1 error.
 
 A page's JavaScript dialog (`alert`, `confirm`, `prompt`, `beforeunload`) holds up the page. The action that set it
-off stops `changed`, and the dialog is in `facts.dialog` and the view until the caller answers it with `dialog`. The
-harness never answers one itself.
+off stops `changed`, and the dialog is in `facts.dialog` and the view until the caller answers it with `dialog`: any
+other action on that page is refused, since it would only wait. The harness never answers one itself.
+
+An action on a page that does not answer, as one whose script never ends, is bound at its time (`timeout_ms`, or 20 s),
+and the page is not read after it.
+
+The snapshot is of the whole page, a long text on several lines and a name cut at 200 characters; past 24 KiB or 400
+refs it is cut, and `from` shows the rest. An action on the same document shows it from the line `snapshot` last did.
+`wait` looks in all of it, uncut.
 
 ## Policy
 

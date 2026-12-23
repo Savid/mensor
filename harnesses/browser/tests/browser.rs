@@ -143,10 +143,17 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
         "/long" => ok(page(
             &"T".repeat(5000),
             &format!(
-                "<h1>Long</h1>{}<p>End marker</p>\
+                "<h1>Long</h1><a href=\"/\">{words}past the link's cut</a><p>{words}past the text's cut</p>{}\
+                 <p>End marker</p>\
                  <script>history.replaceState(null, '', '/long?' + 'a'.repeat(100000));</script>",
-                "<p>Line</p>".repeat(3000)
+                "<p>Line</p>".repeat(3000),
+                words = "word ".repeat(100),
             ),
+        )),
+        "/fields" => ok(page(
+            "Fields",
+            "<select aria-label=\"Fruit\" onchange=\"document.title = value\"><option>Apple</option>\
+             <option>Pear</option></select><input aria-label=\"Day\" type=\"date\">",
         )),
         "/frame" => ok(page(
             "Framed",
@@ -402,7 +409,8 @@ fn eval_runs_is_stopped_past_its_time_and_a_dead_browser_starts_again() {
         "eval",
         json!({"js": "throw new Error('boom')"}),
     );
-    assert!(thrown.view.contains("boom"), "{}", thrown.view);
+    let detail = &thrown.stopped.detail;
+    assert!(detail.contains("Error: boom"), "{detail}");
     // A script that never ends is stopped at its bound, and the tab answers at once after.
     h.expect(
         Reason::Bound,
@@ -493,6 +501,15 @@ fn moving_within_a_page_is_quick_and_wait_reads_all_of_it() {
     assert!(!long.view.contains("End marker"), "the page was not cut");
     assert!(long.facts["shown"].as_u64() < long.facts["lines"].as_u64());
     h.ok("wait", json!({"text": "End marker", "timeout_ms": 2000}));
+    // Nor is what a long name or a long text would be cut to.
+    assert!(
+        long.view.contains("past the text's cut"),
+        "a text was not shown whole"
+    );
+    for text in ["past the link's cut", "past the text's cut"] {
+        let whole = "word ".to_owned() + text;
+        h.ok("wait", json!({"text": whole, "timeout_ms": 2000}));
+    }
     h.expect(
         Reason::Bound,
         "wait",
@@ -525,6 +542,40 @@ fn shift_types_a_capital() {
     assert!(typed.contains("value=\"xA\""), "{typed}");
     let appended = h.ok("type", json!({"ref": field, "text": "y", "append": true}));
     assert!(appended.contains("value=\"xAy\""), "{appended}");
+}
+
+#[test]
+fn a_select_is_chosen_from_and_a_date_is_written_whole() {
+    needs_chromium();
+    let (mut h, port) = start("fields", json!({}));
+    let site = format!("http://127.0.0.1:{port}");
+    let page = h.ok("open", json!({"url": format!("{site}/fields")}));
+    let fruit = ref_of(&page, "\"Fruit\"");
+    let refused = h.expect(
+        Reason::Refused,
+        "type",
+        json!({"ref": fruit, "text": "Pear"}),
+    );
+    assert!(refused.stopped.detail.contains("click one of its options"));
+    let chosen = h.ok("click", json!({"ref": ref_of(&page, "option \"Pear\"")}));
+    // The page heard of it.
+    assert!(chosen.starts_with("tab t1: \"Pear\""), "{chosen}");
+
+    let day = ref_of(&page, "\"Day\"");
+    let value = |h: &mut Harnessed| {
+        h.ok(
+            "eval",
+            json!({"js": "document.querySelector('input').value"}),
+        )
+    };
+    h.ok("type", json!({"ref": day, "text": "2026-05-12"}));
+    let refused = h.expect(
+        Reason::Refused,
+        "type",
+        json!({"ref": day, "text": "12 May"}),
+    );
+    assert!(refused.stopped.detail.contains("write it as 2026-05-12"));
+    assert!(value(&mut h).ends_with("\"2026-05-12\"\n"));
 }
 
 #[test]

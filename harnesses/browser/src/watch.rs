@@ -31,6 +31,8 @@ pub(crate) struct Tab {
     /// The loader of the document the tab shows: refs are of that document.
     pub(crate) loader: String,
     pub(crate) refs: HashSet<i64>,
+    /// The first line of the document last shown.
+    pub(crate) from: usize,
     /// A JavaScript dialog the page opened and no one has answered: its kind and message.
     pub(crate) dialog: Option<(String, String)>,
 }
@@ -146,6 +148,7 @@ fn take(client: &Client, shared: &Arc<Shared>, event: &Event) {
                     {
                         tab.loader = navigated.frame.loader_id;
                         tab.refs.clear();
+                        tab.from = 0;
                     }
                 });
             }
@@ -214,6 +217,7 @@ fn attach(client: &Client, shared: &Arc<Shared>, attached: AttachedToTarget) {
                 ready: false,
                 loader: String::new(),
                 refs: HashSet::new(),
+                from: 0,
                 dialog: None,
             });
         });
