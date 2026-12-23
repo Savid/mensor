@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use harness_kit::{Args, Field, Known, Reason, Reply, Spec};
 use serde_json::{Value, json};
 
-use api::{Api, Events, Failure, RETRY_DELAY, Status};
-use history::{Entry, Item};
+use api::{Api, Events, Failure, RETRY_DELAY, Retrying, Status};
+use history::{Entry, Item, line_of};
 
 /// How long `mind_ask` and `mind_wait` wait unless told, and at least.
 const WAIT_MS: u64 = 90_000;
@@ -179,7 +179,7 @@ impl Client {
                 let state = match m.state.as_str() {
                     "waiting" if m.waiting.is_empty() => "waiting for a first hand".to_owned(),
                     "waiting" => format!("waiting for {}", m.waiting.join(", ")),
-                    state => state.to_owned(),
+                    _ => doing(m),
                 };
                 format!(
                     "{}: {state}, {} hand(s), {} items",
@@ -372,7 +372,7 @@ impl Client {
             Reason::Changed => turn.why(mind, status),
             _ => String::new(),
         };
-        let mut view = format!("{mind} is {}", status.state);
+        let mut view = format!("{mind} is {}", doing(status));
         if reason == Reason::Bound {
             match (turn.prompt, turn.items) {
                 (None, _) if turn.key.is_some() => {
@@ -478,6 +478,18 @@ impl Client {
                 .facts(&json!({"mind": self.fact(&status)})),
             Err(failure) => Self::failed(&failure),
         }
+    }
+}
+
+/// The mind's state, and why when it asks its model again.
+fn doing(status: &Status) -> String {
+    match &status.retrying {
+        Some(Retrying { error, retries }) => format!(
+            "{}: its model failed {retries} time(s) in a row, {}",
+            status.state,
+            line_of(error, 300)
+        ),
+        None => status.state.clone(),
     }
 }
 

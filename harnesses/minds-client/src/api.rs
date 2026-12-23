@@ -82,6 +82,18 @@ pub struct Status {
     /// The mind that forked or spawned it, if one did.
     #[serde(default)]
     pub parent: Option<String>,
+    /// The failure of its model it waits out, while `retrying`.
+    #[serde(default)]
+    pub retrying: Option<Retrying>,
+}
+
+/// Why a mind is `retrying`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Retrying {
+    /// Why its model could not answer.
+    pub error: String,
+    /// How many times in a row it has failed so.
+    pub retries: u64,
 }
 
 #[derive(Deserialize)]
