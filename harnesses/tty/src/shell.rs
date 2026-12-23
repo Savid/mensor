@@ -111,7 +111,14 @@ pub fn integrate(argv: &[String], dir: &Path, clean: bool) -> Option<Integrated>
             "--rcfile" | "--init-file" | "--norc" | "--no-rcs" | "-f" | "-c" | "-s"
         ) || !a.starts_with('-')
     };
-    if rest.iter().any(own) {
+    // bash reads no --rcfile as a login shell or in posix mode.
+    let elsewhere = |a: &String| {
+        let flags = a.strip_prefix('-').unwrap_or_default();
+        shell == Shell::Bash
+            && (matches!(a.as_str(), "--login" | "--posix")
+                || !flags.starts_with('-') && flags.contains('l'))
+    };
+    if rest.iter().any(|a| own(a) || elsewhere(a)) {
         return None;
     }
     match shell {
@@ -151,25 +158,38 @@ pub fn integrate(argv: &[String], dir: &Path, clean: bool) -> Option<Integrated>
 const BASH_USER: &str = r#"if [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
 "#;
 const BASH_CLEAN: &str = "unset HISTFILE PS0 PROMPT_COMMAND\nPS1='$ '\n";
-const BASH_MARKS: &str = r#"__tty_harness_mark() { local s=$?; printf '\033]133;D;%s\007\033]7;file://%s%s\007' "$s" "${HOSTNAME:-}" "$PWD"; return $s; }
-PROMPT_COMMAND="__tty_harness_mark${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
-PS1="\[\033]133;A\007\]${PS1}\[\033]133;B\007\]"
+/// The prompt is marked again before each is shown, as the user's own hook may write it anew every time.
+const BASH_MARKS: &str = r#"__tty_harness_mark() { local s=$?; printf '\033]133;D;%s\007\033]7;file://%s%s\007' "$s" "${HOSTNAME:-}" "${PWD//%/%25}"; return $s; }
+__tty_harness_prompt() { [[ $PS1 == *'133;B'* ]] || PS1="\[\033]133;A\007\]${PS1}\[\033]133;B\007\]"; }
+if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a'* ]]; then
+  PROMPT_COMMAND=(__tty_harness_mark "${PROMPT_COMMAND[@]}" __tty_harness_prompt)
+else
+  PROMPT_COMMAND=__tty_harness_mark$'\n'"${PROMPT_COMMAND:-}"$'\n'__tty_harness_prompt
+fi
 PS0="\033]133;C\007${PS0:-}"
 "#;
 
-const ZSH_USER: &str = r#"__tty_harness_zdotdir="$ZDOTDIR"
-if [[ -f "$HOME/.zshrc" ]]; then ZDOTDIR="$HOME"; source "$HOME/.zshrc"; ZDOTDIR="$__tty_harness_zdotdir"; fi
+/// zsh reads its startup files from the session's folder, so each reads the user's, from where the user keeps them.
+const ZSH_ENV: &str = r#"__tty_harness_zdotdir="$ZDOTDIR"; unset ZDOTDIR
+if [[ -f "$HOME/.zshenv" ]]; then source "$HOME/.zshenv"; fi
+__tty_harness_user="${ZDOTDIR:-}"; export ZDOTDIR="$__tty_harness_zdotdir"
+"#;
+const ZSH_PROFILE: &str = r#"if [[ -f "${__tty_harness_user:-$HOME}/.zprofile" ]]; then source "${__tty_harness_user:-$HOME}/.zprofile"; fi
+"#;
+/// From here on the shell, and any it starts, has the user's folder and not the session's.
+const ZSH_USER: &str = r#"if [[ -n "$__tty_harness_user" ]]; then ZDOTDIR="$__tty_harness_user"; else unset ZDOTDIR; fi
+if [[ -f "${ZDOTDIR:-$HOME}/.zshrc" ]]; then source "${ZDOTDIR:-$HOME}/.zshrc"; fi
 "#;
 const ZSH_CLEAN: &str = "unset HISTFILE ZDOTDIR\nPS1='$ '\n";
-const ZSH_MARKS: &str = r#"__tty_harness_precmd() { local s=$?; print -n "\e]133;D;${s}\a\e]7;file://${HOST}${PWD}\a"; }
+const ZSH_MARKS: &str = r#"__tty_harness_precmd() { local s=$?; print -n "\e]133;D;${s}\a\e]7;file://${HOST}${PWD//\%/%25}\a"; }
+__tty_harness_prompt() { [[ $PS1 == *'133;B'* ]] || PS1=$'%{\e]133;A\a%}'"${PS1}"$'%{\e]133;B\a%}'; }
 __tty_harness_preexec() { print -n "\e]133;C\a"; }
 typeset -ga precmd_functions preexec_functions
-precmd_functions=(__tty_harness_precmd ${precmd_functions:#__tty_harness_precmd})
+precmd_functions=(__tty_harness_precmd ${precmd_functions:#__tty_harness_precmd} __tty_harness_prompt)
 preexec_functions+=(__tty_harness_preexec)
-PS1=$'%{\e]133;A\a%}'"${PS1}"$'%{\e]133;B\a%}'
 "#;
 
-/// Write the session's startup file. No clean-mode switch is passed to descendants.
+/// Write the session's startup files. No clean-mode switch is passed to descendants.
 pub fn write_file(dir: &Path, shell: Shell, clean: bool) -> Result<(), String> {
     let (path, init, marks) = match shell {
         Shell::Bash => (
@@ -181,6 +201,11 @@ pub fn write_file(dir: &Path, shell: Shell, clean: bool) -> Result<(), String> {
             let zdot = dir.join("zsh");
             std::fs::create_dir_all(&zdot)
                 .map_err(|e| format!("cannot make {}: {e}", zdot.display()))?;
+            for (name, text) in [(".zshenv", ZSH_ENV), (".zprofile", ZSH_PROFILE)] {
+                let path = zdot.join(name);
+                std::fs::write(&path, if clean { "" } else { text })
+                    .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            }
             (
                 zdot.join(".zshrc"),
                 if clean { ZSH_CLEAN } else { ZSH_USER },
@@ -231,7 +256,9 @@ mod tests {
                 env: vec![("ZDOTDIR", "/s/zsh".to_owned())],
             })
         );
-        assert!(integrate(&v(&["bash", "--norc"]), dir, false).is_none());
+        for args in [["bash", "--norc"], ["bash", "--login"], ["bash", "-il"]] {
+            assert!(integrate(&v(&args), dir, false).is_none(), "{args:?}");
+        }
         assert!(integrate(&v(&["bash", "-c", "ls"]), dir, false).is_none());
         assert!(integrate(&v(&["bash", "script.sh"]), dir, false).is_none());
         assert!(integrate(&v(&["python3"]), dir, false).is_none());

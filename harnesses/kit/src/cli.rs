@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::daemon::{Paths, request, request_object, serve, serving};
+use crate::daemon::{Paths, REQUEST_MAX, request, request_object, serve, serving};
 use crate::reply::{REPLY_MAX, Reason, Reply, UNPRINTED, UNREACHED};
 use crate::session::{self, Record};
 use crate::spec::from_command_line;
@@ -130,6 +130,11 @@ pub fn parse<H: Harness>(args: &[String]) -> Result<Args, String> {
         }
         _ => None,
     };
+    if let What::Request(request) = &what
+        && line(request, policy.as_ref()).len() > REQUEST_MAX
+    {
+        return Err(format!("a request line takes at most {REQUEST_MAX} bytes"));
+    }
     Ok(Args {
         dir,
         json,
@@ -304,6 +309,15 @@ fn ask(args: &Args, request: &Value) -> Result<String, String> {
     })
 }
 
+/// The line that asks for `request`, with the client's policy.
+fn line(request: &Value, policy: Option<&Value>) -> String {
+    let mut request = request.clone();
+    if let (Some(policy), Value::Object(fields)) = (policy, &mut request) {
+        fields.insert("policy".to_owned(), policy.clone());
+    }
+    format!("{request}\n")
+}
+
 /// Why an exchange gave no reply line.
 enum Exchange {
     Closed,
@@ -318,17 +332,20 @@ fn exchange(
     request: &Value,
     wait: Duration,
 ) -> Result<String, Exchange> {
-    let mut request = request.clone();
-    if let (Some(policy), Value::Object(fields)) = (&args.policy, &mut request) {
-        fields.insert("policy".to_owned(), policy.clone());
-    }
-    let mut line = serde_json::to_string(&request)
-        .map_err(|e| Exchange::Failed(format!("cannot encode the request: {e}")))?;
-    line.push('\n');
+    // The daemon went: what it logged says why.
+    let went =
+        |e: &std::io::Error| matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset);
+    let line = line(request, args.policy.as_ref());
     stream
         .set_write_timeout(Some(wait.max(Duration::from_millis(1))))
         .and_then(|()| (&*stream).write_all(line.as_bytes()))
-        .map_err(|e| Exchange::Failed(format!("cannot send the request: {e}")))?;
+        .map_err(|e| {
+            if went(&e) {
+                Exchange::Closed
+            } else {
+                Exchange::Failed(format!("cannot send the request: {e}"))
+            }
+        })?;
     let mut reply = Vec::new();
     // One more byte than a reply may hold, to tell a reply at the bound from one past it.
     let read = stream
@@ -346,6 +363,7 @@ fn exchange(
         Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
             Err(Exchange::Late)
         }
+        Err(e) if went(&e) => Err(Exchange::Closed),
         Err(e) => Err(Exchange::Failed(format!("cannot read the reply: {e}"))),
     }
 }

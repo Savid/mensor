@@ -7,7 +7,7 @@ watches the screen and stops when something a caller would decide on might have 
 ```sh
 tty-harness start bash                       # a bash at its prompt, integrated
 tty-harness run 'make test'                  # [done: exit 0] or [done: exit 2]
-tty-harness run --guard 'Are you sure' 'rm -ri build'   # [guard: …] at that prompt; it is left open
+tty-harness run --guard 'descend into' 'rm -ri build'   # [guard: …] at that prompt; it is left open
 tty-harness send 'y\r'                       # the caller answers
 tty-harness run --timeout_ms 5000 'sleep 60' # [bound: the command still runs after 5000 ms]
 tty-harness wait --text READY                # until READY is on the screen
@@ -41,8 +41,9 @@ two sessions never touch each other.
 `start bash` and `start zsh` load the user's own startup files and then add the semantic-prompt marks (OSC 133:
 prompt start and end, command start, command end with its status) and the working directory (OSC 7). bash gets
 `--rcfile <session>/bashrc`; zsh gets `ZDOTDIR=<session>/zsh`. `run` needs them: it waits for the command's end mark,
-not for a guess at quiet. `--plain`, or arguments that choose other startup files (`--norc`, `--rcfile`, `-f`) or a
-script, leave the shell as it is; `send` and `wait` still work.
+not for a guess at quiet. A prompt the user's own hook writes anew each time, as starship's does, is marked each time.
+`--plain`, or arguments that choose other startup files (`--norc`, `--rcfile`, `-f`, and for bash `-l` and `--posix`) or
+a script, leave the shell as it is; `send` and `wait` still work.
 
 Use `start --clean bash` or `start --clean zsh` (JSON `"clean": true`) to keep command
 tracking while skipping the user's startup files and persistent shell history. The

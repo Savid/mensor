@@ -113,6 +113,9 @@ impl Pty {
         env: &[(&str, String)],
     ) -> Result<Pty, String> {
         let (program, rest) = argv.split_first().ok_or("no program to start")?;
+        if let Some(cwd) = cwd.filter(|cwd| !cwd.is_dir()) {
+            return Err(format!("{} is not a directory to start in", cwd.display()));
+        }
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
             .map_err(|e| format!("cannot open a pseudo-terminal: {e}"))?;
         grantpt(&master).map_err(|e| format!("grantpt: {e}"))?;

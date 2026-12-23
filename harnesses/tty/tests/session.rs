@@ -246,6 +246,56 @@ fn keys_a_program_does_not_read_are_given_up_on_in_time() {
 }
 
 #[test]
+fn output_that_never_stops_holds_up_nothing_else() {
+    let s = Session::new("steady");
+    s.start_bash();
+    let started = std::time::Instant::now();
+    let (_, r) = s.call(&["run", "(while sleep 0.005; do echo noise; done) &"]);
+    assert_eq!(detail(&r), "exit 0", "{r}");
+    let (code, r) = s.call(&["wait", "--text", "noise", "--quiet_ms", "5000"]);
+    assert_eq!(
+        (code, detail(&r)),
+        (0, "\"noise\" is on the screen".to_owned())
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+}
+
+#[test]
+fn a_guard_sees_a_prompt_that_wrapped_and_one_that_is_open_already() {
+    let s = Session::new("wrapped");
+    s.start_bash();
+    let question = format!("read -p 'Overwrite {}? ' answer", "x".repeat(50));
+    let (_, r) = s.call(&["run", "--guard", "overwrite", &question]);
+    assert_eq!(reason(&r), "guard", "{r}");
+    let (_, r) = s.call(&["send", "--guard", "overwrite", "y\\r"]);
+    assert_eq!(reason(&r), "guard", "{r}");
+    let started = std::time::Instant::now();
+    let (_, r) = s.call(&["wait", "--guard", "overwrite"]);
+    assert_eq!(reason(&r), "guard", "{r}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+}
+
+#[test]
+fn a_prompt_the_users_own_hook_writes_each_time_is_still_marked() {
+    for (shell, hook) in [
+        ("bash", "PROMPT_COMMAND='hook;'\n"),
+        ("zsh", "precmd_functions=(hook)\n"),
+    ] {
+        let s = Session::new(&format!("hook-{shell}"));
+        let rc = format!("hook() {{ PS1=\"<$?> \"; }}\n{hook}");
+        std::fs::write(s.root.join(format!("home/.{shell}rc")), rc).unwrap();
+        let (_, r) = s.call(&["start", shell]);
+        assert_eq!(detail(&r), "ready at its prompt", "{r}");
+        let (_, r) = s.call(&["run", "false"]);
+        assert_eq!(detail(&r), "exit 1", "{r}");
+        assert!(view(&r).contains("<1>"), "{r}");
+        // A shell it starts is not marked as if it were this one.
+        let (_, r) = s.call(&["run", "--timeout_ms", "700", shell]);
+        assert_eq!(reason(&r), "bound", "{r}");
+    }
+}
+
+#[test]
 fn output_that_scrolls_away_is_in_the_trace() {
     let s = Session::new("scroll");
     s.start_bash();
