@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use mensor_protocol::{
     Call, CallId, CallResult, CapabilityDecl, FromMind, Hello, Name, Refusal, Reply, Settled,
-    settle,
+    settle, too_deep,
 };
 use serde_json::{Value, json};
 
@@ -459,6 +459,14 @@ const LONGEST_RETRY: Duration = Duration::from_mins(5);
 /// The longest wait an API may ask a mind for before it asks again.
 const LONGEST_ASKED: Duration = Duration::from_hours(1);
 
+/// Why a tool use cut off by the output limit does not run.
+const TOO_LONG: &str = "your reply reached the most tokens it may hold before this call was whole. \
+     Ask for less at a time, such as a file written in parts.";
+
+/// Why a tool use whose input cannot be read does not run.
+const NOT_AN_OBJECT: &str = "its input was not a JSON object, or nested too deep to keep. \
+     Ask again with one if it is still needed.";
+
 /// The highest `lastId` a hello may say: the largest whole number every
 /// JSON reader keeps, far above any id a mind reaches.
 const LAST_ID: CallId = (1 << 53) - 1;
@@ -833,14 +841,19 @@ impl Mind {
             State::Idle => {}
         }
         let last = self.items.iter().rev().find_map(|item| match item {
-            Item::Step { content, .. } => {
-                let said: Vec<&str> = content
+            Item::Step { content, stop, .. } => {
+                let mut said: Vec<&str> = content
                     .iter()
                     .filter_map(|block| match block {
                         Block::Text { text } => Some(text.as_str()),
                         Block::ToolUse { .. } | Block::Other { .. } => None,
                     })
                     .collect();
+                match stop {
+                    Stop::MaxTokens => said.push("(Its reply was cut off here: it was too long.)"),
+                    Stop::Refusal => said.push("(Its model declined to go on.)"),
+                    Stop::EndTurn | Stop::ToolUse | Stop::Other => {}
+                }
                 let said = said.join("\n\n");
                 Some(match background {
                     0 => Report::Said(said),
@@ -1166,7 +1179,9 @@ impl Mind {
             .capabilities
             .iter()
             .flat_map(|capability| &capability.operations);
-        if operations.any(|operation| operation.input["properties"].get(HAND).is_some()) {
+        if operations.any(|operation| {
+            operation.input["properties"].get(HAND).is_some() || too_deep(&operation.input)
+        }) {
             return Some(Refusal::Protocol);
         }
         // Calls are numbered above it, and it is no number JSON keeps.
@@ -1286,9 +1301,23 @@ impl Mind {
                 })
                 .collect();
             let text = said.join("\n\n");
-            if text.trim().is_empty() {
+            // What it wrote replaces the conversation: never half of it, nor
+            // what it says before a tool use.
+            let unfinished = match stop {
+                Stop::MaxTokens => Some(
+                    "the summary of the conversation reached the most tokens a reply may hold \
+                     (--max-tokens)",
+                ),
+                Stop::ToolUse => Some("the model asked for a tool in place of a summary"),
+                Stop::Refusal => Some("the model declined to write a summary"),
+                Stop::EndTurn | Stop::Other => text
+                    .trim()
+                    .is_empty()
+                    .then_some("the model wrote no summary of the conversation"),
+            };
+            if let Some(error) = unfinished {
                 Item::Failed {
-                    error: "the model wrote no summary of the conversation".into(),
+                    error: error.into(),
                     seen,
                     retry_ms: None,
                 }
@@ -1321,7 +1350,7 @@ impl Mind {
         } else {
             Item::Step {
                 seen,
-                content,
+                content: kept(content),
                 stop,
                 usage,
                 model,
@@ -2433,6 +2462,19 @@ impl Mind {
         let stored = self.position(at);
         let table = self.table_at(stored);
         let asked = self.table_at(seen);
+        // Read once: a step may hold thousands of uses.
+        let (mut ended, mut called) = (BTreeSet::new(), BTreeMap::new());
+        for item in self.round() {
+            match item {
+                Item::Outcome { tool_use, .. } => {
+                    ended.insert(tool_use.as_str());
+                }
+                Item::Call { tool_use, hand, .. } => {
+                    called.insert(tool_use.as_str(), hand);
+                }
+                _ => {}
+            }
+        }
         // Hands an earlier tool use of this step still waits on.
         let mut busy = BTreeSet::new();
         let mut waiting = false;
@@ -2443,7 +2485,7 @@ impl Mind {
         // has not ended, or is a call.
         let fork = content.iter().find_map(|block| match block {
             Block::ToolUse { id, name, input }
-                if self.outcome_of(id).is_none() || self.call_of(id).is_some() =>
+                if !ended.contains(id.as_str()) || called.contains_key(id.as_str()) =>
             {
                 let named = split(input).0;
                 let meant = Self::meant(&table, name, named.as_ref());
@@ -2455,13 +2497,13 @@ impl Mind {
             let Block::ToolUse { id, name, input } = block else {
                 continue;
             };
-            if self.outcome_of(id).is_some() {
+            if ended.contains(id.as_str()) {
                 continue;
             }
             // A use that became a call is the call's, whatever the tools are
             // called now: it waits for its result on its hand.
-            if let Some(hand) = self.called(id) {
-                busy.insert(hand);
+            if let Some(hand) = called.get(id.as_str()) {
+                busy.insert((*hand).clone());
                 waiting = true;
                 continue;
             }
@@ -2471,8 +2513,17 @@ impl Mind {
                     why,
                 })
             };
-            if stop != Stop::ToolUse {
-                return skip("the model stopped before it finished asking for this call".into());
+            match stop {
+                Stop::ToolUse => {}
+                Stop::MaxTokens => return skip(TOO_LONG.into()),
+                _ => {
+                    return skip(
+                        "the model stopped before it finished asking for this call".into(),
+                    );
+                }
+            }
+            if !input.is_object() {
+                return skip(NOT_AN_OBJECT.into());
             }
             let (named, rest) = split(input);
             let implicit = named.is_none();
@@ -2791,7 +2842,7 @@ impl Mind {
         };
         let (inner_named, inner) = match given {
             Value::Null if !input["input"].is_string() => (None, json!({})),
-            object @ Value::Object(_) => split(&object),
+            object @ Value::Object(_) if !too_deep(&object) => split(&object),
             _ => {
                 return skip(format!(
                     "give input as an object of what {tool} takes, such as {{\"command\": \"ls\"}} for bash"
@@ -3444,16 +3495,6 @@ impl Mind {
         })
     }
 
-    /// The hand a tool use's call went to, while the call has no outcome.
-    fn called(&self, tool_use: &str) -> Option<Name> {
-        self.round().iter().find_map(|item| match item {
-            Item::Call {
-                hand, tool_use: of, ..
-            } if of == tool_use => Some(hand.clone()),
-            _ => None,
-        })
-    }
-
     fn call_of(&self, tool_use: &str) -> Option<CallId> {
         self.round().iter().find_map(|item| match item {
             Item::Call {
@@ -3710,6 +3751,43 @@ fn note_attached(
     {
         known.declared.push((at, capabilities.to_vec()));
     }
+}
+
+/// A reply's `content` as the history keeps it: each tool use under an id
+/// no other of the reply has, as its outcome is found by that, and nothing
+/// that nests too deep to be read back. An input that does is kept as the
+/// JSON it was written as, in a string, which does not run.
+fn kept(content: Vec<Block>) -> Vec<Block> {
+    let mut ids = BTreeSet::new();
+    let mut kept = Vec::with_capacity(content.len());
+    for block in content {
+        match block {
+            Block::Other { value } if too_deep(&value) => {}
+            Block::ToolUse {
+                mut id,
+                name,
+                mut input,
+            } => {
+                if input.is_null() {
+                    input = json!({});
+                } else if too_deep(&input) {
+                    input = Value::String(input.to_string());
+                }
+                if id.is_empty() || !ids.insert(id.clone()) {
+                    // The block it was read from, if any, has the old id.
+                    kept.pop_if(|block| matches!(block, Block::Other { .. }));
+                    let given = if id.is_empty() { "use" } else { &id };
+                    id = (2_u64..)
+                        .map(|n| format!("{given}_{n}"))
+                        .find(|id| ids.insert(id.clone()))
+                        .unwrap_or_default();
+                }
+                kept.push(Block::ToolUse { id, name, input });
+            }
+            block => kept.push(block),
+        }
+    }
+    kept
 }
 
 /// What an item at index `at` changes in what a mind knows of its hands,

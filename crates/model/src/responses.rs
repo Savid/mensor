@@ -713,7 +713,7 @@ mod tests {
                     {"type": "message", "role": "assistant",
                      "content": [{"type": "output_text", "text": "And more."}]},
                     call("call_9", "{\"command\": \"ls -a\"}"),
-                    written("call_10", "not json"),
+                    written("call_10", "{}"),
                     output("call_9", "a"),
                     output("call_10", "b"),
                     user_said("go on"),

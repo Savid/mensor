@@ -167,7 +167,8 @@ pub struct Config {
     pub model: String,
     /// The most tokens one reply through the Messages API may hold,
     /// reasoning included: that API needs a cap. A reply that reaches it is
-    /// cut off, and the mind asks again. The other APIs are sent none.
+    /// cut off: its last tool use does not run and the mind asks again, or
+    /// its text is all the mind says. The other APIs are sent none.
     pub max_tokens: u32,
     /// How hard the model works, in the API's own words: for Claude `low`,
     /// `medium`, `high`, `xhigh` or `max`, unless a request says. `None`
@@ -416,14 +417,25 @@ impl<'a> Exchange<'a> {
     /// sent again once without them.
     ///
     /// Every error this gives, of any kind and from any path, is first
-    /// told the request's own images ([`tidy_error`]): an API may echo
-    /// what it was sent in an error status, a reply that says it failed,
-    /// or a stream, and only this request knows which images it held.
+    /// told the request's own images ([`tidy_error`]) and credential: an API
+    /// may echo what it was sent in an error status, a reply that says it
+    /// failed, or a stream, and only this request knows what it held.
     pub fn answered(&mut self, answer: Answer) -> Next {
         let images = self.request.image_data();
-        let tidy = |error: ModelError| ModelError {
-            message: tidy_error(&error.message, &images),
-            ..error
+        let (Credential::ApiKey(secret) | Credential::Token(secret)) = &self.config.credential;
+        let tidy = |error: ModelError| {
+            // One this short is a placeholder for a server that takes any.
+            let message = if secret.len() < 16 {
+                error.message
+            } else {
+                error
+                    .message
+                    .replace(secret.as_str(), "[credential elided]")
+            };
+            ModelError {
+                message: tidy_error(&message, &images),
+                ..error
+            }
         };
         match self.answered_as_told(answer) {
             Next::Done(Err(error)) => Next::Done(Err(tidy(error))),
@@ -1239,12 +1251,16 @@ mod tests {
     }
 
     #[test]
-    fn an_error_that_echoes_the_requests_image_is_told_without_it() {
+    fn an_error_that_echoes_the_requests_image_or_key_is_told_without_it() {
         let request = request_with_pixel();
         let mut config = config();
+        config.credential = Credential::ApiKey("sk-ant-0123456789".into());
         config.max_retries = 0;
         let mut exchange = Exchange::new(&config, &request);
-        let echoed = format!("image source {PIXEL} is not valid, data:image/png;base64,{PIXEL}");
+        let echoed = format!(
+            "image source {PIXEL} is not valid, data:image/png;base64,{PIXEL}, \
+             x-api-key: sk-ant-0123456789"
+        );
         let rejected = answer(400, &error("invalid_request_error", &echoed));
         let Next::Done(Err(error)) = exchange.answered(rejected) else {
             panic!("the call should be over");
@@ -1252,7 +1268,7 @@ mod tests {
         assert_eq!(
             error.message,
             "the model answered 400: invalid_request_error: image source [base64 elided] \
-             is not valid, data:image/png;base64,[base64 elided]"
+             is not valid, data:image/png;base64,[base64 elided], x-api-key: [credential elided]"
         );
         assert!(error.refused);
     }
@@ -1405,6 +1421,11 @@ mod tests {
             json!({"type": "content_block_delta", "index": 2,
                    "delta": {"type": "input_json_delta", "partial_json": "and\":\"ls\"}"}}),
             json!({"type": "content_block_stop", "index": 2}),
+            json!({"type": "content_block_start", "index": 3,
+                   "content_block": {"type": "tool_use", "id": "tu_2", "name": "bash", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 3,
+                   "delta": {"type": "input_json_delta", "partial_json": "{\"command\": \\x"}}),
+            json!({"type": "content_block_stop", "index": 3}),
             // Counts so far, each replacing the last, but for a null.
             json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"},
                    "usage": {"input_tokens": 12, "cache_creation_input_tokens": null,
@@ -1417,6 +1438,8 @@ mod tests {
                 {"type": "thinking", "thinking": "Hm", "signature": "sig"},
                 {"type": "text", "text": "Looking é."},
                 {"type": "tool_use", "id": "tu_1", "name": "bash", "input": {"command": "ls"}},
+                // What is not JSON is kept as it was written, not lost.
+                {"type": "tool_use", "id": "tu_2", "name": "bash", "input": "{\"command\": \\x"},
             ],
             "stop_reason": "tool_use",
             "usage": {"input_tokens": 12, "cache_creation_input_tokens": 5,
@@ -1445,7 +1468,7 @@ mod tests {
         let Next::Done(Ok(reply)) = exchange.answered(answer_of(body.unwrap())) else {
             panic!("the call should be over");
         };
-        assert_eq!(reply.content.len(), 3);
+        assert_eq!(reply.content.len(), 4);
         assert_eq!(
             reply.usage,
             Usage {

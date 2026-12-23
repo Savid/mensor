@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use mensor_protocol::{CallId, CapabilityDecl, MAX_MEDIA, Media, Name, Reply};
+use mensor_protocol::{CallId, CapabilityDecl, MAX_DEPTH, MAX_MEDIA, Media, Name, Reply, too_deep};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -474,12 +474,16 @@ pub enum Outcome {
 }
 
 impl From<Reply> for Outcome {
-    /// What a hand returned, as the history keeps it. A result with an
-    /// image that is not valid, which no hand of mensor's sends, is an
-    /// error that says what is wrong with it: a model refuses an image it
-    /// cannot read, and every request after would carry it.
+    /// What a hand returned, as the history keeps it. A result nested too
+    /// deep to be read back, or with an image that is not valid, neither of
+    /// which a hand of mensor's sends, is an error that says what is wrong
+    /// with it: a model refuses an image it cannot read, and every request
+    /// after would carry it.
     fn from(reply: Reply) -> Self {
         match reply {
+            Reply::Output(output) | Reply::Shown { output, .. } if too_deep(&output) => {
+                Self::Error(format!("the result nests over {MAX_DEPTH} levels deep"))
+            }
             Reply::Output(output) => Self::Output(output),
             Reply::Shown { media, .. } if media.len() > MAX_MEDIA => {
                 Self::Error(format!("a result has more than {MAX_MEDIA} images"))

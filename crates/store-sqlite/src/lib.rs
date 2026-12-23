@@ -87,8 +87,17 @@ pub struct SqliteStore {
     appends: Mutex<Appends>,
     /// Signalled when a commit has ended.
     committed: Condvar,
-    /// The lock on a file beside the database, held until this is dropped.
-    _lock: Option<File>,
+    /// The file beside the database, locked until this is dropped.
+    held: Option<File>,
+}
+
+impl Drop for SqliteStore {
+    /// Unlocks, not only closes: a command being started has a copy of it.
+    fn drop(&mut self) {
+        if let Some(held) = &self.held {
+            let _ = held.unlock();
+        }
+    }
 }
 
 /// The appends of every thread, between their arrival and their return.
@@ -157,7 +166,7 @@ impl SqliteStore {
 
     /// Makes the tables in a new file. A file that holds other tables, or
     /// another mensor's, is refused: its rows are not these.
-    fn prepare(connection: Connection, lock: Option<File>) -> Result<Self, StoreError> {
+    fn prepare(connection: Connection, held: Option<File>) -> Result<Self, StoreError> {
         connection.execute_batch(SETTINGS).map_err(backend)?;
         let count = |sql: &str| -> Result<i64, StoreError> {
             connection
@@ -184,7 +193,7 @@ impl SqliteStore {
             reader: None,
             appends: Mutex::default(),
             committed: Condvar::new(),
-            _lock: lock,
+            held,
         })
     }
 

@@ -573,7 +573,10 @@ impl Hands {
     pub async fn ended(&self) -> Result<(), String> {
         let mut count = self.inner.count.subscribe();
         let _ = count.wait_for(|count| *count == 0).await;
-        *self.inner.claimed() = None;
+        // Unlocked, not only closed: a command being started has a copy of it.
+        if let Some(folder) = self.inner.claimed().take() {
+            let _ = folder.unlock();
+        }
         let first = self
             .inner
             .first

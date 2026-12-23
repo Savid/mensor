@@ -28,6 +28,9 @@ impl Provider {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let http = Client::builder()
             .timeout(config.timeout)
+            // Followed, one would take the credential and the conversation
+            // wherever it says.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| {
                 ModelError::new(format!("the HTTP client could not be made: {error}"))

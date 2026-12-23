@@ -10,8 +10,8 @@ use mensor_mind::{
     Store, Switch, Trim, Unbranched, Untold, Usage, images_shown_from, tail_from,
 };
 use mensor_protocol::{
-    Call, CallId, CallResult, CapabilityDecl, FromHand, FromMind, Hello, MAX_MEDIA, Name,
-    OperationDecl, Refusal, Reply,
+    Call, CallId, CallResult, CapabilityDecl, FromHand, FromMind, Hello, MAX_DEPTH, MAX_MEDIA,
+    Name, OperationDecl, Refusal, Reply,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{RngSeed, TestCaseError};
@@ -1086,9 +1086,91 @@ fn a_tool_use_in_a_reply_that_was_cut_off_does_not_run() {
 
     assert!(host.sent().is_empty());
     assert!(
-        matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(why) if why.contains("stopped before"))
+        matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(why) if why.contains("in parts"))
     );
     assert_eq!(host.asked(), 2, "the model is told, and asked again");
+}
+
+/// `depth` arrays, one in another.
+fn nested(depth: usize) -> Value {
+    (0..depth).fold(json!(null), |value, _| json!([value]))
+}
+
+#[test]
+fn no_value_nests_deeper_than_a_history_can_be_read_back() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("go deep");
+    host.reply(vec![Block::ToolUse {
+        id: "tu_1".into(),
+        name: "bash".into(),
+        input: json!({"command": nested(MAX_DEPTH)}),
+    }]);
+    assert!(matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(_)));
+    host.reply(vec![bash("tu_2", "a"), bash("tu_3", "b")]);
+    host.result(1, nested(MAX_DEPTH));
+    host.result(2, nested(MAX_DEPTH + 1));
+    assert!(matches!(outcome(&host.stored, "tu_2"), Outcome::Output(_)));
+    assert!(matches!(outcome(&host.stored, "tu_3"), Outcome::Error(_)));
+
+    let mut deep = hand("a2", "boot-2");
+    deep.capabilities[0].operations[0].input = nested(MAX_DEPTH + 1);
+    assert_eq!(host.mind.attach(&deep), Err(Refusal::Protocol));
+
+    for item in &host.stored {
+        let written = serde_json::to_string(item).unwrap();
+        assert_eq!(&serde_json::from_str::<Item>(&written).unwrap(), item);
+    }
+}
+
+#[test]
+fn a_tool_use_whose_input_is_no_object_does_not_run() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("list the files");
+    let with = |id: &str, input: Value| Block::ToolUse {
+        id: id.into(),
+        name: "bash".into(),
+        input,
+    };
+    host.reply(vec![with("tu_1", json!("{\"command\": \"ls"))]);
+    assert!(host.sent().is_empty());
+    assert!(matches!(
+        outcome(&host.stored, "tu_1"),
+        Outcome::NotRun(why) if why.contains("JSON object")
+    ));
+    // No input at all is an empty one.
+    host.reply(vec![with("tu_2", Value::Null)]);
+    assert!(matches!(
+        host.sent().as_slice(),
+        [FromMind::Call(Call { input, .. })] if *input == json!({})
+    ));
+}
+
+#[test]
+fn tool_uses_that_share_an_id_or_have_none_each_run() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("list the files");
+    host.reply(vec![
+        bash("", "a"),
+        bash("", "b"),
+        bash("c", "c"),
+        bash("c", "d"),
+    ]);
+    for (id, command) in (1..).zip(["a", "b", "c", "d"]) {
+        assert!(host.sent().contains(&call(id, command)), "{command}");
+        host.result(id, json!(command));
+    }
+    let told: BTreeSet<&str> = host
+        .stored
+        .iter()
+        .filter_map(|item| match item {
+            Item::Outcome { tool_use, .. } => Some(tool_use.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told.len(), 4, "{told:?}");
 }
 
 #[test]
@@ -2600,17 +2682,35 @@ fn a_step_that_said_nothing_leaves_the_prompts_around_it_in_one_message() {
 }
 
 #[test]
-fn a_summary_with_nothing_in_it_fails_the_turn_and_is_asked_for_again() {
-    let mut host = compacting();
-    host.prompt("hello");
-    host.reply_costing(vec![text("hi")], costing(95, 5));
-    host.prompt("again");
-    host.reply(vec![]);
-    assert!(matches!(host.stored.last(), Some(Item::Failed { .. })));
-    assert_eq!(host.mind.state(), State::Idle);
+fn a_summary_empty_or_unfinished_fails_the_turn_and_is_asked_for_again() {
+    let half = || text("The user said nev");
+    for (content, stop) in [
+        (vec![], Stop::EndTurn),
+        (vec![half()], Stop::MaxTokens),
+        (vec![half()], Stop::Refusal),
+        (vec![half(), bash("tu_1", "ls")], Stop::ToolUse),
+    ] {
+        let mut host = compacting();
+        host.prompt("hello");
+        host.reply_costing(vec![text("hi")], costing(95, 5));
+        host.prompt("again");
+        let reply = ModelReply {
+            model: None,
+            content,
+            stop,
+            usage: Usage::default(),
+        };
+        let outputs = host.mind.replied(host.asked.last().unwrap().seen, reply);
+        host.perform(outputs);
+        assert!(
+            matches!(host.stored.last(), Some(Item::Failed { .. })),
+            "{stop:?}"
+        );
+        assert_eq!(host.mind.state(), State::Idle);
 
-    host.prompt("once more");
-    assert!(host.asked.last().unwrap().text_only);
+        host.prompt("once more");
+        assert!(host.asked.last().unwrap().text_only);
+    }
 }
 
 #[test]

@@ -503,11 +503,8 @@ impl Parts {
                 }
             }
             Event::ContentBlockStop { index } => {
-                // An input cut off mid-way stays the empty one its block
-                // started with: the reply did not stop for tools, so the
-                // mind runs none of them.
                 let input = self.inputs.get(index).filter(|input| !input.is_empty());
-                let input = input.and_then(|input| serde_json::from_str::<Value>(input).ok());
+                let input = input.map(|input| crate::chat::input(input.clone()));
                 if let (Some(input), Some(Value::Object(block))) =
                     (input, self.content.get_mut(index))
                 {

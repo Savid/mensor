@@ -108,6 +108,10 @@ at once without them. Other failures keep them.
   results, images included, and drop the oldest past that,
   which then settle as unknown. A result with images is held and sent
   again like any other, `media` and all.
+- **Depth.** An `output` nests at most 100 levels of arrays and objects: a
+  deeper one is stored as an error for its call, and mensor's hands send
+  that error themselves. An operation's `input` nests no deeper either, or
+  the hello is closed with 4000, as is a message too deep to read at all.
 
 ## Settling a hello
 
