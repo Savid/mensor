@@ -233,9 +233,6 @@ pub struct Reply {
     pub trace: Vec<Event>,
     /// Images, at most `MEDIA_MAX`.
     pub media: Vec<Media>,
-    /// Whether the daemon exits once this reply reaches its client.
-    #[serde(skip)]
-    pub close: bool,
 }
 
 impl Reply {
@@ -251,7 +248,6 @@ impl Reply {
             },
             trace: Vec::new(),
             media: Vec::new(),
-            close: false,
         }
     }
 
@@ -302,13 +298,6 @@ impl Reply {
             return Reply::error(problem);
         }
         self.media = media;
-        self
-    }
-
-    /// Makes the daemon exit once this reply is delivered.
-    #[must_use]
-    pub fn closing(mut self) -> Reply {
-        self.close = true;
         self
     }
 

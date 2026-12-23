@@ -75,8 +75,8 @@ impl Rules {
     }
 }
 
-/// Serves `H` in the session directory `dir`, with the startup `policy`, until a `stop` or a reply that closes the
-/// session. Writes `ready` and a newline to `ready` once listening.
+/// Serves `H` in the session directory `dir`, with the startup `policy`, until a `stop`.
+/// Writes `ready` and a newline to `ready` once listening.
 pub fn serve<H: Harness>(dir: &Path, policy: Value, ready: &mut dyn Write) -> std::io::Result<()> {
     let rules = Rules::new::<H>(policy).map_err(std::io::Error::other)?;
     let paths = Paths::new(dir);
@@ -129,11 +129,15 @@ fn answer<H: Harness>(
     line: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) -> bool {
+    let mut stopped = false;
     let reply = match read_line(stream, line) {
         // A connection that sends nothing, such as a liveness probe, gets no reply.
         Ok(0) => return false,
         Ok(_) => match parse(line, rules) {
-            Ok((name, _)) if name == "stop" => guarded(|| harness.stop().closing()),
+            Ok((name, _)) if name == "stop" => {
+                stopped = true;
+                guarded(|| harness.stop())
+            }
             Ok((name, args)) => guarded(|| harness.handle(&name, &args)),
             Err(why) => Reply::refused(why),
         },
@@ -142,13 +146,13 @@ fn answer<H: Harness>(
     out.clear();
     if let Err(e) = serde_json::to_writer(&mut *out, &reply) {
         log(format_args!("cannot encode a reply: {e}"));
-        return false;
+        return stopped;
     }
     out.push(b'\n');
     if let Err(e) = write_all(stream, out) {
         log(format_args!("cannot write a reply: {e}"));
     }
-    reply.close
+    stopped
 }
 
 /// Decodes one request line, checks its policy, if it has one, is the daemon's, and checks it against its command's

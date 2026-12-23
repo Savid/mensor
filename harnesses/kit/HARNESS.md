@@ -32,8 +32,8 @@ The harness names no caller, and depends on nothing that calls it.
   matter, such as a progress counter or a moving pet, do not stop it.
 - **Report what happened on the way**, not only where it ended: the prompts passed, the output that scrolled by, the
   events that did not stop it. That is the `trace`.
-- **Know where each fact came from.** On screen now (`seen`), observed earlier (`remembered`), said by the caller
-  (`told`), or `unknown`. `Known<T>` carries it.
+- **Know where each fact came from.** On screen now (`seen`), observed earlier (`remembered`), or `unknown`.
+  `Known<T>` carries it.
 
 ## Command line
 
@@ -160,7 +160,7 @@ The client exits 6 when it cannot print a reply, and 1 when it cannot reach a da
 - The reply line, newline included, is at most 17 MiB: the media at their bound and 1 MiB for the rest. The
   client reads no further, and exits 1 with an error that says the reply was too long.
 - `facts` is an object. A fact whose source matters is a `Known`: `{"source": "seen", "value": …, "at": …}`,
-  `remembered` and `told` likewise, or `{"source": "unknown"}`. `at` is the harness's own clock: a turn, or
+  `remembered` likewise, or `{"source": "unknown"}`. `at` is the harness's own clock: a turn, or
   milliseconds since the session began.
 
 ## Engineering

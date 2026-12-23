@@ -22,7 +22,7 @@ use minds_client::api::{Api, Failure, Status};
 use minds_client::history::{Item, line_of};
 use rustix::process::{Pid, Signal, kill_process};
 
-use crate::policy::{Hand as Template, HarnessUse, Policy, variable};
+use crate::policy::{HarnessUse, Policy, Template, variable};
 
 /// The variables no process here takes from this one's environment: a host's token, a store's URL, a model's keys and
 /// where a model is. Each is set here, or not at all. mensor's own list is `CREDENTIALS` in `crates/mensor/src/lib.rs`:
@@ -224,12 +224,6 @@ impl Deployment {
         until: Instant,
     ) -> Result<Status, Problem> {
         if !self.runs(mind) {
-            if Instant::now() >= until {
-                return Err(Problem(
-                    Reason::Bound,
-                    format!("no time was left to start {mind}'s hand"),
-                ));
-            }
             let hand = self.start_hand(mensor, mind, template, hands_dir, until)?;
             self.hands.insert(mind.to_owned(), hand);
         }

@@ -8,7 +8,6 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -60,8 +59,6 @@ impl Watch {
         let listener = UnixListener::bind(&path);
         umask(before);
         let listener = listener.map_err(|e| format!("cannot serve {}: {e}", path.display()))?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("cannot make {} private: {e}", path.display()))?;
         let watch = Watch {
             path,
             upstream: Upstream::default(),
@@ -82,17 +79,13 @@ impl Watch {
     pub(crate) fn host(&self, host: Option<(u16, u32, String)>) {
         *self.upstream.lock().unwrap_or_else(PoisonError::into_inner) = host;
     }
-
-    /// Stops serving: nothing is forwarded, and the socket is removed, so no watcher reaches it again.
-    pub(crate) fn stop(&self) {
-        self.host(None);
-        let _ = std::fs::remove_file(&self.path);
-    }
 }
 
+/// Stops serving: nothing is forwarded, and the socket is removed, so no watcher reaches it again.
 impl Drop for Watch {
     fn drop(&mut self) {
-        self.stop();
+        self.host(None);
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 

@@ -61,7 +61,7 @@ impl Policy {
     }
 
     /// Why `window` may not be read or worked, if it may not.
-    fn may_act(&self, window: &Window) -> Result<(), Problem> {
+    pub fn may_act(&self, window: &Window) -> Result<(), Problem> {
         if self.open() {
             return Ok(());
         }
@@ -75,6 +75,81 @@ impl Policy {
         }
         Ok(())
     }
+
+    /// The elements on the screen, read only when what is in front, `before` (read just now), may be, and given only
+    /// when no denied app came on the screen while they were read.
+    pub fn tree<R: Run>(
+        &self,
+        device: &mut Android<R>,
+        all: bool,
+        before: &Window,
+    ) -> Result<Vec<Node>, Problem> {
+        self.may_act(before)?;
+        let mut nodes = device.tree(all)?;
+        // Match Chrome's address bar before suppressing unclassified
+        // editable values in uiautomator output.
+        device.add_page(&mut nodes, before);
+        if device.settled.is_none() && crate::tree::redact_fallback(&mut nodes) {
+            device.incomplete.get_or_insert(Incomplete::Redacted);
+        }
+        if self.open() {
+            return Ok(nodes);
+        }
+        if let Some(package) = self.denied(nodes.iter().map(|node| node.package.as_str())) {
+            return refused(format!(
+                "{package} came on the screen, and it is denied: press back or home to leave it"
+            ));
+        }
+        self.may_act(&device.window()?)?;
+        Ok(nodes)
+    }
+
+    /// The screen's pixels, taken by `take` from the device and what is in front, when the policy lets them be; and
+    /// what is in front after.
+    pub fn capture<R: Run, T>(
+        &self,
+        device: &mut Android<R>,
+        take: impl FnOnce(&mut Android<R>, &Window) -> Result<T, String>,
+    ) -> Result<(T, Window), Problem> {
+        let before = device.window()?;
+        self.may_act(&before)?;
+        let taken = take(device, &before)?;
+        if self.open() {
+            return Ok((taken, before));
+        }
+        let after = device.window()?;
+        self.may_act(&after)?;
+        Ok((taken, after))
+    }
+
+    /// Does `act` when the policy lets it be done on what is in front: `seen` when the caller read that just now,
+    /// with nothing done since, else read here.
+    pub fn act<R: Run>(
+        &self,
+        device: &mut Android<R>,
+        act: &Act,
+        seen: Option<&Window>,
+    ) -> Result<(), Problem> {
+        if self.open() {
+            return Ok(device.act(act)?);
+        }
+        match act {
+            Act::Key(key) if key.leaves() => {}
+            Act::Launch { package, .. } | Act::Open { package, .. } => {
+                if let Some(why) = self.launch_refused(package) {
+                    return refused(why);
+                }
+            }
+            _ => {
+                let window = match seen {
+                    Some(window) => window.clone(),
+                    None => device.window()?,
+                };
+                self.may_act(&window)?;
+            }
+        }
+        Ok(device.act(act)?)
+    }
 }
 
 /// Whether `package` is `name`, or under it: `name.` followed by more.
@@ -87,95 +162,6 @@ fn under(package: &str, name: &str) -> bool {
 
 fn refused<T>(why: impl Into<String>) -> Result<T, Problem> {
     Err(Problem::Refused(why.into()))
-}
-
-/// Holds reads and acts to the policy.
-#[derive(Debug, Default)]
-pub struct Guard;
-
-impl Guard {
-    /// Why `window` may not be worked, if it may not.
-    pub fn may_act(&self, policy: &Policy, window: &Window) -> Result<(), Problem> {
-        policy.may_act(window)
-    }
-
-    /// The elements on the screen, read only when what is in front, `before` (read just now), may be, and given only
-    /// when no denied app came on the screen while they were read.
-    pub fn tree<R: Run>(
-        &mut self,
-        device: &mut Android<R>,
-        policy: &Policy,
-        all: bool,
-        before: &Window,
-    ) -> Result<Vec<Node>, Problem> {
-        policy.may_act(before)?;
-        let mut nodes = device.tree(all)?;
-        // Match Chrome's address bar before suppressing unclassified
-        // editable values in uiautomator output.
-        device.add_page(&mut nodes, before);
-        if device.settled.is_none() && crate::tree::redact_fallback(&mut nodes) {
-            device.incomplete.get_or_insert(Incomplete::Redacted);
-        }
-        if policy.open() {
-            return Ok(nodes);
-        }
-        if let Some(package) = policy.denied(nodes.iter().map(|node| node.package.as_str())) {
-            return refused(format!(
-                "{package} came on the screen, and it is denied: press back or home to leave it"
-            ));
-        }
-        policy.may_act(&device.window()?)?;
-        Ok(nodes)
-    }
-
-    /// The screen's pixels, taken by `take` from the device and what is in front, when the policy lets them be; and
-    /// what is in front after.
-    pub fn capture<R: Run, T>(
-        &mut self,
-        device: &mut Android<R>,
-        policy: &Policy,
-        take: impl FnOnce(&mut Android<R>, &Window) -> Result<T, String>,
-    ) -> Result<(T, Window), Problem> {
-        let before = device.window()?;
-        policy.may_act(&before)?;
-        let taken = take(device, &before)?;
-        if policy.open() {
-            return Ok((taken, before));
-        }
-        let after = device.window()?;
-        policy.may_act(&after)?;
-        Ok((taken, after))
-    }
-
-    /// Does `act` when the policy lets it be done on what is in front: `seen` when the caller read that just now,
-    /// with nothing done since, else read here.
-    pub fn act<R: Run>(
-        &mut self,
-        device: &mut Android<R>,
-        policy: &Policy,
-        act: &Act,
-        seen: Option<&Window>,
-    ) -> Result<(), Problem> {
-        if policy.open() {
-            return Ok(device.act(act)?);
-        }
-        match act {
-            Act::Key(key) if key.leaves() => {}
-            Act::Launch { package, .. } | Act::Open { package, .. } => {
-                if let Some(why) = policy.launch_refused(package) {
-                    return refused(why);
-                }
-            }
-            _ => {
-                let window = match seen {
-                    Some(window) => window.clone(),
-                    None => device.window()?,
-                };
-                policy.may_act(&window)?;
-            }
-        }
-        Ok(device.act(act)?)
-    }
 }
 
 #[cfg(test)]

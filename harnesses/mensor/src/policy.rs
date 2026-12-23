@@ -1,5 +1,5 @@
 //! The owner's policy: which `mensor` runs the deployment, the models a mind may ask and where they are, the hands a
-//! mind may be given, and how many minds and forks there may be. A request names a model or a hand; this says what
+//! mind may be given, and how many minds and children there may be. A request names a model or a hand; this says what
 //! each is.
 
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 /// How many minds a deployment may hold unless the policy says, and at most.
 const MAX_MINDS: u64 = 4;
 const MOST_MINDS: u64 = 64;
-/// The most forks under each mind the policy may allow.
+/// The most children, forked or spawned, under each mind the policy may allow.
 const MOST_FORKS: u64 = 64;
 
 /// The APIs a model may be asked through, as `mensor serve` names them.
@@ -64,7 +64,8 @@ Models behind chat and responses share one url, and those behind messages anothe
     .field(Field::int("max_minds", "How many minds `mind_make` may have made and not ended; 4 if not given.", 1, MOST_MINDS))
     .field(Field::int(
         "max_forks",
-        "How many forks each of those minds may make, its children's included (`--max-forks`); 0 if not given.",
+        "How many child minds each of those minds may make, forked or spawned, its children's included (`--max-forks`); \
+0 if not given.",
         0,
         MOST_FORKS,
     ))
@@ -132,7 +133,7 @@ token or a model's key, which `mensor hand` refuses.",
 pub(crate) struct Policy {
     pub(crate) mensor: String,
     pub(crate) models: Vec<Model>,
-    pub(crate) hands: Vec<Hand>,
+    pub(crate) hands: Vec<Template>,
     pub(crate) max_minds: u64,
     pub(crate) max_forks: u64,
     pub(crate) mind_tools: Option<String>,
@@ -150,7 +151,7 @@ pub(crate) struct Model {
 }
 
 /// A hand a mind may be given.
-pub(crate) struct Hand {
+pub(crate) struct Template {
     pub(crate) name: String,
     pub(crate) capabilities: Vec<String>,
     pub(crate) harnesses: Vec<HarnessUse>,
@@ -190,7 +191,7 @@ impl Policy {
         Ok(Policy {
             mensor: policy.text("mensor").unwrap_or("mensor").to_owned(),
             models,
-            hands: policy.objects("hands").iter().map(hand).collect(),
+            hands: policy.objects("hands").iter().map(template).collect(),
             max_minds: policy.int("max_minds").unwrap_or(MAX_MINDS),
             max_forks: policy.int("max_forks").unwrap_or(0),
             mind_tools: policy.text("mind_tools").map(str::to_owned),
@@ -248,7 +249,7 @@ impl Policy {
     }
 
     /// The hand called `name`, if the policy names it.
-    pub(crate) fn hand(&self, name: &str) -> Option<&Hand> {
+    pub(crate) fn hand(&self, name: &str) -> Option<&Template> {
         self.hands.iter().find(|h| h.name == name)
     }
 }
@@ -294,7 +295,7 @@ fn texts(object: &Map<String, Value>, name: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn hand(object: &Map<String, Value>) -> Hand {
+fn template(object: &Map<String, Value>) -> Template {
     let harnesses = object
         .get("harnesses")
         .and_then(Value::as_array)
@@ -309,7 +310,7 @@ fn hand(object: &Map<String, Value>) -> Hand {
             share: h.get("share").and_then(Value::as_bool).unwrap_or(false),
         })
         .collect();
-    Hand {
+    Template {
         name: text(object, "name"),
         capabilities: texts(object, "capabilities"),
         harnesses,

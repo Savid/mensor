@@ -19,7 +19,7 @@ use minds_client::{CALL, Client, named};
 use serde_json::{Value, json};
 
 use deployment::{Deployment, Problem, socket_too_long};
-use policy::{Hand as Template, Model, Policy, root};
+use policy::{Model, Policy, Template, root};
 
 /// How long `mind_make` waits for the host to start and the hand to join, unless told.
 const MAKE_MS: u64 = 60_000;
@@ -199,9 +199,7 @@ templates and models `mind_make` may use, and this session's watch socket if the
     }
 
     fn stop(&mut self) -> Reply {
-        if let Some(watch) = &self.watch {
-            watch.stop();
-        }
+        self.watch = None;
         match self.running.take() {
             Some(mut deployment) => {
                 let hands = deployment.stop();
@@ -519,9 +517,9 @@ fn offered(policy: &Policy) -> (String, serde_json::Map<String, Value>) {
 /// The folder `hands_dir` would make in `base` now: its first number not taken.
 fn next_dir(base: &Path) -> PathBuf {
     let base = base.canonicalize().unwrap_or_else(|_| base.to_owned());
-    (0..u32::MAX)
+    (0..u64::MAX)
         .map(|n| base.join(n.to_string()))
-        .find(|dir| !dir.exists())
+        .find(|dir| dir.symlink_metadata().is_err())
         .unwrap_or(base)
 }
 
@@ -542,21 +540,18 @@ fn hands_dir(base: &Path, made: &mut Option<PathBuf>) -> Result<PathBuf, Problem
             base.display()
         )));
     }
-    for n in 0..u32::MAX {
-        let dir = base.join(n.to_string());
+    loop {
+        let dir = next_dir(&base);
         match std::fs::create_dir(&dir) {
             Ok(()) => {
                 *made = Some(dir.clone());
                 return Ok(dir);
             }
+            // Another session took it since.
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(failed(e)),
         }
     }
-    Err(Problem::error(format!(
-        "{} has no folder name left",
-        base.display()
-    )))
 }
 
 /// `names` for the caller, or that there are none.
