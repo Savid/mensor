@@ -7,7 +7,7 @@ use std::fs::{File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -149,10 +149,16 @@ fn end_with_directory(
     // Shutting a listening socket ends its `accept`; std shuts down only a stream.
     let listener = UnixStream::from(OwnedFd::from(listener.try_clone()?));
     let held = paths.socket_lock.clone();
+    let file = |path: &Path| {
+        let found = path.symlink_metadata().ok()?;
+        Some((found.dev(), found.ino()))
+    };
+    let mine = file(&held);
     std::thread::Builder::new().spawn(move || {
         let mut events = [0u8; 4096];
-        // The lock this daemon holds is removed by nobody else while it runs.
-        while held.symlink_metadata().is_ok() {
+        // The lock this daemon holds is removed by nobody else while it runs. Another at its path is another daemon's,
+        // in a directory made since.
+        while mine.is_some() && file(&held) == mine {
             match watch.read(&mut events) {
                 Err(e) if e.kind() != ErrorKind::Interrupted => {
                     return log(format_args!("cannot watch the session directory: {e}"));

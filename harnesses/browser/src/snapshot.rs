@@ -106,6 +106,24 @@ const PLAIN: &[&str] = &[
     "sectionfooter",
 ];
 
+/// Nodes whose text runs on in the line around them; any other begins and ends one of its own. A `span` is no node.
+const INLINE: &[&str] = &[
+    "StaticText",
+    "InlineTextBox",
+    "LabelText",
+    "link",
+    "strong",
+    "emphasis",
+    "code",
+    "mark",
+    "time",
+    "superscript",
+    "subscript",
+    "insertion",
+    "deletion",
+    "Abbr",
+];
+
 /// Roles the caller can act on, whether or not they can take focus.
 const ACTIVE: &[&str] = &[
     "button",
@@ -222,22 +240,33 @@ impl Walk<'_> {
             return;
         }
         let role = text_of(node.role.as_ref());
-        if DROPPED.contains(&role.as_str()) {
-            return;
+        let line = node.ignored || !INLINE.contains(&role.as_str());
+        if line {
+            self.texts.push('\n');
         }
+        if !DROPPED.contains(&role.as_str()) {
+            self.show(node, &role, depth, above, level);
+        }
+        if line {
+            self.texts.push('\n');
+        }
+    }
+
+    /// [`Walk::node`], for a node of a `role` that is not left out.
+    fn show(&mut self, node: &AxNode, role: &str, depth: usize, above: &str, level: usize) {
         let full = clean(&text_of(node.name.as_ref()));
         let name = cut(&full, NAME);
         // The page itself is not a line: its title heads the result.
         if node.ignored
             || role == "RootWebArea"
-            || (name.is_empty() && PLAIN.contains(&role.as_str()) && !flag(node, "focusable"))
+            || (name.is_empty() && PLAIN.contains(&role) && !flag(node, "focusable"))
         {
             self.children(node, depth, above, level);
             return;
         }
         if role == "StaticText" {
-            self.texts.push_str(&full);
-            self.texts.push(' ');
+            // As it is, a space at either end included.
+            self.texts.push_str(&text_of(node.name.as_ref()));
             if !full.is_empty() && full != above {
                 let _ = writeln!(self.whole, "- text: {full}");
                 self.lines
@@ -266,7 +295,7 @@ impl Walk<'_> {
             let _ = write!(line, " {state}");
             let _ = write!(self.whole, " {state}");
         }
-        let active = ACTIVE.contains(&role.as_str()) || flag(node, "focusable");
+        let active = ACTIVE.contains(&role) || flag(node, "focusable");
         let id = node.backend_dom_node_id.filter(|_| active);
         if let Some(id) = id {
             self.refs.insert(id);

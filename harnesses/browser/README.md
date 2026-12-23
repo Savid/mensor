@@ -37,7 +37,7 @@ A real reply, from `browser-harness --json open https://example.org`:
 |---|---|---|
 | `open` | `url` (operand, any scheme), `new_tab`, `timeout_ms` | done once loaded; error (it could not be loaded); changed (a dialog); bound (still loading) |
 | `tabs` | | done; starts no browser |
-| `tab` | `id` (operand) | done; refused (no such tab) |
+| `tab` | `id` (operand) | done, once a tab a page has just opened has loaded; bound (it has not within 20 s); refused (no such tab) |
 | `close` | `id` (operand, the current tab unless given) | done |
 | `snapshot` | `from` | done |
 | `click` | `ref` (operand; an option of a select is selected, or in a `multiple` one turned on or off), `timeout_ms` | done; changed (a tab opened, a dialog); bound; refused (a ref not in the last snapshot of this document) |

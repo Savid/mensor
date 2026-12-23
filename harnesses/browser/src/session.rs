@@ -61,10 +61,14 @@ const CHOOSE: &str = "function () {
 const FILL: &str = "function (text) {
     if (this.tagName === 'SELECT') return 'select';
     if (this.tagName === 'BUTTON') return 'untyped';
-    if (!['INPUT', 'TEXTAREA'].includes(this.tagName)) return '';
+    if (!['INPUT', 'TEXTAREA'].includes(this.tagName)) {
+        const pressed = ['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'option', 'menuitem'];
+        return !this.isContentEditable && pressed.includes(this.getAttribute('role')) ? 'untyped' : '';
+    }
     if (this.type === 'file') return 'file';
     if (['checkbox', 'radio', 'button', 'submit', 'reset', 'image'].includes(this.type)) return 'untyped';
     if (this.matches(':disabled') || this.readOnly) return 'fixed';
+    if (this.type === 'number' && !Number.isFinite(Number(text))) return 'form a number, such as 12.5';
     const form = {date: '2026-05-12', time: '14:30', month: '2026-05', week: '2026-W20', color: '#3366cc',
         'datetime-local': '2026-05-12T14:30', range: `a number from ${this.min || 0} to ${this.max || 100}`}[this.type];
     if (this.tagName !== 'INPUT' || !form) return '';
@@ -90,6 +94,8 @@ const HIT: &str = "function (at) {
     }
     if (!hit) return 'outside';
     if (hit.closest('label')?.control === this) return '';
+    // Of a closed shadow root, or one the browser made, only the host is told.
+    for (let root = this.getRootNode(); root.host; root = root.host.getRootNode()) if (root.host === hit) return '';
     for (let up = hit; up; up = up.assignedSlot || up.parentNode || up.host) if (up === this) return '';
     const text = (hit.contains(this) ? '' : hit.innerText || '').trim().split('\\n')[0].slice(0, 60);
     return `<${hit.localName}${hit.id && ` id=\"${hit.id}\"`}${hit.classList.length ? ` class=\"${hit.classList}\"` : ''}>`
@@ -880,8 +886,23 @@ impl Session {
         )?;
         self.current = Some(tab.target.clone());
         trace.push("tab", &tab.short);
+        let mut watch = self.watch();
         let mut out = Outcome::default();
+        // A tab a page has just opened shows nothing until its first document has loaded.
+        if let Some(tab) = self.tab(&tab.target)
+            && tab.loading
+            && tab.loader.is_empty()
+        {
+            let settled = match navigated(&mut watch, &tab, self.until) {
+                Settled::Done => self.complete(&mut watch, &tab, self.until)?,
+                held => held,
+            };
+            if settled != Settled::Done {
+                return Ok(self.finish(out, &tab, settled, &[], trace));
+            }
+        }
         self.view(&mut out, &tab, None, trace)?;
+        out.facts.loading = self.tab(&tab.target).is_some_and(|tab| tab.loading);
         Ok(out)
     }
 

@@ -41,7 +41,7 @@ two sessions never touch each other.
 `start bash` and `start zsh` load the user's own startup files and then add the semantic-prompt marks (OSC 133:
 prompt start and end, command start, command end with its status) and the working directory (OSC 7). bash gets
 `--rcfile <session>/bashrc`; zsh gets `ZDOTDIR=<session>/zsh`. `run` needs them: it waits for the command's end mark,
-not for a guess at quiet. A prompt the user's own hook writes anew each time, as starship's does, is marked each time.
+not for a guess at quiet. A prompt the user's own hook writes anew each time, as starship's and powerlevel10k's do, is marked each time.
 `--plain`, or arguments that choose other startup files (`--norc`, `--rcfile`, `-f`, and for bash `-l` and `--posix`) or
 a script, leave the shell as it is; `send` and `wait` still work.
 

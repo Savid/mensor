@@ -127,8 +127,8 @@ however it ends.
   harness sessions' `stop` at once, each killed at 12 s; a hand that has not ended within 13 s is killed with
   SIGKILL. A hand that died before, or is killed so, leaves its harness sessions running: `mind_end` runs the `stop` of
   each, the hand's clones' too, and is bound, naming them, when one could not be made sure of. A command such a hand was
-  running may still run, as `mind_end` says: `stop` ends it.
-- **The host's end**, if it dies by itself, ends its hands, and the request under way with an error. Every request after
+  running may still run, as `mind_end` says: `stop` ends it, unless the daemon has to be killed.
+- **The host's end**, if it dies by itself, ends its hands at once, and the request under way with an error. Every request after
   it says so too, until `stop`.
 - **`stop`** asks every hand to end the same way, and then the host, within the 5 s the kit's `stop` waits: a hand
   that has not ended within 3 s is killed with SIGKILL, and the host 1 s after. Beside the host, the harness sessions of

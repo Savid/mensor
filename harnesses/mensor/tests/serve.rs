@@ -482,26 +482,36 @@ fn a_host_that_dies_ends_the_request_under_way_and_its_hands() {
     }));
     let (code, made) = session.make("judge", "plain");
     assert_eq!(code, 0, "{made}");
-    let began = Instant::now();
-    let (code, asked) = std::thread::scope(|scope| {
-        let asked = scope.spawn(|| session.ask("judge", "slow down"));
-        std::thread::sleep(Duration::from_millis(500));
+    let kill_host = || {
         let running = session.running();
         let host = running.iter().find(|(_, l)| l.contains(" serve --listen "));
         let host = host.unwrap().0.to_string();
         let killed = Command::new("kill").args(["-KILL", &host]).status();
         assert!(killed.unwrap().success());
+    };
+    let began = Instant::now();
+    let (code, asked) = std::thread::scope(|scope| {
+        let asked = scope.spawn(|| session.ask("judge", "slow down"));
+        std::thread::sleep(Duration::from_millis(500));
+        kill_host();
         asked.join().unwrap()
     });
     assert_eq!(code, 1, "{asked}");
     assert!(detail(&asked).contains("the host has exited"), "{asked}");
     assert!(began.elapsed() < Duration::from_secs(8));
-    // Its hands would dial its port, which may be anyone's, with their tokens.
-    let running = session.running();
-    assert!(
-        !running.iter().any(|(_, l)| l.contains(" hand --url ")),
-        "{running:#?}"
-    );
+    // Its hands would dial its port, which may be anyone's, with their tokens: they end though nothing is asked.
+    let hands = || {
+        let running = session.running();
+        running.iter().any(|(_, l)| l.contains(" hand --url "))
+    };
+    assert!(!hands());
+    let (code, stopped) = session.run(&["stop"]);
+    assert_eq!(code, 0, "{stopped}");
+    let (code, made) = session.make("judge", "plain");
+    assert_eq!(code, 0, "{made}");
+    assert!(hands());
+    kill_host();
+    eventually("a hand outlived its host", || !hands());
 }
 
 #[test]

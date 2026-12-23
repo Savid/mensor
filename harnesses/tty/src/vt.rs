@@ -105,7 +105,10 @@ pub struct Vt {
     text_esc: bool,
     osc: Vec<u8>,
     osc_over: bool,
-    oscs: VecDeque<String>,
+    /// Each with where the cursor was.
+    oscs: VecDeque<(String, Pos)>,
+    /// The rows whose text goes on in the next, having reached the last column.
+    wraps: Vec<bool>,
     scrolled: VecDeque<String>,
     scrolled_dropped: u64,
     answers: Vec<u8>,
@@ -117,6 +120,7 @@ impl Vt {
         let grid = Grid::new(rows, cols);
         Vt {
             bottom: grid.rows() - 1,
+            wraps: vec![false; usize::from(grid.rows())],
             grid,
             cursor: Pos::new(0, 0),
             top: 0,
@@ -167,9 +171,14 @@ impl Vt {
         self.cursor
     }
 
+    /// Whether row `y` reached the last column and its text goes on in the next.
+    pub fn wrapped(&self, y: u16) -> bool {
+        self.wraps.get(usize::from(y)).copied().unwrap_or(false)
+    }
+
     /// Takes the OSC payloads received since the last take, oldest first: `0;title`, `7;file://host/path`,
-    /// `133;D;0` and so on.
-    pub fn take_oscs(&mut self) -> impl Iterator<Item = String> + '_ {
+    /// `133;D;0` and so on, each with where the cursor was.
+    pub fn take_oscs(&mut self) -> impl Iterator<Item = (String, Pos)> + '_ {
         self.oscs.drain(..)
     }
 
@@ -274,7 +283,7 @@ impl Vt {
                 self.oscs.pop_front();
             }
             self.oscs
-                .push_back(String::from_utf8_lossy(&self.osc).into_owned());
+                .push_back((String::from_utf8_lossy(&self.osc).into_owned(), self.cursor));
         }
         self.abandon_string();
     }
@@ -308,6 +317,7 @@ impl Vt {
     fn put(&mut self, ch: char) {
         let ch = if self.dec { dec_graphics(ch) } else { ch };
         if self.wrap {
+            self.set_wrapped(self.cursor.y, true);
             self.cursor.x = 0;
             self.linefeed();
         }
@@ -316,6 +326,7 @@ impl Vt {
             *cell = ch;
         }
         if x == self.last_col() {
+            self.set_wrapped(y, false);
             self.wrap = true;
         } else {
             self.cursor.x += 1;
@@ -349,8 +360,17 @@ impl Vt {
         }
     }
 
+    fn set_wrapped(&mut self, y: u16, wrapped: bool) {
+        if let Some(wraps) = self.wraps.get_mut(usize::from(y)) {
+            *wraps = wrapped;
+        }
+    }
+
     /// Blanks columns `x0..x1` of row `y`, stopping at the row's end.
     fn blank(&mut self, y: u16, x0: usize, x1: usize) {
+        if x1 >= usize::from(self.grid.cols()) {
+            self.set_wrapped(y, false);
+        }
         let row = self.grid.row_mut(y);
         let x1 = x1.min(row.len());
         if let Some(cells) = row.get_mut(x0.min(x1)..x1) {
@@ -386,6 +406,9 @@ impl Vt {
         let cols = usize::from(self.grid.cols());
         let rows = self.grid.rows_mut(top, bottom);
         shift(rows, n * cols, up, BLANK);
+        if let Some(wraps) = self.wraps.get_mut(usize::from(top)..=usize::from(bottom)) {
+            shift(wraps, n, up, false);
+        }
     }
 
     fn escape(&mut self) {
@@ -735,7 +758,7 @@ mod tests {
         vt.feed(b"\x1b[2J\x1b]0;my title\x07a\x1b]133;D;1\x1b\\b\x1b]7;file://h/t");
         vt.feed("mp/é\x07c".as_bytes());
         assert!(line(&vt, 0).starts_with("abc "));
-        let oscs: Vec<String> = vt.take_oscs().collect();
+        let oscs: Vec<String> = vt.take_oscs().map(|(osc, _)| osc).collect();
         assert_eq!(oscs, ["0;my title", "133;D;1", "7;file://h/tmp/é"]);
         assert_eq!(vt.take_oscs().count(), 0);
         // An Escape that is not ST abandons the string and starts a sequence; DCS strings are dropped.

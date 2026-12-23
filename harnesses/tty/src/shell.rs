@@ -169,9 +169,13 @@ fi
 PS0="\033]133;C\007${PS0:-}"
 "#;
 
+/// The variable that hands the shell the `ZDOTDIR` the session's takes the place of.
+pub const USER_ZDOTDIR: &str = "TTY_HARNESS_ZDOTDIR";
 /// zsh reads its startup files from the session's folder, so each reads the user's, from where the user keeps them.
-const ZSH_ENV: &str = r#"__tty_harness_zdotdir="$ZDOTDIR"; unset ZDOTDIR
-if [[ -f "$HOME/.zshenv" ]]; then source "$HOME/.zshenv"; fi
+const ZSH_ENV: &str = r#"__tty_harness_zdotdir="$ZDOTDIR"
+if [[ -n "$TTY_HARNESS_ZDOTDIR" ]]; then ZDOTDIR="$TTY_HARNESS_ZDOTDIR"; else unset ZDOTDIR; fi
+unset TTY_HARNESS_ZDOTDIR
+if [[ -f "${ZDOTDIR:-$HOME}/.zshenv" ]]; then source "${ZDOTDIR:-$HOME}/.zshenv"; fi
 __tty_harness_user="${ZDOTDIR:-}"; export ZDOTDIR="$__tty_harness_zdotdir"
 "#;
 const ZSH_PROFILE: &str = r#"if [[ -f "${__tty_harness_user:-$HOME}/.zprofile" ]]; then source "${__tty_harness_user:-$HOME}/.zprofile"; fi
@@ -181,12 +185,14 @@ const ZSH_USER: &str = r#"if [[ -n "$__tty_harness_user" ]]; then ZDOTDIR="$__tt
 if [[ -f "${ZDOTDIR:-$HOME}/.zshrc" ]]; then source "${ZDOTDIR:-$HOME}/.zshrc"; fi
 "#;
 const ZSH_CLEAN: &str = "unset HISTFILE ZDOTDIR\nPS1='$ '\n";
+/// The prompt's end is marked as the line editor starts, once every hook has written the prompt it wants.
 const ZSH_MARKS: &str = r#"__tty_harness_precmd() { local s=$?; print -n "\e]133;D;${s}\a\e]7;file://${HOST}${PWD//\%/%25}\a"; }
-__tty_harness_prompt() { [[ $PS1 == *'133;B'* ]] || PS1=$'%{\e]133;A\a%}'"${PS1}"$'%{\e]133;B\a%}'; }
 __tty_harness_preexec() { print -n "\e]133;C\a"; }
+__tty_harness_line() { print -n "\e]133;B\a"; }
 typeset -ga precmd_functions preexec_functions
-precmd_functions=(__tty_harness_precmd ${precmd_functions:#__tty_harness_precmd} __tty_harness_prompt)
+precmd_functions=(__tty_harness_precmd ${precmd_functions:#__tty_harness_precmd})
 preexec_functions+=(__tty_harness_preexec)
+zmodload zsh/zle && autoload -Uz add-zle-hook-widget && add-zle-hook-widget line-init __tty_harness_line
 "#;
 
 /// Write the session's startup files. No clean-mode switch is passed to descendants.

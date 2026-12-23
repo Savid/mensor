@@ -252,9 +252,15 @@ pub fn kill(paths: &Paths, record: Option<&Record>, waited_ms: u64) -> Result<()
     let record = record.ok_or_else(|| {
         format!("the daemon did not stop within {waited_ms} ms, and it left no record to kill it by; not killing it")
     })?;
-    record.verify().map_err(|why| {
-        format!("the daemon did not stop within {waited_ms} ms, and its record does not check out ({why}); not killing it")
-    })?;
+    if let Err(why) = record.verify() {
+        // It may have ended just now.
+        if wait_gone(paths, Some(record), Instant::now()) {
+            return Ok(());
+        }
+        return Err(format!(
+            "the daemon did not stop within {waited_ms} ms, and its record does not check out ({why}); not killing it"
+        ));
+    }
     record.kill()?;
     if wait_gone(paths, Some(record), Instant::now() + KILL_WAIT) {
         Ok(())

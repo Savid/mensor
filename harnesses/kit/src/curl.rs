@@ -92,7 +92,7 @@ impl Curl {
         self.up = Some(Box::new(up));
     }
 
-    /// Whether the API is on this machine, where no proxy reaches it.
+    /// Whether the API is on this machine.
     fn local(&self) -> bool {
         ["http://127.", "http://localhost", "http://[::1]"]
             .iter()
@@ -124,11 +124,13 @@ impl Curl {
             let _ = writeln!(config, "data-binary = \"{}\"", quoted(&body.to_string()));
         }
         let mut command = Command::new(&self.program);
-        command.env_clear().envs(
-            PASSED
-                .iter()
-                .filter_map(|name| Some((name, std::env::var_os(name)?))),
-        );
+        // No proxy reaches this machine from without, and a proxy's address may hold a password.
+        let passed = PASSED
+            .iter()
+            .filter(|name| !self.local() || !name.to_ascii_lowercase().ends_with("proxy"));
+        command
+            .env_clear()
+            .envs(passed.filter_map(|name| Some((name, std::env::var_os(name)?))));
         // `-q` only works first: it keeps `curl` from reading a `.curlrc`, which could change what it prints.
         command
             .args([
@@ -146,9 +148,6 @@ impl Curl {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if self.local() {
-            command.args(["--noproxy", "*"]);
-        }
         let mut child = command
             .spawn()
             .map_err(|e| Failure::Unreached(format!("curl could not start: {e}")))?;

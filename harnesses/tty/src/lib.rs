@@ -22,7 +22,7 @@ use harness_kit::{
 };
 use serde::Serialize;
 
-use crate::grid::{COLS_MAX, COLS_MIN, ROWS_MAX, ROWS_MIN};
+use crate::grid::{COLS_MAX, COLS_MIN, Pos, ROWS_MAX, ROWS_MIN};
 use crate::guard::Guards;
 use crate::pty::{Got, Pty};
 use crate::shell::{Mark, Shell};
@@ -67,6 +67,8 @@ struct Program {
     /// Whether an integrated shell waits at its prompt for a command line, and whether keys were typed there since.
     at_prompt: bool,
     typed: bool,
+    /// The column its prompt ended at: a cursor elsewhere has keys before it that were typed ahead of the prompt.
+    input: u16,
     last_exit: Known<i32>,
     cwd: Known<String>,
     title: Known<String>,
@@ -144,6 +146,8 @@ struct Obs {
     marks: Vec<Mark>,
     /// The line the cursor is on, where a program waits for an answer.
     prompt: String,
+    /// It holds a guard's text, and output rests there.
+    guarded: bool,
     screen: String,
     /// An integrated shell is at its prompt, with nothing on the screen its caller has not seen.
     resting: bool,
@@ -173,19 +177,50 @@ impl Session<'_> {
             return false;
         };
         let screen = self.p.vt.grid().text();
-        target.met(&screen).is_some()
-            || target.any() && screen != self.shown
-            || self.guards.find(&self.prompt()).is_some()
+        target.met(&screen).is_some() || target.any() && screen != self.shown
     }
 
-    /// The line the cursor is on, with the rows it wrapped from: those before it that are written to their last column.
+    /// The line the cursor is on, with the rows it wrapped from.
     fn prompt(&self) -> String {
-        let grid = self.p.vt.grid();
-        let y = self.p.vt.cursor().y;
-        let full = |y: &u16| grid.row(*y).last().is_some_and(|c| *c != grid::BLANK);
-        let first = y - u16::try_from((0..y).rev().take_while(full).count()).unwrap_or(0);
-        let line: String = (first..=y).flat_map(|y| grid.row(y)).collect();
+        let vt = &self.p.vt;
+        let y = vt.cursor().y;
+        let first = (0..y).rev().take_while(|y| vt.wrapped(*y)).last();
+        let line: String = (first.unwrap_or(y)..=y)
+            .flat_map(|y| vt.grid().row(y))
+            .collect();
         line.trim_end().to_owned()
+    }
+
+    /// Whether the line the cursor is on holds a guard's text.
+    fn named(&self) -> bool {
+        self.guards.find(&self.prompt()).is_some()
+    }
+
+    /// Whether output rests at a line that holds a guard's text, for a burst: one that is only passing by is no prompt.
+    fn guarded(
+        &mut self,
+        obs: &mut Obs,
+        trace: &mut Trace,
+        until: Instant,
+    ) -> Result<bool, String> {
+        let until = until.max(Instant::now() + 4 * BURST);
+        while self.named() {
+            if Instant::now() >= until {
+                return Ok(true);
+            }
+            match self.p.pty.read(self.buf, Instant::now() + BURST)? {
+                Got::Bytes(n) => {
+                    obs.quiet = false;
+                    if let Some(bytes) = self.buf.get(..n) {
+                        self.p.vt.feed(bytes);
+                    }
+                    self.absorb(obs, trace)?;
+                }
+                Got::Nothing => return Ok(true),
+                Got::Closed | Got::Exited => return Ok(false),
+            }
+        }
+        Ok(false)
     }
 
     fn at(&self) -> u64 {
@@ -200,13 +235,17 @@ impl Session<'_> {
             self.p.pty.write(&answers, Instant::now())?;
         }
         let at = self.at();
-        let oscs: Vec<String> = self.p.vt.take_oscs().collect();
-        for mark in oscs.iter().filter_map(|o| shell::mark(o)) {
+        let oscs: Vec<(String, Pos)> = self.p.vt.take_oscs().collect();
+        for (mark, pos) in oscs
+            .iter()
+            .filter_map(|(o, pos)| Some((shell::mark(o)?, pos)))
+        {
             match &mark {
                 Mark::PromptStart => {}
                 Mark::PromptEnd => {
                     self.p.at_prompt = true;
                     self.p.typed = false;
+                    self.p.input = pos.x;
                 }
                 Mark::CommandStart => {
                     self.p.at_prompt = false;
@@ -255,6 +294,7 @@ impl Session<'_> {
             Some(q) => (Instant::now() + q).min(until),
             None => until,
         };
+        let waits = matches!(self.mode, Mode::Wait(_));
         let mut burst = None;
         loop {
             match self.p.pty.read(self.buf, wait_until)? {
@@ -265,7 +305,11 @@ impl Session<'_> {
                     self.absorb(obs, trace)?;
                     let now = Instant::now();
                     let over = *burst.get_or_insert(now + BURST);
-                    if now >= until || self.told() || quiet.is_none() && now >= over {
+                    if now >= until
+                        || self.told()
+                        || quiet.is_none() && now >= over
+                        || waits && self.named()
+                    {
                         return Ok(());
                     }
                     wait_until = quiet.map_or(over, |q| now + q).min(until);
@@ -286,7 +330,8 @@ impl Env for Session<'_> {
 
     fn observe(&mut self, trace: &mut Trace, until: Instant) -> Result<Obs, String> {
         let mut obs = Obs::default();
-        if until > Instant::now() && !self.told() {
+        let open = matches!(self.mode, Mode::Wait(_)) && self.named();
+        if until > Instant::now() && !self.told() && !open {
             self.gather(&mut obs, trace, until)?;
         } else {
             // What is there now, without waiting, for at most a burst: a program that never stops writing would
@@ -301,6 +346,7 @@ impl Env for Session<'_> {
             }
             self.absorb(&mut obs, trace)?;
         }
+        obs.guarded = self.guarded(&mut obs, trace, until)?;
         obs.ended = self.p.pty.status();
         obs.prompt = self.prompt();
         obs.screen = self.p.vt.grid().text();
@@ -357,7 +403,9 @@ impl Env for Session<'_> {
                 _ => {}
             }
         }
-        if let Some(guard) = self.guards.find(&after.prompt) {
+        if after.guarded
+            && let Some(guard) = self.guards.find(&after.prompt)
+        {
             trace.push("prompt", &after.prompt);
             return Verdict::Stop(
                 Reason::Guard,
@@ -493,9 +541,9 @@ impl Tty {
         Some(bounded::run(&mut session, &mut self.trace, bounds, plan))
     }
 
-    /// Takes what the program wrote since the last action, without waiting.
-    fn catch_up(&mut self) -> Option<Obs> {
-        self.drive(Mode::Watch, Guards::default(), Instant::now(), |_| None)?
+    /// Takes what the program wrote since the last action, without waiting but to see that a guard's prompt rests.
+    fn catch_up(&mut self, guards: Guards<'_>) -> Option<Obs> {
+        self.drive(Mode::Watch, guards, Instant::now(), |_| None)?
             .last
     }
 
@@ -534,7 +582,7 @@ impl Tty {
         } else {
             shell::integrate(&argv, &self.dir, clean)
         };
-        let (shell, spawn_argv, env) = match integrated {
+        let (shell, spawn_argv, mut env) = match integrated {
             Some(i) => (Some(i.shell), i.argv, i.env),
             None if clean => {
                 return Reply::refused(
@@ -548,6 +596,13 @@ impl Tty {
         {
             return Reply::error(why);
         }
+        // The session's folder takes the place of the user's, which the startup files there read.
+        if shell == Some(Shell::Zsh)
+            && !clean
+            && let Ok(user) = std::env::var("ZDOTDIR")
+        {
+            env.push((shell::USER_ZDOTDIR, user));
+        }
         let cwd = input.text("cwd").map(Path::new);
         let pty = match Pty::spawn(&spawn_argv, rows, cols, cwd, &env) {
             Ok(pty) => pty,
@@ -560,6 +615,7 @@ impl Tty {
             shell,
             at_prompt: false,
             typed: false,
+            input: 0,
             last_exit: Known::Unknown,
             cwd: Known::Unknown,
             title: Known::Unknown,
@@ -609,9 +665,11 @@ impl Tty {
         let deadline = Instant::now() + Duration::from_millis(timeout);
         let guard_texts = args.texts("guard");
         // A prompt a guard names that is already open is not typed into.
-        let prompt = self.catch_up().map(|obs| obs.prompt).unwrap_or_default();
-        if let Some(guard) = Guards::new(guard_texts.clone()).find(&prompt) {
-            self.trace.push("prompt", &prompt);
+        let open = self.catch_up(Guards::new(guard_texts.clone()));
+        if let Some(obs) = open.filter(|obs| obs.guarded)
+            && let Some(guard) = Guards::new(guard_texts.clone()).find(&obs.prompt)
+        {
+            self.trace.push("prompt", &obs.prompt);
             return self.reply(
                 Reason::Guard,
                 format!("a prompt that contains {guard:?} is open; nothing was sent"),
@@ -649,11 +707,11 @@ impl Tty {
         if line.contains('\t') {
             return Reply::refused("a tab at a prompt completes a word; use send");
         }
-        self.catch_up();
-        let ready = self
-            .program
-            .as_ref()
-            .map(|p| (p.shell.is_some(), p.at_prompt, p.typed));
+        self.catch_up(Guards::default());
+        let ready = self.program.as_ref().map(|p| {
+            let typed = p.typed || p.vt.cursor().x != p.input;
+            (p.shell.is_some(), p.at_prompt, typed)
+        });
         match ready {
             Some((false, ..)) => {
                 return Reply::refused("run needs an integrated bash or zsh; use send");
@@ -795,7 +853,10 @@ included. The next command begins with no program.";
 
     fn handle(&mut self, command: &str, args: &Args) -> Reply {
         self.age();
-        self.trace = Trace::new();
+        // What a refusal took in and did not tell is still to be told.
+        if self.trace.events().is_empty() {
+            self.trace = Trace::new();
+        }
         let reply = match command {
             "start" => self.start(args),
             "look" => self.look(),

@@ -11,11 +11,12 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
+use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use harness_kit::session::kill_strays;
@@ -23,7 +24,9 @@ use harness_kit::{Reason, Reply};
 use minds_client::Client;
 use minds_client::api::{Api, Failure, Status};
 use minds_client::history::{Item, line_of};
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::io::Errno;
+use rustix::process::{Pid, PidfdFlags, Signal, kill_process, pidfd_open, pidfd_send_signal};
 
 use crate::policy::{HarnessUse, Policy, Template, variable};
 use crate::{MAY_RUN, watch};
@@ -112,6 +115,30 @@ pub(crate) struct Deployment {
     /// Where its store and logs are.
     pub(crate) folder: PathBuf,
     hands: BTreeMap<String, Hand>,
+    following: Following,
+}
+
+/// The hands to end as soon as the host has exited, each by a descriptor that names no other process, its mind's name
+/// beside it: none once it has, when one started since is ended at once.
+type Following = Arc<Mutex<Option<BTreeMap<String, OwnedFd>>>>;
+
+/// Ends the hands in the list this gives as soon as the host, process `pid` and not reaped yet, has exited, from a
+/// thread that blocks until then: each would dial its port, which may be anyone's, with its mind's token, and do what it
+/// is told there. Without such descriptors (before Linux 5.3) they end with the next request.
+fn follow(pid: Pid) -> Following {
+    let following: Following = Arc::new(Mutex::new(Some(BTreeMap::new())));
+    let hands = Arc::clone(&following);
+    if let Ok(host) = pidfd_open(pid, PidfdFlags::empty()) {
+        std::thread::spawn(move || {
+            let mut fds = [PollFd::new(&host, PollFlags::IN)];
+            while poll(&mut fds, None) == Err(Errno::INTR) {}
+            let hands = hands.lock().unwrap_or_else(PoisonError::into_inner).take();
+            for hand in hands.into_iter().flat_map(BTreeMap::into_values) {
+                let _ = pidfd_send_signal(&hand, Signal::TERM);
+            }
+        });
+    }
+    following
 }
 
 /// A mind's hand: the process, the template it was started from, and where it works.
@@ -209,6 +236,7 @@ impl Deployment {
         let api = Api::new(&format!("http://127.0.0.1:{port}"), Some(token.to_owned()))
             .map_err(Problem::error)?
             .only_while(move || up.load(Ordering::Acquire) && watch::alive(pid));
+        let following = follow(Pid::from_child(&host));
         let mut deployment = Deployment {
             host,
             port,
@@ -217,6 +245,7 @@ impl Deployment {
             unreaped,
             folder: folder.to_owned(),
             hands: BTreeMap::new(),
+            following,
         };
         if let Err(failure) = deployment.client.api().minds(until) {
             let problem = match deployment.exited() {
@@ -244,7 +273,7 @@ impl Deployment {
         self.unreaped.load(Ordering::Acquire) && watch::alive(self.host.id())
     }
 
-    /// Ends every hand of a host that has exited: each would dial its port for ever, with its mind's token.
+    /// Waits for every hand of a host that has exited to end, as [`follow`] asked it to, or here.
     pub(crate) fn end_hands(&mut self) {
         let mut children: Vec<&mut Child> = self.hands.values_mut().map(|h| &mut h.child).collect();
         end(&mut children, HANDS_GRACE);
@@ -274,6 +303,16 @@ impl Deployment {
     ) -> Result<Status, Problem> {
         if !self.runs(mind) {
             let hand = self.start_hand(policy, mind, template, hands_dir, until)?;
+            if let Ok(fd) = pidfd_open(Pid::from_child(&hand.child), PidfdFlags::empty()) {
+                let mut following = self
+                    .following
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                match following.as_mut() {
+                    Some(hands) => drop(hands.insert(mind.to_owned(), fd)),
+                    None => drop(pidfd_send_signal(&fd, Signal::TERM)),
+                }
+            }
             self.hands.insert(mind.to_owned(), hand);
         }
         let api = self.client.api();
@@ -438,6 +477,12 @@ impl Deployment {
     /// sessions that may still run.
     pub(crate) fn end_hand(&mut self, mind: &str) -> Option<(bool, Vec<String>)> {
         let mut hand = self.hands.remove(mind)?;
+        if let Some(hands) = (self.following.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            hands.remove(mind);
+        }
         // One whose mind let it go has ended by itself, and what it ran with it.
         let died = matches!(hand.child.try_wait(), Ok(Some(status)) if !status.success());
         end(&mut [&mut hand.child], HAND_GRACE);

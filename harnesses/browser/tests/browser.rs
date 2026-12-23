@@ -119,7 +119,7 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
         "/covered" => ok(page(
             "Covered",
             "<button onclick=\"document.title = 'Bought'\">Buy</button>\
-             <p>Total: <b>42</b> items</p>\
+             <p>Total: <b>42</b> items</p><p>Pay $<i>42</i>.00</p><div>one</div><div>two</div>\
              <div id=\"over\" style=\"position: fixed; inset: 0\">Cookies?</div>",
         )),
         "/elsewhere" => ok(page("Elsewhere", "<h1>Elsewhere</h1>")),
@@ -623,7 +623,9 @@ fn a_click_says_what_took_it_and_wait_reads_a_line_as_a_person_does() {
     assert_eq!(clicked.stopped.detail, "");
     assert!(clicked.view.contains("\"Bought\""), "{}", clicked.view);
 
-    h.ok("wait", json!({"text": "Total: 42 items"}));
+    for text in ["Total: 42 items", "Pay $42.00", "one two"] {
+        h.ok("wait", json!({"text": text}));
+    }
     // The role is the harness's word, not the page's.
     h.expect(
         Reason::Bound,

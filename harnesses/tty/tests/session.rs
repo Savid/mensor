@@ -276,6 +276,31 @@ fn a_guard_sees_a_prompt_that_wrapped_and_one_that_is_open_already() {
 }
 
 #[test]
+fn a_guard_lets_output_that_passes_by_pass() {
+    let s = Session::new("passing");
+    s.start_bash();
+    let log = "seq -f 'line %.0f will overwrite' 1 20000";
+    for _ in 0..3 {
+        let (_, r) = s.call(&["run", "--guard", "overwrite", log]);
+        assert_eq!(detail(&r), "exit 0", "{r}");
+    }
+}
+
+#[test]
+fn run_adds_nothing_to_keys_typed_ahead_of_the_prompt() {
+    let s = Session::new("ahead");
+    s.start_bash();
+    s.call(&["send", "--quiet_ms", "10", "sleep 0.3\\r"]);
+    s.call(&["send", "--quiet_ms", "10", "ls"]);
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let (code, r) = s.call(&["run", "echo hi"]);
+    assert_eq!(code, 64, "{r}");
+    s.call(&["send", "\\x03"]);
+    let (_, r) = s.call(&["run", "echo hi"]);
+    assert_eq!(detail(&r), "exit 0", "{r}");
+}
+
+#[test]
 fn a_prompt_the_users_own_hook_writes_each_time_is_still_marked() {
     for (shell, hook) in [
         ("bash", "PROMPT_COMMAND='hook;'\n"),

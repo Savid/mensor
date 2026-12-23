@@ -13,7 +13,7 @@ use crate::cdp::{ANSWER, Client, Event, Got, Hook, lock};
 use crate::downloads::Downloads;
 use crate::methods::{
     AttachedToTarget, DetachedFromTarget, DialogOpening, DownloadProgress, DownloadWillBegin,
-    Enable, FrameNavigated, RunIfWaitingForDebugger, SetAutoAttach,
+    Enable, FrameEvent, FrameNavigated, RunIfWaitingForDebugger, SetAutoAttach,
 };
 
 /// The most notes kept between two views.
@@ -30,6 +30,8 @@ pub(crate) struct Tab {
     pub(crate) ready: bool,
     /// The loader of the document the tab shows: refs are of that document.
     pub(crate) loader: String,
+    /// Its main frame is loading.
+    pub(crate) loading: bool,
     pub(crate) refs: HashSet<i64>,
     /// The first line of the document last shown.
     pub(crate) from: usize,
@@ -155,6 +157,20 @@ fn take(client: &Client, shared: &Arc<Shared>, event: &Event) {
                 });
             }
         }
+        // The first load of a tab a page opens is told only as a navigation.
+        "Page.frameStartedLoading" | "Page.frameStoppedLoading" | "Page.frameStartedNavigating"
+            if params["navigationType"] != "sameDocument" =>
+        {
+            if let Ok(frame) = FrameEvent::deserialize(params) {
+                shared.change(|state| {
+                    if let Some(tab) = state.by_session(session)
+                        && tab.target == frame.frame_id
+                    {
+                        tab.loading = event.method != "Page.frameStoppedLoading";
+                    }
+                });
+            }
+        }
         "Page.javascriptDialogOpening" => {
             if let Ok(dialog) = DialogOpening::deserialize(params) {
                 shared.change(|state| {
@@ -219,6 +235,7 @@ fn attach(client: &Client, shared: &Arc<Shared>, attached: AttachedToTarget) {
                 session: attached.session_id.clone(),
                 ready: false,
                 loader: String::new(),
+                loading: false,
                 refs: HashSet::new(),
                 from: 0,
                 dialog: None,
