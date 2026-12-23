@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-use crate::grid::{Cell, Colour, Grid, Pos};
+use crate::grid::{BLANK, Grid, Pos};
 
 /// Longest escape sequence kept; a longer one is dropped. It also bounds the parameters one sequence carries.
 const ESCAPE_MAX: usize = 64;
@@ -31,14 +31,6 @@ fn dec_graphics(ch: char) -> char {
         .find(ch)
         .and_then(|i| DEC_TO.chars().nth(i))
         .unwrap_or(ch)
-}
-
-/// The attributes new characters are written with.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Attr {
-    fg: Colour,
-    bold: bool,
-    rev: bool,
 }
 
 /// Stands in for a non-ASCII character inside an escape sequence, which no sequence uses.
@@ -98,19 +90,16 @@ enum Text {
 pub struct Vt {
     grid: Grid,
     cursor: Pos,
-    attr: Attr,
     top: u16,
     bottom: u16,
     wrap: bool,
-    saved: (Pos, Attr),
+    saved: Pos,
     dec: bool,
     escaping: bool,
     esc: [u8; ESCAPE_MAX],
     esc_len: usize,
     utf8: [u8; 4],
     utf8_len: usize,
-    complete: bool,
-    touched: Vec<u64>,
     text: Text,
     /// An Escape inside a string sequence, which a `\` makes its terminator.
     text_esc: bool,
@@ -123,26 +112,22 @@ pub struct Vt {
 }
 
 impl Vt {
-    /// A blank screen of `rows` by `cols` (clamped to the grid's limits) with the cursor home and every row touched.
+    /// A blank screen of `rows` by `cols` (clamped to the grid's limits) with the cursor home.
     pub fn new(rows: u16, cols: u16) -> Vt {
         let grid = Grid::new(rows, cols);
-        let words = usize::from(grid.rows()).div_ceil(64);
-        let mut vt = Vt {
+        Vt {
             bottom: grid.rows() - 1,
             grid,
             cursor: Pos::new(0, 0),
-            attr: Attr::default(),
             top: 0,
             wrap: false,
-            saved: (Pos::new(0, 0), Attr::default()),
+            saved: Pos::new(0, 0),
             dec: false,
             escaping: false,
             esc: [0; ESCAPE_MAX],
             esc_len: 0,
             utf8: [0; 4],
             utf8_len: 0,
-            complete: false,
-            touched: vec![0; words],
             text: Text::None,
             text_esc: false,
             osc: Vec::with_capacity(256),
@@ -151,9 +136,7 @@ impl Vt {
             scrolled: VecDeque::new(),
             scrolled_dropped: 0,
             answers: Vec::with_capacity(ANSWERS_MAX),
-        };
-        vt.touch_all();
-        vt
+        }
     }
 
     /// Clears the screen and all parser state, as after a terminal reset, keeping the size. What was queued for the
@@ -182,29 +165,6 @@ impl Vt {
     /// Where the cursor is.
     pub fn cursor(&self) -> Pos {
         self.cursor
-    }
-
-    /// Whether the whole screen has been cleared since the last reset, so every cell is current.
-    pub fn complete(&self) -> bool {
-        self.complete
-    }
-
-    /// Marks every row untouched.
-    pub fn clear_touched(&mut self) {
-        self.touched.fill(0);
-    }
-
-    /// Whether row `y` was written since `clear_touched`.
-    pub fn touched(&self, y: u16) -> bool {
-        let y = usize::from(y);
-        self.touched
-            .get(y / 64)
-            .is_some_and(|w| w & (1 << (y % 64)) != 0)
-    }
-
-    /// The rows written since `clear_touched`, top to bottom.
-    pub fn touched_rows(&self) -> impl Iterator<Item = u16> + '_ {
-        (0..self.grid.rows()).filter(|&y| self.touched(y))
     }
 
     /// Takes the OSC payloads received since the last take, oldest first: `0;title`, `7;file://host/path`,
@@ -331,19 +291,6 @@ impl Vt {
         self.esc_len = 0;
     }
 
-    fn touch(&mut self, row: u16) {
-        let y = usize::from(row);
-        if let Some(w) = self.touched.get_mut(y / 64) {
-            *w |= 1 << (y % 64);
-        }
-    }
-
-    fn touch_all(&mut self) {
-        for y in 0..self.grid.rows() {
-            self.touch(y);
-        }
-    }
-
     fn last_row(&self) -> u16 {
         self.grid.rows() - 1
     }
@@ -365,11 +312,9 @@ impl Vt {
             self.linefeed();
         }
         let (y, x) = (self.cursor.y, self.cursor.x);
-        let Attr { fg, bold, rev } = self.attr;
         if let Some(cell) = self.grid.row_mut(y).get_mut(usize::from(x)) {
-            *cell = Cell { ch, fg, bold, rev };
+            *cell = ch;
         }
-        self.touch(y);
         if x == self.last_col() {
             self.wrap = true;
         } else {
@@ -406,11 +351,10 @@ impl Vt {
 
     /// Blanks columns `x0..x1` of row `y`, stopping at the row's end.
     fn blank(&mut self, y: u16, x0: usize, x1: usize) {
-        self.touch(y);
         let row = self.grid.row_mut(y);
         let x1 = x1.min(row.len());
         if let Some(cells) = row.get_mut(x0.min(x1)..x1) {
-            cells.fill(Cell::BLANK);
+            cells.fill(BLANK);
         }
     }
 
@@ -439,12 +383,9 @@ impl Vt {
                 self.scrolled.push_back(row.trim_end().to_owned());
             }
         }
-        for y in top..=bottom {
-            self.touch(y);
-        }
         let cols = usize::from(self.grid.cols());
         let rows = self.grid.rows_mut(top, bottom);
-        shift(rows, n * cols, up, Cell::BLANK);
+        shift(rows, n * cols, up, BLANK);
     }
 
     fn escape(&mut self) {
@@ -453,9 +394,9 @@ impl Vt {
             [b'[' | b'(' | b')' | b'#' | b'%'] => return,
             [b']'] => self.text = Text::Osc,
             [b'P' | b'_' | b'^' | b'X'] => self.text = Text::Ignored,
-            [b'7'] => self.saved = (self.cursor, self.attr),
+            [b'7'] => self.saved = self.cursor,
             [b'8'] => {
-                (self.cursor, self.attr) = self.saved;
+                self.cursor = self.saved;
                 self.wrap = false;
             }
             [b'D'] => self.linefeed(),
@@ -472,10 +413,7 @@ impl Vt {
                     self.cursor.y = self.cursor.y.saturating_sub(1);
                 }
             }
-            [b'c'] => {
-                self.reset();
-                self.complete = true;
-            }
+            [b'c'] => self.reset(),
             [b'(', set] => self.dec = set == b'0',
             [b'[', .., last @ b'@'..=b'~'] => {
                 let params = Params::parse(&self.esc[1..self.esc_len - 1]);
@@ -524,17 +462,13 @@ impl Vt {
                     self.blank_rows(0, cy);
                     self.blank(cy, 0, x + 1);
                 }
-                _ => {
-                    self.blank_rows(0, rows);
-                    self.complete = true;
-                }
+                _ => self.blank_rows(0, rows),
             },
             (b'K', None) => match p.get(0) {
                 0 => self.blank(cy, x, usize::MAX),
                 1 => self.blank(cy, 0, x + 1),
                 _ => self.blank(cy, 0, usize::MAX),
             },
-            (b'm', None) => self.sgr(p),
             (b'r', None) => {
                 let top = n - 1;
                 let bottom = match p.get(1) {
@@ -556,10 +490,9 @@ impl Vt {
             }
             (b'S' | b'T', None) => self.scroll(self.top, n, final_byte == b'S'),
             (b'P' | b'@', None) => {
-                self.touch(cy);
                 let row = self.grid.row_mut(cy);
                 if let Some(rest) = row.get_mut(x..) {
-                    shift(rest, n, final_byte == b'P', Cell::BLANK);
+                    shift(rest, n, final_byte == b'P', BLANK);
                 }
             }
             (b'X', None) => self.blank(cy, x, x.saturating_add(n)),
@@ -583,28 +516,6 @@ impl Vt {
             (b'c', None) if p.get(0) == 0 => self.answer(b"\x1b[?1;2c"),
             (b'c', Some(b'>')) if p.get(0) == 0 => self.answer(b"\x1b[>0;0;0c"),
             _ => {}
-        }
-    }
-
-    fn sgr(&mut self, p: &Params) {
-        let mut i = 0;
-        while i < p.len.max(1) {
-            match p.get(i) {
-                0 => self.attr = Attr::default(),
-                1 => self.attr.bold = true,
-                22 => self.attr.bold = false,
-                7 => self.attr.rev = true,
-                27 => self.attr.rev = false,
-                39 => self.attr.fg = Colour::Default,
-                // An extended colour is skipped with its arguments, `5;n` or `2;r;g;b`.
-                38 | 48 => i += if p.get(i + 1) == 5 { 2 } else { 4 },
-                n => {
-                    if let Some(fg) = u16::try_from(n).ok().and_then(Colour::from_sgr) {
-                        self.attr.fg = fg;
-                    }
-                }
-            }
-            i += 1;
         }
     }
 }
@@ -637,21 +548,16 @@ mod tests {
         out
     }
 
-    fn cell(vt: &Vt, y: u16, x: u16) -> Cell {
-        vt.grid().cell(Pos::new(y, x))
+    fn cell(vt: &Vt, y: u16, x: u16) -> char {
+        vt.grid().row(y)[usize::from(x)]
     }
 
     #[test]
-    fn clear_position_colour() {
+    fn clear_and_position() {
         let mut vt = vt();
         vt.feed(b"\x1b[H\x1b[2Jhello\x1b[3;5H\x1b[1;33m@\x1b[0m.");
-        assert!(vt.complete());
         assert_eq!(&line(&vt, 0)[..5], "hello");
         assert_eq!(&line(&vt, 2)[4..6], "@.");
-        let at = cell(&vt, 2, 4);
-        assert_eq!((at.fg, at.bold), (Colour::Brown, true));
-        let dot = cell(&vt, 2, 5);
-        assert_eq!((dot.fg, dot.bold), (Colour::Default, false));
         assert_eq!(vt.cursor(), Pos::new(2, 6));
     }
 
@@ -663,7 +569,6 @@ mod tests {
             vt.feed(&data[i..=i]);
         }
         assert!(line(&vt, 0).starts_with("éX"));
-        assert!(cell(&vt, 0, 1).rev);
     }
 
     #[test]
@@ -674,7 +579,7 @@ mod tests {
         assert!(line(&vt, 0).starts_with("a\u{fffd}b\u{fffd}c\u{fffd}d"));
         vt.feed(b"\x1b[1;1H\xe2\x82");
         vt.feed(b"\xac");
-        assert_eq!(cell(&vt, 0, 0).ch, '€');
+        assert_eq!(cell(&vt, 0, 0), '€');
     }
 
     #[test]
@@ -688,17 +593,13 @@ mod tests {
     }
 
     #[test]
-    fn private_markers_are_not_colours_or_regions() {
+    fn private_markers_are_not_regions() {
         let mut vt = vt();
         vt.feed(b"\x1b[2J\x1b[?1m\x1b[>31ma\x1b[?5;10r");
-        assert_eq!(
-            (cell(&vt, 0, 0).bold, cell(&vt, 0, 0).fg),
-            (false, Colour::Default)
-        );
         assert_eq!(vt.cursor(), Pos::new(0, 1));
         vt.feed(b"\x1b[24;1H\n");
-        assert_eq!(cell(&vt, 22, 0).ch, ' ');
-        assert_eq!(cell(&vt, 0, 0).ch, ' ');
+        assert_eq!(cell(&vt, 22, 0), ' ');
+        assert_eq!(cell(&vt, 0, 0), ' ');
     }
 
     #[test]
@@ -707,7 +608,7 @@ mod tests {
         let mut data = b"\x1b[2J".to_vec();
         data.extend([b'a'; 81]);
         vt.feed(&data);
-        assert_eq!(cell(&vt, 1, 0).ch, 'a');
+        assert_eq!(cell(&vt, 1, 0), 'a');
         vt.feed(b"\x1b[1;3H\x1b[K");
         assert_eq!(line(&vt, 0), format!("aa{}", " ".repeat(78)));
     }
@@ -716,11 +617,10 @@ mod tests {
     fn colour_change_keeps_a_pending_wrap() {
         let mut vt = vt();
         vt.feed(b"\x1b[2J\x1b[1;80Hx\x1b[31my");
-        assert_eq!(cell(&vt, 0, 79).ch, 'x');
-        assert_eq!(cell(&vt, 1, 0).ch, 'y');
-        assert_eq!(cell(&vt, 1, 0).fg, Colour::Red);
+        assert_eq!(cell(&vt, 0, 79), 'x');
+        assert_eq!(cell(&vt, 1, 0), 'y');
         vt.feed(b"\x1b[3;80Hx\x1b[3;80Hz");
-        assert_eq!(cell(&vt, 2, 79).ch, 'z');
+        assert_eq!(cell(&vt, 2, 79), 'z');
         assert_eq!(vt.cursor(), Pos::new(2, 79));
     }
 
@@ -779,33 +679,6 @@ mod tests {
     }
 
     #[test]
-    fn rows_written_since_cleared() {
-        let mut vt = vt();
-        vt.feed(b"\x1b[2J\x1b[1;1HYou miss.\x1b[5;3H@");
-        vt.clear_touched();
-        vt.feed(b"\x1b[5;3H.\x1b[5;4H@");
-        assert_eq!(vt.touched_rows().collect::<Vec<_>>(), [4]);
-        assert!(!vt.touched(0));
-        vt.feed(b"\x1b[1;1H\x1b[K");
-        assert!(vt.touched(0));
-    }
-
-    #[test]
-    fn complete_needs_a_whole_screen_clear() {
-        let mut vt = vt();
-        vt.feed(b"\x1b[5;1H\x1b[J");
-        assert!(!vt.complete());
-        vt.feed(b"\x1b[H\x1b[J");
-        assert!(vt.complete());
-        vt.reset();
-        assert!(!vt.complete());
-        assert_eq!(vt.touched_rows().count(), 24);
-        vt.feed(b"x\x1bc");
-        assert!(vt.complete());
-        assert_eq!(cell(&vt, 0, 0).ch, ' ');
-    }
-
-    #[test]
     fn line_drawing_set() {
         let mut vt = vt();
         vt.feed(b"\x1b[2J\x1b(0lqk\x1b(Bq\x0ex\x0fx");
@@ -815,35 +688,10 @@ mod tests {
     }
 
     #[test]
-    fn colours_and_extended_colour_skips() {
-        let mut vt = vt();
-        vt.feed(
-            b"\x1b[2J\x1b[94ma\x1b[38;5;196mb\x1b[38;2;1;2;3;32mc\x1b[39;1md\x1b[22;7me\x1b[me",
-        );
-        let shades: Vec<(Colour, bool, bool)> = (0..6)
-            .map(|x| {
-                let c = cell(&vt, 0, x);
-                (c.fg, c.bold, c.rev)
-            })
-            .collect();
-        assert_eq!(
-            shades,
-            [
-                (Colour::BrightBlue, false, false),
-                (Colour::BrightBlue, false, false),
-                (Colour::Green, false, false),
-                (Colour::Default, true, false),
-                (Colour::Default, false, true),
-                (Colour::Default, false, false),
-            ]
-        );
-    }
-
-    #[test]
     fn save_restore_and_cursor_moves() {
         let mut vt = vt();
         vt.feed(b"\x1b[2J\x1b[5;10H\x1b[1m\x1b7\x1b[H\x1b[0m\x1b8x");
-        assert!(cell(&vt, 4, 9).bold);
+        assert_eq!(cell(&vt, 4, 9), 'x');
         vt.feed(b"\x1b[3A\x1b[2C\x1b[B\x1b[0D");
         assert_eq!(vt.cursor(), Pos::new(2, 11));
         vt.feed(b"\x1b[99B\x1b[99C");
@@ -862,9 +710,9 @@ mod tests {
     fn interrupted_and_overlong_sequences() {
         let mut vt = vt();
         vt.feed(b"\x1b[2J\x1b[12\x1b[3;4Hx");
-        assert_eq!(cell(&vt, 2, 3).ch, 'x');
+        assert_eq!(cell(&vt, 2, 3), 'x');
         vt.feed(b"\x1b[1;1H\x1b[1\x18y");
-        assert_eq!(cell(&vt, 0, 0).ch, 'y');
+        assert_eq!(cell(&vt, 0, 0), 'y');
         let mut long = b"\x1b[".to_vec();
         long.extend([b'1'; 70]);
         long.extend(b"Hz");
@@ -929,10 +777,7 @@ mod tests {
     fn any_size_within_limits() {
         let mut vt = Vt::new(100, 200);
         vt.feed(b"\x1b[100;200Hz\x1b[99B\x1b[999C");
-        assert_eq!(cell(&vt, 99, 199).ch, 'z');
+        assert_eq!(cell(&vt, 99, 199), 'z');
         assert_eq!(vt.cursor(), Pos::new(99, 199));
-        vt.clear_touched();
-        vt.feed(b"\x1b[70;1Hx");
-        assert_eq!(vt.touched_rows().collect::<Vec<_>>(), [69]);
     }
 }
