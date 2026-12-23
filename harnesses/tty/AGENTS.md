@@ -7,6 +7,8 @@ answer a prompt; bound every input and every wait; no `unsafe` but the one in `s
 |---|---|
 | `src/pty.rs` | The pseudo-terminal: spawn through `setsid -c`, read with a deadline, wait for exit on a pidfd, end the group |
 | `src/shell.rs` | bash and zsh integration files, and reading OSC 133 and OSC 7 marks |
+| `src/vt.rs`, `src/grid.rs` | The terminal emulator, and the screen it keeps |
+| `src/keys.rs`, `src/guard.rs` | The key escapes of `send`, and the guard texts |
 | `src/lib.rs` | The commands, their specs, the session the bounded loop drives, the facts |
 | `tests/session.rs` | End to end against real shells, goldens and conformance |
 

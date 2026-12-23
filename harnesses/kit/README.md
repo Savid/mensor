@@ -13,10 +13,8 @@ A harness implements `Harness` (`commands`, optionally `policy_spec`, `open(dir,
 | `policy` | The startup policy: given when the daemon starts and kept for its life |
 | `spec` | Each command's fields and bounds, described once: the request check and the JSON Schema both come from it |
 | `reply` | The envelope: `view`, `facts`, `stopped` (reason and detail), a bounded `trace`, and `media` |
-| `bounded` | The loop every action runs: act, observe, judge, stop on done, change, guard or bound |
+| `bounded` | A loop for an action of many steps: act, observe, judge, stop on done, change, guard or bound |
 | `known` | `Known<T>`: seen, remembered, told or unknown |
-| `guard`, `keys` | Guard texts, and the key escape syntax `\e \r \n \t \\ \xHH` |
-| `vt`, `grid` | A VT100/xterm emulator of any size, with OSC capture, scrolled-off rows and query answers |
 | `golden` | Golden files of observations, rewritten with `GOLDENS_WRITE=1` |
 | `conformance` | `harness-kit-conformance <binary>` checks any harness against the contract |
 

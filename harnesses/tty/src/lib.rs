@@ -6,22 +6,27 @@
 
 #![deny(unsafe_code)]
 
+pub mod grid;
+pub mod guard;
+pub mod keys;
 pub mod pty;
 pub mod shell;
+pub mod vt;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use harness_kit::grid::{COLS_MAX, COLS_MIN, ROWS_MAX, ROWS_MIN};
-use harness_kit::vt::Vt;
 use harness_kit::{
-    ACTION_MAX_MS, Args, Bounds, Env, Field, Guards, Harness, Known, Reason, Reply, Sessions, Spec,
-    Trace, Verdict, bounded, keys,
+    ACTION_MAX_MS, Args, Bounds, Env, Field, Harness, Known, Reason, Reply, Sessions, Spec, Trace,
+    Verdict, bounded,
 };
 use serde::Serialize;
 
+use crate::grid::{COLS_MAX, COLS_MIN, ROWS_MAX, ROWS_MIN};
+use crate::guard::Guards;
 use crate::pty::{Got, Pty};
 use crate::shell::{Mark, Shell};
+use crate::vt::Vt;
 
 /// Most arguments a program may be started with, and the longest one.
 const ARGV_MAX: usize = 64;

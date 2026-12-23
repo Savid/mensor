@@ -1,6 +1,5 @@
 //! The harness contract (`HARNESS.md`) and what every harness shares: the daemon and its client, the request check
-//! and schema, the reply envelope, the bounded loop, `Known`, guards, key escapes, a terminal emulator, goldens and the
-//! conformance check.
+//! and schema, the reply envelope, the bounded loop, `Known`, goldens and the conformance check.
 //!
 //! A harness implements [`Harness`] and calls [`cli::main`] from its `main`.
 
@@ -11,22 +10,17 @@ pub mod cli;
 pub mod conformance;
 pub mod daemon;
 pub mod golden;
-pub mod grid;
-pub mod guard;
-pub mod keys;
 pub mod known;
 pub mod policy;
 pub mod reply;
 pub mod session;
 pub mod spec;
-pub mod vt;
 
 use std::path::Path;
 
 use serde_json::{Value, json};
 
 pub use bounded::{Bounds, Env, Outcome, Verdict};
-pub use guard::Guards;
 pub use known::Known;
 pub use reply::{Event, Media, Reason, Reply, Trace};
 pub use spec::{Args, Field, Kind, Spec};
