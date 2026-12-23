@@ -298,6 +298,12 @@ fn run_adds_nothing_to_keys_typed_ahead_of_the_prompt() {
     s.call(&["send", "\\x03"]);
     let (_, r) = s.call(&["run", "echo hi"]);
     assert_eq!(detail(&r), "exit 0", "{r}");
+    // A background job that writes at the prompt types nothing.
+    s.call(&["run", "(sleep 0.2; echo $((40+2)) up) &"]);
+    let (_, r) = s.call(&["wait", "--text", "42 up"]);
+    assert_eq!(reason(&r), "done", "{r}");
+    let (_, r) = s.call(&["run", "echo hi"]);
+    assert_eq!(detail(&r), "exit 0", "{r}");
 }
 
 #[test]

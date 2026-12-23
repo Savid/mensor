@@ -191,6 +191,17 @@ impl Session {
         Ok(format!("{title}\n{}", snapshot.said))
     }
 
+    /// The text of the page in `tab` as it is laid out, its spaces and lines each one space, if it could be read.
+    pub(crate) fn laid_out(&self, tab: &Tab) -> Option<String> {
+        let script = "document.body ? document.body.innerText || '' : ''";
+        let evaluated: Evaluated = self
+            .client
+            .send_within(Some(&tab.session), &evaluate(script, false), self.reading())
+            .ok()?;
+        let text = evaluated.result.value?;
+        Some(snapshot::clean(text.as_str()?))
+    }
+
     /// The HTTP status of the page in `tab`, where the browser knows it.
     pub(crate) fn status(&self, tab: &Tab) -> Option<u64> {
         let script = "(() => { const e = performance.getEntriesByType('navigation')[0]; \

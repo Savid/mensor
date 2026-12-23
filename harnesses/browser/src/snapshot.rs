@@ -394,7 +394,7 @@ fn text_of(value: Option<&AxValue>) -> String {
 }
 
 /// `text` on one line, its runs of whitespace made one space.
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

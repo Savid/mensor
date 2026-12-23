@@ -64,14 +64,25 @@ struct Program {
     argv: Vec<String>,
     vt: Vt,
     shell: Option<Shell>,
-    /// Whether an integrated shell waits at its prompt for a command line, and whether keys were typed there since.
+    /// Whether an integrated shell waits at its prompt for a command line, and what was typed there since.
     at_prompt: bool,
-    typed: bool,
-    /// The column its prompt ended at: a cursor elsewhere has keys before it that were typed ahead of the prompt.
+    typed: Typed,
+    /// Whether the last keys went to a running command and ended no line. Those it did not read are at the next prompt,
+    /// where the cursor is then past `input`, the column the prompt ended at.
+    ahead: bool,
     input: u16,
     last_exit: Known<i32>,
     cwd: Known<String>,
     title: Known<String>,
+}
+
+/// What was typed since the last prompt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Typed {
+    Nothing,
+    Keys,
+    /// A line was ended, so its command runs, though the shell may not have said so yet.
+    Line,
 }
 
 /// The harness: its session directory, and the program it runs, if any.
@@ -244,7 +255,7 @@ impl Session<'_> {
                 Mark::PromptStart => {}
                 Mark::PromptEnd => {
                     self.p.at_prompt = true;
-                    self.p.typed = false;
+                    self.p.typed = Typed::Nothing;
                     self.p.input = pos.x;
                 }
                 Mark::CommandStart => {
@@ -357,10 +368,17 @@ impl Env for Session<'_> {
     fn act(&mut self, step: Step, trace: &mut Trace) -> Result<(), String> {
         match step {
             Step::Keys(keys) => {
+                let line = keys.ends_with(b"\r") || keys.ends_with(b"\n");
+                let running = !self.p.at_prompt || self.p.typed == Typed::Line;
+                self.p.ahead = running && !line;
+                self.p.typed = if line || self.p.typed == Typed::Line {
+                    Typed::Line
+                } else {
+                    Typed::Keys
+                };
                 if let Mode::Command { .. } = self.mode {
                     self.p.at_prompt = false;
                 }
-                self.p.typed = true;
                 let sent = self.p.pty.write(&keys, self.deadline)?;
                 trace.push("sent", &keys::escape(&keys[..sent]));
                 self.sent += sent;
@@ -614,7 +632,8 @@ impl Tty {
             vt: Vt::new(rows, cols),
             shell,
             at_prompt: false,
-            typed: false,
+            typed: Typed::Nothing,
+            ahead: false,
             input: 0,
             last_exit: Known::Unknown,
             cwd: Known::Unknown,
@@ -709,7 +728,8 @@ impl Tty {
         }
         self.catch_up(Guards::default());
         let ready = self.program.as_ref().map(|p| {
-            let typed = p.typed || p.vt.cursor().x != p.input;
+            // Output of a background job moves the cursor too, as does a prompt that is drawn again.
+            let typed = p.typed != Typed::Nothing || p.ahead && p.vt.cursor().x != p.input;
             (p.shell.is_some(), p.at_prompt, typed)
         });
         match ready {

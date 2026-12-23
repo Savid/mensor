@@ -1046,9 +1046,20 @@ impl Session {
                 );
                 return Ok(out);
             }
+            // The snapshot reads shadow roots and names, the page's own text every line as it is laid out.
+            let laid = if text.or(gone).is_some() {
+                self.laid_out(&tab)
+            } else {
+                None
+            };
+            let has = |t: &str| said.contains(t) || laid.as_ref().is_some_and(|l| l.contains(t));
             let met: Option<Vec<String>> = [
-                text.map(|t| (said.contains(t), format!("{t:?} is on the page"))),
-                gone.map(|g| (!said.contains(g), format!("{g:?} is not on the page"))),
+                text.map(|t| (has(t), format!("{t:?} is on the page"))),
+                // Text is not gone from a page that could not be read.
+                gone.map(|g| {
+                    let gone = laid.is_some() && !has(g);
+                    (gone, format!("{g:?} is not on the page"))
+                }),
             ]
             .into_iter()
             .flatten()
