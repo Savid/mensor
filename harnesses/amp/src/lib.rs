@@ -938,7 +938,7 @@ impl Amp {
         let status = [line(entry, fact.elapsed_s, false)];
         let mut view = shown(&status, &[(thread, &look)]);
         if look.reply.is_empty() && look.tool.is_empty() && !look.settled {
-            view.push_str("\nno answer yet");
+            view.push_str("\nno answer");
         }
         let reply = if entry.state == "undelivered" {
             Reply::new(Reason::Changed, undelivered(entry))
