@@ -44,13 +44,16 @@ Exit codes: 0 done, 2 changed, guard or bound, 3 ended, 64 refused, 1 error.
 
 `facts.at_prompt` is true when an integrated shell has run what it was given. Otherwise `facts.waiting` says what the
 program in the foreground is seen to wait for: a `line`, a `hidden` line, as a password is, or `keys`, which an editor, a
-pager, a menu or a REPL takes as they are typed. With neither, it is working.
+pager, a menu or a REPL takes as they are typed. With neither, it is working, or cannot be seen.
 
 This comes from the kernel, not from the screen: the terminal's modes, and whether a process in its foreground sleeps in
-a read of the terminal, or, when it takes keys, in a `poll` (`/proc/PID/syscall`). So there are two things it cannot tell:
+a read of the terminal, or, when it takes keys, in a `poll` (`/proc/PID/task/*/syscall`). What it cannot tell:
 
-- Another user's program, such as one under `sudo`, cannot be looked at. Only its password prompt is seen.
-- A program that takes keys while it works, as Node's REPL does during an `await`, is seen to wait for them.
+- Another user's program, such as one under `sudo`, cannot be looked at, nor can any where the kernel forbids it. Only a
+  password prompt is seen then.
+- A program may take keys, or read lines, while it works: `ssh`, `docker -it` and tmux pass keys on, and Node's REPL takes
+  them during an `await`. `run` and `wait --ready` stop there; `wait` for a text or for quiet does not.
+- One that polls before it reads a line, as `read -t` does, is not seen to wait.
 
 A program runs on between requests: a thread reads what it writes, and answers what it asks its terminal.
 
@@ -66,7 +69,7 @@ prompt end, command start, command end with its status) and the working director
 for this start, so another shell's marks, or a file that holds some, are not taken for this one's. bash gets
 `--rcfile <session>/bashrc`; zsh gets `ZDOTDIR=<session>/zsh`. `run` needs them: it waits for the command's end mark,
 not for a guess at quiet. The line, or several, goes to the shell as one paste, so the user's key bindings do not rewrite
-it. A prompt the user's own hook writes anew each time, as starship's and powerlevel10k's do, is marked each time.
+it, though zsh's `bracketed-paste-magic` may still quote a URL. A prompt the user's own hook writes anew each time, as starship's and powerlevel10k's do, is marked each time.
 `--plain`, or arguments that choose other startup files (`--norc`, `--rcfile`, zsh's `-f`, bash's `-l` and `--posix`) or
 a script, leave the shell as it is; `send` and `wait` still work.
 

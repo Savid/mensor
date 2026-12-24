@@ -99,6 +99,7 @@ pub struct Line {
 struct Main {
     grid: Grid,
     wraps: Vec<bool>,
+    unseen: Vec<bool>,
     cursor: Pos,
 }
 
@@ -526,12 +527,14 @@ impl Vt {
             let wraps = vec![false; self.wraps.len()];
             self.main = Some(Main {
                 grid: std::mem::replace(&mut self.grid, grid),
+                unseen: std::mem::replace(&mut self.unseen, wraps.clone()),
                 wraps: std::mem::replace(&mut self.wraps, wraps),
                 cursor: self.cursor,
             });
         } else if !alternate && let Some(main) = self.main.take() {
             self.grid = main.grid;
             self.wraps = main.wraps;
+            self.unseen = main.unseen;
             self.cursor = main.cursor;
         }
     }
@@ -631,8 +634,8 @@ impl Vt {
     }
 
     fn csi(&mut self, p: &Params, final_byte: u8) {
-        // Every sequence but a colour change ends a pending wrap at the last column.
-        if final_byte != b'm' {
+        // Every sequence but a colour, a mode or a query ends a pending wrap at the last column.
+        if !b"mhlnc".contains(&final_byte) {
             self.wrap = false;
         }
         let Pos { y: cy, x: cx } = self.cursor;
@@ -935,8 +938,12 @@ mod tests {
         vt.feed(b"\x1b[Hone\r\ntwo\r\nthree\r\nfour\x1b[?1049l");
         assert_eq!(vt.grid().text(), "$ vim\n");
         assert_eq!(vt.cursor(), Pos::new(1, 0));
-        // What scrolled off its screen is not the shell's output.
-        assert!(vt.take_scrolled().0.is_empty());
+        // What scrolled off its screen is not the shell's output, and what the shell wrote is still to be told, though
+        // the program's screen was shown meanwhile.
+        vt.feed(b"\x1b[?1049h\x1b[Hone");
+        vt.seen();
+        vt.feed(b"\x1b[?1049la\r\nb\r\nc");
+        assert_eq!(vt.take_scrolled().0, ["$ vim"]);
     }
 
     #[test]
