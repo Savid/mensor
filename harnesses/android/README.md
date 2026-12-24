@@ -43,8 +43,8 @@ of a screenshot of the whole screen, whose longer edge is at most 1568 (a 1440x3
 Exit codes: 0 done, 2 changed, guard or bound, 64 refused (nothing was done), 1 error.
 
 `steps` is a list, not a script: no branches, no loops. Every step is checked before the first runs, each runs as its
-own request would, and the run stops at the first that is not done. Tap by `text` in it: ids come only from a look. The
-reply holds what each `look` and `net` showed, every `screenshot`, and the last step's view.
+own request would, and the run stops at the first that is not done. Tap by `text` in it: an element id works only in
+the first step. The reply holds what each `look` and `net` showed, every `screenshot`, and the last step's view.
 
 ## What a look shows
 
@@ -58,7 +58,7 @@ e2 view "Wi-Fi · Off" @371,295 click hold
 
 `facts` holds `foreground` (`package/.Activity`), `window` (a focused window that is not an app's, such as
 `NotificationShade`), `locked`, `screen`, `changed` (whether this view differs from the one before), `elements` (how
-many the view lists: `seen` now, `remembered` from an earlier request, or `unknown`, when no id can be used),
+many have an id: `seen` when this view lists them, `remembered` from an earlier one, `unknown` when no id can be used),
 `left_out` and `incomplete` when not everything is listed, `settled` false when the screen was still changing, and
 `look_failed`. `trace` holds each act and look, and what came in front.
 
@@ -67,11 +67,11 @@ many the view lists: `seen` now, `remembered` from an earlier request, or `unkno
 - An action takes the ids away; its own look gives new ones. Before a tap on an element, or on a text the last look
   showed, the screen is read again: if the control is not the same one in the same place, nothing is sent, and the
   reply is `changed` with `input_sent: false` and the new view. A point has no control to check.
-- Typing stops when a tap or the text moves the focus elsewhere, and `submit` presses enter only while the same field
-  has it.
-- A `gone` wait is done only when all of the view could be read. `incomplete` says why it could not: a page still
-  loading, more than 300 elements or 16 KB, a frame or shadow tree in a page.
-- The value of a password field is never listed, on a page or in an app that marks it as one. Without the helper no
+- Typing stops when a tap or the text brings another window in front, and in an app `submit` presses enter only while
+  the same field has the focus. On a page the view after it says which field that is.
+- A `gone` wait is done only when all of the view could be read. It could not when more than 300 elements or 16 KB
+  were `left_out`, or for what `incomplete` says, such as a frame or a shadow tree in a page.
+- The value of a field that a page or an app marks as a password is never listed. Without the helper no
   field's value is. Screenshots and `net` show what they show.
 
 When Chrome is in front, its page is read through Chrome's DevTools socket and listed after Chrome's own controls:
@@ -82,7 +82,7 @@ the page cannot see it, and enables nothing.
 
 While Chrome is in front, and for two minutes after it was last seen, the tab in front is recorded raw: each request
 and answer with its headers, cookies, post data and body. `net` lists them (`n17 GET 200 fetch 42 B 3 s ago <address>`)
-and `net 17` shows one. Nothing is changed, blocked or replayed.
+and `net 17` shows one, once it has ended. Nothing is changed, blocked or replayed.
 
 A tab Chrome opens while the recorder is connected is held at its start until it is watched, and Chrome lets go of it
 when the connection closes, however the daemon ends. A tab that `launch` opens may still lack its page's own request;
@@ -95,7 +95,7 @@ It is kept in the session's folder, in `net/`: the newest 200 MiB, a body up to 
 The elements, input, screenshots and waits go through one process, `helper/src/harness/Reader.java`, which the binary
 carries as `reader.jar` and starts with `app_process`. A read takes tens of milliseconds, where `uiautomator dump`
 takes seconds. Without it everything but `dark` falls back to the tools in `/system/bin`: `uiautomator dump`,
-`cmd input`, `screencap`. After three failures in a row the helper is left alone for 30 s.
+`cmd input`, `screencap`. After three failures the helper is left alone for 30 s.
 
 Android lets one program hold a UiAutomation connection, and the helper keeps it. While it runs, `uiautomator` started
 by hand fails, and while another program has it, so does a look: stop the other one. The helper ends with the daemon, or

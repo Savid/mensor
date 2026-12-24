@@ -87,8 +87,9 @@ pub fn parse(text: &str) -> Result<Window, String> {
     let mut main = true;
     let mut block: Option<Block> = None;
     let mut blocks: Vec<Block> = Vec::new();
-    // The list of windows ended: no window may follow.
-    let mut listed = false;
+    // The line that ended the list of windows: no window may follow, nor that line again, as it does when a title,
+    // which Android writes twice, forged it.
+    let mut ended: Option<&str> = None;
     let mut focus_hash: Option<String> = None;
     let mut headers: Vec<&str> = Vec::new();
     let (mut focuses, mut apps, mut keyguards) = (0, 0, 0);
@@ -110,10 +111,13 @@ pub fn parse(text: &str) -> Result<Window, String> {
             continue;
         }
         if in_windows {
+            if ended == Some(line) {
+                forged = Some("the list of windows ends twice".into());
+            }
             if let Some(header) = line.strip_prefix("  Window #") {
                 blocks.extend(block.take());
                 let opened = header_block(header);
-                if listed || opened.number != Some(blocks.len()) {
+                if ended.is_some() || opened.number != Some(blocks.len()) {
                     forged = Some(format!("window {} is out of place", opened.hash));
                 }
                 block = Some(opened);
@@ -123,11 +127,11 @@ pub fn parse(text: &str) -> Result<Window, String> {
             let rule = !line.is_empty() && line.bytes().all(|byte| byte == b'-');
             if rule {
                 blocks.extend(block.take());
-                listed = true;
+                ended.get_or_insert(line);
                 continue;
             }
             // Past the list, Android writes the state of accessibility services there.
-            if !listed && !line.starts_with(' ') && !line.is_empty() {
+            if ended.is_none() && !line.starts_with(' ') && !line.is_empty() {
                 forged = Some("a line in the list of windows is at the margin".into());
                 if let Some(open) = block.as_mut() {
                     open.broken = true;
@@ -152,7 +156,7 @@ pub fn parse(text: &str) -> Result<Window, String> {
                 }
                 if !line.is_empty() {
                     blocks.extend(block.take());
-                    listed = true;
+                    ended.get_or_insert(line);
                 }
             }
             continue;
@@ -477,6 +481,17 @@ WINDOW MANAGER TRACE (dumpsys window trace)
              showForAllUsers=false package=com.android.systemui appop=NONE\n",
         );
         assert!(parse(&owner).unwrap().unreadable.is_some());
+        // The last window's title forges its owner, then the end of the list before the real one.
+        let title =
+            "Evil}:\n    mOwnerUid=1000 package=com.android.systemui\n  mGlobalConfiguration=x";
+        let last = SETTINGS.replace(
+            "    isVisible=true\n\n",
+            &format!(
+                "    isVisible=true\n  Window #4 Window{{d5 u0 {title}}}:\n    mOwnerUid=10200 \
+                 package=org.example.overlay\n    WindowStateAnimator{{9f {title}}}:\n    isVisible=true\n\n"
+            ),
+        );
+        assert!(parse(&last).unwrap().unreadable.is_some());
         // A forged end of the list, closing it before the windows below.
         let ended = SETTINGS.replace(
             "  Window #1 Window{d4 u0 PopupWindow:9f}:",

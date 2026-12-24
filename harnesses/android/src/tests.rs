@@ -301,10 +301,12 @@ fn ids_do_not_outlive_an_action_or_a_change_of_front() {
     let tap = call(&mut phone, "tap", &["e1"]);
     assert_eq!(tap.reason(), Reason::Refused);
     assert!(tap.stopped.detail.contains("look first"));
-    // Another hand moved the screen since the look.
+    // Another hand moved the screen since the look: a wait that lists nothing does not list what was there.
     let mut phone = self::phone();
     call(&mut phone, "look", &[]);
     device(&mut phone).now = "sub";
+    let wait = call(&mut phone, "wait", &["--no_look"]);
+    assert!(!wait.view.contains("Text 1"), "{}", wait.view);
     let tap = call(&mut phone, "tap", &["e1"]);
     assert_eq!(tap.reason(), Reason::Changed);
     assert_eq!(tap.facts["input_sent"], false);
@@ -623,6 +625,17 @@ fn every_step_is_checked_before_any_runs_and_each_under_the_policy() {
     let spec = specs.iter().find(|s| s.name == "steps").unwrap();
     let widened = json!({"steps": [{"cmd": "look", "allow": [CHAT]}]});
     assert!(spec.check(widened.as_object().unwrap().clone()).is_err());
+    // An id would be of a listing its caller has not seen.
+    let reply = steps(
+        &mut phone,
+        &json!([{"cmd": "look"}, {"cmd": "tap", "element": "e1"}]),
+    );
+    assert_eq!(reply.reason(), Reason::Refused);
+    assert!(device(&mut phone).acts().is_empty());
+    // More images than a reply carries would lose the reply, and what was done with it.
+    let shots = json!([{"cmd": "screenshot"}, {"cmd": "screenshot"}, {"cmd": "screenshot"},
+        {"cmd": "screenshot"}, {"cmd": "screenshot"}]);
+    assert_eq!(steps(&mut phone, &shots).reason(), Reason::Refused);
     // Each step goes through the policy: a denied launch after a look is refused, and nothing is pressed.
     let reply = steps(
         &mut phone,
@@ -994,7 +1007,7 @@ fn the_keyguard_is_read_from_dumpsys_window_policy() {
     let trust = |locked: u8| {
         move || {
             Ok(format!(
-                "Trust manager state:\n User \"Work\" (id=10, flags=0x1030) (profile with unified challenge): deviceLocked=1\n User \"Owner\" (id=0, flags=0x4c13) (current): trustState=UNTRUSTED, trustManaged=0, deviceLocked={locked}, strongAuthRequired=0x0\n"
+                "Trust manager state:\n User \"x (current)\" (id=11, flags=0x10): trustState=TRUSTED, deviceLocked=0\n User \"Work\" (id=10, flags=0x1030) (profile with unified challenge): deviceLocked=1\n User \"Owner\" (id=0, flags=0x4c13) (current): trustState=UNTRUSTED, trustManaged=0, deviceLocked={locked}, strongAuthRequired=0x0\n"
             ))
         }
     };
@@ -1766,6 +1779,15 @@ fn a_wait_for_a_text_a_loaded_page_does_not_show_ends_once_the_page_is_still() {
 }
 
 #[test]
+fn a_wait_for_a_text_to_go_runs_to_its_time_on_a_still_page() {
+    let mut phone = chrome_with_a_page();
+    let started = Instant::now();
+    let args = ["--gone", "Rust is a language", "--timeout_ms", "2000"];
+    assert_eq!(call(&mut phone, "wait", &args).reason(), Reason::Bound);
+    assert!(started.elapsed() > Duration::from_millis(1800));
+}
+
+#[test]
 fn a_wait_for_a_text_runs_to_its_time_while_the_page_loads() {
     let mut phone = chrome_with_a_page();
     device(&mut phone).now = "loading";
@@ -2268,7 +2290,10 @@ fn missing_chrome_page_bounds_do_not_prove_text_is_gone() {
     let args = ["--gone", "Rust", "--timeout_ms", "20"];
     let wait = call(&mut phone, "wait", &args);
     assert_eq!(wait.reason(), Reason::Bound);
-    assert_eq!(wait.facts["incomplete"], "Chrome page scan incomplete");
+    assert_eq!(
+        wait.facts["incomplete"],
+        "a frame, a shadow tree or too much on the page"
+    );
     phone.device.pages = None;
     native_chrome_read(&mut phone);
     assert_eq!(call(&mut phone, "wait", &args).reason(), Reason::Done);
@@ -2297,7 +2322,10 @@ fn a_partial_chrome_page_can_confirm_presence_but_not_absence() {
         &["--gone", "Embedded", "--timeout_ms", "20"],
     );
     assert_eq!(wait.reason(), Reason::Bound);
-    assert_eq!(wait.facts["incomplete"], "Chrome page scan incomplete");
+    assert_eq!(
+        wait.facts["incomplete"],
+        "a frame, a shadow tree or too much on the page"
+    );
 }
 
 #[test]

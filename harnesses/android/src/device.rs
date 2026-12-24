@@ -154,7 +154,7 @@ impl Incomplete {
     pub(crate) fn detail(self) -> &'static str {
         match self {
             Self::Tree => "accessibility tree truncated",
-            Self::Page => "Chrome page scan incomplete",
+            Self::Page => "a frame, a shadow tree or too much on the page",
             Self::Unavailable => "Chrome page unavailable",
             Self::Redacted => "editable text redacted",
         }
@@ -167,7 +167,7 @@ pub struct Android<R> {
     pub run: R,
     /// The fast reader of the elements, when there is one; `uiautomator dump` otherwise, or when it fails.
     pub reader: Option<Box<dyn Reader>>,
-    /// Reads in a row the reader failed; at [`READER_TRIES`] it is given up for [`READER_RETRY`].
+    /// Requests the reader failed since its last good read of the elements; at [`READER_TRIES`] it is given up for [`READER_RETRY`].
     reader_failed: u32,
     /// When the fast reader was last given up: it is tried again [`READER_RETRY`] later, since what made it fail
     /// (another `UiAutomation` connected for a while, say) may have passed.
@@ -183,7 +183,7 @@ pub struct Android<R> {
     pub pages: Option<crate::page::Pages>,
 }
 
-/// How many reads in a row the fast reader may fail before only uiautomator reads.
+/// How many requests the fast reader may fail before it is given up.
 const READER_TRIES: u32 = 3;
 /// How long after it is given up the fast reader is tried again.
 const READER_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
@@ -228,6 +228,13 @@ impl<R> Android<R> {
         false
     }
 
+    /// Counts a helper that did not answer, as one that hangs, toward giving it up.
+    fn lost(&mut self, why: &Failed) {
+        if matches!(why, Failed::Unconfirmed(_)) {
+            self.reader_failed += 1;
+        }
+    }
+
     /// The fast reader, unless it has failed too often to be asked.
     fn fast(&mut self) -> Option<&mut Box<dyn Reader>> {
         if self.reader_usable() {
@@ -247,6 +254,7 @@ impl<R> Android<R> {
         match self.fast()?.settle(max_ms, package) {
             Ok(settled) => Some(settled),
             Err(why) => {
+                self.lost(&why);
                 eprintln!("the fast reader could not wait for the screen: {why}");
                 None
             }
@@ -259,6 +267,7 @@ impl<R> Android<R> {
         match self.fast()?.quiet(quiet_ms, max_ms) {
             Ok(quiet) => Some(quiet),
             Err(why) => {
+                self.lost(&why);
                 eprintln!("the fast reader could not wait for the screen to go quiet: {why}");
                 None
             }
@@ -271,6 +280,7 @@ impl<R> Android<R> {
         match self.fast()?.shot(width, height, region) {
             Ok(shot) => Some(shot),
             Err(why) => {
+                self.lost(&why);
                 eprintln!("the fast reader took no screenshot: {why}");
                 None
             }
@@ -332,11 +342,24 @@ impl Lock {
             // Nothing to get past.
             None if awake && !showing => false,
             // `User "Owner" (id=0, flags=0x4c13) (current): trustState=…, deviceLocked=1, …`
-            None => trust()?
-                .lines()
-                .filter(|line| line.trim_start().starts_with("User ") && line.contains("(current)"))
-                .find_map(|line| Some(!line.rsplit_once("deviceLocked=")?.1.starts_with('0')))
-                .ok_or("the lock screen's state cannot be read: dumpsys trust does not say deviceLocked")?,
+            None => {
+                let trust = trust()?;
+                // A user's name can hold `(current)` too: locked if any such line says so.
+                let locked: Vec<bool> = trust
+                    .lines()
+                    .filter(|line| {
+                        line.trim_start().starts_with("User ") && line.contains("(current)")
+                    })
+                    .filter_map(|line| Some(!line.rsplit_once("deviceLocked=")?.1.starts_with('0')))
+                    .collect();
+                if locked.is_empty() {
+                    return Err(
+                        "the lock screen's state cannot be read: dumpsys trust does not say deviceLocked"
+                            .to_owned(),
+                    );
+                }
+                locked.contains(&true)
+            }
         };
         Ok(Lock {
             showing,
@@ -376,7 +399,10 @@ impl<R: Run> Android<R> {
         {
             match reader.dump_service(name, rest) {
                 Ok(text) => return Ok(text),
-                Err(why) => eprintln!("the fast reader dumped nothing, dumpsys does: {why}"),
+                Err(why) => {
+                    self.lost(&why);
+                    eprintln!("the fast reader dumped nothing, dumpsys does: {why}");
+                }
             }
         }
         self.text("dumpsys", args)
@@ -514,8 +540,10 @@ impl<R: Run> Android<R> {
                     self.acted_fast = true;
                     return Ok(());
                 }
-                Err(Failed::Said(why)) => return Err(Problem::Failed(why)),
-                Err(Failed::Unconfirmed(why)) => {
+                // The input dispatcher also refuses an event that it only waited too long for.
+                Err(failed @ (Failed::Said(_) | Failed::Unconfirmed(_))) => {
+                    self.lost(&failed);
+                    let why = failed;
                     return Err(Problem::Failed(format!("input may have been sent: {why}")));
                 }
                 Err(Failed::Lost(why)) => {
@@ -553,7 +581,9 @@ impl<R: Run> Android<R> {
     fn input(&mut self, args: &[&str]) -> Result<(), String> {
         let mut all = vec!["input"];
         all.extend_from_slice(args);
-        self.text("cmd", &all).map(drop)
+        self.text("cmd", &all)
+            .map(drop)
+            .map_err(|why| format!("input may have been sent: {why}"))
     }
 
     /// The activities that `intent` can start, as `package/.Activity`, the first the one Android would pick, or offer

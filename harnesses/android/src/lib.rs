@@ -35,6 +35,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use harness_kit::bounded::Outcome;
+use harness_kit::reply::MEDIA_MAX;
 use harness_kit::{
     ACTION_MAX_MS, Args, Bounds, Env, Field, Harness, Kind, Known, Media, Reason, Reply, Sessions,
     Spec, Trace, Verdict, bounded,
@@ -89,11 +90,15 @@ const SETTLED: &str = "nothing changed; the screen is settled";
 /// the page has said what it will, and only a scroll or a tap brings more.
 const PAGE_STILL: Duration = Duration::from_millis(800);
 const PAGE_STILL_SAYS: &str = "the page has loaded and stopped changing";
+/// The most characters of the element tapped that a reply repeats.
+const TAPPED_MAX: usize = 80;
 /// The longest text typed, and the longest text waited for.
 const TEXT_MAX: usize = 500;
 const FIND_MAX: usize = 200;
 const SWIPE_MS: u64 = 300;
 const SWIPE_MAX_MS: u64 = 5000;
+/// The most bytes `steps` keeps of what its looks and `net`s showed.
+const STEPS_VIEWS_MAX: usize = 1 << 20;
 /// Most steps one `steps` runs, and the longest it may take: a step that would start later is not run.
 const STEPS_MAX: usize = 12;
 /// `net`'s requests listed, and characters of a body shown, by default and at most.
@@ -275,6 +280,14 @@ impl Table {
             .ok_or_else(|| format!("the last look listed no element {id}; look again"))
     }
 
+    /// Why a text it does not show may be on the screen all the same, if it may.
+    fn unseen(&self) -> Option<&'static str> {
+        if self.left_out > 0 {
+            return Some("the listing is incomplete, some elements left out");
+        }
+        self.incomplete
+    }
+
     fn shows(&self, text: &str) -> bool {
         let text = text.to_lowercase();
         self.targets.iter().any(|Target { node, label, .. }| {
@@ -314,9 +327,15 @@ impl Table {
         }
         match hits.as_slice() {
             [i] => Ok(*i),
-            [] => Err(format!(
-                "no element on the screen shows {text:?}: scroll, or wait for it"
-            )),
+            [] => {
+                let part = self
+                    .unseen()
+                    .map(|why| format!(" (not all of the screen was read: {why})"))
+                    .unwrap_or_default();
+                Err(format!(
+                    "no element listed shows {text:?}{part}: scroll, or wait for it"
+                ))
+            }
             many => {
                 let ids: Vec<String> = many.iter().map(|i| format!("e{}", i + 1)).collect();
                 Err(format!(
@@ -432,6 +451,8 @@ enum Mode {
         since: Instant,
         /// Whether the screen went quiet, as the fast reader last said; `None` when it was not asked.
         quiet: Option<bool>,
+        /// It waits for a text to go, which a page that has loaded and stopped changing may still do.
+        gone: bool,
         /// For a wait for a text: since when a page in Chrome has loaded and listed the same elements, with their hash.
         still: Option<(u64, Instant)>,
     },
@@ -677,7 +698,10 @@ impl<R: Run> Session<'_, R> {
         let line = &fresh.lines[at];
         let line = line.split_once(' ').map_or("", |(_, line)| line);
         let line = line.rsplit_once(" @").map_or(line, |(line, _)| line);
-        self.tapped = Some(line.to_owned());
+        self.tapped = Some(match line.char_indices().nth(TAPPED_MAX) {
+            Some((cut, _)) => format!("{}…", &line[..cut]),
+            None => line.to_owned(),
+        });
         Ok(fresh.centres[at])
     }
 }
@@ -840,6 +864,7 @@ impl<R: Run> Env for Session<'_, R> {
         // A text not on a page that has loaded and stays the same will not come by waiting.
         if let Mode::Wait {
             target: true,
+            gone: false,
             still,
             ..
         } = &mut self.mode
@@ -961,7 +986,7 @@ struct Facts<'a> {
     screen: Option<(u32, u32)>,
     /// Whether this view differs from the one before.
     changed: bool,
-    /// How many elements the view lists, whose ids can be used.
+    /// How many elements have ids that can be used, listed now or by an earlier request.
     elements: Known<usize>,
     #[serde(skip_serializing_if = "is_zero")]
     left_out: usize,
@@ -1082,7 +1107,7 @@ impl<R: Run> Phone<R> {
                 .is_some_and(screen::Screen::release_after_request)
         {
             return Reply::refused(
-                "With screen_idle_ms=0, controls expire after every request. Use look and the action in one steps request, or set a positive idle time.",
+                "With screen_idle_ms=0, element ids expire after every request. Tap by text, or set a positive idle time.",
             );
         }
         // Reads only what the recorder kept: nothing on the screen is read or worked.
@@ -1109,13 +1134,6 @@ impl<R: Run> Phone<R> {
         };
         if self.dark {
             self.keep_dark(woke, &mut woken);
-        }
-        // Chrome about to open: its new tab is recorded from its start.
-        if command == "launch"
-            && args.text("package") == Some(page::CHROME)
-            && let Some(net) = &self.net
-        {
-            net.expect();
         }
         let mut reply = self.run_command(command, &policy, args);
         if woke {
@@ -1248,7 +1266,7 @@ impl<R: Run> Phone<R> {
         let Some(net) = self.net.as_ref() else {
             return Reply::refused("Chrome's traffic is not recorded here");
         };
-        let state = net.state();
+        let (state, under_way) = (net.state(), net.under_way());
         let now = net::now();
         let mut store = net.store();
         if let Some(id) = args.int("id") {
@@ -1282,10 +1300,14 @@ impl<R: Run> Phone<R> {
         let shown = &matching[matching.len().saturating_sub(limit)..];
         let view: Vec<String> = shown.iter().map(|s| net::line(s, now)).collect();
         let facts = serde_json::json!({"listed": shown.len(), "matching": matching.len(), "kept": kept.len(),
-            "recording": state});
+            "under_way": under_way, "recording": state});
+        let more = match under_way {
+            0 => String::new(),
+            n => format!("; {n} not ended yet"),
+        };
         Reply::new(
             Reason::Done,
-            format!("{} of {} requests kept", shown.len(), kept.len()),
+            format!("{} of {} requests kept{more}", shown.len(), kept.len()),
         )
         .view(view.join("\n"))
         .facts(&facts)
@@ -1296,11 +1318,11 @@ impl<R: Run> Phone<R> {
         let mut planned = Vec::new();
         let mut inputs = args.objects("steps");
         // The view of an act that is not the last is not told, and a tap by text reads the screen itself: its look is
-        // skipped, not the wait for the screen or the guard. So an id is never taken from a listing no one saw.
+        // skipped, not the wait for the screen or the guard. Typing keeps its own, which tells whether a field had focus.
         let last = inputs.len().saturating_sub(1);
         for step in &mut inputs[..last] {
             let cmd = step.get("cmd").and_then(Value::as_str).unwrap_or_default();
-            if ["tap", "swipe", "type", "key", "launch"].contains(&cmd) {
+            if ["tap", "swipe", "key", "launch"].contains(&cmd) {
                 step.insert("no_look".into(), Value::Bool(true));
             }
         }
@@ -1312,10 +1334,25 @@ impl<R: Run> Phone<R> {
             let Some(spec) = specs.iter().find(|s| s.name == name) else {
                 return Err(format!("step {}: no command {name:?}", i + 1));
             };
+            // The caller has seen no listing but the one before the run.
+            if i > 0 && input.contains_key("element") {
+                return Err(format!(
+                    "step {}: an element id works only in the first step: tap by text",
+                    i + 1
+                ));
+            }
             match spec.check(input) {
                 Ok(step) => planned.push((name, step)),
                 Err(why) => return Err(format!("step {}: {why}", i + 1)),
             }
+        }
+        if planned
+            .iter()
+            .filter(|(name, _)| name == "screenshot")
+            .count()
+            > MEDIA_MAX
+        {
+            return Err(format!("a reply carries at most {MEDIA_MAX} screenshots"));
         }
         Ok(planned)
     }
@@ -1363,11 +1400,12 @@ impl<R: Run> Phone<R> {
             let done = reply.reason() == Reason::Done;
             // What was asked for only to be read is kept; the last step's view follows.
             if done && i + 1 < total && matches!(name.as_str(), "look" | "net") {
-                let _ = writeln!(
-                    views,
-                    "--- step {ran}, {name}\n{}\n---",
+                let view = if views.len() + reply.view.len() > STEPS_VIEWS_MAX {
+                    "left out: too much for one reply"
+                } else {
                     reply.view.trim_end()
-                );
+                };
+                let _ = writeln!(views, "--- step {ran}, {name}\n{view}\n---");
             }
             last = Some(reply);
             if !done {
@@ -1468,8 +1506,14 @@ impl<R: Run> Phone<R> {
         let mut trace = Trace::new();
         let carried = self.last.as_ref().and_then(|s| s.elements);
         let mode = match setup.mode {
-            Mode::Wait { target, since, .. } => Mode::Wait {
+            Mode::Wait {
                 target,
+                gone,
+                since,
+                ..
+            } => Mode::Wait {
+                target,
+                gone,
                 baseline: self.last.clone(),
                 since,
                 quiet: None,
@@ -1653,7 +1697,8 @@ impl<R: Run> Phone<R> {
         } else if ran > 0 {
             self.elements = Known::Unknown;
         }
-        let view = self.view(true, look_failed.as_deref());
+        let listed = matches!(outcome.last.as_ref().map(|o| &o.look), Some(Look::Read(_)));
+        let view = self.view(listed, look_failed.as_deref());
         let facts = self.facts(changed, look_failed.as_deref());
         let reply = if refused {
             Reply::refused(detail)
@@ -1696,7 +1741,7 @@ impl<R: Run> Phone<R> {
         }
     }
 
-    /// What is in front, and with `listed` the elements whose ids can be used.
+    /// What is in front, and the elements when this request listed them.
     fn view(&self, listed: bool, look_failed: Option<&str>) -> String {
         let mut view = String::new();
         if let Some(window) = &self.window {
@@ -1908,17 +1953,18 @@ impl<R: Run> Phone<R> {
         if args.flag("submit") {
             steps.push(Step::Do(Act::Key(Key::Enter)));
         }
-        let into = if args.text("element").is_some() {
-            " into"
+        let after = if args.text("element").is_some() {
+            " after tapping"
         } else {
             ""
         };
-        let done = format!("typed {} characters{into}", text.len());
+        let done = format!("typed {} characters{after}", text.len());
         let mut reply = self.action(policy, args, steps, Expect::Same, SETTLE_MS, &done);
         // Enter may close the field; typing alone leaves it focused, when there was one.
         if reply.reason() == Reason::Done
             && !args.flag("submit")
             && let Known::Seen { value: table, .. } = &self.elements
+            && table.unseen().is_none()
             && !table.targets.iter().any(|t| t.node.flags.focused)
         {
             reply
@@ -1978,6 +2024,12 @@ impl<R: Run> Phone<R> {
                 },
             ),
         };
+        // Chrome about to open: its new tab is recorded from its start.
+        if package == page::CHROME
+            && let Some(net) = &self.net
+        {
+            net.expect();
+        }
         let step = Step::Do(act);
         let expect = Expect::Package(package.to_owned());
         self.action(policy, args, vec![step], expect, LAUNCH_SETTLE_MS, &done)
@@ -2003,6 +2055,7 @@ impl<R: Run> Phone<R> {
         let setup = Setup {
             mode: Mode::Wait {
                 target,
+                gone: gone.is_some(),
                 baseline: None,
                 since: Instant::now(),
                 quiet: None,
@@ -2038,10 +2091,7 @@ impl<R: Run> Phone<R> {
             let unseen = match self.elements.value() {
                 _ if reply.facts.contains_key("look_failed") => Some("no elements were read"),
                 None => Some("no elements were read"),
-                Some(table) if table.left_out > 0 => {
-                    Some("the listing is incomplete, some elements left out")
-                }
-                Some(table) => table.incomplete,
+                Some(table) => table.unseen(),
             };
             reply.stopped.detail = match (args.text("text"), args.text("gone")) {
                 (Some(t), _) if reply.stopped.detail == PAGE_STILL_SAYS => {
@@ -2157,7 +2207,7 @@ fn screen_commands() -> Vec<Spec> {
                 "Tap an element, by its id in the last look or the text it shows, or a point; then look. Stops changed when another app comes in front.",
             )
             .field(Field::line("element", "An element id from the last look, such as e12.", 2, 8))
-            .field(Field::line("text", "Instead of an id: the element on the screen that shows this text (case ignored), whole, else within it; of several, the one that can be tapped. None, or several still, is refused.", 1, FIND_MAX))
+            .field(Field::line("text", "Instead of an id: the element that shows this text (case ignored), whole, else within it; of several, the one that can be tapped. None, or several still, is refused, and one that is not as the last look listed it is not tapped.", 1, FIND_MAX))
             .field(unit("x", "Across, in screen units."))
             .field(unit("y", "Down, in screen units."))
             .operand("element"),
@@ -2211,7 +2261,7 @@ fn screen_commands() -> Vec<Spec> {
         .field(Field::int("timeout_ms", "Longest to wait (default 5000).", 1, WAIT_MAX_MS)),
         Spec::new(
             "net",
-            "Chrome's network traffic, raw: every request and response of the tab in front, recorded while Chrome is in front, with their headers, cookies, post data and bodies. Without id: the latest requests, oldest first, one a line, as `n17 GET 200 fetch 42 B 3 s ago <address>`. With id: that request and its response in full. A tab is recorded from when it comes in front. Frames of other sites, and workers, are not.",
+            "Chrome's network traffic, raw: every request and response of the tab in front, recorded while Chrome is in front, with their headers, cookies, post data and bodies. Without id: the latest requests, oldest first, one a line, as `n17 GET 200 fetch 42 B 3 s ago <address>`. With id: that request and its response in full. A tab is recorded from when it comes in front. Frames of other sites and workers are not, and a tab opened by launch may lack its page's own request.",
         )
         .field(Field::int("id", "A request to show in full: 17 for n17.", 1, 1 << 53))
         .field(Field::line("url_has", "List only requests whose address contains this (case ignored).", 1, FIND_MAX))
@@ -2278,7 +2328,7 @@ impl Harness for Phone {
         let mut commands = screen_commands();
         let steps = Spec::new(
             "steps",
-            "Run up to 12 of the other commands in turn, each as its own request would run (the policy, the guard, the wait for the screen), and stop at the first that does not end done: an app that left, a text that did not show, a refusal. Answers with a trace line per step run, the last step's view, and any screenshot taken. For a sequence you can foresee: tap by text, since ids come only from a look.",
+            "Run up to 12 of the other commands in turn, each as its own request would run (the policy, the guard, the wait for the screen), and stop at the first that does not end done: an app that left, a text that did not show, a refusal. Answers with a trace line per step run, what each look and net showed, the last step's view, and any screenshot taken. For a sequence you can foresee: tap by text, since an element id works only in the first step.",
         )
         .field(
             Field::objects(
