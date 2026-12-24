@@ -150,13 +150,16 @@ allow only what can do no more than you mean. `sh *` allows everything.
 
 ## Sessions
 
-`schema` reports `"sessions": "independent"`: each daemon runs commands of its own. A session serves one call at a time,
-so a `wait` holds it until it ends, even when its caller has given up on it. What that wait passed is then in no reply,
-though `read` still shows it, and a later wait says where the last match was. To look at the logs during a long wait, use a
-second session.
+`schema` reports `"sessions": "independent"`: each daemon runs commands of its own. A session serves one call at a time:
+to look at the logs during a long wait, use a second session.
 
-`stop` cannot interrupt a wait either: it kills the daemon after its timeout. The sources end with their daemon however
-it ends, but when it is killed, what they started in turn may be left.
+Three limits are harness-kit's:
+
+- A `wait` holds its session until it ends, even when its caller has given up on it. What it passed is then in no reply,
+  though `read` still shows it, and a later wait that finds nothing says where the last match was.
+- `stop` cannot interrupt a `wait`: it kills the daemon after its timeout. The sources end with their daemon however it
+  ends, but when it is killed, what they started in turn may be left running.
+- An argument of `add` holds no newline or tab. Put a script of several lines in a file.
 
 ## Build and verify
 
