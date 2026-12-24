@@ -82,6 +82,8 @@ struct Look {
     reported: u64,
     /// Its turn on the last message sent is over.
     settled: bool,
+    /// A follow-up was still missing when this turn settled.
+    lost: bool,
     /// The turn stopped for something other than a completed answer.
     changed: bool,
     /// A newer user message came from outside the session.
@@ -673,7 +675,8 @@ impl Amp {
             } else if expired || !tail.missing.is_empty() || state == "awaiting_approval" {
                 look.settled = state != "awaiting_approval"
                     && (expired || time::now() >= reported.max(entry.sent).saturating_add(LOST_MS));
-                if state == "idle" || look.settled {
+                look.lost = look.settled;
+                if state == "idle" {
                     "undelivered".clone_into(&mut state);
                 }
                 if look.settled {
@@ -879,13 +882,14 @@ impl Amp {
         }
         let (reason, detail) = if stops.is_empty() {
             (Reason::Bound, "no thread settled in time")
-        } else if let Some((at, _)) = stops.iter().find(|(_, look)| look.changed) {
+        } else if let Some((at, look)) = stops.iter().find(|(_, look)| look.changed) {
             let detail = match self.ledger.threads[*at].state.as_str() {
                 "undelivered" => undelivered(&self.ledger.threads[*at]),
                 "interrupted" => "the turn was interrupted",
                 "incomplete" => "the turn ended with a partial answer",
                 "awaiting_approval" => "a thread waits for approval",
                 GONE => "a thread is gone",
+                _ if look.lost => "a thread failed, and a follow-up never arrived",
                 _ => "a thread failed",
             };
             (Reason::Changed, detail)

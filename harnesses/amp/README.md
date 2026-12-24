@@ -71,7 +71,8 @@ it comes after that turn. Either starts a turn when the thread is idle. A steer 
 The harness shows the last visible turn. If a follow-up is still missing, `thread_wait` returns `changed` once per
 fresh state report and keeps the thread unsettled. `thread_read` can still show later answers. Amp does not say what
 is queued, so a follow-up still missing after the thread has been idle or failed for a minute is taken to have been
-removed. The thread settles as `undelivered` with reason `changed` and gives up its `max_concurrent` slot.
+removed. The thread settles and gives up its `max_concurrent` slot. An idle thread settles as `undelivered`.
+A failed thread stays in `error`. In both cases `thread_wait` returns `changed` and reports the missing follow-up.
 Reading the same report again preserves that outcome, even after a restart. A message that arrives after expiry
 counts as a prompt from outside this session.
 

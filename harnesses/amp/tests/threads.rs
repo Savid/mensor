@@ -1560,17 +1560,13 @@ fn a_follow_up_expires_after_failure_but_never_during_approval() {
     fake.report(&root, "error", "2026-01-01T00:00:02Z");
     let reply = wait(&mut amp);
     assert_eq!(reason(&reply), "changed", "{reply}");
-    assert_eq!(
-        reply["facts"]["threads"][0]["state"]["value"],
-        "undelivered"
-    );
+    assert_eq!(reply["facts"]["threads"][0]["state"]["value"], "error");
     assert_eq!(reply["facts"]["threads"][0]["settled"], true);
-    assert!(
-        reply["stopped"]["detail"]
-            .as_str()
-            .unwrap()
-            .contains("never arrived")
+    assert_eq!(
+        reply["stopped"]["detail"],
+        "a thread failed, and a follow-up never arrived"
     );
     let read = run(&mut amp, "thread_read", json!({"thread":root}));
-    assert_eq!(read["stopped"], reply["stopped"]);
+    assert_eq!(read["facts"]["state"]["value"], "error");
+    assert_eq!(read["facts"]["settled"], true);
 }
