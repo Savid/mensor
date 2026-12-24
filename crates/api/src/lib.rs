@@ -30,7 +30,7 @@ pub struct Problem {
 
 impl Problem {
     /// The content type a problem is sent as.
-    pub const CONTENT_TYPE: &'static str = "application/problem+json";
+    pub const CONTENT_TYPE: &'static str = "application/json";
 
     /// A refusal with this status.
     pub fn new(status: u16, detail: impl Into<String>) -> Self {
