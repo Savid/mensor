@@ -47,6 +47,7 @@ frame = None
 frame_ids = itertools.count(1)
 seen = set()
 windows = {}
+lapsed = False
 browser_view = False
 auto = policy.get("auto_observe", False)
 RAW_ACTIONS = {"move", "click", "drag", "scroll", "page", "key", "insert"}
@@ -320,14 +321,28 @@ def snapshot(args):
                            data=base64.b64encode(output.getvalue()).decode("ascii")))
 
 
+MODIFIERS = {"ctrl": "Control_L", "control": "Control_L", "primary": "Control_L", "shift": "Shift_L",
+             "alt": "Alt_L", "super": "Super_L", "cmd": "Super_L", "meta": "Super_L"}
+# What browsers and other tools call these keys. The rest go by their XKB names.
+KEYS = {"enter": "Return", "return": "Return", "esc": "Escape", "escape": "Escape", "tab": "Tab",
+        "backspace": "BackSpace", "delete": "Delete", "del": "Delete", "insert": "Insert",
+        "home": "Home", "end": "End", "pageup": "Page_Up", "page_up": "Page_Up",
+        "pagedown": "Page_Down", "page_down": "Page_Down", "up": "Up", "down": "Down",
+        "left": "Left", "right": "Right", "arrowup": "Up", "arrowdown": "Down",
+        "arrowleft": "Left", "arrowright": "Right", "space": "space",
+        "-": "minus", "=": "equal", "/": "slash", ".": "period", ",": "comma"}
+
+
 def chord(name):
-    modifiers = {"ctrl": "Control_L", "primary": "Control_L", "shift": "Shift_L",
-                 "super": "Super_L", "alt": "Alt_L"}
     *prefix, key = name.split("+")
-    mods = [modifiers.get(s.lower()) for s in prefix]
-    if (None in mods or len(set(mods)) != len(mods)
-            or not re.fullmatch("[A-Za-z0-9_]+", key)):
-        raise ValueError("invalid key chord")
+    mods = [MODIFIERS.get(s.lower()) for s in prefix]
+    key = KEYS.get(key.lower(), key)
+    if None in mods or len(set(mods)) != len(mods) or not re.fullmatch("[A-Za-z0-9_]+", key):
+        raise ValueError(f"unknown key {name!r}, use names such as Return, Page_Down, F5, minus or ctrl+shift+s")
+    if len(key) == 1 and key.isupper():
+        # Ctrl+A means the A key. A letter alone means the capital.
+        key = key.lower()
+        mods = mods or ["Shift_L"]
     return mods + [key]
 
 
@@ -367,7 +382,8 @@ def send_chord(keys, foreground):
 def raw(cmd, args, insert_deadline):
     global frame
     if frame is None or args.get("frame") != frame.token:
-        raise TargetChanged("missing or stale frame, take a screenshot")
+        raise TargetChanged(("frame expired while the screen was idle" if lapsed else
+                             "frame already used or replaced") + ", take a screenshot")
     _, (w, h), (nw, nh), foreground, digest, field = frame
 
     def point(prefix=""):
@@ -569,7 +585,13 @@ def action_result(facts, capture):
     response = done(facts)
     if images and capture:
         try:
-            shot = snapshot({})
+            try:
+                shot = snapshot({})
+            except ValueError:
+                # A window opened or took focus during the capture.
+                time.sleep(.15)
+                current = state()
+                shot = snapshot({})
             # Focus can move between listing windows and capturing the screen.
             # Keep the new frame but discard IDs belonging to the old view.
             if target_checks and "focused" in current and observed_focus != (
@@ -695,7 +717,8 @@ def after_action(cmd, point=None, before=None):
         except Exception:
             report["settling"] = True
     else:
-        time.sleep(.085)
+        # A dialog can stay on screen for a moment after its button is pressed.
+        time.sleep(.3 if cmd == "activate" else .085)
     if cmd in ("activate", "type"):
         try:
             return done(dict(observe(browser_view, automatic=True), **report))
@@ -713,6 +736,7 @@ def after_action(cmd, point=None, before=None):
 
 
 def handle(cmd, args):
+    global frame
     if cmd == "status":
         info = dict(backend=backend, read_only=readonly, restricted=bool(allowed),
                     terminal_text=terminal_text)
@@ -781,12 +805,14 @@ def handle(cmd, args):
         rows = listed(manager)
         ident = args["window"]
         if ident not in rows or windows.get(ident) != rows[ident]:
-            raise ValueError("stale window, list windows again")
+            raise ValueError(("window IDs expired while the screen was idle" if lapsed else "stale window")
+                             + ", check state")
         manager.focus(ident)
     elif cmd in ("activate", "type"):
         ident = args["element"]
         if ident not in seen:
-            raise ValueError("stale element, look again")
+            raise ValueError(("element IDs expired while the screen was idle" if lapsed else "stale element")
+                             + ", look again")
         reader = accessibility()
         check_app(reader.active())
         if cmd == "activate":
@@ -799,6 +825,7 @@ def handle(cmd, args):
         # Include preflight and its nested compositor queries in the insert
         # budget. Leave room for a final observation before the 25 s bridge.
         deadline = time.monotonic() + 15
+        observed_frame = frame
         budget = display().budget if direct and cmd == "insert" else contextlib.nullcontext
         with budget(deadline + 5):
             try:
@@ -809,6 +836,10 @@ def handle(cmd, args):
                     raise
                 return screen_result("changed", "No input sent. " + str(change).split(",")[0]
                                      + ". Check the latest frame.", input_sent=False)
+            except ValueError:
+                # Refused before anything was sent, so the same frame serves a corrected request.
+                frame = observed_frame
+                raise
             return after_action(cmd, point=point)
     else:
         raise ValueError("action outside startup policy")
@@ -819,6 +850,7 @@ try:
     for line in source:
         try:
             message = json.loads(line)
+            lapsed = message["fresh"] and bool(frame or seen or windows)
             if message["fresh"]:
                 reset()
             response = handle(message["cmd"], message["args"])

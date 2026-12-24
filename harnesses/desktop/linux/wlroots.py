@@ -67,7 +67,7 @@ class _Direct:
 
     def windows(self):
         self.seen.clear()
-        rows = list(islice(self._clients(), 128))
+        rows = list(islice(self._clients(), 512))
         self.seen = {r["id"]: r.copy() for r in rows if r["closeable"]}
         return rows
 

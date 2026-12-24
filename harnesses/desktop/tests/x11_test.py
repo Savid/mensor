@@ -179,16 +179,18 @@ class X11Test(unittest.TestCase):
 
     def test_unavailable_chord_key_sends_no_modifier(self):
         target = self.backend.active()["id"]
-        with self.assertRaisesRegex(ValueError, "keysym unavailable"):
+        with self.assertRaisesRegex(ValueError, "not on this keyboard"):
             self.backend.chord(["Super_L", "UnknownKey"], target=target)
         self.assertFalse(self.events())
 
-    def test_shifted_symbol_uses_the_planned_modifier(self):
+    def test_a_shifted_symbol_is_sent_with_shift_named_or_not(self):
         target = self.backend.active()["id"]
-        self.backend.chord(["Shift_L", "exclam"], target=target)
-        keys = [event for event in self.events() if event.type == X.KeyPress]
-        self.assertTrue(keys[1].state & X.ShiftMask)
-        self.assertEqual(self.d.keycode_to_keysym(keys[1].detail, 1), XK.XK_exclam)
+        for keys in (["Shift_L", "exclam"], ["exclam"]):
+            self.backend.chord(keys, target=target)
+            pressed = [event for event in self.events() if event.type == X.KeyPress]
+            self.assertEqual(len(pressed), 2)
+            self.assertTrue(pressed[1].state & X.ShiftMask)
+            self.assertEqual(self.d.keycode_to_keysym(pressed[1].detail, 1), XK.XK_exclam)
 
     def test_focus_change_during_chord_releases_the_modifier_and_reports_partial_delivery(self):
         target = self.backend.active()["id"]

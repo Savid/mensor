@@ -359,7 +359,7 @@ class Wayland:
         symbol = (Gdk.unicode_to_keyval(ord(name)) if len(name) == 1
                   else Gdk.keyval_from_name(name))
         if not symbol or symbol == 0xffffff:
-            raise ValueError("unknown key")
+            raise ValueError(f"unknown key {name!r}, use an XKB name such as Return, Page_Down or F5")
         return symbol
 
     def key(self, name, pressed):

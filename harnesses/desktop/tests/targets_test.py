@@ -317,6 +317,30 @@ Atspi.init()
         self.assertNotEqual(result["frame"], frame)
         self.call("key", key="Return", frame=result["frame"])
 
+    def test_common_key_names_reach_every_backend_as_xkb_names(self):
+        chords = {"Enter": ["Return"], "ArrowDown": ["Down"], "PageDown": ["Page_Down"], "F5": ["F5"],
+                  "Control+A": ["Control_L", "a"], "A": ["Shift_L", "a"], "cmd+-": ["Super_L", "minus"]}
+        for name, keys in chords.items():
+            self.begin(display=DISPLAY.replace("if self.calls % 2:", "if False:").replace(
+                "def chord(self, keys): pass", f"def chord(self, keys): assert keys == {keys}"))
+            self.call("key", key=name, frame=self.shot())
+
+    def test_a_request_refused_before_input_keeps_its_frame(self):
+        self.begin(auto=True, display=DISPLAY.replace("if self.calls % 2:", "if False:"))
+        token = self.shot()
+        self.call("key", "refused", key="ctrl+?", frame=token)
+        self.call("click", "refused", x=9999, y=1, frame=token)
+        self.call("key", key="ctrl+s", frame=token)
+
+    def test_a_refusal_after_the_press_is_an_error_that_says_so(self):
+        # As when the screen shrinks under a drag.
+        self.begin(display=DISPLAY.replace("def move(self, x, y): pass", """def move(self, x, y):
+        if self.down: raise ValueError("pointer outside screen")""").replace(
+            "def button(self, name, down): pass", "def button(self, name, down): self.down = down").replace(
+            "    calls = 0", "    calls = 0\n    down = False"))
+        self.call("drag", "error", x=5, y=5, to_x=9, to_y=9, frame=self.shot())
+        self.call("click", x=5, y=5, frame=self.shot())
+
     def test_chord_consumes_the_frame(self):
         self.begin(display=DISPLAY.replace("if self.calls % 2:", "if False:"))
         token = self.shot()

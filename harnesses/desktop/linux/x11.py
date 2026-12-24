@@ -152,14 +152,18 @@ class X11:
             symbol = ord(name) if len(name) == 1 and ord(name) <= 255 else XK.string_to_keysym(name)
             mapping = self.d.keysym_to_keycodes(symbol) if symbol else ()
             for code, level in mapping:
-                if level == 0 or (level == 1 and shifted):
+                if level < 2:
+                    if level and not shifted:
+                        # The key alone would send another symbol, as "equal" for "plus".
+                        planned.update(self._resolve_keys(["Shift_L"]))
+                        shifted = True
                     if code in self.held.values() or code in planned.values():
                         raise ValueError("duplicate key in chord")
                     planned[name] = code
                     shifted |= name in ("Shift_L", "Shift_R")
                     break
             else:
-                raise ValueError("keysym unavailable in X11 layout or missing explicit Shift")
+                raise ValueError(f"key {name!r} is not on this keyboard, use an XKB name such as Return, Page_Down or F5")
         return planned
 
     def _press(self, name, code):
