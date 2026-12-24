@@ -26,6 +26,8 @@ def fixture():
     button = Gtk.Button(label="First")
     button.connect("clicked", lambda b: b.set_label("Second"))
     disabled = Gtk.Button(label="Disabled", sensitive=False)
+    slow = Gtk.Expander(label="Slow")
+    slow.connect("notify::expanded", lambda e, _: (time.sleep(1), e.set_label("Pressed")))
     expand = Gtk.Button(label="Expand")
 
     def add_rows(_):
@@ -33,7 +35,7 @@ def fixture():
             box.append(Gtk.Label(label=str(index)))
 
     expand.connect("clicked", add_rows)
-    for widget in (entry, button, state, disabled, expand, Gtk.PasswordEntry(text="secret-one"),
+    for widget in (entry, button, state, disabled, expand, slow, Gtk.PasswordEntry(text="secret-one"),
                    Gtk.Entry(text="secret-two", visibility=False)):
         box.append(widget)
     window.set_child(box)
@@ -96,6 +98,12 @@ class AccessibilityTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.backend.set_text(password["id"], "no")
 
+    def test_a_late_answer_says_the_action_may_have_run(self):
+        button = self.wait_for("button", "Slow")
+        with self.assertRaisesRegex(RuntimeError, "may have been activated"):
+            self.backend.activate(button)
+        self.wait_for("button", "Pressed")
+
     def test_label_actions_are_not_implicit_clicks(self):
         label = next(e for e in self.backend.look()["elements"] if e["role"] == "label")
         with self.assertRaises(ValueError):
@@ -122,6 +130,7 @@ class BrowserTest(unittest.TestCase):
         self.state = module["_STATE"]
         self.atspi = module["Atspi"]
         self.reader = module["Accessibility"]()
+        self.reader._do_action = lambda node, index: node.do_action(index)
         self.window = dict(app="Google Chrome", window="win", title="Documentation", _identity="stable")
         self.reader._current = lambda: (self.window.copy(), self.tree)
 

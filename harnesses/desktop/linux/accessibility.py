@@ -1,5 +1,6 @@
 """Bounded AT-SPI observations. IDs only resolve in the current visible tree."""
 
+from collections import deque
 from functools import wraps
 from hashlib import blake2s
 from itertools import islice
@@ -10,7 +11,7 @@ from urllib.parse import urlsplit
 import gi
 
 gi.require_version("Atspi", "2.0")
-from gi.repository import Atspi, GLib
+from gi.repository import Atspi, Gio, GLib
 
 _STATE = Atspi.StateType
 _DEAD = {_STATE.DEFUNCT, _STATE.STALE, _STATE.ICONIFIED}
@@ -177,6 +178,37 @@ class Accessibility:
         self._key = os.urandom(16)
         self._seen = set()
         self._browser = False
+        self._bus = None
+        self._acted = deque(maxlen=32)
+
+    def _do_action(self, node, index):
+        # at-spi2-core before 1049c27b (December 2026) runs the action inside the
+        # handler of the connection that asked. A GTK 3 dialog opened there keeps
+        # that connection from answering until it closes, and any further message
+        # on it, even a disconnect, can deadlock the application. So each action
+        # gets a connection to the application of its own, left open and unused.
+        flags = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+
+        def call(connection, name, path, interface, method, args=None):
+            return connection.call_sync(name, path, interface, method, args, None,
+                                        Gio.DBusCallFlags.NONE, 500, None).unpack()[0]
+
+        try:
+            if self._bus is None or self._bus.is_closed():
+                session = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+                address = os.environ.get("AT_SPI_BUS_ADDRESS") or call(
+                    session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress")
+                self._bus = Gio.DBusConnection.new_for_address_sync(
+                    address, flags | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+            address = call(self._bus, node.app.bus_name, "/org/a11y/atspi/accessible/root",
+                           "org.a11y.atspi.Application", "GetApplicationBusAddress")
+            peer = Gio.DBusConnection.new_for_address_sync(address, flags, None, None) if address else None
+        except GLib.Error:
+            peer = None
+        if peer is None:
+            return node.do_action(index)
+        self._acted.append(peer)
+        return call(peer, None, node.path, "org.a11y.atspi.Action", "DoAction", GLib.Variant("(i)", (index,)))
 
     def _ref(self, prefix, node, *parts):
         # The bus name distinguishes applications with identical object paths.
@@ -538,7 +570,12 @@ class Accessibility:
         _, node, action = self._target(ident, playback)
         if action is None:
             raise ValueError("element has no activation action")
-        if not node.do_action(action[0]):
+        try:
+            accepted = self._do_action(node, action[0])
+        except GLib.Error:
+            raise RuntimeError("no answer from the application, which may have been activated. "
+                               "Look before trying again") from None
+        if not accepted:
             raise RuntimeError("AT-SPI activation failed")
 
     @_safe

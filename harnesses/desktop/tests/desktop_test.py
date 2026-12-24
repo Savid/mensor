@@ -71,6 +71,48 @@ def check_frame_lifetime_and_handoff():
     run("release")
 
 
+def find(name):
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            return next(e for e in run("look")["facts"]["elements"] if e["name"] == name)
+        except (AssertionError, StopIteration):
+            assert time.monotonic() < deadline, name
+            time.sleep(.05)
+
+
+def check_blocking_dialog():
+    # gtk_dialog_run holds up the connection that asked for the action. Opened
+    # through that connection, the dialog would freeze at its first key.
+    fixture = """
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+window = Gtk.Window(title="Three")
+def ask(button):
+    dialog = Gtk.MessageDialog(transient_for=window, modal=True, buttons=Gtk.ButtonsType.OK, text="Sure?")
+    dialog.run()
+    dialog.destroy()
+    button.set_label("Answered")
+button = Gtk.Button(label="Ask")
+button.connect("clicked", ask)
+window.add(button)
+window.show_all()
+window.present()
+Gtk.main()
+"""
+    app = subprocess.Popen([sys.executable, "-I", "-c", fixture])
+    try:
+        run("activate", element=find("Ask")["id"])
+        find("Sure?")
+        run("key", key="Return", frame=frame())
+        find("Answered")
+    finally:
+        app.kill()
+        app.wait()
+        run("release")
+
+
 def check_restrictions():
     restricted = {"allow": ["unrelated"]}
     run("look", 64, session="restricted", policy=restricted)
@@ -145,6 +187,8 @@ def check_automatic_observations():
 try:
     check_accessible_actions()
     check_frame_lifetime_and_handoff()
+    if backend == "x11":
+        check_blocking_dialog()
     check_restrictions()
     check_idle_expiry()
     check_launch_policy()
