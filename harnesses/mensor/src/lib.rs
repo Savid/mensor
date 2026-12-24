@@ -147,18 +147,6 @@ templates and models `mind_make` may use, and this session's watch socket if the
         let cwd =
             std::env::current_dir().map_err(|e| format!("cannot tell where this runs: {e}"))?;
         let policy = Policy::read(policy, &cwd)?;
-        // The facts name these paths, and a path that is not UTF-8 cannot be said in JSON.
-        for path in [Some(&cwd), policy.dir.as_ref(), policy.watch.as_ref()]
-            .into_iter()
-            .flatten()
-        {
-            if path.to_str().is_none() {
-                return Err(format!(
-                    "{} is not a UTF-8 path, so no reply could name it",
-                    path.display()
-                ));
-            }
-        }
         let id = random(8)?;
         let hands_base = policy.dir.clone().unwrap_or(cwd);
         let watch = (policy.watch.as_deref())
@@ -485,14 +473,11 @@ fn fits(template: &Template, hands_dir: &Path, name: &str) -> Result<(), Problem
     }
 }
 
-/// The name, template and model `mind_make` asks for, if the policy can run and allows them.
+/// The name, template and model `mind_make` asks for, if the policy allows them.
 fn allowed<'a>(
     policy: &'a Policy,
     args: &Args,
 ) -> Result<(String, &'a Template, &'a Model), Problem> {
-    policy
-        .check()
-        .map_err(|why| Problem::refused(format!("the policy cannot run: {why}")))?;
     let name = root(args.text("name").unwrap_or_default()).map_err(Problem::refused)?;
     let asked = args.text("template").unwrap_or_default();
     let Some(template) = policy.hand(asked) else {

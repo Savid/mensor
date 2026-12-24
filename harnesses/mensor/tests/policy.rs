@@ -118,33 +118,31 @@ fn a_request_outside_the_policy_is_refused_with_nothing_started() {
 }
 
 #[test]
-fn a_policy_that_puts_one_api_at_two_places_makes_no_mind() {
+fn a_policy_that_cannot_run_stops_the_daemon_and_says_why() {
     let dir = tempfile::tempdir().unwrap();
-    let policy = json!({
-        "models": [
-            {"name": "a", "api": "chat", "url": "http://127.0.0.1:9/v1"},
-            {"name": "b", "api": "responses", "url": "http://127.0.0.1:10/v1"},
-        ],
-        "hands": [{"name": "plain"}],
-    });
-    let (code, reply, _) = harness(
-        dir.path(),
-        &policy,
-        &[
-            "mind_make",
-            "--name",
-            "m",
-            "--prompt",
-            "Hi.",
-            "--template",
-            "plain",
-            "--model",
-            "a",
-        ],
-    );
-    assert_eq!(code, 64, "{reply}");
-    assert!(detail(&reply).contains("two urls"), "{reply}");
-    harness(dir.path(), &policy, &["stop"]);
+    let model = |name: &str, api: &str, url: &str| json!({"name": name, "api": api, "url": url});
+    let tty = json!({"name": "tty", "path": "tty-harness", "env": ["COURT_CASE_UNSET"]});
+    for (policy, why) in [
+        (
+            json!({"models": [
+                model("a", "chat", "http://127.0.0.1:9/v1"),
+                model("b", "responses", "http://127.0.0.1:10/v1"),
+            ]}),
+            "two urls",
+        ),
+        (
+            json!({"models": [model("a", "chat", "localhost:9/v1")]}),
+            "http://",
+        ),
+        (
+            json!({"hands": [{"name": "plain", "harnesses": [tty]}]}),
+            "COURT_CASE_UNSET",
+        ),
+    ] {
+        let (code, _, stderr) = harness(dir.path(), &policy, &["minds"]);
+        assert_eq!(code, 1, "{stderr}");
+        assert!(stderr.contains(why), "{stderr}");
+    }
 }
 
 #[test]

@@ -196,7 +196,7 @@ impl Policy {
                 url: text(m, "url"),
             })
             .collect();
-        Ok(Policy {
+        let policy = Policy {
             mensor: policy.text("mensor").unwrap_or("mensor").to_owned(),
             models,
             hands: policy.objects("hands").iter().map(template).collect(),
@@ -205,18 +205,29 @@ impl Policy {
             mind_tools: policy.text("mind_tools").map(str::to_owned),
             dir: policy.text("dir").map(|d| cwd.join(d)),
             watch,
-        })
+        };
+        policy.check()?;
+        Ok(policy)
     }
 
     /// Why `mensor serve` and `mensor hand` could not run as the policy says, if they could not: a model or hand named
-    /// twice, or an API at two places.
-    pub(crate) fn check(&self) -> Result<(), String> {
+    /// twice, a url that is none, an API at two places, or a harness's variable that is not set here.
+    fn check(&self) -> Result<(), String> {
         let models = &self.models;
         for (i, model) in models.iter().enumerate() {
             if model.name.contains(',') || model.name.trim() != model.name {
                 return Err(format!(
                     "the model {:?} has a comma or spaces around it",
                     model.name
+                ));
+            }
+            if !["http://", "https://"]
+                .iter()
+                .any(|scheme| model.url.starts_with(scheme))
+            {
+                return Err(format!(
+                    "the model {}'s url {} starts with neither http:// nor https://",
+                    model.name, model.url
                 ));
             }
             if models[..i].iter().any(|m| m.name == model.name) {
@@ -243,6 +254,16 @@ impl Policy {
                 if h.harnesses[..j].iter().any(|o| o.name == harness.name) {
                     return Err(format!(
                         "the hand {} names the harness {} twice",
+                        h.name, harness.name
+                    ));
+                }
+                // `mensor hand` passes on what is set and says nothing of the rest.
+                if let Some(unset) =
+                    (harness.env.iter()).find(|name| std::env::var_os(name).is_none())
+                {
+                    return Err(format!(
+                        "the hand {} gives the harness {} the variable {unset}, which is not set here: a hand that \
+runs mensor-harness passes it on with --harness-env",
                         h.name, harness.name
                     ));
                 }
