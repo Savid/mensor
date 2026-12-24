@@ -725,6 +725,11 @@ fn a_history_the_host_lost_some_of_does_not_leave_the_wait_to_run_out() {
         detail(&gone),
         "main's host lost some of its history: `mind_read` tells whether it still has your prompt"
     );
+    // Another caller's turn is not given in its place.
+    fake.push("main", json!({"type": "prompt", "text": "theirs"}), "idle");
+    fake.say("main", "for them");
+    let still = run(&mut minds, "mind_wait", json!({"timeout_ms": 10_000}));
+    assert_eq!(detail(&still), detail(&gone));
 }
 
 #[test]
@@ -768,28 +773,36 @@ fn an_answer_that_was_read_is_given_though_the_host_says_no_more() {
 
 #[test]
 fn a_host_that_stops_answering_is_not_told_as_a_mind_at_work() {
-    let fake = Fake::start(&["main"]);
-    let mut minds = open(&fake, Some("main"));
-    ask(&mut minds, "go");
-    fake.use_tool("main");
-    let gone = meanwhile(
-        &fake,
-        || {
-            for _ in 0..12 {
-                fake.fail("GET /main", Trouble::Status(503, "gone".into()));
-            }
-        },
-        || run(&mut minds, "mind_wait", json!({"timeout_ms": 4000})),
-    );
-    assert_eq!(reason(&gone), "bound", "{gone}");
-    assert_eq!(
-        detail(&gone),
-        "the host stopped answering before main's turn was over"
-    );
-    assert!(
-        view(&gone).starts_with("main was working when its host was last heard, "),
-        "{gone}"
-    );
+    for hangs in [true, false] {
+        let fake = Fake::start(&["main"]);
+        let mut minds = open(&fake, Some("main"));
+        ask(&mut minds, "go");
+        fake.use_tool("main");
+        let gone = meanwhile(
+            &fake,
+            || {
+                if hangs {
+                    fake.fail("GET /main", Trouble::Silent);
+                }
+                for _ in 0..12 {
+                    fake.fail("GET /main", Trouble::Status(503, "gone".into()));
+                }
+            },
+            || run(&mut minds, "mind_wait", json!({"timeout_ms": 4000})),
+        );
+        assert_eq!(reason(&gone), "bound", "{gone}");
+        assert_eq!(
+            detail(&gone),
+            "the host stopped answering before main's turn was over"
+        );
+        // Heard as the wait began, and not since.
+        assert!(
+            view(&gone).starts_with("main was working when its host was last heard, 3 s ago")
+                || view(&gone)
+                    .starts_with("main was working when its host was last heard, 4 s ago"),
+            "{gone}"
+        );
+    }
 }
 
 #[test]
@@ -939,26 +952,28 @@ fn a_history_that_is_cut_inside_an_item_is_followed_again() {
 
 #[test]
 fn a_mind_that_has_no_hand_since_its_host_started_again_is_waited_on() {
-    let fake = Fake::start(&["main"]);
-    let mut minds = open(&fake, Some("main"));
-    ask(&mut minds, "go");
-    fake.use_tool("main");
-    fake.fail("GET /events", Trouble::Cut);
-    let done = meanwhile(
-        &fake,
-        || {
-            // The look that follows fails too, each time it is tried.
-            for _ in 0..3 {
-                fake.fail("GET /main", Trouble::Status(503, "starting".into()));
-            }
-            fake.waits("main", "h");
-            std::thread::sleep(Duration::from_secs(5));
-            fake.with("main", |m| m.waiting.clear());
-            fake.say("main", "went");
-        },
-        || run(&mut minds, "mind_wait", json!({"timeout_ms": 10_000})),
-    );
-    assert_eq!(reason(&done), "done", "{done}");
+    // The host is back before the look that follows the break, or after it has failed.
+    for (failed, back) in [(0, 1500), (3, 5000)] {
+        let fake = Fake::start(&["main"]);
+        let mut minds = open(&fake, Some("main"));
+        ask(&mut minds, "go");
+        fake.use_tool("main");
+        fake.fail("GET /events", Trouble::Cut);
+        let done = meanwhile(
+            &fake,
+            || {
+                for _ in 0..failed {
+                    fake.fail("GET /main", Trouble::Status(503, "starting".into()));
+                }
+                fake.waits("main", "h");
+                std::thread::sleep(Duration::from_millis(back));
+                fake.with("main", |m| m.waiting.clear());
+                fake.say("main", "went");
+            },
+            || run(&mut minds, "mind_wait", json!({"timeout_ms": 10_000})),
+        );
+        assert_eq!(reason(&done), "done", "{done}");
+    }
 }
 
 #[test]
@@ -1096,18 +1111,25 @@ A child has it."
     );
     assert!(view(&wait(&mut minds)).ends_with("\n\nmain:\nIt found 3 bugs."));
 
-    // One given a new prompt instead is pointed at it too.
+    // One given a new prompt instead is pointed at it, once, though nobody could say at first whether it was given.
     fake.push(
         "main",
         json!({"type": "prompt", "text": "1 more", "from": "main.kid", "key": "l"}),
         "thinking",
     );
     fake.say("main", "Make that 4.");
+    for _ in 0..3 {
+        fake.fail("POST /prompt", Trouble::Lost);
+    }
+    ask(&mut minds, "write it up");
+    fake.say("main", "Written.");
+    let written = wait(&mut minds);
     assert_eq!(
-        view(&ask(&mut minds, "write it up")),
-        "main has the prompt; its history holds more than you were given before: `mind_read` from #4; \
-`mind_wait` for its answer"
+        view(&written),
+        "main is idle\n\nmain:\nWritten.\n\nbefore that prompt, its history holds more than you were given: \
+`mind_read` from #4"
     );
+    assert!(view(&wait(&mut minds)).ends_with("\n\nmain:\nWritten."));
 }
 
 #[test]
@@ -1166,7 +1188,7 @@ fn a_prompt_no_try_could_send_is_told_as_not_given() {
 
 #[test]
 fn a_mind_that_ended_with_a_prompt_unsure_tells_by_its_history_whether_it_had_it() {
-    for stored in [true, false] {
+    for (stored, again) in [(true, false), (true, true), (false, false), (false, true)] {
         let fake = Fake::start(&["main"]);
         let mut minds = open(&fake, Some("main"));
         for _ in 0..3 {
@@ -1184,7 +1206,12 @@ fn a_mind_that_ended_with_a_prompt_unsure_tells_by_its_history_whether_it_had_it
             fake.say("main", "answered");
         }
         fake.push("main", json!({"type": "ended"}), "ended");
-        let told = wait(&mut minds);
+        // Waited for, or asked again without waiting.
+        let told = if again {
+            ask(&mut minds, "last one")
+        } else {
+            wait(&mut minds)
+        };
         if stored {
             assert_eq!(view(&told), "main is ended\n\nmain:\nanswered");
         } else {
@@ -1243,8 +1270,13 @@ fn a_prompt_the_mind_may_have_is_made_sure_of_before_another_is_given() {
         "{held}"
     );
     assert!(texts().is_empty());
-    ask(&mut minds, "two");
+    let given = ask(&mut minds, "two");
     assert_eq!(texts(), ["one", "two"]);
+    assert_eq!(
+        view(&given),
+        "your prompt before this one was given first, once: do not ask it again\n\
+main has the prompt; `mind_wait` for its answer"
+    );
 }
 
 #[test]

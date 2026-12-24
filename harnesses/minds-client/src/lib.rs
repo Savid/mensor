@@ -109,6 +109,8 @@ struct Asked {
     told: Option<u64>,
     /// The prompt itself, while the mind may have it or not.
     unsure: Option<String>,
+    /// Where what came of the prompts before it starts, as far as the caller was not told.
+    owed: Option<u64>,
 }
 
 impl Client {
@@ -140,7 +142,7 @@ impl Client {
             "mind_ask" => self.ask(mind, args),
             "mind_wait" => {
                 let until = Instant::now() + wait_of(args);
-                match self.settle(mind, until) {
+                match self.settle(mind, until, chars(args)) {
                     None => self.follow(mind, None, until, chars(args)),
                     Some(reply) => reply,
                 }
@@ -215,22 +217,42 @@ impl Client {
         let given_by = began + CALL;
         let text = args.text("text").unwrap_or_default();
         // One the mind may have or not is made sure of first: asked again, it is given once, and another goes after it.
+        let mut settled = false;
         if let Some(unsure) = self.asked.get(mind).and_then(|a| a.unsure.clone()) {
             let again = unsure == text;
-            if let Some(mut reply) = self.settle(mind, given_by) {
-                if self.asked.contains_key(mind) {
-                    if !again {
-                        reply.stopped.detail.push_str(
-                            "; that is your prompt before this one, and this one was not given",
-                        );
-                    }
+            if let Some(mut reply) = self.settle(mind, given_by, chars(args)) {
+                if again {
+                    return reply;
+                }
+                if reply.reason() == Reason::Error {
+                    reply.stopped.detail.push_str(
+                        "; that is your prompt before this one, and this one was not given",
+                    );
                     return reply;
                 }
             } else if again {
                 let note = "; it is the one you gave before, given once: ask again to give it anew";
                 return self.answered(mind, args, began, None, note);
+            } else {
+                settled = true;
             }
         }
+        let mut reply = self.give(mind, args, began);
+        // The caller was last told that the one before failed.
+        if settled {
+            let first = "your prompt before this one was given first, once: do not ask it again";
+            if matches!(reply.reason(), Reason::Error | Reason::Refused) {
+                return Reply::error(format!("{}; {first}", reply.stopped.detail));
+            }
+            reply.view = format!("{first}\n{}", reply.view);
+        }
+        reply
+    }
+
+    /// Gives a mind a prompt under a key of its own, in an ask that began at `began`, and waits for its answer.
+    fn give(&mut self, mind: &str, args: &Args, began: Instant) -> Reply {
+        let given_by = began + CALL;
+        let text = args.text("text").unwrap_or_default();
         // A host that makes a mind on its first prompt knows none before it: its history starts at 0.
         let before = match self.api.mind(mind, given_by) {
             Ok(status) => Some(status),
@@ -248,6 +270,8 @@ impl Client {
                 from: before.as_ref().map_or(0, |s| s.length),
                 told: None,
                 unsure: None,
+                owed: (self.asked.get(mind))
+                    .map(|e| e.owed.unwrap_or(e.told.map_or(e.from, |told| told + 1))),
             },
             Err(why) => return Reply::error(why),
         };
@@ -260,7 +284,7 @@ impl Client {
                 return Self::may_have(mind, &failure);
             }
         }
-        let earlier = self.asked.insert(mind.to_owned(), asked);
+        self.asked.insert(mind.to_owned(), asked);
         let mut note = String::new();
         if let Some(status) = &before {
             match status.state.as_str() {
@@ -270,16 +294,7 @@ impl Client {
                 "thinking" | "working" | "retrying" => {
                     note.push_str("; it joins the turn under way, whose answer may cover that turn's prompt too");
                 }
-                _ => {
-                    // What the caller was not given of what came of its prompt before.
-                    let more = earlier.map(|e| e.told.map_or(e.from, |told| told + 1));
-                    if let Some(more) = more.filter(|more| status.length > *more) {
-                        let _ = write!(
-                            note,
-                            "; its history holds more than you were given before: `mind_read` from #{more}"
-                        );
-                    }
-                }
+                _ => {}
             }
         }
         self.answered(mind, args, began, before.as_ref(), &note)
@@ -322,7 +337,7 @@ impl Client {
             Reason::Ended => reply,
             Reason::Done if note.is_empty() => reply,
             // Its history turned out not to hold it.
-            _ if !known => reply,
+            _ if !reply.facts.contains_key("prompt") => reply,
             _ => {
                 reply.view = format!("{mind} has the prompt{note}\n{}", reply.view);
                 reply
@@ -339,13 +354,17 @@ impl Client {
     }
 
     /// Gives the mind a prompt it may have once more, before a wait for its answer: under its key the host stores it
-    /// once, however late another try of it arrives. The reply, when that failed.
-    fn settle(&mut self, mind: &str, until: Instant) -> Option<Reply> {
+    /// once, however late another try of it arrives. The reply, when that failed or the mind has ended.
+    fn settle(&mut self, mind: &str, until: Instant, chars: usize) -> Option<Reply> {
         let asked = self.asked.get_mut(mind)?;
         while let Some(text) = &asked.unsure {
             match self.api.prompt(mind, text, &asked.key, until) {
+                Ok(()) => asked.unsure = None,
                 // One that ended takes none: its history tells whether it had this one.
-                Ok(()) | Err((Failure::Status(409, _), _)) => asked.unsure = None,
+                Err((Failure::Status(409, _), _)) => {
+                    asked.unsure = None;
+                    return Some(self.follow(mind, None, until, chars));
+                }
                 Err((failure, _)) if failure.retriable() && left(until) > RETRY_DELAY => {
                     std::thread::sleep(RETRY_DELAY);
                 }
@@ -393,9 +412,9 @@ impl Client {
                 break reason;
             }
             let cursor = turn.cursor;
-            let read = self.read_on(mind, &mut turn, &mut events, &status, until);
+            let read = self.read_on(mind, &mut turn, &mut events, &status, until, &mut heard);
             if turn.cursor > cursor {
-                (heard, lost) = (Instant::now(), false);
+                lost = false;
             }
             if std::mem::take(&mut turn.went_on) {
                 waiting = false;
@@ -447,7 +466,7 @@ impl Client {
                 && turn.prompt.is_none()
                 && status.length <= turn.cursor;
             if !lost && status.state != "ended" && (unfound || status.length < turn.cursor) {
-                self.asked.remove(mind);
+                // The prompt's key is kept: a later wait finds no other caller's turn in its place.
                 return Reply::new(
                     Reason::Changed,
                     format!("{mind}'s host lost some of its history: `mind_read` tells whether it still has your prompt"),
@@ -460,7 +479,16 @@ impl Client {
             asked.told = Some(*at);
         }
         let silent = lost.then(|| heard.elapsed());
-        self.answer(mind, &turn, &status, silent, reason, chars)
+        let mut reply = self.answer(mind, &turn, &status, silent, reason, chars);
+        if let (Some(asked), Some(prompt)) = (self.asked.get_mut(mind), turn.prompt)
+            && let Some(owed) = asked.owed.take().filter(|owed| *owed < prompt)
+        {
+            let _ = write!(
+                reply.view,
+                "\n\nbefore that prompt, its history holds more than you were given: `mind_read` from #{owed}"
+            );
+        }
+        reply
     }
 
     /// The reply to a wait that cannot go on. A mind that is not there took this session's prompt with it.
@@ -472,7 +500,8 @@ impl Client {
     }
 
     /// Reads `turn`'s history on, from where it stopped, until the turn ends, the history is quiet for `QUIET`, or
-    /// `until`: why the turn ends, if it did. A stream that fails is let go, to be opened again.
+    /// `until`: why the turn ends, if it did. A stream that fails is let go, to be opened again. `heard` is when the host
+    /// last sent an item.
     fn read_on(
         &self,
         mind: &str,
@@ -480,6 +509,7 @@ impl Client {
         events: &mut Option<Events>,
         status: &Status,
         until: Instant,
+        heard: &mut Instant,
     ) -> Result<Option<Reason>, Failure> {
         if events.is_none() {
             *events = Some(self.api.events(mind, turn.cursor, until)?);
@@ -492,6 +522,7 @@ impl Client {
                 None => return Ok(None),
                 Some(Ok(entry)) => {
                     turn.take(&entry);
+                    *heard = Instant::now();
                     if let Some(reason) = turn.stop(status, false) {
                         return Ok(Some(reason));
                     }
