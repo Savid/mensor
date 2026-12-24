@@ -165,6 +165,11 @@ impl Program {
         self.phase == Phase::Prompt && self.typed != Typed::Line
     }
 
+    /// Whether the line the cursor is on says something that no reply showed.
+    fn asks_unseen(&self) -> bool {
+        self.vt.lines().iter().any(|line| line.cursor && line.new)
+    }
+
     /// Whether a REPL, or any other program that is not an integrated shell, waits for a line, and not something in it
     /// that asks a question. One with a line editor asks for pastes to be marked while it takes a line. One that never did
     /// counts when it is the program that was started, and reads the line itself.
@@ -286,7 +291,6 @@ struct Obs {
     marks: Vec<Mark>,
     /// The line the cursor is on, when it holds a guard's text and output rests there.
     open: Option<String>,
-    screen: String,
     /// What the program was seen to wait for, when the action heeds that.
     waiting: Option<Input>,
     /// With a guard given, whether the program is seen to wait for the next line.
@@ -537,7 +541,6 @@ impl Env for Session<'_> {
             self.absorb(&mut obs, trace);
         }
         obs.open = guarded.then(|| self.p.prompt());
-        obs.screen = self.p.vt.grid().text();
         obs.asks = !self.guards.is_empty()
             && obs.quiet
             && (self.p.prompted() || self.p.pty.waiting().is_some());
@@ -549,7 +552,7 @@ impl Env for Session<'_> {
             self.looked = Instant::now();
             obs.waiting = self.p.pty.waiting().filter(|_| self.p.takes_lines());
         }
-        obs.resting = self.p.phase == Phase::Prompt && obs.screen == self.shown;
+        obs.resting = self.p.phase == Phase::Prompt && self.p.vt.grid().text() == self.shown;
         Ok(obs)
     }
 
@@ -1070,6 +1073,14 @@ impl Tty {
                 );
             }
             (true, _) => Mode::Command { started: false },
+            // Questions have line editors too.
+            (false, _) if p.asks_unseen() => {
+                let detail = format!(
+                    "the program waits at {:?}, which no reply showed; look, and answer it with send if it asks something",
+                    p.prompt()
+                );
+                return Reply::refused(detail);
+            }
             (false, _) if p.takes_lines() => Mode::Wait(Target {
                 ready: true,
                 repl: true,
@@ -1188,7 +1199,7 @@ included. The next command begins with no program.";
             .field(Field::flag("clean", "Start integrated non-login bash or zsh without the user's startup file or saved history. Accepts only -i and bash --noprofile. Incompatible with plain."))
             .field(timeout_field("Longest to wait for the program to be ready, in ms (default 10000)."))
             .operand("argv"),
-            Spec::new("look", "Show the whole screen and what is known of the program; waits for nothing. The other commands show only what the program wrote since the last reply, rows that scrolled off included, or all of a full-screen program's screen."),
+            Spec::new("look", "Show the whole screen and what is known of the program; waits for nothing. Rows that scrolled off before any reply showed them come first, and a line says where the screen, from whose first row facts.cursor counts, begins. The other commands show only what the program wrote since the last reply, rows that scrolled off included, or all of a full-screen program's screen."),
             Spec::new(
                 "send",
                 "Type keys, a line at a time: after each Enter, wait until output is quiet, and stop at a guarded prompt before typing more. With a guard, each line but the first waits until the program is seen to ask for it. Quiet is not finished: facts.waiting says whether the program waits for more, and wait with ready waits until it does. Escapes: \\e Escape, \\r Enter, \\n, \\t, \\\\ and \\xHH (\\x03 is Ctrl-C).",
@@ -1201,7 +1212,7 @@ included. The next command begins with no program.";
             .operand("keys"),
             Spec::new(
                 "run",
-                "Give a shell at its prompt, or a REPL such as Python's, psql or gdb, a line and wait until it ends. In an integrated bash or zsh the reply's detail and facts.last_exit hold its exit status. Stops when the command asks for something, at a guarded prompt, or at timeout_ms with the command still running; wait with ready then waits for its end. A program under sudo is not seen to ask, but for a password: give it a short timeout_ms and read the screen. One that takes keys, as ssh does, may be working.",
+                "Give a shell at its prompt, or a REPL such as Python's, psql or gdb, a line and wait until it ends. It types into whatever waits for a line there: answer a question with send. In an integrated bash or zsh the reply's detail and facts.last_exit hold its exit status. Stops when the command asks for something, at a guarded prompt, or at timeout_ms with the command still running; wait with ready then waits for its end. A program under sudo is not seen to ask, but for a password: give it a short timeout_ms and read the screen. One that takes keys, as ssh does, may be working.",
             )
             .field(Field::text("line", "The command line, or several lines, such as a loop or a here-document. In Python, end several lines with an empty one, or they wait for more at `...`; gdb takes one line.", 1, KEYS_MAX).required())
             .field(guard_field())
@@ -1209,7 +1220,7 @@ included. The next command begins with no program.";
             .operand("line"),
             Spec::new(
                 "wait",
-                "Wait for whichever comes first: text on the screen, gone off it, output quiet for quiet_ms, or ready. With none, stop once the screen is not the one last shown, or at once at a shell's prompt: wait for a background job by its text. Stops too at a guarded prompt, when the program or the command ends, and when it asks for a line.",
+                "Wait for whichever comes first: text the program writes, text gone off the screen, output quiet for quiet_ms, or ready. With none, stop once the screen is not the one last shown, or at once at a shell's prompt: wait for a background job by its text. Stops too at a guarded prompt, when the program or the command ends, and when it asks for a line.",
             )
             .field(Field::line("text", "Text to wait for, in its exact case, in rows the program wrote or changed since the last reply.", 1, TEXT_MAX))
             .field(Field::line("gone", "Text to wait to leave the screen.", 1, TEXT_MAX))

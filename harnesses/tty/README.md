@@ -13,7 +13,7 @@ tty-harness wait --ready --timeout_ms 600000 # until it ends, [done: exit 0], or
 tty-harness run --guard 'descend into' 'rm -ri build'   # [guard: …] at that prompt; it is left open
 tty-harness send 'y\r'                       # the caller answers
 tty-harness send --paste "$(cat f.py)" '\r'  # text of several lines, as one paste
-tty-harness wait --text READY                # until READY is on the screen
+tty-harness wait --text READY                # until the program writes READY, from the last reply on
 tty-harness look                             # the screen and facts, without waiting
 tty-harness stop                             # ends the program's session, and this one
 tty-harness schema                           # every command and its bounded input, as JSON Schema
@@ -22,12 +22,14 @@ tty-harness schema                           # every command and its bounded inp
 Options go before the operand: all that follows it is typed.
 
 A reply shows what the program wrote that no reply showed before: the rows that scrolled off, the newest 16 KiB of them,
-then those on the screen that say something new, with a note where rows between them are left out. What a program erased or drew over before a reply could show it is not
-in any. A full-screen program's screen is shown whole, as `look` shows any.
+then those on the screen that say something new, with a note where rows between them are left out. What a program erased
+or drew over before a reply could show it is in none. A full-screen program's screen is shown whole, as `look` shows
+any.
 
 With `--json` every reply is the contract's envelope: `view` is that text; `facts` holds `running`, `ctty`, `cursor`,
 `shell`, `at_prompt`, `waiting`, the `Known` values `last_exit`, `cwd` and `title`, and, once the program has ended, its
-`exit_status`; `trace` holds what `send` typed, and each command's start and exit.
+`exit_status`; `trace` holds what `send` typed, each command's start and exit, the prompt a guard stopped at, a new
+window title, and the program's end.
 
 | Command | Input | Stops with |
 |---|---|---|
@@ -38,31 +40,33 @@ With `--json` every reply is the contract's envelope: `view` is that text; `fact
 | `wait` | `ready`, `text`, `gone`, `quiet_ms`, `guard`, `timeout_ms` | done, saying which; changed when the command ends or waits for input before the text comes; guard; ended; bound. With no target: changed once the screen is not the one last shown, at once if it is not already; done at once when an integrated shell is at its prompt with nothing new |
 | `stop` | | done |
 
-A `run` line, the keys and a paste are each at most 32,768 characters, and a request 64 KiB. The terminal has a limit of its
-own: a program that reads whole lines, as `cat` does, gets at most 4,095 bytes of each.
+A `run` line, the keys and a paste are each at most 32,768 characters, and a request 64 KiB. The terminal has a limit of
+its own: a program that reads whole lines, as `cat` does, gets at most 4,095 bytes of each.
 
 Exit codes: 0 done, 2 changed, guard or bound, 3 ended, 64 refused, 1 error.
 
 ## Working, done, or waiting
 
 `facts.at_prompt` is true when an integrated shell has run what it was given. Otherwise `facts.waiting` says what the
-program in the foreground is seen to wait for: a `line`, a `hidden` line, as a password is, or `keys`, which an editor, a
-pager, a menu or a REPL takes as they are typed. With neither, it is working, or cannot be seen.
+program in the foreground is seen to wait for: a `line`, a `hidden` line, as a password is, or `keys`, which an editor,
+a pager, a menu or a REPL takes as they are typed. With neither, it is working, or cannot be seen.
 
 This comes from the kernel, not from the screen: the terminal's modes, and whether a process in its foreground sleeps in
 a read of the terminal, or, when it takes keys, in a `poll` (`/proc/PID/task/*/syscall`). What it cannot tell:
 
 - Another user's program, such as one under `sudo`, cannot be looked at, nor can any where the kernel forbids it. Only a
   password prompt is seen then.
-- A program may take keys, or read lines, while it works: `ssh`, `docker -it`, `script`, tmux and, for root, `sudo` pass keys on, and Node's REPL takes
-  them during an `await`. `run` and `wait --ready` stop there; `wait` for a text or for quiet does not.
+- A program may take keys, or read lines, while it works: `ssh`, `docker -it`, `script`, tmux and, for root, `sudo` pass
+  keys on, and Node's REPL takes them during an `await`. `run` and `wait --ready` stop there; `wait` for a text or for
+  quiet does not.
 - One that polls before it reads a line, as `read -t` and Node's `process.stdin` do, is not seen to wait.
 
-`run` goes by this in a REPL, such as Python's, psql or gdb, started as the program or from a shell: it waits until the REPL
-takes keys again. An exit status is only an integrated shell's to give. A question that something in the REPL asks is not
-taken for its prompt, as a REPL with a line editor asks for pastes to be marked only while it takes a line. One without,
-such as Node's, Python's before 3.13, or `sh`, counts when it is the program that was started. A block in Python ends with
-an empty line, as when it is typed.
+`run` goes by this in a REPL, such as Python's, psql or gdb, started as the program or from a shell: it waits until the
+REPL takes keys again. An exit status is only an integrated shell's to give. A question that something in the REPL asks
+is not taken for its prompt, as a REPL with a line editor asks for pastes to be marked only while it takes a line. One
+without, such as Node's, Python's before 3.13, or `sh`, counts when it is the program that was started. A question with
+a line editor of its own, as many installers' and Python prompt libraries' are, looks the same: `run` refuses while no
+reply has shown it, and after that types into it. A block in Python ends with an empty line, as when it is typed.
 
 A program runs on between requests: a thread reads what it writes, and answers what it asks its terminal.
 
@@ -73,14 +77,14 @@ two sessions never touch each other.
 
 ## Shell integration
 
-`start bash` and `start zsh` load the user's own startup files and then add the semantic-prompt marks (OSC 133:
-prompt end, command start, command end with its status) and the working directory (OSC 7). Each mark ends in a value made
-for this start, so another shell's marks, or a file that holds some, are not taken for this one's. bash gets
-`--rcfile <session>/bashrc`; zsh gets `ZDOTDIR=<session>/zsh`. `run` gets the exit status from them: it waits for the command's end mark,
-not for a guess at quiet. The line, or several, goes to the shell as one paste, so the user's key bindings do not rewrite
-it, though zsh's `bracketed-paste-magic` may still quote a URL. A prompt the user's own hook writes anew each time, as starship's and powerlevel10k's do, is marked each time. Startup
-files that are read again and set all of bash's `PROMPT_COMMAND`, as `PROMPT_COMMAND=(a b)` does, take the marks away, and
-`run` is refused from then on.
+`start bash` and `start zsh` load the user's own startup files and then add the semantic-prompt marks (OSC 133: prompt
+end, command start, command end with its status) and the working directory (OSC 7). Each mark ends in a value made for
+this start, so another shell's marks, or a file that holds some, are not taken for this one's. bash gets `--rcfile
+<session>/bashrc`; zsh gets `ZDOTDIR=<session>/zsh`. `run` gets the exit status from them: it waits for the command's
+end mark, not for a guess at quiet. The line, or several, goes to the shell as one paste, so the user's key bindings do
+not rewrite it, though zsh's `bracketed-paste-magic` may still quote a URL. A prompt the user's own hook writes anew
+each time, as starship's and powerlevel10k's do, is marked each time. Startup files that are read again and set all of
+bash's `PROMPT_COMMAND`, as `PROMPT_COMMAND=(a b)` does, take the marks away, and `run` is refused from then on.
 `--plain`, or arguments that choose other startup files (`--norc`, `--rcfile`, zsh's `-f`, bash's `-l` and `--posix`) or
 a script, leave the shell as it is; `run` then takes it for a REPL, and gives no exit status.
 
@@ -89,7 +93,7 @@ tracking while skipping the user's startup files and persistent shell history. T
 shell retains `HOME`. This setting applies only to that start. Nested shells select
 their own startup files. Clean zsh disables global startup files after the mandatory
 system `zshenv`. System Bash configuration may still run. Commands and their output
-can still appear in terminal views and traces.
+can still appear in replies.
 
 Clean mode accepts `-i` and, for Bash, `--noprofile`. The harness refuses login shells,
 other arguments, other programs and `--plain` with `--clean` before starting anything.
@@ -105,10 +109,10 @@ between fork and exec, which safe Rust cannot do: the harness runs the program t
 on Android has it too). Without `setsid` the program runs in its own process group with no controlling terminal, and
 `facts.ctty` is false: Ctrl-C typed as `\x03` then reaches nothing.
 
-The screen is kept as `xterm` keeps it, the `TERM` a program is given. Arrows, Home and End are sent as `\e[A` and so on,
-and reach a program that asked for their application form in that form. `unicode-width` says how many columns a character
-takes. A program on the alternate screen, as a full-screen one is, leaves the main screen as it was, and what scrolls off
-its own is not in the trace.
+The screen is kept as `xterm` keeps it, the `TERM` a program is given. Arrows, Home and End are sent as `\e[A` and so
+on, and reach a program that asked for their application form in that form. `unicode-width` says how many columns a
+character takes. A program on the alternate screen, as a full-screen one is, leaves the main screen as it was, and what
+scrolls off its own is in no reply.
 
 The program's exit is waited for on a pidfd (Linux 5.3 and later), with a short bounded retry on older kernels.
 `stop` sends SIGHUP to the program's process group, then SIGKILL to what is left, so background jobs end with it.

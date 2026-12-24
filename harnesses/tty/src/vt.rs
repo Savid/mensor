@@ -99,7 +99,7 @@ pub struct Line {
 struct Main {
     grid: Grid,
     wraps: Vec<bool>,
-    told: Vec<Option<String>>,
+    told: Vec<String>,
     cursor: Pos,
 }
 
@@ -143,8 +143,8 @@ pub struct Vt {
     oscs: VecDeque<(String, Pos)>,
     /// The rows whose text goes on in the next, having reached the last column.
     wraps: Vec<bool>,
-    /// What each row said when it was last told, if it was.
-    told: Vec<Option<String>>,
+    /// What each row said when it was last told; nothing, when it was blank or is to be told again.
+    told: Vec<String>,
     scrolled: VecDeque<String>,
     scrolled_bytes: usize,
     scrolled_dropped: u64,
@@ -158,7 +158,7 @@ impl Vt {
         Vt {
             bottom: grid.rows() - 1,
             wraps: vec![false; usize::from(grid.rows())],
-            told: vec![None; usize::from(grid.rows())],
+            told: vec![String::new(); usize::from(grid.rows())],
             grid,
             main: None,
             cursor: Pos::new(0, 0),
@@ -213,14 +213,14 @@ impl Vt {
             if self.is_new(y, row.trim_end())
                 && let Some(told) = self.told.get_mut(usize::from(y))
             {
-                *told = None;
+                told.clear();
             }
         }
     }
 
     /// Whether there is something to tell.
     pub fn has_news(&self) -> bool {
-        !self.scrolled.is_empty() || self.lines().iter().any(|l| l.new && !l.text.is_empty())
+        !self.scrolled.is_empty() || self.lines().iter().any(|l| l.new)
     }
 
     /// The screen's cells.
@@ -246,10 +246,10 @@ impl Vt {
         lines
     }
 
-    /// Whether row `y`, which says `text`, says something that was not told.
+    /// Whether row `y`, which says `text`, says something that was not told. A blank one says nothing.
     fn is_new(&self, y: u16, text: &str) -> bool {
-        let told = self.told.get(usize::from(y)).and_then(Option::as_deref);
-        told != Some(text) && !(text.is_empty() && told.is_some())
+        let told = self.told.get(usize::from(y));
+        !text.is_empty() && told.is_some_and(|told| told != text)
     }
 
     /// Tells what the program wrote and was not told before: the rows that scrolled off, then those on the screen, with a
@@ -277,24 +277,21 @@ impl Vt {
         for y in 0..self.grid.rows() {
             self.grid.row_text(y, &mut row);
             let text = row.trim_end();
-            if whole || self.is_new(y, text) {
-                if text.is_empty() {
-                    blank += 1;
-                } else {
-                    if let Some(same @ 1..) = same.replace(0) {
-                        news.extend(["[rows as before: ", &same.to_string(), "]\n"]);
-                    }
-                    // Blank rows at the end are not output, but for those above others.
-                    news.extend(std::iter::repeat_n('\n', std::mem::take(&mut blank)));
-                    news.push_str(text);
-                    news.push('\n');
+            if text.is_empty() {
+                // One below the cursor is not output, but the program has yet to come to it.
+                blank += usize::from(whole || y < self.cursor.y && !news.is_empty());
+            } else if whole || self.is_new(y, text) {
+                if let Some(same @ 1..) = same.replace(0) {
+                    news.extend(["[rows as before: ", &same.to_string(), "]\n"]);
                 }
-            } else if !text.is_empty() {
+                news.extend(std::iter::repeat_n('\n', std::mem::take(&mut blank)));
+                news.push_str(text);
+                news.push('\n');
+            } else {
                 same = same.map(|n| n + 1);
             }
             if let Some(told) = self.told.get_mut(usize::from(y)) {
-                // A row the program has yet to come to is not told by being blank.
-                *told = (y <= self.cursor.y || !text.is_empty()).then(|| text.to_owned());
+                text.clone_into(told);
             }
         }
         news
@@ -567,7 +564,7 @@ impl Vt {
             && x1 >= usize::from(self.grid.cols())
             && let Some(told) = self.told.get_mut(usize::from(y))
         {
-            *told = None;
+            told.clear();
         }
         let row = self.grid.row_mut(y);
         let x1 = x1.min(row.len());
@@ -592,7 +589,7 @@ impl Vt {
         if alternate && self.main.is_none() {
             let grid = Grid::new(self.grid.rows(), self.grid.cols());
             let wraps = vec![false; self.wraps.len()];
-            let told = vec![None; self.told.len()];
+            let told = vec![String::new(); self.told.len()];
             self.main = Some(Main {
                 grid: std::mem::replace(&mut self.grid, grid),
                 wraps: std::mem::replace(&mut self.wraps, wraps),
@@ -638,7 +635,8 @@ impl Vt {
             for y in (0..=bottom).take(n) {
                 self.grid.row_text(y, &mut row);
                 let row = row.trim_end();
-                if !self.is_new(y, row) {
+                // A blank one is output only after others.
+                if !self.is_new(y, row) && (!row.is_empty() || self.scrolled.is_empty()) {
                     continue;
                 }
                 self.scrolled_bytes += row.len() + 1;
@@ -657,7 +655,7 @@ impl Vt {
             shift(wraps, n, up, &false);
         }
         if let Some(told) = self.told.get_mut(region) {
-            shift(told, n, up, &None);
+            shift(told, n, up, &String::new());
         }
     }
 
@@ -1090,6 +1088,17 @@ mod tests {
         assert_eq!(vt.news(false), "a\nc\n");
         vt.feed(b"\x1b[?1049l$");
         assert_eq!(vt.news(false), "five$\n");
+        // What was told stays told while another screen shows, and as rows above push it down.
+        vt.feed(b"\r\nsix\r\n");
+        assert_eq!(vt.news(false), "six\n");
+        vt.feed(b"\x1b[?1049hx\x1b[?1049l\x1b[H\x1bM^");
+        assert_eq!(vt.news(false), "^\n");
+        // Rows between the output and a status line below it are not output.
+        let mut vt = Vt::new(9, 20);
+        for n in ["1", "2"] {
+            vt.feed(format!("out{n}\r\n\x1b7\x1b[9;1Hat {n}\x1b8").as_bytes());
+            assert_eq!(vt.news(false), format!("out{n}\nat {n}\n"));
+        }
     }
 
     #[test]

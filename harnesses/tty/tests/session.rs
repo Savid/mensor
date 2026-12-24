@@ -189,6 +189,24 @@ fn run_does_not_answer_a_question() {
         assert_eq!(code, 64, "{asks}: {r}");
         s.call(&["send", "\\x03"]);
     }
+    // One of another program's, which looks like a REPL, came while no one looked.
+    let asks = "sleep 0.3; bash --norc -c \"read -e -p 'Sure? ' x\"\\r";
+    s.call(&["send", "--quiet_ms", "10", asks]);
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    let (code, r) = s.call(&["run", "ls"]);
+    assert_eq!(code, 64, "{r}");
+    assert!(detail(&r).contains("Sure?"), "{r}");
+    s.call(&["send", "\\r"]);
+    // Neither one key nor a full-screen program is a line editor.
+    for program in [
+        "bash -c \"read -n1 -p 'Delete? ' x\"",
+        r#"bash -c 'printf "\e[?1049h\e[?2004h"; read -n1; printf "\e[?2004l\e[?1049l"'"#,
+    ] {
+        s.call(&["run", program]);
+        let (code, r) = s.call(&["run", "ls"]);
+        assert_eq!(code, 64, "{program}: {r}");
+        s.call(&["send", "x"]);
+    }
 }
 
 #[test]
