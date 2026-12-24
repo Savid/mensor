@@ -57,7 +57,8 @@ The harness names no caller, and depends on nothing that calls it.
 - A command line that asks for nothing the harness has exits 64 with nothing done, and says why and how it is used on
   standard error; with `--json`, it prints that refusal as a reply too.
 - A command's fields are `--name value`; a list repeats its option; a flag takes no value. One field may be the
-  command's operand: after the first operand, every argument is an operand, so operands may start with `-`.
+  command's operand: after the first operand, every argument is an operand, so operands may start with `-`. One of the
+  command's own options there is refused, as it is more likely out of place; `--` before the operands lets it through.
 
 ## Policy
 
@@ -140,9 +141,10 @@ before the harness sees it. Unknown fields, missing required fields, wrong types
 with nothing done. The specification is the schema: what `schema` prints and what the check enforces come from one
 value, so they cannot drift.
 
-Every input is bounded: integers by minimum and maximum, strings by length, lists by length and each item's length.
-A string's length counts characters (Unicode scalar values), as JSON Schema's `minLength` and `maxLength` do, not
-bytes; the whole request line is bounded in bytes, at 64 KiB.
+An integer may be written `2000.0`, as JSON Schema allows. Every input is bounded: integers by minimum and maximum,
+strings by length, lists by length and each item's length. A string's length counts characters (Unicode scalar
+values), as JSON Schema's `minLength` and `maxLength` do, not bytes; the whole request line is bounded in bytes, at 64
+KiB.
 
 ## Reply
 
@@ -171,7 +173,7 @@ The client exits 6 when it cannot print a reply, and 1 when it cannot reach a da
 - `trace` holds at most 200 events of at most 400 bytes of text each. Past them the oldest go, and a first `dropped`
   event counts those.
 - `media` holds at most 4 images, each `image/png`, `image/jpeg` or `image/webp` and at most 4 MiB of standard
-  base64.
+  base64. Of more, the last 4 are kept; `detail` says how many were left out, and why.
 - The reply line, newline included, is at most 17 MiB: the media at their bound and 1 MiB for the rest. The
   client reads no further, and exits 1 with an error that says the reply was too long.
 - `facts` is an object. A fact whose source matters is a `Known`: `{"source": "seen", "value": …, "at": …}`,
