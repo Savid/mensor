@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use harness_kit::curl::{self, ANSWER_MAX, Curl};
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Value, json};
 
 use crate::history::Entry;
@@ -80,6 +80,9 @@ pub struct Status {
     pub hands: Vec<String>,
     /// The hands its turn waits for.
     pub waiting: Vec<String>,
+    /// Its calls running in the background, which may wake it.
+    #[serde(default)]
+    pub background: Vec<IgnoredAny>,
     /// How many items its history holds.
     pub length: u64,
     /// The mind that forked or spawned it, if one did.
@@ -88,6 +91,9 @@ pub struct Status {
     /// The failure of its model it waits out, while `retrying`.
     #[serde(default)]
     pub retrying: Option<Retrying>,
+    /// When the host said so.
+    #[serde(skip, default = "Instant::now")]
+    pub read: Instant,
 }
 
 /// Why a mind is `retrying`.
@@ -97,16 +103,14 @@ pub struct Retrying {
     pub error: String,
     /// How many times in a row it has failed so.
     pub retries: u64,
+    /// How long after the last failure its model is asked again.
+    #[serde(rename = "waitMs")]
+    pub wait_ms: u64,
 }
 
 #[derive(Deserialize)]
 struct Problem {
     detail: String,
-}
-
-#[derive(Deserialize)]
-struct Prompted {
-    status: String,
 }
 
 /// A host's minds API, asked with a token if it has one.
@@ -142,43 +146,67 @@ impl Api {
 
     /// `GET /v1/minds`: every mind the token reaches that has not ended.
     pub fn minds(&self, until: Instant) -> Result<Vec<Status>, Failure> {
-        self.call("GET", "/v1/minds", None, until)
+        self.call("GET", "/v1/minds", None, until, RETRIES)
     }
 
     /// `GET /v1/minds/{m}`: its state, hands and length.
     pub fn mind(&self, mind: &str, until: Instant) -> Result<Status, Failure> {
-        self.call("GET", &format!("/v1/minds/{mind}"), None, until)
+        self.call("GET", &format!("/v1/minds/{mind}"), None, until, RETRIES)
     }
 
-    /// `POST /v1/minds/{m}/prompt` under `key`, which makes it safe to send again: `accepted`, or `existing` when a
-    /// prompt under that key was stored before.
+    /// `POST /v1/minds/{m}/prompt` under `key`, which makes it safe to send again. A failure comes with whether the
+    /// mind may have the prompt all the same.
     pub fn prompt(
         &self,
         mind: &str,
         text: &str,
         key: &str,
         until: Instant,
-    ) -> Result<String, Failure> {
+    ) -> Result<(), (Failure, bool)> {
         let body = json!({"text": text, "key": key});
         let path = format!("/v1/minds/{mind}/prompt");
-        let answer: Prompted = self.call("POST", &path, Some(&body), until)?;
-        Ok(answer.status)
+        let (answer, unsure) =
+            self.curl
+                .ask("POST", &path, Some(&body), until, RETRIES, RETRY_DELAY);
+        match answer {
+            Ok((200..=299, _)) => Ok(()),
+            Ok((code, body)) => Err((problem(code, &body, self.tokened), unsure)),
+            Err(failure) => Err((failure.into(), unsure)),
+        }
     }
 
-    /// `POST /v1/minds/{m}/interrupt`: the mind as it is after.
+    /// `POST /v1/minds/{m}/interrupt`: the mind as it is after. Sent once: a second could stop a turn that began since.
     pub fn interrupt(&self, mind: &str, until: Instant) -> Result<Status, Failure> {
-        self.call("POST", &format!("/v1/minds/{mind}/interrupt"), None, until)
+        self.call(
+            "POST",
+            &format!("/v1/minds/{mind}/interrupt"),
+            None,
+            until,
+            0,
+        )
     }
 
     /// `PUT /v1/minds/{m}` with `settings`, such as its model and system prompt: the mind as it is after. Made the same
     /// way before, it is answered the same; made otherwise, 409.
     pub fn make(&self, mind: &str, settings: &Value, until: Instant) -> Result<Status, Failure> {
-        self.call("PUT", &format!("/v1/minds/{mind}"), Some(settings), until)
+        self.call(
+            "PUT",
+            &format!("/v1/minds/{mind}"),
+            Some(settings),
+            until,
+            RETRIES,
+        )
     }
 
     /// `POST /v1/minds/{m}/end`: the mind as it is after. It takes no prompt from then on.
     pub fn end(&self, mind: &str, until: Instant) -> Result<Status, Failure> {
-        self.call("POST", &format!("/v1/minds/{mind}/end"), None, until)
+        self.call(
+            "POST",
+            &format!("/v1/minds/{mind}/end"),
+            None,
+            until,
+            RETRIES,
+        )
     }
 
     /// `GET /v1/minds/{m}/events?after=`: the history from index `after` on, each item as it is stored, until
@@ -203,17 +231,18 @@ impl Api {
         })
     }
 
-    /// One request, sent again up to `RETRIES` times while it may be and time is left.
+    /// One request, sent again up to `retries` times while it may be and time is left.
     fn call<T: DeserializeOwned>(
         &self,
         method: &str,
         path: &str,
         body: Option<&Value>,
         until: Instant,
+        retries: u32,
     ) -> Result<T, Failure> {
         let (code, answer) = self
             .curl
-            .ask(method, path, body, until, RETRIES, RETRY_DELAY)
+            .ask(method, path, body, until, retries, RETRY_DELAY)
             .0?;
         if !(200..300).contains(&code) {
             return Err(problem(code, &answer, self.tokened));
@@ -337,19 +366,25 @@ fn follow(
     }
 }
 
-/// Reads one line of at most `ANSWER_MAX` bytes into `line`: false at the end of the output.
+/// Reads one line of at most `ANSWER_MAX` bytes into `line`: false at the end of the output, which may cut a line short.
+/// An item past the bound is read as one that says so.
 fn next_line(out: &mut impl BufRead, line: &mut Vec<u8>) -> Result<bool, Failure> {
     line.clear();
-    match out.take(ANSWER_MAX + 1).read_until(b'\n', line) {
-        Ok(0) => Ok(false),
-        Ok(_) if line.len() as u64 > ANSWER_MAX => Err(Failure::Garbled(format!(
-            "an event of more than {ANSWER_MAX} bytes"
-        ))),
-        Ok(_) => Ok(true),
-        Err(e) => Err(Failure::Unreached(format!(
-            "curl's output was not read: {e}"
-        ))),
+    let unread = |e| Failure::Unreached(format!("curl's output was not read: {e}"));
+    out.take(ANSWER_MAX + 1)
+        .read_until(b'\n', line)
+        .map_err(unread)?;
+    if line.len() as u64 > ANSWER_MAX {
+        out.skip_until(b'\n').map_err(unread)?;
+        if !line.starts_with(b"data:") {
+            return Err(Failure::Garbled(format!(
+                "a line of more than {ANSWER_MAX} bytes"
+            )));
+        }
+        line.clear();
+        line.extend_from_slice(b"data: {\"type\": \"an item too big to read\"}\n");
     }
+    Ok(line.ends_with(b"\n"))
 }
 
 /// The failure an error status and its body tell: the problem's `detail`, or the body's start.

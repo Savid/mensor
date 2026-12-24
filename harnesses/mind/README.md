@@ -37,8 +37,8 @@ session serves one call at a time: a wait holds its session until it ends, even 
 | Command | Input | Stops with |
 |---|---|---|
 | `minds` | | done: each mind the token reaches |
-| `mind_ask` | `text` (operand), `mind`, `timeout_ms` (90000, at least 1000 and at most 600000; 0 gives the prompt and does not wait), `chars` (4000) | as `mind_wait`, for the turn the prompt starts; done at once with `timeout_ms` 0; ended, with no prompt given, when the mind has |
-| `mind_wait` | `mind`, `timeout_ms` (90000, at least 1000), `chars` | done when the turn rests; changed when it paused, could not ask its model, rested with another caller's prompt in it, or the mind came to wait for a hand; ended when the mind has; bound at `timeout_ms`, with how far it got; the first look at the mind may take 30 s of a host that does not answer, whatever the time given |
+| `mind_ask` | `text` (operand), `mind`, `timeout_ms` (90000, at least 1000 and at most 600000; 0 gives the prompt and does not wait), `chars` (4000) | as `mind_wait`, for the turn the prompt starts; done at once with `timeout_ms` 0; ended, with no prompt given, when the mind has; giving the prompt may take 30 s, whatever the time given |
+| `mind_wait` | `mind`, `timeout_ms` (90000, at least 1000), `chars` | done when the turn rests; changed when it paused, could not ask its model, rested with another caller's prompt in it, or the mind came to wait for a hand; ended when the mind has; bound at `timeout_ms`, with how far it got |
 | `mind_read` | `mind`, `from`, `limit` (20, at most 512), `chars` | done: its items from `from`, or its newest, as many whole as `chars` holds, or the first cut, and `next` |
 | `mind_interrupt` | `mind` | done: its state after |
 | `stop` | | done: the daemon ends; the minds carry on |
@@ -47,23 +47,28 @@ session serves one call at a time: a wait holds its session until it ends, even 
 1 error, 64 refused (a name that is not a mind's, no token where the host wants one, a token that is wrong or does
 not reach the mind, no such mind, a prompt refused with 409, as when the mind ended first).
 
+A prompt is refused only when the mind does not have it. When every answer to it was lost, the error says that the
+mind may have it: `mind_wait` finds it by its key, or says that the mind does not. When the mind has it and the host
+fails after, the error says so. Asking again in either case would give the mind the work twice.
+
 `mind_wait` follows the turn of the last prompt this session gave the mind, or else of the last prompt in its
-history, or of a return from the background that woke it since. A turn ends where the mind rests after its prompt: a
+history, or of a return from the background that woke it since. Once this session was given that prompt's answer, and
+calls still run in the mind's background, a wait goes on to what one that returns wakes the mind to say. A turn ends where the mind rests after its prompt: a
 step that asks for no tool, with no prompt or return that is not quiet after what it saw; or a pause, or a failure
-of a request that saw the prompt, unless the mind waits it out and asks again by itself (`retryMs`). A message from
+of a request that saw every prompt so far, unless the mind waits it out and asks again by itself (`retryMs`). A message from
 the mind's parent or child is no other caller's: the turn goes on past it. A prompt from another caller that comes
-into the turn steers it, so the answer may cover both, and the wait says so. It shows the words of the steps that saw
-the prompt: the last whole and the earlier cut. A wait that runs out says how far the turn got. A mind already
-waiting for a hand is waited on, as the hand may come.
+into the turn, or just before it and not yet answered, may be covered by the same answer, and the wait says so. It
+shows the words of the steps that saw the prompt: the last whole and the earlier cut. A wait that runs out says how far
+the turn got. A mind already waiting for a hand is waited on, as the hand may come.
 
 A wait blocks on the mind's history as it is stored (`/events`), and reads the mind's state again after 2 s without
-an item, as a hand that leaves is in no item, and once the turn ends. A history the host stops sending is followed again from where it
-stopped while time is left.
+an item, as a hand that leaves is in no item, and once the turn ends. A host that does not answer is asked again while
+time is left, and a history it stops sending is followed again from where it stopped. When the host is still away at
+the end, the wait says for how long, and gives what it had read.
 
 A mind's words follow its name at the end of a wait's view. `facts` holds the mind's status as `mind` (`name`,
-`state` as a `Known`, `hands`, `waiting`, `length`), or every mind's as `minds`; `mind_ask` adds its `key` and
-`stored`; `mind_ask` and `mind_wait` add the `prompt`'s index, the `items` after it, `said_chars` and `truncated`;
-`mind_read` adds `from`, `next` and `truncated`.
+`state` as a `Known`, seen when the host said it, `hands`, `waiting`, `length`), or every mind's as `minds`;
+`mind_ask` and `mind_wait` add the `prompt`'s index; `mind_read` adds `from`, `next` and `truncated`.
 
 ## Policy
 
