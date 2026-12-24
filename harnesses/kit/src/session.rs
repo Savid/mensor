@@ -14,11 +14,13 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use rustix::process::{Pid, Signal, getsid, kill_process, kill_process_group, test_kill_process};
+use rustix::process::{
+    Pid, Signal, getpid, getsid, kill_process, kill_process_group, test_kill_process,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::Harness;
-use crate::daemon::{Paths, serving};
+use crate::daemon::{Paths, hold, serving};
 
 /// How long `stop` waits for the daemon to end before killing it, in milliseconds, when not told.
 pub const STOP_TIMEOUT_MS: u64 = 5000;
@@ -37,19 +39,48 @@ pub struct Record {
     pub pid: u32,
     /// Clock ticks since boot when the process started, from `/proc/<pid>/stat`.
     pub start: u64,
-    /// Random, so no two records are the same.
+    /// Random, so no two records are the same. What the daemon starts has it in its environment, as `MARK`.
     pub nonce: String,
+    /// The keeper's process ID.
+    pub keeper: u32,
+    /// What the keeper could not end.
+    pub left: Vec<Left>,
 }
 
+/// A process the keeper could not end, such as another user's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Left {
+    pid: u32,
+    start: u64,
+    name: String,
+}
+
+impl Left {
+    fn runs(&self) -> bool {
+        stat(self.pid).is_some_and(|(state, start)| start == self.start && state != 'Z')
+    }
+}
+
+impl std::fmt::Display for Left {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.name, self.pid)
+    }
+}
+
+/// The variable that marks what a session starts with the record's nonce.
+pub(crate) const MARK: &str = "HARNESS_SESSION";
+
 impl Record {
-    /// This process's record, with a fresh nonce.
+    /// This process's record, with the nonce its keeper gave it.
     pub fn mine() -> std::io::Result<Record> {
         let pid = std::process::id();
         Ok(Record {
             pid,
             start: start_time(pid)
                 .ok_or_else(|| std::io::Error::other("cannot read my start time"))?,
-            nonce: nonce(),
+            nonce: std::env::var(MARK).unwrap_or_else(|_| nonce()),
+            keeper: std::os::unix::process::parent_id(),
+            left: Vec::new(),
         })
     }
 
@@ -100,6 +131,42 @@ impl Record {
         i32::try_from(self.pid).ok().and_then(Pid::from_raw)
     }
 
+    /// Lets the keeper go on, if something stopped it, as ^Z does to a `serve` in a terminal: it could end nothing.
+    pub(crate) fn wake_keeper(&self) {
+        if let Some(keeper) = i32::try_from(self.keeper).ok().and_then(Pid::from_raw) {
+            let _ = kill_process(keeper, Signal::CONT);
+        }
+    }
+
+    /// Ends what is left of this session, whose keeper was killed: the daemon, if it still runs, and every process with
+    /// the session's mark. How many there were. One that has cleared its environment is not found.
+    pub(crate) fn end_marked(&self) -> usize {
+        // The daemon itself does this when it outlives its keeper.
+        let mine = self.pid == std::process::id();
+        if !mine {
+            let _ = self.kill();
+        }
+        let mark = format!("{MARK}={}", self.nonce);
+        let until = Instant::now() + SESSION_WAIT;
+        let mut ended = std::collections::BTreeSet::new();
+        loop {
+            let marked: Vec<i32> = processes()
+                .filter(|p| !p.is_me() && p.has(&mark))
+                .map(|p| p.pid)
+                .collect();
+            if (marked.is_empty() && (mine || !self.alive())) || Instant::now() >= until {
+                return ended.len();
+            }
+            for pid in marked {
+                ended.insert(pid);
+                if let Some(pid) = Pid::from_raw(pid) {
+                    let _ = kill_process(pid, Signal::KILL);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Checks that the record names a live process: its pid, started when the record says; why not, otherwise.
     pub fn verify(&self) -> Result<(), String> {
         match stat(self.pid) {
@@ -129,11 +196,40 @@ impl Record {
 /// A process, from fields 1 and 3 to 6 of its `/proc/<pid>/stat`.
 pub(crate) struct Process {
     pub(crate) pid: i32,
+    /// Its name, at most 15 bytes.
+    name: String,
     zombie: bool,
     pub(crate) parent: i32,
     group: i32,
     session: i32,
 }
+
+impl Process {
+    fn is_me(&self) -> bool {
+        self.pid == Pid::as_raw(Some(getpid()))
+    }
+
+    /// Whether it is the keeper of another session.
+    pub(crate) fn keeps(&self) -> bool {
+        self.name == KEEPER
+    }
+
+    /// Whether its environment has `variable`, as `NAME=value`.
+    fn has(&self, variable: &str) -> bool {
+        std::fs::read(format!("/proc/{}/environ", self.pid))
+            .is_ok_and(|all| all.split(|b| *b == 0).any(|one| one == variable.as_bytes()))
+    }
+
+    pub(crate) fn left(self) -> Option<Left> {
+        let pid = u32::try_from(self.pid).ok()?;
+        let start = start_time(pid)?;
+        let name = self.name;
+        Some(Left { pid, start, name })
+    }
+}
+
+/// The name a keeper gives itself.
+pub(crate) const KEEPER: &str = "harness-keeper";
 
 /// Every process there is.
 pub(crate) fn processes() -> impl Iterator<Item = Process> {
@@ -141,12 +237,15 @@ pub(crate) fn processes() -> impl Iterator<Item = Process> {
     all.filter_map(|entry| {
         let pid = entry.file_name().to_str()?.parse().ok()?;
         let text = std::fs::read_to_string(entry.path().join("stat")).ok()?;
-        // Past its name, which may hold anything.
-        let mut fields = text[text.rfind(')')? + 1..].split_whitespace();
+        // Its name may hold anything, a `)` too.
+        let (name, rest) = text.rsplit_once(')')?;
+        let name = name.split_once('(')?.1.to_owned();
+        let mut fields = rest.split_whitespace();
         let zombie = fields.next()? == "Z";
         let mut next = || fields.next()?.parse().ok();
         Some(Process {
             pid,
+            name,
             zombie,
             parent: next()?,
             group: next()?,
@@ -213,7 +312,7 @@ pub fn start_time(pid: u32) -> Option<u64> {
 }
 
 /// 128 random bits as hex, from the kernel, or from the time and pid where it has none to give.
-fn nonce() -> String {
+pub(crate) fn nonce() -> String {
     use std::fmt::Write as _;
     let mut bytes = [0u8; 16];
     let random = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
@@ -267,6 +366,7 @@ pub fn kill(paths: &Paths, record: Option<&Record>, waited_ms: u64) -> Result<()
     let record = record.ok_or_else(|| {
         format!("the daemon did not stop within {waited_ms} ms, and it left no record to kill it by; not killing it")
     })?;
+    record.wake_keeper();
     // One that does not check out may have ended just now, its keeper still at work.
     let killed = match record.kill() {
         Ok(()) => format!("process {} was killed", record.pid),
@@ -276,7 +376,8 @@ pub fn kill(paths: &Paths, record: Option<&Record>, waited_ms: u64) -> Result<()
         return Ok(());
     }
     Err(format!(
-        "the daemon did not stop within {waited_ms} ms, and {killed}; it, or what it started, is still there {} s later",
+        "the daemon did not stop within {waited_ms} ms, and {killed}; it, or its keeper {}, is still there {} s later",
+        record.keeper,
         KILL_WAIT.as_secs()
     ))
 }
@@ -288,30 +389,57 @@ pub(crate) fn clear<H: Harness>(dir: &Path) {
     }
 }
 
-/// Removes what a gone daemon left: the socket, its lock, the record and the scratch folders. Done under the start lock, so it cannot
-/// remove the files of a daemon another client is starting; skipped if that lock stays taken.
-pub(crate) fn clean<H: Harness>(paths: &Paths, dir: &Path) {
+/// What was left of the last session.
+#[derive(Default)]
+pub(crate) struct Settled {
+    /// How many processes a killed keeper had left, ended now.
+    pub(crate) ended: usize,
+    /// What could not be ended, and still runs.
+    pub(crate) left: Vec<Left>,
+}
+
+/// Ends what is left of the last session in `dir`, its scratch folders too. Only while holding the socket's lock.
+pub(crate) fn settle<H: Harness>(paths: &Paths, dir: &Path) -> Settled {
+    let settled = Record::read(paths).map(|mut last| {
+        last.left.retain(Left::runs);
+        Settled {
+            ended: last.end_marked(),
+            left: last.left,
+        }
+    });
+    clear::<H>(dir);
+    settled.unwrap_or_default()
+}
+
+/// Ends and removes what a gone daemon left, but its record while something runs on that could not be ended. Done under
+/// the start lock, so it cannot remove the files of a daemon another client is starting; skipped if that lock stays
+/// taken, or another daemon runs by now.
+pub(crate) fn clean<H: Harness>(paths: &Paths, dir: &Path) -> Settled {
     let Ok(start) = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(&paths.lock)
     else {
-        return;
+        return Settled::default();
     };
     let deadline = Instant::now() + Duration::from_secs(1);
     while start.try_lock().is_err() {
         if Instant::now() >= deadline {
-            return;
+            return Settled::default();
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    if !serving(paths) {
-        clear::<H>(dir);
-        for path in [&paths.socket, &paths.record, &paths.socket_lock] {
-            let _ = std::fs::remove_file(path);
-        }
+    let Ok(_held) = hold(paths) else {
+        return Settled::default();
+    };
+    let settled = settle::<H>(paths, dir);
+    let _ = std::fs::remove_file(&paths.socket);
+    if settled.left.is_empty() {
+        let _ = std::fs::remove_file(&paths.record);
     }
+    let _ = std::fs::remove_file(&paths.socket_lock);
+    settled
 }
 
 #[cfg(test)]

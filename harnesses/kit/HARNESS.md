@@ -103,34 +103,40 @@ code. A session directory belongs to one caller, and stopping it ends whatever d
   process group of its own, with no controlling terminal. The daemon has 10 s from there to `ready`, the harness's
   `open` included; when it fails, the client says why. Its environment and working directory are those of the client
   that started it, for its life: a later client's reach it in no way.
-- **Keeper.** However the daemon ends, by `stop`, a crash or a SIGKILL, everything it started ends with it, in
-  whatever process group or session: the keeper is the subreaper (`PR_SET_CHILD_SUBREAPER`) of it all, kills what is
-  left with SIGKILL, and holds `sock.lock` until nothing is. Then it removes `sock`, the record and the folders the
-  harness says end with the session (`Harness::SCRATCH`), such as a temporary profile. A harness whose `stop` leaves
-  something running on purpose, such as an application opened for a person, says so (`Harness::LEAVES`), and then only
-  a daemon that fails or is killed takes that with it. The daemon is killed when its keeper is: only then, or when
-  something does not die within 4 s of being killed, such as another user's process, does anything outlive the
-  session.
+- **Keeper.** However the daemon ends, by `stop`, a crash or a SIGKILL, everything it started ends with it, in whatever
+  process group or session: the keeper is the subreaper (`PR_SET_CHILD_SUBREAPER`) of it all, kills what is left with
+  SIGKILL, and holds `sock.lock` until nothing is. Then it removes `sock`, the record and the folders the harness says
+  end with the session (`Harness::SCRATCH`), such as a temporary profile. A session inside this one, which has a keeper
+  of its own, is given 2 s to do the same. A harness whose `stop` leaves something running on purpose, such as an
+  application opened for a person, says so (`Harness::LEAVES`), and then only a daemon that fails or is killed takes
+  that with it.
+- **Without its keeper.** A daemon whose keeper is killed, by any signal, ends as when its directory is removed. What it
+  started carries the record's nonce in its environment, as `HARNESS_SESSION`: the daemon, or if it was killed too the
+  next `stop` or start, kills every process that does. One that has cleared its environment is not found.
+- **What cannot be killed**, such as another user's process, is given 4 s, and is then in the record, as `left`. `stop`
+  names it and exits 1 until it has gone, whatever daemon has run there since.
 - **Identity.** Once its keeper holds `sock.lock`, the daemon writes `daemon.json`, mode 0600, created exclusively (a
-  stale one is removed first; holding the lock proves no daemon owns it): `{"pid", "start", "nonce"}`. `start` is the
-  process's start time in clock ticks since boot (`/proc/<pid>/stat` field 22), `nonce` 128 random bits it keeps in
-  memory. The keeper removes only the record of its own daemon.
+  stale one is removed first; holding the lock proves no daemon owns it): `{"pid", "start", "nonce", "keeper", "left"}`.
+  `start` is the process's start time in clock ticks since boot (`/proc/<pid>/stat` field 22), `nonce` 128 random bits,
+  `keeper` its keeper's pid.
 - **Environment.** The kit closes every process of the harness's own to its user's others as it starts
-  (`PR_SET_DUMPABLE`): they cannot read its environment, where a key may be, or its memory, or trace it. What a harness
-  runs is not closed, and has the daemon's environment unless the harness clears it. Root still reads it all.
+  (`PR_SET_DUMPABLE`): they cannot read its environment, where a key may be, or its memory, or trace it. That is the
+  first thing the program does, so one that watches for it can still read it in the moment before, and hold its memory
+  open from then on. Only the kernel closes that gap: install the binary so that its user may run it but not read it (owned
+  by root, mode 0711). What a harness runs is not closed, and has the daemon's environment unless the harness clears it.
+  Root still reads it all.
 - **Stop.** A harness says what its `stop` ends and what it leaves, as the command's description. `stop [--timeout MS]`,
   5000 by default, at most 600000, with any policy:
-  1. Asks the daemon over the socket, and waits until no one holds `sock.lock` and the recorded process is gone: then
-     nothing it started runs either.
+  1. Asks the daemon over the socket, once it has one if it is starting, and waits until no one holds `sock.lock` and
+     the recorded process is gone: then nothing it started runs either. A stopped keeper is sent SIGCONT.
   2. Past the deadline, kills the daemon with `SIGKILL`, and waits 5 s for its keeper to end the rest. It does so only
-     when the record's pid still runs with the record's start time, so a reused pid is never killed. When something
-     could not be ended, `stop` names it and exits 1.
+     when the record's pid still runs with the record's start time, so a reused pid is never killed. When something is
+     still there, `stop` says why and exits 1.
   3. Under `lock`, removes `sock`, `sock.lock` and `daemon.json` once no daemon holds the lock. `lock` and `log`
      stay: removing a lock file others may be waiting on would let two clients start two daemons.
 
   The reply is the daemon's own `stop` reply, `killed: …` or `no daemon is running`, all exit 0; exit 1 carries the
-  reason in `detail`. When the last daemon and its keeper were both killed, `no daemon is running` goes on to say that
-  what it started may still run. A client waiting on the killed daemon gets an error (1).
+  reason in `detail`. A client waiting on the killed daemon gets an error (1).
 
   The daemon serves one request at a time, so a `stop` during an action waits for it, unless the action asks whether
   one waits (see Daemon), and past the deadline kills: the harness then does not end its environment itself.

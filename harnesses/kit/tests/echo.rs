@@ -282,6 +282,21 @@ fn what_a_daemon_started_ends_with_it_though_it_is_killed() {
 }
 
 #[test]
+fn stop_ends_what_was_left_when_the_keeper_was_killed_too() {
+    let wedged = Wedged::start("keeper");
+    let killed = Command::new("kill")
+        .arg("-KILL")
+        .args(["keeper", "pid"].map(|which| wedged.record[which].to_string()))
+        .status();
+    assert!(killed.unwrap().success());
+    eventually("the daemon has ended", || !alive(wedged.pid()));
+    assert_eq!(running(&wedged.left), 3);
+    let (code, out, _) = wedged.stop("200");
+    assert_eq!(code, Some(0), "{out}");
+    assert_eq!(running(&wedged.left), 0, "{out}");
+}
+
+#[test]
 fn a_wait_ends_when_its_caller_goes_or_a_stop_comes() {
     let dir = std::path::Path::new("/tmp").join(format!("harness-kit-gone-{}", std::process::id()));
     let run = |args: &[&str]| {

@@ -245,7 +245,8 @@ pub fn run<H: Harness>(args: &Args) -> i32 {
         What::Daemon => {
             crate::daemon::panic_hook();
             // A session of its own again, so that nothing sent to the daemon's group reaches the keeper; and without
-            // the keeper no daemon, as nothing would end what it starts.
+            // the keeper no daemon, as nothing would end what it starts: see `daemon::end_with`, from which on it ends
+            // by itself.
             let _ = setsid();
             let _ = set_parent_process_death_signal(Some(Signal::KILL));
             let policy = args.policy.clone().unwrap_or_else(policy::none);
@@ -254,7 +255,19 @@ pub fn run<H: Harness>(args: &Args) -> i32 {
                 Err(e) => return unstarted::<H>(&mut std::io::stdout(), &e.to_string()),
             };
             match serve::<H>(&args.dir, policy, &mut client) {
-                Ok(()) => 0,
+                Ok(()) => {
+                    let paths = Paths::new(&args.dir);
+                    // In place of a keeper that was killed.
+                    if !serving(&paths) {
+                        if H::LEAVES
+                            && let Some(record) = Record::read(&paths)
+                        {
+                            record.leave(&paths);
+                        }
+                        let _ = session::clean::<H>(&paths, &args.dir);
+                    }
+                    0
+                }
                 Err(e) => unstarted::<H>(&mut client, &e.to_string()),
             }
         }
@@ -428,34 +441,36 @@ fn stop<H: Harness>(args: &Args, request: &Value) -> i32 {
         .unwrap_or(session::STOP_TIMEOUT_MS);
     let deadline = started + Duration::from_millis(timeout);
     let paths = Paths::new(&args.dir);
-    let before = std::fs::metadata(&paths.log).map_or(0, |log| log.len());
-    let record = Record::read(&paths);
+    let mut record = Record::read(&paths);
     let running = serving(&paths) || record.as_ref().is_some_and(|r| r.verify().is_ok());
-    // A daemon's keeper removes its record once all the daemon started has ended.
-    let killed = !running && record.is_some();
     let mut said = None;
-    if running && let Ok(stream) = UnixStream::connect(&paths.socket) {
-        let left = deadline.saturating_duration_since(Instant::now());
-        said = exchange(&stream, args, request, left).ok();
-    }
-    let ended = if !running {
-        Ok(session::Ended::None)
-    } else if session::wait_gone(&paths, record.as_ref(), deadline) {
-        Ok(session::Ended::Asked)
+    let ended = if running {
+        if let Some(record) = &record {
+            record.wake_keeper();
+        }
+        said = asked(args, request, deadline);
+        // The daemon may have been starting.
+        record = record.or_else(|| Record::read(&paths));
+        if session::wait_gone(&paths, record.as_ref(), deadline) {
+            Ok(session::Ended::Asked)
+        } else {
+            session::kill(&paths, record.as_ref(), timeout).map(|()| session::Ended::Killed)
+        }
     } else {
-        session::kill(&paths, record.as_ref(), timeout).map(|()| session::Ended::Killed)
+        Ok(session::Ended::None)
     };
     let ended = ended.and_then(|ended| {
-        if running && record.as_ref().is_some_and(|r| r.kept(&paths)) {
-            session::clean::<H>(&paths, &args.dir);
-            let log = log_tail(&paths.log, before);
-            return Err(format!(
-                "the daemon ended, but not all it started; its log since: {log}"
-            ));
+        let settled = session::clean::<H>(&paths, &args.dir);
+        if settled.left.is_empty() {
+            return Ok((ended, settled.ended));
         }
-        Ok(ended)
+        let left: Vec<String> = settled.left.iter().map(ToString::to_string).collect();
+        Err(format!(
+            "no daemon is running, but what it started and could not be killed is: {}",
+            left.join(", ")
+        ))
     });
-    let ended = match ended {
+    let (ended, more) = match ended {
         Ok(ended) => ended,
         Err(why) => {
             let code = fail::<H>(format_args!("{why}"));
@@ -465,12 +480,13 @@ fn stop<H: Harness>(args: &Args, request: &Value) -> i32 {
             return code;
         }
     };
-    session::clean::<H>(&paths, &args.dir);
     let said: Option<Reply> = said.and_then(|line| serde_json::from_str(line.trim_end()).ok());
     let reply = match (&ended, said) {
-        (session::Ended::None, _) if killed => Reply::new(
+        (session::Ended::None, _) if more > 0 => Reply::new(
             Reason::Done,
-            "no daemon is running; the last one and its keeper were killed, so what it started may still run",
+            format!(
+                "no daemon is running; ended what the last one left when its keeper was killed: {more} processes"
+            ),
         ),
         (session::Ended::None, _) => Reply::new(Reason::Done, "no daemon is running"),
         (session::Ended::Killed, _) => Reply::new(
@@ -497,6 +513,30 @@ fn stop<H: Harness>(args: &Args, request: &Value) -> i32 {
         Ok(()) => 0,
         Err(_) => UNPRINTED,
     }
+}
+
+/// The daemon's answer to a `stop`, by `deadline`. One that is starting has no socket yet; one that hangs may have so many
+/// clients waiting that connecting does too, so that is done from a thread.
+fn asked(args: &Args, request: &Value, deadline: Instant) -> Option<String> {
+    let (args, request) = (args.clone(), request.clone());
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let paths = Paths::new(&args.dir);
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let stream = loop {
+            match UnixStream::connect(&paths.socket) {
+                Ok(stream) => break stream,
+                Err(_) if serving(&paths) && !left().is_zero() => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return,
+            }
+        };
+        let _ = tell.send(exchange(&stream, &args, &request, left()).ok());
+    });
+    told.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
+        .flatten()
 }
 
 /// The daemon log's last lines past its first `from` bytes, at most `LOG_TAIL` bytes of them joined with ` | `.
@@ -547,7 +587,13 @@ fn connect(args: &Args) -> std::io::Result<UnixStream> {
         match UnixStream::connect(&paths.socket) {
             Err(e) if absent(&e) && serving(&paths) => {
                 if Instant::now() + pause >= deadline {
-                    return Err(e);
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "one holds {} and does not answer on its socket ({e}); stop it",
+                            args.dir.display()
+                        ),
+                    ));
                 }
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(Duration::from_millis(500));
@@ -576,7 +622,13 @@ fn start(args: &Args) -> std::io::Result<()> {
     // The daemon's output is a socket, so its `ready` line can be awaited with a timeout.
     let (ready, output) = UnixStream::pair()?;
     ready.set_read_timeout(Some(START_TIMEOUT))?;
-    let mut child = spawn(args, "serve", OwnedFd::from(output).into(), log.into())?;
+    let mut child = spawn(
+        args,
+        "serve",
+        OwnedFd::from(output).into(),
+        log.into(),
+        None,
+    )?;
     let mut line = String::new();
     match BufReader::new(&ready).read_line(&mut line) {
         Ok(_) if line.trim_end() == "ready" => Ok(()),
@@ -607,17 +659,21 @@ fn start(args: &Args) -> std::io::Result<()> {
 }
 
 /// Runs this program's `command` in the session of `args`, under its policy, which goes in on standard input: another
-/// user can read a process's arguments, and a policy may hold a password.
+/// user can read a process's arguments, and a policy may hold a password. What it starts is marked with `nonce`.
 pub(crate) fn spawn(
     args: &Args,
     command: &str,
     stdout: Stdio,
     stderr: Stdio,
+    nonce: Option<&str>,
 ) -> std::io::Result<Child> {
     let mut run = Process::new(std::env::current_exe()?);
     // The daemon outlives this client's working directory, so it gets the session's real path.
     run.arg("--dir").arg(args.dir.canonicalize()?);
     run.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
+    if let Some(nonce) = nonce {
+        run.env(session::MARK, nonce);
+    }
     let Some(policy) = &args.policy else {
         return run.arg(command).spawn();
     };

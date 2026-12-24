@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::inotify;
+use rustix::process::{PidfdFlags, getppid, pidfd_open, set_parent_process_death_signal};
 use serde_json::{Map, Value};
 
 use crate::session::{Record, STOP_TIMEOUT_MS};
@@ -97,14 +99,15 @@ pub fn serve<H: Harness>(dir: &Path, policy: Value, ready: &mut dyn Write) -> st
             format!("cannot write {}: {e}", paths.record.display()),
         )
     })?;
-    let mut harness = H::open(dir, &rules.policy_args).map_err(std::io::Error::other)?;
-    ready.write_all(b"ready\n").and_then(|()| ready.flush())?;
-    if let Err(e) = end_with_directory(dir, &paths, &listener, record) {
-        log(format_args!(
+    match end_with(dir, &paths, &listener, record) {
+        Err(e) if e.kind() != ErrorKind::NotFound => log(format_args!(
             "cannot watch {}, so the daemon would outlive it: {e}",
             dir.display()
-        ));
+        )),
+        watched => watched?,
     }
+    let mut harness = H::open(dir, &rules.policy_args).map_err(std::io::Error::other)?;
+    ready.write_all(b"ready\n").and_then(|()| ready.flush())?;
     let (queue, asked) = sync_channel(QUEUE);
     std::thread::Builder::new().spawn(move || accept(&listener, &rules, &queue))?;
     let mut out = Vec::with_capacity(64 * 1024);
@@ -117,16 +120,20 @@ pub fn serve<H: Harness>(dir: &Path, policy: Value, ready: &mut dyn Write) -> st
             }
             Ok(Err(e)) | Err(e) => {
                 let _ = guarded(|| harness.stop());
+                // The socket was shut: see `end_with`.
+                if e.kind() == ErrorKind::InvalidInput {
+                    return Ok(());
+                }
                 return Err(e);
             }
         }
     }
 }
 
-/// Ends the daemon once its session directory is removed, from a thread that blocks until then: no `stop` finds it any
-/// more. No request is taken from then on, so the session ends as on `stop`, unless a request holds it for longer than
+/// Ends the daemon once its session directory is removed, as no `stop` finds it any more, or its keeper is killed, as
+/// nothing would end what it starts, from a thread that blocks until then. No request is taken from then on, so the session ends as on `stop`, unless a request holds it for longer than
 /// `stop` would wait: then the daemon is killed as `stop` kills it.
-fn end_with_directory(
+fn end_with(
     dir: &Path,
     paths: &Paths,
     listener: &UnixListener,
@@ -148,11 +155,33 @@ fn end_with_directory(
         Some((found.dev(), found.ino()))
     };
     let mine = file(&held);
+    let keeper = getppid()
+        .ok_or(rustix::io::Errno::SRCH)
+        .and_then(|keeper| pidfd_open(keeper, PidfdFlags::empty()));
+    // Before Linux 5.3 there is no such descriptor, and the daemon is killed with its keeper.
+    if keeper.is_ok() {
+        set_parent_process_death_signal(None)?;
+    }
+    // One that had gone before had let go of the lock.
+    if !serving(paths) {
+        return Err(ErrorKind::NotFound.into());
+    }
     std::thread::Builder::new().spawn(move || {
         let mut events = [0u8; 4096];
         // The lock its keeper holds is removed by nobody else while it runs. Another at its path is another daemon's,
         // in a directory made since.
+        let mut keeper_gone = false;
         while mine.is_some() && file(&held) == mine {
+            let mut fds = vec![PollFd::new(&watch, PollFlags::IN)];
+            fds.extend(keeper.iter().map(|fd| PollFd::new(fd, PollFlags::IN)));
+            let _ = poll(&mut fds, None);
+            keeper_gone = fds.get(1).is_some_and(|fd| !fd.revents().is_empty());
+            if keeper_gone {
+                break;
+            }
+            if fds[0].revents().is_empty() {
+                continue;
+            }
             match watch.read(&mut events) {
                 Err(e) if e.kind() != ErrorKind::Interrupted => {
                     return log(format_args!("cannot watch the session directory: {e}"));
@@ -163,6 +192,9 @@ fn end_with_directory(
         let _ = listener.shutdown(Shutdown::Both);
         caller::stopping(&listener);
         std::thread::sleep(Duration::from_millis(STOP_TIMEOUT_MS));
+        if keeper_gone {
+            record.end_marked();
+        }
         if let Err(why) = record.kill() {
             log(format_args!("{why}"));
         }

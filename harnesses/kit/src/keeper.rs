@@ -6,16 +6,20 @@
 //! waits for. While the daemon runs, the keeper blocks in `wait` and reaps the orphans it is given.
 
 use std::collections::HashMap;
+use std::ffi::CString;
+use std::fs::File;
+use std::os::fd::AsRawFd as _;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use rustix::process::{Pid, WaitOptions, getpid, set_child_subreaper, wait};
 
 use crate::Harness;
 use crate::cli::{Args, spawn};
-use crate::daemon::{Paths, hold, log};
-use crate::session::{Process, Record, clear, kill_all, processes};
+use crate::daemon::{Paths, hold};
+use crate::session::{KEEPER, Left, Process, Record, clear, kill_all, nonce, processes, settle};
 
 /// How long what the daemon left is killed for, before the keeper gives up on what does not die, such as another
 /// user's process: less than `stop` waits.
@@ -25,13 +29,25 @@ const SWEEP: Duration = Duration::from_secs(4);
 /// leaves them and it ended by itself, and its scratch folders. Returns the daemon's exit status.
 pub(crate) fn keep<H: Harness>(args: &Args) -> std::io::Result<i32> {
     // Told from its daemon by name, so that `pkill` of the harness's name ends the daemon and leaves its keeper to work.
-    let _ = rustix::thread::set_name(c"harness-keeper");
+    let _ = rustix::thread::set_name(&CString::new(KEEPER)?);
+    let folder = File::open(&args.dir)?;
     let paths = Paths::new(&args.dir);
     let _held = hold(&paths)?;
+    // Whoever asked for this session has gone: a `stop` may have come since, and found none.
+    let client = std::io::stdout();
+    let mut client = [PollFd::new(&client, PollFlags::empty())];
+    if poll(&mut client, Some(&Timespec::default())).is_ok_and(|n| n > 0) {
+        return Err(std::io::Error::other("the client has gone"));
+    }
     set_child_subreaper(Some(getpid()))?;
-    // Left by a session whose keeper was killed.
-    clear::<H>(&args.dir);
-    let daemon = spawn(args, "daemon", Stdio::inherit(), Stdio::inherit())?;
+    let mut left = settle::<H>(&paths, &args.dir).left;
+    let daemon = spawn(
+        args,
+        "daemon",
+        Stdio::inherit(),
+        Stdio::inherit(),
+        Some(&nonce()),
+    )?;
     let pid = Pid::from_child(&daemon);
     let status = loop {
         match wait(WaitOptions::empty()) {
@@ -41,38 +57,38 @@ pub(crate) fn keep<H: Harness>(args: &Args) -> std::io::Result<i32> {
         }
     };
     let code = status.exit_status().unwrap_or(1);
-    let left = if H::LEAVES && code == 0 {
-        Vec::new()
-    } else {
-        sweep()
+    if !(H::LEAVES && code == 0) {
+        left.extend(sweep());
+    }
+    // Where the session's directory is by now. One that was removed has no record.
+    let dir = std::fs::read_link(format!("/proc/self/fd/{}", folder.as_raw_fd()))?;
+    let paths = Paths::new(&dir);
+    let Some(mut record) = Record::read(&paths) else {
+        return Ok(code);
     };
-    // The session's directory may have been removed since, and another made in its place, with a daemon of its own.
-    let record = Record::read(&paths).filter(|r| r.pid == daemon.id());
-    if record.is_some() {
-        clear::<H>(&args.dir);
-    }
-    if !left.is_empty() {
-        // The record stays, so that `stop` tells of it.
-        log(format_args!(
-            "still running after {} s of killing it: {}",
-            SWEEP.as_secs(),
-            left.join(", ")
-        ));
-        return Ok(1);
-    }
-    if let Some(record) = record {
+    clear::<H>(&dir);
+    if left.is_empty() {
         record.leave(&paths);
+        return Ok(code);
     }
-    Ok(code)
+    // The record stays, so that `stop` tells of it.
+    record.left = left;
+    record.write(&paths)?;
+    Ok(1)
 }
 
-/// Kills every descendant of this process until it has no child, and so no descendant, left: those that do not die,
-/// each as its name and pid.
-fn sweep() -> Vec<String> {
-    let until = Instant::now() + SWEEP;
+/// Kills every descendant of this process until it has no child, and so no descendant, left: those that do not die.
+/// Another session's keeper is given half the time to end by itself, once its daemon is killed: it has files to remove.
+fn sweep() -> Vec<Left> {
+    let began = Instant::now();
     let mut pause = Duration::from_millis(1);
     loop {
-        kill_all(descendants());
+        let keepers_too = began.elapsed() > SWEEP / 2;
+        kill_all(
+            descendants()
+                .into_iter()
+                .filter(|p| keepers_too || !p.keeps()),
+        );
         loop {
             match wait(WaitOptions::NOHANG) {
                 Ok(Some(_)) | Err(Errno::INTR) => {}
@@ -80,18 +96,11 @@ fn sweep() -> Vec<String> {
                 Err(_) => return Vec::new(),
             }
         }
-        if Instant::now() >= until {
-            let left = descendants().into_iter().map(|p| {
-                let name = std::fs::read_to_string(format!("/proc/{}/comm", p.pid));
-                format!("{} ({})", name.unwrap_or_default().trim_end(), p.pid)
-            });
-            let left: Vec<String> = left.collect();
-            // `/proc` may hide a harness's own processes, which are closed to others (`hidepid`).
-            return if left.is_empty() {
-                vec!["a process that /proc hides".to_owned()]
-            } else {
-                left
-            };
+        if began.elapsed() >= SWEEP {
+            return descendants()
+                .into_iter()
+                .filter_map(Process::left)
+                .collect();
         }
         std::thread::sleep(pause);
         pause = (pause * 2).min(Duration::from_millis(50));
