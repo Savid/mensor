@@ -121,7 +121,6 @@ fn a_request_outside_the_policy_is_refused_with_nothing_started() {
 fn a_policy_that_cannot_run_stops_the_daemon_and_says_why() {
     let dir = tempfile::tempdir().unwrap();
     let model = |name: &str, api: &str, url: &str| json!({"name": name, "api": api, "url": url});
-    let tty = json!({"name": "tty", "path": "tty-harness", "env": ["COURT_CASE_UNSET"]});
     for (policy, why) in [
         (
             json!({"models": [
@@ -133,10 +132,6 @@ fn a_policy_that_cannot_run_stops_the_daemon_and_says_why() {
         (
             json!({"models": [model("a", "chat", "localhost:9/v1")]}),
             "http://",
-        ),
-        (
-            json!({"hands": [{"name": "plain", "harnesses": [tty]}]}),
-            "COURT_CASE_UNSET",
         ),
     ] {
         let (code, _, stderr) = harness(dir.path(), &policy, &["minds"]);
@@ -172,7 +167,7 @@ fn the_watch_socket_serves_128_watchers_and_cuts_one_whose_request_drags() {
     last.write_all(b"GET /v1/minds HTTP/1.1\r\n\r\n").unwrap();
     let mut answer = String::new();
     last.read_to_string(&mut answer).unwrap();
-    assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+    assert!(answer.starts_with("HTTP/1.1 503 too many"), "{answer}");
     for mut stream in slow {
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
@@ -236,12 +231,17 @@ fn two_sessions_under_one_policy_each_serve_a_watch_socket_of_their_own_in_its_f
     }
     let (code, reply, _) = harness(one.path(), &policy, &["minds"]);
     assert_eq!(code, 0, "{reply}");
-    let live: Vec<PathBuf> = std::fs::read_dir(&folder)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
-    assert_eq!(live.len(), 2, "{live:?}");
-    assert!(live.iter().all(|s| UnixStream::connect(s).is_ok()));
+    let live = || -> Vec<PathBuf> {
+        let folder = std::fs::read_dir(&folder).unwrap();
+        folder.map(|e| e.unwrap().path()).collect()
+    };
+    let began = Instant::now();
+    while live().len() > 2 {
+        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", live());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(live().len(), 2);
+    assert!(live().iter().all(|s| UnixStream::connect(s).is_ok()));
     for dir in [one.path(), two.path()] {
         let (code, _, _) = harness(dir, &policy, &["stop"]);
         assert_eq!(code, 0);

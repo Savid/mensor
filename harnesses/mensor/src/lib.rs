@@ -152,6 +152,8 @@ has one. An idle mind may have answered, failed or been interrupted: `mind_wait`
         let cwd =
             std::env::current_dir().map_err(|e| format!("cannot tell where this runs: {e}"))?;
         let policy = Policy::read(policy, &cwd)?;
+        policy.check()?;
+        policy.check()?;
         let id = random(8)?;
         let hands_base = policy.dir.clone().unwrap_or(cwd);
         let watch = (policy.watch.as_deref())
@@ -312,10 +314,11 @@ another mind"
         let again = if made.is_some() { " again" } else { "" };
         let mut reply = Reply::new(Reason::Done, "")
             .view(format!(
-                "{name} is made{again}: it asks {}, and its hand {} has joined, working in {}",
+                "{name} is made{again}: it asks {}, and its hand {} has joined, working in {}{}",
                 model.name,
                 template.name,
-                dir.display()
+                dir.display(),
+                template.unset()
             ))
             .facts(&json!({
                 "mind": deployment.client.fact(&status),

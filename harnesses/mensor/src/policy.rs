@@ -71,8 +71,8 @@ host's own. Models behind chat and responses share one url, and those behind mes
     ))
     .field(Field::int(
         "compact_at",
-        "The tokens a mind's conversation may hold before it is summed up (`--compact-at`): below the smallest context \
-of `models`. mensor's own if not given.",
+        "The tokens a mind's conversation may hold before it is summed up (`--compact-at`): the smallest context of \
+`models`, less room for the results of one step, up to 96 KiB, and a reply. mensor's own if not given.",
         1000,
         10_000_000,
     ))
@@ -171,6 +171,20 @@ impl Template {
         let every = self.harnesses.iter().flat_map(|h| &h.env);
         every.map(String::as_str)
     }
+
+    /// Those of them that are not set here, told for the end of a reply: `mensor hand` passes on the rest, and says
+    /// nothing of these.
+    pub(crate) fn unset(&self) -> String {
+        let mut unset: Vec<&str> = self.env().collect();
+        unset.retain(|name| std::env::var_os(name).is_none());
+        if unset.is_empty() {
+            return String::new();
+        }
+        format!(
+            "; not set here, so its harnesses go without: {}",
+            unset.join(", ")
+        )
+    }
 }
 
 /// A harness a hand runs.
@@ -204,7 +218,7 @@ impl Policy {
                 url: text(m, "url"),
             })
             .collect();
-        let policy = Policy {
+        Ok(Policy {
             mensor: policy.text("mensor").unwrap_or("mensor").to_owned(),
             models,
             hands: policy.objects("hands").iter().map(template).collect(),
@@ -214,14 +228,12 @@ impl Policy {
             mind_tools: policy.text("mind_tools").map(str::to_owned),
             dir: policy.text("dir").map(|d| cwd.join(d)),
             watch,
-        };
-        policy.check()?;
-        Ok(policy)
+        })
     }
 
     /// Why `mensor serve` and `mensor hand` could not run as the policy says, if they could not: a model or hand named
-    /// twice, a url that is none, an API at two places, or a harness's variable that is not set here.
-    fn check(&self) -> Result<(), String> {
+    /// twice, a url that is none, or an API at two places.
+    pub(crate) fn check(&self) -> Result<(), String> {
         let models = &self.models;
         for (i, model) in models.iter().enumerate() {
             if model.name.contains(',') || model.name.trim() != model.name {
@@ -232,7 +244,7 @@ impl Policy {
             }
             if !["http://", "https://"]
                 .iter()
-                .any(|scheme| model.url.starts_with(scheme))
+                .any(|scheme| model.url.to_ascii_lowercase().starts_with(scheme))
             {
                 return Err(format!(
                     "the model {}'s url {} starts with neither http:// nor https://",
@@ -263,16 +275,6 @@ impl Policy {
                 if h.harnesses[..j].iter().any(|o| o.name == harness.name) {
                     return Err(format!(
                         "the hand {} names the harness {} twice",
-                        h.name, harness.name
-                    ));
-                }
-                // `mensor hand` passes on what is set and says nothing of the rest.
-                if let Some(unset) =
-                    (harness.env.iter()).find(|name| std::env::var_os(name).is_none())
-                {
-                    return Err(format!(
-                        "the hand {} gives the harness {} the variable {unset}, which is not set here: a hand that \
-runs mensor-harness passes it on with --harness-env",
                         h.name, harness.name
                     ));
                 }
