@@ -213,7 +213,8 @@ impl Api {
     ) -> Result<T, Failure> {
         let (code, answer) = self
             .curl
-            .ask(method, path, body, until, RETRIES, RETRY_DELAY)?;
+            .ask(method, path, body, until, RETRIES, RETRY_DELAY)
+            .0?;
         if !(200..300).contains(&code) {
             return Err(problem(code, &answer, self.tokened));
         }
