@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 324" width="880" height="324" role="img" aria-label="A release, from a pushed tag vX.Y.Z. verify checks the tag names the workspace&#x27;s version, is annotated and on master, and is not released yet. ci runs every CI job, building static musl binaries for amd64 and arm64 and the image without pushing it. image pushes ghcr.io/savid/mensor as X.Y.Z, X.Y and latest, attested. release makes the GitHub Release: a tarball per architecture, SHA256SUMS, the attestation bundles, and the tag&#x27;s message as notes. A failure before the push publishes nothing: delete the tag, fix master and tag again. After it the version is out: re-run the failed jobs, or release the next patch.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 324" width="880" height="324" role="img" aria-label="A release, from a pushed tag vX.Y.Z. verify checks the tag names the workspace&#x27;s version, is annotated, is on a commit CI passed on master, and is not released yet. binaries builds static musl binaries for amd64 and arm64. image pushes ghcr.io/savid/mensor as X.Y.Z, X.Y and latest, attested. release makes the GitHub Release: a tarball per architecture, SHA256SUMS, the attestation bundles, and the tag&#x27;s message as notes. A failure before the push publishes nothing: delete the tag, fix master and tag again. After it the version is out: re-run the failed jobs, or release the next patch.">
   <title>Releasing</title>
   <style>
     svg {
@@ -77,19 +77,19 @@
   <text x="48" y="90"><tspan class="eyebrow">1  </tspan><tspan class="eyebrow">CHECKS</tspan></text>
   <text x="48" y="114" class="title mono">verify</text>
   <text x="48" y="142" class="lbl">the tag is v + the version</text>
-  <text x="48" y="162" class="lbl">annotated, on master</text>
+  <text x="48" y="162" class="lbl">annotated, CI green on master</text>
   <text x="48" y="182" class="lbl">not released before</text>
   <text x="48" y="202" class="lbl">decides latest and X.Y</text>
   <path class="wire k-faint" d="M219,142.0 L239,142.0" marker-end="url(#a-faint)"/>
 
-  <!-- ci -->
+  <!-- binaries -->
   <rect class="node k-plain" x="243" y="64" width="183" height="156" rx="12" filter="url(#lift)"/>
   <text x="259" y="90"><tspan class="eyebrow">2  </tspan><tspan class="eyebrow">BUILDS</tspan></text>
-  <text x="259" y="114" class="title mono">ci</text>
-  <text x="259" y="142" class="lbl">every CI job</text>
-  <text x="259" y="162" class="lbl">static musl binaries</text>
-  <text x="259" y="182" class="lbl">for amd64 and arm64</text>
-  <text x="259" y="202" class="lbl">the image, not pushed</text>
+  <text x="259" y="114" class="title mono">binaries</text>
+  <text x="259" y="142" class="lbl">static musl binaries</text>
+  <text x="259" y="162" class="lbl">for amd64 and arm64</text>
+  <text x="259" y="182" class="lbl">each on its own arch</text>
+  <text x="259" y="202" class="lbl">with no cache</text>
   <path class="wire k-faint" d="M430,142.0 L450,142.0" marker-end="url(#a-faint)"/>
 
   <!-- image -->

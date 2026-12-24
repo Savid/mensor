@@ -1,17 +1,23 @@
 name: Set up Rust
 description: >-
-  Installs the toolchain rust-toolchain.toml pins, and restores what earlier
-  runs of the job built: the dependencies, and the tools `make tools`
-  installs.
+  Installs the toolchain rust-toolchain.toml pins, shellcheck and cargo-deny,
+  and restores the dependencies the job built on master.
 runs:
   using: composite
   steps:
+    # Without debug info, which nobody reads here, the tests build in two
+    # thirds of the time. A panic still names its line.
     - shell: bash
-      run: rustup toolchain install
-    # A cache is keyed by its job, the compiler and the lockfile, and here by
-    # the Makefile too, which holds the tools' versions. Only master saves
-    # one, so a pull request reads a cache and never writes it.
+      run: |
+        echo CARGO_PROFILE_DEV_DEBUG=0 >> "$GITHUB_ENV"
+        rustup toolchain install
+        .github/fetch.sh 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754 \
+          https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz
+        # The version `make tools` compiles.
+        .github/fetch.sh 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f \
+          https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
+    # A cache is keyed by its job, the compiler and the lockfile. Only master
+    # saves one, so a pull request reads a cache and never writes it.
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
-        key: ${{ hashFiles('Makefile') }}
         save-if: ${{ github.ref == 'refs/heads/master' }}

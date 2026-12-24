@@ -39,6 +39,7 @@ the `Store` trait or its suite (`crates/mind/src/suite.rs`), or how
 `crates/mensor` picks its store.
 While iterating, test the crate you touched: `cargo test -p mensor-mind`.
 After changing `harnesses/desktop`, also run `make test-desktop` in Docker.
+CI runs each of them for a change that needs it.
 
 ## Layout
 
@@ -74,11 +75,9 @@ After changing `harnesses/desktop`, also run `make test-desktop` in Docker.
   minds.
 - Neither side depends on the other: `make boundary` checks both, over
   every dependency a crate reaches with every feature on, the relative
-  paths a tracked file names, and symlinks. `make boundary-isolated`, in
-  CI, builds each side without the other's folder, so it also catches a
-  path built at compile time, by `concat!` or a build script: do not build
-  one. A package's side is its folder, `crates/` or `harnesses/`, never
-  its name.
+  paths a tracked file names, and symlinks. It does not catch a path built
+  at compile time, by `concat!` or a build script: do not build one. A
+  package's side is its folder, `crates/` or `harnesses/`, never its name.
 - The two sides share one lock, toolchain and `deny.toml`, so a harness
   that adds a second version of a crate mensor uses fails `make deny`.
 - `test-tty`, in both `check-mensor` and `check-harnesses`, builds
@@ -89,7 +88,7 @@ After changing `harnesses/desktop`, also run `make test-desktop` in Docker.
   mensor-harness runs it outside its tests, as a program.
 - The browser and Android page tests need `CHROMIUM_BIN`. The Android page
   tests also use `timeout`. The tty tests need zsh and `make lint` needs
-  shellcheck. CI provides these for `make check`.
+  shellcheck. CI provides these.
 - A harness follows its own `AGENTS.md` and `README.md` too. It takes the
   workspace lints, and is built with `--profile harness` (opt-level 3),
   not the size-built release profile.
@@ -103,17 +102,22 @@ After changing `harnesses/desktop`, also run `make test-desktop` in Docker.
 - `deny.toml` is what `make deny` holds dependencies to. A new licence must
   be permissive. A second version of a crate fails until it is fixed or its
   older version joins `skip` with the reason.
-- `.github/workflows/ci.yml` runs `make check`, `make test-cloudflare`,
-  `make test-postgres`, `make test-desktop`, actionlint and zizmor, builds the static binaries
-  for amd64 and arm64 and android-harness for the phone, and builds the image
-  from them without pushing it. The macOS job runs
-  `harnesses/desktop/macos/build.sh` for the Swift helper and display-free tests.
-  Actions are pinned by commit, tools by version, and the images a release
-  is built from by digest.
-- A release is a `vX.Y.Z` tag on master. `.github/workflows/release.yml`
-  runs CI on it, then publishes CI's binaries in a GitHub Release and the
-  image built from them to `ghcr.io/savid/mensor`, and attests the tarballs
-  and the image. Nothing is published from a machine. See
+- `.github/workflows/ci.yml` runs only the jobs a change needs: its
+  `changes` job matches the files a PR changes, or on master those changed
+  since the last release, to `make check-mensor`, `check-harnesses`,
+  `test-desktop`, `test-macos`, `test-cloudflare`, `test-postgres`,
+  `build-android`, the static binaries, the image, and actionlint and
+  zizmor. A new folder, or a crate the worker or a store comes to build on,
+  joins its patterns. A job that is skipped counts as passed.
+- Only a change to the desktop's Swift helper waits for a Mac.
+- Actions are pinned by commit, tools by version, and the images a release
+  is built from by digest. cargo-deny's version is in the `Makefile` and in
+  `.github/actions/setup-rust`: change both.
+- A release is a `vX.Y.Z` tag on a commit CI passed on master.
+  `.github/workflows/release.yml` checks that it did, builds the binaries
+  (`binaries.yml`, which CI runs too), publishes them in a GitHub Release
+  and the image built from them to `ghcr.io/savid/mensor`, and attests the
+  tarballs and the image. Nothing is published from a machine. See
   `docs/releasing.md`.
 - The root `Dockerfile` is the one image. Its header says how it gets the
   same static binary whether built from the repo or for a release.
