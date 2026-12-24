@@ -11,6 +11,7 @@ pub mod conformance;
 pub mod curl;
 pub mod daemon;
 pub mod golden;
+mod keeper;
 pub mod known;
 pub mod policy;
 pub mod reply;
@@ -40,6 +41,12 @@ pub trait Harness: Sized {
     const ABOUT: &'static str;
     /// What `stop` ends and what it leaves, as its description: a caller must be able to tell before it asks.
     const STOPS: &'static str;
+    /// Whether what the session started, such as an application opened for a person, runs on after a `stop` the daemon
+    /// answered. Otherwise everything ends with the daemon; when the daemon is killed, everything does in any case.
+    const LEAVES: bool = false;
+    /// Folders in the session directory that end with the session, such as a browser's temporary profile: removed once
+    /// all it started has ended, though the daemon was killed.
+    const SCRATCH: &'static [&'static str] = &[];
 
     /// The harness's commands. The kit adds `stop`.
     fn commands() -> Vec<Spec>;

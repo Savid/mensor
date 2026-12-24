@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use serde_json::Value;
 
@@ -122,8 +123,31 @@ fn alive(pid: u64) -> bool {
     })
 }
 
-/// A session whose daemon is stuck in `hang`, with its client waiting in the background.
+/// How many processes run whose arguments hold `text`.
+fn running(text: &str) -> usize {
+    let all = std::fs::read_dir("/proc").unwrap().flatten();
+    all.filter(|p| {
+        // A process that has exited and is not reaped yet has none.
+        std::fs::read(p.path().join("cmdline"))
+            .is_ok_and(|line| String::from_utf8_lossy(&line).contains(text))
+    })
+    .count()
+}
+
+/// Fails unless `done` comes true within 10 s.
+fn eventually(what: &str, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "not yet: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// A session whose daemon is stuck in `hang`, with its client waiting in the background, and three processes left by
+/// what it started: in a process group of their own, in a session of their own, and in one whose parent has gone.
 struct Wedged {
+    /// What their arguments hold, and no other process's.
+    left: String,
     dir: PathBuf,
     client: std::process::Child,
     record: Value,
@@ -131,11 +155,19 @@ struct Wedged {
 
 impl Wedged {
     fn start(name: &str) -> Wedged {
+        static NEXT: AtomicU32 = AtomicU32::new(10);
         let dir =
             std::path::Path::new("/tmp").join(format!("harness-kit-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        let left = format!("300.{}{}", std::process::id(), NEXT.fetch_add(1, Relaxed));
         let client = Command::new(echo())
-            .env("ECHO_HARNESS_HANG", "1")
+            .env(
+                "ECHO_HARNESS_HANG",
+                format!(
+                    "mkdir {}/scratch; s='sleep {left}'; $s & setsid $s & (setsid $s &)",
+                    dir.display()
+                ),
+            )
             .arg("--dir")
             .arg(&dir)
             .arg("hang")
@@ -144,20 +176,12 @@ impl Wedged {
             .spawn()
             .unwrap();
         let record_path = dir.join("daemon.json");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let record = loop {
-            if let Some(record) = std::fs::read_to_string(&record_path)
-                .ok()
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            {
-                break record;
-            }
-            assert!(std::time::Instant::now() < deadline, "no daemon started");
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        };
-        // Let the hang request reach the daemon.
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        eventually("the daemon hangs", || {
+            running(&format!("sleep\0{left}")) == 3
+        });
+        let record = serde_json::from_str(&std::fs::read_to_string(record_path).unwrap()).unwrap();
         Wedged {
+            left,
             dir,
             client,
             record,
@@ -182,6 +206,11 @@ impl Wedged {
                 + &String::from_utf8_lossy(&out.stderr),
             started.elapsed(),
         )
+    }
+
+    /// How many of the daemon, its keeper and what they started run.
+    fn running(&self) -> usize {
+        running(&self.left) + running(self.dir.to_str().unwrap())
     }
 
     fn forge(&self, record: &Value) {
@@ -212,12 +241,64 @@ fn stop_kills_a_wedged_daemon_within_its_timeout() {
     assert_eq!(code, Some(0), "{out}");
     assert!(out.contains("killed"), "{out}");
     assert!(took < std::time::Duration::from_secs(4), "{took:?}");
-    assert!(!alive(pid));
+    assert_eq!(
+        running(&wedged.left),
+        0,
+        "stop left what the daemon started"
+    );
     for left in ["sock", "sock.lock", "daemon.json"] {
         assert!(!wedged.dir.join(left).exists(), "{left} is still there");
     }
     // The client waiting on the hang hears the daemon go.
     assert_ne!(wedged.client.wait().unwrap().code(), Some(0));
+}
+
+#[test]
+fn what_a_daemon_started_ends_with_it_though_it_is_killed() {
+    let mut wedged = Wedged::start("killed");
+    let killed = Command::new("kill")
+        .args(["-KILL", &wedged.pid().to_string()])
+        .status();
+    assert!(killed.unwrap().success());
+    let _ = wedged.client.wait();
+    eventually("everything has ended", || wedged.running() == 0);
+    assert!(!wedged.dir.join("scratch").exists());
+    let (code, out, _) = wedged.stop("200");
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("\"no daemon is running\""), "{out}");
+}
+
+#[test]
+fn another_process_of_the_user_reads_neither_the_environment_nor_the_policy() {
+    let dir = std::path::Path::new("/tmp").join(format!("harness-kit-key-{}", std::process::id()));
+    let word = format!("hunter{}", std::process::id());
+    std::fs::create_dir_all(&dir).unwrap();
+    let policy = dir.join("policy.json");
+    std::fs::write(&policy, format!(r#"{{"deny":["{word}"]}}"#)).unwrap();
+    let run = |args: &[&str]| {
+        let mut command = Command::new(echo());
+        command.arg("--dir").arg(&dir).args(args);
+        command.output().unwrap().status.code()
+    };
+    let policy = format!("@{}", policy.display());
+    assert_eq!(run(&["--policy", &policy, "say", &word]), Some(64));
+    let mut closed = 0;
+    for process in std::fs::read_dir("/proc").unwrap().flatten() {
+        let line = std::fs::read(process.path().join("cmdline")).unwrap_or_default();
+        let line = String::from_utf8_lossy(&line);
+        assert!(!line.contains(&word), "{line}");
+        if line.contains(dir.to_str().unwrap()) {
+            let read = std::fs::read(process.path().join("environ"));
+            assert_eq!(
+                read.unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            closed += 1;
+        }
+    }
+    assert_eq!(closed, 2, "the daemon and its keeper");
+    assert_eq!(run(&["stop"]), Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -246,14 +327,7 @@ fn stop_never_kills_a_reused_pid() {
 fn a_daemon_ends_with_its_directory_even_while_a_request_holds_it() {
     let wedged = Wedged::start("removed");
     std::fs::remove_dir_all(&wedged.dir).unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while alive(wedged.pid()) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "it outlived its directory"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    eventually("everything has ended", || wedged.running() == 0);
 }
 
 #[test]
@@ -273,6 +347,9 @@ fn stop_with_no_daemon_exits_0() {
 #[test]
 fn a_daemon_that_cannot_open_is_reported_at_once() {
     let dir = std::path::Path::new("/tmp").join(format!("harness-kit-fail-{}", std::process::id()));
+    // On a full disk, no log keeps why.
+    std::fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink("/dev/full", dir.join("log")).unwrap();
     let began = std::time::Instant::now();
     let out = Command::new(echo())
         .arg("--dir")

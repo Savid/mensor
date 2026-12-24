@@ -126,6 +126,7 @@ impl Harness for Desktop {
         "A shared desktop. Look for accessible elements or take a screenshot before input.";
     const STOPS: &'static str = "End this session with the desktop. Its windows are left as they are, but an \
 app it opened may close if an action is still under way.";
+    const LEAVES: bool = true;
 
     fn commands() -> Vec<Spec> {
         spec::commands()

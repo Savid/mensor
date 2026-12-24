@@ -67,7 +67,8 @@ on Android has it too). Without `setsid` the program runs in its own process gro
 `facts.ctty` is false: Ctrl-C typed as `\x03` then reaches nothing.
 
 The program's exit is waited for on a pidfd (Linux 5.3 and later), with a short bounded retry on older kernels.
-`stop` sends SIGHUP to the program's process group, then SIGKILL to what is left, so background jobs end with it.
+`stop` sends SIGHUP to the program's process group, then SIGKILL to what is left, so background jobs end with it, and so
+does what has moved to a session of its own (`setsid`, a daemon).
 
 ## Building
 

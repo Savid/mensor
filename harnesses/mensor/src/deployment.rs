@@ -2,9 +2,8 @@
 //! session directory and a token held in this process's memory alone, and one `mensor hand` per mind, holding a token
 //! made for that mind alone.
 //!
-//! The host is in this daemon's process group, so the kit's SIGKILL of the group ends it. Each hand leads a group of its
-//! own, outside that SIGKILL. Both are started through `setpriv --pdeathsig TERM`, so however this daemon ends, a
-//! SIGKILL included, each is sent the SIGTERM it ends on.
+//! The host and the hands are started through `setpriv --pdeathsig TERM`, so however this daemon ends, a SIGKILL
+//! included, each is sent the SIGTERM it ends on, and harness-kit then kills what is left.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -19,7 +18,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use harness_kit::session::kill_strays;
 use harness_kit::{Reason, Reply};
 use minds_client::Client;
 use minds_client::api::{Api, Failure, Status};
@@ -519,8 +517,6 @@ impl Deployment {
             end(&mut [&mut self.host], HOST_GRACE);
             left.join().unwrap_or_default()
         });
-        // The commands of a hand that died, each in a process group of its own.
-        kill_strays();
         (hands.len(), left)
     }
 }

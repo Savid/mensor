@@ -141,7 +141,6 @@ templates and models `mind_make` may use, and this session's watch socket if the
     }
 
     fn open(dir: &Path, policy: &Args) -> Result<Mensor, String> {
-        undumpable()?;
         let cwd =
             std::env::current_dir().map_err(|e| format!("cannot tell where this runs: {e}"))?;
         let policy = Policy::read(policy, &cwd)?;
@@ -594,20 +593,6 @@ fn listed(names: &[&str]) -> String {
     } else {
         names.join(", ")
     }
-}
-
-/// Keeps this user's other processes, the commands of the hands that call this harness among them, from reading this
-/// daemon's memory, where the host's token is.
-#[cfg(target_os = "linux")]
-fn undumpable() -> Result<(), String> {
-    use rustix::process::{DumpableBehavior, set_dumpable_behavior};
-    set_dumpable_behavior(DumpableBehavior::NotDumpable)
-        .map_err(|e| format!("cannot close this process to its user's other processes: {e}"))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn undumpable() -> Result<(), String> {
-    Ok(())
 }
 
 /// `bytes` random bytes as hex, from the system's random source.

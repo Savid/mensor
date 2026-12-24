@@ -91,8 +91,7 @@ The daemon does not start where it runs, `dir` or `watch` is not a UTF-8 path, s
   before it makes the token, so the commands of the hands that call it, run as the same user, cannot read it. It
   goes to `curl` on its standard input, as mind-harness's token does, and `curl` is not closed so: a command that
   can trace a process of its user reads it there while a request runs. `curl` is given no credential of the daemon's
-  environment, and no proxy, the host being here; it asks only while the host runs. The client a caller runs is closed
-  to nobody: whoever holds a credential in the shell that starts it shows it to its user's other processes.
+  environment, and no proxy, the host being here; it asks only while the host runs.
 - **A mind's hand** holds a token for that mind and its children alone, and runs its commands without it, as every
   `mensor hand` does.
 
@@ -128,17 +127,16 @@ however it ends.
   harness sessions' `stop` at once, each killed at 12 s; a hand that has not ended within 13 s is killed with
   SIGKILL. A hand that died before, or is killed so, leaves its harness sessions running: `mind_end` runs the `stop` of
   each, the hand's clones' too, and is bound, naming them, when one could not be made sure of. A command such a hand was
-  running may still run, as `mind_end` says: `stop` ends it, unless the daemon has to be killed.
+  running may still run, as `mind_end` says: `stop` ends it.
 - **The host's end**, if it dies by itself, ends its hands at once, and the request under way with an error. Every request after
   it says so too, until `stop`.
 - **`stop`** asks every hand to end the same way, and then the host, within the 5 s the kit's `stop` waits: a hand
   that has not ended within 3 s is killed with SIGKILL, and the host 1 s after. Beside the host, the harness sessions of
   hands that died are stopped, and one that could not be made sure of is named.
 - **A `stop` during a request**, as when the hand that called it ends mid-`mind_ask`, cannot be served, since the
-  daemon serves one request at a time. Past `stop --timeout`, the kit kills the daemon's group with SIGKILL: the
-  host with it. The hands are outside that group, and the daemon's death sends each the SIGTERM it ends on cleanly,
-  its harness sessions and commands with it.
-- **A daemon killed alone**, as by the system, likewise takes the host and every hand with it.
+  daemon serves one request at a time. Past `stop --timeout`, the kit kills the daemon with SIGKILL, and then everything
+  it started: the host, every hand, and their harness sessions and commands.
+- **A daemon killed alone**, as by the system, likewise takes all of them with it.
 
 ## Sockets
 

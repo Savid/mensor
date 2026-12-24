@@ -8,7 +8,8 @@
 //! A client command connects to `<dir>/sock`, sends one request line, prints the reply's view (or, with `--json`, the
 //! reply object) and exits with its code. When nothing answers it takes `flock(<dir>/lock)`, checks again, and starts
 //! `serve` detached, in its own session and process group, with its log at `<dir>/log`, waiting for the daemon's
-//! `ready` line. `stop` ends the daemon, killing it if it must (see `session`).
+//! `ready` line. `serve` is the daemon's keeper (see `keeper`), which runs `daemon`. `stop` ends the daemon, killing it
+//! if it must (see `session`).
 
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -16,16 +17,19 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, Stdio};
+use std::process::{Child, Command as Process, Stdio};
 use std::time::{Duration, Instant};
 
+use rustix::process::{
+    DumpableBehavior, Signal, set_dumpable_behavior, set_parent_process_death_signal, setsid,
+};
 use serde_json::Value;
 
 use crate::daemon::{Paths, REQUEST_MAX, request, request_object, serve, serving};
 use crate::reply::{REPLY_MAX, Reason, Reply, UNPRINTED, UNREACHED};
 use crate::session::{self, Record};
 use crate::spec::from_command_line;
-use crate::{ACTION_MAX_MS, Harness, policy, schema, specs};
+use crate::{ACTION_MAX_MS, Harness, keeper, policy, schema, specs};
 
 /// Longest a client waits for a daemon it started, or for a busy one to accept it.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -54,8 +58,10 @@ pub enum What {
     Request(Value),
     /// The schema of every command and the policy.
     Schema,
-    /// Run as the daemon.
+    /// Run the daemon, and end what it started once it has gone.
     Serve,
+    /// Run as the daemon, for its keeper.
+    Daemon,
 }
 
 fn usage_line<H: Harness>() -> String {
@@ -92,11 +98,12 @@ pub fn parse<H: Harness>(args: &[String]) -> Result<Args, String> {
     };
     let operands: Vec<String> = rest.cloned().collect();
     let what = match command {
-        "schema" | "serve" if !operands.is_empty() => {
+        "schema" | "serve" | "daemon" if !operands.is_empty() => {
             return Err(format!("{command} takes no arguments"));
         }
         "schema" => What::Schema,
         "serve" => What::Serve,
+        "daemon" => What::Daemon,
         "request" => match operands.as_slice() {
             [object] => {
                 let value: Value = serde_json::from_str(object)
@@ -150,6 +157,9 @@ fn stops(what: &What) -> bool {
 
 /// The whole program for harness `H`: parses `std::env::args`, runs, and returns the exit code.
 pub fn main<H: Harness>() -> i32 {
+    // First of all, this process is closed to its user's others: a key in its environment is not theirs to read there.
+    // What it runs is not closed.
+    let _ = set_dumpable_behavior(DumpableBehavior::NotDumpable);
     let mut args = Vec::new();
     for arg in std::env::args_os().skip(1) {
         match arg.into_string() {
@@ -220,17 +230,27 @@ pub fn run<H: Harness>(args: &Args) -> i32 {
             }
         }
         What::Serve => {
-            crate::daemon::panic_hook();
-            // Its own session and process group, with no controlling terminal, so `stop` can kill all it started.
-            // A process that already leads a group, such as a shell's job, cannot, and stays the leader it is.
-            let _ = rustix::process::setsid();
+            // Its own session and process group, with no controlling terminal. A process that already leads a group,
+            // such as a shell's job, cannot, and stays the leader it is.
+            let _ = setsid();
             if let Err(e) = private_dir(&args.dir) {
-                return fail::<H>(format_args!("cannot make {}: {e}", args.dir.display()));
+                return unstarted::<H>(&format!("cannot make {}: {e}", args.dir.display()));
             }
+            match keeper::keep::<H>(args) {
+                Ok(code) => code,
+                Err(e) => unstarted::<H>(&e.to_string()),
+            }
+        }
+        What::Daemon => {
+            crate::daemon::panic_hook();
+            // A session of its own again, so that nothing sent to the daemon's group reaches the keeper; and without
+            // the keeper no daemon, as nothing would end what it starts.
+            let _ = setsid();
+            let _ = set_parent_process_death_signal(Some(Signal::KILL));
             let policy = args.policy.clone().unwrap_or_else(policy::none);
             match serve::<H>(&args.dir, policy, &mut std::io::stdout()) {
                 Ok(()) => 0,
-                Err(e) => fail::<H>(format_args!("{e}")),
+                Err(e) => unstarted::<H>(&e.to_string()),
             }
         }
         What::Request(request) => client::<H>(args, request),
@@ -240,6 +260,13 @@ pub fn run<H: Harness>(args: &Args) -> i32 {
 fn fail<H: Harness>(message: std::fmt::Arguments) -> i32 {
     let _ = writeln!(std::io::stderr(), "{}: {message}", H::NAME);
     UNREACHED
+}
+
+/// Fails a daemon or its keeper: in the log, and on standard output, where a client waits for `ready`, since a full disk
+/// takes no log.
+fn unstarted<H: Harness>(why: &str) -> i32 {
+    let _ = writeln!(std::io::stdout(), "{}: {}", H::NAME, one_line(why));
+    fail::<H>(format_args!("{why}"))
 }
 
 fn absent(e: &std::io::Error) -> bool {
@@ -389,33 +416,50 @@ fn stop<H: Harness>(args: &Args, request: &Value) -> i32 {
         .unwrap_or(session::STOP_TIMEOUT_MS);
     let deadline = started + Duration::from_millis(timeout);
     let paths = Paths::new(&args.dir);
+    let before = std::fs::metadata(&paths.log).map_or(0, |log| log.len());
     let record = Record::read(&paths);
     let running = serving(&paths) || record.as_ref().is_some_and(|r| r.verify().is_ok());
+    // A daemon's keeper removes its record once all the daemon started has ended.
+    let killed = !running && record.is_some();
     let mut said = None;
     if running && let Ok(stream) = UnixStream::connect(&paths.socket) {
         let left = deadline.saturating_duration_since(Instant::now());
         said = exchange(&stream, args, request, left).ok();
     }
     let ended = if !running {
-        session::Ended::None
+        Ok(session::Ended::None)
     } else if session::wait_gone(&paths, record.as_ref(), deadline) {
-        session::Ended::Asked
+        Ok(session::Ended::Asked)
     } else {
-        match session::kill(&paths, record.as_ref(), timeout) {
-            Ok(()) => session::Ended::Killed,
-            Err(why) => {
-                let code = fail::<H>(format_args!("{why}"));
-                if args.json {
-                    print_reply(&Reply::error(why));
-                }
-                return code;
+        session::kill(&paths, record.as_ref(), timeout).map(|()| session::Ended::Killed)
+    };
+    let ended = ended.and_then(|ended| {
+        if running && record.as_ref().is_some_and(|r| r.kept(&paths)) {
+            session::clean(&paths);
+            let log = log_tail(&paths.log, before);
+            return Err(format!(
+                "the daemon ended, but not all it started; its log since: {log}"
+            ));
+        }
+        Ok(ended)
+    });
+    let ended = match ended {
+        Ok(ended) => ended,
+        Err(why) => {
+            let code = fail::<H>(format_args!("{why}"));
+            if args.json {
+                print_reply(&Reply::error(why));
             }
+            return code;
         }
     };
     session::clean(&paths);
-    let none = ended == session::Ended::None;
     let said: Option<Reply> = said.and_then(|line| serde_json::from_str(line.trim_end()).ok());
-    let reply = match (ended, said) {
+    let reply = match (&ended, said) {
+        (session::Ended::None, _) if killed => Reply::new(
+            Reason::Done,
+            "no daemon is running; the last one and its keeper were killed, so what it started may still run",
+        ),
         (session::Ended::None, _) => Reply::new(Reason::Done, "no daemon is running"),
         (session::Ended::Killed, _) => Reply::new(
             Reason::Done,
@@ -432,8 +476,8 @@ fn stop<H: Harness>(args: &Args, request: &Value) -> i32 {
         serde_json::to_string(&reply)
             .map(|s| s + "\n")
             .unwrap_or_default()
-    } else if none {
-        "no daemon is running\n".to_owned()
+    } else if ended == session::Ended::None {
+        reply.stopped.detail.clone() + "\n"
     } else {
         human(&reply)
     };
@@ -455,20 +499,23 @@ fn log_tail(path: &Path, from: u64) -> String {
     match read {
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
-            let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-            if lines.is_empty() {
-                "nothing".to_owned()
-            } else {
-                lines.join(" | ")
-            }
+            Some(one_line(&text))
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| "nothing".to_owned())
         }
         Err(e) => format!("unreadable ({e})"),
     }
 }
 
-/// Connects to the daemon in `dir`, starting one under the directory lock if nothing answers. A refused connect while
-/// a daemon holds the socket's lock means its queue of waiting clients is full, so the client retries with growing
-/// pauses instead of starting another.
+/// The lines of `text` that hold something, joined with ` | `.
+fn one_line(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines.join(" | ")
+}
+
+/// Connects to the daemon in `dir`, starting one under the directory lock if nothing answers. A connect that fails while
+/// the socket's lock is held means that the daemon's queue of waiting clients is full, or that what the last daemon
+/// started is being ended, so the client retries with growing pauses instead of starting another.
 fn connect(args: &Args) -> std::io::Result<UnixStream> {
     let paths = Paths::new(&args.dir);
     match UnixStream::connect(&paths.socket) {
@@ -486,7 +533,7 @@ fn connect(args: &Args) -> std::io::Result<UnixStream> {
     let mut pause = Duration::from_millis(10);
     loop {
         match UnixStream::connect(&paths.socket) {
-            Err(e) if e.kind() == ErrorKind::ConnectionRefused && serving(&paths) => {
+            Err(e) if absent(&e) && serving(&paths) => {
                 if Instant::now() + pause >= deadline {
                     return Err(e);
                 }
@@ -517,43 +564,60 @@ fn start(args: &Args) -> std::io::Result<()> {
     // The daemon's output is a socket, so its `ready` line can be awaited with a timeout.
     let (ready, output) = UnixStream::pair()?;
     ready.set_read_timeout(Some(START_TIMEOUT))?;
-    let mut serve = Process::new(std::env::current_exe()?);
-    // The daemon outlives this client's working directory, so it gets the session's real path.
-    serve.arg("--dir").arg(args.dir.canonicalize()?);
-    if let Some(policy) = &args.policy {
-        serve.arg("--policy").arg(policy.to_string());
-    }
-    let mut child = serve
-        .arg("serve")
-        .stdin(Stdio::null())
-        .stdout(OwnedFd::from(output))
-        .stderr(log)
-        .spawn()?;
-    // The command keeps its own copy of the daemon's end of the socket: without this, a daemon that exits before
-    // `ready` leaves the line unanswered until the timeout.
-    drop(serve);
-    let failed = |why: &str| {
-        std::io::Error::other(format!(
-            "the daemon {why}: {}",
-            log_tail(&paths.log, before)
-        ))
-    };
+    let mut child = spawn(args, "serve", OwnedFd::from(output).into(), log.into())?;
     let mut line = String::new();
     match BufReader::new(&ready).read_line(&mut line) {
         Ok(_) if line.trim_end() == "ready" => Ok(()),
         Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-            let _ = child.kill();
+            // Its keeper then ends what it had started.
+            if !matches!(Record::read(&paths).map(|r| r.kill()), Some(Ok(()))) {
+                let _ = child.kill();
+            }
             let _ = child.wait();
-            Err(failed(&format!(
-                "did not start within {} s",
-                START_TIMEOUT.as_secs()
+            Err(std::io::Error::other(format!(
+                "the daemon did not start within {} s: {}",
+                START_TIMEOUT.as_secs(),
+                log_tail(&paths.log, before)
             )))
         }
         _ => {
             let _ = child.wait();
-            Err(failed("did not start"))
+            // It says why there, unless it panicked, which only the log tells.
+            let why = match line.trim_end() {
+                "" => log_tail(&paths.log, before),
+                why => why.to_owned(),
+            };
+            Err(std::io::Error::other(format!(
+                "the daemon did not start: {why}"
+            )))
         }
     }
+}
+
+/// Runs this program's `command` in the session of `args`, under its policy, which goes in on standard input: another
+/// user can read a process's arguments, and a policy may hold a password.
+pub(crate) fn spawn(
+    args: &Args,
+    command: &str,
+    stdout: Stdio,
+    stderr: Stdio,
+) -> std::io::Result<Child> {
+    let mut run = Process::new(std::env::current_exe()?);
+    // The daemon outlives this client's working directory, so it gets the session's real path.
+    run.arg("--dir").arg(args.dir.canonicalize()?);
+    run.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
+    let Some(policy) = &args.policy else {
+        return run.arg(command).spawn();
+    };
+    let mut child = run
+        .args(["--policy", "@/dev/stdin", command])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // One that has already ended says itself why.
+        let _ = stdin.write_all(policy.to_string().as_bytes());
+    }
+    Ok(child)
 }
 
 /// Prints a reply of the client's own as JSON; what cannot be printed is lost.

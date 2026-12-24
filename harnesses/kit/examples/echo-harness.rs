@@ -3,7 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::os::unix::process::CommandExt as _;
 use std::path::Path;
+use std::time::Duration;
 
 use harness_kit::{Args, Field, Harness, Known, Reason, Reply, Sessions, Spec, Trace};
 use serde::Serialize;
@@ -39,6 +41,9 @@ impl Harness for Echo {
     const ABOUT: &'static str = "Says back what it is told.";
     const STOPS: &'static str = "End the session: what was said is forgotten.";
 
+    // For the kit's tests only, which make it.
+    const SCRATCH: &'static [&'static str] = &["scratch"];
+
     fn commands() -> Vec<Spec> {
         let mut commands = vec![
             Spec::new("look", "Show what was said last."),
@@ -47,7 +52,8 @@ impl Harness for Echo {
                 .field(Field::int("times", "How many times, 1 to 5.", 1, 5))
                 .operand("text"),
         ];
-        // For the kit's tests only: a command that never returns, so `stop` has a wedged daemon to kill.
+        // For the kit's tests only: a command that never returns, so `stop` has a wedged daemon to kill, after it has
+        // run the variable's value as a script.
         if std::env::var_os("ECHO_HARNESS_HANG").is_some() {
             commands.push(Spec::new("hang", "Never return (tests only)."));
         }
@@ -64,8 +70,8 @@ impl Harness for Echo {
     }
 
     // Each daemon keeps its own lines; two sessions never touch each other.
-    fn sessions(_: &Args) -> Sessions {
-        Sessions::Independent
+    fn sessions(_: &Args) -> Result<Sessions, String> {
+        Ok(Sessions::Independent)
     }
 
     fn open(_: &Path, policy: &Args) -> Result<Echo, String> {
@@ -89,9 +95,16 @@ impl Harness for Echo {
         self.said = std::mem::take(&mut self.said).aged();
         match command {
             "look" => self.reply(Reason::Done, "", trace),
-            "hang" => loop {
-                std::thread::sleep(std::time::Duration::from_hours(1));
-            },
+            "hang" => {
+                let _ = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(std::env::var_os("ECHO_HARNESS_HANG").unwrap_or_default())
+                    .process_group(0)
+                    .status();
+                loop {
+                    std::thread::sleep(Duration::from_hours(1));
+                }
+            }
             "say" => {
                 let text = args.text("text").unwrap_or_default().to_owned();
                 let barred = text

@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 
 use crate::session::{Record, STOP_TIMEOUT_MS};
 use crate::spec::Spec;
-use crate::{Harness, Reply, policy, specs};
+use crate::{Args, Harness, Reply, policy, specs};
 
 /// Longest request line accepted, in bytes.
 pub const REQUEST_MAX: usize = 65536;
@@ -29,7 +29,7 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct Paths {
     /// The daemon's Unix socket.
     pub socket: PathBuf,
-    /// The lock held by the daemon that owns the socket.
+    /// The lock held by the keeper of the daemon that owns the socket, until all the daemon started has ended.
     pub socket_lock: PathBuf,
     /// The lock a client holds while it starts a daemon.
     pub lock: PathBuf,
@@ -61,7 +61,7 @@ pub struct Rules {
     /// The policy as given, which a request's `policy` must equal.
     pub policy: Value,
     /// The policy as checked.
-    pub policy_args: crate::Args,
+    pub policy_args: Args,
 }
 
 impl Rules {
@@ -78,55 +78,42 @@ impl Rules {
     }
 }
 
-/// Serves `H` in the session directory `dir`, with the startup `policy`, until a `stop`.
-/// Writes `ready` and a newline to `ready` once listening.
+/// Serves `H` in the session directory `dir`, whose socket's lock its keeper holds, with the startup `policy`, until a
+/// `stop`. Writes `ready` and a newline to `ready` once listening.
 pub fn serve<H: Harness>(dir: &Path, policy: Value, ready: &mut dyn Write) -> std::io::Result<()> {
     let rules = Rules::new::<H>(policy).map_err(std::io::Error::other)?;
     let paths = Paths::new(dir);
-    let (listener, _held) = bind(&paths)?;
+    let listener = bind(&paths)?;
     let record = Record::mine()?;
-    if let Err(e) = record.write(&paths) {
-        let _ = std::fs::remove_file(&paths.socket);
-        return Err(std::io::Error::new(
+    record.write(&paths).map_err(|e| {
+        std::io::Error::new(
             e.kind(),
             format!("cannot write {}: {e}", paths.record.display()),
-        ));
-    }
-    let mut harness = match H::open(dir, &rules.policy_args) {
-        Ok(h) => h,
-        Err(why) => {
-            record.leave(&paths);
-            return Err(std::io::Error::other(why));
-        }
-    };
-    if let Err(e) = ready.write_all(b"ready\n").and_then(|()| ready.flush()) {
-        record.leave(&paths);
-        return Err(e);
-    }
-    if let Err(e) = end_with_directory(dir, &paths, &listener, record.clone()) {
+        )
+    })?;
+    let mut harness = H::open(dir, &rules.policy_args).map_err(std::io::Error::other)?;
+    ready.write_all(b"ready\n").and_then(|()| ready.flush())?;
+    if let Err(e) = end_with_directory(dir, &paths, &listener, record) {
         log(format_args!(
             "cannot watch {}, so the daemon would outlive it: {e}",
             dir.display()
         ));
     }
-    let mut line = Vec::with_capacity(1024);
     let mut out = Vec::with_capacity(64 * 1024);
-    let result = loop {
+    loop {
         match listener.accept() {
-            Ok((stream, _)) if answer(&stream, &mut harness, &rules, &mut line, &mut out) => {
-                break Ok(());
+            Ok((stream, _)) => {
+                if answer(&stream, &mut harness, &rules, &mut out) {
+                    return Ok(());
+                }
             }
-            Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) => {
                 let _ = guarded(|| harness.stop());
-                break Err(e);
+                return Err(e);
             }
         }
-    };
-    drop(harness);
-    record.leave(&paths);
-    result
+    }
 }
 
 /// Ends the daemon once its session directory is removed, from a thread that blocks until then: no `stop` finds it any
@@ -156,7 +143,7 @@ fn end_with_directory(
     let mine = file(&held);
     std::thread::Builder::new().spawn(move || {
         let mut events = [0u8; 4096];
-        // The lock this daemon holds is removed by nobody else while it runs. Another at its path is another daemon's,
+        // The lock its keeper holds is removed by nobody else while it runs. Another at its path is another daemon's,
         // in a directory made since.
         while mine.is_some() && file(&held) == mine {
             match watch.read(&mut events) {
@@ -180,14 +167,13 @@ fn answer<H: Harness>(
     stream: &UnixStream,
     harness: &mut H,
     rules: &Rules,
-    line: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) -> bool {
     let mut stopped = false;
-    let reply = match read_line(stream, line) {
+    let reply = match read_line(stream) {
         // A connection that sends nothing, such as a liveness probe, gets no reply.
-        Ok(0) => return false,
-        Ok(_) => match parse(line, rules) {
+        Ok(line) if line.is_empty() => return false,
+        Ok(line) => match parse(&line, rules) {
             Ok((name, _)) if name == "stop" => {
                 stopped = true;
                 guarded(|| harness.stop())
@@ -211,7 +197,7 @@ fn answer<H: Harness>(
 
 /// Decodes one request line, checks its policy, if it has one, is the daemon's, and checks it against its command's
 /// spec. `stop` goes through with any policy, so a caller with a new one can end the old daemon.
-pub fn parse(line: &[u8], rules: &Rules) -> Result<(String, crate::Args), String> {
+pub fn parse(line: &[u8], rules: &Rules) -> Result<(String, Args), String> {
     let end = line.iter().position(|&b| b == b'\n').unwrap_or(line.len());
     if end >= REQUEST_MAX {
         return Err(format!("a request line takes at most {REQUEST_MAX} bytes"));
@@ -230,7 +216,7 @@ pub fn parse(line: &[u8], rules: &Rules) -> Result<(String, crate::Args), String
 }
 
 /// Checks a request object against its command's spec.
-pub fn request(value: Value, specs: &[Spec]) -> Result<(String, crate::Args), String> {
+pub fn request(value: Value, specs: &[Spec]) -> Result<(String, Args), String> {
     let Value::Object(mut input) = value else {
         return Err("a request is a JSON object".to_owned());
     };
@@ -296,11 +282,11 @@ fn left(deadline: Instant) -> std::io::Result<Duration> {
         .ok_or_else(|| ErrorKind::TimedOut.into())
 }
 
-/// Reads one request line within `CLIENT_TIMEOUT` in all; returns the bytes read, 0 for a connection that sent
-/// nothing. A line over `REQUEST_MAX` bytes is cut there.
-fn read_line(mut stream: &UnixStream, line: &mut Vec<u8>) -> std::io::Result<usize> {
+/// Reads one request line within `CLIENT_TIMEOUT` in all; empty for a connection that sent nothing. A line over
+/// `REQUEST_MAX` bytes is cut there.
+fn read_line(mut stream: &UnixStream) -> std::io::Result<Vec<u8>> {
     let deadline = Instant::now() + CLIENT_TIMEOUT;
-    line.clear();
+    let mut line = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
     while !line.contains(&b'\n') && line.len() <= REQUEST_MAX {
         stream.set_read_timeout(Some(left(deadline)?))?;
@@ -312,7 +298,7 @@ fn read_line(mut stream: &UnixStream, line: &mut Vec<u8>) -> std::io::Result<usi
             Err(e) => return Err(e),
         }
     }
-    Ok(line.len())
+    Ok(line)
 }
 
 /// Writes all of `out` to `stream` within `CLIENT_TIMEOUT` in all.
@@ -335,7 +321,7 @@ pub fn log(message: std::fmt::Arguments) {
     let _ = writeln!(std::io::stderr(), "harness: {message}");
 }
 
-/// Whether a daemon holds the socket's lock, so the socket is live.
+/// Whether a daemon's keeper holds the socket's lock: the daemon serves, or what it started has not all ended.
 pub fn serving(paths: &Paths) -> bool {
     OpenOptions::new()
         .write(true)
@@ -343,10 +329,8 @@ pub fn serving(paths: &Paths) -> bool {
         .is_ok_and(|file| file.try_lock().is_err())
 }
 
-/// Binds the listening socket, readable and writable by its owner only, and returns it with the lock the daemon
-/// holds for as long as it serves. A socket file nobody holds the lock for is stale and replaced; while a daemon
-/// holds it, binding fails with `AddrInUse`.
-pub fn bind(paths: &Paths) -> std::io::Result<(UnixListener, File)> {
+/// Takes the socket's lock, for as long as the file returned is open. While another holds it, `AddrInUse`.
+pub(crate) fn hold(paths: &Paths) -> std::io::Result<File> {
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -358,13 +342,19 @@ pub fn bind(paths: &Paths) -> std::io::Result<(UnixListener, File)> {
             format!("a daemon already answers on {}", paths.socket.display()),
         ));
     }
+    Ok(lock)
+}
+
+/// Binds the listening socket, readable and writable by its owner only, in place of a stale one: the keeper holds the
+/// socket's lock, so it is no other daemon's.
+fn bind(paths: &Paths) -> std::io::Result<UnixListener> {
     match std::fs::remove_file(&paths.socket) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
         _ => {}
     }
     let listener = UnixListener::bind(&paths.socket)?;
     std::fs::set_permissions(&paths.socket, Permissions::from_mode(0o600))?;
-    Ok((listener, lock))
+    Ok(listener)
 }
 
 #[cfg(test)]

@@ -184,6 +184,8 @@ impl Harness for Browser {
                                  act on, screenshots, tabs and history.";
     const STOPS: &'static str =
         "Close the browser, with every tab. The next command starts another.";
+    // The temporary profile.
+    const SCRATCH: &'static [&'static str] = &["browser"];
 
     fn commands() -> Vec<Spec> {
         vec![
