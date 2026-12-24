@@ -88,7 +88,7 @@ class _Direct:
             self.connection = self.pointer = self.manager = self.registry = None
 
     def status(self):
-        self.monitor()
+        self.workspace()
         for program in ("grim", "wtype"):
             if not shutil.which(program):
                 raise FileNotFoundError(errno.ENOENT, "missing", program)
@@ -96,9 +96,11 @@ class _Direct:
         return dict(capture=True, input=True)
 
     def capture(self):
-        monitor = self.monitor()
-        self.extent = tuple(round(monitor[k] / monitor["scale"]) for k in ("width", "height"))
-        return run("grim", "-s", "1", "-o", monitor["name"], "-t", "ppm", "-")
+        # Every output, as the layout has them, at the resolution of the sharpest one.
+        image = run("grim", "-t", "ppm", "-")
+        # The virtual pointer spans the same layout, in whatever units it is given.
+        self.extent = tuple(int(n) for n in image[:64].split(maxsplit=3)[1:3])
+        return image
 
     def chord(self, keys):
         modifiers = {"Control_L": "ctrl", "Shift_L": "shift", "Alt_L": "alt", "Super_L": "logo"}
@@ -281,12 +283,6 @@ def paste_if_empty(data, paste):
 
 
 class Hyprland(_Direct):
-    def monitor(self):
-        monitors = query("monitors")
-        if len(monitors) != 1 or monitors[0]["transform"] != 0:
-            raise RuntimeError("one unrotated monitor required")
-        return monitors[0]
-
     @staticmethod
     def _clients():
         for row in query("clients"):
@@ -328,13 +324,6 @@ def sway_query(name):
 
 
 class Sway(_Direct):
-    def monitor(self):
-        outputs = [o for o in sway_query("get_outputs") if o.get("active")]
-        if len(outputs) != 1 or outputs[0]["transform"] != "normal":
-            raise RuntimeError("one unrotated monitor required")
-        output = outputs[0]
-        return dict(output["rect"], scale=1, name=output["name"])
-
     def workspace(self):
         return next((w["name"][:80] for w in sway_query("get_workspaces") if w["focused"]), "")
 

@@ -36,7 +36,7 @@ if [[ $profile == xfce-web ]]; then
     docker exec "$gateway" grep -qx 'sleep' /proc/1/comm
     network=container:$gateway
 fi
-id=$(docker run -d --name "$name" --label "mensor.arch=${profile%-web}" --init \
+id=$(docker run -d --rm --name "$name" --label "mensor.arch=${profile%-web}" --init \
     --network "$network" --cap-drop ALL --security-opt no-new-privileges --read-only \
     --tmpfs /tmp:rw,mode=1777,size=384m --tmpfs /home/lab:rw,uid=1000,gid=1000,mode=700,size=512m \
     --shm-size=256m --pids-limit 512 --memory 2g --cpus 2 "$image" "${profile%-web}")

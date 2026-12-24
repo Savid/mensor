@@ -93,7 +93,7 @@ class _Portal:
             result = _request(self.bus, deadline, owner, "Start", "os",
                               self.handle, "")
             if not read_only and result.get("devices", 0) & 3 != 3:
-                raise RuntimeError("keyboard and pointer permission required")
+                raise RuntimeError("input was not shared, turn on Allow Remote Interaction in the permission dialog")
             if len(result.get("streams", [])) != 1:
                 raise RuntimeError("select one monitor in the desktop portal")
             self.node, properties = result["streams"][0]
@@ -130,7 +130,7 @@ class _Portal:
 
     def notify(self, event, *args):
         signature = {
-            "PointerMotionAbsolute": "udd", "PointerButton": "iu",
+            "PointerMotionAbsolute": "udd", "PointerMotion": "dd", "PointerButton": "iu",
             "PointerAxisDiscrete": "ui", "KeyboardKeysym": "iu"
         }[event]
         if event == "PointerMotionAbsolute":
@@ -315,8 +315,10 @@ class Wayland:
         session = self._active(connect=True)
         try:
             png = _frame(session)
-        except GLib.Error:
-            raise RuntimeError("desktop capture unavailable") from None
+        except (GLib.Error, RuntimeError):
+            # A monitor that changed its mode or scale ends the stream for good.
+            self.close()
+            raise RuntimeError("screen capture ended, take another screenshot to start it again") from None
         width, height = struct.unpack(">II", png[16:24])
         if not 0 < width * height <= 32_000_000:
             raise RuntimeError("monitor exceeds 32 megapixels")
@@ -340,7 +342,18 @@ class Wayland:
         logical = self.pixels if self.private else self.session.logical
         if not logical or min(logical) <= 0:
             raise RuntimeError("portal did not supply monitor geometry")
-        self._send("PointerMotionAbsolute", x * logical[0] / w, y * logical[1] / h)
+        lx, ly = x * logical[0] / w, y * logical[1] / h
+        if not self.private and "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":"):
+            # The portal means logical units and refuses any past the logical size, but Mutter
+            # divides what it is given by the scale again. Go as far as that reaches, then on
+            # with a relative step, which both take as logical.
+            ax, ay = min(x, logical[0] - 1), min(y, logical[1] - 1)
+            self._send("PointerMotionAbsolute", ax, ay)
+            step = lx - ax * logical[0] / w, ly - ay * logical[1] / h
+            if any(step):
+                self._send("PointerMotion", *step)
+        else:
+            self._send("PointerMotionAbsolute", lx, ly)
         time.sleep(.025)
 
     def button(self, name, pressed):
@@ -382,7 +395,7 @@ class Wayland:
         if not self.private or self.read_only or not foreground or not validate:
             raise ValueError("Mutter insert needs a verified input target")
         if not text or not all(" " <= char <= "~" for char in text):
-            raise ValueError("Mutter insert needs a single printable ASCII line")
+            raise ValueError("Mutter insert takes one line of printable ASCII, for other text use type on an editable control")
 
         def tap(symbol):
             # The press can arrive even when its acknowledgement does not.

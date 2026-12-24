@@ -79,6 +79,7 @@ def serve(scenario):
         "SelectDevices": ("o a{sv}", "o"),
         "NotifyKeyboardKeysym": ("o a{sv} i u", ""),
         "NotifyPointerMotionAbsolute": ("o a{sv} u d d", ""),
+        "NotifyPointerMotion": ("o a{sv} d d", ""),
         "NotifyPointerButton": ("o a{sv} i u", ""),
         "NotifyPointerAxisDiscrete": ("o a{sv} u i", ""),
     }, "AvailableDeviceTypes")
@@ -230,6 +231,16 @@ class WaylandTest(unittest.TestCase):
             ["NotifyKeyboardKeysym", 97, 1], ["NotifyKeyboardKeysym", 97, 0],
             ["NotifyPointerAxisDiscrete", 0, -1], ["Close"],
         ])
+
+    def test_a_scaled_gnome_monitor_gets_the_rest_of_the_way_as_a_relative_step(self):
+        # Mutter lands an absolute 639, 320 at 319.5, 160 on this 2x monitor.
+        def check(backend):
+            backend.capture()
+            with patch.dict(os.environ, XDG_CURRENT_DESKTOP="ubuntu:GNOME"):
+                backend.move(1000, 320)
+        node, events = self.session(Wayland(), check)
+        self.assertEqual(events[5:-1], [["NotifyPointerMotionAbsolute", node, 639., 320.],
+                                        ["NotifyPointerMotion", 180.5, 0.]])
 
 
 if __name__ == "__main__":

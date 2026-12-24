@@ -5,6 +5,7 @@ import os
 import runpy
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from PIL import Image
 from Xlib import X, XK, Xatom, display
@@ -176,6 +177,12 @@ class X11Test(unittest.TestCase):
         self.addCleanup(again.close)
         again._check_input()
         self.assertFalse(self.root.query_pointer().mask & (X.ControlMask | X.Button1Mask))
+
+    def test_keys_wait_for_the_layout_they_were_looked_up_in(self):
+        with patch.object(type(self.backend.root), "query_pointer", return_value=Mock(mask=1 << 13)):
+            with self.assertRaisesRegex(ValueError, "keyboard layout"):
+                self.backend.chord(["a"], target=self.backend.active()["id"])
+        self.assertFalse(self.events())
 
     def test_unavailable_chord_key_sends_no_modifier(self):
         target = self.backend.active()["id"]

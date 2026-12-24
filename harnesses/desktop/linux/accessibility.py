@@ -369,9 +369,12 @@ class Accessibility:
             if row["id"] == ident:
                 if row["active"]:
                     return
-                if node.is_component() and node.grab_focus():
-                    return
-                raise RuntimeError("AT-SPI window does not support focus")
+                try:
+                    if node.is_component() and node.grab_focus():
+                        return
+                except GLib.Error:
+                    pass
+                raise RuntimeError("the application does not take focus this way, click its window in a screenshot")
         raise ValueError("unknown or stale window")
 
     def _element(self, window, child, states=None, role=None):
@@ -405,7 +408,7 @@ class Accessibility:
     def _scan(self, read_text=False):
         info, window = self._current()
         if self._browser and info["app"].casefold() not in _BROWSERS:
-            raise ValueError("active application is not a supported browser")
+            raise ValueError("the window in front is not a supported browser, focus one from state")
         details = dict(url=None) if self._browser else {}
         tabs = {}
         blocked = window.get_role().value_nick in _DIALOGS
@@ -561,7 +564,7 @@ class Accessibility:
         info, nodes, truncated, _ = self._scan()
         if truncated:
             self._seen.clear()
-            raise ValueError("incomplete accessibility scan")
+            raise ValueError("incomplete accessibility scan, use a screenshot")
         if ident not in nodes:
             raise ValueError("stale element, look again")
         # Scanning other controls can take time. Recheck this exact object
@@ -571,14 +574,14 @@ class Accessibility:
         if not element or element["id"] != ident or info != self._current()[0]:
             raise ValueError("stale element, look again")
         if element["disabled"]:
-            raise ValueError("disabled element")
+            raise ValueError("this control is disabled")
         return element, node, action
 
     @_safe
     def activate(self, ident):
         _, node, action = self._target(ident)
         if action is None:
-            raise ValueError("element has no activation action")
+            raise ValueError("this control has no action, take a screenshot and click it")
         try:
             accepted = self._do_action(node, action[0])
         except GLib.Error:
@@ -593,7 +596,7 @@ class Accessibility:
         if element["role"] == "terminal":
             raise ValueError("use insert with a fresh frame for terminal input, submit=true for a command")
         if not element["editable"] or "\x00" in text:
-            raise ValueError("cannot set that text on this element")
+            raise ValueError("this control does not take text this way, click it and use insert")
         try:
             accepted = node.set_text_contents(text)
         except GLib.Error:

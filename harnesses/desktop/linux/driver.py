@@ -467,7 +467,7 @@ def default_handler(scheme):
 def launch(app):
     entry = applications().get(app)
     if not entry:
-        raise ValueError("application launch outside startup policy")
+        raise ValueError("not in apps, which lists what the startup policy permits")
     if not entry.launch([], None):
         raise RuntimeError("desktop application unavailable")
 

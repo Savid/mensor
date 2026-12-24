@@ -84,7 +84,7 @@ class X11:
         for name in self.buttons:
             buttons &= ~(1 << (self._buttons[name] - 1))
         if any(keys) or buttons:
-            raise RuntimeError("X11 input in use")
+            raise RuntimeError("a key or button is held down by someone else")
 
     def _send(self, event, detail=0, **position):
         from Xlib.ext import xtest
@@ -166,6 +166,11 @@ class X11:
                 raise ValueError(f"key {name!r} is not on this keyboard, use an XKB name such as Return, Page_Down or F5")
         return planned
 
+    def _check_layout(self):
+        # Keycodes are looked up in the first layout. Under another they type other letters.
+        if self.root.query_pointer().mask >> 13 & 3:
+            raise ValueError("another keyboard layout is active, switch to the first one")
+
     def _press(self, name, code):
         from Xlib import X
         self.held[name] = code
@@ -217,13 +222,14 @@ class X11:
     def _kind(self, window):
         from Xlib import Xatom
 
+        # A window that names no type is a normal one, says the EWMH.
         types = self._property(window, "_NET_WM_WINDOW_TYPE", Xatom.ATOM, 16)
         if self._property(window, "WM_TRANSIENT_FOR", Xatom.WINDOW, 1):
             return "dialog"
         for kind in ("normal", "dialog", "dock", "desktop"):
             if types and types[0] == self._atom("_NET_WM_WINDOW_TYPE_" + kind.upper()):
                 return kind
-        return "other"
+        return "other" if types else "normal"
 
     def _can_close(self, window):
         from Xlib import Xatom
@@ -351,7 +357,7 @@ class X11:
         from Xlib.ext import xtest
 
         if not text or not all(" " <= char <= "~" for char in text):
-            raise ValueError("X11 insert needs a single printable ASCII line")
+            raise ValueError("X11 insert takes one line of printable ASCII, for other text use type on an editable control")
         if not self.xtest:
             raise RuntimeError("XTEST extension unavailable")
         # Resolve the complete line before sending anything. Never modify
@@ -365,13 +371,14 @@ class X11:
                 if symbol and symbol not in codes:
                     codes[symbol] = (code, shifted)
         if any(ord(char) not in codes for char in text) or XK.XK_Shift_L not in codes:
-            raise ValueError("line contains a character unavailable on this X11 keyboard")
+            raise ValueError("a character of this line is not on the keyboard layout, use type on an editable control")
         shift = codes[XK.XK_Shift_L][0]
 
         def check(continuing=False):
             self._check_input()
             # Mod2 is normally Num Lock. Do not depend on other locked
             # modifiers or groups for producing literal characters.
+            self._check_layout()
             if self.root.query_pointer().mask & ~X.Mod2Mask:
                 raise ValueError("X11 modifiers active, check the keyboard")
             if validate:
@@ -412,6 +419,7 @@ class X11:
     def chord(self, keys, *, target):
         if not target:
             raise ValueError("no focused X11 client, check state")
+        self._check_layout()
         planned = self._resolve_keys(keys)
         started = False
         try:
