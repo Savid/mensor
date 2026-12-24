@@ -58,6 +58,14 @@ class CompositorTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Bogus"):
             self.dev.chord(["Bogus"])
 
+    def test_the_pointer_spans_the_image_grim_made(self):
+        self.proc.return_value.stdout = b"P6\n2961 1350\n255\n" + bytes(60)
+        self.dev.read_only = True
+        self.dev.capture()
+        self.dev.pointer, self.dev.connection = Mock(), Mock()
+        self.dev.move(300, 200)
+        self.assertEqual(self.dev.pointer.motion_absolute.call_args.args[1:], (300, 200, 2961, 1350))
+
     def test_expired_budget_cannot_start_a_process(self):
         with self.dev.budget(14.75), self.assertRaisesRegex(ValueError, "time budget"):
             self.dev.chord(["Return"])

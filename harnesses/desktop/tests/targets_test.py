@@ -264,10 +264,22 @@ Atspi.init()
         old = self.shot()
         self.call("state")
         frame = self.call("focus", window="0x1")["frame"]
-        result = self.call("key", "changed", key="Return", frame=old)
+        result = self.call("key", "changed", key="a", frame=old)
         self.assertIs(result["input_sent"], False)
         self.assertNotEqual(result["frame"], frame)
-        self.call("key", key="Return", frame=result["frame"])
+        self.call("key", key="a", frame=result["frame"])
+
+    def test_return_in_a_field_checks_the_dialog_it_answers(self):
+        self.begin()
+        self.call("key", "changed", key="Return", frame=self.shot())
+        self.call("insert", "changed", text="yes", submit=True, frame=self.shot())
+
+    def test_a_click_checks_sixteen_pixels_around_it(self):
+        # The change starts at 120, 90.
+        self.begin()
+        self.call("click", frame=self.shot(), x=103, y=100)
+        self.begin()
+        self.call("click", "changed", frame=self.shot(), x=104, y=100)
 
     def test_common_key_names_reach_every_backend_as_xkb_names(self):
         chords = {"Enter": ["Return"], "ArrowDown": ["Down"], "PageDown": ["Page_Down"], "F5": ["F5"],

@@ -65,8 +65,10 @@ struct Frame {
             display == newer.display && native == newer.native
     }
 
-    // Compare visible bytes only, inside an area in screen points. A caret is a change
-    // that fits in 16 by 32 points.
+    // Compare visible bytes only, inside an area in screen points. A caret is a change that
+    // fits in 16 by 32 points and fills its bounds, as another letter or a moved marker does
+    // not. Where one is allowed, a difference too faint to read is no change: a caret has soft
+    // edges, and an app redraws a line it has just taken.
     func pixelsChanged(from old: Frame, within area: CGRect? = nil, caret: Bool = false) -> Bool? {
         let w = image.width, h = image.height
         let oldStride = old.image.bytesPerRow, stride = image.bytesPerRow
@@ -82,19 +84,20 @@ struct Frame {
         guard !part.isEmpty else { return nil }
         let cols = Int((part.minX - native.minX) * sx)..<min(w, Int(((part.maxX - native.minX) * sx).rounded(.up)))
         let rows = Int((part.minY - native.minY) * sy)..<min(h, Int(((part.maxY - native.minY) * sy).rounded(.up)))
-        var top: Int?, left = Int.max, right = 0
+        var changed = 0, bounds = CGRect.null
         for row in rows {
             let before = lhs + row * oldStride, after = rhs + row * stride
             if memcmp(before + cols.lowerBound * 4, after + cols.lowerBound * 4, cols.count * 4) == 0 { continue }
             guard caret else { return true }
-            for col in cols where memcmp(before + col * 4, after + col * 4, 4) != 0 {
-                left = min(left, col)
-                right = max(right, col)
+            for col in cols where (0..<4).contains(where: {
+                abs(Int(before[col * 4 + $0]) - Int(after[col * 4 + $0])) > 32
+            }) {
+                changed += 1
+                bounds = bounds.union(CGRect(x: col, y: row, width: 1, height: 1))
             }
-            top = top ?? row
-            if CGFloat(right - left) >= 16 * sx || CGFloat(row - (top ?? row)) >= 32 * sy { return true }
+            if bounds.width > 16 * sx || bounds.height > 32 * sy { return true }
         }
-        return false
+        return changed > 0 && CGFloat(changed) < 0.85 * bounds.width * bounds.height
     }
 }
 
@@ -306,10 +309,19 @@ extension Desktop {
         guard let previous = frame, previous.token == args["frame"] as? String else {
             return try await changed(button: requested)
         }
+        // A name that is no key must not cost the frame.
+        var enter = args["submit"] as? Bool == true
+        if cmd == "key" { enter = try Keyboard.chord(args["key"] as? String ?? "") == (36, []) }
+        if cmd == "insert" { _ = try Keyboard.chunks(args["text"] as? String ?? "") }
         reset()
         let next = try await capture(max(previous.image.width, previous.image.height))
-        let still = ["key", "page", "insert"].contains(cmd)
-            ? previous.matches(next, typingIn: previous.focus.flatMap(frameOf))
+        let typing = ["key", "page", "insert"].contains(cmd)
+        if typing, let window = previous.front?.rect, !window.intersects(previous.native) {
+            throw Refusal("The focused window is on a display that is not captured. Move it to the main one.")
+        }
+        // Return can press a dialog's default button, so it needs the whole window as it was.
+        let still = typing
+            ? previous.matches(next, typingIn: enter ? nil : previous.focus.flatMap(frameOf))
             : previous.matches(next, at: try previous.point(args))
         guard still else { return try await changed(button: requested) }
         // A regular app can own the desktop while all windows are closed.

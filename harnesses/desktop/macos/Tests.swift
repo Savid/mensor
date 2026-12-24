@@ -252,6 +252,9 @@ struct Tests {
                                          typingIn: CGRect(x: native.minX, y: native.minY, width: 1280, height: 400)))
             context.clear(prompt)
         }
+        // Two strokes of a letter, no larger than a caret.
+        context.fill([CGRect(x: 0, y: 0, width: 1, height: 3), CGRect(x: 2, y: 0, width: 1, height: 3)])
+        precondition(!initial.matches(windowFrame(context.makeImage()!), typingIn: native))
         let readOnly = Desktop(["read_only": true])
         readOnly.frame = first
         readOnly.reset()

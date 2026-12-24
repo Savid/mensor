@@ -81,10 +81,10 @@ can set [`forceBypassScreenCaptureAlert`](https://developer.apple.com/documentat
   controls.
 - **Input.** Coordinates are of the main display. Other displays are not seen.
   A pointer action also needs the same stack of windows over its target, and a
-  key or line the same focused element, unchanged but for a caret. Chords use
-  US key positions, with `primary` as Command. Log out, lock and Force Quit are
-  refused; other global shortcuts, such as Command-Space, are not. There is no
-  `drag`.
+  key or line the same focused element, unchanged but for a caret. Return needs
+  the whole window so. Chords use US key positions, with `primary` as Command.
+  Log out, lock and Force Quit are refused; other global shortcuts, such as
+  Command-Space, are not. There is no `drag`.
 - **Launching.** `launch` and `navigate` take a bundle ID from `apps`, or a name
   that fits exactly one permitted application. The list limits these two
   commands only: a click can reach the Dock.

@@ -2,6 +2,7 @@
 
 import contextlib
 import errno
+import functools
 import os
 import secrets
 import shutil
@@ -75,6 +76,10 @@ class _Portal:
         self.handle = None
         self.subscription = None
         self.closed = False
+        # Whose portal this is decides how it reads a position.
+        self.mutter, = self.bus.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
+            _V("(s)", ("org.gnome.Mutter.ScreenCast",)), None, Gio.DBusCallFlags.NONE, 3000, None).unpack()
         deadline = time.monotonic() + 55
         owner = _CAST if read_only else _REMOTE
         session = _request(
@@ -244,9 +249,14 @@ def _frame(session):
             os.close(fd)
 
 
+@functools.cache
 def _need_gstreamer():
-    if not shutil.which("gst-launch-1.0"):
-        raise FileNotFoundError(errno.ENOENT, "missing", "gst-launch-1.0")
+    for program in ("gst-launch-1.0", "gst-inspect-1.0"):
+        if not shutil.which(program):
+            raise FileNotFoundError(errno.ENOENT, "missing", program)
+    for element in ("pipewiresrc", "videoconvert", "pngenc"):
+        if subprocess.run(["gst-inspect-1.0", "--exists", element], timeout=5).returncode:
+            raise RuntimeError(f"missing GStreamer element {element}")
 
 
 def _private_display():
@@ -273,6 +283,9 @@ class Wayland:
         self.read_only = read_only
         self.session = None
         self.pixels = None
+        self.shown = False
+        self.at = None
+        self.pressed = False
 
     def status(self):
         _need_gstreamer()
@@ -314,9 +327,10 @@ class Wayland:
                 self.session = (_Mutter if self.private else _Portal)(self.read_only)
             except (GLib.Error, KeyError, TypeError):
                 raise RuntimeError("Wayland desktop session unavailable") from None
+            self.shown = False
         self._pump()
         if self.session.closed:
-            raise RuntimeError("desktop session closed, restart the harness")
+            raise RuntimeError("the screen is no longer shared, release and take a screenshot to ask again")
         return self.session
 
     def capture(self):
@@ -325,9 +339,12 @@ class Wayland:
         try:
             png = _frame(session)
         except (GLib.Error, RuntimeError):
+            if not self.shown:
+                raise RuntimeError("no picture from the shared monitor, check PipeWire") from None
             # A monitor that changed its mode or scale ends the stream for good.
             self.close()
             raise RuntimeError("screen capture ended, take another screenshot to start it again") from None
+        self.shown = True
         width, height = struct.unpack(">II", png[16:24])
         if not 0 < width * height <= 32_000_000:
             raise RuntimeError("monitor exceeds 32 megapixels")
@@ -352,7 +369,12 @@ class Wayland:
         if not logical or min(logical) <= 0:
             raise RuntimeError("portal did not supply monitor geometry")
         lx, ly = x * logical[0] / w, y * logical[1] / h
-        if not self.private and "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":"):
+        if self.private or not self.session.mutter:
+            self._send("PointerMotionAbsolute", lx, ly)
+        elif self.pressed:
+            # A drag goes on from where it is, without the detour below.
+            self._send("PointerMotion", lx - self.at[0], ly - self.at[1])
+        else:
             # The portal means logical units and refuses any past the logical size, but Mutter
             # divides what it is given by the scale again. Go as far as that reaches, then on
             # with a relative step, which both take as logical.
@@ -361,14 +383,14 @@ class Wayland:
             step = lx - ax * logical[0] / w, ly - ay * logical[1] / h
             if any(step):
                 self._send("PointerMotion", *step)
-        else:
-            self._send("PointerMotionAbsolute", lx, ly)
+        self.at = lx, ly
         time.sleep(.025)
 
     def button(self, name, pressed):
         code = {"left": 272, "right": 273, "middle": 274}.get(name)
         if code is None:
             raise ValueError("unknown mouse button")
+        self.pressed = pressed
         self._send("PointerButton", code, pressed)
 
     def scroll(self, dx, dy):

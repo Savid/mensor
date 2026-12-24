@@ -353,6 +353,12 @@ final class Desktop {
         }
     }
 
+    // NSScreen keeps the count from when the helper started.
+    private func activeDisplays() -> Int {
+        var count: UInt32 = 0
+        return CGGetActiveDisplayList(0, nil, &count) == .success ? Int(count) : 0
+    }
+
     private func armExpiry() {
         let idle = policy["screen_idle_ms"] as? Int ?? 60000
         expiry = Task { [weak self] in
@@ -375,7 +381,7 @@ final class Desktop {
             let capture = images && CGPreflightScreenCaptureAccess()
             return reply(["backend": "macos", "read_only": readOnly, "accessibility": AXIsProcessTrusted(),
                           "capture": capture, "input": !readOnly && capture && AXIsProcessTrusted() && CGPreflightPostEventAccess(),
-                          "displays": NSScreen.screens.count])
+                          "displays": activeDisplays()])
         case "state": return reply(try state())
         case "wait": return try await waitFor(args)
         case "look": return reply(try look())

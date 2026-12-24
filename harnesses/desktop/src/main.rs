@@ -196,8 +196,11 @@ impl Answer {
 }
 
 impl Desktop {
-    fn release(&mut self) {
-        self.bridge.take();
+    /// Gives up the screen, and with `end` the helper and its connections.
+    fn release(&mut self, end: bool) {
+        if end {
+            self.bridge.take();
+        }
         if let Some(screen) = &self.screen {
             screen.release();
         }
@@ -253,7 +256,10 @@ that activate opened is still open: answer it first.";
 
     fn handle(&mut self, command: &str, args: &Args) -> Reply {
         if command == "release" {
-            self.release();
+            // The portal shares the screen, and a Mac shows that it does, until the helper goes.
+            // Elsewhere it stays, since an application may depend on it: see `_do_action`.
+            let backend = &self.policy["backend"];
+            self.release(backend == "wayland" || backend == "macos");
             return Reply::new(Reason::Done, "released").view("released");
         }
         let Some(screen) = &self.screen else {
@@ -299,14 +305,14 @@ that activate opened is still open: answer it first.";
                 answer.reply()
             }
             Err(e) => {
-                self.release();
+                self.release(true);
                 Reply::error(e)
             }
         }
     }
 
     fn stop(&mut self) -> Reply {
-        self.release();
+        self.release(true);
         Reply::new(Reason::Done, "stopped")
     }
 }

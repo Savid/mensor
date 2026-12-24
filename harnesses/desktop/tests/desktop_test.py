@@ -131,6 +131,8 @@ Gtk.main()
     try:
         run("activate", element=find("Ask")["id"])
         find("Sure?")
+        # Whoever answers it may do so without this session.
+        run("release")
         run("key", key="Return", frame=frame())
         find("Answered")
     finally:

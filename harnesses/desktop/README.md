@@ -93,6 +93,10 @@ python3 -m pywayland.scanner -o "$dst" -i /usr/share/wayland/wayland.xml \
   /usr/share/wlr-protocols/unstable/wlr-virtual-pointer-unstable-v1.xml
 ```
 
+On Debian this also takes `python3-cffi-backend`, `pkg-config` and
+`libwayland-dev`, and the last file from the
+[wlr-protocols](https://gitlab.freedesktop.org/wlroots/wlr-protocols) repository.
+
 The portal asks a person for permission at the first screenshot, and again
 after `release`, `stop` or a change of the monitor's mode. Pick one monitor and
 turn on **Allow Remote Interaction**, which is off to begin with.
@@ -127,9 +131,9 @@ under another.
 - **Act.** Just before input the harness checks that the same window is in
   front and under the pointer, that the same field has the keyboard, and that
   the target looks as it did: 16 pixels around a click, the rectangle a drag
-  spans, a terminal or an unknown field but for its caret. A change anywhere
-  else goes unnoticed, such as another question above the same button. If the
-  target changed, it sends nothing and answers
+  spans, and for Return, a chord, a terminal or an unknown field everything but
+  a caret. A change anywhere else goes unnoticed, such as another question above
+  the button a click is for. If the target changed, it sends nothing and answers
   `changed` with `input_sent: false` and a new frame. It cannot make the check
   and the input one step, so a person at the same desktop can still get between.
 - **Check.** An action reports that it was sent, not that it worked.
@@ -143,8 +147,8 @@ the name of the label around it. Text from the screen is shown after a `|`.
 
 On GTK 3, a dialog that `activate` opened needs the session that opened it, until
 [a fix in at-spi2-core](https://github.com/GNOME/at-spi2-core/commit/1049c27bdc01b0992d4c18d7cda3f5e564b2a004)
-is released. Answer it before `release` or `stop`: without the session the
-application can freeze.
+is released. A person can answer it after `release`, but answer it before `stop`,
+or the application can freeze.
 
 `wait` ends when a title, label or terminal shows the text, or, without a text,
 when anything changes. It also ends at another window or a dialog the caller has

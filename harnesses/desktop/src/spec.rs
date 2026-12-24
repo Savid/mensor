@@ -170,7 +170,7 @@ pub(super) fn commands() -> Vec<Spec> {
             "Press Return after inserting one line in the same window.",
         ))
         .operand("text"),
-        Spec::new("release", "Give up the screen and end the connection to it. Close a dialog that activate opened first: a GTK 3 app can freeze without it."),
+        Spec::new("release", "Give up the screen now, for a person or another session. Frames and IDs go with it."),
     ]
 }
 

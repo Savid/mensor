@@ -75,7 +75,11 @@ def accessibility():
     if tree is None:
         foreground = (lambda: display().active()) if managed else None
         headless = private and os.environ.get("WAYLAND_DISPLAY") == "wayland-test"
-        tree = load("accessibility")["Accessibility"](headless=headless, foreground=foreground,
+        try:
+            module = load("accessibility")
+        except ValueError as e:  # GI's word for a typelib that is not installed.
+            raise RuntimeError(str(e)) from None
+        tree = module["Accessibility"](headless=headless, foreground=foreground,
                                                       page_text=images)
     return tree
 
@@ -240,8 +244,7 @@ def input_target(foreground, *, continuing=False):
             return None
         if field:
             role, identity = field
-            bounds = (display().client_bounds(foreground)
-                      if role == "terminal" and backend == "x11" else None)
+            bounds = display().client_bounds(foreground) if backend == "x11" else None
             return InputTarget(role, identity, bounds)
     except (ImportError, RuntimeError, AttributeError, ValueError):
         pass
@@ -330,13 +333,13 @@ def unchanged(now, expected, field):
     from PIL import ImageChops
     if now.size != expected.size:
         return False
-    if field and field.role == "terminal" and field.bounds:
+    if field and field.bounds:
         now, expected = now.crop(field.bounds), expected.crop(field.bounds)
     delta = ImageChops.difference(now, expected)
     box = delta.getbbox()
     if box is None:
         return True
-    if box[2] - box[0] > 16 or box[3] - box[1] > 32:
+    if box[2] - box[0] > 24 or box[3] - box[1] > 64:
         return False
     # A caret fills its bounds. Another letter, or a marker that moved, does not.
     red, green, blue = delta.crop(box).split()
@@ -395,8 +398,10 @@ def raw(cmd, args, insert_deadline):
             raise error("input focus changed, check the field before continuing")
 
     # Chords can act on the whole document even with an editable field
-    # focused. Terminals keep the same widget across shell prompts.
-    if private or points or not field or field.role == "terminal" or (cmd == "key" and len(keys) > 1):
+    # focused, and Return on a dialog's default button. Terminals keep the
+    # same widget across shell prompts.
+    if (private or points or not field or field.role == "terminal" or args.get("submit")
+            or cmd == "key" and (len(keys) > 1 or keys == ["Return"])):
         now = pixels()
         if points:
             if (not targets["same_region"](observed, now, points)
@@ -668,7 +673,7 @@ def after_action(cmd, point=None, before=None):
 def explain(e):
     """What an operator can act on. Text from an application never gets here."""
     if isinstance(e, ImportError):
-        return f"missing Python module {e.name}"
+        return f"missing Python module {e.name}" if e.name else str(e)
     if isinstance(e, FileNotFoundError):
         return f"missing program {e.filename}"
     return str(e) if isinstance(e, RuntimeError) else type(e).__name__
