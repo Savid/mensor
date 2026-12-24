@@ -1,0 +1,28 @@
+# watch-harness
+
+Follow harness-kit's `HARNESS.md` and `AGENTS.md`: mechanism, not policy; stop when a decision might change; bound
+every input and every wait; no `unsafe`, no `unwrap` or `expect` outside tests; no polling.
+
+A source is any command, never one the harness knows by name: nothing here is about Kubernetes, Docker or a log's
+format. What is told apart in a line is only its numbers and ids (`shape` in `src/digest.rs`), and patterns are matched
+on the lines themselves, never on what a digest makes of them.
+
+A reply never implies more than was looked at: a wait that says nothing matched has passed every line there was, and
+names what it could not see. A change that skips, drops or cuts something says so in the reply.
+
+Each source's command leads a session of its own, through `setsid`, so that harness-kit's `stop` finds and kills it when
+the daemon is wedged in a wait. Its pid is signalled only under the timeline's lock and while the source is `On`: it is
+reaped after that, and may then be another's.
+
+| File | What |
+|---|---|
+| `src/lib.rs` | The commands, the policy, and all of them but `wait` |
+| `src/wait.rs` | `wait`: what it passes, what stops it, and what it tells |
+| `src/timeline.rs` | Each source's lines and state, and the thread that follows it and starts it again |
+| `src/process.rs` | One run of a command: started, read until it has exited, and ended with what it left |
+| `src/lines.rs` | Output as lines, without escapes, each bounded |
+| `src/digest.rs` | Lines counted by kind, and which kinds are new |
+| `tests/sources.rs` | The harness over real `sh` commands, the built binary against harness-kit's conformance check, and its `stop` |
+
+Gates: `make check-harnesses` from the repository's root. A test stays only if a plausible bug in the code would fail
+it.

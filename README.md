@@ -429,6 +429,7 @@ The harnesses are programs of their own, in `harnesses/`, built with
 | --- | --- |
 | [harness-kit](harnesses/kit) | The contract, [HARNESS.md](harnesses/kit/HARNESS.md), and the daemon, CLI and conformance checker every harness shares |
 | [tty-harness](harnesses/tty) | Any program in a pseudo-terminal |
+| [watch-harness](harnesses/watch) | Several commands at once, such as services, log followers and probes: one timeline, and a wait for the first line that matters |
 | [android-harness](harnesses/android) | An Android device's screen, from the device itself: `make build-android` |
 | [desktop-harness](harnesses/desktop) | Linux and experimental [macOS](harnesses/desktop/macos/README.md) desktops through accessibility, screenshots and input. Use `make test-desktop` for isolated Linux sessions or `make test-macos` on a Mac. |
 | [browser-harness](harnesses/browser) | A headless Chromium it owns |

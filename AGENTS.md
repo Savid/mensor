@@ -69,8 +69,8 @@ CI runs each of them for a change that needs it.
 ## Harnesses
 
 - `harnesses/` holds harness-kit (`kit`, with the contract in `HARNESS.md`)
-  and the harnesses built on it: `tty`, `android`, `desktop`, `browser`, `amp`, `mind`
-  and `mensor`. Each is a program mensor runs through `--harness`, not a library it
+  and the harnesses built on it: `tty`, `watch`, `android`, `desktop`, `browser`, `amp`,
+  `mind` and `mensor`. Each is a program mensor runs through `--harness`, not a library it
   links. `minds-client` is the library `mind` and `mensor` share to ask a host's
   minds.
 - Neither side depends on the other: `make boundary` checks both, over
