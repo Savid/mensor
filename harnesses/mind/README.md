@@ -20,19 +20,20 @@ mind-harness stop
 ```
 
 A mind drives another through a hand that runs this harness. The hand runs it with a cleared environment, so the
-token is passed by name. It is made with the token of the host asked, here `FAR_TOKEN`, not of the one the hand dials.
-Give the hand no other capability: a shell beside the harness could read the token, which can also end the mind.
+token is passed by name. Whoever runs the host asked makes it there, with `mensor token --mind main`. Give the hand no
+other capability, and the mind no shell on another hand that runs as the same user: either could read the token, which
+can also end the mind asked.
 
 ```sh
-MIND_TOKEN=$(MENSOR_TOKEN=$FAR_TOKEN mensor token --mind main) mensor hand --mind boss --hand minds \
+MIND_TOKEN=… mensor hand --mind boss --hand minds \
   --capabilities '' --harness mind=/usr/local/bin/mind-harness \
   --harness-policy mind='{"url": "https://far.example.com", "default_mind": "main"}' \
   --harness-env mind=MIND_TOKEN
 ```
 
 `MIND_TOKEN` goes to `curl` on its standard input, not in its arguments. A host without a token needs none. A
-session keeps the one it started with: `stop` it to give another. It serves one call at a time: a wait holds its
-session until it ends, even when its caller has given up on it.
+session keeps the one it started with: to give another, start its hand again, or without a hand, `stop` it. It
+serves one call at a time: a wait holds its session until it ends, even when its caller has given up on it.
 
 ## Commands
 
@@ -78,7 +79,7 @@ A mind's words follow its name at the end of a wait's view. `facts` holds the mi
 
 Verified against `mensor serve`. A host that makes a mind on its first prompt, as `crates/cloudflare` does, answers 404
 for it before: `mind_ask` reads its turn from the start of its history. `crates/cloudflare` lists no minds: `minds`
-fails there with its 501.
+fails there with its 501. It takes only the host's own token, not one `mensor token` made.
 
 ## Build and verify
 
