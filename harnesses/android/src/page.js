@@ -32,18 +32,28 @@
     const at = document.elementFromPoint(left + box[0] + box[2] / 2, top + box[1] + box[3] / 2);
     return !!at && (at === e || e.contains(at));
   };
-  const items = [], listed = new Set();
+  // A label's text, without that of the control inside it, such as a list's options.
+  const named = (label, e) => {
+    const walk = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
+    let text = '', n;
+    while ((n = walk.nextNode())) if (!e.contains(n) && shown(n.parentElement)) text += n.data;
+    return text;
+  };
+  const INVALID = '[aria-invalid=true]' + (CSS.supports('selector(:user-invalid)') ? ',:user-invalid' : '');
+  // The labels whose text a listed control carries.
+  const items = [], carried = new Set();
   for (const e of document.querySelectorAll(CONTROL)) {
     if (items.length >= MAX * 2) { out.truncated = true; break; }
     const box = clip(e.getBoundingClientRect());
     if (!box || !shown(e) || !reached(e, box)) continue;
     const tag = e.tagName, role = e.getAttribute('role'), type = (e.getAttribute('type') || '').toLowerCase();
-    const aria = e.getAttribute('aria-label'), label = clean(aria || (e.labels && e.labels[0] && e.labels[0].innerText));
+    const aria = e.getAttribute('aria-label'), own = !aria && e.labels && e.labels[0];
+    const label = clean(own ? named(own, e) : aria);
     let kind = tag === 'A' || role === 'link' ? 'link' : 'button', text = '', hint = '';
     const states = [];
-    if (e.disabled) states.push('disabled');
+    if (e.matches(':disabled')) states.push('disabled');
     if (e === document.activeElement) states.push('focused');
-    if (e.getAttribute('aria-invalid') === 'true' || e.matches(':user-invalid')) states.push('invalid');
+    if (e.matches(INVALID)) states.push('invalid');
     if ((tag === 'INPUT' && (type === 'checkbox' || type === 'radio')) || role === 'checkbox' || role === 'switch') {
       kind = 'check';
       if (e.checked === true || e.getAttribute('aria-checked') === 'true') states.push('checked');
@@ -67,7 +77,7 @@
     }
     if (!text && !hint && kind !== 'edit') continue;
     items.push([kind, text, box, hint, states]);
-    listed.add(e);
+    if (own && label && (text === label || hint === label)) carried.add(own);
   }
   // Text runs: the text of one block, links' text included, listed when some of it is outside any control.
   const blocks = new Map(), runs = new Map();
@@ -112,9 +122,7 @@
     if (++texts > TEXT_NODES) { out.truncated = true; break; }
     const p = n.parentElement;
     if (!p || !n.data.trim()) continue;
-    // A listed control already carries its label's text.
-    const labelled = p.closest('label');
-    if (labelled && listed.has(labelled.control)) continue;
+    if (carried.has(p.closest('label'))) continue;
     range.selectNodeContents(n);
     const box = clip(range.getBoundingClientRect());
     if (!box || !shown(p)) continue;

@@ -2170,6 +2170,24 @@ fn the_fallback_hides_an_unmarked_editable_value_and_its_children() {
 }
 
 #[test]
+fn a_wait_that_reads_no_elements_is_under_the_policy_too() {
+    let mut phone = phone();
+    device(&mut phone).now = "chat";
+    let wait = guarded(&mut phone, "wait", &["--no_look", "--timeout_ms", "2000"]);
+    assert_eq!(wait.reason(), Reason::Guard, "{}", wait.stopped.detail);
+}
+
+#[test]
+fn a_tap_by_text_needs_no_listing() {
+    // Nor in a session whose listing goes with each request's lock.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut phone = phone();
+    phone.screen = Some(screen::Screen::new(&tmp.path().join("display"), Duration::ZERO).unwrap());
+    let reply = guarded(&mut phone, "tap", &["--settle_ms", "0", "--text", "Text 1"]);
+    assert_eq!(reply.reason(), Reason::Done, "{}", reply.stopped.detail);
+}
+
+#[test]
 fn an_expired_listing_does_not_suggest_another_standalone_look() {
     let mut phone = phone();
     let tmp = tempfile::tempdir().unwrap();

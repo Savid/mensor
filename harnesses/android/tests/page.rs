@@ -83,9 +83,10 @@ fn a_form_s_fields_carry_their_labels_and_states_and_never_a_password() {
     let result = read_page(
         r#"<label>Name <input value="Sam" autofocus></label>
         <label for="p">Password</label><input id="p" type="password" value="hunter2">
-        <label for="c">Country</label><select id="c"><option>Japan</select>
+        <label>Country <select size="2"><option selected>Japan<option>Peru</select></label>
         <label><input type="checkbox" checked> Remember me</label>
-        <button disabled>Send</button><p>One<br>two</p>
+        <label for="p" style="display:block">Too short</label>
+        <fieldset disabled><button>Send</button></fieldset><p>One<br>two</p>
         <script>document.querySelector('input').focus()</script>"#,
     );
     let items: Vec<_> = result["i"]
@@ -101,8 +102,9 @@ fn a_form_s_fields_carry_their_labels_and_states_and_never_a_password() {
         serde_json::json!(["check", "Remember me", "", ["checked"]]),
         serde_json::json!(["button", "Send", "", ["disabled"]]),
         serde_json::json!(["text", "One two", "", []]),
+        serde_json::json!(["text", "Too short", "", []]),
     ] {
         assert!(items.contains(&item), "{item} is not in {items:?}");
     }
-    assert_eq!(items.len(), 6, "a label is listed once: {items:?}");
+    assert_eq!(items.len(), 7, "a label is listed once: {items:?}");
 }

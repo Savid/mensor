@@ -557,7 +557,7 @@ impl<R: Run> Android<R> {
     }
 
     /// The activities that `intent` can start, as `package/.Activity`, the first the one Android would pick, or offer
-    /// first.
+    /// first. One of another package can be among them, such as what hands the intent to a work profile.
     fn activities(&mut self, intent: &[&str]) -> Result<Vec<String>, String> {
         let mut query = vec!["package", "query-activities", "--components"];
         query.extend(intent);
@@ -583,7 +583,7 @@ impl<R: Run> Android<R> {
     fn open(&mut self, package: &str, url: &str) -> Result<(), Problem> {
         let view = ["-a", "android.intent.action.VIEW", "-d", url];
         let own = self.activities(&[&view[..], &[package]].concat())?;
-        let Some(component) = own.first() else {
+        let Some(component) = own.iter().find(|c| c.starts_with(&format!("{package}/"))) else {
             return Err(Problem::Refused(format!(
                 "{package} is not installed, or has nothing that opens {url}"
             )));
@@ -595,13 +595,13 @@ impl<R: Run> Android<R> {
     /// starts. `fresh` clears the task first, so the app opens at its start screen, not on the page it was left on.
     fn launch(&mut self, package: &str, fresh: bool) -> Result<(), Problem> {
         let own = self.activities(&[&MAIN[..], &[package]].concat())?;
-        let Some(component) = own.first() else {
+        let Some(component) = own.iter().find(|c| c.starts_with(&format!("{package}/"))) else {
             let all = self.activities(&MAIN)?;
             let mut apps: Vec<&str> = all.iter().filter_map(|c| c.split('/').next()).collect();
             apps.sort_unstable();
             apps.dedup();
             return Err(Problem::Refused(format!(
-                "{package} is not installed, or has no app to launch. Those that can be: {}",
+                "{package} is not installed, or has no app to launch. The apps here: {}",
                 apps.join(", ")
             )));
         };
@@ -707,7 +707,7 @@ mod tests {
             panic!("{error:?}");
         };
         assert!(
-            why.ends_with("can be: org.example.a, org.example.b"),
+            why.ends_with("The apps here: org.example.a, org.example.b"),
             "{why}"
         );
         assert!(!phone.run.ran.iter().any(|r| r.contains("start-activity")));

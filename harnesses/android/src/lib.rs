@@ -1074,7 +1074,7 @@ impl<R: Run> Phone<R> {
     }
 
     fn single(&mut self, command: &str, args: &Args) -> Reply {
-        if (args.text("element").is_some() || command == "tap" && args.text("text").is_some())
+        if args.text("element").is_some()
             && self.elements.value().is_none()
             && self
                 .screen
@@ -2036,8 +2036,8 @@ impl<R: Run> Phone<R> {
         if reply.reason() == Reason::Bound {
             // Why the view cannot say that a text is not there, if it cannot.
             let unseen = match self.elements.value() {
-                _ if reply.facts.contains_key("look_failed") => Some("the elements could not be"),
-                None => Some("the elements could not be"),
+                _ if reply.facts.contains_key("look_failed") => Some("no elements were read"),
+                None => Some("no elements were read"),
                 Some(table) if table.left_out > 0 => {
                     Some("the listing is incomplete, some elements left out")
                 }
@@ -2055,7 +2055,7 @@ impl<R: Run> Phone<R> {
                 }
                 (_, Some(g)) => {
                     let why = unseen.unwrap_or("the page was still loading");
-                    format!("Could not confirm {g:?} disappeared. {why}.")
+                    format!("Could not confirm that {g:?} is gone: {why}.")
                 }
                 // The fast reader heard the screen the whole time, but what is in front and the elements stayed the same.
                 _ if reply

@@ -30,7 +30,7 @@ android-harness schema                                 # every command and the p
 | `swipe` | `from_x`, `from_y`, `to_x`, `to_y`, `ms` | as tap. From a point to itself with `ms` 800, it holds |
 | `type` | `text` (operand: printable ASCII), `element`, `submit` | as tap; guard after k of n steps |
 | `key` | `key` (operand): back, home, recents, enter, delete, tab, power, wake, volume_up, volume_down | as tap |
-| `launch` | `package` (operand), `fresh` (at its start screen), `url` (opened in it) | done when the package is in front; changed if another app is; bound if the old one stays; refused with the apps that can be launched |
+| `launch` | `package` (operand), `fresh` (at its start screen), `url` (opened in it) | done when the package is in front; changed if another app is; bound if the old one stays; refused, with the apps there are, when it is not one |
 | `wait` | `text` or `gone`, `no_look`, `timeout_ms` (≤ 15000) | done (met, or with neither, the screen is settled); changed (with neither, it differs from the last view); guard; bound |
 | `net` | `id` (operand), `url_has`, `since_ms`, `limit` (≤ 200); with `id`: `from`, `bytes` (≤ 1 MiB) | done with Chrome's requests, one a line, or one in full; refused |
 | `steps` | `steps`: 1 to 12 of the commands above, each `{"cmd": …, its fields}` | done when every step is; else as the first that was not, `step k of n: …`; bound past 120 s |
@@ -113,7 +113,8 @@ one without takes the daemon's. The harness has no list of its own, and no comma
   list of windows cannot be trusted, as when a title forges lines of it. Back, home, wake and the launch of another
   app go through, so the caller can leave. An action checks again before each step. Denying Chrome refuses `net`.
 - `wake`: before each command, wake a screen that is off and take away a lock screen that is not secure, within 2.5 s.
-  A PIN, pattern, password or SIM PIN is never got past: the command is refused before anything is pressed.
+  A PIN, pattern, password or SIM PIN is never got past: the command is refused before anything is pressed. From
+  Android 17 that is while the phone is locked: one that trusts where it is, as with Extend Unlock, is opened.
 - `dark`: before each command, turn the physical panel off, as scrcpy's `--turn-screen-off` does. Apps still draw, and
   everything works, while the phone shows black. The power button lights it until the next command.
 - `light`: an absolute path. While that file exists, `dark` leaves the panel lit.

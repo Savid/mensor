@@ -65,8 +65,7 @@ import java.nio.charset.StandardCharsets;
 
 public final class Reader {
     private static final int FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES = 1;
-    // Long: while it is connected the system says accessibility is on, and an app such as Chrome builds its tree only
-    // then, seconds after it is told.
+    // Long: the next read after it waits for the helper to start and connect again.
     private static final long IDLE_MS = 30 * 60 * 1000;
     private static final int MAX_NODES = 5000;
     private static final int MAX_DEPTH = 100;

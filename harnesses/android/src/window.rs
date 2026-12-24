@@ -83,7 +83,7 @@ pub fn parse(text: &str) -> Result<Window, String> {
     let mut window = Window::default();
     let mut size = None;
     let mut in_windows = false;
-    // Focus, app and size are said once for each display; the phone's own is display 0.
+    // Focus, app, size and lock screen are said once for each display; the phone's own is display 0.
     let mut main = true;
     let mut block: Option<Block> = None;
     let mut blocks: Vec<Block> = Vec::new();
@@ -96,7 +96,9 @@ pub fn parse(text: &str) -> Result<Window, String> {
     // follows one can look like anything here. Whatever it forges shows as
     // a line out of place, or a line said twice that is said once.
     let mut forged: Option<String> = None;
-    for line in text.lines() {
+    // The last ANR comes first, and until Android 15 holds the windows and displays as they were then.
+    let now = text.find("WINDOW MANAGER POLICY STATE").unwrap_or(0);
+    for line in text[now..].lines() {
         let trimmed = line.trim();
         if line.starts_with("WINDOW MANAGER ") {
             if headers.contains(&line) {
@@ -157,10 +159,10 @@ pub fn parse(text: &str) -> Result<Window, String> {
         }
         if let Some(display) = trimmed.strip_prefix("Display: mDisplayId=") {
             main = display.split(' ').next() == Some("0");
+        } else if !main {
         } else if let Some(showing) = trimmed.strip_prefix("isKeyguardShowing=") {
             keyguards += 1;
             window.locked |= showing == "true";
-        } else if !main {
         } else if let Some(rest) = trimmed.strip_prefix("mCurrentFocus=") {
             focuses += 1;
             window.focus = record_title(rest);
@@ -292,12 +294,12 @@ mod tests {
     const SETTINGS: &str = "\
 WINDOW MANAGER POLICY STATE (dumpsys window policy)
     mKeyguardOccluded=false
-    isKeyguardShowing=false
 WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)
   Display: mDisplayId=0 (organized)
     init=1440x3040 560dpi mMinSizeOfResizeableTaskDp=220 cur=1440x3040 app=1440x3040 rng=1440x1440-3040x3040
   mCurrentFocus=Window{a1 u0 com.android.settings/com.android.settings.Settings}
   mFocusedApp=ActivityRecord{b2 u0 com.android.settings/.Settings t40}
+    isKeyguardShowing=false
 WINDOW MANAGER WINDOWS (dumpsys window windows)
   Window #0 Window{c3 u0 StatusBar}:
     mDisplayId=0 mSession=Session{f8b893c 7105:u0a10136} mClient=android.os.BinderProxy@e5a0a26
@@ -423,13 +425,25 @@ WINDOW MANAGER TRACE (dumpsys window trace)
             .replace(
                 "  Display: mDisplayId=0 (organized)\n",
                 "  Display: mDisplayId=7 (organized)\n    init=1080x608 320dpi cur=1080x608 app=1080x608\n  \
-                 mCurrentFocus=null\n  mFocusedApp=null\n  Display: mDisplayId=0 (organized)\n",
+                 mCurrentFocus=null\n  mFocusedApp=null\n    isKeyguardShowing=true\n  Display: mDisplayId=0 (organized)\n",
             )
             .replace(
                 "[en_US]}\n",
                 "[en_US]}\nAccessibilityController:\n  mWindowsForAccessibilityObserver={}\n",
             );
         assert_eq!(parse(&more), parse(SETTINGS));
+    }
+
+    #[test]
+    fn the_last_anr_is_not_what_is_on_the_screen() {
+        let (_, displays) = SETTINGS.split_once("WINDOW MANAGER DISPLAY").unwrap();
+        let then = displays
+            .replace("cur=1440x3040", "cur=3040x1440")
+            .replace("isKeyguardShowing=false", "isKeyguardShowing=true");
+        let anr = format!(
+            "WINDOW MANAGER LAST ANR (dumpsys window lastanr)\n  ANR time: 1\nWINDOW MANAGER DISPLAY{then}{SETTINGS}"
+        );
+        assert_eq!(parse(&anr), parse(SETTINGS));
     }
 
     #[test]

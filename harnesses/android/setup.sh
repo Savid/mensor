@@ -52,8 +52,9 @@ apps() {
       out=$(cmd package compile -m "$1" -f "$p" 2>&1)
     fi
     now=$(compiled "$p")
-    case $out in *Success*) [ "$now" != "$s" ] ;; *) false ;; esac || { fail "$p still $s, not $1: $out"; continue; }
-    echo "$p: $s -> $now"
+    # As installed can be speed too.
+    case $out in *Success*) [ "$1" = reset ] || [ "$now" = "$1" ] ;; *) false ;; esac || { fail "$p still $s, not $1: $out"; continue; }
+    [ "$now" = "$s" ] || echo "$p: $s -> $now"
   done
 }
 

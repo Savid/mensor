@@ -35,7 +35,7 @@ done"#,
         r#"echo "cmd $*" >>"$STATE/log"
 case "$1 $2" in
 "package compile") [ -e "$STATE/broken" ] && { echo "Failure: dexopt"; exit 0; }
-  case $3 in --reset) rm -f "$STATE/$4" ;; *) echo "$4" >"$STATE/$6" ;; esac; echo Success ;;
+  case $3 in --reset) [ -e "$STATE/ships-speed" ] || rm -f "$STATE/$4" ;; *) echo "$4" >"$STATE/$6" ;; esac; echo Success ;;
 "wifi force-low-latency-mode") [ -e "$STATE/no-wifi" ] && { echo "Can't find service: wifi"; exit 20; }
   [ -e "$STATE/wifi-fails" ] && { echo "Command execution failed"; exit 0; }
   echo "$3" >"$STATE/wifi" ;;
@@ -301,6 +301,11 @@ fn revert_resets_what_setup_made_fast_and_removes_the_hook() {
     assert!(!phone.hook().exists() && !phone.copy().exists());
 
     phone.set("transition_animation_scale", "1.0");
+    assert_eq!(phone.run(&["--revert"], &[]), ok(""));
+
+    // One that came compiled with speed is as installed when it still is.
+    phone.set("ships-speed", "");
+    phone.set("com.android.settings", "speed");
     assert_eq!(phone.run(&["--revert"], &[]), ok(""));
 }
 

@@ -152,16 +152,28 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_past_its_time_is_ended() {
+    fn a_tool_runs_in_the_daemon_s_group_and_is_ended_past_its_time() {
+        let stat = |pid: &str| std::fs::read_to_string(format!("/proc/{pid}/stat"));
+        let group = |stat: &str| {
+            stat.rsplit(") ")
+                .next()?
+                .split(' ')
+                .nth(2)
+                .map(str::to_owned)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let said = dir.path().join("stat");
+        let script = format!("cat /proc/$$/stat > '{}'; exec sleep 30", said.display());
         let mut system = System {
-            timeout: Duration::from_millis(200),
+            timeout: Duration::from_millis(500),
             ..System::default()
         };
-        let started = Instant::now();
         // An absolute program replaces /system/bin in the join.
-        let error = system.run("/bin/sleep", &["30"]).unwrap_err();
+        let error = system.run("/bin/sh", &["-c", &script]).unwrap_err();
         assert!(error.contains("ran longer"), "{error}");
-        assert!(started.elapsed() < Duration::from_secs(5));
+        let tool = std::fs::read_to_string(said).unwrap();
+        assert_eq!(group(&tool), group(&stat("self").unwrap()));
+        assert!(stat(tool.split(' ').next().unwrap()).is_err(), "it is gone");
     }
 
     #[test]
