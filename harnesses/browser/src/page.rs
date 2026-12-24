@@ -122,7 +122,13 @@ impl Session {
             out.facts.loading = true;
             out.stop(
                 Reason::Bound,
-                "the page was still loading when time ran out",
+                "the page is still loading: this is what it shows so far",
+            );
+        }
+        if settled == Settled::Fetching {
+            out.stop(
+                Reason::Done,
+                "the page is still fetching something: wait shows what it brings",
             );
         }
         out

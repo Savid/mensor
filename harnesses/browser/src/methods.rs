@@ -371,6 +371,22 @@ pub(crate) struct Frame {
     pub(crate) loader_id: String,
 }
 
+// Network
+
+#[derive(Serialize)]
+pub(crate) struct EnableNetwork {}
+method!("Network.enable", EnableNetwork => Empty);
+
+/// `Network.requestWillBeSent`, `Network.loadingFinished`, `Network.loadingFailed`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RequestEvent {
+    pub(crate) request_id: String,
+    /// What it is for: `Fetch`, `Script`, `Image`.
+    #[serde(rename = "type", default)]
+    pub(crate) kind: String,
+}
+
 // Accessibility
 
 /// The tree of the document in `frame_id`, a frame of the session's own process, or else of the session's.

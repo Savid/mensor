@@ -240,6 +240,22 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
              <button id=\"drop\" onclick=\"document.title = 'Dropped'\">Drop</button>\
              <button disabled>Off</button><a href=\"/\">Away</a>",
         )),
+        // An app that moves within its page and then asks for what to show there.
+        "/routes" => ok(page(
+            "Routes",
+            "<a href=\"/a\" onclick=\"event.preventDefault(); history.pushState(1, '', '/a'); \
+             fetch('/slow').then(() => { document.querySelector('h1').textContent = 'View A'; })\">Go</a><h1>Home</h1>\
+             <button onclick=\"fetch('/never')\">Poll</button>",
+        )),
+        "/slow" => {
+            std::thread::sleep(Duration::from_millis(700));
+            ok(String::new())
+        }
+        "/never" => {
+            std::thread::sleep(Duration::from_mins(1));
+            ok(String::new())
+        }
+        "/stuck" => ok(page("Stuck", "<h1>Readable</h1><img src=\"/never\">")),
         "/confirm" => ok(page(
             "Confirm",
             "<h1 id=\"h\">Not yet</h1><button onclick=\"document.getElementById('h').textContent = \
@@ -796,6 +812,36 @@ fn an_action_says_done_only_of_what_it_was_asked() {
         json!({"ref": on("Code"), "text": "12"}),
     );
     assert!(short.stopped.detail.contains("does not hold the text"));
+}
+
+#[test]
+fn an_action_shows_what_it_led_to_and_waits_for_nothing_endless() {
+    needs_chromium();
+    let (mut h, port) = start("routes", json!({}));
+    let site = format!("http://127.0.0.1:{port}");
+    let page = h.ok("open", json!({"url": format!("{site}/routes")}));
+    let gone = h.ok("click", json!({"ref": ref_of(&page, "link \"Go\"")}));
+    assert!(
+        gone.contains("/a\n") && gone.contains("\"View A\""),
+        "{gone}"
+    );
+
+    let started = Instant::now();
+    let poll = json!({"ref": ref_of(&page, "button \"Poll\"")});
+    let polled = h.expect(Reason::Done, "click", poll);
+    let detail = &polled.stopped.detail;
+    assert!(detail.contains("still fetching"), "{detail}");
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    // An image that never comes holds up a page that can be read for a few seconds, not for all the time there is.
+    let started = Instant::now();
+    let stuck = h.expect(
+        Reason::Bound,
+        "open",
+        json!({"url": format!("{site}/stuck")}),
+    );
+    assert!(stuck.view.contains("\"Readable\""), "{}", stuck.view);
+    assert!(started.elapsed() < Duration::from_secs(10));
 }
 
 /// The lines under the frame titled `title`.

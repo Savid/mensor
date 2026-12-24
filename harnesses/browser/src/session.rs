@@ -1,7 +1,6 @@
 //! One running browser and what the harness does with it: each command as a bounded action that says why it
 //! stopped.
 
-use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,7 +23,7 @@ use crate::methods::{
 };
 use crate::outcome::{Fail, Outcome, Scroll, TabFact, refused};
 use crate::page::{Place, named};
-use crate::settle::{Asked, Settled, Watch, dialog_opened, loaded, main_shows, navigated, settle};
+use crate::settle::{Asked, REST, Settled, Watch, dialog_opened, loaded, navigated, settle, shown};
 use crate::snapshot::{Limits, Ref};
 use crate::watch::{self, Shared, Tab};
 use crate::{MAX_FIELD, field};
@@ -130,6 +129,13 @@ const OVER: &str = "function () { return (this instanceof Node ? this : this.ele
 /// Done once the page has drawn twice, and so shows what was done before it.
 pub(crate) const DRAWN: &str =
     "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))";
+
+/// Done once the page has nothing left to do: at once if it is behind another tab, where it draws nothing.
+const IDLE: &str = "new Promise(r => document.hidden ? r(true)
+    : requestAnimationFrame(() => requestIdleCallback(() => r(true))))";
+
+/// The longest a page is given to have nothing left to do: one that animates always has.
+const DRAW: Duration = Duration::from_millis(700);
 
 /// How long an element in a frame is waited for, to be drawn or to have the pointer come to it, before it is refused.
 pub(crate) const REACH: Duration = Duration::from_secs(2);
@@ -393,10 +399,7 @@ impl Session {
     }
 
     fn watch(&self) -> Watch {
-        Watch {
-            events: self.client.subscribe(),
-            kept: VecDeque::new(),
-        }
+        Watch::new(self.client.subscribe())
     }
 
     /// Sends a request to `tab` that a dialog the page opens may hold up, and waits until `until` for its answer.
@@ -686,6 +689,21 @@ impl Session {
         self.input(watch, tab, &drawn)
     }
 
+    /// [`settle`], and then until the page in `tab` has shown what is new: an app may take a while to draw it.
+    fn settle(&self, watch: &mut Watch, tab: &Tab) -> Settled {
+        let settled = settle(watch, tab, self.until);
+        if watch.news && matches!(settled, Settled::Done | Settled::Fetching) {
+            let until = self.until.min(Instant::now() + DRAW);
+            let idle = self
+                .script(&tab.session, IDLE, DRAW)
+                .and_then(|idle| self.ask(watch, tab, &idle, until));
+            if let Ok(Asked::Dialog) = idle {
+                return Settled::Dialog;
+            }
+        }
+        settled
+    }
+
     // Commands.
 
     pub(crate) fn open(
@@ -712,7 +730,7 @@ impl Session {
             Asked::Late => return Ok(self.finish(out, &tab, Settled::Loading, &[], trace)),
         };
         if let Some(error) = navigated.error_text {
-            if error == "net::ERR_ABORTED" && self.downloads(&mut watch) {
+            if error == "net::ERR_ABORTED" && self.downloads(&mut watch, &tab) {
                 out.stop(
                     Reason::Done,
                     "it is a download, not a page: a note says when it is saved",
@@ -737,9 +755,9 @@ impl Session {
     }
 
     /// Whether a download began among the events of an action, or does in a moment.
-    fn downloads(&self, watch: &mut Watch) -> bool {
+    fn downloads(&self, watch: &mut Watch, tab: &Tab) -> bool {
         let until = self.until.min(Instant::now() + Duration::from_millis(500));
-        while let Some(event) = watch.next_event(until) {
+        while let Some(event) = watch.next_event(tab, until) {
             if event.method == "Browser.downloadWillBegin" {
                 return true;
             }
@@ -767,7 +785,7 @@ impl Session {
             chosen => {
                 trace.push("select", &target.to_string());
                 let settled = match chosen {
-                    Some(_) => settle(&mut watch, &tab, self.until),
+                    Some(_) => self.settle(&mut watch, &tab),
                     None => Settled::Dialog,
                 };
                 let opened = self.opened(&before);
@@ -805,7 +823,7 @@ impl Session {
             }
         }
         if settled == Settled::Done {
-            settled = settle(&mut watch, &tab, self.until);
+            settled = self.settle(&mut watch, &tab);
         }
         let opened = self.opened(&before);
         let mut out = self.finish(Outcome::default(), &tab, settled, &opened, trace);
@@ -910,7 +928,7 @@ impl Session {
                     Some("untyped") => return Err(untyped(target)),
                     Some(other) => {
                         return Err(refused(format!(
-                            "the page moved the focus from {target} to {}: nothing was typed",
+                            "the page moved the focus from {target} to {}: nothing was typed; key types to what has it",
                             field(other, 100)
                         )));
                     }
@@ -950,7 +968,7 @@ impl Session {
         let settled = if held {
             Settled::Dialog
         } else {
-            settle(&mut watch, &tab, self.until)
+            self.settle(&mut watch, &tab)
         };
         let opened = self.opened(&before);
         let mut out = self.finish(Outcome::default(), &tab, settled, &opened, trace);
@@ -983,7 +1001,7 @@ impl Session {
             &field(&[modifiers.join("+"), name.to_owned()].join("+"), 60),
         );
         let settled = if self.press(&mut watch, &tab, &key, bits, &[])? {
-            settle(&mut watch, &tab, self.until)
+            self.settle(&mut watch, &tab)
         } else {
             Settled::Dialog
         };
@@ -1282,18 +1300,19 @@ impl Session {
 
     /// Waits until `tab` is at `index` of its history: in its own document, or in that of one of its frames alone.
     fn went(&self, watch: &mut Watch, tab: &Tab, index: usize) -> Result<Settled, Fail> {
-        while let Some(event) = watch.next_event(self.until) {
+        while let Some(event) = watch.next_event(tab, self.until) {
             if dialog_opened(&event, tab) {
                 return Ok(Settled::Dialog);
             }
-            if main_shows(&event, tab) {
+            if shown(&event, tab).is_some() {
                 return Ok(Settled::Done);
             }
+            // A move within the page, or of a frame of its alone.
             let shows = ["Page.frameNavigated", "Page.navigatedWithinDocument"];
             if shows.contains(&event.method.as_str())
                 && self.send(tab, &GetNavigationHistory {})?.current_index == index
             {
-                return Ok(settle(watch, tab, self.until));
+                return Ok(self.settle(watch, tab));
             }
         }
         Ok(Settled::Loading)
@@ -1304,7 +1323,10 @@ impl Session {
         let ms = until.saturating_duration_since(Instant::now()).as_millis();
         let script = format!(
             "new Promise(r => {{ if (document.readyState === 'complete') return r(true); \
-             addEventListener('load', () => r(true), {{once: true}}); setTimeout(() => r(false), {ms}); }})"
+             addEventListener('load', () => r(true), {{once: true}}); setTimeout(() => r(false), {ms}); \
+             const rest = () => setTimeout(() => r(false), {}); \
+             document.readyState === 'loading' ? addEventListener('DOMContentLoaded', rest) : rest(); }})",
+            REST.as_millis()
         );
         let script = self.script(&tab.session, &script, self.reading())?;
         Ok(
@@ -1347,12 +1369,12 @@ impl Session {
         trace: &mut Trace,
     ) -> Result<Outcome, Fail> {
         let started = Instant::now();
-        let mut watch = self.watch();
         // Without a target, any change from the page the last reply showed ends it.
         let mut first = (self.shown.clone())
             .filter(|(target, _)| *target == tab.target)
             .map(|(_, whole)| whole);
         loop {
+            let mut watch = self.watch();
             let mut out = Outcome::default();
             let tab = self.tab(&tab.target).unwrap_or_else(|| tab.clone());
             let said = self.view(&mut out, &tab, None, trace)?;
@@ -1522,7 +1544,7 @@ impl Session {
                     || client.gone().is_some())
                 .then_some(())
             });
-        let settled = settle(&mut watch, &tab, self.until);
+        let settled = self.settle(&mut watch, &tab);
         let opened = self.opened(&before);
         Ok(self.finish(Outcome::default(), &tab, settled, &opened, trace))
     }

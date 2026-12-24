@@ -13,7 +13,7 @@ use crate::cdp::{ANSWER, Client, Event, Got, Hook, lock};
 use crate::downloads::Downloads;
 use crate::methods::{
     AttachedToTarget, DetachedFromTarget, DialogOpening, DownloadProgress, DownloadWillBegin,
-    Enable, FrameEvent, FrameNavigated, RunIfWaitingForDebugger, SetAutoAttach,
+    Enable, EnableNetwork, FrameEvent, FrameNavigated, RunIfWaitingForDebugger, SetAutoAttach,
 };
 use crate::snapshot::Ref;
 
@@ -317,6 +317,10 @@ fn attach(client: &Client, shared: &Arc<Shared>, attached: AttachedToTarget) {
         } else {
             None
         };
+        if page {
+            // Of the requests its scripts start, an action waits for the first few moments.
+            client.post(session, &EnableNetwork {});
+        }
         if attached.waiting_for_debugger {
             client.post(session, &RunIfWaitingForDebugger {});
         }
