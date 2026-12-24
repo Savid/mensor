@@ -59,6 +59,8 @@ pub struct Gate {
     /// Views of Chrome in front so far: each one has the recorder check which tab is in front.
     views: u64,
     state: String,
+    /// Requests of the tab followed that have not ended.
+    under_way: usize,
     stop: bool,
     /// The recorder is connected and holds each tab Chrome opens at its start; it has let go of Chrome on a stop.
     ready: bool,
@@ -173,6 +175,11 @@ impl Net {
     /// What the recorder is doing, or why it is off.
     pub fn state(&self) -> String {
         lock(&self.gate).state.clone()
+    }
+
+    /// How many requests of the tab recorded have not ended, and so are not kept yet.
+    pub fn under_way(&self) -> usize {
+        lock(&self.gate).under_way
     }
 
     /// The store, locked.
@@ -462,14 +469,15 @@ impl Tab {
             })
     }
 
-    /// What the headers told under `id` are of: the redirect before it, while that waits for its own.
+    /// What the headers told under `id` are of: the first of its redirects that still waits for its own, or `id`.
     fn told_of(&self, id: &str) -> String {
-        let hop = hop_of(id);
-        if self.pending.contains_key(&hop) {
-            hop
-        } else {
-            id.to_owned()
-        }
+        let hop = format!("{id} redirected ");
+        self.pending
+            .iter()
+            .filter(|(key, _)| key.starts_with(&hop))
+            .min_by_key(|(_, p)| p.order)
+            .map_or(id, |(key, _)| key)
+            .to_owned()
     }
 
     /// Requests answered whose end was never told by [`STALE`] after they were last heard of, as a page's own when
@@ -568,8 +576,9 @@ impl Tab {
                     if hop.whole() {
                         done.extend(self.finish(id));
                     } else if let Some(hop) = self.pending.remove(id) {
-                        done.extend(self.finish(&hop_of(id)));
-                        self.pending.insert(hop_of(id), hop);
+                        // Its request goes on under `id`.
+                        let key = format!("{id} redirected {}", hop.order);
+                        self.pending.insert(key, hop);
                     }
                 }
                 let p = self.entry(id);
@@ -743,11 +752,6 @@ impl Tab {
     }
 }
 
-/// What a redirect that waits for its headers is known by, while its request goes on under `id`.
-fn hop_of(id: &str) -> String {
-    format!("{id} redirected")
-}
-
 /// The largest index at most `at` that starts a character of `s`.
 fn floor(s: &str, at: usize) -> usize {
     (0..=at.min(s.len()))
@@ -829,7 +833,9 @@ impl Recorder {
         }
         self.browser = None;
         self.sessions.clear();
-        lock(&self.net.gate).ready = false;
+        let mut gate = lock(&self.net.gate);
+        gate.ready = false;
+        gate.under_way = 0;
     }
 
     /// One round: how long to pause before the next, or none when stopped.
@@ -884,6 +890,7 @@ impl Recorder {
             self.state(format!("off: {why}"));
             return Some(RETRY);
         }
+        lock(&self.net.gate).under_way = self.tab.as_ref().map_or(0, |tab| tab.pending.len());
         Some(Duration::ZERO)
     }
 
@@ -926,7 +933,9 @@ impl Recorder {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        let state = format!("recording the tab in front ({target})");
         if self.tab.as_ref().is_some_and(|t| t.target == target) {
+            self.state(state);
             return Ok(());
         }
         let session = self
@@ -934,8 +943,8 @@ impl Recorder {
             .get(&target)
             .cloned()
             .ok_or("the tab in front is not reached yet")?;
-        self.follow(target.clone(), session)?;
-        self.state(format!("recording the tab in front ({target})"));
+        self.follow(target, session)?;
+        self.state(state);
         Ok(())
     }
 
@@ -1400,8 +1409,13 @@ mod tests {
                 event("Network.requestWillBeSent", json!({"requestId": "2", "type": "Document", "wallTime": 1001.5, "redirectHasExtraInfo": true,
                     "redirectResponse": {"url": "http://example.org/", "status": 301, "statusText": "Moved", "headers": {"Location": "https://example.org/"}},
                     "request": {"method": "GET", "url": "https://example.org/", "headers": {}}})),
-                // The hop's own headers, told after the redirect.
+                event("Network.requestWillBeSent", json!({"requestId": "2", "type": "Document", "wallTime": 1001.7,
+                    "redirectHasExtraInfo": true,
+                    "redirectResponse": {"url": "https://example.org/", "status": 302, "statusText": "Found", "headers": {}},
+                    "request": {"method": "GET", "url": "https://example.org/home", "headers": {}}})),
+                // Both hops' headers, told after the redirects.
                 event("Network.responseReceivedExtraInfo", json!({"requestId": "2", "headers": {"Set-Cookie": "hop=1"}})),
+                event("Network.responseReceivedExtraInfo", json!({"requestId": "2", "headers": {"Set-Cookie": "hop=2"}})),
                 event("Network.loadingFailed", json!({"requestId": "2", "errorText": "net::ERR_ABORTED", "canceled": true})),
                 // The page's own answer, its end never told, as when the tab was reached as it loaded.
                 event("Network.responseReceived", json!({"requestId": "3", "type": "Document",
@@ -1418,7 +1432,7 @@ mod tests {
         recorder.tick(Instant::now());
         // A tab opened once the recorder is on: held, and watched.
         chrome.0.borrow_mut().opened = vec![("H8".into(), "D".into())];
-        record(&mut recorder, &net, 3);
+        record(&mut recorder, &net, 4);
         let sent = chrome.0.borrow().sent.clone();
         let to = |method: &str| -> Vec<String> {
             sent.iter()
@@ -1445,13 +1459,16 @@ mod tests {
             listed,
             [
                 (1, "http://example.org/".to_owned(), Some(301)),
-                (2, "https://example.org/".to_owned(), None),
-                (3, "https://example.org/api".to_owned(), Some(200)),
+                (2, "https://example.org/".to_owned(), Some(302)),
+                (3, "https://example.org/home".to_owned(), None),
+                (4, "https://example.org/api".to_owned(), Some(200)),
             ]
         );
-        let hop = store.get(1).unwrap();
-        assert_eq!(hop["response_headers"]["Set-Cookie"], "hop=1");
-        let api = store.get(3).unwrap();
+        for hop in [1, 2] {
+            let kept = store.get(hop).unwrap();
+            assert_eq!(kept["response_headers"]["Set-Cookie"], format!("hop={hop}"));
+        }
+        let api = store.get(4).unwrap();
         assert_eq!(api["request_headers"]["Cookie"], "session=s3cret");
         assert_eq!(api["post_data"], "name=tester");
         let (text, more) = show(&api, 0, 1 << 20, 1_000_000);
@@ -1470,17 +1487,17 @@ mod tests {
         let (part, more) = show(&api, 2, 4, 1_000_000);
         assert!(more && part.ends_with("answ\n"), "{part}");
         assert_eq!(
-            store.get(2).unwrap()["error"],
+            store.get(3).unwrap()["error"],
             "net::ERR_ABORTED (canceled)"
         );
         assert_eq!(
             store.list().unwrap().len(),
-            3,
+            4,
             "the answer never ended is not kept yet"
         );
         drop(store);
         recorder.tick(Instant::now() + STALE);
-        let page = net.store().get(4).unwrap();
+        let page = net.store().get(5).unwrap();
         assert_eq!(
             (page["url"].as_str(), page["error"].as_str()),
             (
