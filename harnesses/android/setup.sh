@@ -39,7 +39,8 @@ scales() {
 # Android 14 and later; before it, compiled with speed-profile, the nearest).
 apps() {
   for p in $APPS; do
-    pm path "$p" >/dev/null 2>&1 || continue
+    # Of an app that is not there it says nothing.
+    path=$(pm path "$p" 2>&1) || { [ -z "$path" ] || fail "$p not looked up: $path"; continue; }
     s=$(compiled "$p")
     # Unread, it would be compiled again on every run and every boot, which takes minutes.
     [ -n "$s" ] || { fail "$p: compiler filter not read"; continue; }
@@ -50,7 +51,9 @@ apps() {
       [ "$s" != "$1" ] || continue
       out=$(cmd package compile -m "$1" -f "$p" 2>&1)
     fi
-    case $out in *Success*) echo "$p: $s -> $(compiled "$p")" ;; *) fail "$p not compiled with $1: $out" ;; esac
+    now=$(compiled "$p")
+    case $out in *Success*) [ "$now" != "$s" ] ;; *) false ;; esac || { fail "$p still $s, not $1: $out"; continue; }
+    echo "$p: $s -> $now"
   done
 }
 

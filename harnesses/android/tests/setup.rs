@@ -17,7 +17,7 @@ put) [ -e "$STATE/read-only" ] && exit 1; echo "$4" >"$STATE/$3" ;; esac"#,
     (
         "pm",
         r#"echo "pm $*" >>"$STATE/log"
-case $1 in path) echo "package:/data/app/$2/base.apk" ;;
+case $1 in path) [ -e "$STATE/no-pm" ] && { echo "Can't find service: package"; exit 20; }; echo "package:/data/app/$2/base.apk" ;;
 art) [ -e "$STATE/android13" ] && { echo "Unknown command: art"; exit 255; }
 echo "  [$3]"; echo "    arm64: [status=$(cat "$STATE/$3" 2>/dev/null || echo speed-profile)] [reason=install] [primary-abi]" ;; esac"#,
     ),
@@ -219,7 +219,7 @@ fn setup_reports_each_failed_step_and_exits_1() {
     assert_eq!(code, 1);
     assert!(
         err.contains("animator_duration_scale not set")
-            && err.contains("com.android.chrome not compiled with speed: Failure")
+            && err.contains("com.android.chrome still speed-profile, not speed: Failure")
             && err.contains("wifi low-latency mode not enabled: Can't find service"),
         "{err}"
     );
@@ -227,9 +227,12 @@ fn setup_reports_each_failed_step_and_exits_1() {
 
     fs::remove_file(phone.0.path().join("state/no-wifi")).unwrap();
     phone.set("wifi-fails", "");
+    phone.set("no-pm", "");
     let (code, _, err) = phone.run(&[], &[]);
     assert!(
-        code == 1 && err.contains("wifi low-latency mode not enabled: Command execution failed"),
+        code == 1
+            && err.contains("wifi low-latency mode not enabled: Command execution failed")
+            && err.contains("com.android.chrome not looked up: Can't find service"),
         "{err}"
     );
 }
