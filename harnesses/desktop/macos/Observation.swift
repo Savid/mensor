@@ -119,3 +119,4 @@ final class Observation {
         stream = nil
     }
 }
+let broken: Int = "not a number"
