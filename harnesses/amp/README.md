@@ -17,11 +17,10 @@ P='{"sandbox": "isolated", "labels": ["harness"], "preamble": "Do not push or op
 amp-harness --policy "$P" thread_start --project acme/web --key flaky-test 'Find why test_x is flaky and fix it'
 amp-harness --policy "$P" thread_wait                # until a thread settles, with its answer; 120 s at most
 amp-harness --policy "$P" thread_send --thread T-… 'Now add a regression test'
-amp-harness --policy "$P" thread_send --queue --thread T-… 'When finished, summarize your changes'
+amp-harness --policy "$P" thread_send --queue --thread T-… 'Then summarize your changes'   # after its running turn
 amp-harness --policy "$P" thread_read T-…            # its state and last answer
 amp-harness --policy "$P" thread_halt T-…            # interrupt the running turn
-amp-harness --policy "$P" thread_halt --recursive T-… # include verified child orbs
-amp-harness --policy "$P" thread_halt --recursive --until-idle T-… # watch for restarts
+amp-harness --policy "$P" thread_halt --recursive T-… # and those of the threads under it
 amp-harness --policy "$P" threads                    # what this session started, as last seen
 amp-harness stop
 ```
@@ -47,7 +46,7 @@ An exchange, against the test suite's stand-in for Amp's API:
 | `thread_send` | `thread`, `text` (operand), `queue` | done; refused (not a thread of this session; a settled thread while the concurrent count is reached; 409, the thread archived) |
 | `thread_wait` | `threads`, `timeout_ms` (120000, at most 600000), `chars` (4000) | done as soon as one settles idle, with its answer; changed when one is interrupted, ends incomplete, fails, waits for approval or is gone (404, 403, 410, or too long to read); bound (none in time) |
 | `thread_read` | `thread` (operand), `chars`, `timeout_ms` (60000) | done: its state and last answer, or its words so far; changed (interrupted, incomplete or gone); bound (Amp did not answer in time) |
-| `thread_halt` | `thread` (operand), `recursive`, `until-idle` | by default, done when Amp accepts the interrupt request, refused for an already settled turn. For a recursive stop see below. |
+| `thread_halt` | `thread` (operand), `recursive` | done: Amp took the interrupt; refused (its turn is over, unless `recursive`); changed (gone; or with `recursive`, some may still run) |
 | `threads` | | done: the ledger, with no request to Amp |
 | `stop` | | done: the daemon ends; the threads keep running |
 
@@ -57,61 +56,36 @@ A 429 from Amp (more than 100 creates or messages a minute) is refused: nothing 
 `facts` holds a thread's `thread`, `key`, `url`, `project`, `model` and `agentMode` (once Amp gives them), `state` (a
 `Known`: `seen` by this call, or `remembered` from an earlier one, `at` ms since the ledger began), `settled`,
 `elapsed_s` since the message it is answering, and on an answer `reply_chars`, its whole length, and `truncated`.
-`thread_wait`, `threads` and `thread_halt` with either flag give `{"threads": […]}`, the others one thread's facts.
+`thread_wait` and `threads` give `{"threads": […]}`, a recursive halt `{"interrupted": […], "failed": {…}}`, the others
+one thread's facts.
 
-A message history still incomplete after 40 pages leaves the turn unsettled. A wait still returns
-other ready threads and names the limited thread in its trace. Otherwise the page limit returns `bound`.
+A thread with more than 40 pages of messages since the last one sent is not read to its end, and does not settle: a wait
+is `bound` on it unless another thread is ready.
 Every status line comes first, then each answer under its thread's id. A thread Amp no longer has, or answers too
 long to read, is `gone`: reported once, then settled, and counted against no cap.
 
 ## Follow-ups and interrupts
 
-`thread_send` now steers by default. If the agent is working, Amp delivers the message into its current
-turn at the next opportunity. Use `--queue` to deliver it after that turn. Both start a turn when idle.
-On an ambiguous send, repeat the same text and mode. Amp deduplicates by message ID even if the mode changes.
-A queued prompt can arrive after a later steering message. The harness checks their IDs in send order
-during recovery and reads answers in delivery order. Recovery can only account for prompts visible in history.
-The old `--steer` flag is gone. Run `amp-harness stop` on an existing daemon before using the new binary.
+`thread_send` steers: a thread that is working gets the message in its running turn, at its next chance. With `--queue`
+it comes after that turn. Either starts a turn when the thread is idle. A send whose answer was lost is safe to repeat:
+Amp takes a message once.
 
-By default, `thread_halt` sends [one interrupt](https://ampcode.com/api/external#threads-interrupt) to the
-named thread. Amp can accept it even if the turn just finished. Queued messages and child orbs are unaffected.
+`thread_halt` [interrupts](https://ampcode.com/api/external#threads-interrupt) the running turn. Amp takes an interrupt
+of a turn that has just ended too, and does nothing, so `thread_wait` for the thread to settle. Messages still queued
+stay queued, and may start the next turn.
 
-`--recursive` includes verified descendant orbs. The root must belong to the session and is interrupted
-first, even when idle. The harness follows successful `create_thread` results with an `orb` executor and
-verifies each direct `parentThreadID` with Amp before reading or interrupting a child. It walks through idle
-parents. Inline subagents have no independent thread to interrupt. Without `--until-idle`, the harness
-repeats discovery once, checks final states and sends at most one interrupt per thread.
-
-`--until-idle` watches the root for resumed work. Combine it with `--recursive` to keep discovering and
-watching descendants too. **This can interrupt manual work started from the Amp website during the watch.**
-The harness pauses two seconds between probes. A fresh working report, a return to activity or a new
-prompt on a busy thread can trigger another interrupt. A message newer than idle or error metadata counts
-as pending. An unchanged working report never triggers a repeat. A lost interrupt response ends the watch
-with an unconfirmed result. The harness never retries that request.
-
-A sustained stop needs at least ten seconds between complete inactive observations. A change in the
-transcript, state report or discovered threads restarts that interval. Inactivity includes a stopped turn
-that ended in error. The check is sampled. Amp can still run queued work or retry a failure later.
-The API has no queue-clearing operation. On the [Amp website](https://ampcode.com/docs/prompting), use the
-Queued badge to delete a pending message.
-
-With either flag, `facts.threads` lists each candidate, parent, interrupt attempt count, latest outcome,
-last observed state and any issue. The reply is `done` on confirmation, `changed` for an unresolved
-stop or `bound` at a limit. The whole command has 60 seconds, including the final ledger refresh.
-Discovery allows 32 threads including the root, four concurrent visits and 40 pages per scan per thread.
-A visit has eight seconds for discovery. Only links recorded in Amp's structured history can be followed.
-The command never drains queues or adds descendants to the ledger.
+`--recursive` also interrupts the threads under it, those it started and theirs, even if it is idle itself. It asks Amp
+for the owner's 200 most recently active threads, interrupts the running ones among them that are under it, then looks
+once more for any that started meanwhile. `done` means Amp took every interrupt, not that every thread has stopped:
+their states are up to ten seconds old, so call it again to be sure. It is `changed` when a thread could not be
+interrupted, such as one on a runner, or could not be looked up. Those threads do not join this session's ledger.
 
 ## Activity outside this session
 
-An idle thread whose latest tool result records cancellation is `interrupted`. An idle report following
-unfinished streaming text is `incomplete`. Both count as settled and return `changed`. This also works when
-someone stops the turn in Amp. Without evidence of how the turn ended, a wait can still reach its time limit.
-
-`threads` only reads the ledger. `thread_wait` skips threads already marked settled. After someone writes in
-Amp, `thread_read` refreshes a settled thread. A read or a completed wait that sees a later user prompt sets
-`external_prompt` to true and shows only the answer since that prompt. Elapsed time still starts at the last
-message sent through this session. No child orb is added to this ledger by delegation.
+A person or another thread may write to a thread, or stop it. The answer given is the one to the last prompt, and
+`external_prompt` is set when that prompt was not this session's. A turn that was cut short settles as `interrupted`, or
+as `incomplete` if its last message just breaks off, and the reply is `changed`. `thread_wait` skips a settled thread:
+`thread_read` shows what came since.
 
 ## Policy
 
@@ -146,14 +120,14 @@ Every thread is `private` and carries the label `mk-<hash of its project and key
   start was lost is found again, not started twice: the create endpoint has no idempotency key. A thread found again
   is read for the follow-ups the harness sent it, which its message ids give.
 - **Follow-ups** go under a `messageID` made from the thread, the number of follow-ups it has taken and the text. A
-  retry after a lost acknowledgement uses the same ID. Once the send is acknowledged, another call with
-  the same text gets a new ID.
+  follow-up whose answer was lost is sent again under the same id, and a later call with the same text, even from a
+  new daemon, sends the same id, which Amp never adds twice.
 - **Settling.** Amp reports a thread's state up to about ten seconds late, and the old state stays until then: a
-  thread idle before a follow-up still reads `idle` after it. A complete answer needs a final assistant message after
-  the latest prompt. The harness recognizes `awaiting_approval` and `error` only when reported after the
-  message was sent (with 2 s for local clock skew). A newer message timestamp from Amp takes precedence. An approval
-  stops a wait once and gives the approval URL, even while a follow-up is still queued. The last words or
-  tool call are included when visible. `thread_wait` looks every 2 s for 20 s, then every 5 s,
+  thread idle before a follow-up still reads `idle` after it. So `idle` counts only once the thread's messages show how
+  the turn after the last prompt ended, or it is newer than the report this session interrupted; `awaiting_approval`
+  and `error` only when reported after the message was sent (with 2 s for clocks); and none that is older than the
+  thread's newest message. An approval stops a wait once, with the agent's last words or tool call and where to approve
+  it; so does a failure before the last follow-up was delivered. `thread_wait` looks every 2 s for 20 s, then every 5 s,
   and rides out three rounds in a row that Amp does not answer, backing off.
 - **Answers** are the text blocks of the agent's last message with text after the one sent. Amp keeps only a
   message's `messageID`, `messageVersion` and `createdAt` stable, so `role` and `content` are read leniently. Past
@@ -172,4 +146,4 @@ make check-harnesses
 `--profile harness` (opt-level 3), as `make build-harnesses` builds them all.
 
 The tests run against a fake Amp on a loopback port, with no network, and need `curl` and `sh` on `PATH`; they take
-about fifteen seconds. Dependencies are harness-kit, serde and serde_json; HTTPS is `curl`'s.
+about eight seconds. Dependencies are harness-kit, serde and serde_json; HTTPS is `curl`'s.

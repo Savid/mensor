@@ -51,8 +51,11 @@ pub struct Entry {
     pub seen: u64,
     /// Whether its turn on the last message sent is over: the thread is waiting for the caller.
     pub settled: bool,
-    /// When the approval it last asked for, already told, was reported.
+    /// When what a wait last told of an unsettled turn was reported: an approval it asked for, or a failure.
     pub told: u64,
+    /// The report of its state that stood when this session interrupted its turn: an idle one after it ends that turn,
+    /// whatever its messages show.
+    pub halted: Option<u64>,
     /// The cursor of the page of its messages holding the last one sent, so a read pages from there.
     pub cursor: Option<String>,
 }

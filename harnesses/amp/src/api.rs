@@ -123,9 +123,6 @@ pub struct Api {
 }
 
 impl Api {
-    pub(crate) fn key_missing(&self) -> bool {
-        self.curl.is_none()
-    }
     /// The API at `base`, such as `https://ampcode.com/api/v2`, asked with `key`. A base with no scheme, or a key
     /// holding a character a config line cannot carry, is refused.
     pub fn new(base: &str, key: Option<String>) -> Result<Api, String> {

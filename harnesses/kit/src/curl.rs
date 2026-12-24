@@ -11,7 +11,7 @@ use serde_json::Value;
 /// How long one request may take, its connection included.
 const REQUEST: Duration = Duration::from_secs(30);
 /// The least time left a request is sent with.
-pub const MIN_REQUEST: Duration = Duration::from_millis(100);
+const LEAST: Duration = Duration::from_millis(100);
 /// The most bytes of one answer read.
 pub const ANSWER_MAX: u64 = 8 * 1024 * 1024;
 /// The variables `curl` is given: what it finds itself, a proxy and certificates by. No credential in this process's
@@ -59,7 +59,7 @@ pub struct Curl {
     base: String,
     token: Option<String>,
     program: String,
-    up: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    up: Option<Box<dyn Fn() -> bool + Send>>,
 }
 
 impl Curl {
@@ -88,7 +88,7 @@ impl Curl {
 
     /// Asks from now on only while `up` says what is asked still runs: past its end its port may be anyone's, who would
     /// be sent the token.
-    pub fn only_while(&mut self, up: impl Fn() -> bool + Send + Sync + 'static) {
+    pub fn only_while(&mut self, up: impl Fn() -> bool + Send + 'static) {
         self.up = Some(Box::new(up));
     }
 
@@ -109,7 +109,7 @@ impl Curl {
         extra: &[&str],
     ) -> Result<Child, Failure> {
         let left = until.saturating_duration_since(Instant::now());
-        if left < MIN_REQUEST {
+        if left < LEAST {
             return Err(Failure::Late);
         }
         if self.up.as_ref().is_some_and(|up| !up()) {
