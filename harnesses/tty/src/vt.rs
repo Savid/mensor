@@ -11,11 +11,12 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::grid::{Cell, Grid, Pos};
 
-/// Longest escape sequence kept; a longer one is dropped. It also bounds the parameters one sequence carries.
+/// Longest escape sequence kept; the middle of a longer one is dropped. It also bounds the parameters one sequence
+/// carries.
 const ESCAPE_MAX: usize = 64;
 /// Longest OSC payload kept, in bytes; a longer one is dropped whole.
 pub const OSC_MAX: usize = 4096;
-/// Most OSC payloads held until taken; the oldest is dropped past it.
+/// Most OSC payloads held until taken; past it the oldest that is no shell's mark is dropped.
 pub const OSCS_MAX: usize = 64;
 /// Most bytes of scrolled-off rows held until taken; the oldest rows are dropped past it.
 pub const SCROLLED_MAX: usize = 16 * 1024;
@@ -246,6 +247,11 @@ impl Vt {
         self.oscs.drain(..)
     }
 
+    /// Whether a row that scrolled off, and that is still to be taken, holds `text`.
+    pub fn scrolled_has(&self, text: &str) -> bool {
+        self.scrolled.iter().any(|row| row.contains(text))
+    }
+
     /// Takes the rows that scrolled off the top since the last take and that no one was shown, oldest first, without
     /// trailing blanks, and how many more were dropped for want of room.
     pub fn take_scrolled(&mut self) -> (Vec<String>, u64) {
@@ -302,6 +308,7 @@ impl Vt {
             '\x7f' => {}
             '\x00'..='\x1f' => self.control(ch),
             _ if self.escaping => {
+                self.esc_len = self.esc_len.min(ESCAPE_MAX - 1);
                 self.esc[self.esc_len] = if ch.is_ascii() { ch as u8 } else { FOREIGN };
                 self.esc_len += 1;
                 self.escape();
@@ -345,7 +352,12 @@ impl Vt {
     fn end_string(&mut self) {
         if self.text == Text::Osc && !self.osc_over {
             if self.oscs.len() == OSCS_MAX {
-                self.oscs.pop_front();
+                // A shell's marks say what it does: a title goes before one of them.
+                let title = self
+                    .oscs
+                    .iter()
+                    .position(|(osc, _)| !osc.starts_with("133;"));
+                self.oscs.remove(title.unwrap_or(0));
             }
             self.oscs
                 .push_back((String::from_utf8_lossy(&self.osc).into_owned(), self.cursor));
@@ -562,9 +574,7 @@ impl Vt {
                 }
             }
         }
-        let cols = usize::from(self.grid.cols());
-        let rows = self.grid.rows_mut(top, bottom);
-        shift(rows, n * cols, up, &Cell::BLANK);
+        self.grid.scroll(top, bottom, n, up);
         for flags in [&mut self.wraps, &mut self.unseen] {
             if let Some(flags) = flags.get_mut(usize::from(top)..=usize::from(bottom)) {
                 shift(flags, n, up, &false);
@@ -574,8 +584,6 @@ impl Vt {
 
     fn escape(&mut self) {
         match self.esc[..self.esc_len] {
-            // These start longer sequences.
-            [b'[' | b'(' | b')' | b'#' | b'%'] => return,
             [b']'] => self.text = Text::Osc,
             [b'P' | b'_' | b'^' | b'X'] => self.text = Text::Ignored,
             [b'7'] => self.saved = self.cursor,
@@ -603,8 +611,8 @@ impl Vt {
                 let params = Params::parse(&self.esc[1..self.esc_len - 1]);
                 self.csi(&params, last);
             }
-            // A control sequence continues to its final byte unless it grows too long.
-            [b'[', ..] if self.esc_len < ESCAPE_MAX => return,
+            // These start longer sequences, and a control sequence continues to its final byte.
+            [b'(' | b')' | b'#' | b'%'] | [b'[', ..] => return,
             _ => {}
         }
         self.end_escape();
@@ -909,7 +917,8 @@ mod tests {
         long.extend([b'1'; 70]);
         long.extend(b"Hz");
         vt.feed(&long);
-        assert!(line(&vt, 0).contains('z'));
+        // It moves the cursor to the last row, and no part of it is drawn.
+        assert_eq!(line(&vt, 23).trim(), "z");
     }
 
     #[test]

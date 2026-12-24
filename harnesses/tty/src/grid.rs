@@ -33,7 +33,7 @@ impl Cell {
 }
 
 /// A position on the screen, row then column, from 0.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pos {
     /// The row, from 0.
     pub y: u16,
@@ -58,23 +58,9 @@ pub const COLS_MIN: u16 = 10;
 pub const COLS_MAX: u16 = 500;
 
 /// The cells of one screen, by row, then column.
-#[derive(Clone, PartialEq, Eq)]
 pub struct Grid {
-    rows: u16,
     cols: u16,
-    cells: Vec<Cell>,
-}
-
-impl std::fmt::Debug for Grid {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut row = String::new();
-        let mut list = f.debug_list();
-        for r in 0..self.rows {
-            self.row_text(r, &mut row);
-            list.entry(&row.trim_end().to_owned());
-        }
-        list.finish()
-    }
+    rows: Vec<Vec<Cell>>,
 }
 
 impl Grid {
@@ -83,15 +69,14 @@ impl Grid {
         let rows = rows.clamp(ROWS_MIN, ROWS_MAX);
         let cols = cols.clamp(COLS_MIN, COLS_MAX);
         Grid {
-            rows,
             cols,
-            cells: vec![Cell::BLANK; usize::from(rows) * usize::from(cols)],
+            rows: vec![vec![Cell::BLANK; usize::from(cols)]; usize::from(rows)],
         }
     }
 
     /// The number of rows.
     pub fn rows(&self) -> u16 {
-        self.rows
+        u16::try_from(self.rows.len()).unwrap_or(ROWS_MAX)
     }
 
     /// The number of columns.
@@ -101,22 +86,30 @@ impl Grid {
 
     /// The cells of row `y`; empty off the screen.
     fn row(&self, y: u16) -> &[Cell] {
-        let w = usize::from(self.cols);
-        let start = usize::from(y) * w;
-        self.cells.get(start..start + w).unwrap_or(&[])
+        self.rows.get(usize::from(y)).map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn row_mut(&mut self, y: u16) -> &mut [Cell] {
-        let w = usize::from(self.cols);
-        let start = usize::from(y) * w;
-        self.cells.get_mut(start..start + w).unwrap_or(&mut [])
+        self.rows
+            .get_mut(usize::from(y))
+            .map_or(&mut [], Vec::as_mut_slice)
     }
 
-    /// Rows `from..=to` as whole rows, for scrolling.
-    pub(crate) fn rows_mut(&mut self, from: u16, to: u16) -> &mut [Cell] {
-        let w = usize::from(self.cols);
-        let (a, b) = (usize::from(from) * w, (usize::from(to) + 1) * w);
-        self.cells.get_mut(a..b).unwrap_or(&mut [])
+    /// Moves rows `from..=to` by `n`, up or down, and blanks those uncovered.
+    pub(crate) fn scroll(&mut self, from: u16, to: u16, n: usize, up: bool) {
+        let Some(rows) = self.rows.get_mut(usize::from(from)..=usize::from(to)) else {
+            return;
+        };
+        let uncovered = if up {
+            rows.rotate_left(n);
+            rows.len() - n..rows.len()
+        } else {
+            rows.rotate_right(n);
+            0..n
+        };
+        for row in &mut rows[uncovered] {
+            row.fill(Cell::BLANK);
+        }
     }
 
     /// Parts column `x` of row `y` from the one before it: a wide character across the two is blanked, as half of
@@ -152,7 +145,7 @@ impl Grid {
         let mut out = String::new();
         let mut row = String::new();
         let mut blank_run = 0;
-        for y in 0..self.rows {
+        for y in 0..self.rows() {
             self.row_text(y, &mut row);
             let line = row.trim_end();
             if line.is_empty() {

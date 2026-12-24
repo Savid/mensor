@@ -14,7 +14,9 @@ pub mod shell;
 pub mod vt;
 
 use std::hash::{BuildHasher, Hasher, RandomState};
+use std::io::{PipeReader, PipeWriter};
 use std::path::{Path, PathBuf};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use harness_kit::{
@@ -54,6 +56,8 @@ const START_QUIET: Duration = Duration::from_millis(300);
 const REST: Duration = Duration::from_millis(200);
 /// After output arrives, how much longer the same observation gathers more.
 const BURST: Duration = Duration::from_millis(15);
+/// Longest the last output of a program that has ended is read for.
+const LAST_OUTPUT: Duration = Duration::from_millis(500);
 /// The default screen.
 const ROWS_DEFAULT: u64 = 30;
 const COLS_DEFAULT: u64 = 100;
@@ -73,8 +77,10 @@ struct Program {
     /// Whether an integrated shell waits at its prompt for a command line, and what was typed there since.
     at_prompt: bool,
     typed: Typed,
-    /// Whether the last keys went to a running command and ended no line. Those it did not read are at the next prompt,
-    /// where the cursor is then past `input`, the column the prompt ended at.
+    /// Whether a command has ended since the last prompt.
+    ended: bool,
+    /// Whether the last keys went to a running command. Those it did not read are at the next prompt, where the shell runs
+    /// a line of them at once, and otherwise the cursor is past `input`, the column the prompt ended at.
     ahead: bool,
     input: u16,
     last_exit: Known<i32>,
@@ -82,7 +88,47 @@ struct Program {
     title: Known<String>,
 }
 
+/// Reads the program's output while no request does: a program whose output no one reads stops once the terminal is full.
+struct Reader {
+    /// Closing it asks for the program back.
+    stop: PipeWriter,
+    thread: JoinHandle<Program>,
+}
+
+impl Reader {
+    fn end(self) -> Option<Program> {
+        drop(self.stop);
+        self.thread.join().ok()
+    }
+}
+
 impl Program {
+    /// Keeps the screen up to date, and answers what the program asks its terminal, until `stop` closes.
+    fn read_until(mut self, stop: &PipeReader) -> Program {
+        let mut buf = vec![0; READ_CHUNK];
+        while self.pty.output_before(stop) {
+            let Ok(Got::Bytes(n)) = self.pty.read(&mut buf, Instant::now()) else {
+                break;
+            };
+            // A failure here is the next request's to tell.
+            let _ = self.take(buf.get(..n).unwrap_or_default());
+        }
+        self
+    }
+
+    /// Draws what the program wrote, and answers what it asked its terminal.
+    fn take(&mut self, output: &[u8]) -> Result<(), String> {
+        self.vt.feed(output);
+        let answers = self.vt.take_answers();
+        if !answers.is_empty() {
+            // One that the program does not read is at the next prompt, as keys typed ahead are.
+            self.ahead |= !self.at_prompt;
+            // A program that takes no answer does not wait for one.
+            self.pty.write(&answers, Instant::now())?;
+        }
+        Ok(())
+    }
+
     /// Whether an integrated shell is at its prompt, and no line was ended there that it has yet to run.
     fn prompted(&self) -> bool {
         self.at_prompt && self.typed != Typed::Line
@@ -103,6 +149,8 @@ pub struct Tty {
     dir: PathBuf,
     started: Instant,
     program: Option<Program>,
+    /// Who has the program between requests.
+    reader: Option<Reader>,
     buf: Vec<u8>,
     /// The screen the last reply showed the caller.
     shown: String,
@@ -151,10 +199,14 @@ impl Target<'_> {
     }
 
     /// Which text the screen's `lines` have, or do not, as was waited for.
-    fn met(&self, lines: &str) -> Option<String> {
+    fn met(&self, vt: &Vt) -> Option<String> {
+        let (lines, _) = vt.lines();
         if let Some(text) = self.text.filter(|t| lines.contains(t)) {
             let already = if self.old { "already " } else { "" };
             return Some(format!("{text:?} is {already}on the screen"));
+        }
+        if let Some(text) = self.text.filter(|t| vt.scrolled_has(t)) {
+            return Some(format!("{text:?} came and scrolled off the screen"));
         }
         let gone = self.gone.filter(|g| !lines.contains(g))?;
         Some(format!("{gone:?} is not on the screen"))
@@ -180,8 +232,6 @@ struct Obs {
     /// It holds a guard's text, and output rests there.
     guarded: bool,
     screen: String,
-    /// The same, with the rows a line wrapped into joined.
-    lines: String,
     /// What the program was seen to wait for, when the action heeds that.
     waiting: Option<Input>,
     /// An integrated shell is at its prompt, with nothing on the screen its caller has not seen.
@@ -211,7 +261,7 @@ impl Session<'_> {
         let Mode::Wait(target) = self.mode else {
             return false;
         };
-        target.met(&self.p.vt.lines().0).is_some()
+        target.met(&self.p.vt).is_some()
             || target.any() && self.p.vt.grid().text() != self.shown
             || self.over(target)
     }
@@ -258,10 +308,8 @@ impl Session<'_> {
             match self.p.pty.read(self.buf, Instant::now() + BURST)? {
                 Got::Bytes(n) => {
                     obs.quiet = false;
-                    if let Some(bytes) = self.buf.get(..n) {
-                        self.p.vt.feed(bytes);
-                    }
-                    self.absorb(obs, trace)?;
+                    self.p.take(self.buf.get(..n).unwrap_or_default())?;
+                    self.absorb(obs, trace);
                 }
                 Got::Nothing => return Ok(true),
                 Got::Closed | Got::Exited => return Ok(false),
@@ -274,13 +322,8 @@ impl Session<'_> {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    /// Takes what the terminal emulator gathered: answers to the program's queries, marks, and scrolled rows.
-    fn absorb(&mut self, obs: &mut Obs, trace: &mut Trace) -> Result<(), String> {
-        let answers = self.p.vt.take_answers();
-        if !answers.is_empty() {
-            // A program that takes no answer does not wait for one.
-            self.p.pty.write(&answers, Instant::now())?;
-        }
+    /// Takes the marks the terminal emulator gathered.
+    fn absorb(&mut self, obs: &mut Obs, trace: &mut Trace) {
         let at = self.at();
         let oscs: Vec<(String, Pos)> = self.p.vt.take_oscs().collect();
         for (mark, pos) in oscs
@@ -291,7 +334,11 @@ impl Session<'_> {
                 Mark::PromptEnd(pid) if *pid != self.p.pty.pid() => continue,
                 Mark::PromptEnd(_) => {
                     self.p.at_prompt = true;
-                    self.p.typed = Typed::Nothing;
+                    // A prompt that is only drawn again, as after ^L, keeps the keys typed at it.
+                    if self.p.typed != Typed::Keys || self.p.ended {
+                        self.p.typed = Typed::Nothing;
+                    }
+                    self.p.ended = false;
                     self.p.input = pos.x;
                 }
                 Mark::CommandStart => {
@@ -299,6 +346,7 @@ impl Session<'_> {
                     trace.push("command", "started");
                 }
                 Mark::CommandEnd(code) => {
+                    self.p.ended = true;
                     tell_scrolled(&mut self.p.vt, trace);
                     if let Some(code) = code {
                         self.p.last_exit = Known::Seen { value: *code, at };
@@ -322,7 +370,6 @@ impl Session<'_> {
             }
             obs.marks.push(mark);
         }
-        Ok(())
     }
 
     /// Reads output until `until`, or, after some arrives, until its burst or a quiet period is over, or there is
@@ -348,10 +395,8 @@ impl Session<'_> {
             };
             match self.p.pty.read(self.buf, look)? {
                 Got::Bytes(n) => {
-                    if let Some(bytes) = self.buf.get(..n) {
-                        self.p.vt.feed(bytes);
-                    }
-                    self.absorb(obs, trace)?;
+                    self.p.take(self.buf.get(..n).unwrap_or_default())?;
+                    self.absorb(obs, trace);
                     let now = Instant::now();
                     let over = *burst.get_or_insert(now + BURST);
                     if now >= until
@@ -374,7 +419,12 @@ impl Session<'_> {
                     obs.quiet = quiet.is_some() && Instant::now() < until;
                     return Ok(());
                 }
-                Got::Closed | Got::Exited => return Ok(()),
+                // Nothing more comes from a terminal that is closed, though the program may run on.
+                Got::Closed => {
+                    obs.quiet = quiet.is_some();
+                    return Ok(());
+                }
+                Got::Exited => return Ok(()),
             }
         }
     }
@@ -396,15 +446,23 @@ impl Env for Session<'_> {
             while Instant::now() < stop
                 && let Got::Bytes(n) = self.p.pty.read(self.buf, Instant::now())?
             {
-                if let Some(bytes) = self.buf.get(..n) {
-                    self.p.vt.feed(bytes);
-                }
+                self.p.take(self.buf.get(..n).unwrap_or_default())?;
             }
-            self.absorb(&mut obs, trace)?;
+            self.absorb(&mut obs, trace);
         }
         obs.guarded = self.guarded(&mut obs, trace, until)?;
         obs.ended = self.p.pty.status();
-        (obs.lines, obs.prompt) = self.p.vt.lines();
+        if obs.ended.is_some() {
+            // Its last output may still be on the way.
+            let stop = Instant::now() + LAST_OUTPUT;
+            while Instant::now() < stop
+                && let Got::Bytes(n) = self.p.pty.read(self.buf, Instant::now() + 2 * BURST)?
+            {
+                self.p.take(self.buf.get(..n).unwrap_or_default())?;
+            }
+            self.absorb(&mut obs, trace);
+        }
+        (_, obs.prompt) = self.p.vt.lines();
         obs.screen = self.p.vt.grid().text();
         obs.resting = self.p.at_prompt && obs.screen == self.shown;
         Ok(obs)
@@ -420,7 +478,7 @@ impl Env for Session<'_> {
                 };
                 let line = keys.ends_with(b"\r") || keys.ends_with(b"\n");
                 let running = !self.p.at_prompt || self.p.typed == Typed::Line;
-                self.p.ahead = running && !line;
+                self.p.ahead = running;
                 self.p.typed = if line || self.p.typed == Typed::Line {
                     Typed::Line
                 } else {
@@ -444,7 +502,7 @@ impl Env for Session<'_> {
             Mode::Wait(target) => Some(target),
             _ => None,
         };
-        if let Some(met) = target.and_then(|t| t.met(&after.lines)) {
+        if let Some(met) = target.and_then(|t| t.met(&self.p.vt)) {
             return Verdict::Stop(Reason::Done, met);
         }
         if let Some(status) = after.ended {
@@ -626,6 +684,13 @@ impl Tty {
             .trace(trace)
     }
 
+    /// Takes the program back from whoever read its output since the last request.
+    fn take_back(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            self.program = reader.end();
+        }
+    }
+
     /// Ages what earlier actions saw, so each fact's source says whether this action saw it.
     fn age(&mut self) {
         if let Some(p) = self.program.as_mut() {
@@ -749,6 +814,7 @@ impl Tty {
             key,
             at_prompt: false,
             typed: Typed::Nothing,
+            ended: false,
             ahead: false,
             input: 0,
             last_exit: Known::Unknown,
@@ -888,6 +954,12 @@ impl Tty {
             return Reply::refused("a tab at a prompt completes a word; use send");
         }
         self.catch_up(Guards::default());
+        if self.program.as_ref().is_some_and(|p| p.ahead) {
+            let settled = Instant::now() + REST;
+            self.drive(Mode::Quiet(2 * BURST), Guards::default(), settled, |obs| {
+                (!obs.quiet).then_some(Step::Idle)
+            });
+        }
         let ready = self.program.as_ref().map(|p| {
             // Output of a background job moves the cursor too, as does a prompt that is drawn again.
             let typed = p.typed != Typed::Nothing || p.ahead && p.vt.cursor().x != p.input;
@@ -1038,6 +1110,7 @@ included. The next command begins with no program.";
             dir: dir.to_path_buf(),
             started: Instant::now(),
             program: None,
+            reader: None,
             buf: vec![0; READ_CHUNK],
             shown: String::new(),
             trace: Trace::new(),
@@ -1045,6 +1118,7 @@ included. The next command begins with no program.";
     }
 
     fn handle(&mut self, command: &str, args: &Args) -> Reply {
+        self.take_back();
         self.age();
         // What a refusal took in and did not tell is still to be told.
         if self.trace.events().is_empty() {
@@ -1062,10 +1136,21 @@ included. The next command begins with no program.";
         if !reply.facts.is_empty() {
             self.shown.clone_from(&reply.view);
         }
+        if let Some(program) = self.program.take() {
+            match std::io::pipe() {
+                Ok((stopped, stop)) => {
+                    let thread = std::thread::spawn(move || program.read_until(&stopped));
+                    self.reader = Some(Reader { stop, thread });
+                }
+                // Its output waits for the next request.
+                Err(_) => self.program = Some(program),
+            }
+        }
         reply
     }
 
     fn stop(&mut self) -> Reply {
+        self.take_back();
         match self.program.take() {
             Some(mut p) => {
                 p.pty.end();

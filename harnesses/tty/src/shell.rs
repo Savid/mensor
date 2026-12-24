@@ -104,21 +104,28 @@ pub fn integrate(argv: &[String], dir: &Path, clean: bool) -> Option<Integrated>
     {
         return None;
     }
-    let own = |a: &String| {
-        matches!(
-            a.as_str(),
-            "--rcfile" | "--init-file" | "--norc" | "--no-rcs" | "-f" | "-c" | "-s"
-        ) || !a.starts_with('-')
-    };
-    // bash reads no --rcfile as a login shell or in posix mode.
-    let elsewhere = |a: &String| {
-        let flags = a.strip_prefix('-').unwrap_or_default();
-        shell == Shell::Bash
-            && (matches!(a.as_str(), "--login" | "--posix")
-                || !flags.starts_with('-') && flags.contains('l'))
-    };
-    if rest.iter().any(|a| own(a) || elsewhere(a)) {
-        return None;
+    // Startup files of its own, a command, a script, or standard input. bash reads no --rcfile as a login shell or in
+    // posix mode.
+    let mut given = rest.iter();
+    while let Some(arg) = given.next() {
+        let flags = arg.strip_prefix(['-', '+'])?;
+        let own = match (flags.strip_prefix('-'), shell) {
+            (Some(long), _) => {
+                matches!(
+                    long,
+                    "rcfile" | "init-file" | "norc" | "no-rcs" | "login" | "posix"
+                )
+            }
+            (None, Shell::Bash) => flags.contains(['c', 's', 'l']),
+            (None, Shell::Zsh) => flags.contains(['c', 's', 'f']),
+        };
+        if own {
+            return None;
+        }
+        // An option's name is an argument of its own.
+        if !flags.starts_with('-') && flags.ends_with(['o', 'O']) {
+            given.next();
+        }
     }
     match shell {
         Shell::Bash => {
@@ -157,7 +164,8 @@ pub fn integrate(argv: &[String], dir: &Path, clean: bool) -> Option<Integrated>
 const BASH_USER: &str = r#"if [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
 "#;
 const BASH_CLEAN: &str = "unset HISTFILE PS0 PROMPT_COMMAND\nPS1='$ '\n";
-/// The prompt is marked again before each is shown, as the user's own hook may write it anew every time.
+/// The prompt is marked again before each is shown, as the user's own hook may write it anew every time. A shell started
+/// from this one has none of the functions, so it does not inherit the hook.
 const BASH_MARKS: &str = r#"__tty_harness_mark() { local s=$?; printf '\033]133;D;%s;KEY\007\033]7;file://%s%s\007' "$s" "${HOSTNAME:-}" "${PWD//%/%25}"; return $s; }
 __tty_harness_prompt() { [[ $PS1 == *KEY* ]] || PS1="$PS1"'\[\033]133;B;$$;KEY\007\]'; }
 if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a'* ]]; then
@@ -165,6 +173,7 @@ if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a'* ]]; then
 else
   PROMPT_COMMAND=__tty_harness_mark$'\n'"${PROMPT_COMMAND:-}"$'\n'__tty_harness_prompt
 fi
+export -n PROMPT_COMMAND
 PS0="\033]133;C;KEY\007${PS0:-}"
 "#;
 
@@ -269,6 +278,14 @@ mod tests {
         }
         assert!(integrate(&v(&["bash", "-c", "ls"]), dir, false).is_none());
         assert!(integrate(&v(&["bash", "script.sh"]), dir, false).is_none());
+        assert!(integrate(&v(&["zsh", "-fi"]), dir, false).is_none());
         assert!(integrate(&v(&["python3"]), dir, false).is_none());
+        for args in [
+            ["bash", "-o", "vi"],
+            ["bash", "-O", "extglob"],
+            ["zsh", "-o", "vi"],
+        ] {
+            assert!(integrate(&v(&args), dir, false).is_some(), "{args:?}");
+        }
     }
 }

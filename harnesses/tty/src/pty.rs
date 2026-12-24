@@ -10,7 +10,7 @@
 //! the terminal's signals back to their defaults before exec: the crate's one `unsafe`, as no safe API does it.
 
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, PipeReader, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -338,6 +338,23 @@ impl Pty {
             self.wait_exit(Instant::now() + EXIT_GRACE);
         }
         Ok(got)
+    }
+
+    /// Waits until there is output to read, or `stop` has closed: whether there is output. Once the terminal has closed
+    /// there is none.
+    pub fn output_before(&self, stop: &PipeReader) -> bool {
+        let mut fds = [
+            PollFd::new(&self.master, PollFlags::IN),
+            PollFd::new(stop, PollFlags::IN),
+        ];
+        loop {
+            match poll(&mut fds, None) {
+                Ok(_) => break,
+                Err(rustix::io::Errno::INTR) => {}
+                Err(_) => return false,
+            }
+        }
+        fds[1].revents().is_empty() && fds[0].revents().contains(PollFlags::IN)
     }
 
     /// Waits until the program has exited, or until `until`; then its status, if it has.

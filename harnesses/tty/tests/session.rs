@@ -227,6 +227,35 @@ fn a_command_that_waits_for_input_is_told_from_one_that_works() {
 }
 
 #[test]
+fn a_program_runs_on_while_no_request_does() {
+    let s = Session::new("between");
+    s.start_bash();
+    let made = s.root.join("made");
+    let line = format!("sleep 0.3; seq 100000; touch {}", made.display());
+    let (_, r) = s.call(&["run", "--timeout_ms", "100", &line]);
+    assert_eq!(reason(&r), "bound", "{r}");
+    // More than a terminal holds: the program would stop there if no one read it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !made.exists() {
+        assert!(std::time::Instant::now() < deadline, "it stopped");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let (_, r) = s.call(&["wait", "--ready"]);
+    assert_eq!(detail(&r), "exit 0", "{r}");
+    assert!(view(&r).contains("\n100000\n"), "{r}");
+}
+
+#[test]
+fn the_last_output_of_a_program_that_ends_is_shown() {
+    let s = Session::new("last");
+    for _ in 0..5 {
+        let (_, r) = s.call(&["start", "sh", "-c", "seq 20000; echo LAST"]);
+        assert_eq!(reason(&r), "ended", "{r}");
+        assert!(view(&r).ends_with("LAST\n"), "{r}");
+    }
+}
+
+#[test]
 fn a_line_the_shell_does_not_run_has_no_exit_status() {
     for shell in ["bash", "zsh"] {
         let s = Session::new(&format!("not-run-{shell}"));
@@ -372,6 +401,11 @@ fn run_adds_nothing_to_keys_typed_ahead_of_the_prompt() {
     s.call(&["send", "\\x03"]);
     let (_, r) = s.call(&["run", "echo hi"]);
     assert_eq!(detail(&r), "exit 0", "{r}");
+    // Nor to those of a prompt that is drawn again.
+    s.call(&["send", "echo a\\x0c"]);
+    let (code, r) = s.call(&["run", "echo hi"]);
+    assert_eq!(code, 64, "{r}");
+    s.call(&["send", "\\x03"]);
     // A background job that writes at the prompt types nothing.
     s.call(&["run", "(sleep 0.2; echo $((40+2)) up) &"]);
     let (_, r) = s.call(&["wait", "--text", "42 up"]);
