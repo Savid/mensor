@@ -102,7 +102,7 @@ macro_rules! lineage_rows {
 
 const READ: &str = lineage_rows!(
     "items.item::text",
-    "items.at >= $4 ORDER BY items.at LIMIT $5"
+    "items.at >= $4 ORDER BY items.at DESC LIMIT $5"
 );
 /// As [`READ`], with the data of each image left out on the server, so it
 /// is never sent. Serde writes an image's fields in one order, and its
@@ -114,7 +114,7 @@ const LISTED: &str = lineage_rows!(
     "CASE WHEN items.kind = 'outcome' THEN regexp_replace(items.item::text, \
      '(\"mediaType\":\"image/[a-z]+\",\"width\":[0-9]+,\"height\":[0-9]+,\"data\":\")[A-Za-z0-9+/=]*\"', \
      '\\1\"', 'g') ELSE items.item::text END",
-    "items.at >= $4 ORDER BY items.at LIMIT $5"
+    "items.at >= $4 ORDER BY items.at DESC LIMIT $5"
 );
 /// The last item of a lineage that `$filter` holds for. Each mind of the
 /// lineage is searched back from its end, which stops at the first match,
