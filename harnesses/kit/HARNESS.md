@@ -114,7 +114,9 @@ code. A session directory belongs to one caller, and stopping it ends whatever d
   started carries the record's nonce in its environment, as `HARNESS_SESSION`: the daemon, or if it was killed too the
   next `stop` or start, kills every process that does. One that has cleared its environment is not found.
 - **What cannot be killed**, such as another user's process, is given 4 s, and is then in the record, as `left`. `stop`
-  names it and exits 1 until it has gone, whatever daemon has run there since.
+  names it and exits 1 until it has gone, whatever daemon has run there since. One that `/proc` does not show
+  (`hidepid`) cannot be named or told to have gone: the keeper stays until it has, and until then `stop` exits 1 and
+  no other daemon starts there.
 - **Identity.** Once its keeper holds `sock.lock`, the daemon writes `daemon.json`, mode 0600, created exclusively (a
   stale one is removed first; holding the lock proves no daemon owns it): `{"pid", "start", "nonce", "keeper", "left"}`.
   `start` is the process's start time in clock ticks since boot (`/proc/<pid>/stat` field 22), `nonce` 128 random bits,

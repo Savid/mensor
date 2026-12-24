@@ -56,7 +56,7 @@ pub struct Left {
 }
 
 impl Left {
-    fn runs(&self) -> bool {
+    pub(crate) fn runs(&self) -> bool {
         stat(self.pid).is_some_and(|(state, start)| start == self.start && state != 'Z')
     }
 }
@@ -231,12 +231,18 @@ impl Process {
 /// The name a keeper gives itself.
 pub(crate) const KEEPER: &str = "harness-keeper";
 
+/// `/proc/<pid>/stat`. A process's name in it is cut at 15 bytes, which may be inside a character.
+fn stat_text(pid: impl std::fmt::Display) -> Option<String> {
+    let bytes = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// Every process there is.
 pub(crate) fn processes() -> impl Iterator<Item = Process> {
     let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
     all.filter_map(|entry| {
-        let pid = entry.file_name().to_str()?.parse().ok()?;
-        let text = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+        let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+        let text = stat_text(pid)?;
         // Its name may hold anything, a `)` too.
         let (name, rest) = text.rsplit_once(')')?;
         let name = name.split_once('(')?.1.to_owned();
@@ -297,7 +303,7 @@ pub fn kill_session(session: Pid) {
 
 /// The state and start time of `pid`, from `/proc/<pid>/stat`.
 fn stat(pid: u32) -> Option<(char, u64)> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let text = stat_text(pid)?;
     // The command name, field 2, is in parentheses and may hold anything; the fields after its last `)` start at 3.
     let rest = &text[text.rfind(')')? + 1..];
     let mut fields = rest.split_whitespace();
@@ -376,7 +382,7 @@ pub fn kill(paths: &Paths, record: Option<&Record>, waited_ms: u64) -> Result<()
         return Ok(());
     }
     Err(format!(
-        "the daemon did not stop within {waited_ms} ms, and {killed}; it, or its keeper {}, is still there {} s later",
+        "the daemon did not stop within {waited_ms} ms, and {killed}; it, or its keeper {}, is still there {} s later; see its log",
         record.keeper,
         KILL_WAIT.as_secs()
     ))

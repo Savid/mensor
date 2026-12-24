@@ -111,28 +111,20 @@ pub fn serve<H: Harness>(dir: &Path, policy: Value, ready: &mut dyn Write) -> st
     let (queue, asked) = sync_channel(QUEUE);
     std::thread::Builder::new().spawn(move || accept(&listener, &rules, &queue))?;
     let mut out = Vec::with_capacity(64 * 1024);
-    loop {
-        match asked.recv().map_err(std::io::Error::other) {
-            Ok(Ok(asked)) => {
-                if answer(asked, &mut harness, &mut out) {
-                    return Ok(());
-                }
-            }
-            Ok(Err(e)) | Err(e) => {
-                let _ = guarded(|| harness.stop());
-                // The socket was shut: see `end_with`.
-                if e.kind() == ErrorKind::InvalidInput {
-                    return Ok(());
-                }
-                return Err(e);
-            }
+    while let Ok(asked) = asked.recv() {
+        if answer(asked, &mut harness, &mut out) {
+            return Ok(());
         }
     }
+    // The socket was shut: see `end_with`.
+    let _ = guarded(|| harness.stop());
+    Ok(())
 }
 
 /// Ends the daemon once its session directory is removed, as no `stop` finds it any more, or its keeper is killed, as
-/// nothing would end what it starts, from a thread that blocks until then. No request is taken from then on, so the session ends as on `stop`, unless a request holds it for longer than
-/// `stop` would wait: then the daemon is killed as `stop` kills it.
+/// nothing would end what it starts, from a thread that blocks until then. No request is taken from then on, so the
+/// session ends as on `stop`, unless a request holds it for longer than `stop` would wait: then the daemon is killed as
+/// `stop` kills it.
 fn end_with(
     dir: &Path,
     paths: &Paths,
@@ -208,27 +200,36 @@ struct Asked {
     request: Result<(String, Args), String>,
 }
 
-/// Takes each client's request and queues it, until the socket fails or is shut.
-fn accept(listener: &UnixListener, rules: &Rules, queue: &SyncSender<std::io::Result<Asked>>) {
+/// How long until a client is accepted again when one could not be, as when no file descriptor is left for it.
+const ACCEPT_AGAIN: Duration = Duration::from_millis(50);
+
+/// Takes each client's request and queues it, until the socket is shut.
+fn accept(listener: &UnixListener, rules: &Rules, queue: &SyncSender<Asked>) {
+    let mut failing = false;
     loop {
-        let asked = match listener.accept() {
-            Ok((stream, _)) => {
-                let request = match read_line(&stream) {
-                    // A connection that sends nothing, such as a liveness probe, gets no reply.
-                    Ok(line) if line.is_empty() => continue,
-                    Ok(line) => parse(&line, rules),
-                    Err(e) => Err(format!("cannot read the request: {e}")),
-                };
-                if request.as_ref().is_ok_and(|(name, _)| name == "stop") {
-                    caller::stopping(&stream);
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(e) if e.kind() == ErrorKind::InvalidInput => return,
+            Err(e) => {
+                if !failing {
+                    log(format_args!("cannot accept a client, trying again: {e}"));
                 }
-                Ok(Asked { stream, request })
+                failing = true;
+                std::thread::sleep(ACCEPT_AGAIN);
+                continue;
             }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => Err(e),
         };
-        let failed = asked.is_err();
-        if queue.send(asked).is_err() || failed {
+        failing = false;
+        let request = match read_line(&stream) {
+            // A connection that sends nothing, such as a liveness probe, gets no reply.
+            Ok(line) if line.is_empty() => continue,
+            Ok(line) => parse(&line, rules),
+            Err(e) => Err(format!("cannot read the request: {e}")),
+        };
+        if request.as_ref().is_ok_and(|(name, _)| name == "stop") {
+            caller::stopping(&stream);
+        }
+        if queue.send(Asked { stream, request }).is_err() {
             return;
         }
     }

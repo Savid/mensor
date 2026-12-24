@@ -143,8 +143,9 @@ fn eventually(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-/// A session whose daemon is stuck in `hang`, with its client waiting in the background, and three processes left by
-/// what it started: in a process group of their own, in a session of their own, and in one whose parent has gone.
+/// A session whose daemon is stuck in `hang`, with its client waiting in the background, and four processes left by
+/// what it started: in a process group of their own, in a session of their own, in one whose parent has gone, and
+/// one whose name the kernel cuts inside a character.
 struct Wedged {
     /// What their arguments hold, and no other process's.
     left: String,
@@ -164,7 +165,8 @@ impl Wedged {
             .env(
                 "ECHO_HARNESS_HANG",
                 format!(
-                    "mkdir {}/scratch; s='sleep {left}'; $s & setsid $s & (setsid $s &)",
+                    "cd {}; mkdir scratch; s='sleep {left}'; $s & setsid $s & (setsid $s &)
+                    cp \"$(command -v sleep)\" aaaaaaaaaaaaaaé; setsid ./aaaaaaaaaaaaaaé {left} &",
                     dir.display()
                 ),
             )
@@ -176,9 +178,7 @@ impl Wedged {
             .spawn()
             .unwrap();
         let record_path = dir.join("daemon.json");
-        eventually("the daemon hangs", || {
-            running(&format!("sleep\0{left}")) == 3
-        });
+        eventually("the daemon hangs", || running(&format!("\0{left}")) == 4);
         let record = serde_json::from_str(&std::fs::read_to_string(record_path).unwrap()).unwrap();
         Wedged {
             left,
@@ -290,10 +290,33 @@ fn stop_ends_what_was_left_when_the_keeper_was_killed_too() {
         .status();
     assert!(killed.unwrap().success());
     eventually("the daemon has ended", || !alive(wedged.pid()));
-    assert_eq!(running(&wedged.left), 3);
+    assert_eq!(running(&wedged.left), 4);
     let (code, out, _) = wedged.stop("200");
     assert_eq!(code, Some(0), "{out}");
     assert_eq!(running(&wedged.left), 0, "{out}");
+}
+
+#[test]
+fn a_daemon_out_of_descriptors_serves_on() {
+    let dir = std::path::Path::new("/tmp").join(format!("harness-kit-many-{}", std::process::id()));
+    let run = |script: &str| {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).arg(echo()).arg(&dir);
+        command.output().unwrap()
+    };
+    assert!(
+        run("ulimit -n 24; \"$0\" --dir \"$1\" look")
+            .status
+            .success()
+    );
+    // The wait holds the daemon, so each client after it takes a descriptor until its turn.
+    run("\"$0\" --dir \"$1\" wait --ms 2000 & sleep 0.3
+        for i in $(seq 40); do \"$0\" --dir \"$1\" say \"$i\" & done; wait");
+    let looked = run("\"$0\" --dir \"$1\" --json look");
+    let reply: Value = serde_json::from_slice(&looked.stdout).unwrap();
+    assert_eq!(reply["facts"]["count"], 40, "{reply}");
+    assert!(run("\"$0\" --dir \"$1\" stop").status.success());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -18,7 +18,7 @@ use rustix::process::{Pid, WaitOptions, getpid, set_child_subreaper, wait};
 
 use crate::Harness;
 use crate::cli::{Args, spawn};
-use crate::daemon::{Paths, hold};
+use crate::daemon::{Paths, hold, log};
 use crate::session::{KEEPER, Left, Process, Record, clear, kill_all, nonce, processes, settle};
 
 /// How long what the daemon left is killed for, before the keeper gives up on what does not die, such as another
@@ -77,7 +77,8 @@ pub(crate) fn keep<H: Harness>(args: &Args) -> std::io::Result<i32> {
     Ok(1)
 }
 
-/// Kills every descendant of this process until it has no child, and so no descendant, left: those that do not die.
+/// Kills every descendant of this process until it has no child, and so no descendant, left: those that do not die. It
+/// does not return while there is one that `/proc` does not show (`hidepid`).
 /// Another session's keeper is given half the time to end by itself, once its daemon is killed: it has files to remove.
 fn sweep() -> Vec<Left> {
     let began = Instant::now();
@@ -97,10 +98,16 @@ fn sweep() -> Vec<Left> {
             }
         }
         if began.elapsed() >= SWEEP {
-            return descendants()
-                .into_iter()
-                .filter_map(Process::left)
-                .collect();
+            let left = descendants().into_iter().filter_map(Process::left);
+            let left: Vec<Left> = left.filter(Left::runs).collect();
+            if !left.is_empty() {
+                return left;
+            }
+            // Nothing could tell a later `stop` when these have gone, so the keeper stays, and holds the lock, until then.
+            log(format_args!(
+                "something the daemon started still runs, and /proc does not show it"
+            ));
+            let _ = wait(WaitOptions::empty());
         }
         std::thread::sleep(pause);
         pause = (pause * 2).min(Duration::from_millis(50));
