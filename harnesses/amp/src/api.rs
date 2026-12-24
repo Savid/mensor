@@ -267,10 +267,17 @@ impl Api {
     ) -> Result<Value, Failure> {
         let curl = self.curl.as_ref().ok_or(Failure::NoKey)?;
         let (code, body) = curl.ask(method, path, body, until, retries, RETRY_DELAY)?;
-        let answer: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let answer =
+            serde_json::from_slice(&body).or_else(|_| serde_json::from_slice(&mended(&body)));
         if (200..300).contains(&code) {
-            return Ok(answer);
+            return match answer {
+                Err(_) if !body.is_empty() => {
+                    Err(Failure::Unreached("the answer is not JSON".to_owned()))
+                }
+                answer => Ok(answer.unwrap_or(Value::Null)),
+            };
         }
+        let answer = answer.unwrap_or(Value::Null);
         let why = answer["error"].as_str().map_or_else(
             || harness_kit::reply::clip(&String::from_utf8_lossy(&body), 300).to_owned(),
             str::to_owned,
@@ -319,6 +326,34 @@ fn listing(path: &str, limit: u32, cursor: Option<&str>) -> String {
     url
 }
 
+/// `json` with each half of a surrogate pair that stands alone replaced: text cut inside an emoji is written so, as
+/// `"\ud83d"`, and does not parse.
+fn mended(json: &[u8]) -> Vec<u8> {
+    let unit = |at: usize| {
+        let digits = json.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    };
+    let mut out = Vec::with_capacity(json.len());
+    let mut at = 0;
+    while at < json.len() {
+        let paired = || matches!(unit(at + 6), Some(0xDC00..=0xDFFF));
+        let len = match unit(at) {
+            Some(0xD800..=0xDBFF) if paired() => 12,
+            Some(0xD800..=0xDFFF) => {
+                out.extend_from_slice(b"\\ufffd");
+                at += 6;
+                continue;
+            }
+            // An escaped character is no start of an escape.
+            _ if json[at] == b'\\' => 2,
+            _ => 1,
+        };
+        out.extend_from_slice(&json[at..json.len().min(at + len)]);
+        at += len;
+    }
+    out
+}
+
 fn next(answer: &Value) -> Result<Option<String>, Failure> {
     match &answer["nextCursor"] {
         Value::Null => Ok(None),
@@ -329,7 +364,19 @@ fn next(answer: &Value) -> Result<Option<String>, Failure> {
 
 #[cfg(test)]
 mod tests {
-    use super::origin;
+    use super::{mended, origin};
+
+    #[test]
+    fn half_a_surrogate_pair_is_replaced_and_nothing_else_is() {
+        for (json, want) in [
+            (r#""cut \ud83d""#, "cut \u{fffd}"),
+            (r#""\ud83d\ud83d\ude00\ude00""#, "\u{fffd}\u{1f600}\u{fffd}"),
+            (r#""a \\ud83d path \n""#, "a \\ud83d path \n"),
+        ] {
+            let text: String = serde_json::from_slice(&mended(json.as_bytes())).unwrap();
+            assert_eq!(text, want);
+        }
+    }
 
     #[test]
     fn an_api_gives_its_origin() {
