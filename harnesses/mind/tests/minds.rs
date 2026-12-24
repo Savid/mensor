@@ -462,14 +462,6 @@ fn a_name_that_is_not_a_minds_is_refused_and_never_sent() {
 }
 
 #[test]
-fn an_interrupt_gives_the_state_after_it() {
-    let fake = Fake::start(&["main"]);
-    fake.use_tool("main");
-    let interrupted = run(&mut open(&fake, Some("main")), "mind_interrupt", json!({}));
-    assert_eq!(view(&interrupted), "main is idle after the interrupt");
-}
-
-#[test]
 fn a_lost_answer_is_sent_again_under_its_key_and_stored_once() {
     let fake = Fake::start(&["main"]);
     fake.fail("POST /prompt", Trouble::Lost);

@@ -312,19 +312,6 @@ fn route(s: &mut State, method: &str, path: &str, body: &Value) -> (u16, Value) 
             }
             (202, json!({"status": "accepted"}))
         }
-        ("POST", ["v1", "minds", name, "interrupt"]) => {
-            match s.minds.iter_mut().find(|m| m.name == *name) {
-                Some(m) => {
-                    if m.state != "idle" {
-                        m.history
-                            .push(json!({"type": "paused", "reason": "interrupted"}));
-                    }
-                    m.state = "idle".into();
-                    (200, status(m))
-                }
-                None => missing(name),
-            }
-        }
         _ => (404, json!({"status": 404, "detail": "no route"})),
     }
 }
