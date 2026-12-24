@@ -316,23 +316,22 @@ fn wait_for_text_and_for_quiet() {
     std::thread::sleep(std::time::Duration::from_millis(600));
     let (_, r) = s.call(&["wait"]);
     assert_eq!(reason(&r), "changed", "{r}");
-    assert!(view(&r).contains("\nLATE\n"), "{r}");
-    // The command that was to write the text ends without it. A text the last reply showed is said to be an old one.
+    assert!(view(&r).contains("LATE\n"), "{r}");
+    // The command that was to write the text ends without it.
     s.call(&["send", "echo OLD; sleep 0.4; (exit 4)\\r"]);
-    let (_, r) = s.call(&["wait", "--text", "NEVER"]);
+    let (_, r) = s.call(&["wait", "--text", "NEVER "]);
     let ended = "the command ended: exit 4".to_owned();
     assert_eq!((reason(&r), detail(&r)), ("changed", ended), "{r}");
-    let (_, r) = s.call(&["wait", "--text", "OLD "]);
-    assert!(detail(&r).contains("already"), "{r}");
+    // A text that a reply showed is not waited for again: the next one is.
     s.call(&["send", "--quiet_ms", "10", "sleep 0.4; echo O''LD\\r"]);
-    let (_, r) = s.call(&["wait", "--new", "--text", "OLD"]);
+    let (_, r) = s.call(&["wait", "--text", "OLD"]);
     assert_eq!(reason(&r), "done", "{r}");
-    assert!(
-        view(&r).ends_with("''LD\nOLD\n") || view(&r).ends_with("''LD\nOLD\n$\n"),
-        "{r}"
-    );
+    assert!(view(&r).starts_with("OLD\n"), "{r}");
+    let (_, r) = s.call(&["wait", "--text", "OLD", "--timeout_ms", "100"]);
+    assert!(detail(&r).contains("did not come again"), "{r}");
     // A program that has ended still shows its text.
-    s.call(&["send", "echo BYE; exit\\r"]);
+    s.call(&["send", "--quiet_ms", "10", "sleep 0.3; echo B''YE; exit\\r"]);
+    std::thread::sleep(std::time::Duration::from_millis(600));
     let (_, r) = s.call(&["wait", "--text", "BYE"]);
     assert_eq!(reason(&r), "done", "{r}");
     let (_, r) = s.call(&["wait", "--text", "NEVER"]);
@@ -362,7 +361,7 @@ fn output_that_never_stops_holds_up_nothing_else() {
     let started = std::time::Instant::now();
     let (_, r) = s.call(&["run", "(while sleep 0.005; do echo noise; done) &"]);
     assert_eq!(detail(&r), "exit 0", "{r}");
-    let (code, r) = s.call(&["wait", "--new", "--text", "noise", "--quiet_ms", "5000"]);
+    let (code, r) = s.call(&["wait", "--text", "noise", "--quiet_ms", "5000"]);
     assert_eq!(
         (code, detail(&r)),
         (0, "\"noise\" is on the screen".to_owned())
@@ -484,24 +483,50 @@ fn run_takes_its_line_as_it_is() {
 }
 
 #[test]
-fn output_that_scrolls_away_is_in_the_trace() {
-    let s = Session::new("scroll");
+fn a_reply_shows_what_no_reply_showed_before() {
+    let s = Session::new("news");
     s.start_bash();
     let (_, r) = s.call(&["run", "seq", "1", "12"]);
-    let scrolled = |r: &Value| -> Vec<String> {
-        r["trace"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|e| e["event"] == "output")
-            .filter_map(|e| e["text"].as_str().map(str::to_owned))
-            .collect()
-    };
-    assert_eq!(scrolled(&r), ["$ seq 1 12\n1\n2\n3\n4\n5"], "{r}");
     harness_kit::golden::check(&goldens(), "scroll.view", view(&r)).unwrap();
-    // Rows the last reply showed are not told again.
-    let (_, r) = s.call(&["run", "seq", "21", "24"]);
-    assert_eq!(scrolled(&r), [""; 0], "{r}");
+    let (_, r) = s.call(&["run", "echo hi"]);
+    assert_eq!(view(&r), "$ echo hi\nhi\n$\n", "{r}");
+    let (_, r) = s.call(&["look"]);
+    assert_eq!(view(&r), "8\n9\n10\n11\n12\n$ echo hi\nhi\n$\n", "{r}");
+    // A full-screen program's screen is shown whole each time, and what came before it once it is over.
+    let full = r"printf 'before\n\033[?1049h\033[Hone\ntwo\n'; read -n1; printf '\033[2;1HTWO'; read -n1; printf '\033[?1049l'";
+    let (_, r) = s.call(&["run", full]);
+    assert!(view(&r) == "one\ntwo\n", "{r}");
+    let (_, r) = s.call(&["send", "x"]);
+    assert!(view(&r).starts_with("one\nTWO"), "{r}");
+    let (_, r) = s.call(&["send", "x"]);
+    assert!(view(&r).ends_with("\nbefore\n$\n"), "{r}");
+}
+
+#[test]
+fn run_works_in_a_repl() {
+    let s = Session::new("repl");
+    // A REPL that reads whole lines, is slow, and asks no one to mark pastes.
+    let repl = "while printf '> ' && read -r line; do sleep 0.3; echo \"got $line\"; done";
+    s.call(&["start", "bash", "-c", repl]);
+    let (_, r) = s.call(&["run", "one"]);
+    assert_eq!(
+        (reason(&r), view(&r)),
+        ("done", "> one\ngot one\n>\n"),
+        "{r}"
+    );
+    // What the line was is on the screen: the trace has no need of it.
+    assert_eq!(r["trace"], serde_json::json!([]), "{r}");
+    // One in a shell counts when it has a line editor, as a question there might be taken for the shell's prompt.
+    let s = Session::new("repl-in-shell");
+    s.start_bash();
+    s.call(&["run", "env -u PS1 bash --norc"]);
+    let (_, r) = s.call(&["run", "sleep 0.3; echo two"]);
+    assert_eq!(reason(&r), "done", "{r}");
+    assert!(view(&r).contains("\ntwo\n"), "{r}");
+    s.call(&["send", "exit\\r"]);
+    s.call(&["run", "read -p 'Delete? ' x"]);
+    let (code, r) = s.call(&["run", "ls"]);
+    assert_eq!(code, 64, "{r}");
 }
 
 #[test]
@@ -511,8 +536,6 @@ fn any_program_and_its_end() {
     assert_eq!((code, r["facts"]["shell"].is_null()), (0, true), "{r}");
     let (_, r) = s.call(&["send", "abc\\r"]);
     assert_eq!(view(&r), "abc\nabc\n");
-    let (code, _) = s.call(&["run", "ls"]);
-    assert_eq!(code, 64, "run needs an integrated shell");
     let (code, r) = s.call(&["send", "\\x04"]);
     assert_eq!(
         (code, reason(&r), r["facts"]["exit_status"].as_i64()),

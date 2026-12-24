@@ -21,18 +21,20 @@ tty-harness schema                           # every command and its bounded inp
 
 Options go before the operand: all that follows it is typed.
 
-With `--json` every reply is the contract's envelope: `view` is the screen; `facts` holds `running`, `program`, `pid`,
-`exit_status`, `ctty`, `size`, `cursor`, `shell`, `at_prompt`, `waiting`, and the `Known` values `last_exit`, `cwd` and
-`title`; `trace` holds what was sent, each command's start and exit, and, as `output`, the rows that scrolled off the
-screen before a reply showed them, the newest 16 KiB.
+A reply shows what the program wrote that no reply showed before: the rows that scrolled off, the newest 16 KiB of them,
+then those on the screen that say something new. A full-screen program's screen is shown whole, as `look` shows any.
+
+With `--json` every reply is the contract's envelope: `view` is that text; `facts` holds `running`, `ctty`, `cursor`,
+`shell`, `at_prompt`, `waiting`, the `Known` values `last_exit`, `cwd` and `title`, and, once the program has ended, its
+`exit_status`; `trace` holds what `send` typed, and each command's start and exit.
 
 | Command | Input | Stops with |
 |---|---|---|
 | `start` | `argv` (operand), `rows` 2–200, `cols` 10–500, `cwd`, `plain`, `clean`, `timeout_ms` | done at the prompt (integrated shells) or once output is quiet; ended; bound |
-| `look` | | done |
+| `look` | | done, with the whole screen |
 | `send` | `paste`, `keys` (operand, escapes `\e \r \n \t \\ \xHH`), `guard`, `quiet_ms`, `timeout_ms` | done once output is quiet, which is not to say the program is; guard (keys after the prompt are not sent); ended; bound, saying how much went |
-| `run` | `line` (operand), `guard`, `timeout_ms` | done with `exit N`; changed when the command waits for input, or the shell ran nothing; guard; bound (still running); ended |
-| `wait` | `ready`, `text`, `new`, `gone`, `quiet_ms`, `guard`, `timeout_ms` | done, saying which; changed when the command ends or waits for input before the text comes; guard; ended; bound. With no target: changed once the screen is not the one last shown, at once if it is not already; done at once when an integrated shell is at its prompt with nothing new |
+| `run` | `line` (operand), `guard`, `timeout_ms` | done with `exit N`, or, in a REPL, once it waits for more; changed when the command waits for input, or the shell ran nothing; guard; bound (still running); ended |
+| `wait` | `ready`, `text`, `gone`, `quiet_ms`, `guard`, `timeout_ms` | done, saying which; changed when the command ends or waits for input before the text comes; guard; ended; bound. With no target: changed once the screen is not the one last shown, at once if it is not already; done at once when an integrated shell is at its prompt with nothing new |
 | `stop` | | done |
 
 A `run` line, the keys and a paste are each at most 32,768 characters, and a request 64 KiB. The terminal has a limit of its
@@ -51,6 +53,11 @@ a read of the terminal, or, when it takes keys, in a `poll` (`/proc/PID/syscall`
 
 - Another user's program, such as one under `sudo`, cannot be looked at. Only its password prompt is seen.
 - A program that takes keys while it works, as Node's REPL does during an `await`, is seen to wait for them.
+
+`run` goes by this in a REPL, such as Python's, psql or gdb, started as the program or from a shell: it waits until the REPL
+takes keys again. An exit status is only an integrated shell's to give. In a shell, a REPL counts when it asks for pastes to
+be marked, as most do and Node's does not: anything else might be a question. A block in Python ends with an empty line, as
+when it is typed.
 
 A program runs on between requests: a thread reads what it writes, and answers what it asks its terminal.
 
