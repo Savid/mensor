@@ -17,13 +17,15 @@ pub enum Shell {
 /// One mark the program sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mark {
-    /// The prompt of the shell with this pid ends and input begins (`133;B;PID`). A shell started from this one may
-    /// inherit its prompt, mark included.
+    /// The prompt of the shell with this pid begins, and the command before it ended with this status (`133;A;PID;N`). A
+    /// shell started from this one may inherit its prompt, marks included.
+    PromptStart(u32, Option<i32>),
+    /// That prompt ends and input begins (`133;B;PID`).
     PromptEnd(u32),
     /// The command line was accepted and runs (`133;C`).
     CommandStart,
-    /// The command ended with this status, when given (`133;D;N`).
-    CommandEnd(Option<i32>),
+    /// The command ended (`133;D`).
+    CommandEnd,
     /// The working directory (`7;file://host/path`).
     Cwd(String),
     /// The window title (`0;…` or `2;…`).
@@ -38,9 +40,13 @@ pub fn mark(osc: &str, key: &str) -> Option<Mark> {
         "133" => {
             let mut parts = rest.strip_suffix(key)?.split(';');
             match parts.next()? {
+                "A" => Some(Mark::PromptStart(
+                    parts.next()?.parse().ok()?,
+                    parts.next()?.parse().ok(),
+                )),
                 "B" => Some(Mark::PromptEnd(parts.next()?.parse().ok()?)),
                 "C" => Some(Mark::CommandStart),
-                "D" => Some(Mark::CommandEnd(parts.next().and_then(|s| s.parse().ok()))),
+                "D" => Some(Mark::CommandEnd),
                 _ => None,
             }
         }
@@ -111,10 +117,8 @@ pub fn integrate(argv: &[String], dir: &Path, clean: bool) -> Option<Integrated>
         let flags = arg.strip_prefix(['-', '+'])?;
         let own = match (flags.strip_prefix('-'), shell) {
             (Some(long), _) => {
-                matches!(
-                    long,
-                    "rcfile" | "init-file" | "norc" | "no-rcs" | "login" | "posix"
-                )
+                matches!(long, "rcfile" | "init-file" | "norc" | "no-rcs")
+                    || shell == Shell::Bash && matches!(long, "login" | "posix")
             }
             (None, Shell::Bash) => flags.contains(['c', 's', 'l']),
             (None, Shell::Zsh) => flags.contains(['c', 's', 'f']),
@@ -164,15 +168,18 @@ pub fn integrate(argv: &[String], dir: &Path, clean: bool) -> Option<Integrated>
 const BASH_USER: &str = r#"if [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
 "#;
 const BASH_CLEAN: &str = "unset HISTFILE PS0 PROMPT_COMMAND\nPS1='$ '\n";
-/// The prompt is marked again before each is shown, as the user's own hook may write it anew every time. From bash 5.1 on
-/// each hook in the array is given the command's status, and startup files that are read again set its first element
-/// only: so these go last. A shell started from an older one, which has none of the functions, does not inherit them.
-const BASH_MARKS: &str = r#"__tty_harness_mark() { local s=$?; printf '\033]133;D;%s;KEY\007\033]7;file://%s%s\007' "$s" "${HOSTNAME:-}" "${PWD//%/%25}"; return $s; }
-__tty_harness_prompt() { [[ $PS1 == *KEY* ]] || PS1="$PS1"'\[\033]133;B;$$;KEY\007\]'; }
+/// The prompt is marked again before each is shown, as the user's own hook may write it anew every time. bash gives it the
+/// command's status whatever the hooks did, and only at its start, before a command in the prompt changes it. From bash 5.1
+/// on, startup files that are read again set the first hook of the array only: so this one goes last. A shell started from
+/// an older one, which has none of the functions, does not inherit the hooks.
+const BASH_MARKS: &str = r#"__tty_harness_prompt() {
+  printf '\033]133;D;KEY\007\033]7;file://%s%s\007' "${HOSTNAME:-}" "${PWD//%/%25}"
+  [[ $PS1 == *KEY* ]] || PS1='\[\033]133;A;$$;$?;KEY\007\]'"$PS1"'\[\033]133;B;$$;KEY\007\]'
+}
 if ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 501)); then
-  PROMPT_COMMAND=("${PROMPT_COMMAND[@]:-}" '__tty_harness_mark; __tty_harness_prompt')
+  PROMPT_COMMAND=("${PROMPT_COMMAND[@]:-}" __tty_harness_prompt)
 else
-  PROMPT_COMMAND=__tty_harness_mark$'\n'"${PROMPT_COMMAND:-}"$'\n'__tty_harness_prompt
+  PROMPT_COMMAND="${PROMPT_COMMAND:-}"$'\n'__tty_harness_prompt
   export -n PROMPT_COMMAND
 fi
 PS0="\033]133;C;KEY\007${PS0:-}"
@@ -197,7 +204,7 @@ const ZSH_CLEAN: &str = "unset HISTFILE ZDOTDIR\nPS1='$ '\n";
 /// The prompt's end is marked as the line editor starts, once every hook has written the prompt it wants. It starts for
 /// the rest of an unfinished command too, which is not marked. Startup files that are read again may take the line
 /// editor's hook away, so each prompt sets it.
-const ZSH_MARKS: &str = r#"__tty_harness_precmd() { local s=$?; print -n "\e]133;D;${s};KEY\a\e]7;file://${HOST}${PWD//\%/%25}\a"; add-zle-hook-widget line-init __tty_harness_line; }
+const ZSH_MARKS: &str = r#"__tty_harness_precmd() { print -n "\e]133;D;KEY\a\e]133;A;$$;$?;KEY\a\e]7;file://${HOST}${PWD//\%/%25}\a"; add-zle-hook-widget line-init __tty_harness_line; }
 __tty_harness_preexec() { print -n "\e]133;C;KEY\a"; }
 __tty_harness_line() { if [[ $CONTEXT == start ]]; then print -n "\e]133;B;$$;KEY\a"; fi; }
 typeset -ga precmd_functions preexec_functions
@@ -241,8 +248,10 @@ mod tests {
     #[test]
     fn marks_are_read_from_oscs() {
         let mark = |osc| mark(osc, "k1");
+        let start = |status| Some(Mark::PromptStart(42, status));
+        assert_eq!(mark("133;A;42;127;k1"), start(Some(127)));
+        assert_eq!(mark("133;A;42;;k1"), start(None));
         assert_eq!(mark("133;B;42;k1"), Some(Mark::PromptEnd(42)));
-        assert_eq!(mark("133;D;127;k1"), Some(Mark::CommandEnd(Some(127))));
         // Another program's.
         assert_eq!(mark("133;D;0"), None);
         assert_eq!(mark("133;B;42;k2"), None);

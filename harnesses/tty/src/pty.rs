@@ -240,34 +240,46 @@ impl Pty {
     }
 
     /// What the program in the foreground is seen to wait for, or `None` when it works on, or when that cannot be seen,
-    /// as for another user's program. A password is seen whoever asks: only the terminal's modes tell it.
+    /// as for another user's program. One of those is taken to wait for a password while the terminal hides a line.
     pub fn waiting(&self) -> Option<Input> {
         let modes = tcgetattr(&self.master).ok()?.local_modes;
-        let keys = !modes.contains(LocalModes::ICANON);
-        if !keys && !modes.contains(LocalModes::ECHO) {
-            return Some(Input::Hidden);
-        }
+        let input = match (
+            modes.contains(LocalModes::ICANON),
+            modes.contains(LocalModes::ECHO),
+        ) {
+            (false, _) => Input::Keys,
+            (true, false) => Input::Hidden,
+            (true, true) => Input::Line,
+        };
         let group = tcgetpgrp(&self.master).ok()?.as_raw_nonzero().to_string();
-        let waits = std::fs::read_dir("/proc")
+        let mut asks = std::fs::read_dir("/proc")
             .ok()?
             .flatten()
-            .any(|entry| self.waits(&entry.path(), &group, keys).unwrap_or(false));
-        waits.then_some(if keys { Input::Keys } else { Input::Line })
+            .filter(|entry| in_group(&entry.path(), &group).unwrap_or(false))
+            .flat_map(|process| {
+                // Any thread may be the one that reads: a Go or Java program's first seldom is.
+                let threads = std::fs::read_dir(process.path().join("task"));
+                threads.into_iter().flatten().flatten().map(move |thread| {
+                    let first = thread.file_name() == process.file_name();
+                    self.asks(&thread.path(), first, input)
+                })
+            });
+        asks.any(|asks| asks.unwrap_or(input == Input::Hidden))
+            .then_some(input)
     }
 
-    /// Whether the process at `proc` is in `group` and sleeps until something is typed: in a read of the terminal, or,
-    /// when it takes `keys`, in a call that waits on several files.
-    fn waits(&self, proc: &Path, group: &str, keys: bool) -> Option<bool> {
-        let stat = std::fs::read_to_string(proc.join("stat")).ok()?;
-        // The name, which may hold anything, is in parentheses; the state, parent and group follow.
-        if stat.rsplit_once(") ")?.1.split(' ').nth(2)? != group {
-            return Some(false);
-        }
+    /// Whether the thread at `proc` sleeps until something is typed: in a read of the terminal, or, but for a line it
+    /// would see typed, in a call that waits on several files. Only the `first` of a process counts there, as others wait
+    /// for work in such calls. `None` when that cannot be seen.
+    fn asks(&self, proc: &Path, first: bool, input: Input) -> Option<bool> {
         let call = std::fs::read_to_string(proc.join("syscall")).ok()?;
         let mut call = call.split_whitespace();
-        let number: libc::c_long = call.next()?.parse().ok()?;
+        // One that does not sleep is "running".
+        let Ok(number) = call.next()?.parse::<libc::c_long>() else {
+            return Some(false);
+        };
         if number != libc::SYS_read {
-            return Some(keys && POLLS.contains(&number));
+            return Some(first && input != Input::Line && POLLS.contains(&number));
         }
         let fd = u32::from_str_radix(call.next()?.strip_prefix("0x")?, 16).ok()?;
         let file = std::fs::read_link(proc.join("fd").join(fd.to_string())).ok()?;
@@ -399,6 +411,13 @@ impl Pty {
             self.status = status.code().or_else(|| status.signal().map(|s| 128 + s));
         }
     }
+}
+
+/// Whether the process at `proc` is in `group`.
+fn in_group(proc: &Path, group: &str) -> Option<bool> {
+    let stat = std::fs::read_to_string(proc.join("stat")).ok()?;
+    // The name, which may hold anything, is in parentheses; the state, parent and group follow.
+    Some(stat.rsplit_once(") ")?.1.split(' ').nth(2)? == group)
 }
 
 /// The time left until `until`, as `poll` takes it.

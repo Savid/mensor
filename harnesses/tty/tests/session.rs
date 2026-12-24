@@ -227,11 +227,36 @@ fn a_command_that_waits_for_input_is_told_from_one_that_works() {
 }
 
 #[test]
+fn what_a_program_does_with_its_terminal_is_not_always_a_question() {
+    let s = Session::new("no-question");
+    s.start_bash();
+    for line in [
+        ": $(sleep 0.5)",
+        "read -t 0.5 x < <(sleep 1)",
+        "stty -echo; sleep 0.5; stty echo",
+    ] {
+        let (_, r) = s.call(&["run", line]);
+        assert_eq!(reason(&r), "done", "{line}: {r}");
+    }
+    // One whose first thread does not read asks all the same.
+    let threaded = "python3 -c 'import threading; threading.Thread(target=input).start()'";
+    let (_, r) = s.call(&["run", threaded]);
+    assert_eq!(r["facts"]["waiting"], "line", "{r}");
+    s.call(&["send", "bob\\r"]);
+    // One that takes keys may work meanwhile, as one that passes them on does: a wait for its text goes on.
+    let relay = "sh -c 'stty raw; (sleep 1; echo DO\"\"NE; kill $$) & exec cat'; stty sane";
+    let (_, r) = s.call(&["run", relay]);
+    assert_eq!(r["facts"]["waiting"], "keys", "{r}");
+    let (_, r) = s.call(&["wait", "--text", "DONE"]);
+    assert_eq!(reason(&r), "done", "{r}");
+}
+
+#[test]
 fn a_program_runs_on_while_no_request_does() {
     let s = Session::new("between");
     s.start_bash();
     let made = s.root.join("made");
-    let line = format!("sleep 0.3; seq 100000; touch {}", made.display());
+    let line = format!("sleep 0.3; seq 20000; touch {}", made.display());
     let (_, r) = s.call(&["run", "--timeout_ms", "100", &line]);
     assert_eq!(reason(&r), "bound", "{r}");
     // More than a terminal holds: the program would stop there if no one read it.
@@ -242,7 +267,7 @@ fn a_program_runs_on_while_no_request_does() {
     }
     let (_, r) = s.call(&["wait", "--ready"]);
     assert_eq!(detail(&r), "exit 0", "{r}");
-    assert!(view(&r).contains("\n100000\n"), "{r}");
+    assert!(view(&r).contains("\n20000\n"), "{r}");
 }
 
 #[test]
@@ -285,10 +310,17 @@ fn a_paste_goes_whole_to_a_program_that_tells_it_from_typing() {
         .iter()
         .filter(|e| e["event"] == "sent");
     assert_eq!(sent.count(), 2, "{r}");
-    // To any other it is typed.
-    s.call(&["run", "clear; cat"]);
-    let (_, r) = s.call(&["send", "--paste", "a\nb", "\\r"]);
-    assert_eq!(view(&r), "a\na\nb\nb\n", "{r}");
+    // To any other it is typed, at once, but with a guard line by line: one of them could answer a question.
+    let got = s.root.join("got");
+    s.call(&["run", &format!("cat > {}", got.display())]);
+    let lines = "line\n".repeat(200);
+    let (_, r) = s.call(&["send", "--timeout_ms", "3000", "--paste", &lines, "\\x04"]);
+    assert_eq!(reason(&r), "done", "{r}");
+    assert_eq!(std::fs::read_to_string(got).unwrap(), lines);
+    s.call(&["run", "bash --norc --noediting"]);
+    let asks = "read -p 'Sure? ' x\necho \"answered $x\"\n";
+    let (_, r) = s.call(&["send", "--guard", "sure", "--paste", asks, "\\r"]);
+    assert_eq!(reason(&r), "guard", "{r}");
 }
 
 #[test]
@@ -419,13 +451,25 @@ fn run_adds_nothing_to_keys_typed_ahead_of_the_prompt() {
     assert_eq!(reason(&r), "done", "{r}");
     let (_, r) = s.call(&["run", "echo hi"]);
     assert_eq!(detail(&r), "exit 0", "{r}");
+    // Nor does one that writes after a question was answered.
+    s.call(&["run", "(sleep 0.7; echo $((40+3)) up) &"]);
+    s.call(&["run", "read x"]);
+    s.call(&["send", "y\\r"]);
+    let (_, r) = s.call(&["wait", "--text", "43 up"]);
+    assert_eq!(reason(&r), "done", "{r}");
+    let (_, r) = s.call(&["run", "echo hi"]);
+    assert_eq!(detail(&r), "exit 0", "{r}");
+    // A terminal's answer that no one read is at the prompt too.
+    s.call(&["run", "printf '\\033[6n'; sleep 0.1"]);
+    let (code, r) = s.call(&["run", "echo hi"]);
+    assert_eq!(code, 64, "{r}");
 }
 
 #[test]
 fn a_prompt_the_users_own_hook_writes_each_time_is_still_marked() {
-    for (shell, hook) in [
-        ("bash", "PROMPT_COMMAND='hook;'\n"),
-        ("zsh", "precmd_functions=(hook)\n"),
+    for (shell, hook, plain) in [
+        ("bash", "PROMPT_COMMAND='hook;'\n", "--norc"),
+        ("zsh", "precmd_functions=(hook)\n", "-f"),
     ] {
         let s = Session::new(&format!("hook-{shell}"));
         let rc = format!("hook() {{ PS1=\"<$?> \"; }}\n{hook}");
@@ -436,7 +480,7 @@ fn a_prompt_the_users_own_hook_writes_each_time_is_still_marked() {
         assert_eq!(detail(&r), "exit 1", "{r}");
         assert!(view(&r).contains("<1>"), "{r}");
         // A shell it starts is not taken for this one, though it may inherit its prompt.
-        let (_, r) = s.call(&["run", &format!("export PS1; {shell}")]);
+        let (_, r) = s.call(&["run", &format!("export PS1; {shell} {plain}")]);
         assert_eq!(reason(&r), "changed", "{r}");
         assert_eq!(r["facts"]["at_prompt"], false, "{r}");
         // Nor is what another program marks.
@@ -573,6 +617,15 @@ fn a_program_gets_the_signals_its_launcher_ignored_at_their_defaults() {
         .unwrap_or_else(|| panic!("{r}"));
     // Bit n-1 is signal n: SIGHUP is 1, SIGINT 2.
     assert_eq!(ignored & 0b11, 0, "{r}");
+}
+
+#[test]
+fn a_prompt_that_runs_commands_does_not_change_the_status() {
+    let s = Session::new("prompt-runs");
+    std::fs::write(s.root.join("home/.bashrc"), "PS1='$(exit 7)> '\n").unwrap();
+    s.call(&["start", "bash"]);
+    let (_, r) = s.call(&["run", "(exit 3)"]);
+    assert_eq!(detail(&r), "exit 3", "{r}");
 }
 
 /// Starts a plain job, a disowned one and a nohup one, which bash passes its hangup to none of but the first: their
