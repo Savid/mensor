@@ -41,6 +41,8 @@ pub(crate) struct Tab {
     pub(crate) dialog: Option<(String, String)>,
     /// What a prompt's box holds to begin with.
     pub(crate) prompt: String,
+    /// The file input its page, or a frame in it, last asked for a file with.
+    pub(crate) asks: Option<Asks>,
 }
 
 /// A frame in a process of its own, as one of another site is: a target the harness is attached to, as a tab is.
@@ -50,14 +52,15 @@ pub(crate) struct Frame {
     pub(crate) number: u32,
     pub(crate) id: String,
     pub(crate) session: String,
+    /// The target of the tab it is in.
+    tab: String,
     loader: String,
 }
 
 /// A file input a page has opened, as a click on it or on its button does.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Asks {
-    pub(crate) session: String,
-    pub(crate) node: i64,
+    pub(crate) input: Ref,
     /// The caller knows.
     pub(crate) told: bool,
 }
@@ -68,8 +71,6 @@ pub(crate) struct State {
     pub(crate) frames: Vec<Frame>,
     next: u32,
     next_frame: u32,
-    /// The file input a page last asked for a file with.
-    pub(crate) asks: Option<Asks>,
     /// What happened on its own since the caller last read a page, such as a download.
     pub(crate) notes: Vec<String>,
     pub(crate) downloads: Downloads,
@@ -92,6 +93,16 @@ impl State {
             .or_else(|| frame().map(|frame| frame.id.clone()))
     }
 
+    /// The tab `session` is of, or that its frame is in.
+    fn tab_around(&mut self, session: Option<&str>) -> Option<&mut Tab> {
+        let mut frames = self.frames.iter();
+        let frame = frames.find(|frame| Some(frame.session.as_str()) == session);
+        match frame.map(|frame| frame.tab.clone()) {
+            Some(tab) => self.tab_mut(&tab),
+            None => self.by_session(session),
+        }
+    }
+
     fn by_session(&mut self, session: Option<&str>) -> Option<&mut Tab> {
         self.tabs
             .iter_mut()
@@ -106,6 +117,7 @@ impl State {
         {
             tab.loader.clone_from(&shown.loader_id);
             tab.refs.clear();
+            tab.asks = None;
         }
         let next = self.next_frame + 1;
         let mut frames = self.frames.iter_mut();
@@ -114,8 +126,13 @@ impl State {
             && frame.loader != shown.loader_id
         {
             frame.loader = shown.loader_id;
-            frame.number = next;
+            let last = std::mem::replace(&mut frame.number, next);
             self.next_frame = next;
+            if let Some(tab) = self.tab_around(session)
+                && tab.asks.is_some_and(|asks| asks.input.frame == last)
+            {
+                tab.asks = None;
+            }
         }
     }
 
@@ -190,7 +207,7 @@ fn take(client: &Client, shared: &Arc<Shared>, event: &Event) {
     match event.method.as_str() {
         "Target.attachedToTarget" => {
             if let Ok(attached) = AttachedToTarget::deserialize(params) {
-                attach(client, shared, attached);
+                attach(client, shared, session, attached);
             }
         }
         "Target.detachedFromTarget" => {
@@ -237,15 +254,15 @@ fn take(client: &Client, shared: &Arc<Shared>, event: &Event) {
             if let Ok(FileChooserOpened {
                 backend_node_id: Some(node),
             }) = FileChooserOpened::deserialize(params)
-                && let Some(session) = session
             {
-                let session = session.to_owned();
                 shared.change(|state| {
-                    state.asks = Some(Asks {
-                        session,
-                        node,
-                        told: false,
-                    });
+                    let mut frames = state.frames.iter();
+                    let frame = frames.find(|frame| Some(frame.session.as_str()) == session);
+                    let frame = frame.map_or(0, |frame| frame.number);
+                    if let Some(tab) = state.tab_around(session) {
+                        let input = Ref { frame, node };
+                        tab.asks = Some(Asks { input, told: false });
+                    }
                 });
             }
         }
@@ -287,9 +304,9 @@ const LOADS: [&str; 5] = [
     "service_worker",
 ];
 
-/// Takes a new target: a tab is listed; anything that loads has what it starts attached too, before it runs. The
+/// Takes a new target, in that of the session `around`: a tab is listed; anything that loads has what it starts attached too, before it runs. The
 /// setup waits for the browser's answers, so it runs in a thread of its own.
-fn attach(client: &Client, shared: &Arc<Shared>, attached: AttachedToTarget) {
+fn attach(client: &Client, shared: &Arc<Shared>, around: Option<&str>, attached: AttachedToTarget) {
     let kind = attached.target_info.kind.clone();
     let page = kind == "page";
     if page {
@@ -307,16 +324,20 @@ fn attach(client: &Client, shared: &Arc<Shared>, attached: AttachedToTarget) {
                 frames: HashMap::new(),
                 dialog: None,
                 prompt: String::new(),
+                asks: None,
             });
         });
     }
     if kind == "iframe" {
         shared.change(|state| {
+            let tab = state.tab_around(around).map(|tab| tab.target.clone());
+            let tab = tab.unwrap_or_default();
             state.next_frame += 1;
             state.frames.push(Frame {
                 number: state.next_frame,
                 id: attached.target_info.target_id.clone(),
                 session: attached.session_id.clone(),
+                tab,
                 loader: String::new(),
             });
         });

@@ -255,6 +255,11 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
             std::thread::sleep(Duration::from_mins(1));
             ok(String::new())
         }
+        "/hangs" => ok(page(
+            "Hangs",
+            &format!("<button>Go</button><iframe src=\"http://localhost:{port}/spins\"></iframe>"),
+        )),
+        "/spins" => ok(page("Spins", "<script>setTimeout(() => { for (;;); }, 200)</script>")),
         "/stuck" => ok(page("Stuck", "<h1>Readable</h1><img src=\"/never\">")),
         // As the pointer comes, something above the link puts an advert where that was.
         "/lazy" => ok(page(
@@ -839,6 +844,9 @@ fn an_action_says_done_only_of_what_it_was_asked() {
     let view = h.ok("snapshot", json!({}));
     assert!(view.starts_with("tab t1: \"Shifts\""), "{view}");
     assert!(view.contains("\"Notes\" value=\"long notes\""), "{view}");
+    let more = json!({"ref": on("Notes"), "text": " more", "append": true});
+    let longer = h.ok("type", more);
+    assert!(longer.contains("value=\"long notes more\""), "{longer}");
     let short = h.expect(
         Reason::Done,
         "type",
@@ -889,6 +897,14 @@ fn an_action_shows_what_it_led_to_and_waits_for_nothing_endless() {
     );
     assert!(stuck.view.contains("\"Readable\""), "{}", stuck.view);
     assert!(started.elapsed() < Duration::from_secs(10));
+
+    // Nor does a frame of another site that hangs hold up the page around it.
+    h.ok("open", json!({"url": format!("{site}/hangs")}));
+    std::thread::sleep(Duration::from_millis(400));
+    let started = Instant::now();
+    let page = h.ok("snapshot", json!({}));
+    assert!(page.contains("could not be read"), "{page}");
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 #[test]
@@ -922,6 +938,11 @@ fn a_file_is_given_to_the_input_that_asks_for_it() {
         "upload",
         json!({"paths": [path("none.txt")]}),
     );
+    // The page of another tab has not asked.
+    let one = json!({"paths": [path("one.txt")]});
+    h.ok("open", json!({"url": "about:blank", "new_tab": true}));
+    h.expect(Reason::Refused, "upload", one);
+    h.ok("tab", json!({"id": "t1"}));
     let both = [path("one.txt"), path("three.txt")];
     let given = h.ok("upload", json!({"paths": both}));
     assert!(

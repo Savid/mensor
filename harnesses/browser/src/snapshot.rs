@@ -417,8 +417,11 @@ impl Walk<'_> {
                 .lines
                 .pop_if(|child| child.is_text() || (id.is_none() && !child.text.is_empty()))
         {
-            let child_text = child.text.trim_start_matches("- ");
-            let _ = write!(text, ": {}", child_text.trim_start_matches("text: "));
+            // An element in it is told from text that reads like one.
+            let _ = match child.text.strip_prefix("- text: ") {
+                Some(said) => write!(text, ": {said}"),
+                None => write!(text, " > {}", child.text.trim_start_matches("- ")),
+            };
             self.lines[at].id = id.or(child.id);
         }
         self.lines[at].text = text;

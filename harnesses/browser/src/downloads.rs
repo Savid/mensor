@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::snapshot;
@@ -80,9 +81,15 @@ impl Downloads {
             let _ = std::fs::remove_file(saved.with_extension("crdownload"));
             return Some(format!("a download failed: {name}"));
         }
-        let to = unique(&self.dir, &name);
-        Some(match std::fs::rename(&saved, &to) {
-            Ok(()) => format!("downloaded: {}", to.display()),
+        let kept = unique(&self.dir, &name).and_then(|to| {
+            let moved = std::fs::rename(&saved, &to);
+            if moved.is_err() {
+                let _ = std::fs::remove_file(&to);
+            }
+            moved.map(|()| to)
+        });
+        Some(match kept {
+            Ok(to) => format!("downloaded: {}", to.display()),
             Err(error) => format!("a download could not be kept: {name}: {error}"),
         })
     }
@@ -105,20 +112,24 @@ fn file_name(name: &str) -> String {
     }
 }
 
-/// `name` in `dir`, or `name (2)` and so on if it is taken.
-fn unique(dir: &Path, name: &str) -> PathBuf {
-    let first = dir.join(name);
-    if std::fs::symlink_metadata(&first).is_err() {
-        return first;
-    }
+/// A new file in `dir` called `name`, or `name (2)` and so on if that is taken: made, so that no other browser takes it.
+fn unique(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
     let (stem, extension) = match name.rsplit_once('.') {
         Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
         _ => (name, String::new()),
     };
-    (2..10_000)
-        .map(|n| dir.join(format!("{stem} ({n}){extension}")))
-        .find(|path| std::fs::symlink_metadata(path).is_err())
-        .unwrap_or_else(|| dir.join(format!("{stem} ({}){extension}", std::process::id())))
+    let mut n = 1;
+    loop {
+        let path = dir.join(match n {
+            1 => name.to_owned(),
+            n => format!("{stem} ({n}){extension}"),
+        });
+        match std::fs::File::create_new(&path) {
+            Ok(_) => return Ok(path),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && n < 10_000 => n += 1,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[cfg(test)]

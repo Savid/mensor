@@ -103,8 +103,11 @@ const HOLDS: &str = "function (text) {
     return plain(on.value ?? on.innerText ?? '').includes(plain(text)) ? '' : 'differs';
 }";
 
-/// "file" when the element it is run on takes files.
-const FILES: &str = "function () { return this.type === 'file' ? 'file' : ''; }";
+/// What the element it is run on takes: "one" file, "many", a "folder", "disabled" for none now, or "" for none ever.
+const FILES: &str = "function () {
+    if (this.type !== 'file') return '';
+    return this.matches(':disabled') ? 'disabled' : this.webkitdirectory ? 'folder' : this.multiple ? 'many' : 'one';
+}";
 
 /// Run on what a click lands on: "" when that is a part of `target` or of its label, and else what it is. `target` is
 /// "" when it is in a document of another origin.
@@ -432,7 +435,7 @@ impl Session {
         Ok(tab)
     }
 
-    fn watch(&self) -> Watch {
+    pub(crate) fn watch(&self) -> Watch {
         Watch::new(self.client.subscribe())
     }
 
@@ -480,6 +483,21 @@ impl Session {
                     };
                 }
             }
+        }
+    }
+
+    /// [`Session::ask`] for reading the page in `tab`, which may take a moment longer than an action: none once a dialog
+    /// holds it up.
+    pub(crate) fn read_in<M: Method>(
+        &self,
+        watch: &mut Watch,
+        tab: &Tab,
+        params: &M,
+    ) -> Result<Option<M::Response>, Fail> {
+        match self.ask(watch, tab, params, Instant::now() + self.reading())? {
+            Asked::Answer(answer) => Ok(Some(answer)),
+            Asked::Dialog => Ok(None),
+            Asked::Late => Err(self.late()),
         }
     }
 
@@ -817,7 +835,7 @@ impl Session {
         if count == 0 {
             let said = said.page.said.to_lowercase();
             let why = if said.contains(&snapshot::clean(text).to_lowercase()) {
-                format!("the page says {text:?} across several lines: find a part of it")
+                format!("the page says {text:?}, but no line shows all of it: find a part of it")
             } else {
                 format!("no line of the page says {text:?}")
             };
@@ -980,8 +998,13 @@ impl Session {
         let named = |name: &str| keys::key(name).ok_or_else(|| format!("{name} is not a key"));
         let mut amiss = None;
         if filled.as_deref() == Some("") {
-            if !held && !append {
-                held = !self.press(&mut watch, &tab, &named("a")?, 2, &["selectAll"])?;
+            if !held {
+                let (key, command) = if append {
+                    ("End", "moveToEndOfDocument")
+                } else {
+                    ("a", "selectAll")
+                };
+                held = !self.press(&mut watch, &tab, &named(key)?, 2, &[command])?;
             }
             // Text goes to whatever has the focus, which the page may have moved.
             if !held {
@@ -1052,31 +1075,40 @@ impl Session {
         if let Some(path) = paths.iter().find(|path| !Path::new(path).is_absolute()) {
             return Err(refused(format!("{path} is not a whole path, from /")));
         }
-        if let Some(path) = paths.iter().find(|path| !Path::new(path).is_file()) {
+        let readable = |path: &str| Path::new(path).is_file() && std::fs::File::open(path).is_ok();
+        if let Some(path) = paths.iter().find(|path| !readable(path)) {
             return Err(refused(format!("{path} is not a file that can be read")));
         }
         let mut watch = self.watch();
         let before = self.page_tabs();
-        let (session, node) = if let Some(target) = target {
-            let target = named(&tab, target)?;
-            let takes = self.on_node(&mut watch, &tab, target, FILES, CallArgument::Value(""))?;
-            if takes.is_none_or(|takes| takes.is_empty()) {
-                return Err(refused(format!(
-                    "{target} is no file input: click it, and once the page asks for a file, upload without a ref"
-                )));
-            }
-            (self.session_of(&tab, target)?, target.node)
+        let input = if let Some(target) = target {
+            named(&tab, target)?
         } else {
-            let asks = self.shared.state().asks.take();
-            let asks = asks.ok_or_else(|| {
+            let asks = tab.asks.ok_or_else(|| {
                 refused("the page has not asked for a file: click what does, or give the ref of a file input")
             })?;
-            (asks.session, asks.node)
+            asks.input
         };
+        let takes = self.on_node(&mut watch, &tab, input, FILES, CallArgument::Value(""))?;
+        let not = match takes.as_deref().unwrap_or_default() {
+            "" => {
+                "is no file input: click it, and once the page asks for a file, upload without a ref"
+            }
+            "disabled" => "is disabled",
+            "folder" => "takes a folder, which this cannot give it",
+            "one" if paths.len() > 1 => "takes one file",
+            _ => "",
+        };
+        if !not.is_empty() {
+            return Err(refused(format!("{input} {not}")));
+        }
         let files = SetFileInputFiles {
             files: paths,
-            backend_node_id: node,
+            backend_node_id: input.node,
         };
+        let session = self.session_of(&tab, input)?;
+        self.shared
+            .change(|state| state.tab_mut(&tab.target).map(|tab| tab.asks = None));
         trace.push("upload", &field(&paths.join(", "), MAX_FIELD));
         let settled = if self.input_in(&mut watch, &tab, &session, &files)?.is_none() {
             Settled::Dialog
@@ -1548,7 +1580,7 @@ impl Session {
                         let (found, count) = lines::find(&said.page.lines, sought);
                         out.view.push_str(&found);
                         if count == 0 {
-                            met.push_str(", across several lines: find a part of it");
+                            met.push_str(", though no line shows all of it: find a part of it");
                         }
                     }
                     out.stop(Reason::Done, met);

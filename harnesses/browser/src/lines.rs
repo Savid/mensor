@@ -37,9 +37,13 @@ impl Line {
         }
     }
 
-    /// Whether it is only text of the page's.
+    /// What it says, if it is only text of the page's.
+    pub(crate) fn said(&self) -> Option<&str> {
+        self.text.strip_prefix("- text: ")
+    }
+
     pub(crate) fn is_text(&self) -> bool {
-        self.text.starts_with("- text: ")
+        self.said().is_some()
     }
 
     fn write(&self, out: &mut String) {
@@ -259,12 +263,24 @@ pub(crate) fn since(lines: &[Line], old: &[Line]) -> Changes {
 /// The lines that say `text`, in capitals or not, each with what it is in, and how many there are.
 pub(crate) fn find(lines: &[Line], text: &str) -> (String, usize) {
     let text = clean(text).to_lowercase();
+    let mut says: Vec<bool> = lines
+        .iter()
+        .map(|line| line.text.to_lowercase().contains(&text))
+        .collect();
+    // A long text is on several lines, and may say it from the end of one to the start of the next.
+    for (at, pair) in lines.windows(2).enumerate() {
+        if let ([Some(one), Some(next)], false, false) =
+            ([pair[0].said(), pair[1].said()], says[at], says[at + 1])
+            && pair[0].depth == pair[1].depth
+            && format!("{one} {next}").to_lowercase().contains(&text)
+        {
+            (says[at], says[at + 1]) = (true, true);
+        }
+    }
     let steps: Vec<Step> = (0..lines.len()).map(Step::Same).collect();
     let outline = Outline::new(lines, &[], false);
-    let (mut out, told, count) = outline.write(
-        &steps,
-        |step| matches!(step, Step::Same(at) if lines[*at].text.to_lowercase().contains(&text)),
-    );
+    let (mut out, told, count) =
+        outline.write(&steps, |step| matches!(step, Step::Same(at) if says[*at]));
     if told < count {
         let more = count - told;
         let _ = writeln!(
@@ -329,7 +345,7 @@ impl<'a> Outline<'a> {
         }
     }
 
-    /// The place now of each line of before that stayed, or whose element is there still.
+    /// The place now of each line of before that stayed, or whose element is there still, as deep.
     fn stayed(&self, steps: &[Step]) -> HashMap<usize, usize> {
         let lines = self.lines.iter().enumerate();
         let ids: HashMap<Ref, usize> = lines
@@ -337,7 +353,9 @@ impl<'a> Outline<'a> {
             .collect();
         let old = self.old.iter().enumerate();
         let mut stayed: HashMap<usize, usize> = old
-            .filter_map(|(at, line)| Some((at, *ids.get(&line.id?)?)))
+            .filter_map(|(at, line)| Some((at, *ids.get(&line.id?)?, line.depth)))
+            .filter(|&(_, now, depth)| self.lines[now].depth == depth)
+            .map(|(at, now, _)| (at, now))
             .collect();
         let mut before = 0;
         for step in steps {
@@ -426,7 +444,12 @@ impl<'a> Outline<'a> {
                     let _ = writeln!(out, "@ line {here}");
                 }
                 for &above in &chain[known..chain.len() - 1] {
-                    self.line(&mut out, above, "  ", &more);
+                    let mark = if matches!(above, Step::Gone(_)) {
+                        "- "
+                    } else {
+                        "  "
+                    };
+                    self.line(&mut out, above, mark, &more);
                 }
                 self.line(&mut out, line, mark, &more);
                 around = chain;
@@ -585,6 +608,15 @@ mod tests {
             found,
             "@ line 3703\n- list\n  - listitem\n    - text: Item 1234\n    - button \"Save\" [r2234]\n"
         );
+        // A long text goes on in the next line.
+        let long = of([
+            "- text: one two",
+            "- text: three four",
+            "- heading \"five\"",
+        ]);
+        let across = "@ line 0\n- text: one two\n- text: three four\n";
+        assert_eq!(find(&long, "Two Three"), (across.to_owned(), 2));
+        assert_eq!(find(&long, "four five").1, 0);
         let (many, count) = find(&page, "save");
         assert!(count == 2000 && many.len() < 26 * 1024);
         assert!(many.contains("more lines say it"), "{many}");

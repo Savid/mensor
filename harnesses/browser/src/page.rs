@@ -10,12 +10,12 @@ use serde_json::Value;
 
 use crate::lines::{self, Changes, Line, SAVED};
 use crate::methods::{
-    Area, CallArgument, CallFunctionOn, CaptureSnapshot, Clip, DescribeNode, GetBoxModel,
+    Area, CallArgument, CallFunctionOn, CaptureSnapshot, Captured, Clip, DescribeNode, GetBoxModel,
     GetContentQuads, GetFullAxTree, GetLayoutMetrics, GetTargetInfo, ScrollIntoViewIfNeeded,
 };
 use crate::outcome::{Dialog, Fail, Outcome, note_lines, refused};
 use crate::session::{DRAWN, REACH, READ_LATE, Session};
-use crate::settle::Settled;
+use crate::settle::{Settled, Watch};
 use crate::snapshot::{self, Document, Ref, Snapshot, quoted};
 use crate::watch::Tab;
 use crate::{MAX_FIELD, field};
@@ -147,9 +147,9 @@ impl Session {
         if !opened.is_empty() {
             out.stop(Reason::Changed, format!("opened {}", opened.join(", ")));
         }
-        let asks = self.shared.state().asks.as_mut().map(|asks| {
-            let told = std::mem::replace(&mut asks.told, true);
-            !told
+        let asks = self.shared.change(|state| {
+            let asks = state.tab_mut(&tab.target)?.asks.as_mut()?;
+            Some(!std::mem::replace(&mut asks.told, true))
         });
         if asks == Some(true) {
             out.stop(
@@ -332,22 +332,28 @@ impl Session {
         tab: &Tab,
         trace: &mut Trace,
     ) -> Result<(Said, Option<Seen>), Fail> {
-        if tab.dialog.is_some() {
-            self.header(out, tab, trace)?;
+        let mut watch = self.watch();
+        let mut held = |session: &mut Session| {
+            let tab = session.tab(&tab.target).unwrap_or_else(|| tab.clone());
+            session.header(out, &tab, trace)?;
             let page = Snapshot::default();
             let documents = Vec::new();
-            return Ok((Said { page, documents }, None));
+            Ok((Said { page, documents }, None))
+        };
+        if self
+            .tab(&tab.target)
+            .is_some_and(|tab| tab.dialog.is_some())
+        {
+            return held(self);
         }
         let shows = |session: &Session| session.tab(&tab.target).map(|kept| kept.loader);
         let mut tries = 0;
         let (tree, loader) = loop {
             let loader = shows(self);
-            let tree = self.client.send_within(
-                Some(&tab.session),
-                &GetFullAxTree { frame_id: None },
-                self.reading(),
-            );
-            let tree = self.answered(tree)?;
+            let ask = GetFullAxTree { frame_id: None };
+            let Some(tree) = self.read_in(&mut watch, tab, &ask)? else {
+                return held(self);
+            };
             tries += 1;
             // A document that came meanwhile has none of these refs: it is read instead.
             if shows(self) == loader || tries == 3 {
@@ -362,7 +368,9 @@ impl Session {
                 nodes: tree.nodes,
             },
         );
-        let clickable = self.clickable(tab, &documents);
+        let Some(clickable) = self.clickable(&mut watch, tab, &documents)? else {
+            return held(self);
+        };
         self.header(out, tab, trace)?;
         let mut page = snapshot::render(&documents, &clickable);
         out.facts.refs = page.refs.len();
@@ -394,26 +402,41 @@ impl Session {
         Ok((Said { page, documents }, Some(seen)))
     }
 
-    /// The elements of `documents` a pointer shows can be clicked, whatever their role: none of a process that does not
-    /// say in time.
-    fn clickable(&self, tab: &Tab, documents: &[Document]) -> HashSet<Ref> {
-        let until = Instant::now() + self.reading();
-        let frames: HashSet<u32> = documents.iter().map(|document| document.frame).collect();
-        let mut found = HashSet::new();
-        for frame in frames {
-            let Ok(session) = self.session_of(tab, Ref { frame, node: 0 }) else {
-                continue;
-            };
-            let styles = CaptureSnapshot {
-                computed_styles: ["cursor"],
-            };
+    /// The elements of `documents` a pointer shows can be clicked, whatever their role: of a frame's process, none if it
+    /// does not say in time. None at all once a dialog holds up the page.
+    fn clickable(
+        &self,
+        watch: &mut Watch,
+        tab: &Tab,
+        documents: &[Document],
+    ) -> Result<Option<HashSet<Ref>>, Fail> {
+        let styles = CaptureSnapshot {
+            computed_styles: ["cursor"],
+        };
+        let until = Instant::now() + READ_LATE;
+        let named = |frame: u32, captured: &Captured| -> Vec<Ref> {
+            let nodes = captured.clickable().into_iter();
+            nodes.map(|node| Ref { frame, node }).collect()
+        };
+        let Some(captured) = self.read_in(watch, tab, &styles)? else {
+            return Ok(None);
+        };
+        let mut found: HashSet<Ref> = named(0, &captured).into_iter().collect();
+        // One that has not told what is in it is not asked again.
+        let read = documents
+            .iter()
+            .filter(|document| !document.nodes.is_empty());
+        let frames: HashSet<u32> = read.map(|document| document.frame).collect();
+        for frame in frames.into_iter().filter(|&frame| frame != 0) {
             let left = until.saturating_duration_since(Instant::now());
-            if let Ok(captured) = self.client.send_within(Some(&session), &styles, left) {
-                let nodes = captured.clickable().into_iter();
-                found.extend(nodes.map(|node| Ref { frame, node }));
+            if let Ok(session) = self.session_of(tab, Ref { frame, node: 0 })
+                && let Ok(captured) =
+                    (self.client).send_within(Some(&session), &styles, left.min(FRAME_LATE))
+            {
+                found.extend(named(frame, &captured));
             }
         }
-        found
+        Ok(Some(found))
     }
 
     /// `page`, the document `tab` shows, and those of the frames in it, each after the one it is in.
@@ -527,16 +550,30 @@ impl Session {
     pub(crate) fn place(&self, tab: &Tab, target: Ref) -> Result<Vec<Place>, Fail> {
         let session = self.session_of(tab, target)?;
         let backend_node_id = target.node;
-        let _ = self.send_to(
-            &session,
-            &ScrollIntoViewIfNeeded {
+        let scroll = |rect| {
+            let into_view = ScrollIntoViewIfNeeded {
                 backend_node_id,
-                rect: None,
-            },
-        );
-        let quads = self
-            .send_to(&session, &GetContentQuads { backend_node_id })?
-            .quads;
+                rect,
+            };
+            self.send_to(&session, &into_view)
+        };
+        let _ = scroll(None);
+        let corners = GetContentQuads { backend_node_id };
+        let mut quads = self.send_to(&session, &corners)?.quads;
+        // Of one larger than the view, its middle is what is wanted there.
+        let view = self.send_to(&session, &GetLayoutMetrics {})?;
+        let view = view.css_visual_viewport;
+        if let [[left, top, _, _, right, bottom, _, _]] = quads[..]
+            && (right - left > view.client_width || bottom - top > view.client_height)
+        {
+            let _ = scroll(Some(Area {
+                x: (right - left) / 2.0,
+                y: (bottom - top) / 2.0,
+                width: 1.0,
+                height: 1.0,
+            }));
+            quads = self.send_to(&session, &corners)?.quads;
+        }
         if quads.is_empty() {
             return Err(hidden(target).into());
         }
