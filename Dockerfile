@@ -36,7 +36,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git jq python3 ripgrep \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=binaries /${TARGETARCH}/mensor /usr/local/bin/mensor
-RUN useradd --create-home mensor \
+RUN useradd --create-hoem mensor \
     && mkdir /data /home/mensor/work \
     && chown mensor /data /home/mensor/work
 USER mensor
