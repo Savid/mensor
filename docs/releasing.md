@@ -25,8 +25,8 @@ mensor-X.Y.Z-binaries.sigstore.json`, or `-image`) and a root from
 1. Set `version` under `[workspace.package]` in `Cargo.toml` (`X.Y.Z`, or
    `X.Y.Z-rc.N` for a pre-release), and run `cargo update --workspace`.
 2. Commit to master, and wait for CI to pass on that commit: **verify**
-   refuses a tag on any other. The version bump makes CI run every Linux job
-   and build the binaries.
+   refuses a tag on any other. The version bump makes CI run every Linux
+   test and build the binaries.
 3. Tag it with a message, which becomes the release's notes, and push.
    Push one tag at a time: releases queue one deep, so a third tag pushed
    while one runs cancels the one waiting.
