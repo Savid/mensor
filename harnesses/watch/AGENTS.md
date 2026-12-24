@@ -7,6 +7,9 @@ A source is any command, never one the harness knows by name: nothing here is ab
 format. What is told apart in a line is only its numbers and ids (`shape` in `src/digest.rs`), and patterns are matched
 on the lines themselves, never on what a digest makes of them.
 
+What a probe says is of the time its run began, never of the time it ended: a wait for what is so now counts only runs
+that began after it did.
+
 A reply never implies more than was looked at. A wait that says nothing matched has passed every line there was, and one
 that says all was steady looked at sources that were up. What is skipped, dropped or cut is named in the reply, and a
 line that matches is never passed without being shown or counted.

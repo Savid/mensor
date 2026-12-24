@@ -1,5 +1,7 @@
 //! The harness over real commands, and the built binary: its contract, and what its `stop` leaves.
 
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -232,6 +234,41 @@ fn a_steady_wait_waits_until_a_probe_succeeds() {
 }
 
 #[test]
+fn a_run_that_began_before_a_wait_makes_nothing_steady() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = dir.path().join("up");
+    std::fs::write(&up, "").unwrap();
+    let mut s = open(json!({}));
+    // Each run looks at once, and says a second later what it saw.
+    let script = format!("test -e {}; r=$?; sleep 1; exit $r", up.display());
+    s.add_with("health", &script, json!({"every_ms": 1100}));
+    s.until("exited 0");
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::remove_file(&up).unwrap();
+    let steady = json!({"steady_ms": 1, "from_now": true, "timeout_ms": 5000});
+    let (_, detail, _) = s.wait(steady);
+    assert!(detail.starts_with("health exited 1"), "{detail}");
+}
+
+#[test]
+fn a_restart_that_is_ignored_hides_none_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let count = dir.path().join("n");
+    std::fs::write(&count, "").unwrap();
+    let mut s = open(json!({}));
+    let script = format!(
+        "echo >> {0}; case $(wc -l < {0}) in 1) sleep 0.2; exit 1;; 2) exit 0;; esac; exec sleep 50",
+        count.display()
+    );
+    s.add_with("log", &script, json!({"restart": true}));
+    // It failed, and began again after 1.2 s: the stretch is steady 2 s after that.
+    let wait = json!({"ignore": ["log=exited 0"], "steady_ms": 2000, "timeout_ms": 9000});
+    let reply = s.run("wait", wait);
+    assert_eq!(reply.code, 0, "{reply:?}");
+    assert!(reply.facts["now"].as_u64() > Some(3200), "{reply:?}");
+}
+
+#[test]
 fn a_probe_that_hangs_ends_no_steady_stretch() {
     let dir = tempfile::tempdir().unwrap();
     let up = dir.path().join("up");
@@ -274,6 +311,14 @@ fn a_probe_is_matched_by_what_it_says_now_changed_or_not() {
     );
     std::fs::write(&state, "fine\n").unwrap();
     assert_eq!(s.wait(degraded(200)).0, "done");
+    // What it said before is no answer, though no wait passed it.
+    for said in ["odd", "slow"] {
+        std::fs::write(&state, said).unwrap();
+        s.until(said);
+    }
+    let odd = json!({"match": ["health=odd"], "timeout_ms": 300});
+    let (reason, detail, _) = s.wait(odd);
+    assert_eq!(reason, "bound", "{detail}");
     assert_eq!(
         s.wait(json!({"match": ["health=exited 0"], "timeout_ms": 5000}))
             .0,
@@ -343,7 +388,7 @@ fn a_probe_that_hangs_fails_and_what_it_printed_is_compared() {
         detail.contains("hung has not ended its first run"),
         "{detail}"
     );
-    let (_, detail, _) = s.wait(json!({"match": ["hung=ERROR"], "timeout_ms": 20_000}));
+    let (_, detail, _) = s.wait(json!({"match": ["*=ERROR"], "timeout_ms": 20_000}));
     assert!(detail.starts_with("hung matched"), "{detail}");
     let sources = s.run("sources", json!({})).view;
     assert!(sources.contains("did not end within 10 s"), "{sources}");
@@ -520,11 +565,10 @@ fn a_flood_is_told_by_kind_and_a_kind_once() {
         view.contains("  #3001 ") && view.contains("pool low"),
         "{view}"
     );
-    // What it told before it only counts, so that what is new stands out.
     let (_, _, view) = s.wait(end(2));
-    assert!(view.contains("lines of 1 known kinds\n"), "{view}");
+    assert!(view.contains("  3000x #") && view.contains("GET"), "{view}");
     assert!(
-        view.contains("pool gone") && !view.contains("GET"),
+        view.contains("pool gone") && !view.contains("pool low"),
         "{view}"
     );
 }
@@ -564,6 +608,7 @@ fn a_source_of_many_kinds_blinds_no_wait_for_what_is_new() {
     eventually("the kinds", || {
         s.run("read", json!({"source": ["loud"]})).facts["matching"] == 1500
     });
+    s.until("^up");
     let (_, detail, _) = s.wait(json!({"new": true, "from_now": true, "steady_ms": 5000}));
     assert!(
         detail.starts_with("db printed a new kind of line"),
@@ -589,6 +634,20 @@ fn an_ignored_line_is_neither_a_match_nor_new() {
     assert!(view.contains("> #7 "), "{view}");
     let read = s.run("read", json!({"match": "error", "ignore": "gone"}));
     assert_eq!(read.stopped.detail, "all 1");
+}
+
+#[test]
+fn lines_that_are_ignored_are_only_counted() {
+    let mut s = open(json!({}));
+    s.add("noisy", "seq -f 'beat %g' 1 30; exec sleep 50");
+    s.until("beat 30");
+    s.add("api", "echo odd; exec sleep 50");
+    let (_, _, view) = s.wait(json!({"new": true, "ignore": ["noisy=."], "timeout_ms": 5000}));
+    assert!(view.contains("  30 lines ignored\n"), "{view}");
+    assert!(
+        view.contains("api: odd") && !view.contains("beat"),
+        "{view}"
+    );
 }
 
 #[test]
@@ -621,6 +680,61 @@ fn what_became_of_every_source_is_told_with_a_match_and_stops_no_other_wait() {
         detail.starts_with("api matched \"ERROR\"") && !detail.contains("job"),
         "{detail}"
     );
+}
+
+#[test]
+fn a_failure_no_wait_told_is_told_when_its_source_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = dir.path().join("up");
+    std::fs::write(&up, "").unwrap();
+    let mut s = open(json!({}));
+    let script = format!("test -e {}", up.display());
+    s.add_with("health", &script, json!({"every_ms": 100}));
+    s.until("exited 0");
+    std::fs::remove_file(&up).unwrap();
+    s.until("exited 1");
+    // It has ended, though what it left is given time to.
+    s.add("api", "(trap '' TERM; sleep 9; sleep 9) & exit 3");
+    s.until("exited 3");
+    for (name, exit) in [("health", "health exited 1 at"), ("api", "api exited 3 at")] {
+        let again = json!({"name": name, "argv": ["sleep", "50"]});
+        let detail = s.run("add", again).stopped.detail;
+        assert!(detail.contains(exit), "{detail}");
+    }
+}
+
+#[test]
+fn a_failure_that_is_ignored_hides_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::write(&state, "0").unwrap();
+    let mut s = open(json!({}));
+    let script = format!("exit $(cat {})", state.display());
+    s.add_with("health", &script, json!({"every_ms": 100}));
+    for exit in ["0", "22", "0", "7"] {
+        // In place at once, as a run may read it.
+        let next = dir.path().join("next");
+        std::fs::write(&next, exit).unwrap();
+        std::fs::rename(&next, &state).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let ignore = |exit: &str| json!({"ignore": [format!("health={exit}")], "timeout_ms": 200});
+    assert_eq!(s.wait(ignore("exited 7|exited 22")).0, "bound");
+    let (reason, detail, _) = s.wait(ignore("exited 7"));
+    assert_eq!(reason, "changed", "{detail}");
+    assert!(detail.contains("exited 22 at"), "{detail}");
+}
+
+#[test]
+fn what_a_failure_printed_is_told_with_it_and_is_not_new_after() {
+    let mut s = open(json!({}));
+    s.add("web", "exec sleep 50");
+    s.add("job", "echo no route to host; exit 1");
+    s.until("exited 1");
+    let (_, detail, _) = s.wait(json!({"match": ["web=ready"], "timeout_ms": 5000}));
+    assert!(detail.starts_with("job exited 1"), "{detail}");
+    let (reason, detail, _) = s.wait(json!({"new": true, "timeout_ms": 100}));
+    assert_eq!(reason, "bound", "{detail}");
 }
 
 #[test]
@@ -784,6 +898,38 @@ fn from_now_passes_over_lines_but_not_an_end() {
 }
 
 #[test]
+fn from_now_tells_what_was_before_apart_and_how_any_probe_turned() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = dir.path().join("up");
+    std::fs::write(&up, "").unwrap();
+    let mut s = open(json!({}));
+    s.add_with(
+        "health",
+        &format!("test -e {}", up.display()),
+        json!({"every_ms": 100}),
+    );
+    s.until("exited 0");
+    std::fs::remove_file(&up).unwrap();
+    s.until("exited 1");
+    let slower =
+        "seq -f 'took %g us' 1 30; echo old; sleep 1; seq -f 'took %g us' 901 930; echo end";
+    s.add("api", slower);
+    s.until("old");
+    let end = json!({"match": ["api=end"], "from_now": true, "timeout_ms": 5000});
+    let (_, detail, view) = s.wait(end);
+    assert!(detail.starts_with("api matched"), "{detail}");
+    assert!(view.contains("  health exited 1 at"), "{view}");
+    assert!(
+        view.contains("    30x ") && view.contains("took 30 us"),
+        "{view}"
+    );
+    assert!(
+        view.contains("\n  30x ") && view.contains("took 930 us"),
+        "{view}"
+    );
+}
+
+#[test]
 fn a_dropped_source_leaves_nothing_running() {
     let mut s = open(json!({}));
     let (left, own) = (nap(1), nap(2));
@@ -794,8 +940,32 @@ fn a_dropped_source_leaves_nothing_running() {
     assert!(runs(&left));
     let reply = s.run("drop", json!({"names": ["stubborn"]}));
     assert_eq!(reply.code, 0, "{reply:?}");
+    assert!(
+        reply.stopped.detail.contains("so killed: stubborn"),
+        "{reply:?}"
+    );
     assert!(!runs(&left) && !runs(&own));
     assert_eq!(s.run("sources", json!({})).stopped.detail, "0 sources");
+}
+
+#[test]
+fn a_process_of_any_name_ends_with_its_source() {
+    let dir = tempfile::tempdir().unwrap();
+    // The kernel cuts this name within a character. It starts nothing else, and waits for good.
+    let script = dir.path().join("überprüfer-für-logs");
+    std::fs::write(&script, "#!/bin/sh\nread x < \"$1\"\n").unwrap();
+    std::fs::set_permissions(&script, Permissions::from_mode(0o755)).unwrap();
+    let fifo = dir.path().join("fifo").display().to_string();
+    let mut s = open(json!({}));
+    // In a process group of its own, so that only a look at every process finds it.
+    let job = format!(
+        "mkfifo {fifo}; set -m; {} {fifo} & exec sleep 50",
+        script.display()
+    );
+    s.run("add", json!({"name": "a", "argv": ["bash", "-c", job]}));
+    eventually("the job", || runs(&fifo));
+    s.run("drop", json!({"names": ["a"]}));
+    assert!(!runs(&fifo));
 }
 
 #[test]

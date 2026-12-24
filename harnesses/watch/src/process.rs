@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use harness_kit::session::kill_session;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{Errno, ioctl_fionbio, ioctl_fionread};
 use rustix::process::{
@@ -83,7 +82,7 @@ fn find(name: &str) -> Option<PathBuf> {
 }
 
 /// Whether `setpriv` and `setsid` are util-linux's: others, such as busybox's, lack what is needed here.
-static ABLE: OnceLock<bool> = OnceLock::new();
+static ABLE: OnceLock<()> = OnceLock::new();
 
 /// Why no source can be started with `program`, if so.
 pub(crate) fn unknown(program: &str) -> Option<String> {
@@ -99,45 +98,53 @@ pub(crate) fn unknown(program: &str) -> Option<String> {
             .status()
             .is_ok_and(|s| s.success())
     };
-    (!ABLE.get_or_init(able))
-        .then(|| "a source needs the setpriv and setsid programs of util-linux".to_owned())
+    // Only that they are there is remembered: they may be installed yet.
+    if ABLE.get().is_none() {
+        if !able() {
+            return Some("a source needs the setpriv and setsid programs of util-linux".to_owned());
+        }
+        let _ = ABLE.set(());
+    }
+    None
 }
 
 /// Kills the command `pid`, which is not reaped, and every process in its session.
 pub(crate) fn kill(pid: Pid) {
     // Its own group at once, so that none of it slips past by forking.
     let _ = kill_process_group(pid, Signal::KILL);
-    kill_session(pid);
+    for (other, group) in others(pid) {
+        let _ = kill_process_group(group, Signal::KILL);
+        let _ = kill_process(other, Signal::KILL);
+    }
     let _ = kill_process(pid, Signal::KILL);
 }
 
-/// Whether a process other than its leader may be alive in `session`: so, when that cannot be told.
-fn peopled(session: Pid) -> bool {
-    let id = session.as_raw_nonzero().to_string();
-    let Ok(all) = std::fs::read_dir("/proc") else {
-        return true;
-    };
-    all.flatten().any(|entry| {
-        let name = entry.file_name();
-        let other = name
-            .to_str()
-            .is_some_and(|n| n != id && n.starts_with(|c: char| c.is_ascii_digit()));
-        other && lives(&entry.path(), &id).unwrap_or(false)
+/// The processes of `session` that are alive, but for its leader, each with its group.
+fn others(session: Pid) -> Vec<(Pid, Pid)> {
+    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    all.filter_map(|entry| {
+        let pid = Pid::from_raw(entry.file_name().to_str()?.parse().ok()?)?;
+        let group = member(&entry.path(), session)?;
+        (pid != session).then_some((pid, group))
     })
+    .collect()
 }
 
-/// Whether the process whose folder in `/proc` this is belongs to session `id`, and has a thread that has not ended.
-fn lives(process: &Path, id: &str) -> Option<bool> {
-    let stat = std::fs::read_to_string(process.join("stat")).ok()?;
+/// The group of the process whose folder in `/proc` this is, if it is of `session` and has a thread that has not ended.
+fn member(process: &Path, session: Pid) -> Option<Pid> {
+    // Its name is of any bytes, and may be cut within a character.
+    let stat = std::fs::read(process.join("stat")).ok()?;
+    let stat = String::from_utf8_lossy(&stat);
     // Past its name, which may hold anything: its state, parent, group and session.
     let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_whitespace();
     let state = fields.next()?;
-    if fields.nth(2)? != id {
-        return Some(false);
+    let group = fields.nth(1)?.parse().ok().and_then(Pid::from_raw)?;
+    if fields.next()? != session.as_raw_nonzero().to_string() {
+        return None;
     }
     // One whose first thread has ended is a zombie while the others run.
     let threads = || std::fs::read_dir(process.join("task")).map_or(0, Iterator::count);
-    Some(!matches!(state, "Z" | "X") || threads() > 1)
+    (!matches!(state, "Z" | "X") || threads() > 1).then_some(group)
 }
 
 /// What a run's follower shares with the rest: the end of its output, which a wait asks whether it has all been read.
@@ -148,9 +155,9 @@ pub(crate) struct Out {
     /// Readable once the command has exited.
     pidfd: OwnedFd,
     pipe: PipeReader,
-    /// Whether the follower holds output that is not in the timeline yet, and how many times it has read.
+    /// Whether the follower holds output that is not in the timeline yet, and how many bytes are in it.
     busy: AtomicBool,
-    reads: AtomicU64,
+    passed: AtomicU64,
 }
 
 impl Out {
@@ -163,12 +170,15 @@ impl Out {
         }
     }
 
-    /// Whether the command runs, and everything printed until now is in the timeline.
+    /// Whether everything printed until now is in the timeline.
     pub(crate) fn taken(&self) -> bool {
         // In this order: what leaves the pipe does so while the follower is busy.
-        !self.exited()
-            && ioctl_fionread(&self.pipe).is_ok_and(|n| n == 0)
-            && !self.busy.load(Ordering::SeqCst)
+        self.waiting() == 0 && !self.busy.load(Ordering::SeqCst)
+    }
+
+    /// How many bytes wait in the pipe, whose size the command may change.
+    fn waiting(&self) -> u64 {
+        ioctl_fionread(&self.pipe).unwrap_or(0)
     }
 
     /// Whether the command has exited.
@@ -177,14 +187,15 @@ impl Out {
         poll(&mut fds, Some(&Timespec::default())).is_ok_and(|n| n > 0)
     }
 
-    /// How many reads there will have been once everything printed until now is in the timeline, however much more is
-    /// printed: the one that may be under way, and one begun after it.
+    /// How many bytes will have passed at the latest once everything printed until now is in the timeline, however much
+    /// more is printed: with those that wait, those the follower may hold.
     pub(crate) fn soon(&self) -> u64 {
-        self.reads.load(Ordering::SeqCst) + 2
+        let waiting = self.waiting();
+        self.passed() + waiting + CHUNK as u64
     }
 
-    pub(crate) fn reads(&self) -> u64 {
-        self.reads.load(Ordering::SeqCst)
+    pub(crate) fn passed(&self) -> u64 {
+        self.passed.load(Ordering::SeqCst)
     }
 }
 
@@ -256,7 +267,7 @@ impl Running {
                     pidfd,
                     pipe: out,
                     busy: AtomicBool::new(false),
-                    reads: AtomicU64::new(0),
+                    passed: AtomicU64::new(0),
                 }),
                 late: None,
                 reaped: false,
@@ -270,8 +281,9 @@ impl Running {
     }
 
     /// Tells `take` what the command prints as it comes, and that it exited, until nothing in its session can print
-    /// more. One that runs past `limit` is ended. `take` answers since when a line is without its end, if one is.
-    pub(crate) fn follow(&mut self, limit: Option<Duration>, take: &mut Take<'_>) {
+    /// more. One that runs past `limit` is ended. `take` answers since when a line is without its end, if one is. What it
+    /// left that could not be killed is returned.
+    pub(crate) fn follow(&mut self, limit: Option<Duration>, take: &mut Take<'_>) -> Vec<Pid> {
         let mut buf = vec![0; CHUNK];
         let mut open = true;
         let mut unended: Option<Instant> = None;
@@ -298,7 +310,8 @@ impl Running {
                 open = self.read(&mut buf, &mut unended, take).is_some();
             }
             let now = Instant::now();
-            if cut.is_some_and(|at| now >= at) {
+            // Only once there is no more of it to read.
+            if !printed && cut.is_some_and(|at| now >= at) {
                 unended = take(Printed::Unended);
             }
             if ends.is_some_and(|at| now >= at) {
@@ -315,12 +328,12 @@ impl Running {
         open = open && self.drain(&mut buf, &mut unended, take);
         take(Printed::Exited(self.exit()));
         // What it left running is asked to end, and killed after a grace.
-        let mut left = peopled(self.pid);
-        if left {
+        let mut left = others(self.pid);
+        if !left.is_empty() {
             self.out.terminate();
         }
         let until = Instant::now() + GRACE;
-        while left && Instant::now() < until {
+        while !left.is_empty() && Instant::now() < until {
             if open {
                 let mut fds = [PollFd::new(&self.out.pipe, PollFlags::IN)];
                 let _ = poll(&mut fds, Some(&time_to(Instant::now() + LOOK)));
@@ -328,22 +341,23 @@ impl Running {
             } else {
                 std::thread::sleep(LOOK);
             }
-            left = peopled(self.pid);
+            left = others(self.pid);
         }
         // In any case: what forks all the while can slip past a look, but not out of its group.
         let _ = kill_process_group(self.pid, Signal::KILL);
         for _ in 0..KILLS {
-            if !left {
+            if left.is_empty() {
                 break;
             }
             kill(self.pid);
             std::thread::sleep(LOOK);
-            left = peopled(self.pid);
+            left = others(self.pid);
         }
         if open {
             self.drain(&mut buf, &mut unended, take);
         }
         take(Printed::Unended);
+        left.into_iter().map(|(pid, _)| pid).collect()
     }
 
     /// Reads what is there, without waiting for more: whether more can come.
@@ -371,12 +385,12 @@ impl Running {
             Ok(0) => None,
             Ok(n) => {
                 *unended = take(Printed::Bytes(buf.get(..n).unwrap_or_default()));
+                self.out.passed.fetch_add(n as u64, Ordering::SeqCst);
                 Some(n)
             }
             Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => Some(0),
             Err(_) => None,
         };
-        self.out.reads.fetch_add(1, Ordering::SeqCst);
         self.out.busy.store(false, Ordering::SeqCst);
         read
     }

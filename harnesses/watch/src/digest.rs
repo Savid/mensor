@@ -8,8 +8,13 @@ use std::hash::{BuildHasher, RandomState};
 
 /// Most kinds of one source that are remembered: past them, the one not seen for longest is forgotten.
 pub(crate) const KINDS_MAX: usize = 1000;
-/// How many lines of a kind since kinds were last told make it a usual one, which is told only once.
+/// How many lines of a kind since kinds were last told make it a usual one, which is told in full only once.
 const USUAL: u64 = 10;
+/// Most usual kinds told at a time, and most bytes shown of each.
+const USUAL_MAX: usize = 6;
+const USUAL_TEXT: usize = 160;
+/// Most numbers of a line that may tell kinds apart.
+const DIGITS_MAX: usize = 64;
 /// Most bytes shown of a kind's example: its beginning and its end.
 const HEAD: usize = 240;
 const TAIL: usize = 160;
@@ -21,13 +26,15 @@ pub(crate) struct Kind {
     /// The first and the newest line: each one's place in the timeline, and when it came.
     pub(crate) first: (u64, u64),
     pub(crate) last: (u64, u64),
-    /// The first line's text, cut.
+    /// The newest line's text, cut.
     pub(crate) text: String,
     /// What tells it from others, once it is told.
     pub(crate) id: Id,
     /// Whether it was told, and whether it is no news: told, or passed over.
     told: bool,
     known: bool,
+    /// How many lines of it there were when kinds were last told.
+    was: u64,
 }
 
 /// The lines that are the same but for their numbers: a kind for each combination of what may be statuses.
@@ -156,9 +163,9 @@ impl Digest {
         let kind = shape.kinds.entry(digits).or_default();
         if kind.count == 0 {
             kind.first = (n, at);
-            kind.text.clear();
-            cut(&mut kind.text, text);
         }
+        kind.text.clear();
+        cut(&mut kind.text, text);
         kind.count += 1;
         kind.last = (n, at);
         kind
@@ -190,10 +197,12 @@ impl Digest {
 }
 
 /// Tells `most` kinds in all, of each source in turn, so that none crowds out another: those not told before first,
-/// and those of the fewest lines. Usual lines are told only once. Then it begins to count again.
+/// and those of the fewest lines; then, if `known` are to be told, those told before; and of the usual ones a few, in
+/// short, those whose lines rose the most first. Then it begins to count again.
 pub(crate) fn tell<'a>(
     digests: impl Iterator<Item = (&'a str, &'a mut Digest)>,
     most: usize,
+    known: bool,
 ) -> Told {
     let mut told = Told::default();
     let mut all = Vec::new();
@@ -202,21 +211,35 @@ pub(crate) fn tell<'a>(
         let shapes = digest.shapes.iter_mut();
         let kinds = shapes.flat_map(|(key, s)| s.kinds.iter_mut().map(|(d, k)| (*key, d, k)));
         let mut kinds: Vec<_> = kinds.filter(|(.., k)| k.count > 0).collect();
-        kinds.sort_unstable_by_key(|(.., k)| (k.told, k.count, Reverse(k.last)));
+        // How many times the lines there were make those there are tells, whatever the time between, what rose.
+        let rose = |k: &Kind| u64::MAX - k.count.saturating_mul(1000) / (k.was + 1);
+        let order = |k: &Kind| if k.rank() == 2 { rose(k) } else { k.count };
+        kinds.sort_unstable_by_key(|(.., k)| (k.rank(), order(k), Reverse(k.last)));
         all.push((source, rest, kinds.into_iter().peekable()));
     }
     // What is new comes first, of every source, and then what is known.
-    for known in [false, true] {
+    for rank in 0..if known { 3 } else { 1 } {
+        let most = if rank == 2 {
+            most.min(told.kinds.len() + USUAL_MAX)
+        } else {
+            most
+        };
         loop {
             let before = told.kinds.len();
             for (source, _, kinds) in &mut all {
                 if told.kinds.len() < most
-                    && let Some((key, digits, kind)) =
-                        kinds.next_if(|(.., k)| k.told == known && !(known && k.count >= USUAL))
+                    && let Some((key, digits, kind)) = kinds.next_if(|(.., k)| k.rank() == rank)
                 {
                     kind.id = (key, digits.clone());
-                    told.kinds.push(((*source).to_owned(), kind.clone()));
-                    (kind.count, kind.told, kind.known) = (0, true, true);
+                    let mut tells = kind.clone();
+                    if rank == 2 && tells.text.len() > USUAL_TEXT {
+                        let kept = harness_kit::reply::clip(&tells.text, USUAL_TEXT).len();
+                        tells.text.truncate(kept);
+                        tells.text.push('…');
+                    }
+                    told.kinds.push(((*source).to_owned(), tells));
+                    (kind.told, kind.known) = (true, true);
+                    (kind.was, kind.count) = (kind.count, 0);
                 }
             }
             if told.kinds.len() == before {
@@ -235,7 +258,7 @@ pub(crate) fn tell<'a>(
                 // It is still new when it comes again, unless it is what the source prints all the time.
                 kind.known |= kind.count >= USUAL;
             }
-            kind.count = 0;
+            (kind.was, kind.count) = (kind.count, 0);
         }
         if rest.lines > 0 {
             told.more.push((source.to_owned(), rest));
@@ -246,13 +269,22 @@ pub(crate) fn tell<'a>(
 }
 
 impl Kind {
+    /// 0 if it was not told yet, 1 if it was, and 2 if it is a usual one too.
+    fn rank(&self) -> usize {
+        usize::from(self.told) + usize::from(self.told && self.count >= USUAL)
+    }
+
     fn merge(&mut self, other: Kind) {
-        let (told, known) = (self.told || other.told, self.known || other.known);
-        let (count, last) = (self.count + other.count, self.last.max(other.last));
         if self.count == 0 || other.count > 0 && other.first < self.first {
-            *self = other;
+            self.first = other.first;
         }
-        (self.count, self.last, self.told, self.known) = (count, last, told, known);
+        if other.last > self.last {
+            (self.last, self.text) = (other.last, other.text);
+        }
+        self.count += other.count;
+        self.was += other.was;
+        self.told |= other.told;
+        self.known |= other.known;
     }
 }
 
@@ -319,6 +351,8 @@ fn shape(text: &str) -> (String, Vec<u8>) {
             });
         }
     }
+    digits.truncate(DIGITS_MAX);
+    digits.shrink_to_fit();
     (out, digits)
 }
 
@@ -331,7 +365,7 @@ mod tests {
         for (n, line) in (1..).zip(lines) {
             digest.add(n, 0, line);
         }
-        tell(std::iter::once(("a", digest)), 2)
+        tell(std::iter::once(("a", digest)), 2, true)
     }
 
     /// The kinds told, each with its count and example.
@@ -349,7 +383,7 @@ mod tests {
             "pool exhausted",
         ];
         let first = told(&mut digest, &lines);
-        assert_eq!(kinds(&first), [(2, lines[0]), (1, lines[2])]);
+        assert_eq!(kinds(&first), [(2, lines[1]), (1, lines[2])]);
         // What is new goes before what is known, and what is not told is still new.
         let second = told(&mut digest, &[lines[0], "a", "b", "c", "c"]);
         assert_eq!(kinds(&second), [(1, "a"), (1, "b")]);
@@ -365,13 +399,19 @@ mod tests {
     }
 
     #[test]
-    fn a_known_kind_is_told_again_unless_it_is_usual() {
+    fn of_usual_lines_those_that_rose_are_told_and_the_rest_are_counted() {
         let mut digest = Digest::default();
-        let usual = ["GET 200"; 10];
-        told(&mut digest, &[&usual[..], &["FAIL test 7"]].concat());
-        let again = told(&mut digest, &[&usual[..], &["FAIL test 9"]].concat());
-        assert_eq!(kinds(&again), [(1, "FAIL test 9")]);
-        assert_eq!(again.known, (10, 1));
+        let lines = |errors: usize| {
+            let (usual, errors) = (vec!["GET 200"; 100], vec!["no connection"; errors]);
+            [usual, errors, vec!["FAIL test 7"]].concat()
+        };
+        for line in lines(12) {
+            digest.add(1, 0, line);
+        }
+        tell(std::iter::once(("a", &mut digest)), 9, true);
+        let again = told(&mut digest, &lines(90));
+        assert_eq!(kinds(&again), [(90, "no connection"), (1, "FAIL test 7")]);
+        assert_eq!(again.known, (100, 1));
         // One that was never told, being too many, is no news either once it is usual.
         told(&mut digest, &[&["x", "y"], &["z"; 10][..]].concat());
         assert!(!digest.add(9, 0, "z"));
@@ -383,7 +423,7 @@ mod tests {
         let line = |status: &str, ms: u32| format!("{{\"status\":{status},\"ms\":{ms}}}");
         let few = [line("200", 120), line("200", 340), line("200", 7)];
         let first = told(&mut digest, &few.each_ref().map(String::as_str));
-        assert_eq!(kinds(&first), [(3, few[0].as_str())]);
+        assert_eq!(kinds(&first), [(3, few[2].as_str())]);
         assert!(!digest.add(9, 0, &line("204", 480)));
         // A request that timed out has the status 000, and a 503 is still told from a 200.
         for status in ["000", "503"] {
@@ -444,7 +484,8 @@ mod tests {
         for n in 5..9 {
             quiet.add(n, 0, "upstream timed out");
         }
-        let told = tell([("loud", &mut loud), ("quiet", &mut quiet)].into_iter(), 2);
+        let both = [("loud", &mut loud), ("quiet", &mut quiet)].into_iter();
+        let told = tell(both, 2, true);
         let sources: Vec<&str> = told.kinds.iter().map(|(s, _)| s.as_str()).collect();
         assert_eq!(sources, ["loud", "quiet"]);
     }

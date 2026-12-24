@@ -59,6 +59,8 @@ pub(crate) struct Entry {
     pub(crate) n: u64,
     /// Milliseconds since the session began.
     pub(crate) at: u64,
+    /// When the run of a probe it is of began; or as `at`.
+    pub(crate) run: u64,
     pub(crate) what: What,
     pub(crate) text: String,
 }
@@ -82,8 +84,8 @@ pub(crate) struct News {
     /// The entry that was the first of it, and the newest.
     pub(crate) n: u64,
     pub(crate) last: Entry,
-    /// The newest that was for the worse, if any was.
-    pub(crate) failed: Option<Entry>,
+    /// Those that were for the worse, the newest of each kind, in order.
+    pub(crate) failed: Vec<Entry>,
     /// How many changes there were.
     pub(crate) count: u64,
 }
@@ -130,6 +132,8 @@ pub(crate) struct Source {
     pub(crate) gone: u64,
     /// When it last printed.
     pub(crate) last: Option<u64>,
+    /// The processes its last run left that could not be killed.
+    pub(crate) stuck: Vec<Pid>,
 }
 
 impl Source {
@@ -204,12 +208,26 @@ impl State {
         self.sources.iter_mut().find(|s| s.name == name)
     }
 
-    fn push(&mut self, name: &str, at: u64, entries: impl IntoIterator<Item = (What, String)>) {
+    /// Adds entries of `name` that came at `at`, of the run of a probe that began at `run`, if they are of one.
+    fn push(
+        &mut self,
+        name: &str,
+        at: u64,
+        run: Option<u64>,
+        entries: impl IntoIterator<Item = (What, String)>,
+    ) {
+        let run = run.unwrap_or(at);
         let mut n = self.newest;
         if let Some(source) = self.find(name) {
             for (what, text) in entries {
                 n += 1;
-                source.push(Entry { n, at, what, text });
+                source.push(Entry {
+                    n,
+                    at,
+                    run,
+                    what,
+                    text,
+                });
             }
         }
         self.newest = n;
@@ -286,25 +304,27 @@ impl Timeline {
         self.wait_for_change(state, Duration::from_millis(left))
     }
 
-    /// Waits until all that the sources have printed by now is in the timeline, or `until`.
+    /// Waits until all that the sources have printed by now is in the timeline, and that they exited, or `until`. What
+    /// a probe prints counts once its run has ended.
     pub(crate) fn settle<'a>(
         &self,
         mut state: MutexGuard<'a, State>,
         until: u64,
     ) -> MutexGuard<'a, State> {
-        let on = state
-            .sources
-            .iter()
-            .filter(|s| matches!(s.run, Run::On(..)));
-        let outs: Vec<(Arc<Out>, u64)> = on
+        let sources = state.sources.iter().filter(|s| !s.probed());
+        let outs: Vec<(Arc<Out>, u64)> = sources
             .filter_map(|s| s.out.clone())
             .map(|out| (Arc::clone(&out), out.soon()))
             .collect();
-        while outs
-            .iter()
-            .any(|(out, soon)| !out.taken() && out.reads() < *soon)
-            && self.now() < until
-        {
+        let pending = |state: &State, (out, soon): &(Arc<Out>, u64)| {
+            let of = |s: &&Source| s.out.as_ref().is_some_and(|o| Arc::ptr_eq(o, out));
+            let source = state.sources.iter().find(of);
+            source.is_some_and(|s| {
+                let exits = matches!(s.run, Run::On(..)) && out.exited();
+                exits || !out.taken() && out.passed() < *soon
+            })
+        };
+        while outs.iter().any(|out| pending(&state, out)) && self.now() < until {
             state = self.wait_for_change(state, TURN);
         }
         state
@@ -323,15 +343,14 @@ impl Timeline {
         true
     }
 
-    /// Starts `argv` as the source `name`, on a thread that follows it: its pid, and the source of that name there was,
-    /// without its lines, with how many of them are unread. It must have ended; its lines stay, and no wait goes back to
-    /// them.
+    /// Starts `argv` as the source `name`, on a thread that follows it: its pid, and how many lines of the source of that
+    /// name there was are unread. It must have ended; its lines stay, and no wait goes back to them.
     pub(crate) fn add(
         self: &Arc<Self>,
         name: &str,
         argv: &[String],
         mode: Mode,
-    ) -> Result<(Pid, Option<(Source, u64)>), String> {
+    ) -> Result<(Pid, Option<u64>), String> {
         let running = Running::start(argv)?;
         let pid = running.pid;
         let now = self.now();
@@ -361,17 +380,17 @@ impl Timeline {
             lost: 0,
             gone: 0,
             last: None,
+            stuck: Vec::new(),
         };
-        let mut before = None;
+        let mut unread = None;
         if let Some((at, mut old)) = old.map(|at| (at, state.sources.remove(at))) {
             let lines = old.after(old.seen).filter(|e| e.what == What::Line).count();
-            let unread = old.lost + lines as u64;
+            unread = Some(old.lost + lines as u64);
             source.entries = std::mem::take(&mut old.entries);
             source.kinds = std::mem::take(&mut old.kinds);
             (source.bytes, source.gone) = (old.bytes, old.gone);
-            before = Some((old, unread));
             state.sources.insert(at, source);
-            state.push(name, now, [(What::Note, "added again".to_owned())]);
+            state.push(name, now, None, [(What::Note, "added again".to_owned())]);
             let newest = state.newest;
             if let Some(source) = state.find(name) {
                 (source.before, source.seen) = (newest, newest);
@@ -393,12 +412,12 @@ impl Timeline {
                 self.forget(name);
                 format!("cannot follow {name}: {e}")
             })?;
-        Ok((pid, before))
+        Ok((pid, unread))
     }
 
     /// Ends the sources `names`: SIGTERM to each one's process group, and SIGKILL to what is left of its session after a
-    /// grace. The names of those still there.
-    pub(crate) fn end(&self, names: &[String]) -> Vec<String> {
+    /// grace. The names of those that had to be killed, and of those still there.
+    pub(crate) fn end(&self, names: &[String]) -> (Vec<String>, Vec<String>) {
         let signal = |how: &dyn Fn(&Out, Pid)| {
             let mut state = self.lock();
             for source in state.sources.iter_mut().filter(|s| names.contains(&s.name)) {
@@ -411,20 +430,22 @@ impl Timeline {
             drop(state);
             self.changed.notify_all();
         };
-        let mut left = Vec::new();
-        let mut over = |state: &mut State| {
-            left = (state.sources.iter())
-                .filter(|s| names.contains(&s.name) && s.run != Run::Over)
-                .map(|s| s.name.clone())
-                .collect();
-            left.is_empty()
+        let on = |state: &State| -> Vec<String> {
+            let on = state.sources.iter().filter(|s| s.run != Run::Over);
+            on.map(|s| s.name.clone())
+                .filter(|name| names.contains(name))
+                .collect()
         };
+        let over = |state: &mut State| on(state).is_empty();
         signal(&|out, _| out.terminate());
-        if !self.wait_for(Instant::now() + GRACE, &mut over) {
-            signal(&|_, pid| kill(pid));
-            self.wait_for(Instant::now() + KILL_GRACE, &mut over);
+        if self.wait_for(Instant::now() + GRACE, over) {
+            return (Vec::new(), Vec::new());
         }
-        left
+        let killed = on(&self.lock());
+        signal(&|_, pid| kill(pid));
+        self.wait_for(Instant::now() + KILL_GRACE, over);
+        let left = on(&self.lock());
+        (killed, left)
     }
 
     /// Forgets the source `name` and its lines.
@@ -456,6 +477,12 @@ impl Answer {
     }
 }
 
+/// Which processes could not be killed.
+pub(crate) fn unkillable(pids: &[Pid]) -> String {
+    let pids: Vec<String> = pids.iter().map(ToString::to_string).collect();
+    format!("as it cannot be killed: pid {}", pids.join(", "))
+}
+
 /// The thread that follows one source, and starts its command again as its mode says.
 struct Follower {
     timeline: Arc<Timeline>,
@@ -470,9 +497,10 @@ impl Follower {
         let mut before: Option<(Arc<Answer>, Exit)> = None;
         loop {
             let began = Instant::now();
+            let again = before.as_ref().is_some_and(|b| b.1 == Exit::Unstarted);
             let (answer, exit) = match &mut next {
                 Ok(running) => self.run(running),
-                Err(why) => self.unstarted(std::mem::take(why)),
+                Err(why) => self.unstarted(std::mem::take(why), again),
             };
             if let Mode::Probe(_) = self.mode {
                 let now = (Arc::new(answer), exit);
@@ -518,7 +546,7 @@ impl Follower {
         };
         let mut ended = Exit::Unstarted;
         let pid = running.pid;
-        running.follow(limit, &mut |printed| {
+        let stuck = running.follow(limit, &mut |printed| {
             let mut lines = Vec::new();
             match printed {
                 Printed::Bytes(bytes) => splitter.feed(bytes, &mut lines),
@@ -528,7 +556,7 @@ impl Follower {
                 answer.add(lines);
             } else if !lines.is_empty() {
                 let lines = lines.into_iter().map(|line| (What::Line, line));
-                self.record(|_| {}, lines);
+                self.record(|_| {}, None, lines);
             }
             if let Printed::Exited(exit) = printed {
                 ended = exit;
@@ -538,24 +566,31 @@ impl Follower {
                         exit,
                         Vec::new(),
                         self.mode == Mode::Once,
+                        None,
                         |_| {},
                     );
                 }
             }
             splitter.since
         });
+        if !stuck.is_empty() {
+            let left = (What::Note, format!("left running, {}", unkillable(&stuck)));
+            self.record(|source| source.stuck = stuck, None, [left]);
+        }
         (answer, ended)
     }
 
-    /// Records entries, and what `change` does to the source after them.
+    /// Records entries, of the run of a probe that began at `run` if they are of one, and what `change` does to the
+    /// source after them.
     fn record(
         &self,
         change: impl FnOnce(&mut Source),
+        run: Option<u64>,
         entries: impl IntoIterator<Item = (What, String)>,
     ) {
         let now = self.timeline.now();
         let mut state = self.timeline.enter();
-        state.push(&self.name, now, entries);
+        state.push(&self.name, now, run, entries);
         if let Some(source) = state.find(&self.name) {
             change(source);
         }
@@ -568,14 +603,17 @@ impl Follower {
             source.run = run;
             source.out = None;
         };
-        self.record(change, None);
+        self.record(change, None, None);
     }
 
-    /// Records a run that could not start: it counts as one that failed.
-    fn unstarted(&self, why: String) -> (Answer, Exit) {
+    /// Records a run that could not start, and why, unless that is so `again`: it counts as one that failed.
+    fn unstarted(&self, why: String, again: bool) -> (Answer, Exit) {
         let exit = Exit::Unstarted;
+        if !again {
+            self.record(|_| {}, None, [(What::Note, why)]);
+        }
         if self.mode == Mode::Restart {
-            self.exited(Run::Between, exit, vec![(What::Note, why)], false, |_| {});
+            self.exited(Run::Between, exit, Vec::new(), false, None, |_| {});
         }
         let began = self.timeline.now();
         let answer = Answer {
@@ -598,16 +636,18 @@ impl Follower {
             }
         };
         let note = (self.mode == Mode::Restart).then(|| (What::Note, "started again".to_owned()));
-        self.record(change, note);
+        self.record(change, None, note);
     }
 
-    /// Records how a run ended, after `entries`, whether that is news, and what `besides` does to the source.
+    /// Records how a run ended, after `entries`, whether that is news, when it `began` if it is a probe's, and what
+    /// `besides` does to the source.
     fn exited(
         &self,
         run: Run,
         exit: Exit,
         mut entries: Vec<(What, String)>,
         news: bool,
+        began: Option<u64>,
         besides: impl FnOnce(&mut Source),
     ) {
         let now = self.timeline.now();
@@ -619,16 +659,20 @@ impl Follower {
             let Some(last) = source.entries.back().filter(|_| news).cloned() else {
                 return;
             };
-            let old = source.news.take();
-            let failed = (!exit.ok()).then(|| last.clone());
-            source.news = Some(News {
-                n: old.as_ref().map_or(last.n, |old| old.n),
-                count: old.as_ref().map_or(0, |old| old.count) + 1,
-                failed: failed.or(old.and_then(|old| old.failed)),
-                last,
+            let news = source.news.get_or_insert_with(|| News {
+                n: last.n,
+                last: last.clone(),
+                failed: Vec::new(),
+                count: 0,
             });
+            news.count += 1;
+            if !exit.ok() {
+                news.failed.retain(|f| f.text != last.text);
+                news.failed.push(last.clone());
+            }
+            news.last = last;
         };
-        self.record(change, entries);
+        self.record(change, began, entries);
     }
 
     /// Records a probe's run: what it says that the one before did not.
@@ -647,7 +691,7 @@ impl Follower {
             source.exit = Some((*exit, now));
         };
         if was == Some(exit) {
-            return self.record(change, entries);
+            return self.record(change, Some(answer.began), entries);
         }
         // How the first run ends is what it is, not a change.
         self.exited(
@@ -655,6 +699,7 @@ impl Follower {
             *exit,
             entries,
             turned && was.is_some(),
+            Some(answer.began),
             change,
         );
     }
@@ -682,9 +727,14 @@ fn compare(before: Option<&Answer>, now: &Answer) -> Vec<(What, String)> {
         }
         differ
     };
-    let gone = differ(had, &now.lines).into_iter();
+    let mut gone = differ(had, &now.lines);
+    // Of a single line, such as a number, the new one says it.
+    if had.len() == 1 && now.lines.len() == 1 {
+        gone.clear();
+    }
     let new = differ(&now.lines, had).into_iter();
-    gone.map(|line| (What::Note, format!("no longer: {line}")))
+    gone.into_iter()
+        .map(|line| (What::Note, format!("no longer: {line}")))
         .chain(new.map(|line| (What::Line, line)))
         .collect()
 }
