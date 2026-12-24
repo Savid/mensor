@@ -68,7 +68,7 @@ public final class Reader {
     private static final int FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES = 1;
     // Long: while it is connected the system says accessibility is on, and an app such as Chrome builds its tree only
     // then, seconds after it is told.
-    private static final long IDLE_MS = 30 * 60 * 1000;
+    private static final long IDLE_MS = 31 * 60 * 1000;
     private static final int MAX_NODES = 5000;
     private static final int MAX_DEPTH = 100;
 
