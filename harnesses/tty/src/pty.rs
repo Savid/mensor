@@ -25,7 +25,8 @@ use rustix::process::{
     Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, kill_process_group, pidfd_open, waitid,
 };
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-use rustix::termios::{Winsize, tcsetwinsize};
+use rustix::termios::{LocalModes, Winsize, tcgetattr, tcgetpgrp, tcsetwinsize};
+use serde::Serialize;
 
 /// Where `setsid` may be when it is not on `PATH`.
 const SETSID: [&str; 3] = ["/usr/bin/setsid", "/bin/setsid", "/system/bin/setsid"];
@@ -47,6 +48,32 @@ const TERMINAL_SIGNALS: [libc::c_int; 7] = [
     libc::SIGTTOU,
     libc::SIGPIPE,
 ];
+
+/// The calls a program that takes keys as they are typed sleeps in until one comes. The older of them are gone from
+/// newer architectures.
+const POLLS: &[libc::c_long] = &[
+    libc::SYS_pselect6,
+    libc::SYS_ppoll,
+    libc::SYS_epoll_pwait,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_select,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_poll,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_epoll_wait,
+];
+
+/// What a program in the foreground waits for its user to type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Input {
+    /// A line, shown as it is typed.
+    Line,
+    /// A line that is not shown, as a password is not.
+    Hidden,
+    /// Keys, each taken as it is typed: an editor, a menu, a line editor.
+    Keys,
+}
 
 /// Has the child set [`TERMINAL_SIGNALS`] to their defaults before it execs, whatever it inherited.
 #[expect(
@@ -82,6 +109,8 @@ pub enum Got {
 /// A program in a pseudo-terminal: the master side, the child, and its exit.
 pub struct Pty {
     master: File,
+    /// The terminal's path, which the program has open.
+    name: String,
     child: Child,
     /// Readable once the program has exited (Linux 5.3 and later), so its end is waited for, not polled.
     pidfd: Option<OwnedFd>,
@@ -178,6 +207,7 @@ impl Pty {
             .and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok());
         Ok(Pty {
             master: File::from(master),
+            name,
             child,
             pidfd,
             ctty: setsid.is_some(),
@@ -207,6 +237,41 @@ impl Pty {
                 .or_else(|| status.terminating_signal().map(|s| 128 + s));
         }
         self.status
+    }
+
+    /// What the program in the foreground is seen to wait for, or `None` when it works on, or when that cannot be seen,
+    /// as for another user's program. A password is seen whoever asks: only the terminal's modes tell it.
+    pub fn waiting(&self) -> Option<Input> {
+        let modes = tcgetattr(&self.master).ok()?.local_modes;
+        let keys = !modes.contains(LocalModes::ICANON);
+        if !keys && !modes.contains(LocalModes::ECHO) {
+            return Some(Input::Hidden);
+        }
+        let group = tcgetpgrp(&self.master).ok()?.as_raw_nonzero().to_string();
+        let waits = std::fs::read_dir("/proc")
+            .ok()?
+            .flatten()
+            .any(|entry| self.waits(&entry.path(), &group, keys).unwrap_or(false));
+        waits.then_some(if keys { Input::Keys } else { Input::Line })
+    }
+
+    /// Whether the process at `proc` is in `group` and sleeps until something is typed: in a read of the terminal, or,
+    /// when it takes `keys`, in a call that waits on several files.
+    fn waits(&self, proc: &Path, group: &str, keys: bool) -> Option<bool> {
+        let stat = std::fs::read_to_string(proc.join("stat")).ok()?;
+        // The name, which may hold anything, is in parentheses; the state, parent and group follow.
+        if stat.rsplit_once(") ")?.1.split(' ').nth(2)? != group {
+            return Some(false);
+        }
+        let call = std::fs::read_to_string(proc.join("syscall")).ok()?;
+        let mut call = call.split_whitespace();
+        let number: libc::c_long = call.next()?.parse().ok()?;
+        if number != libc::SYS_read {
+            return Some(keys && POLLS.contains(&number));
+        }
+        let fd = u32::from_str_radix(call.next()?.strip_prefix("0x")?, 16).ok()?;
+        let file = std::fs::read_link(proc.join("fd").join(fd.to_string())).ok()?;
+        Some(file == Path::new(&self.name) || file == Path::new("/dev/tty"))
     }
 
     /// Writes `bytes` to the program as it makes room for them, until `until` at the latest: how many went.

@@ -196,6 +196,73 @@ fn a_long_command_stops_at_its_bound_and_keeps_running() {
 }
 
 #[test]
+fn a_command_that_waits_for_input_is_told_from_one_that_works() {
+    for shell in ["bash", "zsh"] {
+        let s = Session::new(&format!("input-{shell}"));
+        s.call(&["start", shell]);
+        for (line, waiting, answer) in [
+            ("sh -c 'printf \"Name? \"; read x'", "line", "bob\\r"),
+            (
+                "stty -echo; sh -c 'read x'; stty echo",
+                "hidden",
+                "secret\\r",
+            ),
+            ("bash --norc", "keys", "exit\\r"),
+            // The rest of a command.
+            ("if true; then", "keys", "fi\\x03"),
+        ] {
+            let (_, r) = s.call(&["run", line]);
+            assert_eq!(reason(&r), "changed", "{line}: {r}");
+            assert_eq!(r["facts"]["waiting"], waiting, "{line}: {r}");
+            assert_eq!(r["facts"]["at_prompt"], false, "{line}: {r}");
+            let (_, r) = s.call(&["send", answer]);
+            assert_eq!(r["facts"]["at_prompt"], true, "{line}: {r}");
+        }
+        let (_, r) = s.call(&["run", "--timeout_ms", "700", "sleep 1; (exit 3)"]);
+        assert_eq!(reason(&r), "bound", "{r}");
+        assert!(r["facts"]["waiting"].is_null(), "{r}");
+        let (_, r) = s.call(&["wait", "--ready"]);
+        assert_eq!(detail(&r), "exit 3", "{r}");
+    }
+}
+
+#[test]
+fn a_line_the_shell_does_not_run_has_no_exit_status() {
+    for shell in ["bash", "zsh"] {
+        let s = Session::new(&format!("not-run-{shell}"));
+        s.call(&["start", shell]);
+        s.call(&["run", "false"]);
+        let (code, r) = s.call(&["run", "echo \"no!such\""]);
+        assert_eq!((code, reason(&r)), (2, "changed"), "{r}");
+        assert!(detail(&r).contains("ran no command"), "{r}");
+    }
+}
+
+#[test]
+fn a_paste_goes_whole_to_a_program_that_tells_it_from_typing() {
+    let s = Session::new("paste");
+    s.start_bash();
+    // Typed, the tabs would complete and each line would run by itself.
+    let (_, r) = s.call(&[
+        "send",
+        "--paste",
+        "for i in 1 2; do\n\techo \"<\\t$i>\"\ndone",
+        "\\r",
+    ]);
+    assert!(view(&r).ends_with("done\n<\\t1>\n<\\t2>\n$\n"), "{r}");
+    let sent = r["trace"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"] == "sent");
+    assert_eq!(sent.count(), 2, "{r}");
+    // To any other it is typed.
+    s.call(&["run", "clear; cat"]);
+    let (_, r) = s.call(&["send", "--paste", "a\nb", "\\r"]);
+    assert_eq!(view(&r), "a\na\nb\nb\n", "{r}");
+}
+
+#[test]
 fn wait_for_text_and_for_quiet() {
     let s = Session::new("wait");
     s.start_bash();
@@ -320,9 +387,14 @@ fn a_prompt_the_users_own_hook_writes_each_time_is_still_marked() {
         let (_, r) = s.call(&["run", "false"]);
         assert_eq!(detail(&r), "exit 1", "{r}");
         assert!(view(&r).contains("<1>"), "{r}");
-        // A shell it starts is not marked as if it were this one.
-        let (_, r) = s.call(&["run", "--timeout_ms", "700", shell]);
-        assert_eq!(reason(&r), "bound", "{r}");
+        // A shell it starts is not taken for this one, though it may inherit its prompt.
+        let (_, r) = s.call(&["run", &format!("export PS1; {shell}")]);
+        assert_eq!(reason(&r), "changed", "{r}");
+        assert_eq!(r["facts"]["at_prompt"], false, "{r}");
+        // Nor is what another program marks.
+        s.call(&["send", "\\x04"]);
+        let (_, r) = s.call(&["run", r"printf '\033]133;D;5\007\033]133;B\007'; false"]);
+        assert_eq!(detail(&r), "exit 1", "{r}");
     }
 }
 

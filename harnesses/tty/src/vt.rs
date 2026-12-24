@@ -107,6 +107,8 @@ pub struct Vt {
     autowrap: bool,
     /// Characters push the rest of the row along rather than overwrite it.
     insert: bool,
+    /// The program tells what is pasted from what is typed, by the marks around it.
+    bracketed: bool,
     /// The last character drawn, which a program may ask to repeat.
     last: Option<char>,
     saved: Pos,
@@ -144,6 +146,7 @@ impl Vt {
             wrap: false,
             autowrap: true,
             insert: false,
+            bracketed: false,
             last: None,
             saved: Pos::new(0, 0),
             dec: false,
@@ -186,9 +189,9 @@ impl Vt {
         &self.grid
     }
 
-    /// Whether the alternate screen shows, as it does while a full-screen program runs.
-    pub fn alternate(&self) -> bool {
-        self.main.is_some()
+    /// Whether the program asked for what is pasted to be marked as such.
+    pub fn bracketed(&self) -> bool {
+        self.bracketed
     }
 
     /// Where the cursor is.
@@ -473,6 +476,7 @@ impl Vt {
     fn private_mode(&mut self, mode: u32, on: bool) {
         match mode {
             7 => self.autowrap = on,
+            2004 => self.bracketed = on,
             47 | 1047 | 1049 => self.show_alternate(on),
             _ => {}
         }
@@ -856,10 +860,8 @@ mod tests {
     fn a_full_screen_program_leaves_the_main_screen_as_it_was() {
         let mut vt = Vt::new(3, 20);
         vt.feed(b"$ vim\r\n\x1b[?1049h");
-        assert!(vt.alternate());
         assert_eq!(vt.grid().text(), "");
         vt.feed(b"\x1b[Hone\r\ntwo\r\nthree\r\nfour\x1b[?1049l");
-        assert!(!vt.alternate());
         assert_eq!(vt.grid().text(), "$ vim\n");
         assert_eq!(vt.cursor(), Pos::new(1, 0));
         // What scrolled off its screen is not the shell's output.

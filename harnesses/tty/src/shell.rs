@@ -17,8 +17,6 @@ pub enum Shell {
 /// One mark the program sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mark {
-    /// The prompt begins (`133;A`).
-    PromptStart,
     /// The prompt ends and input begins (`133;B`).
     PromptEnd,
     /// The command line was accepted and runs (`133;C`).
@@ -31,14 +29,14 @@ pub enum Mark {
     Title(String),
 }
 
-/// The mark an OSC payload carries, if it is one the harness reads.
-pub fn mark(osc: &str) -> Option<Mark> {
+/// The mark an OSC payload carries, if it is one the harness reads. A prompt's or a command's ends in `key`: other
+/// programs write such marks too, as a shell started from this one or on another machine does.
+pub fn mark(osc: &str, key: &str) -> Option<Mark> {
     let (code, rest) = osc.split_once(';').unwrap_or((osc, ""));
     match code {
         "133" => {
-            let mut parts = rest.split(';');
+            let mut parts = rest.strip_suffix(key)?.split(';');
             match parts.next()? {
-                "A" => Some(Mark::PromptStart),
                 "B" => Some(Mark::PromptEnd),
                 "C" => Some(Mark::CommandStart),
                 "D" => Some(Mark::CommandEnd(parts.next().and_then(|s| s.parse().ok()))),
@@ -159,14 +157,14 @@ const BASH_USER: &str = r#"if [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
 "#;
 const BASH_CLEAN: &str = "unset HISTFILE PS0 PROMPT_COMMAND\nPS1='$ '\n";
 /// The prompt is marked again before each is shown, as the user's own hook may write it anew every time.
-const BASH_MARKS: &str = r#"__tty_harness_mark() { local s=$?; printf '\033]133;D;%s\007\033]7;file://%s%s\007' "$s" "${HOSTNAME:-}" "${PWD//%/%25}"; return $s; }
-__tty_harness_prompt() { [[ $PS1 == *'133;B'* ]] || PS1="\[\033]133;A\007\]${PS1}\[\033]133;B\007\]"; }
+const BASH_MARKS: &str = r#"__tty_harness_mark() { local s=$?; printf '\033]133;D;%s;KEY\007\033]7;file://%s%s\007' "$s" "${HOSTNAME:-}" "${PWD//%/%25}"; return $s; }
+__tty_harness_prompt() { [[ $PS1 == *'133;B;KEY'* ]] || PS1="${PS1}\[\033]133;B;KEY\007\]"; }
 if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a'* ]]; then
   PROMPT_COMMAND=(__tty_harness_mark "${PROMPT_COMMAND[@]}" __tty_harness_prompt)
 else
   PROMPT_COMMAND=__tty_harness_mark$'\n'"${PROMPT_COMMAND:-}"$'\n'__tty_harness_prompt
 fi
-PS0="\033]133;C\007${PS0:-}"
+PS0="\033]133;C;KEY\007${PS0:-}"
 "#;
 
 /// The variable that hands the shell the `ZDOTDIR` the session's takes the place of.
@@ -185,18 +183,19 @@ const ZSH_USER: &str = r#"if [[ -n "$__tty_harness_user" ]]; then ZDOTDIR="$__tt
 if [[ -f "${ZDOTDIR:-$HOME}/.zshrc" ]]; then source "${ZDOTDIR:-$HOME}/.zshrc"; fi
 "#;
 const ZSH_CLEAN: &str = "unset HISTFILE ZDOTDIR\nPS1='$ '\n";
-/// The prompt's end is marked as the line editor starts, once every hook has written the prompt it wants.
-const ZSH_MARKS: &str = r#"__tty_harness_precmd() { local s=$?; print -n "\e]133;D;${s}\a\e]7;file://${HOST}${PWD//\%/%25}\a"; }
-__tty_harness_preexec() { print -n "\e]133;C\a"; }
-__tty_harness_line() { print -n "\e]133;B\a"; }
+/// The prompt's end is marked as the line editor starts, once every hook has written the prompt it wants. It starts for
+/// the rest of an unfinished command too, which is not marked.
+const ZSH_MARKS: &str = r#"__tty_harness_precmd() { local s=$?; print -n "\e]133;D;${s};KEY\a\e]7;file://${HOST}${PWD//\%/%25}\a"; }
+__tty_harness_preexec() { print -n "\e]133;C;KEY\a"; }
+__tty_harness_line() { if [[ $CONTEXT == start ]]; then print -n "\e]133;B;KEY\a"; fi; }
 typeset -ga precmd_functions preexec_functions
 precmd_functions=(__tty_harness_precmd ${precmd_functions:#__tty_harness_precmd})
 preexec_functions+=(__tty_harness_preexec)
 zmodload zsh/zle && autoload -Uz add-zle-hook-widget && add-zle-hook-widget line-init __tty_harness_line
 "#;
 
-/// Write the session's startup files. No clean-mode switch is passed to descendants.
-pub fn write_file(dir: &Path, shell: Shell, clean: bool) -> Result<(), String> {
+/// Write the session's startup files, whose marks end in `key`. No clean-mode switch is passed to descendants.
+pub fn write_file(dir: &Path, shell: Shell, clean: bool, key: &str) -> Result<(), String> {
     let (path, init, marks) = match shell {
         Shell::Bash => (
             dir.join("bashrc"),
@@ -219,7 +218,7 @@ pub fn write_file(dir: &Path, shell: Shell, clean: bool) -> Result<(), String> {
             )
         }
     };
-    std::fs::write(&path, [init, marks].concat())
+    std::fs::write(&path, [init, &marks.replace("KEY", key)].concat())
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
@@ -229,9 +228,12 @@ mod tests {
 
     #[test]
     fn marks_are_read_from_oscs() {
-        assert_eq!(mark("133;A"), Some(Mark::PromptStart));
-        assert_eq!(mark("133;D;127"), Some(Mark::CommandEnd(Some(127))));
-        assert_eq!(mark("133;D"), Some(Mark::CommandEnd(None)));
+        let mark = |osc| mark(osc, "k1");
+        assert_eq!(mark("133;B;k1"), Some(Mark::PromptEnd));
+        assert_eq!(mark("133;D;127;k1"), Some(Mark::CommandEnd(Some(127))));
+        // Another program's.
+        assert_eq!(mark("133;D;0"), None);
+        assert_eq!(mark("133;B;k2"), None);
         assert_eq!(
             mark("7;file://host/tmp/a%20b"),
             Some(Mark::Cwd("/tmp/a b".to_owned()))
@@ -239,7 +241,6 @@ mod tests {
         assert_eq!(mark("7;file:///srv"), Some(Mark::Cwd("/srv".to_owned())));
         assert_eq!(mark("2;vim"), Some(Mark::Title("vim".to_owned())));
         assert_eq!(mark("52;c;aGk="), None);
-        assert_eq!(mark("133;Z"), None);
     }
 
     #[test]
