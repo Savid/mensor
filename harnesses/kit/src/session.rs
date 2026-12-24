@@ -240,12 +240,15 @@ pub enum Ended {
 }
 
 /// Waits until the daemon in `paths` is gone, or `deadline`: the process `record` names, if any, has ended, and its
-/// keeper has let go of the socket's lock, or of the record if another daemon has the lock by now. True once it is.
+/// keeper has let go of the socket's lock, or another daemon has it by now, as its record says. True once it is.
 pub fn wait_gone(paths: &Paths, record: Option<&Record>, deadline: Instant) -> bool {
     let mut pause = Duration::from_millis(5);
     loop {
-        let kept = serving(paths) && record.is_none_or(|r| r.kept(paths));
-        if !kept && !record.is_some_and(Record::alive) {
+        let anothers = || {
+            let now = Record::read(paths);
+            now.is_some_and(|now| record.is_some_and(|r| r.nonce != now.nonce))
+        };
+        if !record.is_some_and(Record::alive) && (!serving(paths) || anothers()) {
             return true;
         }
         let now = Instant::now();
