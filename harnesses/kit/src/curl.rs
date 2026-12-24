@@ -247,8 +247,8 @@ impl Curl {
         if ended.status.code() == Some(63) {
             return (Err(Failure::TooLong), true);
         }
-        // 5 to 7: a name not resolved, or no connection.
-        let sent = !matches!(ended.status.code(), Some(5..=7));
+        // 5 to 7, 35 and 60: a name not resolved, no connection, or none that TLS trusts.
+        let sent = !matches!(ended.status.code(), Some(5..=7 | 35 | 60));
         let mark = out
             .windows(STATUS_MARK.len())
             .rposition(|w| w == STATUS_MARK.as_bytes());
