@@ -127,9 +127,10 @@ reads it again. What is left on the disk depends on the store:
   SQLite leaves copies of some rows it once moved in the unused part of
   pages that hold other minds' rows too. Something else reading the file
   during the delete, or a write to it that fails, can also keep the log
-  from being emptied. The text then stays in the log and the file until the
-  next delete or start: the delete still succeeds, and the host logs a
-  warning. The file does not shrink: what is stored later reuses the space.
+  from being emptied. The text then stays in the log and the file until a
+  later delete or start empties it: the delete still succeeds, the host
+  still starts, and each logs a warning. The file does not shrink: what is
+  stored later reuses the space.
 - **Postgres. The text stays in the database's files** until a vacuum, and
   what is stored after it, have written over it, and in its write-ahead log
   and archives for as long as those are kept.

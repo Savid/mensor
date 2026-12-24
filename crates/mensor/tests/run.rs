@@ -133,7 +133,7 @@ async fn mensor_run_ends_though_nobody_is_left_to_read_its_log() {
 
 /// A delete whose rows are committed has deleted them, though the disk then
 /// takes no write to the file they were in: the host says so, and logs that
-/// the text may be left in the store's log.
+/// the text may be left in the store's log. So it does when it starts again.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_delete_the_store_committed_is_done_though_its_file_takes_no_write() {
@@ -165,26 +165,27 @@ async fn a_delete_the_store_committed_is_done_though_its_file_takes_no_write() {
     // No file grows past 512 KiB or 1 MiB, as the shell counts: the store's
     // log holds the commit, and the file it is then written to fails.
     let limited = "trap '' XFSZ; ulimit -f 1024; exec \"$0\" \"$@\"";
-    let _host = common::spawn_logging(
-        "sh",
-        &[
-            "-c",
-            limited,
-            env!("CARGO_BIN_EXE_mensor"),
-            "serve",
-            "--listen",
-            &listen,
-            "--store",
-            path.to_str().unwrap(),
-        ],
-        &[("ANTHROPIC_API_KEY", "not-a-key")],
-        std::fs::File::create(&log).unwrap(),
-    );
+    let serve = || {
+        common::spawn_logging(
+            "sh",
+            &[
+                "-c",
+                limited,
+                env!("CARGO_BIN_EXE_mensor"),
+                "serve",
+                "--listen",
+                &listen,
+                "--store",
+                path.to_str().unwrap(),
+            ],
+            &[("ANTHROPIC_API_KEY", "not-a-key")],
+            std::fs::File::create(&log).unwrap(),
+        )
+    };
     let (client, m) = (client(), format!("http://{listen}/v1/minds/m"));
-    until("the host serves", async || {
-        get(&client, &m, None).await.is_some()
-    })
-    .await;
+    let serves = async || get(&client, &m, None).await.is_some();
+    let mut host = serve();
+    until("the host serves", serves).await;
     let deleted = client.delete(&m).send().await.unwrap();
     assert_eq!(deleted.status(), 200);
     let left = get(&client, &m, None).await.unwrap();
@@ -192,9 +193,19 @@ async fn a_delete_the_store_committed_is_done_though_its_file_takes_no_write() {
         (&left["state"], &left["length"], &left["system"]),
         (&json!("ended"), &json!(1), &Value::Null)
     );
-    let log = std::fs::read_to_string(&log).unwrap();
-    assert!(log.contains("the deleted text may stay"), "{log}");
-    assert!(!log.contains("private"), "{log}");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("the deleted text may stay"), "{logged}");
+    assert!(!logged.contains("private"), "{logged}");
+
+    host.terminate();
+    let _host = serve();
+    until("the host serves again", serves).await;
+    assert_eq!(get(&client, &m, None).await.unwrap(), left);
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains("text deleted earlier may still be in it"),
+        "{logged}"
+    );
 }
 
 /// A Messages API whose model asks for `command` once, then ends its turn.

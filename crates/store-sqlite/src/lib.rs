@@ -37,15 +37,13 @@ use mensor_mind::{Item, Latest, MindRecord, MindSettings, Store, StoreError, ima
 use mensor_protocol::Name;
 use rusqlite::{Connection, OptionalExtension, params};
 
-/// What the connection that writes is set to. The log is emptied last: a
-/// host stopped just after a delete committed left the text there.
+/// What the connection that writes is set to.
 const SETTINGS: &str = "
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = FULL;
     PRAGMA foreign_keys = ON;
     PRAGMA busy_timeout = 5000;
     PRAGMA secure_delete = ON;
-    PRAGMA wal_checkpoint(TRUNCATE);
 ";
 
 const SCHEMA: &str = "
@@ -164,6 +162,8 @@ impl SqliteStore {
             TryLockError::Error(error) => backend(error),
         })?;
         let mut store = Self::prepare(Connection::open(path).map_err(backend)?, Some(lock))?;
+        // A host stopped just after a delete committed left the text there.
+        empty_log(&store.lock(), "text deleted earlier may still be in it");
         let reader = Connection::open(path).map_err(backend)?;
         reader
             .execute_batch("PRAGMA query_only = ON;")
@@ -265,6 +265,18 @@ impl SqliteStore {
         }
         transaction.commit().map_err(backend)
     }
+}
+
+/// Writes `SQLite`'s log into the file and empties it. What is committed
+/// stands though it cannot be, so that is a warning of what is `left` there.
+fn empty_log(connection: &Connection, left: &str) {
+    let blocked = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0));
+    let why = match blocked {
+        Ok(false) => return,
+        Ok(true) => "something else is reading the file".to_owned(),
+        Err(error) => error.to_string(),
+    };
+    tracing::warn!(%why, "the store's log could not be emptied: {left}");
 }
 
 /// Stores `rows` as the items of `mind` from index `from`, at the time `now`.
@@ -629,16 +641,9 @@ impl Store for SqliteStore {
         let _reading = self.reader.as_ref().map(|reader| reader.lock());
         transaction.commit().map_err(backend)?;
         // The minds are deleted, whatever becomes of the log.
-        let blocked = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0));
-        let why = match blocked {
-            Ok(false) => return Ok(()),
-            Ok(true) => "something else is reading the file".to_owned(),
-            Err(error) => error.to_string(),
-        };
-        tracing::warn!(
-            %why,
-            "the store's log could not be emptied after a delete: the deleted text may stay in it, \
-             and in the file, until the next delete or start"
+        empty_log(
+            &connection,
+            "the deleted text may stay in it, and in the file, until the next delete or start",
         );
         Ok(())
     }
