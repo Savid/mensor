@@ -572,7 +572,9 @@ fn a_hosts_refusals_and_failures_are_told_apart() {
         told(Trouble::Status(401, "who".into())),
         (
             "refused".into(),
-            "the token is wrong: the host refused it (401)".into()
+            "the token is wrong: the host refused it (401); this session keeps the MIND_TOKEN it started with: `stop` \
+it to give another"
+                .into()
         )
     );
     assert_eq!(
@@ -603,7 +605,7 @@ fn a_hosts_refusals_and_failures_are_told_apart() {
     );
     assert_eq!(
         detail(&tokenless),
-        "the host wants a token, and no MIND_TOKEN was given (a hand passes it with `--harness-env \
-NAME=MIND_TOKEN`)"
+        "the host wants a token, and this session started with no MIND_TOKEN (a hand passes it with `--harness-env \
+NAME=MIND_TOKEN`): `stop` it to give one"
     );
 }

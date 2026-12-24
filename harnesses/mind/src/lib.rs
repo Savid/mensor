@@ -80,11 +80,16 @@ one and wait for its answer, read its history and interrupt it.";
                 Err(why) => Reply::refused(why),
             }
         };
-        // The token is this harness's MIND_TOKEN: say how a hand gives it.
-        if reply.stopped.detail == NO_TOKEN {
-            "the host wants a token, and no MIND_TOKEN was given (a hand passes it with \
-`--harness-env NAME=MIND_TOKEN`)"
-                .clone_into(&mut reply.stopped.detail);
+        // The token is this harness's MIND_TOKEN, and a daemon keeps the one it started with: say how to give another.
+        let why = &mut reply.stopped.detail;
+        if why == NO_TOKEN {
+            "the host wants a token, and this session started with no MIND_TOKEN (a hand passes it with \
+`--harness-env NAME=MIND_TOKEN`): `stop` it to give one"
+                .clone_into(why);
+        } else if why.ends_with("(401)") {
+            why.push_str(
+                "; this session keeps the MIND_TOKEN it started with: `stop` it to give another",
+            );
         }
         reply
     }

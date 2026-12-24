@@ -31,7 +31,8 @@ MIND_TOKEN=$(MENSOR_TOKEN=$FAR_TOKEN mensor token --mind main) mensor hand --min
 ```
 
 `MIND_TOKEN` goes to `curl` on its standard input, not in its arguments. A host without a token needs none. A
-session serves one call at a time: a wait holds its session until it ends, even when its caller has given up on it.
+session keeps the one it started with: `stop` it to give another. It serves one call at a time: a wait holds its
+session until it ends, even when its caller has given up on it.
 
 ## Commands
 
