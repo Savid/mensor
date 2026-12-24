@@ -13,6 +13,7 @@ mensor-protocol.workspace = true
 mensor-mind.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 mensor-mind = { workspace = true, features = ["suite"] }

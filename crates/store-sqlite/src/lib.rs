@@ -628,9 +628,19 @@ impl Store for SqliteStore {
         // can be emptied.
         let _reading = self.reader.as_ref().map(|reader| reader.lock());
         transaction.commit().map_err(backend)?;
-        connection
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-            .map_err(backend)
+        // The minds are deleted, whatever becomes of the log.
+        let blocked = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0));
+        let why = match blocked {
+            Ok(false) => return Ok(()),
+            Ok(true) => "something else is reading the file".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        tracing::warn!(
+            %why,
+            "the store's log could not be emptied after a delete: the deleted text may stay in it, \
+             and in the file, until the next delete or start"
+        );
+        Ok(())
     }
 
     fn append(&self, name: &Name, items: &[Item]) -> Result<(), StoreError> {

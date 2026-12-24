@@ -9,7 +9,9 @@ The SQLite `Store` (`crates/mind/src/store.rs`).
   reading connection too, so a read that is several statements takes
   `reading()` once, for all of them. `secure_delete` writes zeros
   over them, and the log is emptied after it commits, and as a file is
-  opened. `docs/security.md` says what can be read from the file still.
+  opened. Once it has committed it has succeeded: a log that cannot be
+  emptied then is a warning, never an error. `docs/security.md` says what
+  can be read from the file still.
 - `create` writes a mind and its first items in one transaction, and a mind
   that exists with the same record counts as made.
 - A mind's row holds its record as JSON, and beside it the mind whose items
