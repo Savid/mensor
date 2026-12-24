@@ -518,6 +518,20 @@ fn a_tap_by_text_takes_the_one_element_showing_it_or_refuses() {
     );
     let (none, acts) = tap("Text 99");
     assert_eq!((none.reason(), acts), (Reason::Refused, 0));
+    // What came on the screen since the look is found, and what is on neither is told with what is there now.
+    let mut phone = self::phone();
+    guarded(&mut phone, "look", &[]);
+    device(&mut phone).now = "sub";
+    let gone = guarded(&mut phone, "tap", &["--text", "Text 99"]);
+    assert_eq!(gone.reason(), Reason::Changed);
+    assert!(gone.view.contains("Text 21"), "{}", gone.view);
+    device(&mut phone).now = "settings";
+    let came = guarded(&mut phone, "tap", &["--settle_ms", "0", "--text", "Text 5"]);
+    assert_eq!(came.reason(), Reason::Done, "{}", came.stopped.detail);
+    assert_eq!(
+        came.stopped.detail, "tapped view \"Text 4 · Text 5\"",
+        "what was tapped is said, not what was asked for"
+    );
     // Of several, the one that can be tapped.
     let mut nodes = vec![tree::Node::default(); 2];
     for node in &mut nodes {
@@ -555,13 +569,16 @@ fn steps_run_in_turn_and_stop_at_the_first_not_done() {
     let events: Vec<&str> = reply.trace.iter().map(|e| e.event.as_str()).collect();
     assert_eq!(events, ["1 look", "2 tap", "3 wait", "4 key"]);
     assert_eq!(device(&mut phone).acts().len(), 2);
-    // The last step's view: back in Settings, its elements listed.
-    assert!(
-        reply.view.starts_with("com.android.settings/.Settings"),
+    // What the look showed, then the last step's view.
+    assert_eq!(
+        reply.view.matches("e1 view \"Text 1\"").count(),
+        2,
         "{}",
         reply.view
     );
     assert_eq!(reply.facts["steps"], json!({"ran": 4, "of": 4}));
+    // Changed is said of the whole run, which ends where it began.
+    assert_eq!(steps(&mut phone, &all).facts["changed"], false);
     // A text that does not show ends the run there: back is not pressed.
     let mut phone = self::phone();
     let mut short = all.clone();
@@ -624,9 +641,39 @@ fn every_step_is_checked_before_any_runs_and_each_under_the_policy() {
 }
 
 #[test]
+fn a_point_past_the_screen_is_refused_not_moved_to_its_edge() {
+    let mut phone = phone();
+    let past = [
+        "--from_x", "9", "--from_y", "9", "--to_x", "744", "--to_y", "9",
+    ];
+    for (command, args) in [("tap", &["--x", "744", "--y", "9"][..]), ("swipe", &past)] {
+        let reply = call(&mut phone, command, args);
+        assert_eq!(reply.reason(), Reason::Refused);
+        assert!(
+            reply.stopped.detail.contains("743x1568"),
+            "{}",
+            reply.stopped.detail
+        );
+    }
+    assert!(device(&mut phone).acts().is_empty());
+}
+
+#[test]
+fn typing_with_no_field_in_focus_says_so() {
+    let mut phone = phone();
+    let reply = call(&mut phone, "type", &["words"]);
+    assert_eq!(reply.reason(), Reason::Done);
+    assert!(
+        reply.stopped.detail.contains("no element listed has focus"),
+        "{}",
+        reply.stopped.detail
+    );
+}
+
+#[test]
 fn only_what_input_text_can_type_is_typed() {
     let mut phone = phone();
-    for text in ["50%s off", "naïve", "two\tthings"] {
+    for text in ["naïve", "two\tthings"] {
         let reply = call(&mut phone, "type", &[text]);
         assert_eq!(reply.reason(), Reason::Refused, "{text}");
     }
@@ -1242,7 +1289,7 @@ fn a_launch_with_a_url_opens_it_in_that_app_only_and_only_an_http_address() {
 }
 
 #[test]
-fn steps_look_only_where_a_later_step_reads_the_elements() {
+fn steps_read_the_elements_only_to_tap_one_and_at_the_end() {
     let mut phone = phone();
     guarded(
         &mut phone,
@@ -1271,8 +1318,8 @@ fn steps_look_only_where_a_later_step_reads_the_elements() {
         .filter(|r| r.starts_with("uiautomator dump"))
         .count();
     assert_eq!(
-        dumps, 3,
-        "the swipe's look, the tap's target check, and the final look"
+        dumps, 2,
+        "the tap's own read of its target, and the final look"
     );
     assert!(!reply.view.is_empty());
 }

@@ -1,6 +1,7 @@
 //! The Android the harness runs on, worked through the tools in `/system/bin`: what is in front, the elements, the
 //! pixels, a few settings, and taps, swipes, text, keys and launches. Coordinates here are pixels.
 
+use crate::guard::Problem;
 use crate::image::{self, Frame};
 use crate::reader::{Failed, Inject, Reader, Shot};
 use crate::run::Run;
@@ -26,7 +27,7 @@ pub enum Act {
         /// How long it takes.
         ms: u32,
     },
-    /// Text typed into whatever has focus: printable ASCII, never `%s`.
+    /// Text typed into whatever has focus: printable ASCII.
     Text(String),
     /// A key pressed.
     Key(Key),
@@ -475,7 +476,7 @@ impl<R: Run> Android<R> {
 
     /// Does `act`. `cmd input` rather than `input`, and `cmd activity start-activity` rather than `monkey`: those
     /// are shell scripts that need a shell to run them.
-    pub fn act(&mut self, act: &Act) -> Result<(), String> {
+    pub fn act(&mut self, act: &Act) -> Result<(), Problem> {
         self.acted_fast = false;
         let inject = match act {
             Act::Tap { x, y } => Some(Inject::Tap(*x, *y)),
@@ -492,9 +493,9 @@ impl<R: Run> Android<R> {
                     self.acted_fast = true;
                     return Ok(());
                 }
-                Err(Failed::Said(why)) => return Err(why),
+                Err(Failed::Said(why)) => return Err(Problem::Failed(why)),
                 Err(Failed::Unconfirmed(why)) => {
-                    return Err(format!("input may have been sent: {why}"));
+                    return Err(Problem::Failed(format!("input may have been sent: {why}")));
                 }
                 Err(Failed::Lost(why)) => {
                     eprintln!("the fast reader injected nothing, cmd input does it: {why}");
@@ -507,18 +508,25 @@ impl<R: Run> Android<R> {
             self.acted_fast = reader.mark().is_ok();
         }
         match act {
-            Act::Tap { x, y } => self.input(&["tap", &x.to_string(), &y.to_string()]),
+            Act::Tap { x, y } => self.input(&["tap", &x.to_string(), &y.to_string()])?,
             Act::Swipe { from, to, ms } => {
                 let words = [from.0, from.1, to.0, to.1, *ms].map(|n| n.to_string());
                 let mut args = vec!["swipe"];
                 args.extend(words.iter().map(String::as_str));
-                self.input(&args)
+                self.input(&args)?;
             }
-            Act::Text(text) => self.input(&["text", &input_text(text)]),
-            Act::Key(key) => self.input(&["keyevent", key.code()]),
-            Act::Launch { package, fresh } => self.launch(package, *fresh),
-            Act::Open { package, url } => self.open(package, url),
+            Act::Text(text) => {
+                // `input text` reads `%s` as a space, which is how a space is given; a `%s` of the text's own is cut
+                // in two.
+                for part in text.replace("%s", "%\0s").split('\0') {
+                    self.input(&["text", &part.replace(' ', "%s")])?;
+                }
+            }
+            Act::Key(key) => self.input(&["keyevent", key.code()])?,
+            Act::Launch { package, fresh } => self.launch(package, *fresh)?,
+            Act::Open { package, url } => self.open(package, url)?,
         }
+        Ok(())
     }
 
     fn input(&mut self, args: &[&str]) -> Result<(), String> {
@@ -529,7 +537,7 @@ impl<R: Run> Android<R> {
 
     /// Opens `url` in `package`: the activity of its own that views the address, in a new task as a link from
     /// another app would. What resolves must be the package's own, as for a launch.
-    fn open(&mut self, package: &str, url: &str) -> Result<(), String> {
+    fn open(&mut self, package: &str, url: &str) -> Result<(), Problem> {
         let view = ["-a", "android.intent.action.VIEW", "-d", url];
         let mut resolve = vec!["package", "resolve-activity", "--brief"];
         resolve.extend(view);
@@ -540,24 +548,30 @@ impl<R: Run> Android<R> {
             .map(str::trim)
             .rfind(|line| line.contains('/') && !line.contains(' '))
         else {
-            return Err(format!("{package} has nothing that opens {url}"));
+            return Err(Problem::Refused(format!(
+                "{package} is not installed, or has nothing that opens {url}"
+            )));
         };
         if component.split_once('/').map(|(p, _)| p) != Some(package) {
-            return Err(format!("{url} resolves to {component}, not to {package}"));
+            return Err(Problem::Refused(format!(
+                "{url} resolves to {component}, not to {package}"
+            )));
         }
         let mut start = vec!["activity", "start-activity"];
         start.extend(view);
         start.extend(["-f", "0x10000000", "-n", component]);
         let said = self.text("cmd", &start)?;
         match said.lines().find(|line| line.starts_with("Error")) {
-            Some(error) => Err(format!("{package} did not open {url}: {error}")),
+            Some(error) => Err(Problem::Failed(format!(
+                "{package} did not open {url}: {error}"
+            ))),
             None => Ok(()),
         }
     }
 
     /// Starts `package`'s launcher activity as the launcher does: its task comes to the front as it was left, or
     /// starts. `fresh` clears the task first, so the app opens at its start screen, not on the page it was left on.
-    fn launch(&mut self, package: &str, fresh: bool) -> Result<(), String> {
+    fn launch(&mut self, package: &str, fresh: bool) -> Result<(), Problem> {
         let mut resolve = vec!["package", "resolve-activity", "--brief"];
         resolve.extend(MAIN);
         resolve.push(package);
@@ -567,11 +581,25 @@ impl<R: Run> Android<R> {
             .map(str::trim)
             .rfind(|line| line.contains('/') && !line.contains(' '))
         else {
-            return Err(format!("{package} has no app to launch"));
+            let mut query = vec!["package", "query-activities", "--components"];
+            query.extend(MAIN);
+            let said = self.text("cmd", &query)?;
+            let mut apps: Vec<&str> = said
+                .lines()
+                .filter_map(|line| Some(line.trim().split_once('/')?.0))
+                .collect();
+            apps.sort_unstable();
+            apps.dedup();
+            return Err(Problem::Refused(format!(
+                "{package} is not installed, or has no app to launch. Those that can be: {}",
+                apps.join(", ")
+            )));
         };
         // What resolves must be the package's own: a launch never starts another app.
         if component.split_once('/').map(|(p, _)| p) != Some(package) {
-            return Err(format!("{package} resolves to {component}, not to itself"));
+            return Err(Problem::Refused(format!(
+                "{package} resolves to {component}, not to itself"
+            )));
         }
         // NEW_TASK and RESET_TASK_IF_NEEDED, as a launcher sends them; fresh, NEW_TASK and CLEAR_TASK.
         let flags = if fresh { "0x10008000" } else { "0x10200000" };
@@ -580,15 +608,10 @@ impl<R: Run> Android<R> {
         start.extend(["-f", flags, "-n", component]);
         let said = self.text("cmd", &start)?;
         match said.lines().find(|line| line.starts_with("Error")) {
-            Some(error) => Err(format!("{package} did not start: {error}")),
+            Some(error) => Err(Problem::Failed(format!("{package} did not start: {error}"))),
             None => Ok(()),
         }
     }
-}
-
-/// `text` as `input text` takes it: `%s` for each space. Typed text holds only printable ASCII and never `%s`.
-fn input_text(text: &str) -> String {
-    text.replace(' ', "%s")
 }
 
 #[cfg(test)]
@@ -607,7 +630,7 @@ mod tests {
             let reader =
                 crate::reader::Helper::program("/bin/sh", &["-c", &script, "reader", path]);
             let mut phone = Android::with_reader(Script::default(), Box::new(reader));
-            let why = phone.act(&Act::Key(Key::Enter)).unwrap_err();
+            let why = format!("{:?}", phone.act(&Act::Key(Key::Enter)).unwrap_err());
             assert!(why.contains("input may have been sent"), "{why}");
             assert_eq!(
                 std::fs::read_to_string(&log).unwrap(),
@@ -640,7 +663,7 @@ mod tests {
                 to: (3, 4),
                 ms: 300,
             },
-            Act::Text("hi there".into()),
+            Act::Text("hi 5%s x".into()),
             Act::Key(Key::Back),
             Act::Launch {
                 package: "com.android.settings".into(),
@@ -654,7 +677,8 @@ mod tests {
             [
                 "cmd input tap 10 20",
                 "cmd input swipe 1 2 3 4 300",
-                "cmd input text hi%sthere",
+                "cmd input text hi%s5%",
+                "cmd input text s%sx",
                 "cmd input keyevent KEYCODE_BACK",
                 "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.android.settings",
                 "cmd activity start-activity -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n com.android.settings/.Settings",
@@ -665,15 +689,26 @@ mod tests {
     #[test]
     fn a_launch_of_an_app_that_is_not_there_or_does_not_start_fails() {
         let mut missing = Android::new(
-            Script::default().answer("cmd package resolve-activity", "No activity found\n"),
+            Script::default()
+                .answer("cmd package resolve-activity", "No activity found\n")
+                .answer(
+                    "cmd package query-activities",
+                    "org.example.b/.Main\norg.example.a/.One\norg.example.a/.Two\n",
+                ),
         );
-        let error = missing
-            .act(&Act::Launch {
-                package: "org.example".into(),
-                fresh: false,
-            })
-            .unwrap_err();
-        assert!(error.contains("no app to launch"), "{error}");
+        let error = format!(
+            "{:?}",
+            missing
+                .act(&Act::Launch {
+                    package: "org.example".into(),
+                    fresh: false,
+                })
+                .unwrap_err()
+        );
+        assert!(
+            error.starts_with("Refused") && error.contains("can be: org.example.a, org.example.b"),
+            "{error}"
+        );
         let mut broken = Android::new(
             Script::default()
                 .answer("cmd package resolve-activity", "org.example/.Main\n")
@@ -682,23 +717,29 @@ mod tests {
                     "Starting: Intent { cmp=org.example/.Main }\nError type 3\n",
                 ),
         );
-        let error = broken
-            .act(&Act::Launch {
-                package: "org.example".into(),
-                fresh: false,
-            })
-            .unwrap_err();
+        let error = format!(
+            "{:?}",
+            broken
+                .act(&Act::Launch {
+                    package: "org.example".into(),
+                    fresh: false,
+                })
+                .unwrap_err()
+        );
         assert!(error.contains("did not start"), "{error}");
         // Another package's activity is never started in its name.
         let mut other = Android::new(
             Script::default().answer("cmd package resolve-activity", "org.other/.Main\n"),
         );
-        let error = other
-            .act(&Act::Launch {
-                package: "org.example".into(),
-                fresh: false,
-            })
-            .unwrap_err();
+        let error = format!(
+            "{:?}",
+            other
+                .act(&Act::Launch {
+                    package: "org.example".into(),
+                    fresh: false,
+                })
+                .unwrap_err()
+        );
         assert!(error.contains("not to itself"), "{error}");
         assert!(!other.run.ran.iter().any(|r| r.contains("start-activity")));
     }
