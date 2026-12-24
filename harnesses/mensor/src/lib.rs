@@ -28,8 +28,6 @@ const ENDING: Duration = Duration::from_secs(10);
 const LOOK: Duration = Duration::from_millis(100);
 /// What the harness sessions a hand left, and could not be stopped, are told as.
 const MAY_RUN: &str = "harness sessions that may still run";
-/// How a mind's hand that has stopped is started again.
-const AGAIN: &str = "`mind_make` with the same name, prompt, template and model starts it again";
 
 /// The harness: the owner's policy, and the deployment once a mind is made.
 pub struct Mensor {
@@ -107,8 +105,9 @@ each.",
         ];
         all.extend(minds_client::commands(
             "List the minds here that have not ended, with their state, hands and length, the hands this session \
-started, the templates, models and numbers of minds `mind_make` may use, and this session's watch socket if the policy \
-has one. An idle mind may have answered, failed or been interrupted: `mind_wait` says which, at once.",
+started, what `mind_make` may use, and this session's watch socket if the policy has one. `max_minds` counts those made \
+and not ended; `max_forks` is how many children each may ever make, ended ones included. An idle mind may have answered, \
+failed or been interrupted: `mind_wait` says which for your last prompt, and `mind_read` shows what came after.",
             mind,
         ));
         all.push(
@@ -152,7 +151,6 @@ has one. An idle mind may have answered, failed or been interrupted: `mind_wait`
         let cwd =
             std::env::current_dir().map_err(|e| format!("cannot tell where this runs: {e}"))?;
         let policy = Policy::read(policy, &cwd)?;
-        policy.check()?;
         policy.check()?;
         let id = random(8)?;
         let hands_base = policy.dir.clone().unwrap_or(cwd);
@@ -431,8 +429,9 @@ another mind"
             if !runs {
                 let _ = write!(
                     reply.view,
-                    "\n{mind}'s hand {} has stopped: {AGAIN}",
-                    hand.template
+                    "\n{mind}'s hand {} has stopped: {}",
+                    hand.template,
+                    again(mind)
                 );
             }
             hands.push(
@@ -479,6 +478,11 @@ fn fits(template: &Template, hands_dir: &Path, name: &str) -> Result<(), Problem
         ))),
         None => Ok(()),
     }
+}
+
+/// How the hand of `root`, which has stopped, is started again.
+fn again(root: &str) -> String {
+    format!("`mind_make` with {root}'s name, prompt, template and model starts it again")
 }
 
 /// Whether the deployment has room for another mind.
@@ -536,11 +540,9 @@ fn offered(policy: &Policy) -> (String, serde_json::Map<String, Value>) {
     let models: Vec<&str> = policy.models.iter().map(|m| m.name.as_str()).collect();
     let template_names: Vec<&str> = templates.iter().map(String::as_str).collect();
     let line = format!(
-        "templates: {}; models: {}; at most {} mind(s) made and not ended, each with {} forked or spawned under it",
+        "templates: {}; models: {}",
         listed(&template_names),
-        listed(&models),
-        policy.max_minds,
-        policy.max_forks
+        listed(&models)
     );
     let mut facts = serde_json::Map::new();
     let described: Vec<Value> = policy

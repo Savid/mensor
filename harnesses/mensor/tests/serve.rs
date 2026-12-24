@@ -23,7 +23,7 @@ const SLEEP: &str = "31415926";
 type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
 /// A Chat Completions server. A prompt to "fork please" is answered with a fork into two, one to "spawn please" with
-/// a spawn of two, "spawn slowly please" with one of two that "slow down", one to "make a judge" with mensor-harness's `mind_make` of one, one to "start sleep" with
+/// a spawn of two that "slow down", one to "make a judge" with mensor-harness's `mind_make` of one, one to "start sleep" with
 /// tty-harness's `start` of a `sleep`, one to "slow down" 5 s late, a tool's result with "done", and any other with
 /// `pong: ` and its start.
 fn model() -> (u16, Seen) {
@@ -96,8 +96,6 @@ fn answer(stream: std::net::TcpStream, kept: &Seen) {
     } else if said.contains("fork please") {
         call("fork", json!({"prompts": ["one", "two"]}))
     } else if said.contains("spawn please") {
-        call("spawn", json!({"prompts": ["three", "four"]}))
-    } else if said.contains("spawn slowly please") {
         call("spawn", json!({"prompts": ["slow down", "slow down"]}))
     } else if said.contains("make a judge") {
         call(
@@ -298,27 +296,22 @@ fn a_deployment_makes_asks_forks_and_ends_minds_within_its_policy() {
     );
 
     // A mind's end ends the children it forked and spawned, which share its `max_forks`, and its place is free.
-    let (code, forked) = session.ask("clerk", "fork please");
-    assert_eq!(code, 0, "{forked}");
     let children = || {
         let (_, minds) = session.run(&["minds"]);
         view(&minds).matches("clerk.").count()
     };
-    // Both have answered too, so that only those it spawns next are at work.
-    eventually("clerk's fork never rested", || {
-        let (_, minds) = session.run(&["minds"]);
-        view(&minds).matches(": idle, 1 hand(s), ").count() == 4
-    });
-    let (code, spawned) = session.ask("clerk", "spawn slowly please");
+    let (code, spawned) = session.ask("clerk", "spawn please");
     assert_eq!(code, 0, "{spawned}");
-    // The clerk rests, and is told nothing when they finish: its answer is not theirs.
+    // The clerk's turn is over and theirs are not, so its answer names them.
     let working = view(&spawned).lines().next().unwrap();
     assert!(
         working.starts_with("still at work under clerk"),
         "{spawned}"
     );
     assert_eq!(working.matches("clerk.").count(), 2, "{spawned}");
-    eventually("clerk never spawned", || children() == 4);
+    let (code, forked) = session.ask("clerk", "fork please");
+    assert_eq!(code, 0, "{forked}");
+    eventually("clerk never forked", || children() == 4);
     let (code, ended) = session.run(&["mind_end", "--mind", "clerk"]);
     assert_eq!(code, 0, "{ended}");
     assert_eq!(children(), 0);
@@ -464,29 +457,24 @@ fn a_daemon_that_ends_mid_request_takes_its_hosts_hands_and_harnesses_with_it() 
         let hand = hand.unwrap().0.to_string();
         let killed = Command::new("kill").args(["-KILL", &hand]).status();
         assert!(killed.unwrap().success());
-        // Its mind waits for a hand that never comes by itself: a wait says so at once, and what starts it.
+        // Its mind waits for a hand that never comes by itself: a prompt is given, and neither command waits for it.
         let began = Instant::now();
-        session.run(&[
-            "mind_ask",
-            "--mind",
-            "w12345678901",
-            "--timeout_ms",
-            "0",
-            "hello",
-        ]);
-        let (code, waited) = session.run(&["mind_wait", "--mind", "w12345678901"]);
-        assert_eq!(code, 2, "{waited}");
+        let asked = session.run(&["mind_ask", "--mind", "w12345678901", "hello"]);
+        let waited = session.run(&["mind_wait", "--mind", "w12345678901"]);
+        for (code, reply) in [asked, waited] {
+            assert_eq!(code, 2, "{reply}");
+            assert!(detail(&reply).contains("`mind_make` with"), "{reply}");
+        }
         assert!(
-            detail(&waited).contains("`mind_make` with the same name"),
-            "{waited}"
-        );
-        assert!(
-            began.elapsed() < Duration::from_secs(8),
+            began.elapsed() < Duration::from_secs(9),
             "{:?}",
             began.elapsed()
         );
         let (code, ended) = session.run(ending);
         assert_eq!(code, 0, "{ended}");
+        if ending.len() > 1 {
+            assert!(view(&ended).contains("its hand died"), "{ended}");
+        }
         let left = leftovers(&session);
         assert!(
             !left

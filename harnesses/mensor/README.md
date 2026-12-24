@@ -5,10 +5,10 @@ their hands. A mind given this harness can stand up a team of minds while it run
 without ever holding its own host's keys. The owner's policy sets every limit: the `mensor` it runs, the models a mind
 may ask, the hands it may have, and how many minds there may be.
 
-A session's daemon starts `mensor serve` on a loopback port the system chooses when the first mind is made. Its store
-is in the session directory, and its token is random, made in the daemon's memory and never written down. Each mind is made with
-`PUT /v1/minds/{m}` and given one `mensor hand`, holding a token made for that mind alone. `stop` ends every hand, then
-the host.
+A session's daemon starts `mensor serve` on a loopback port the system chooses when the first mind is made. Its store is
+in the session directory, and its token is random, made in the daemon's memory and never written down. Each mind is made
+with `PUT /v1/minds/{m}` and given one `mensor hand`, holding a token made for that mind alone. `stop` ends every hand,
+then the host.
 
 ```sh
 cat > policy.json <<'JSON'
@@ -37,18 +37,19 @@ mensor hand --mind chief --hand bench --capabilities '' \
 | Command | Input | Stops with |
 |---|---|---|
 | `mind_make` | `name`, `prompt` (its system prompt), `template` (one the policy's `hands` names), `model` (one the policy allows), `timeout_ms` (60000, at least 1000 and at most 600000) | done once its hand has joined; bound at `timeout_ms`, the hand left to join, or the mind it made ended if no time was left to start one; refused, with nothing done, for a template or model the policy does not name, a name that is taken or ended, a name too long for the sockets of its template's harnesses, or a deployment that holds `max_minds`; error when its hand could not start, the mind it made then ended, so it holds no place |
-| `mind_ask`, `mind_wait`, `mind_read`, `mind_interrupt` | as [mind-harness](../mind)'s, with `mind` always named: a mind made here, or one of its children | as mind-harness's, but for a mind that waits for a hand this session started and that has stopped: `mind_wait` stops at once with changed, and `mind_ask` is refused, each saying that `mind_make` starts it again. When a mind rests, the view names its children still at work, since it is told nothing when they finish. |
+| `mind_ask`, `mind_wait`, `mind_read`, `mind_interrupt` | as [mind-harness](../mind)'s, with `mind` always named: a mind made here, or one of its children | as mind-harness's, but for a mind that waits, or whose children do, for a hand this session started and that has stopped: neither command waits for it, a prompt is given all the same, and the reply, changed, says that `mind_make` starts the hand again. A reply also names the mind's children still at work. |
 | `minds` | | done: every mind here that has not ended, with state, hands and length; each hand this session started, with its directory and whether it runs; the templates, models and numbers of minds `mind_make` may use; and, under `watch`, this session's watch socket |
 | `mind_end` | `mind` | done once the mind and every mind it forked or spawned, theirs too, have ended, and its hand has stopped. Their histories stay. A mind that has ended already is done again. bound, naming them, when some are still ending after 10 s, or when the host could not be asked which are; and naming a session of its hand's harnesses that may still run. |
 | `stop` | | done: every hand and the host have ended. The store stays in the session directory. |
 
 A mind's `prompt` is its system prompt: who it is and how it works. `mind_ask` gives it work. A session serves one call
-at a time, so several minds work at once when each is asked with `timeout_ms` 0, and then waited for in turn. `mind_make` again with
-the same name, prompt, template and model is done again, and starts its hand anew if it has stopped; with another
-template, prompt or model it is refused. The ask commands are [minds-client](../minds-client)'s, which mind-harness shares: their
-replies are the same.
+at a time, so several minds work at once when each is asked with `timeout_ms` 0, and then waited for in turn.
+`mind_make` again with the same name, prompt, template and model is done again, and starts its hand anew if it has
+stopped; with another template, prompt or model it is refused, as it is for a mind that released its hand. The ask
+commands are [minds-client](../minds-client)'s, which mind-harness shares: their replies are the same.
 
-Exit codes: 0 done, 2 bound, 3 ended, 1 error (the host or a hand did not start, with the end of its log), 64 refused.
+Exit codes: 0 done, 2 changed or bound, 3 ended, 1 error (the host or a hand did not start, with the end of its log), 64
+refused.
 
 ## Policy
 
@@ -66,7 +67,8 @@ Exit codes: 0 done, 2 bound, 3 ended, 1 error (the host or a hand did not start,
 
 Under a policy that cannot run, the daemon does not start, and says why: one that names a model or hand twice, an API at
 two places, or a `url` without `http://` or `https://`. What only `mensor` can tell, such as a wrong `mind_tools` or a
-harness that is not there, `mind_make` says, and a variable in `env` that the daemon was not given. A daemon keeps the environment of the client that started it: after a change to that, such as to `PATH`, `stop` first.
+harness that is not there, `mind_make` says, and a variable in `env` that the daemon was not given. A daemon keeps the
+environment of the client that started it: after a change to that, such as to `PATH`, `stop` first.
 
 ## What it keeps where
 
@@ -101,14 +103,14 @@ harness that is not there, `mind_make` says, and a variable in `env` that the da
 
 ## Watching
 
-With `watch` set, the daemon serves `<watch>/<id>.sock`, `<id>` being the 16 hex digits that name its own folder,
-from its start until `stop`, which removes it. Two sessions under one policy, such as a hand and its clones, each
-serve their own there. `minds` and `mind_make` say which is this session's, under `watch` in their facts, so the history
-of the mind that made a deployment ties the two. It forwards a `GET`
-of `/v1/minds`, `/v1/minds/{m}`, `/v1/minds/{m}/history` or `/v1/minds/{m}/events`, with `?after=N` on the last two,
-to the host, with the daemon's token, and passes the host's answer back as it comes: an event stream follows the
-mind live. Any other method is answered 405, any other path 403, every request 503 until `mind_make` has started
-the host, and 502 once it has exited. Nothing that comes through it prompts, ends or makes a mind, and the token is in no answer.
+With `watch` set, the daemon serves `<watch>/<id>.sock`, `<id>` being the 16 hex digits that name its own folder, from
+its start until `stop`, which removes it. Two sessions under one policy, such as a hand and its clones, each serve their
+own there. `minds` and `mind_make` say which is this session's, under `watch` in their facts, so the history of the mind
+that made a deployment ties the two. It forwards a `GET` of `/v1/minds`, `/v1/minds/{m}`, `/v1/minds/{m}/history` or
+`/v1/minds/{m}/events`, with `?after=N` on the last two, to the host, with the daemon's token, and passes the host's
+answer back as it comes: an event stream follows the mind live. Any other method is answered 405, any other path 403,
+every request 503 until `mind_make` has started the host, and 502 once it has exited. Nothing that comes through it
+prompts, ends or makes a mind, and the token is in no answer.
 
 It answers while a `mind_ask` or `mind_wait` holds the harness: it is served on threads of its own, at most 128
 watchers at once, each with 5 s to send its whole request and a deadline on every read and write after. An event stream
@@ -151,7 +153,7 @@ however it ends.
 - **What a killed daemon leaves**: the commands and harness sessions of a hand that had died before it. End such a session
   with `<harness> --dir <the hand's directory>.clones/.state/<id>/<name> stop`.
 - **What nothing here ends**: a command that leaves its session, as `setsid` does; and this whole deployment, when the hand
-  that runs this harness is killed with SIGKILL, until that hand runs again or the session directory is removed. A
+  that runs this harness is killed with SIGKILL, until that hand runs again, calls this harness and ends, or the session directory is removed. A
   supervisor that owns every process, such as a systemd service with `KillMode=mixed` around the outermost hand, ends
   both.
 
