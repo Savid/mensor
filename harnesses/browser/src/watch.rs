@@ -120,8 +120,10 @@ impl State {
     }
 
     pub(crate) fn note(&mut self, note: String) {
-        if self.notes.len() < KEPT {
-            self.notes.push(note);
+        match self.notes.len() {
+            0..KEPT => self.notes.push(note),
+            KEPT => self.notes.push("more than this happened".to_owned()),
+            _ => {}
         }
     }
 }
@@ -267,7 +269,7 @@ fn take(client: &Client, shared: &Arc<Shared>, event: &Event) {
             if let Ok(progress) = DownloadProgress::deserialize(params) {
                 shared.change(|state| {
                     if let Some(note) = state.downloads.progress(&progress.guid, &progress.state) {
-                        state.note(crate::field(&note, crate::MAX_FIELD));
+                        state.note(note);
                     }
                 });
             }

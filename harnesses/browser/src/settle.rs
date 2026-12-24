@@ -10,7 +10,10 @@ use crate::methods::{FrameEvent, FrameNavigated, RequestEvent};
 use crate::watch::Tab;
 
 /// How long after an action what it started is looked for: a navigation, or a request of a script's.
-const SETTLE: Duration = Duration::from_millis(400);
+pub(crate) const SETTLE: Duration = Duration::from_millis(400);
+
+/// The same after a scroll, which starts what it does with the next frame.
+pub(crate) const SCROLLED: Duration = Duration::from_millis(100);
 
 /// How long after the last such request another may follow it.
 const NEXT: Duration = Duration::from_millis(100);
@@ -179,9 +182,9 @@ pub(crate) fn navigated(watch: &mut Watch, tab: &Tab, until: Instant) -> Settled
 }
 
 /// After an action: if it started loading a new page in `tab`, waits for it to load, and if a script of its asked for
-/// something, for that, until `until`.
-pub(crate) fn settle(watch: &mut Watch, tab: &Tab, until: Instant) -> Settled {
-    fetched(watch, tab, Instant::now() + SETTLE, until)
+/// something, for that, until `until`. What it starts is looked for as long as `look`.
+pub(crate) fn settle(watch: &mut Watch, tab: &Tab, look: Duration, until: Instant) -> Settled {
+    fetched(watch, tab, Instant::now() + look, until)
 }
 
 /// Waits until `look`, and then for [`FETCH`] at most until no request of a script's is left, or for a new page that loads meanwhile, until `until`.

@@ -15,7 +15,7 @@ use crate::methods::{
 use crate::outcome::{Dialog, Fail, Outcome, note_lines, refused};
 use crate::session::{DRAWN, REACH, READ_LATE, Session};
 use crate::settle::Settled;
-use crate::snapshot::{self, Document, Line, Ref, Snapshot};
+use crate::snapshot::{self, Document, Line, Ref, Snapshot, quoted};
 use crate::watch::Tab;
 use crate::{MAX_FIELD, field};
 
@@ -124,8 +124,9 @@ impl Session {
         out.facts.opened = opened.to_vec();
         if let Some(dialog) = &out.facts.dialog {
             let detail = format!(
-                "the page opened a {} dialog: \"{}\"; answer it with dialog",
-                dialog.kind, dialog.message
+                "the page opened a {} dialog: {}; answer it with dialog",
+                dialog.kind,
+                quoted(&dialog.message, MAX_FIELD)
             );
             out.stop(Reason::Changed, detail);
         } else if settled == Settled::Dialog {
@@ -183,23 +184,34 @@ impl Session {
         let at = self.at();
         let title = field(&info.title, MAX_FIELD);
         let url = field(&info.url, MAX_FIELD);
-        let _ = write!(out.view, "tab {}: \"{title}\"\nurl: {url}\n", tab.short);
+        let _ = write!(
+            out.view,
+            "tab {}: {}\nurl: {url}\n",
+            tab.short,
+            quoted(&title, MAX_FIELD)
+        );
         self.last = Some((url.clone(), title.clone(), at));
         out.facts.tab = Some(tab.short.clone());
         out.facts.url = Known::Seen { value: url, at };
         out.facts.title = Known::Seen { value: title, at };
-        let notes = std::mem::take(&mut self.shared.state().notes);
+        let notes = self.shared.change(|state| {
+            for name in state.downloads.begun() {
+                state.note(format!("a download has begun: {name}"));
+            }
+            std::mem::take(&mut state.notes)
+        });
         note_lines(out, &notes, trace);
         if let Some((kind, message)) = &tab.dialog {
             let _ = writeln!(
                 out.view,
-                "dialog: a {kind} dialog holds up the page: \"{message}\"{}",
+                "dialog: a {kind} dialog holds up the page: {}{}",
+                quoted(message, MAX_FIELD),
                 if tab.prompt.is_empty() {
                     String::new()
                 } else {
                     format!(
-                        ", its answer filled in as \"{}\"",
-                        field(&tab.prompt, MAX_FIELD)
+                        ", its answer filled in as {}",
+                        quoted(&field(&tab.prompt, MAX_FIELD), MAX_FIELD)
                     )
                 }
             );
@@ -567,7 +579,7 @@ impl Session {
                 height: area.height,
                 scale: 1.0,
             };
-            return Ok((clip, target.to_string()));
+            return Ok(clamped(clip, target.to_string()));
         }
         if full {
             let size = &metrics.css_content_size;
@@ -575,18 +587,10 @@ impl Session {
                 x: 0.0,
                 y: 0.0,
                 width: size.width.max(1.0),
-                height: size.height.clamp(1.0, 16_384.0),
+                height: size.height.max(1.0),
                 scale: 1.0,
             };
-            let what = if size.height > clip.height {
-                format!(
-                    "the top {:.0} of the page's {:.0} px",
-                    clip.height, size.height
-                )
-            } else {
-                "the whole page".to_owned()
-            };
-            return Ok((clip, what));
+            return Ok(clamped(clip, "the whole page".to_owned()));
         }
         let clip = Clip {
             x: view.page_x,
@@ -617,6 +621,25 @@ impl Session {
             .map(|tab| tab.short.clone())
             .collect()
     }
+}
+
+/// `clip`, and `what` it is of, no larger than the browser can draw at once: much past this it exits.
+fn clamped(clip: Clip, what: String) -> (Clip, String) {
+    let most = |side: f64| side.min(16_384.0);
+    let (width, height) = (most(clip.width), most(clip.height));
+    if (width, height) == (clip.width, clip.height) {
+        return (clip, what);
+    }
+    let what = format!(
+        "the first {width:.0}×{height:.0} px of {what}'s {:.0}×{:.0}",
+        clip.width, clip.height
+    );
+    let clip = Clip {
+        width,
+        height,
+        ..clip
+    };
+    (clip, what)
 }
 
 /// The element a ref names, if the last snapshot of `tab` had it.

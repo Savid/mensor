@@ -23,8 +23,10 @@ use crate::methods::{
 };
 use crate::outcome::{Fail, Outcome, Scroll, TabFact, refused};
 use crate::page::{Place, Seen, Show, named};
-use crate::settle::{Asked, REST, Settled, Watch, dialog_opened, loaded, navigated, settle, shown};
-use crate::snapshot::{self, Ref};
+use crate::settle::{
+    Asked, REST, SCROLLED, SETTLE, Settled, Watch, dialog_opened, loaded, navigated, settle, shown,
+};
+use crate::snapshot::{self, Ref, quoted};
 use crate::watch::{self, Shared, Tab};
 use crate::{MAX_FIELD, field};
 
@@ -163,6 +165,8 @@ pub(crate) struct Session {
     pub(crate) owned: Option<Owned>,
     /// Where the browser's own files are, removed when it stops.
     pub(crate) runtime: PathBuf,
+    /// Where downloads are while they come, removed too.
+    pub(crate) partial: PathBuf,
     pub(crate) started: Instant,
     /// The last page seen, for facts when the page cannot be read: url, title, when.
     pub(crate) last: Option<(String, String, u64)>,
@@ -171,15 +175,6 @@ pub(crate) struct Session {
     /// The page this command read last, and the one the last reply showed.
     pub(crate) read: Option<Seen>,
     pub(crate) shown: Option<Seen>,
-}
-
-/// A page that did not answer while there was time.
-fn late() -> Fail {
-    Fail(
-        Reason::Bound,
-        "the page did not answer in time: it may be busy, or have crashed; close closes its tab"
-            .to_owned(),
-    )
 }
 
 /// Fails with why, if what [`FILL`] says of `target` is that it does not take `text`.
@@ -217,6 +212,7 @@ impl Drop for Session {
         self.client.close("the session ended");
         self.owned.take();
         let _ = std::fs::remove_dir_all(&self.runtime);
+        let _ = std::fs::remove_dir_all(&self.partial);
     }
 }
 
@@ -236,6 +232,8 @@ impl Session {
             }
             None => runtime.join("profile"),
         };
+        let dir = std::path::absolute(&settings.downloads).map_err(|e| e.to_string())?;
+        let kept = Downloads::new(&dir, runtime)?;
         let shared = Arc::new(Shared::default());
         // Every event is followed from the first, so no target attaches unseen.
         let (client, requests) = Client::new(watch::hook(Arc::clone(&shared)));
@@ -253,6 +251,7 @@ impl Session {
             current: None,
             owned: Some(owned),
             runtime: runtime.to_path_buf(),
+            partial: kept.partial().to_path_buf(),
             started,
             last: None,
             until: started,
@@ -267,12 +266,7 @@ impl Session {
                 flatten: true,
             },
         )?;
-        let dir = &settings.downloads;
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("{} cannot be used: {e}", dir.display()))?;
-        let dir = std::path::absolute(dir).map_err(|e| e.to_string())?;
-        let kept = Downloads::new(&dir)?;
-        let partial = kept.partial().display().to_string();
+        let partial = session.partial.display().to_string();
         session.shared.change(|state| state.downloads = kept);
         // Each is saved under its id, to be moved by name once it is done.
         let behaviour = SetDownloadBehavior {
@@ -360,7 +354,8 @@ impl Session {
         let tab = self.current()?;
         match &tab.dialog {
             Some((kind, message)) => Err(refused(format!(
-                "a {kind} dialog holds up the page: \"{message}\"; answer it with dialog first"
+                "a {kind} dialog holds up the page: {}; answer it with dialog first",
+                quoted(message, MAX_FIELD)
             ))),
             None => Ok(tab),
         }
@@ -371,11 +366,30 @@ impl Session {
         self.until.saturating_duration_since(Instant::now())
     }
 
+    /// A page that did not answer while there was time.
+    fn late(&self) -> Fail {
+        let state = self.shared.state();
+        let held = state.tabs.iter().find(|tab| tab.dialog.is_some());
+        let why = held.map_or(
+            "it may be busy, or have crashed; close closes its tab".to_owned(),
+            |held| {
+                format!(
+                    "the dialog in {0} may hold it up: tab {0}, then dialog",
+                    held.short
+                )
+            },
+        );
+        Fail(
+            Reason::Bound,
+            format!("the page did not answer in time: {why}"),
+        )
+    }
+
     /// `answer`, whose absence once this command's time is up is no failure of the browser's: the page is busy.
     pub(crate) fn answered<T>(&self, answer: Result<T, String>) -> Result<T, Fail> {
         answer.map_err(|why| {
             if self.left().is_zero() && self.gone().is_none() {
-                late()
+                self.late()
             } else {
                 Fail::from(why)
             }
@@ -481,7 +495,7 @@ impl Session {
             Asked::Answer(answer) => Ok(Some(answer)),
             Asked::Dialog => Ok(None),
             Asked::Late => {
-                let Fail(reason, why) = late();
+                let Fail(reason, why) = self.late();
                 Err(Fail(
                     reason,
                     format!("{why}; what was sent may still take effect"),
@@ -699,8 +713,8 @@ impl Session {
     }
 
     /// [`settle`], and then until the page in `tab` has shown what is new: an app may take a while to draw it.
-    fn settle(&self, watch: &mut Watch, tab: &Tab) -> Settled {
-        let settled = settle(watch, tab, self.until);
+    fn settle(&self, watch: &mut Watch, tab: &Tab, look: Duration) -> Settled {
+        let settled = settle(watch, tab, look, self.until);
         if watch.news && matches!(settled, Settled::Done | Settled::Fetching) {
             let until = self.until.min(Instant::now() + DRAW);
             let idle = self
@@ -808,7 +822,7 @@ impl Session {
             chosen => {
                 trace.push("select", &target.to_string());
                 let settled = match chosen {
-                    Some(_) => self.settle(&mut watch, &tab),
+                    Some(_) => self.settle(&mut watch, &tab, SETTLE),
                     None => Settled::Dialog,
                 };
                 let opened = self.opened(&before);
@@ -855,7 +869,7 @@ impl Session {
             }
         }
         if settled == Settled::Done {
-            settled = self.settle(&mut watch, &tab);
+            settled = self.settle(&mut watch, &tab, SETTLE);
         }
         let opened = self.opened(&before);
         let mut out = self.finish(Outcome::default(), &tab, settled, &opened, trace);
@@ -1000,7 +1014,7 @@ impl Session {
         let settled = if held {
             Settled::Dialog
         } else {
-            self.settle(&mut watch, &tab)
+            self.settle(&mut watch, &tab, SETTLE)
         };
         let opened = self.opened(&before);
         let mut out = self.finish(Outcome::default(), &tab, settled, &opened, trace);
@@ -1050,7 +1064,7 @@ impl Session {
         let settled = if self.input_in(&mut watch, &tab, &session, &files)?.is_none() {
             Settled::Dialog
         } else {
-            self.settle(&mut watch, &tab)
+            self.settle(&mut watch, &tab, SETTLE)
         };
         let opened = self.opened(&before);
         Ok(self.finish(Outcome::default(), &tab, settled, &opened, trace))
@@ -1079,7 +1093,7 @@ impl Session {
             &field(&[modifiers.join("+"), name.to_owned()].join("+"), 60),
         );
         let settled = if self.press(&mut watch, &tab, &key, bits, &[])? {
-            self.settle(&mut watch, &tab)
+            self.settle(&mut watch, &tab, SETTLE)
         } else {
             Settled::Dialog
         };
@@ -1111,6 +1125,7 @@ impl Session {
             let view = self.send(&tab, &GetLayoutMetrics {})?.css_visual_viewport;
             (view.client_width / 2.0, view.client_height / 2.0)
         };
+        let before = self.send(&tab, &GetLayoutMetrics {})?.css_visual_viewport;
         trace.push("scroll", &format!("{dy:.0}px at {x:.0},{y:.0}"));
         let wheel = DispatchMouseEvent {
             kind: "mouseWheel",
@@ -1124,8 +1139,12 @@ impl Session {
         if settled == Settled::Done && self.input(&mut watch, &tab, &wheel)?.is_none() {
             settled = Settled::Dialog;
         }
-        if settled == Settled::Done && self.drawn(&mut watch, &tab)?.is_none() {
-            settled = Settled::Dialog;
+        if settled == Settled::Done {
+            settled = match self.drawn(&mut watch, &tab)? {
+                // What it brings into view may be asked for only now.
+                Some(_) => self.settle(&mut watch, &tab, SCROLLED),
+                None => Settled::Dialog,
+            };
         }
         let mut out = self.finish(Outcome::default(), &tab, settled, &[], trace);
         if out.facts.dialog.is_none()
@@ -1137,13 +1156,17 @@ impl Session {
                 y: metrics.css_visual_viewport.page_y,
                 height: metrics.css_content_size.height,
             });
-            out.view.insert_str(
-                0,
-                &format!(
-                    "scrolled: the view now starts {:.0}px from the top of a {:.0}px page\n",
-                    metrics.css_visual_viewport.page_y, metrics.css_content_size.height
-                ),
+            let (y, height) = (
+                metrics.css_visual_viewport.page_y,
+                metrics.css_content_size.height,
             );
+            let how = if (y - before.page_y).abs() < 1.0 {
+                "the page itself did not scroll, though a part of it may have: its view"
+            } else {
+                "scrolled: the view now"
+            };
+            let place = format!("{how} starts {y:.0}px from the top of a {height:.0}px page\n");
+            out.view.insert_str(0, &place);
         }
         Ok(out)
     }
@@ -1225,12 +1248,10 @@ impl Session {
         let mut out = Outcome::default();
         let mut listed = Vec::new();
         for tab in tabs {
-            let info = self.client.send(
-                None,
-                &GetTargetInfo {
-                    target_id: &tab.target,
-                },
-            );
+            let info = GetTargetInfo {
+                target_id: &tab.target,
+            };
+            let info = self.client.send_within(None, &info, self.left());
             let (title, url) = info.map_or((String::new(), String::new()), |info| {
                 (info.target_info.title, info.target_info.url)
             });
@@ -1238,11 +1259,18 @@ impl Session {
             let mark = if current { " (current)" } else { "" };
             let _ = writeln!(
                 out.view,
-                "{}{mark}: \"{}\" - {}",
+                "{}{mark}: {} - {}",
                 tab.short,
-                field(&title, MAX_FIELD),
+                quoted(&field(&title, MAX_FIELD), MAX_FIELD),
                 field(&url, MAX_FIELD)
             );
+            if let Some((kind, message)) = &tab.dialog {
+                let _ = writeln!(
+                    out.view,
+                    "  its {kind} dialog holds it up: {}",
+                    quoted(message, MAX_FIELD)
+                );
+            }
             listed.push(TabFact {
                 id: tab.short.clone(),
                 title: field(&title, MAX_FIELD),
@@ -1278,12 +1306,10 @@ impl Session {
 
     pub(crate) fn switch(&mut self, id: &str, trace: &mut Trace) -> Result<Outcome, Fail> {
         let tab = self.by_short(id)?;
-        self.client.send(
-            None,
-            &ActivateTarget {
-                target_id: &tab.target,
-            },
-        )?;
+        let front = ActivateTarget {
+            target_id: &tab.target,
+        };
+        self.answered(self.client.send_within(None, &front, self.left()))?;
         self.current = Some(tab.target.clone());
         trace.push("tab", &tab.short);
         let mut watch = self.watch();
@@ -1317,12 +1343,10 @@ impl Session {
                 None => return Err(refused("no tab is current: tabs lists them")),
             },
         };
-        self.client.send(
-            None,
-            &CloseTarget {
-                target_id: &tab.target,
-            },
-        )?;
+        let close = CloseTarget {
+            target_id: &tab.target,
+        };
+        self.answered(self.client.send_within(None, &close, self.left()))?;
         if self.current.as_deref() == Some(tab.target.as_str()) {
             self.current = None;
         }
@@ -1389,7 +1413,7 @@ impl Session {
             if shows.contains(&event.method.as_str())
                 && self.send(tab, &GetNavigationHistory {})?.current_index == index
             {
-                return Ok(self.settle(watch, tab));
+                return Ok(self.settle(watch, tab, SETTLE));
             }
         }
         Ok(Settled::Loading)
@@ -1551,8 +1575,10 @@ impl Session {
         let tab = self.page()?;
         let mut watch = self.watch();
         trace.push("eval", &field(js, MAX_FIELD));
+        // In a block, what it declares goes with it, and the next may declare it again.
+        let block = format!("{{\n{js}\n}}");
         let script = Evaluate {
-            expression: js,
+            expression: &block,
             return_by_value: true,
             await_promise: true,
             user_gesture: true,
@@ -1567,7 +1593,9 @@ impl Session {
                 self.client.post(Some(&tab.session), &TerminateExecution {});
                 return Err(Fail(
                     Reason::Bound,
-                    "the script had not ended in time, and was stopped".to_owned(),
+                    "the script had not ended in time: it was stopped, but what it left to a timer or a promise may \
+                     go on"
+                        .to_owned(),
                 ));
             }
         };
@@ -1626,7 +1654,7 @@ impl Session {
                     || client.gone().is_some())
                 .then_some(())
             });
-        let settled = self.settle(&mut watch, &tab);
+        let settled = self.settle(&mut watch, &tab, SETTLE);
         let opened = self.opened(&before);
         Ok(self.finish(Outcome::default(), &tab, settled, &opened, trace))
     }

@@ -82,7 +82,8 @@ fn pages() -> Vec<Spec> {
             Spec::new("tab", "Make a tab current, by its id from tabs, and show its snapshot.")
                 .field(Field::line("id", "A tab id, such as t2.", 2, 12).required())
                 .operand("id"),
-            Spec::new("close", "Close a tab, the current one unless id is given, and list the tabs left.")
+            Spec::new("close", "Close a tab, the current one unless id is given, and list the tabs left. After the current one, none is \
+                 current until tab makes one.")
                 .field(Field::line("id", "A tab id, such as t2.", 2, 12))
                 .operand("id"),
             Spec::new(
@@ -183,15 +184,15 @@ fn actions() -> Vec<Spec> {
                 .field(Field::flag("accept", "Accept it (OK), not dismiss it (Cancel)."))
                 .field(Field::line("text", "What to answer a prompt with.", 0, 2000)),
             ),
-            loads(
-                Spec::new(
-                    "eval",
-                    "Run JavaScript in the current page and show its value as JSON. A script still running when \
-                     time runs out is stopped.",
-                )
-                .field(Field::text("js", "The script: an expression, or a promise to wait for.", 1, 65_536).required())
-                .operand("js"),
-            ),
+            Spec::new(
+                "eval",
+                "Run JavaScript in the current page and show its value as JSON. What it declares is gone after; what it \
+                 sets on window stays. A script still running when time runs out is stopped, but not what it left to a \
+                 timer or a promise.",
+            )
+            .field(Field::text("js", "The script: an expression, or a promise to wait for.", 1, 65_536).required())
+            .field(timeout("How long it may run, in ms (20000 unless set)."))
+            .operand("js"),
     ]
 }
 
@@ -281,7 +282,7 @@ impl Browser {
             "scroll" => {
                 #[expect(
                     clippy::cast_precision_loss,
-                    reason = "a scroll is at most a few thousand pixels"
+                    reason = "a scroll is at most 100000 pixels"
                 )]
                 let px = args.int("px").unwrap_or(SCROLL_PX) as f64;
                 session.scroll(if args.flag("up") { -px } else { px }, text("ref"), trace)

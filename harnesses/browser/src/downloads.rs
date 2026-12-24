@@ -4,82 +4,104 @@
 //! finishes is moved into the downloads directory under its own name.
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-/// Where the browser saves downloads while they come, within the downloads directory.
-const PARTIAL: &str = ".partial";
+use crate::snapshot;
 
-/// The downloads of a browser: each one's name, by its id.
+/// The most bytes of a name kept, but for its extension: a file's is 255 at most, and a number may be added.
+const STEM: usize = 200;
+
+/// The downloads of a browser.
 #[derive(Debug, Default)]
 pub(crate) struct Downloads {
     dir: PathBuf,
-    each: HashMap<String, String>,
+    /// Where the browser saves them while they come: of this browser alone, as others may share the directory.
+    partial: PathBuf,
+    /// Those that come, by their ids.
+    each: HashMap<String, Download>,
+}
+
+#[derive(Debug)]
+struct Download {
+    name: String,
+    /// The caller knows that it comes.
+    told: bool,
 }
 
 impl Downloads {
-    /// The downloads in `dir`.
-    pub(crate) fn new(dir: &Path) -> Result<Self, String> {
-        let partial = dir.join(PARTIAL);
+    /// The downloads in `dir` of the browser whose own files are in `runtime`.
+    pub(crate) fn new(dir: &Path, runtime: &Path) -> Result<Self, String> {
+        let mut own = DefaultHasher::new();
+        runtime.hash(&mut own);
+        let partial = dir.join(format!(".partial-{:016x}", own.finish()));
         // What a browser before this one left unfinished.
         let _ = std::fs::remove_dir_all(&partial);
         std::fs::create_dir_all(&partial)
             .map_err(|error| format!("{} cannot be used: {error}", partial.display()))?;
         Ok(Self {
             dir: dir.to_path_buf(),
+            partial,
             each: HashMap::new(),
         })
     }
 
     /// Where the browser is to save downloads.
-    pub(crate) fn partial(&self) -> PathBuf {
-        self.dir.join(PARTIAL)
+    pub(crate) fn partial(&self) -> &Path {
+        &self.partial
     }
 
     /// A download begins.
     pub(crate) fn begin(&mut self, guid: &str, name: &str) {
-        self.each.insert(guid.to_owned(), file_name(name));
+        let name = file_name(name);
+        self.each
+            .insert(guid.to_owned(), Download { name, told: false });
+    }
+
+    /// The names of those that came to begin since this was last asked, and have not ended.
+    pub(crate) fn begun(&mut self) -> Vec<String> {
+        let each = self.each.values_mut().filter_map(|download| {
+            let told = std::mem::replace(&mut download.told, true);
+            (!told).then(|| download.name.clone())
+        });
+        each.collect()
     }
 
     /// A download is in `state`: once it is over, what to tell the caller.
     pub(crate) fn progress(&mut self, guid: &str, state: &str) -> Option<String> {
-        let partial = self.partial().join(guid);
-        match state {
-            "completed" => {
-                let name = self.each.remove(guid)?;
-                let to = unique(&self.dir, &name);
-                Some(match std::fs::rename(&partial, &to) {
-                    Ok(()) => format!(
-                        "downloaded: {}",
-                        to.file_name().unwrap_or_default().to_string_lossy()
-                    ),
-                    Err(error) => format!("a download could not be kept: {error}"),
-                })
-            }
-            "canceled" => {
-                let _ = std::fs::remove_file(&partial);
-                self.each.remove(guid);
-                None
-            }
-            _ => None,
+        if state != "completed" && state != "canceled" {
+            return None;
         }
+        let name = self.each.remove(guid)?.name;
+        let saved = self.partial.join(guid);
+        if state == "canceled" {
+            // Whatever ended it: a full disk, a connection that broke.
+            let _ = std::fs::remove_file(&saved);
+            let _ = std::fs::remove_file(saved.with_extension("crdownload"));
+            return Some(format!("a download failed: {name}"));
+        }
+        let to = unique(&self.dir, &name);
+        Some(match std::fs::rename(&saved, &to) {
+            Ok(()) => format!("downloaded: {}", to.display()),
+            Err(error) => format!("a download could not be kept: {name}: {error}"),
+        })
     }
 }
 
 /// A page's name for a file, as a plain file name.
 fn file_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let clean: String = base
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(120)
-        .collect::<String>()
-        .trim_start_matches('.')
-        .trim()
-        .to_owned();
-    if clean.is_empty() {
+    let clean = snapshot::clean(base);
+    let clean = clean.trim_start_matches('.').trim();
+    let (stem, extension) = match clean.rfind('.') {
+        Some(dot) if dot > 0 && clean.len() - dot <= 20 => clean.split_at(dot),
+        _ => (clean, ""),
+    };
+    let stem = &stem[..stem.floor_char_boundary(STEM)];
+    if stem.is_empty() {
         "download".to_owned()
     } else {
-        clean
+        format!("{stem}{extension}")
     }
 }
 
@@ -106,24 +128,37 @@ mod tests {
     #[test]
     fn downloads_are_kept_under_their_own_name() {
         let dir = crate::testdir::TestDir::new("downloads");
-        let mut downloads = Downloads::new(dir.path()).unwrap();
-        downloads.begin("a", "../../etc/a.txt");
-        std::fs::write(downloads.partial().join("a"), vec![0u8; 500]).unwrap();
+        let mut downloads = Downloads::new(dir.path(), Path::new("/one")).unwrap();
+        // Another browser that shares the directory leaves what this one saves alone.
+        let mut save = |guid: &str, name: &str| {
+            downloads.begin(guid, name);
+            std::fs::write(downloads.partial().join(guid), guid).unwrap();
+            Downloads::new(dir.path(), Path::new("/two")).unwrap();
+            let told = downloads.progress(guid, "completed").unwrap();
+            let path = told.strip_prefix("downloaded: ").unwrap().to_owned();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), guid);
+            let path = Path::new(&path);
+            assert_eq!(path.parent(), Some(dir.path()));
+            path.file_name().unwrap().to_str().unwrap().to_owned()
+        };
+        assert_eq!(save("a", "../../etc/a.txt"), "a.txt");
+        assert_eq!(save("b", "a.txt"), "a (2).txt");
+        let long = save("c", &format!("{}.pdf", "请".repeat(100)));
+        assert_eq!(long, format!("{}.pdf", "请".repeat(66)));
+    }
+
+    #[test]
+    fn a_download_that_comes_is_told_once_and_one_that_fails_too() {
+        let dir = crate::testdir::TestDir::new("downloads-failed");
+        let mut downloads = Downloads::new(dir.path(), Path::new("/one")).unwrap();
+        downloads.begin("a", ".hidden");
+        assert_eq!(downloads.begun(), ["hidden"]);
+        assert!(downloads.begun().is_empty());
+        let rest = downloads.partial().join("a.crdownload");
+        std::fs::write(&rest, "x").unwrap();
         assert_eq!(downloads.progress("a", "inProgress"), None);
-        assert_eq!(
-            downloads.progress("a", "completed").as_deref(),
-            Some("downloaded: a.txt")
-        );
-        assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap().len(), 500);
-        downloads.begin("b", "a.txt");
-        std::fs::write(downloads.partial().join("b"), vec![0u8; 10]).unwrap();
-        assert_eq!(
-            downloads.progress("b", "completed").as_deref(),
-            Some("downloaded: a (2).txt")
-        );
-        downloads.begin("c", ".hidden");
-        std::fs::write(downloads.partial().join("c"), b"x").unwrap();
-        assert_eq!(downloads.progress("c", "canceled"), None);
-        assert!(!downloads.partial().join("c").exists());
+        let told = downloads.progress("a", "canceled");
+        assert_eq!(told.as_deref(), Some("a download failed: hidden"));
+        assert!(!rest.exists());
     }
 }

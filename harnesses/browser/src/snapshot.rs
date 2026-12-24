@@ -630,8 +630,7 @@ impl Walk<'_> {
                 } else {
                     &mut line
                 };
-                let text = cut(text, NAME).replace('\\', "\\\\").replace('"', "\\\"");
-                let _ = write!(into, " {what}\"{text}\"");
+                let _ = write!(into, " {what}{}", quoted(text, NAME));
             }
         }
         for state in states(node) {
@@ -771,6 +770,12 @@ pub(crate) fn clean(text: &str) -> String {
     let words = seen.split(|c: char| c.is_whitespace() || c.is_control());
     let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
     words.join(" ")
+}
+
+/// `text` in quotes it cannot end, cut to `max` characters.
+pub(crate) fn quoted(text: &str, max: usize) -> String {
+    let text = cut(text, max).replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{text}\"")
 }
 
 /// `text` cut to `max` characters.

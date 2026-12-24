@@ -472,7 +472,11 @@ fn a_page_is_read_filled_in_and_shown() {
             .contains("heading \"Elsewhere\"")
     );
     h.ok("open", json!({"url": format!("{site}/frame")}));
-    h.ok("open", json!({"url": "data:text/html,<h1>Data</h1>"}));
+    // Drawn whole, a page as wide as this takes the browser down with it.
+    let wide = "data:text/html,<p tabindex=0 style='width: 2000000px; height: 2000px'>Wide";
+    let page = h.ok("open", json!({"url": wide}));
+    h.ok("screenshot", json!({"full": true}));
+    h.ok("screenshot", json!({"ref": ref_of(&page, "]: Wide")}));
 }
 
 #[test]
@@ -536,10 +540,11 @@ fn eval_runs_is_stopped_past_its_time_and_a_dead_browser_starts_again() {
     let profile = TestDir::new("profile-eval");
     let needle = profile.path().display().to_string();
     let mut h = Harnessed::new("eval", json!({"profile": needle}));
-    assert_eq!(
-        h.ok("eval", json!({"js": "1 + 2"})).lines().last(),
-        Some("3")
-    );
+    // What one declares is not in the way of the next.
+    for _ in 0..2 {
+        let summed = h.ok("eval", json!({"js": "const a = 1; a + 2 // three"}));
+        assert_eq!(summed.lines().last(), Some("3"));
+    }
     assert!(
         h.ok("eval", json!({"js": "Promise.resolve({a: [1]})"}))
             .ends_with("{\"a\":[1]}\n")
@@ -1125,7 +1130,10 @@ fn downloads_are_kept_in_the_policys_folder() {
         ]
     );
     assert!(
-        after.contains("downloaded: small.bin") && after.contains("downloaded: big.bin"),
+        ["small.bin", "big.bin"].iter().all(|name| {
+            let saved = downloads.path().join(name).display().to_string();
+            after.contains(&format!("downloaded: {saved}\n"))
+        }),
         "{after}"
     );
 }
