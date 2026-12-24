@@ -48,18 +48,26 @@ struct Frame {
                        y: native.minY + (CGFloat(y) + 0.5) * native.height / CGFloat(image.height))
     }
 
-    func matches(_ newer: Frame, scrollAt point: CGPoint? = nil) -> Bool {
-        guard front == newer.front, desktopOwner == newer.desktopOwner,
-              display == newer.display, native == newer.native else { return false }
-        let wheel = point.flatMap { pt in
-            front?.rect.contains(pt) == true && native.contains(pt) ? pt : nil
-        }
-        return newer.pixelsChanged(from: self, scrollAt: wheel) == false
+    // Pointer input needs the 16 points around its target as they were. Keys need the
+    // focused element as it was, but for a caret. The rest of the screen may move.
+    func matches(_ newer: Frame, at point: CGPoint) -> Bool {
+        let around = CGRect(x: point.x, y: point.y, width: 0, height: 0).insetBy(dx: -16, dy: -16)
+        return sameWindow(as: newer) && newer.pixelsChanged(from: self, within: around) == false
     }
 
-    // Compare visible bytes only. A wheel event can tolerate a few changed
-    // pixels outside the square around its target.
-    func pixelsChanged(from old: Frame, scrollAt point: CGPoint? = nil) -> Bool? {
+    func matches(_ newer: Frame, typingIn element: CGRect?) -> Bool {
+        guard sameWindow(as: newer), let area = element ?? front?.rect else { return false }
+        return newer.pixelsChanged(from: self, within: area, caret: true) == false
+    }
+
+    private func sameWindow(as newer: Frame) -> Bool {
+        front == newer.front && desktopOwner == newer.desktopOwner &&
+            display == newer.display && native == newer.native
+    }
+
+    // Compare visible bytes only, inside an area in screen points. A caret is a change
+    // that fits in 16 by 32 points.
+    func pixelsChanged(from old: Frame, within area: CGRect? = nil, caret: Bool = false) -> Bool? {
         let w = image.width, h = image.height
         let oldStride = old.image.bytesPerRow, stride = image.bytesPerRow
         guard w == old.image.width, h == old.image.height,
@@ -69,18 +77,22 @@ struct Frame {
               CFDataGetLength(a) >= oldStride * h, CFDataGetLength(b) >= stride * h,
               let lhs = CFDataGetBytePtr(a), let rhs = CFDataGetBytePtr(b) else { return nil }
         defer { withExtendedLifetime((a, b)) {} }
-        let x = point.map { Int(($0.x - native.minX) * CGFloat(w) / native.width) } ?? 0
-        let y = point.map { Int(($0.y - native.minY) * CGFloat(h) / native.height) } ?? 0
-        var budget = w * h / 200
-        for row in 0..<h {
-            let left = lhs + row * oldStride, right = rhs + row * stride
-            if memcmp(left, right, w * 4) == 0 { continue }
-            guard point != nil else { return true }
-            for col in 0..<w where memcmp(left + col * 4, right + col * 4, 4) != 0 {
-                if abs(col - x) <= 32 && abs(row - y) <= 32 { return true }
-                budget -= 1
-                if budget < 0 { return true }
+        let sx = CGFloat(w) / native.width, sy = CGFloat(h) / native.height
+        let part = (area ?? native).intersection(native)
+        guard !part.isEmpty else { return nil }
+        let cols = Int((part.minX - native.minX) * sx)..<min(w, Int(((part.maxX - native.minX) * sx).rounded(.up)))
+        let rows = Int((part.minY - native.minY) * sy)..<min(h, Int(((part.maxY - native.minY) * sy).rounded(.up)))
+        var top: Int?, left = Int.max, right = 0
+        for row in rows {
+            let before = lhs + row * oldStride, after = rhs + row * stride
+            if memcmp(before + cols.lowerBound * 4, after + cols.lowerBound * 4, cols.count * 4) == 0 { continue }
+            guard caret else { return true }
+            for col in cols where memcmp(before + col * 4, after + col * 4, 4) != 0 {
+                left = min(left, col)
+                right = max(right, col)
             }
+            top = top ?? row
+            if CGFloat(right - left) >= 16 * sx || CGFloat(row - (top ?? row)) >= 32 * sy { return true }
         }
         return false
     }
@@ -96,16 +108,39 @@ enum Keyboard {
         "enter":36,"l":37,"j":38,"apostrophe":39,"k":40,"semicolon":41,"backslash":42,
         "comma":43,"slash":44,"n":45,"m":46,"period":47,"tab":48,"space":49,"grave":50,
         "backspace":51,"escape":53,"home":115,"page_up":116,"delete":117,"end":119,
-        "page_down":121,"left":123,"right":124,"down":125,"up":126
+        "page_down":121,"left":123,"right":124,"down":125,"up":126,
+        "f1":122,"f2":120,"f3":99,"f4":118,"f5":96,"f6":97,"f7":98,"f8":100,"f9":101,"f10":109,"f11":103,"f12":111
+    ]
+
+    // Names other tools and other systems use, and symbols that need Shift.
+    static let aliases = [
+        "esc":"escape","pageup":"page_up","prior":"page_up","pagedown":"page_down","next":"page_down",
+        "arrowup":"up","arrowdown":"down","arrowleft":"left","arrowright":"right","del":"delete",
+        "kp_enter":"return","-":"minus","=":"equal","/":"slash",".":"period",",":"comma"
+    ]
+    static let shifted = [
+        "plus":"equal","underscore":"minus","question":"slash","colon":"semicolon","quotedbl":"apostrophe",
+        "less":"comma","greater":"period","bar":"backslash","asciitilde":"grave","braceleft":"bracketleft",
+        "braceright":"bracketright","exclam":"1","at":"2","numbersign":"3","dollar":"4","percent":"5",
+        "asciicircum":"6","ampersand":"7","asterisk":"8","parenleft":"9","parenright":"0"
     ]
 
     static func chord(_ name: String) throws -> (CGKeyCode, CGEventFlags) {
-        var keys = name.lowercased().components(separatedBy: "+")
-        guard let last = keys.popLast(), let code = codes[last] else { throw Refusal("Unknown key") }
-        var flags: CGEventFlags = []
+        var keys = name.components(separatedBy: "+")
+        let given = keys.popLast() ?? ""
+        // A capital alone is the capital. Ctrl+A means the A key.
+        let capital = keys.isEmpty && given.count == 1 && given != given.lowercased()
+        var last = given.lowercased()
+        last = aliases[last] ?? last
+        let symbol = shifted[last]
+        guard let code = codes[symbol ?? last] else {
+            throw Refusal("Unknown key \(given.prefix(20)). Use names such as Return, Page_Down, F5, minus or primary+s.")
+        }
+        keys = keys.map { $0.lowercased() }
+        var flags: CGEventFlags = capital || symbol != nil ? .maskShift : []
         for mod in keys {
             switch mod {
-            case "primary", "cmd", "command", "super": flags.insert(.maskCommand)
+            case "primary", "cmd", "command", "super", "meta": flags.insert(.maskCommand)
             case "ctrl", "control": flags.insert(.maskControl)
             case "shift": flags.insert(.maskShift)
             case "alt", "option": flags.insert(.maskAlternate)
@@ -175,11 +210,13 @@ extension Desktop {
         let content = try await boundedCapture(until: end) {
             try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         }
-        guard content.displays.count == 1, let display = content.displays.first,
-              display.width > 0, display.height > 0 else { throw Refusal("One active display required") }
+        guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }),
+              display.width > 0, display.height > 0 else { throw Refusal("No main display") }
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let config = SCStreamConfiguration()
-        let scale = min(1, Double(edge) / Double(max(display.width, display.height)))
+        // Up to the pixels of a Retina display, not just its points.
+        let sharpest = Double(filter.pointPixelScale)
+        let scale = min(sharpest, Double(edge) / Double(max(display.width, display.height)))
         config.width = max(1, Int((Double(display.width) * scale).rounded()))
         config.height = max(1, Int((Double(display.height) * scale).rounded()))
         config.showsCursor = false
@@ -215,7 +252,6 @@ extension Desktop {
 
     func changed(button: String? = nil) async throws -> Object {
         reset()
-        guard auto else { throw Refusal("Stale frame. Take a screenshot.") }
         await events.settle(since: beforeInput, milliseconds: 140)
         var facts: Object = ["input_sent": false]
         facts["requested_button"] = button
@@ -233,7 +269,7 @@ extension Desktop {
         func stopped(_ reason: String, _ why: String) -> Object {
             var facts: Object = ["characters_sent": sent, "submitted": false, "input_sent": sent > 0]
             if sent > 0 { facts["sent"] = "insert" }
-            if reason == "bound", auto, images { facts["capture_skipped"] = "deadline" }
+            if reason == "bound", images { facts["capture_skipped"] = "deadline" }
             let detail = "\(why) \(sent) of \(text.count) characters sent." + (submit ? " Return withheld." : "")
             return reply(facts, reason, detail)
         }
@@ -272,9 +308,10 @@ extension Desktop {
         }
         reset()
         let next = try await capture(max(previous.image.width, previous.image.height))
-        let wheel = cmd == "scroll" && policy["allow_motion"] as? Bool == true
-        let point = wheel ? try previous.point(args) : nil
-        guard previous.matches(next, scrollAt: point) else { return try await changed(button: requested) }
+        let still = ["key", "page", "insert"].contains(cmd)
+            ? previous.matches(next, typingIn: previous.focus.flatMap(frameOf))
+            : previous.matches(next, at: try previous.point(args))
+        guard still else { return try await changed(button: requested) }
         // A regular app can own the desktop while all windows are closed.
         // Permit a mouse action only if the same app still owns it.
         guard previous.front != nil || (previous.desktopOwner != nil && previous.desktopOwner == regularOwner) else {
