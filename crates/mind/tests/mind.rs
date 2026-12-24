@@ -4580,6 +4580,10 @@ fn a_child_given_what_its_host_does_not_offer_is_refused_before_any_is_cloned() 
             "go inside that object",
         ),
         (
+            beside(json!(["x", "claude-haiku-5-5", "low"])),
+            "go inside that object",
+        ),
+        (
             json!({"prompts": ["x", "y"], "model": "claude-haiku-5-5"}),
             "spawn takes no model beside prompts",
         ),

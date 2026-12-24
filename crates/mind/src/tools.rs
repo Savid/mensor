@@ -345,18 +345,19 @@ impl Child {
 /// means the same whenever it is read again.
 pub(crate) fn children(input: &Value) -> Result<Vec<Child>, String> {
     let given = input["prompts"].as_array().map_or(&[][..], Vec::as_slice);
-    let children: Result<Vec<Child>, _> = given
+    let children: Option<Vec<Child>> = given
         .iter()
         .map(|given| match given {
-            Value::String(prompt) => Ok(Child {
+            Value::String(prompt) => Some(Child {
                 prompt: prompt.clone(),
                 ..Child::default()
             }),
-            given => Child::deserialize(given),
+            Value::Object(_) => Child::deserialize(given).ok(),
+            // Serde would read a struct from an array too.
+            _ => None,
         })
         .collect();
     children
-        .ok()
         .filter(|children| (1..=MAX_CHILDREN).contains(&children.len()))
         .ok_or_else(|| {
             format!(
