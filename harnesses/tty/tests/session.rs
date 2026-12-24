@@ -327,6 +327,7 @@ fn wait_for_text_and_for_quiet() {
     let (_, r) = s.call(&["wait", "--text", "OLD"]);
     assert_eq!(reason(&r), "done", "{r}");
     assert!(view(&r).starts_with("OLD\n"), "{r}");
+    s.call(&["wait", "--ready"]);
     let (_, r) = s.call(&["wait", "--text", "OLD", "--timeout_ms", "100"]);
     assert!(detail(&r).contains("did not come again"), "{r}");
     // A program that has ended still shows its text.
