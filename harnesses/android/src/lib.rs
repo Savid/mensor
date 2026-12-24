@@ -779,10 +779,9 @@ impl<R: Run> Env for Session<'_, R> {
                     &format!("{} elements in {ms} ms", table.lines.len()),
                 );
             }
-            Look::Read(_) => {}
             Look::Refused(why) => trace.push("refused", why),
             Look::Failed(why) => trace.push("look failed", why),
-            Look::Skipped => {}
+            Look::Read(_) | Look::Skipped => {}
         }
         if let Mode::Wait { baseline, .. } = &mut self.mode
             && baseline.is_none()
@@ -2100,20 +2099,22 @@ fn valid_url(url: &str) -> bool {
 }
 
 /// The fields every action takes, after its own.
-fn then(spec: Spec, settle: &'static str) -> Spec {
+fn then(spec: Spec) -> Spec {
     spec.field(Field::flag(
         "no_look",
         "Answer with what is in front only, without listing the elements (saves a tenth to a third of a second).",
     ))
-    .field(Field::int("settle_ms", settle, 0, SETTLE_MAX_MS))
+    .field(Field::int(
+        "settle_ms",
+        "A fixed wait before looking, in ms, in place of waiting for the screen to answer.",
+        0,
+        SETTLE_MAX_MS,
+    ))
 }
 
 fn unit(name: &'static str, about: &'static str) -> Field {
     Field::int(name, about, 0, u64::from(MAX_EDGE))
 }
-
-const SETTLE: &str =
-    "A fixed wait before looking, in ms, in place of waiting for the screen to answer.";
 
 /// The commands a step may be: all but `steps`, which runs them.
 fn screen_commands() -> Vec<Spec> {
@@ -2141,7 +2142,6 @@ fn screen_commands() -> Vec<Spec> {
             .field(unit("x", "Across, in screen units."))
             .field(unit("y", "Down, in screen units."))
             .operand("element"),
-            SETTLE,
         ),
         then(
             Spec::new(
@@ -2153,7 +2153,6 @@ fn screen_commands() -> Vec<Spec> {
             .field(unit("to_x", "Where it ends, across.").required())
             .field(unit("to_y", "Where it ends, down.").required())
             .field(Field::int("ms", "How long the swipe takes (default 300).", 1, SWIPE_MAX_MS)),
-            SETTLE,
         ),
         then(
             Spec::new(
@@ -2164,7 +2163,6 @@ fn screen_commands() -> Vec<Spec> {
             .field(Field::line("element", "An element id to tap first.", 2, 8))
             .field(Field::flag("submit", "Press enter after."))
             .operand("text"),
-            SETTLE,
         ),
         then(
             Spec::new(
@@ -2173,7 +2171,6 @@ fn screen_commands() -> Vec<Spec> {
             )
             .field(Field::choice("key", "The key.", &Key::NAMES).required())
             .operand("key"),
-            SETTLE,
         ),
         then(
             Spec::new(
@@ -2184,7 +2181,6 @@ fn screen_commands() -> Vec<Spec> {
             .field(Field::flag("fresh", "Open it at its start screen: its task is cleared first, so it does not reopen on the page it was left on. Its data stays."))
             .field(Field::line("url", "Instead: open this http or https address in the app, as a link from another app would (a browser opens it in a tab).", 8, URL_MAX))
             .operand("package"),
-            SETTLE,
         ),
         Spec::new(
             "wait",
