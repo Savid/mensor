@@ -134,6 +134,9 @@ pub(crate) const DRAWN: &str =
 const IDLE: &str = "new Promise(r => document.hidden ? r(true)
     : requestAnimationFrame(() => requestIdleCallback(() => r(true))))";
 
+/// How often an element that moves is gone after before it is clicked where it was last.
+const MOVES: usize = 5;
+
 /// The longest a page is given to have nothing left to do: one that animates always has.
 const DRAW: Duration = Duration::from_millis(700);
 
@@ -196,6 +199,11 @@ fn fillable(filled: &str, target: Ref, text: &str) -> Result<(), Fail> {
         "untyped" => Err(untyped(target)),
         _ => Ok(()),
     }
+}
+
+/// Where in the view of the tab the middle of what is at `places` is.
+fn middle(places: &[Place]) -> (f64, f64) {
+    places.last().map(Place::middle).unwrap_or_default()
 }
 
 fn untyped(target: Ref) -> Fail {
@@ -792,18 +800,27 @@ impl Session {
                 return Ok(self.finish(Outcome::default(), &tab, settled, &opened, trace));
             }
         }
-        let places = self.place(&tab, target)?;
-        let (x, y) = places.last().map(Place::middle).unwrap_or_default();
-        let (under, _) = self.covered(&mut watch, &tab, target, &places)?;
+        let mut places = self.place(&tab, target)?;
         let mut settled = Settled::Done;
         let mut other = None;
-        if self.point(&mut watch, &tab, target, under, (x, y))? {
-            // The page may have put something else there as the pointer came. What takes the click is told, not judged:
-            // it may be a part of the control drawn over it.
+        for _ in 0..MOVES {
+            let at = middle(&places);
+            let (under, _) = self.covered(&mut watch, &tab, target, &places)?;
+            if !self.point(&mut watch, &tab, target, under, at)?
+                || self.drawn(&mut watch, &tab)?.is_none()
+            {
+                settled = Settled::Dialog;
+                break;
+            }
+            // The page may have moved it, or put something else there, as it was scrolled to and the pointer came. What
+            // takes the click is told, not judged: it may be a part of the control drawn over it.
+            places = self.place(&tab, target)?;
             (_, other) = self.covered(&mut watch, &tab, target, &places)?;
-        } else {
-            settled = Settled::Dialog;
+            if middle(&places) == at {
+                break;
+            }
         }
+        let (x, y) = middle(&places);
         trace.push("click", &format!("{target} at {x:.0},{y:.0}"));
         for kind in ["mousePressed", "mouseReleased"] {
             if settled == Settled::Dialog {
@@ -1021,7 +1038,7 @@ impl Session {
         let (x, y) = if let Some(target) = target {
             let target = named(&tab, target)?;
             let places = self.place(&tab, target)?;
-            let at = places.last().map(Place::middle).unwrap_or_default();
+            let at = middle(&places);
             if target.frame != 0 {
                 let (under, _) = self.covered(&mut watch, &tab, target, &places)?;
                 if !self.point(&mut watch, &tab, target, under, at)? {

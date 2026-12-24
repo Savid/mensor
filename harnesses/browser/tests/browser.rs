@@ -256,6 +256,14 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
             ok(String::new())
         }
         "/stuck" => ok(page("Stuck", "<h1>Readable</h1><img src=\"/never\">")),
+        // As the pointer comes, something above the link puts an advert where that was.
+        "/lazy" => ok(page(
+            "Lazy",
+            "<style>* { overflow-anchor: none; margin: 0 } div, a { display: block; height: 40px }</style>\
+             <div style=\"height: 3000px\"></div><div id=\"late\" style=\"height: 0\"></div>\
+             <a href=\"#ad\">Ad</a><a href=\"#guide\" \
+             onmouseenter=\"document.getElementById('late').style.height = '40px'\">Guide</a><div style=\"height: 3000px\"></div>",
+        )),
         "/confirm" => ok(page(
             "Confirm",
             "<h1 id=\"h\">Not yet</h1><button onclick=\"document.getElementById('h').textContent = \
@@ -812,6 +820,20 @@ fn an_action_says_done_only_of_what_it_was_asked() {
         json!({"ref": on("Code"), "text": "12"}),
     );
     assert!(short.stopped.detail.contains("does not hold the text"));
+
+    let lazy = h.ok(
+        "open",
+        json!({"url": format!("http://127.0.0.1:{port}/lazy")}),
+    );
+    let guide = json!({"ref": ref_of(&lazy, "\"Guide\"")});
+    let followed = h.expect(Reason::Done, "click", guide);
+    assert!(
+        followed
+            .view
+            .contains(&format!("url: http://127.0.0.1:{port}/lazy#guide\n")),
+        "{}",
+        followed.view
+    );
 }
 
 #[test]
@@ -822,7 +844,7 @@ fn an_action_shows_what_it_led_to_and_waits_for_nothing_endless() {
     let page = h.ok("open", json!({"url": format!("{site}/routes")}));
     let gone = h.ok("click", json!({"ref": ref_of(&page, "link \"Go\"")}));
     assert!(
-        gone.contains("/a\n") && gone.contains("\"View A\""),
+        gone.contains(&format!("url: {site}/a\n")) && gone.contains("\"View A\""),
         "{gone}"
     );
 
