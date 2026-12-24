@@ -23,7 +23,7 @@ use crate::methods::{
     SetAutoAttach, SetDownloadBehavior, TerminateExecution,
 };
 use crate::outcome::{Fail, Outcome, Scroll, TabFact, refused};
-use crate::page::{Place, evaluate, left, named};
+use crate::page::{Place, evaluate, named};
 use crate::settle::{Asked, Settled, Watch, dialog_opened, loaded, main_shows, navigated, settle};
 use crate::snapshot::{Limits, Ref};
 use crate::watch::{self, Shared, Tab};
@@ -97,11 +97,19 @@ const HIT: &str = "function (target) {
         + (text && ` \"${text}\"`);
 }";
 
-/// Whether the pointer is over the element it is run on: "over" when it is.
-const OVER: &str = "function () { return this.matches(':hover') ? 'over' : ''; }";
+/// Has the element it is run on note the next move of the pointer over it. `:hover` would not do: it may be left from an
+/// earlier move.
+const EXPECT: &str = "function () {
+    const [on, moved] = [this.element || this, Symbol.for('browser-harness')];
+    on[moved] = '';
+    on.addEventListener('pointermove', () => { on[moved] = 'over'; }, {capture: true, once: true});
+}";
+
+/// Whether the pointer has moved over the element since [`EXPECT`]: "over" when it has.
+const OVER: &str = "function () { return (this.element || this)[Symbol.for('browser-harness')]; }";
 
 /// Done once the page has drawn twice, and so shows what was done before it.
-const DRAWN: &str =
+pub(crate) const DRAWN: &str =
     "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))";
 
 /// How long a pointer is moved to an element in a frame before no click is given.
@@ -435,10 +443,13 @@ impl Session {
         function: &str,
         argument: CallArgument,
     ) -> Result<Option<String>, Fail> {
-        let session = self.session_of(tab, target).ok_or_else(|| left(target))?;
+        let session = self.session_of(tab, target)?;
+        let object = self.object(&session, target)?;
+        // A document that came meanwhile may have another element of that number.
+        self.session_of(tab, target)?;
         let call = CallFunctionOn {
             function_declaration: function,
-            object_id: &self.object(&session, target)?,
+            object_id: &object,
             arguments: [argument],
             return_by_value: true,
             user_gesture: true,
@@ -459,14 +470,17 @@ impl Session {
         Ok(resolved.object.object_id.unwrap_or_default())
     }
 
-    /// What takes a click in the middle of the element at `places`, if that is not the element: its frames are looked
-    /// through from the page in, as something may lie over any of them. Fails if no click reaches it.
+    /// What is under the pointer in the middle of the element at `places`, and what that is if it is no part of the
+    /// element: its frames are looked through from the page in, as something may lie over any of them. Fails if no
+    /// click reaches it.
     fn covered(
         &self,
         watch: &mut Watch,
         tab: &Tab,
+        target: Ref,
         places: &[Place],
-    ) -> Result<Option<String>, Fail> {
+    ) -> Result<(Ref, Option<String>), Fail> {
+        let mut under = target;
         for place in places.iter().rev() {
             let (x, y) = place.middle();
             let view = self.send_to(&place.session, &GetLayoutMetrics {})?;
@@ -486,17 +500,17 @@ impl Session {
                 },
                 Err(Fail(Reason::Error, _)) if self.gone().is_none() => {
                     return Err(refused(format!(
-                        "{} is outside what the page can show, where no click reaches it",
-                        places.first().map_or(place.target, |first| first.target)
+                        "{target} is outside what the page can show, where no click reaches it"
                     )));
                 }
                 Err(fail) => return Err(fail),
             };
+            under = hit;
             if hit == place.target {
                 continue;
             }
-            let target = self.object(&place.session, place.target)?;
-            let said = match self.on_node(watch, tab, hit, HIT, CallArgument::ObjectId(&target)) {
+            let meant = self.object(&place.session, place.target)?;
+            let said = match self.on_node(watch, tab, hit, HIT, CallArgument::ObjectId(&meant)) {
                 // A script is given nothing of another document's.
                 Err(Fail(Reason::Error, _)) => {
                     self.on_node(watch, tab, hit, HIT, CallArgument::Value(""))
@@ -504,21 +518,30 @@ impl Session {
                 said => said,
             }?;
             if let Some(said) = said.filter(|said| !said.is_empty()) {
-                return Ok(Some(said));
+                return Ok((hit, Some(said)));
             }
         }
-        Ok(None)
+        Ok((under, None))
     }
 
-    /// Moves the pointer to the middle of the element at `places`. Of a frame in a process of its own, the browser knows
-    /// where it is only once it has drawn it there, and until then gives what is done there to the page, or to another
-    /// place in the frame: so the pointer is moved until the element says it is there. False if a dialog holds it up.
-    fn point(&self, watch: &mut Watch, tab: &Tab, places: &[Place]) -> Result<bool, Fail> {
-        let (Some(inner), Some(outer)) = (places.first(), places.last()) else {
-            return Ok(true);
-        };
-        let (x, y) = outer.middle();
+    /// Moves the pointer to `x` and `y`, where `target` is. Of a frame in a process of its own, the browser knows where it
+    /// is only once it has drawn it there, and until then gives what is done there to the page, or to another place in
+    /// the frame: so the pointer is moved until `target` says it is there. False if a dialog holds it up.
+    fn point(
+        &self,
+        watch: &mut Watch,
+        tab: &Tab,
+        target: Ref,
+        (x, y): (f64, f64),
+    ) -> Result<bool, Fail> {
         let until = self.until.min(Instant::now() + REACH);
+        if target.frame != 0
+            && self
+                .on_node(watch, tab, target, EXPECT, CallArgument::Value(""))?
+                .is_none()
+        {
+            return Ok(false);
+        }
         loop {
             let moved = DispatchMouseEvent {
                 kind: "mouseMoved",
@@ -532,17 +555,16 @@ impl Session {
             if self.input(watch, tab, &moved)?.is_none() {
                 return Ok(false);
             }
-            if inner.target.frame == 0 {
+            if target.frame == 0 {
                 return Ok(true);
             }
-            let over = self.on_node(watch, tab, inner.target, OVER, CallArgument::Value(""))?;
+            let over = self.on_node(watch, tab, target, OVER, CallArgument::Value(""))?;
             match over.as_deref() {
                 None => return Ok(false),
                 Some("over") => return Ok(true),
                 Some(_) if Instant::now() >= until => {
                     return Err(refused(format!(
-                        "the pointer does not reach {} in its frame: nothing was done",
-                        inner.target
+                        "the pointer does not reach {target} in its frame: nothing was done"
                     )));
                 }
                 Some(_) => {}
@@ -645,8 +667,8 @@ impl Session {
         let (x, y) = places.last().map(Place::middle).unwrap_or_default();
         let mut out = Outcome::default();
         // What takes the click is told, not judged: it may be a part of the control drawn over it.
-        let covered = self.covered(&mut watch, &tab, &places)?;
-        if let Some(other) = &covered {
+        let (under, other) = self.covered(&mut watch, &tab, target, &places)?;
+        if let Some(other) = &other {
             out.unless_stopped(
                 Reason::Done,
                 format!("the click landed on {}, not on {target}", field(other, 200)),
@@ -654,13 +676,7 @@ impl Session {
         }
         trace.push("click", &format!("{target} at {x:.0},{y:.0}"));
         let mut settled = Settled::Done;
-        // The pointer is over what covers the element, not over the element: it is only the page's to say.
-        let reached = if covered.is_some() {
-            &places[places.len() - 1..]
-        } else {
-            &places
-        };
-        if !self.point(&mut watch, &tab, reached)? {
+        if !self.point(&mut watch, &tab, under, (x, y))? {
             settled = Settled::Dialog;
         }
         for kind in ["mousePressed", "mouseReleased"] {
@@ -774,7 +790,7 @@ impl Session {
         let focus = Focus {
             backend_node_id: target.node,
         };
-        let session = self.session_of(&tab, target).ok_or_else(|| left(target))?;
+        let session = self.session_of(&tab, target)?;
         let mut held =
             filled.is_none() || self.input_in(&mut watch, &tab, &session, &focus)?.is_none();
         let named = |name: &str| keys::key(name).ok_or_else(|| format!("{name} is not a key"));
@@ -840,10 +856,14 @@ impl Session {
         let (x, y) = if let Some(target) = target {
             let target = named(&tab, target)?;
             let places = self.place(&tab, target)?;
-            if target.frame != 0 && !self.point(&mut watch, &tab, &places)? {
-                settled = Settled::Dialog;
+            let at = places.last().map(Place::middle).unwrap_or_default();
+            if target.frame != 0 {
+                let (under, _) = self.covered(&mut watch, &tab, target, &places)?;
+                if !self.point(&mut watch, &tab, under, at)? {
+                    settled = Settled::Dialog;
+                }
             }
-            places.last().map(Place::middle).unwrap_or_default()
+            at
         } else {
             let view = self.send(&tab, &GetLayoutMetrics {})?.css_visual_viewport;
             (view.client_width / 2.0, view.client_height / 2.0)

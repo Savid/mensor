@@ -188,12 +188,16 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
                  <iframe title=\"Inner\" src=\"http://127.0.0.1:{port}/card\"></iframe>"
             ),
         )),
-        "/card" => ok(page(
-            "Card",
-            "<div style=\"height: 700px\"></div><input aria-label=\"Number\">\
-             <button onclick=\"this.textContent = 'Paid $' + document.querySelector('input').value + '.00'\">Pay</button>\
-             <button onclick=\"if (confirm('Leave?')) location = '/elsewhere'\">Leave</button>",
-        )),
+        // It has no doctype, as many an old widget.
+        "/card" => ok(
+            "<title>Card</title><div style=\"height: 700px\"></div><input aria-label=\"Number\">\
+             <button onclick=\"n = (window.n || 0) + 1; \
+             this.textContent = 'Paid $' + document.querySelector('input').value + '.00, ' + n\">Pay</button>\
+             <button onclick=\"if (confirm('Leave?')) location = '/elsewhere'\">Leave</button>\
+             <div style=\"position: relative\"><button>Under</button>\
+             <i style=\"position: absolute; inset: 0\" onclick=\"this.textContent = 'Took it'\">Lid</i></div>"
+                .to_owned(),
+        ),
         "/confirm" => ok(page(
             "Confirm",
             "<h1 id=\"h\">Not yet</h1><button onclick=\"document.getElementById('h').textContent = \
@@ -692,11 +696,18 @@ fn what_a_frame_shows_is_read_and_acted_on_whatever_site_it_is_of() {
         let typed = h.ok("type", json!({"ref": field, "text": number}));
         let value = format!("value=\"{number}\"");
         assert!(framed(&typed, title).contains(&value), "{typed}");
-        let paid = h.expect(Reason::Done, "click", json!({"ref": pay}));
-        assert_eq!(paid.stopped.detail, "");
-        let button = format!("button \"Paid ${number}.00\"");
-        assert!(framed(&paid.view, title).contains(&button), "{}", paid.view);
+        for times in 1..=3 {
+            let paid = h.expect(Reason::Done, "click", json!({"ref": pay}));
+            assert_eq!(paid.stopped.detail, "");
+            let button = format!("button \"Paid ${number}.00, {times}\"");
+            assert!(framed(&paid.view, title).contains(&button), "{}", paid.view);
+            h.ok("scroll", json!({"px": 5000, "up": true}));
+        }
         h.ok("wait", json!({"text": format!("Paid ${number}.00")}));
+        let under = ref_of(framed(&page, title), "button \"Under\"");
+        let took = h.expect(Reason::Done, "click", json!({"ref": under}));
+        assert!(took.stopped.detail.contains("landed on <i> \"Lid\""));
+        assert!(framed(&took.view, title).contains("Took it"));
         let shot = h.expect(Reason::Done, "screenshot", json!({"ref": pay}));
         assert!(shot.media[0].width < 150 && shot.media[0].height < 60);
     }

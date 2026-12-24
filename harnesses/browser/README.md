@@ -71,7 +71,8 @@ no text.
 What a frame (`iframe`) shows is under its `Iframe` line, frames in it too, and every command acts on its elements as
 on the page's; `eval` runs in the page itself. A frame of another site has refs such as `f2r15`. One that does not
 answer within 1 s, or 2 s for all of them, is shown as `(this frame could not be read)`, and `wait` calls no text gone
-until it can be. An action waits for a page it loads, not for a frame: `wait` for what the frame is to show.
+until it can be. One the browser keeps from assistive tools is not read at all, as under `aria-hidden` or behind a modal
+`<dialog>`. An action waits for a page it loads, not for a frame: `wait` for what the frame is to show.
 
 ## Policy
 

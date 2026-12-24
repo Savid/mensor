@@ -13,7 +13,7 @@ use crate::methods::{
     ScrollIntoViewIfNeeded,
 };
 use crate::outcome::{Dialog, Fail, Outcome, note_lines, refused};
-use crate::session::{READ_LATE, Session};
+use crate::session::{DRAWN, READ_LATE, Session};
 use crate::settle::Settled;
 use crate::snapshot::{self, Document, Ref};
 use crate::watch::Tab;
@@ -293,7 +293,7 @@ impl Session {
             owner: Some(owner),
             nodes: Vec::new(),
         };
-        let Some(session) = self.session_of(tab, owner) else {
+        let Ok(session) = self.session_of(tab, owner) else {
             return Some(unread);
         };
         let element = DescribeNode {
@@ -322,15 +322,17 @@ impl Session {
         })
     }
 
-    /// The session of the process `target` is in, while that shows the document `target` is of.
-    pub(crate) fn session_of(&self, tab: &Tab, target: Ref) -> Option<String> {
+    /// The session of the process `target` is in: refused once that shows another document than the one `target` is of.
+    pub(crate) fn session_of(&self, tab: &Tab, target: Ref) -> Result<String, Fail> {
         if target.frame == 0 {
-            return Some(tab.session.clone());
+            return Ok(tab.session.clone());
         }
         let state = self.shared.state();
         let mut frames = state.frames.iter();
-        let frame = frames.find(|frame| frame.number == target.frame)?;
-        Some(frame.session.clone())
+        let frame = frames.find(|frame| frame.number == target.frame);
+        frame
+            .map(|frame| frame.session.clone())
+            .ok_or_else(|| left(target))
     }
 
     /// The text of each of `documents` in `tab` as it is laid out, a line each, its spaces and lines each one space, if
@@ -339,7 +341,7 @@ impl Session {
         let texts: Option<Vec<String>> = documents
             .iter()
             .map(|&document| {
-                let session = self.session_of(tab, document)?;
+                let session = self.session_of(tab, document).ok()?;
                 let node = ResolveNode {
                     backend_node_id: document.node,
                 };
@@ -382,8 +384,7 @@ impl Session {
     /// Scrolls `target` into view, and says where it is: in the view of its own session, then, for as long as that is a
     /// frame's, where the frame's element puts it in the view around it. The last is where it is in the tab's.
     pub(crate) fn place(&self, tab: &Tab, target: Ref) -> Result<Vec<Place>, Fail> {
-        let within = |target| self.session_of(tab, target).ok_or_else(|| left(target));
-        let session = within(target)?;
+        let session = self.session_of(tab, target)?;
         let backend_node_id = target.node;
         let _ = self.send_to(
             &session,
@@ -406,7 +407,7 @@ impl Session {
         let mut places = Vec::new();
         while place.target.frame != 0 {
             let owner = *(tab.frames.get(&place.target.frame)).ok_or_else(|| left(target))?;
-            let session = within(owner)?;
+            let session = self.session_of(tab, owner)?;
             let size = evaluate("[innerWidth, innerHeight]", false);
             let size = self.send_to(&place.session, &size)?.result.value;
             let size = size.and_then(|size| serde_json::from_value::<[f64; 2]>(size).ok());
@@ -460,6 +461,12 @@ impl Session {
             Some(target) => {
                 let target = named(tab, target)?;
                 let places = self.place(tab, target)?;
+                // A frame of another process draws by itself, and what is around it shows that later.
+                if places.len() > 1 {
+                    for place in &places {
+                        self.send_to(&place.session, &evaluate(DRAWN, true))?;
+                    }
+                }
                 places.last().map(|place| (target, place.area()))
             }
             None => None,
@@ -551,7 +558,7 @@ pub(crate) fn named(tab: &Tab, target: &str) -> Result<Ref, Fail> {
 }
 
 /// Why a ref of a page, or of a frame's document, that is no longer shown is not acted on.
-pub(crate) fn left(target: Ref) -> Fail {
+fn left(target: Ref) -> Fail {
     refused(format!(
         "{target} is not on this page, or the page has changed: take a snapshot for its refs"
     ))
