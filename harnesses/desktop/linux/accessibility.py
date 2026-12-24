@@ -204,6 +204,7 @@ class Accessibility:
         self._key = os.urandom(16)
         self._seen = set()
         self._browser = False
+        self._woken = None
         self._bus = None
         self._acted = deque(maxlen=32)
 
@@ -500,11 +501,14 @@ class Accessibility:
                         continue
                 visit(child, depth + 1, element.get("name", ""), scope, viewport, in_dialog)
 
-        if window.get_child_count() == 0:
-            # Chromium builds its tree once something asks for attributes.
-            window.get_attributes()
         visit(window, 1, info["title"], dialog=blocked)
         truncated = truncated or time.monotonic() >= deadline
+        if not (nodes or document or blocked or truncated) and self._woken != info["_identity"]:
+            # Chromium and Electron build their tree once something asks for attributes.
+            self._woken = info["_identity"]
+            window.get_attributes()
+            time.sleep(.5)
+            return self._scan(read_text)
         if blocked:
             # A dialog can appear after its background in tree order.
             # Only look exposes the dialog's own controls.

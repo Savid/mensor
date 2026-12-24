@@ -9,9 +9,8 @@ if [[ $# == 1 ]]; then
     export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/system-bus
     dbus-daemon --session --address="$DBUS_SYSTEM_BUS_ADDRESS" --fork
     case "$1" in
-        xfce|mate)
-            export XDG_SESSION_TYPE=x11 GDK_BACKEND=x11
-            if [[ $1 == xfce ]]; then export XDG_CURRENT_DESKTOP=XFCE; else export XDG_CURRENT_DESKTOP=MATE; fi
+        xfce)
+            export XDG_SESSION_TYPE=x11 GDK_BACKEND=x11 XDG_CURRENT_DESKTOP=XFCE
             exec xvfb-run -s '-screen 0 1440x900x24 -nolisten tcp' dbus-run-session -- bash "$0" "$1" session ;;
         gnome|sway)
             export XDG_SESSION_TYPE=wayland GDK_BACKEND=wayland
@@ -34,12 +33,6 @@ case "$1" in
         xfwm4 --compositor=off & wm=$!
         xfce4-panel &
         xfdesktop & ;;
-    mate)
-        backend=x11
-        mate-settings-daemon --no-daemon &
-        marco --no-composite & wm=$!
-        mate-panel &
-        caja --no-default-window --force-desktop & ;;
     gnome)
         backend=mutter-test
         export WAYLAND_DISPLAY=wayland-test

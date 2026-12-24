@@ -100,7 +100,7 @@ fn view(facts: &mut serde_json::Map<String, Value>, detail: &str) -> String {
         if let Some(url) = facts.get("url") {
             lines.push(format!("url {url}"));
         }
-        if facts.get("dialog") == Some(&Value::Bool(true)) {
+        if facts.get("dialog").is_some_and(|dialog| dialog != false) {
             lines.push("[a dialog is open]".into());
         }
     }
@@ -118,7 +118,9 @@ fn view(facts: &mut serde_json::Map<String, Value>, detail: &str) -> String {
     }
     if let Some(Value::Array(elements)) = elements {
         if elements.is_empty() {
-            lines.push("[no accessible controls, use screenshot]".into());
+            if facts.contains_key("title") {
+                lines.push("[no accessible controls, use screenshot]".into());
+            }
         } else {
             lines.push("controls:".into());
             lines.extend(elements.iter().map(row));

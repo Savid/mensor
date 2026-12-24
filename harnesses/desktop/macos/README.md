@@ -51,102 +51,49 @@ menus or another window. Raw input can start a terminal and run commands.
 Use a disposable guest and `read_only` for observation-only access.
 
 ```sh
-./desktop-harness --dir ./text --json --policy '{"backend":"macos","launch":["com.apple.TextEdit"],"auto_observe":true}' apps
+./desktop-harness --dir ./text --json --policy '{"backend":"macos","launch":["com.apple.TextEdit"]}' apps
 ./desktop-harness --dir ./text --json launch --app com.apple.TextEdit
 ./desktop-harness --dir ./text --json state
 ./desktop-harness --dir ./text stop
 ```
 
-## Capabilities and limits
+Two things stop an unattended Mac. Replacing an ad hoc signed helper loses its
+Screen Recording permission, so sign with a stable identity. And macOS 15 and
+later ask again, about monthly, whether the program may bypass the private
+window picker: until someone answers, every request is a `guard`. A managed Mac
+can set [`forceBypassScreenCaptureAlert`](https://developer.apple.com/documentation/macos-release-notes/macos-15_1-release-notes).
 
-- `status` uses non-prompting permission checks. `state` and `windows` list
-  on-screen application windows separately from `running_apps` (regular GUI
-  processes, including apps with no windows). `frontmost_app` can be set
-  even with no focused window. When available, `menu_bar`, `menu_bounds`
-  (screen points), `dialog` and `focused_role` describe the native UI.
-  Titles may be absent without Screen Recording. `focus` requires a previously listed single-window app.
-  `close` accepts only closeable IDs from the latest window list. It rechecks
-  the exact window and presses its native close control. A pending close
-  stops the batch. When Screen Recording is unavailable and the title is
-  missing, the helper requires a unique AX window with matching process and
-  bounds and rechecks its close button. It leaves save dialogs open.
-  `wait` checks for a literal match in the title, accessible controls or
-  visible document. Without text it reports activity, including an unrelated
-  screen update. An activity signal alone never verifies an action.
-  Waits and inserts have a 15-second per-request budget. Capture probes
-  have a two-second limit within it. The helper watchdog is 21 seconds.
-  A timed-out AX press returns `bound` with `confirmed: false` and an
-  automatic observation when enabled. Inspect the result before retrying.
-- `launch` and `navigate` use installed bundle IDs from `apps` and the
-  configured launch policy. An exact ID takes precedence. A case-insensitive
-  name or ID must identify exactly one permitted app. Navigation submits
-  a URL once. With
-  `auto_observe`, `url_matched` means the focused document reported the
-  requested URL and was no longer busy. An empty root path matches "/".
-  Queries, fragments and non-root paths must still match exactly. An error page can also
-  match. Redirects may remain `submitted`. The launch list does not
-  restrict visible windows.
-- `browser_state` reads one focused HTTP(S) web area using Accessibility.
-  It returns visible headings, static text and up to 64 links. It omits
-  URL queries and fragments from the reply. `no_images` suppresses page
-  text and headings. A busy or incomplete scan offers no link actions.
-  `activate` rechecks the window, document, URL, label, destination,
-  geometry and accessibility hit at the visible link before pressing it.
-  Visibility is probed at the centre and inset edges of the clipped link.
-  An unverified or fully covered link has no action. The helper presses
-  the native element only. In automatic observation mode, `browser_state`
-  briefly rechecks a closing dialog. A persistent dialog returns
-  `dialog_present` with no links. An action never waits through a dialog.
-  `look` exposes the surrounding native controls separately.
-- In `auto_observe` sessions the helper listens for foreground and AX
-  notifications between operations. With image permission it also compares
-  fingerprints of reduced screen frames without audio or cursor capture.
-  It retains a change counter and the last fingerprint. It sends no
-  unsolicited model requests. Action results report `workspace_changes`
-  for processes, visible windows and focus. `pixels_changed` compares a
-  supplied frame with a same-size capture after input when available. A
-  disappearing window can be minimised or hidden. An empty change list
-  says nothing about effects outside this observation. Release or idle expiry ends observation.
-  An explicit wait can recheck state when applications omit notifications.
-- `look`, `activate` and `type` need Accessibility. The helper skips secure
-  fields, avoids editable values, and rechecks control identity and the
-  focused window before acting. Boundaries on tree size and time can
-  truncate the returned controls.
-- `screenshot` requires Screen Recording and one active display. `click`,
-  `move`, `scroll`, `page`, `key` and single-line `insert` require screenshot
-  and input permissions. A frame is single-use. Raw input checks the rendered
-  image and foreground app. For pointer input, the helper also compares the
-  ordered WindowServer layers covering the target point with the layers from
-  the original frame. Changes in owner, window ID, level or bounds invalidate
-  the target. Above 512 layers, pointer input is refused. A pre-existing
-  transparent overlay or one absent from WindowServer metadata can still
-  intercept a click. Mouse actions on an empty desktop require a stable
-  regular app owner. Keyboard input also needs a stable focused
-  accessibility element. A blinking caret or animation can invalidate the
-  frame. With `allow_motion`, only wheel scrolling in the same foreground
-  window tolerates up to 0.5% changed pixels. The square extending 32
-  image pixels each way from the pointer must stay identical. Clicks, keys, page keys
-  and typing still require an exact frame. `primary` maps to Command. Chords use US physical key positions.
-  The focused element is a precondition. macOS can intercept global
-  shortcuts before an app receives them. The helper excludes the standard
-  logout, lock and Force Quit chords. Global shortcuts such as Command-Tab
-  and Command-Space and user remappings remain possible. A double-click rechecks the target before its second
-  click. Scrolling moves the pointer to the requested point first.
-  Inserts preserve whole characters in events of up to 16 UTF-16 units.
-  An oversized character stops the request before typing. On interruption,
-  `characters_sent` counts posted characters and `submitted` reports Return.
-  Neither proves the app accepted the text. If the deadline leaves no
-  time for automatic capture, the result includes `capture_skipped: "deadline"`.
-  A failed capture attempt uses `capture_failed: true` instead.
-- Approve permissions only in the intended macOS session. If access is
-  missing, check Privacy & Security in the guest, then restart the helper
-  with `release`. A recognised macOS consent or authentication window on
-  any layer stops actions with `guard` and `human_action_required`, even
-  when an app behind it has focus. Previous targets are discarded. Only
-  a human should answer. This uses observable system window owners and
-  cannot identify every in-app prompt or prevent races with new windows.
-  Raw input can run commands in a terminal. Use an isolated guest.
-- The initial backend does not implement drag, the separate
-  shortcut operation, browser tab management, terminal text, media
-  controls, AT-SPI app restrictions or Linux target checks. Use `key`
-  with a current frame for chords. Unsupported requests are refused.
+## What differs from Linux
+
+- **System prompts.** A macOS consent or authentication window, on any layer,
+  stops every action with `guard` and `human_action_required`, and drops earlier
+  frames and IDs. Only a person should answer it. It is recognised by the owner
+  of its window, so a prompt an application draws itself is not.
+- **Windows.** `state` lists windows apart from `running_apps`, which may have
+  none, and adds `frontmost_app`, `menu_bar`, `focused_role` and a `dialog` or
+  sheet. Titles can be missing without Screen Recording. `close` presses the
+  window's own close button and leaves a save sheet open. Two windows of one
+  application with the same bounds cannot be told apart, and are refused.
+- **Pages.** `browser_state` reads one HTTP(S) page: headings, text and up to 64
+  links, without the query and fragment of its URL. It does not list buttons and
+  fields. Only a link that is exposed at one of five points can be activated.
+  An open dialog answers `dialog_present` with no links; `look` shows its
+  controls.
+- **Input.** Coordinates are of the main display. Other displays are not seen.
+  A pointer action also needs the same stack of windows over its target, and a
+  key or line the same focused element, unchanged but for a caret. Chords use
+  US key positions, with `primary` as Command. Log out, lock and Force Quit are
+  refused; other global shortcuts, such as Command-Space, are not. There is no
+  `drag`.
+- **Launching.** `launch` and `navigate` take a bundle ID from `apps`, or a name
+  that fits exactly one permitted application. The list limits these two
+  commands only: a click can reach the Dock.
+- **Waiting.** Between requests the helper listens for changes of focus, of
+  accessible elements and, with image permission, of a reduced copy of the
+  screen that it does not keep. An action reports `workspace_changes` and
+  `pixels_changed`. `wait` without a text ends at any change, even one that has
+  nothing to do with the last action.
+- **Partial input.** `insert` reports `characters_sent` and `submitted`: what was
+  posted, which does not say that the application took it. A press that gets no
+  answer is `bound` with `confirmed: false`. Look before trying again.
+- **Policy.** `allow` is refused.

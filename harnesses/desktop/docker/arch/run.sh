@@ -12,8 +12,8 @@ case "$profile" in
             -C "$target/harness" desktop-harness -C "$PWD/docker/arch" Dockerfile |
             docker build -t "$image" -
         exit ;;
-    xfce|mate|gnome|sway|xfce-web) ;;
-    *) echo "Usage: $0 build|xfce|mate|gnome|sway|xfce-web" >&2; exit 2 ;;
+    xfce|gnome|sway|xfce-web) ;;
+    *) echo "Usage: $0 build|xfce|gnome|sway|xfce-web" >&2; exit 2 ;;
 esac
 name=desktop-arch-$profile
 network=none
