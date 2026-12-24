@@ -187,9 +187,9 @@ fn actions() -> Vec<Spec> {
             ),
             Spec::new(
                 "eval",
-                "Run JavaScript in the current page and show its value as JSON. What it declares is gone after; what it \
-                 sets on window stays. A script still running when time runs out is stopped, but not what it left to a \
-                 timer or a promise.",
+                "Run JavaScript in the current page and show its value as JSON. What it declares with let or const is \
+                 gone after; what it sets on window stays. A script still running when time runs out is stopped, but \
+                 not what it left to a timer or a promise.",
             )
             .field(Field::text("js", "The script: an expression, or a promise to wait for.", 1, 65_536).required())
             .field(timeout("How long it may run, in ms (20000 unless set)."))

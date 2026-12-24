@@ -67,7 +67,7 @@ fn steps(old: &[Line], new: &[Line]) -> Option<Vec<Step>> {
     let end = ends.take_while(|(a, b)| a == b).count();
     let (from, to) = (&from[..from.len() - end], &to[..to.len() - end]);
     // How far into `from` each diagonal is reached, for each number of changes: a diagonal is how much further `from` is
-    // read than `to`, and the first is `to.len()` places along.
+    // read than `to`, and the one where they are read as far is at `middle`.
     let most = CHANGES.min(from.len() + to.len());
     let middle = most + 1;
     let mut reached = vec![0_usize; 2 * middle + 1];

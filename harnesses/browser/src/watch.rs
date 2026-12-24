@@ -13,8 +13,8 @@ use crate::cdp::{ANSWER, Client, Event, Got, Hook, lock};
 use crate::downloads::Downloads;
 use crate::methods::{
     self, AttachedToTarget, DetachedFromTarget, DialogOpening, DownloadProgress, DownloadWillBegin,
-    Enable, EnableNetwork, FileChooserOpened, FrameEvent, FrameNavigated, RunIfWaitingForDebugger,
-    SetAutoAttach, SetInterceptFileChooserDialog,
+    Enable, FileChooserOpened, FrameEvent, FrameNavigated, RunIfWaitingForDebugger, SetAutoAttach,
+    SetInterceptFileChooserDialog,
 };
 use crate::snapshot::Ref;
 
@@ -251,11 +251,14 @@ fn take(client: &Client, shared: &Arc<Shared>, event: &Event) {
             }
         }
         "Page.fileChooserOpened" => {
-            if let Ok(FileChooserOpened {
-                backend_node_id: Some(node),
-            }) = FileChooserOpened::deserialize(params)
-            {
+            if let Ok(opened) = FileChooserOpened::deserialize(params) {
                 shared.change(|state| {
+                    let Some(node) = opened.backend_node_id else {
+                        state.note(
+                            "the page asked for a file, but not with a file input".to_owned(),
+                        );
+                        return;
+                    };
                     let mut frames = state.frames.iter();
                     let frame = frames.find(|frame| Some(frame.session.as_str()) == session);
                     let frame = frame.map_or(0, |frame| frame.number);
@@ -367,10 +370,6 @@ fn attach(client: &Client, shared: &Arc<Shared>, around: Option<&str>, attached:
         } else {
             None
         };
-        if page {
-            // Of the requests its scripts start, an action waits for the first few moments.
-            client.post(session, &EnableNetwork {});
-        }
         if page || kind == "iframe" {
             client.post(session, &SetInterceptFileChooserDialog { enabled: true });
         }

@@ -397,8 +397,16 @@ method!("DOM.setFileInputFiles", SetFileInputFiles<'_> => Empty);
 // Network
 
 #[derive(Serialize)]
-pub(crate) struct EnableNetwork {}
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EnableNetwork {
+    /// How much of the answers the browser keeps for whoever asks for them.
+    pub(crate) max_total_buffer_size: u64,
+}
 method!("Network.enable", EnableNetwork => Empty);
+
+#[derive(Serialize)]
+pub(crate) struct DisableNetwork {}
+method!("Network.disable", DisableNetwork => Empty);
 
 /// `Network.requestWillBeSent`, `Network.loadingFinished`, `Network.loadingFailed`.
 #[derive(Deserialize)]
@@ -500,8 +508,17 @@ impl Captured {
 pub(crate) struct ResolveNode {
     pub(crate) backend_node_id: i64,
     pub(crate) execution_context_id: i64,
+    pub(crate) object_group: &'static str,
 }
 method!("DOM.resolveNode", ResolveNode => Resolved);
+
+/// Lets go of what scripts were given: until then the browser keeps it, off the page or not.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReleaseObjectGroup {
+    pub(crate) object_group: &'static str,
+}
+method!("Runtime.releaseObjectGroup", ReleaseObjectGroup => Empty);
 
 #[derive(Deserialize)]
 pub(crate) struct Resolved {

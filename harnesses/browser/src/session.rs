@@ -20,7 +20,8 @@ use crate::methods::{
     CloseTarget, CreateIsolatedWorld, CreateTarget, DispatchKeyEvent, DispatchMouseEvent, Evaluate,
     Evaluated, Focus, GetFrameTree, GetLayoutMetrics, GetNavigationHistory, GetNodeForLocation,
     GetTargetInfo, HandleJavaScriptDialog, InsertText, Navigate, NavigateToHistoryEntry,
-    ResolveNode, SetAutoAttach, SetDownloadBehavior, SetFileInputFiles, TerminateExecution,
+    ReleaseObjectGroup, ResolveNode, SetAutoAttach, SetDownloadBehavior, SetFileInputFiles,
+    TerminateExecution,
 };
 use crate::outcome::{Fail, Outcome, Scroll, TabFact, refused};
 use crate::page::{Place, Seen, Show, named};
@@ -42,6 +43,9 @@ pub(crate) const READ_LATE: Duration = Duration::from_secs(2);
 
 /// The longest `wait` goes without looking at the page.
 const LOOK_AGAIN: Duration = Duration::from_millis(500);
+
+/// The lines of a view that are not of the page: its tab and title, and its address.
+const HEADER: usize = 2;
 
 /// The most bytes of an `eval` result kept.
 const MAX_EVAL: usize = 16 * 1024;
@@ -94,13 +98,17 @@ const TAKES: &str = "function () {
     return other ? `<${other.localName}${other.id && ` id=\"${other.id}\"`}>` : 'nothing';
 }";
 
-/// Whether the element it is run on, or what in it has the focus, holds `text`, but for its spaces: "" when it does.
+/// "" when the element it is run on, or what in it has the focus, holds `text`, but for its spaces, and else what it holds.
+/// A leading "+" of `text` says that something else may stand before it.
 const HOLDS: &str = "function (text) {
     let on = this.getRootNode().activeElement;
     if (!on || !this.contains(on)) on = this;
     while (on.shadowRoot?.activeElement) on = on.shadowRoot.activeElement;
     const plain = text => text.replace(/\\s+/g, '');
-    return plain(on.value ?? on.innerText ?? '').includes(plain(text)) ? '' : 'differs';
+    const [held, typed] = [on.value ?? on.innerText ?? '', plain(text.slice(1))];
+    const all = on.value !== undefined && text[0] !== '+';
+    if (all ? plain(held) === typed : plain(held).includes(typed)) return '';
+    return on.type === 'password' ? 'something else' : `\"${held.slice(0, 100)}\"`;
 }";
 
 /// What the element it is run on takes: "one" file, "many", a "folder", "disabled" for none now, or "" for none ever.
@@ -152,6 +160,9 @@ const DRAW: Duration = Duration::from_millis(700);
 /// How long an element in a frame is waited for, to be drawn or to have the pointer come to it, before it is refused.
 pub(crate) const REACH: Duration = Duration::from_secs(2);
 
+/// What the elements the harness's scripts are given go by in the browser.
+pub(crate) const OURS: &str = "harness";
+
 /// How the browser is started: the startup policy, read.
 #[derive(Clone, Debug)]
 pub(crate) struct Settings {
@@ -186,7 +197,7 @@ pub(crate) struct Session {
 /// Fails with why, if what [`FILL`] says of `target` is that it does not take `text`.
 fn fillable(filled: &str, target: Ref, text: &str) -> Result<(), Fail> {
     if let Some(form) = filled.strip_prefix("form ") {
-        let text = field(text, 40);
+        let (text, form) = (field(text, 40), field(form, 100));
         return Err(refused(format!(
             "{text:?} is not a value {target} takes: write it as {form}"
         )));
@@ -436,7 +447,12 @@ impl Session {
     }
 
     pub(crate) fn watch(&self) -> Watch {
-        Watch::new(self.client.subscribe())
+        Watch::new(&self.client)
+    }
+
+    /// [`Session::watch`], for an action on the page in `tab`: the requests its scripts start are told too.
+    fn watch_action(&self, tab: &Tab) -> Watch {
+        Watch::with_requests(&self.client, tab)
     }
 
     /// Sends a request to `tab` that a dialog the page opens may hold up, and waits until `until` for its answer.
@@ -553,7 +569,10 @@ impl Session {
             return_by_value: true,
             user_gesture: true,
         };
-        let Some(done) = self.input_in(watch, tab, &session, &call)? else {
+        let done = self.input_in(watch, tab, &session, &call);
+        let release = ReleaseObjectGroup { object_group: OURS };
+        self.client.post(Some(&session), &release);
+        let Some(done) = done? else {
             return Ok(None);
         };
         match (done.exception_details, done.result.value) {
@@ -610,6 +629,7 @@ impl Session {
             let node = ResolveNode {
                 backend_node_id: target.node,
                 execution_context_id: self.world(session, frame, left())?,
+                object_group: OURS,
             };
             let resolved = self.client.send_within(Some(session), &node, left())?;
             Ok(resolved.object.object_id)
@@ -773,7 +793,7 @@ impl Session {
             self.new_tab()?;
         }
         let tab = self.page()?;
-        let mut watch = self.watch();
+        let mut watch = self.watch_action(&tab);
         trace.push("navigate", &field(url, MAX_FIELD));
         let mut out = Outcome::default();
         let navigated = match self.ask(&mut watch, &tab, &Navigate { url }, self.until)? {
@@ -796,7 +816,8 @@ impl Session {
             return Ok(self.finish(out, &tab, Settled::Done, &[], trace));
         }
         let settled = match navigated.loader_id.as_deref() {
-            None => Settled::Done,
+            // A place in the page that is there: an app may show another view for it.
+            None => self.settle(&mut watch, &tab, SETTLE),
             Some(loader) => loaded(&mut watch, &tab, Some(loader), self.until),
         };
         let mut out = self.finish(out, &tab, settled, &[], trace);
@@ -848,7 +869,7 @@ impl Session {
         let tab = self.page()?;
         let target = named(&tab, target)?;
         let before = self.page_tabs();
-        let mut watch = self.watch();
+        let mut watch = self.watch_action(&tab);
         // The options of a select are drawn by the browser, not in the page, where a pointer could reach them.
         let chosen = self.on_node(&mut watch, &tab, target, CHOOSE, CallArgument::Value(""))?;
         match chosen.as_deref() {
@@ -974,7 +995,7 @@ impl Session {
     ) -> Result<Outcome, Fail> {
         let tab = self.page()?;
         let target = named(&tab, target)?;
-        let mut watch = self.watch();
+        let mut watch = self.watch_action(&tab);
         let before = self.page_tabs();
         let filled = self.on_node(&mut watch, &tab, target, FILL, CallArgument::Value(text))?;
         if let Some(filled) = &filled {
@@ -998,27 +1019,16 @@ impl Session {
         let named = |name: &str| keys::key(name).ok_or_else(|| format!("{name} is not a key"));
         let mut amiss = None;
         if filled.as_deref() == Some("") {
+            // Text and keys go to whatever has the focus, which the page may move as it comes, or at the first key.
+            held = held || !self.has_focus(&mut watch, &tab, target)?;
             if !held {
                 let (key, command) = if append {
                     ("End", "moveToEndOfDocument")
                 } else {
                     ("a", "selectAll")
                 };
-                held = !self.press(&mut watch, &tab, &named(key)?, 2, &[command])?;
-            }
-            // Text goes to whatever has the focus, which the page may have moved.
-            if !held {
-                match self.takes(&mut watch, &tab, target)?.as_deref() {
-                    None => held = true,
-                    Some("") => {}
-                    Some("untyped") => return Err(untyped(target)),
-                    Some(other) => {
-                        return Err(refused(format!(
-                            "the page moved the focus from {target} to {}: nothing was typed; key types to what has it",
-                            field(other, 100)
-                        )));
-                    }
-                }
+                held = !self.press(&mut watch, &tab, &named(key)?, 2, &[command])?
+                    || !self.has_focus(&mut watch, &tab, target)?;
             }
             // It takes the place of what is selected. A Backspace would too, but in an empty field of tags it takes the
             // last.
@@ -1027,12 +1037,14 @@ impl Session {
                 held = self.input(&mut watch, &tab, &insert)?.is_none();
             }
             if !held && !text.is_empty() {
-                let holds =
-                    self.on_node(&mut watch, &tab, target, HOLDS, CallArgument::Value(text))?;
+                let typed = format!("{}{text}", if append { "+" } else { "=" });
+                let typed = CallArgument::Value(&typed);
+                let holds = self.on_node(&mut watch, &tab, target, HOLDS, typed)?;
                 held = holds.is_none();
-                amiss = holds.filter(|holds| !holds.is_empty()).map(|_| {
-                    let why = "does not hold the text as it was typed: key types one key at a time";
-                    (Reason::Done, format!("{target} {why}"))
+                amiss = holds.filter(|holds| !holds.is_empty()).map(|holds| {
+                    let holds = field(&holds, 110);
+                    let why = "which is not as it was typed: key types one key at a time";
+                    (Reason::Done, format!("{target} now holds {holds}, {why}"))
                 });
             }
         }
@@ -1079,7 +1091,7 @@ impl Session {
         if let Some(path) = paths.iter().find(|path| !readable(path)) {
             return Err(refused(format!("{path} is not a file that can be read")));
         }
-        let mut watch = self.watch();
+        let mut watch = self.watch_action(&tab);
         let before = self.page_tabs();
         let input = if let Some(target) = target {
             named(&tab, target)?
@@ -1119,6 +1131,19 @@ impl Session {
         Ok(self.finish(Outcome::default(), &tab, settled, &opened, trace))
     }
 
+    /// Refused unless what is typed goes to `target`: false when a dialog holds up the page.
+    fn has_focus(&self, watch: &mut Watch, tab: &Tab, target: Ref) -> Result<bool, Fail> {
+        match self.takes(watch, tab, target)?.as_deref() {
+            None => Ok(false),
+            Some("") => Ok(true),
+            Some("untyped") => Err(untyped(target)),
+            Some(other) => Err(refused(format!(
+                "the page moved the focus from {target} to {}: nothing was typed; key types to what has it",
+                field(other, 100)
+            ))),
+        }
+    }
+
     /// What [`TAKES`] says of `target`: none when a dialog holds up the page.
     fn takes(&self, watch: &mut Watch, tab: &Tab, target: Ref) -> Result<Option<String>, Fail> {
         self.on_node(watch, tab, target, TAKES, CallArgument::Value(""))
@@ -1136,7 +1161,7 @@ impl Session {
         let names: Vec<String> = modifiers.iter().map(|&m| m.to_owned()).collect();
         let bits = keys::modifiers(&names).map_err(refused)?;
         let before = self.page_tabs();
-        let mut watch = self.watch();
+        let mut watch = self.watch_action(&tab);
         trace.push(
             "key",
             &field(&[modifiers.join("+"), name.to_owned()].join("+"), 60),
@@ -1157,7 +1182,7 @@ impl Session {
         trace: &mut Trace,
     ) -> Result<Outcome, Fail> {
         let tab = self.page()?;
-        let mut watch = self.watch();
+        let mut watch = self.watch_action(&tab);
         let mut settled = Settled::Done;
         let (x, y) = if let Some(target) = target {
             let target = named(&tab, target)?;
@@ -1423,7 +1448,7 @@ impl Session {
                 "there is no page to go forward to"
             }));
         };
-        let mut watch = self.watch();
+        let mut watch = self.watch_action(&tab);
         trace.push(
             if step < 0 { "back" } else { "forward" },
             &field(&entry.url, MAX_FIELD),
@@ -1499,7 +1524,15 @@ impl Session {
         let tab = self.current()?;
         // Each look takes what happened by itself since the one before: all of it is told.
         let mut noted = Vec::new();
-        let mut out = self.look_until(&tab, text, gone, &mut noted, trace)?;
+        let looked = self.look_until(&tab, text, gone, &mut noted, trace);
+        if looked.is_err() {
+            // The next reply tells them.
+            let mut state = self.shared.state();
+            noted.append(&mut state.notes);
+            state.notes = noted;
+            return looked;
+        }
+        let mut out = looked?;
         for note in noted.iter().rev() {
             out.view.insert_str(0, &format!("note: {note}\n"));
         }
@@ -1575,7 +1608,11 @@ impl Session {
                     // Where the text is, if what is shown has it not.
                     let mut met = met.join(", and ");
                     if let Some((_, sought)) = &text
-                        && !out.view.to_lowercase().contains(sought)
+                        && !out
+                            .view
+                            .lines()
+                            .skip(HEADER)
+                            .any(|line| line.to_lowercase().contains(sought))
                     {
                         let (found, count) = lines::find(&said.page.lines, sought);
                         out.view.push_str(&found);
@@ -1690,7 +1727,7 @@ impl Session {
             return Err(refused("no dialog is open in the current tab"));
         };
         let before = self.page_tabs();
-        let mut watch = self.watch();
+        let mut watch = self.watch_action(&tab);
         let answer = HandleJavaScriptDialog {
             accept,
             // As the box it is typed in holds to begin with.

@@ -43,9 +43,9 @@ A real reply, from `browser-harness --json open https://example.org`:
 | `close` | `id` (operand, the current tab unless given) | done; after the current one, none is |
 | `snapshot` | `from` | done |
 | `find` | `text` (operand) | done, with the lines that hold it, or saying that none does |
-| `click` | `ref` (operand; an option of a select is selected, or in a `multiple` one turned on or off), `timeout_ms` | done; changed (a tab opened, a dialog, the page asks for a file); bound; refused (a ref not in the last snapshot of this document, or disabled) |
+| `click` | `ref` (operand; an option of a select is selected, or in a `multiple` one turned on or off), `timeout_ms` | done; changed (a tab opened or closed, a dialog, the page asks for a file); bound; refused (a ref not in the last snapshot of this document, or disabled) |
 | `type` | `text` (operand), `ref`, `append`, `submit`, `timeout_ms` | as `click`; changed (typed, but Enter not pressed: the focus had moved); refused for what takes no text, when the page moves the focus away, and for a value a date, time, colour or range does not take |
-| `upload` | `paths` (operand), `ref` (a file input; without it, the one the page last asked with), `timeout_ms` | as `click`; refused (no such file, or nothing asks for one) |
+| `upload` | `paths` (operand), `ref` (a file input; without it, the one the page last asked with), `timeout_ms` | as `click`; refused (no such file, or the current page asks for none; an input that is disabled, or takes one file or a folder) |
 | `key` | `key` (operand), `modifiers`, `timeout_ms` | as `click` |
 | `scroll` | `px` (600), `up`, `ref` | done, with `facts.scroll` |
 | `screenshot` | `full`, `ref` | done, with one PNG (JPEG past 4 MiB); refused while a dialog is open |
@@ -73,27 +73,38 @@ A click goes to the middle of its element, as a pointer would, and follows one t
 something else is on top there, the detail says what took it. An element no click can reach, such as one placed off the
 page, is refused.
 
-`type` puts the text in at once, as a paste does, and says when the field does not hold it after: a field that reads keys
+`type` puts the text in at once, as a paste does, and says what the field holds if that is not it: a field that reads keys
 takes them from `key`, one at a time.
 
 The snapshot is of the whole page, a long text on several lines and a name cut at 200 characters; past 24 KiB it is cut,
 and `from` shows the rest. What a page says twice is shown once, an address of its own site begins with its path, and a
-plain element that shows a hand under the pointer is `clickable`, with a ref.
+plain element that shows a hand under the pointer is `clickable`, with a ref. An item with one element in it is one line,
+`listitem > button "Save" [r7]`; after a colon, as in `listitem: Apple`, is the page's own text.
 
 After an action, `wait` or `scroll`, only the lines that are new (`+`) or gone (`-`) since the last reply are shown,
-wherever they are, each under the elements it is in and after the number of its line, for `from`:
+wherever they are, each under the elements it is in and after the number of its line, for `from`. A line in a row or an
+item of a list comes with the rest of it:
 
 ```text
 what changed since the last reply, + new and - gone (snapshot shows all 906 lines):
+@ line 91
+  - table
+    - row
+      - cell "Person 18"
+-     - cell "Waiting"
++     - cell "Approved"
 @ line 904
 + - dialog "Confirm"
 +   - button "Yes, delete" [r2719]
 ```
 
-A page at another address, and one that this would not make 1 KiB shorter, is shown whole.
+`= 4 more in it as before` counts what stayed in a list whose items came or went. What a menu hid is told against the
+reply before it opened, and says so. Changes too many to tell are said to be, and the page is shown from where they
+begin. A page at another address, and one that this would not make 1 KiB shorter, is shown as `snapshot` does.
 
 `wait` looks in all of the page, uncut, as a person reads it, in capitals or not: `Total: 42 items` is found though the 42
-is bold, and a role is no text. `find` looks in the snapshot's lines, roles and all.
+is bold, and a role is no text. With no target it ends at a change, or once a download has. `find` looks in the
+snapshot's lines, roles and addresses and all, and follows a text from one line into the next.
 
 What a frame (`iframe`) shows is under its `Iframe` line, frames in it too, and every command acts on its elements as
 on the page's; `eval` runs in the page itself. A frame of another site has refs such as `f2r15`. One that does not
@@ -144,7 +155,7 @@ browser, and they would share cookies and logins.
 - **Downloads** are saved under their id in a folder of the session's own in `<downloads>`, then moved into the
   directory under their own name (`name (2)` if it is taken). The next view notes one that has begun, one that failed,
   and `downloaded: ` with the path of one that is saved.
-- **`eval`** awaits a promise, and runs in a block, so what it declares is gone after. A script still running at its
+- **`eval`** awaits a promise, and runs in a block, so what it declares with `let` or `const` is gone after. A script still running at its
   bound is stopped (`Runtime.terminateExecution`), so the tab answers the next command; what it left to a timer or a
   promise may go on.
 - **Waiting** is on events: a load is the load of the navigation's own loader; a move within a

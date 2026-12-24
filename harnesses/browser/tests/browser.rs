@@ -245,11 +245,14 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
             "Routes",
             "<a href=\"/a\" onclick=\"event.preventDefault(); history.pushState(1, '', '/a'); \
              fetch('/slow').then(() => { document.querySelector('h1').textContent = 'View A'; })\">Go</a><h1>Home</h1>\
-             <button onclick=\"fetch('/never')\">Poll</button>",
+             <button onclick=\"fetch('/never')\">Poll</button>\
+             <button onclick=\"fetch('/never'); location = '/slow'\">Leave</button>\
+             <button onclick=\"setTimeout(() => { document.querySelector('h1').textContent = 'Placed'; }, 700); \
+             setTimeout(() => confirm('Sure?'), 1800)\">Order</button>",
         )),
         "/slow" => {
             std::thread::sleep(Duration::from_millis(700));
-            ok(String::new())
+            ok(page("Slow", "<h1>Slow</h1>"))
         }
         "/never" => {
             std::thread::sleep(Duration::from_mins(1));
@@ -650,7 +653,7 @@ fn moving_within_a_page_is_quick_and_wait_reads_all_of_it() {
     let long = h.expect(Reason::Done, "open", json!({"url": format!("{site}/long")}));
     assert!(!long.view.contains("End marker"), "the page was not cut");
     assert!(long.facts["shown"].as_u64() < long.facts["lines"].as_u64());
-    h.ok("wait", json!({"text": "End marker", "timeout_ms": 2000}));
+    h.ok("wait", json!({"text": "End marker"}));
     // Nor is what a long name or a long text would be cut to.
     assert!(
         long.view.contains("past the text's cut"),
@@ -658,7 +661,7 @@ fn moving_within_a_page_is_quick_and_wait_reads_all_of_it() {
     );
     for text in ["past the link's cut", "past the text's cut"] {
         let whole = "word ".to_owned() + text;
-        h.ok("wait", json!({"text": whole, "timeout_ms": 2000}));
+        h.ok("wait", json!({"text": whole}));
     }
     h.expect(
         Reason::Bound,
@@ -844,15 +847,20 @@ fn an_action_says_done_only_of_what_it_was_asked() {
     let view = h.ok("snapshot", json!({}));
     assert!(view.starts_with("tab t1: \"Shifts\""), "{view}");
     assert!(view.contains("\"Notes\" value=\"long notes\""), "{view}");
+    // A `type` that was refused leaves nothing selected for the next key to replace.
+    let search = json!({"ref": on("Search"), "text": "pear"});
+    h.expect(Reason::Refused, "type", search);
+    let keyed = h.ok("key", json!({"key": "z"}));
+    assert!(keyed.contains("long notes"), "{keyed}");
     let more = json!({"ref": on("Notes"), "text": " more", "append": true});
     let longer = h.ok("type", more);
-    assert!(longer.contains("value=\"long notes more\""), "{longer}");
+    assert!(longer.contains("long notes more\""), "{longer}");
     let short = h.expect(
         Reason::Done,
         "type",
         json!({"ref": on("Code"), "text": "12"}),
     );
-    assert!(short.stopped.detail.contains("does not hold the text"));
+    assert!(short.stopped.detail.contains("now holds \"1\""));
 
     let lazy = h.ok(
         "open",
@@ -875,7 +883,10 @@ fn an_action_shows_what_it_led_to_and_waits_for_nothing_endless() {
     let (mut h, port) = start("routes", json!({}));
     let site = format!("http://127.0.0.1:{port}");
     let page = h.ok("open", json!({"url": format!("{site}/routes")}));
-    let gone = h.ok("click", json!({"ref": ref_of(&page, "link \"Go\"")}));
+    let went = json!({"ref": ref_of(&page, "link \"Go\"")});
+    let gone = h.expect(Reason::Done, "click", went);
+    assert_eq!(gone.stopped.detail, "");
+    let gone = gone.view;
     assert!(
         gone.contains(&format!("url: {site}/a\n")) && gone.contains("\"View A\""),
         "{gone}"
@@ -887,6 +898,23 @@ fn an_action_shows_what_it_led_to_and_waits_for_nothing_endless() {
     let detail = &polled.stopped.detail;
     assert!(detail.contains("still fetching"), "{detail}");
     assert!(started.elapsed() < Duration::from_secs(3));
+
+    // What a `wait` saw on its way to a dialog is still to be told.
+    let order = json!({"ref": ref_of(&page, "button \"Order\"")});
+    h.ok("click", order);
+    h.expect(
+        Reason::Changed,
+        "wait",
+        json!({"text": "Never on the page"}),
+    );
+    let placed = h.ok("dialog", json!({}));
+    assert!(!placed.contains("nothing on the page"), "{placed}");
+
+    // A page that takes its time is waited for, and what the last one asked for is not.
+    let leave = json!({"ref": ref_of(&page, "button \"Leave\"")});
+    let left = h.expect(Reason::Done, "click", leave);
+    assert!(left.view.contains("heading \"Slow\""), "{}", left.view);
+    assert_eq!(left.stopped.detail, "");
 
     // An image that never comes holds up a page that can be read for a few seconds, not for all the time there is.
     let started = Instant::now();
@@ -931,7 +959,7 @@ fn a_file_is_given_to_the_input_that_asks_for_it() {
 
     // The button's own input is not on the page to be named.
     let attach = json!({"ref": ref_of(&page, "\"Attach\"")});
-    let asked = h.expect(Reason::Changed, "click", attach);
+    let asked = h.expect(Reason::Changed, "click", attach.clone());
     assert!(asked.stopped.detail.contains("asks for a file"));
     h.expect(
         Reason::Refused,
@@ -944,11 +972,16 @@ fn a_file_is_given_to_the_input_that_asks_for_it() {
     h.expect(Reason::Refused, "upload", one);
     h.ok("tab", json!({"id": "t1"}));
     let both = [path("one.txt"), path("three.txt")];
-    let given = h.ok("upload", json!({"paths": both}));
+    let given = h.ok("upload", json!({"paths": both.clone()}));
     assert!(
         given.starts_with("tab t1: \"one.txt 3,three.txt 5\""),
         "{given}"
     );
+
+    // Nor has the page that took the place of the one that asked.
+    h.expect(Reason::Changed, "click", attach);
+    h.ok("open", json!({"url": "about:blank"}));
+    h.expect(Reason::Refused, "upload", json!({"paths": both}));
 }
 
 #[test]
@@ -990,6 +1023,27 @@ fn an_action_on_a_long_page_shows_what_it_changed_wherever_that_is() {
         "{told}"
     );
     assert!(h.ok("snapshot", json!({})).contains("\"Item 1\""));
+}
+
+#[test]
+fn a_frame_of_another_origin_on_the_same_site_is_acted_on() {
+    needs_chromium();
+    let (mut h, port) = start("origins", json!({}));
+    // Another port is another origin, whose nodes a script of the page's is not given, though its process is the same.
+    let other = serve();
+    let framed = format!(
+        "document.body.innerHTML = '<iframe src=\"http://127.0.0.1:{other}/card\"></iframe>'"
+    );
+    h.ok(
+        "open",
+        json!({"url": format!("http://127.0.0.1:{port}/elsewhere")}),
+    );
+    h.ok("eval", json!({"js": framed}));
+    let page = h.ok("wait", json!({"text": "Pay"}));
+    let number = ref_of(&page, "textbox \"Number\"");
+    h.ok("type", json!({"ref": number, "text": "44"}));
+    let paid = h.ok("click", json!({"ref": ref_of(&page, "button \"Pay\"")}));
+    assert!(paid.contains("Paid $44.00, 1"), "{paid}");
 }
 
 /// The lines under the frame titled `title`.

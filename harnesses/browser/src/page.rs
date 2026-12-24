@@ -11,10 +11,11 @@ use serde_json::Value;
 use crate::lines::{self, Changes, Line, SAVED};
 use crate::methods::{
     Area, CallArgument, CallFunctionOn, CaptureSnapshot, Captured, Clip, DescribeNode, GetBoxModel,
-    GetContentQuads, GetFullAxTree, GetLayoutMetrics, GetTargetInfo, ScrollIntoViewIfNeeded,
+    GetContentQuads, GetFullAxTree, GetLayoutMetrics, GetTargetInfo, ReleaseObjectGroup,
+    ScrollIntoViewIfNeeded,
 };
 use crate::outcome::{Dialog, Fail, Outcome, note_lines, refused};
-use crate::session::{DRAWN, REACH, READ_LATE, Session};
+use crate::session::{DRAWN, OURS, REACH, READ_LATE, Session};
 use crate::settle::{Settled, Watch};
 use crate::snapshot::{self, Document, Ref, Snapshot, quoted};
 use crate::watch::Tab;
@@ -287,7 +288,10 @@ impl Session {
                     };
                     Some(0)
                 }
-                Changes::Told(told, changed) if told.len() + SAVED < text.len() => {
+                // Where not all of the page is shown, that is no help to find them.
+                Changes::Told(told, changed)
+                    if told.len() + SAVED < text.len() || shown < page.len() =>
+                {
                     text = format!(
                         "what changed since {when}, + new and - gone (snapshot shows all {} lines):\n{told}",
                         page.len()
@@ -334,6 +338,8 @@ impl Session {
     ) -> Result<(Said, Option<Seen>), Fail> {
         let mut watch = self.watch();
         let mut held = |session: &mut Session| {
+            // What an earlier look of this command saw was not shown, so the next reply still tells it.
+            session.read = None;
             let tab = session.tab(&tab.target).unwrap_or_else(|| tab.clone());
             session.header(out, &tab, trace)?;
             let page = Snapshot::default();
@@ -528,6 +534,8 @@ impl Session {
                     user_gesture: false,
                 };
                 let text = self.client.send_within(Some(&session), &text, left());
+                self.client
+                    .post(Some(&session), &ReleaseObjectGroup { object_group: OURS });
                 Some(snapshot::clean(text.ok()?.result.value?.as_str()?))
             })
             .collect();

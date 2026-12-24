@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::cdp::{Event, Events};
-use crate::methods::{FrameEvent, FrameNavigated, RequestEvent};
+use crate::cdp::{Client, Event, Events};
+use crate::methods::{DisableNetwork, EnableNetwork, FrameEvent, FrameNavigated, RequestEvent};
 use crate::watch::Tab;
 
 /// How long after an action what it started is looked for: a navigation, or a request of a script's.
@@ -30,18 +30,33 @@ pub(crate) struct Watch {
     pub(crate) kept: VecDeque<Event>,
     /// The requests a script started since, by their ids, that have not ended.
     fetching: HashSet<String>,
+    /// The session whose requests are told while this lasts: all the time, they would wake the reader for nothing.
+    requests: Option<(Client, String)>,
     /// The page has something new to show: a request was answered, or it moved within its document.
     pub(crate) news: bool,
 }
 
 impl Watch {
-    pub(crate) fn new(events: Events) -> Watch {
+    /// Watches all but requests.
+    pub(crate) fn new(client: &Client) -> Watch {
         Watch {
-            events,
+            events: client.subscribe(),
+            requests: None,
             kept: VecDeque::new(),
             fetching: HashSet::new(),
             news: false,
         }
+    }
+
+    /// Watches the requests of the page in `tab` too.
+    pub(crate) fn with_requests(client: &Client, tab: &Tab) -> Watch {
+        let requests = EnableNetwork {
+            max_total_buffer_size: 0,
+        };
+        client.post(Some(&tab.session), &requests);
+        let mut watch = Watch::new(client);
+        watch.requests = Some((client.clone(), tab.session.clone()));
+        watch
     }
 
     /// The next event but for those of requests, of which only what a script in `tab` starts and how it ends are told.
@@ -69,6 +84,14 @@ impl Watch {
             if ours {
                 return Some(event);
             }
+        }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if let Some((client, session)) = &self.requests {
+            client.post(Some(session), &DisableNetwork {});
         }
     }
 }
@@ -121,6 +144,10 @@ pub(crate) fn loaded(
             return Settled::Dialog;
         }
         let shows = shown(&event, tab);
+        if shows.is_some() {
+            // What the last document asked for is nothing to this one.
+            watch.fetching.clear();
+        }
         ours = ours || shows.is_some_and(|l| loader.is_none_or(|loader| l == loader));
         let page = event.session.as_deref() == Some(tab.session.as_str());
         match event.method.as_str() {

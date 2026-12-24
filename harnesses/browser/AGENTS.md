@@ -14,7 +14,8 @@ no `unsafe`, no `unwrap` or `expect` outside tests; no polling but the look `wai
 | `src/cdp.rs` | The CDP client over the pipe: writer and reader threads, framing, answers, subscriptions |
 | `src/methods.rs` | The CDP methods used, and their answers |
 | `src/launch.rs` | Starting the browser through `sh` with fds 3 and 4, its environment, its process group |
-| `src/snapshot.rs` | The accessibility tree as lines with refs, what changed between two, and the lines that hold a text |
+| `src/snapshot.rs` | The accessibility tree as lines with refs |
+| `src/lines.rs` | What of those lines a reply shows: a window, what changed, or what holds a text |
 | `src/keys.rs`, `src/downloads.rs` | Keys by name, PNG size; downloads kept by name |
 | `tests/browser.rs` | Against a real Chromium (`CHROMIUM_BIN`), requests checked as the daemon checks them |
 | `tests/binary.rs` | Conformance, the schema, a session through the client |
