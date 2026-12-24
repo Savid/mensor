@@ -2,6 +2,7 @@
 //! command with the semantic-prompt sequences (OSC 133) and report the working directory (OSC 7). The marks tell the
 //! harness exactly when a command started and ended, and its exit status.
 
+// A proof run.
 use std::path::Path;
 
 /// The shells the harness integrates with.
