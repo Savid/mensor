@@ -22,7 +22,8 @@ tty-harness schema                           # every command and its bounded inp
 Options go before the operand: all that follows it is typed.
 
 A reply shows what the program wrote that no reply showed before: the rows that scrolled off, the newest 16 KiB of them,
-then those on the screen that say something new, with a note where rows between them are left out. A full-screen program's screen is shown whole, as `look` shows any.
+then those on the screen that say something new, with a note where rows between them are left out. What a program erased or drew over before a reply could show it is not
+in any. A full-screen program's screen is shown whole, as `look` shows any.
 
 With `--json` every reply is the contract's envelope: `view` is that text; `facts` holds `running`, `ctty`, `cursor`,
 `shell`, `at_prompt`, `waiting`, the `Known` values `last_exit`, `cwd` and `title`, and, once the program has ended, its
@@ -75,13 +76,13 @@ two sessions never touch each other.
 `start bash` and `start zsh` load the user's own startup files and then add the semantic-prompt marks (OSC 133:
 prompt end, command start, command end with its status) and the working directory (OSC 7). Each mark ends in a value made
 for this start, so another shell's marks, or a file that holds some, are not taken for this one's. bash gets
-`--rcfile <session>/bashrc`; zsh gets `ZDOTDIR=<session>/zsh`. `run` needs them: it waits for the command's end mark,
+`--rcfile <session>/bashrc`; zsh gets `ZDOTDIR=<session>/zsh`. `run` gets the exit status from them: it waits for the command's end mark,
 not for a guess at quiet. The line, or several, goes to the shell as one paste, so the user's key bindings do not rewrite
 it, though zsh's `bracketed-paste-magic` may still quote a URL. A prompt the user's own hook writes anew each time, as starship's and powerlevel10k's do, is marked each time. Startup
 files that are read again and set all of bash's `PROMPT_COMMAND`, as `PROMPT_COMMAND=(a b)` does, take the marks away, and
 `run` is refused from then on.
 `--plain`, or arguments that choose other startup files (`--norc`, `--rcfile`, zsh's `-f`, bash's `-l` and `--posix`) or
-a script, leave the shell as it is; `send` and `wait` still work.
+a script, leave the shell as it is; `run` then takes it for a REPL, and gives no exit status.
 
 Use `start --clean bash` or `start --clean zsh` (JSON `"clean": true`) to keep command
 tracking while skipping the user's startup files and persistent shell history. The

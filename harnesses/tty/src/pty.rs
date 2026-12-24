@@ -268,6 +268,12 @@ impl Pty {
             .then_some(input)
     }
 
+    /// Whether the program itself is in the foreground, and not one that it started in a group of its own.
+    pub fn foreground(&self) -> bool {
+        tcgetpgrp(&self.master)
+            .is_ok_and(|group| group.as_raw_nonzero().get().unsigned_abs() == self.pid())
+    }
+
     /// Whether the program itself reads a line, and not one that it started.
     pub fn reads_line(&self) -> bool {
         let task = format!("/proc/{}/task", self.pid());

@@ -255,17 +255,23 @@ impl Vt {
     /// Tells what the program wrote and was not told before: the rows that scrolled off, then those on the screen, with a
     /// note where others are left out between them, or all of the screen when `whole` is asked for, or a full-screen program shows its own.
     pub fn news(&mut self, whole: bool) -> String {
-        let whole = whole || self.alternate();
         let mut news = String::new();
-        if self.scrolled_dropped > 0 {
-            news = format!("[{} rows before these are lost]\n", self.scrolled_dropped);
-            self.scrolled_dropped = 0;
+        // What the main screen lost before a full-screen program came is told once that is over, with the rest of it.
+        if !self.alternate() {
+            if self.scrolled_dropped > 0 {
+                news = format!("[{} rows before these are lost]\n", self.scrolled_dropped);
+                self.scrolled_dropped = 0;
+            }
+            for row in self.scrolled.drain(..) {
+                news.push_str(&row);
+                news.push('\n');
+            }
+            self.scrolled_bytes = 0;
         }
-        for row in self.scrolled.drain(..) {
-            news.push_str(&row);
-            news.push('\n');
+        if whole && !news.is_empty() {
+            news.push_str("[the screen:]\n");
         }
-        self.scrolled_bytes = 0;
+        let whole = whole || self.alternate();
         let mut row = String::new();
         let (mut blank, mut same) = (0, None);
         for y in 0..self.grid.rows() {
@@ -556,6 +562,13 @@ impl Vt {
         }
         self.grid.part(y, x0);
         self.grid.part(y, x1);
+        // What is written where a whole row was erased is new, though it be the same again.
+        if x0 == 0
+            && x1 >= usize::from(self.grid.cols())
+            && let Some(told) = self.told.get_mut(usize::from(y))
+        {
+            *told = None;
+        }
         let row = self.grid.row_mut(y);
         let x1 = x1.min(row.len());
         if let Some(cells) = row.get_mut(x0.min(x1)..x1) {
@@ -605,12 +618,8 @@ impl Vt {
         }
     }
 
-    /// Blanks whole rows: what is then written there is new, though it be the same again.
     fn blank_rows(&mut self, from: u16, to: u16) {
         for y in from..to {
-            if let Some(told) = self.told.get_mut(usize::from(y)) {
-                *told = None;
-            }
             self.blank(y, 0, usize::MAX);
         }
     }

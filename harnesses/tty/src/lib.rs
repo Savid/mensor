@@ -1,8 +1,8 @@
 //! tty-harness: any program in a pseudo-terminal, behind the harness contract (`harness-kit`'s `HARNESS.md`).
 //!
-//! `start` runs a program; `look` shows its screen; `send` types keys; `run` types one command line into an integrated
-//! bash or zsh and waits for its exit status; `wait` waits for text, quiet or a change; `stop` ends the program's
-//! session, background jobs included. Guards stop an action at a prompt whose text contains one; the prompt is left open.
+//! `start` runs a program; `look` shows its screen; `send` types keys; `run` gives a shell or a REPL a line and waits until
+//! it ends, in an integrated bash or zsh for its exit status; `wait` waits for text, quiet, an end or a change; `stop`
+//! ends the program's session, background jobs included. Guards stop an action at a prompt whose text contains one; the prompt is left open.
 
 #![deny(unsafe_code)]
 
@@ -169,6 +169,10 @@ impl Program {
     /// that asks a question. One with a line editor asks for pastes to be marked while it takes a line. One that never did
     /// counts when it is the program that was started, and reads the line itself.
     fn takes_lines(&self) -> bool {
+        // An integrated shell that reads and is not at its prompt asks for the rest of a command, or runs `read`.
+        if self.shell.is_some() && self.pty.foreground() {
+            return false;
+        }
         match (self.pty.waiting(), self.vt.bracketed()) {
             (Some(Input::Keys), Some(marked)) => marked && !self.vt.alternate(),
             (Some(Input::Keys), None) => self.shell.is_none() && !self.vt.alternate(),
@@ -775,13 +779,20 @@ impl Tty {
             None => return Some(Reply::refused("no program; start one")),
             Some(p) => p.pty.status().is_some(),
         };
+        // What it wrote last is the next reply's to show: a caller may pass on no more of a refusal than its detail.
         ended.then(|| {
-            self.reply(
-                Reason::Refused,
-                "the program has ended; start another",
-                false,
-            )
+            Reply::refused("the program has ended; look at its last output, or start another")
         })
+    }
+
+    /// A reply that types nothing, when a prompt that one of `guards` names is open already.
+    fn open_prompt(&mut self, guards: Vec<&str>) -> Option<Reply> {
+        let guards = Guards::new(guards);
+        let prompt = self.catch_up(guards.clone())?.open?;
+        let guard = guards.find(&prompt)?;
+        self.trace.push("prompt", &prompt);
+        let detail = format!("a prompt that contains {guard:?} is open; nothing was sent");
+        Some(self.reply(Reason::Guard, detail, false))
     }
 
     /// Runs one action through the kit's bounded loop, until `plan` has no step left: where it ended, if there is a
@@ -956,17 +967,8 @@ impl Tty {
         let timeout = args.int("timeout_ms").unwrap_or(SEND_TIMEOUT_MS);
         let deadline = Instant::now() + Duration::from_millis(timeout);
         let guard_texts = args.texts("guard");
-        // A prompt a guard names that is already open is not typed into.
-        let open = self.catch_up(Guards::new(guard_texts.clone()));
-        if let Some(prompt) = open.and_then(|obs| obs.open)
-            && let Some(guard) = Guards::new(guard_texts.clone()).find(&prompt)
-        {
-            self.trace.push("prompt", &prompt);
-            return self.reply(
-                Reason::Guard,
-                format!("a prompt that contains {guard:?} is open; nothing was sent"),
-                false,
-            );
+        if let Some(reply) = self.open_prompt(guard_texts.clone()) {
+            return reply;
         }
         // Keys go a line at a time, each up to and including its Enter, so a prompt one line opens is seen before
         // the next line could answer it.
@@ -1044,6 +1046,12 @@ impl Tty {
             return Reply::refused("the line holds a control character, which is a key; use send");
         }
         self.catch_up(Guards::default());
+        // A shell's own prompt may hold a guard's text, as the name of a folder.
+        if !self.program.as_ref().is_some_and(Program::prompted)
+            && let Some(reply) = self.open_prompt(args.texts("guard"))
+        {
+            return reply;
+        }
         if self.program.as_ref().is_some_and(|p| p.ahead) {
             let settled = Instant::now() + REST;
             self.drive(Mode::Quiet(2 * BURST), Guards::default(), settled, |obs| {
@@ -1087,15 +1095,14 @@ impl Tty {
         let timeout = args.int("timeout_ms").unwrap_or(RUN_TIMEOUT_MS);
         let deadline = Instant::now() + Duration::from_millis(timeout);
         let mut keys = Some(line);
-        let mut reply = self.act(
-            mode,
-            Guards::new(args.texts("guard")),
-            deadline,
-            "",
-            move |_| Some(keys.take().map_or(Step::Idle, Step::Keys)),
-        );
+        let mut reply = self.act(mode, Guards::new(args.texts("guard")), deadline, "", |_| {
+            Some(keys.take().map_or(Step::Idle, Step::Keys))
+        });
         if reply.reason() == Reason::Bound && !reply.stopped.detail.starts_with(CUT) {
-            reply.stopped.detail = format!("the command still runs after {timeout} ms");
+            reply.stopped.detail = match keys {
+                Some(_) => "ran out of time; nothing was typed".to_owned(),
+                None => format!("the command still runs after {timeout} ms"),
+            };
         }
         reply
     }
@@ -1114,6 +1121,11 @@ impl Tty {
         };
         if target.text == Some("") || target.gone == Some("") {
             return Reply::refused("blanks are on every screen; wait for text");
+        }
+        // What came before the wait ends it, however short its time.
+        self.catch_up(Guards::default());
+        if let Some(met) = self.program.as_ref().and_then(|p| target.met(&p.vt)) {
+            return self.reply(Reason::Done, met, false);
         }
         let any = target.any();
         let mut reply = self.act(
@@ -1199,7 +1211,7 @@ included. The next command begins with no program.";
                 "wait",
                 "Wait for whichever comes first: text on the screen, gone off it, output quiet for quiet_ms, or ready. With none, stop once the screen is not the one last shown, or at once at a shell's prompt: wait for a background job by its text. Stops too at a guarded prompt, when the program or the command ends, and when it asks for a line.",
             )
-            .field(Field::line("text", "Text to wait for, in its exact case, in what the program writes from the last reply on.", 1, TEXT_MAX))
+            .field(Field::line("text", "Text to wait for, in its exact case, in rows the program wrote or changed since the last reply.", 1, TEXT_MAX))
             .field(Field::line("gone", "Text to wait to leave the screen.", 1, TEXT_MAX))
             .field(Field::int("quiet_ms", "How long output must be quiet.", 10, QUIET_MAX_MS))
             .field(Field::flag("ready", "Until the command or statement that runs is over, or asks for something: an integrated shell is at its prompt, and the detail gives the exit status, or any other program waits for input."))

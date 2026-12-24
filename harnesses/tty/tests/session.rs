@@ -172,6 +172,41 @@ fn keys_after_a_guarded_prompt_are_not_sent() {
 }
 
 #[test]
+fn run_does_not_answer_a_question() {
+    let s = Session::new("run-asks");
+    let kept = s.root.join("kept");
+    std::fs::write(&kept, "").unwrap();
+    s.call(&["start", "rm", "-i", kept.to_str().unwrap()]);
+    let (_, r) = s.call(&["run", "--guard", "remove", "yes"]);
+    assert_eq!(reason(&r), "guard", "{r}");
+    assert!(kept.exists());
+    s.call(&["stop"]);
+    // One of the shell's own, with a line editor, looks much like a prompt.
+    s.start_bash();
+    for asks in ["read -e -p 'Delete? ' a", "if true; then"] {
+        s.call(&["run", asks]);
+        let (code, r) = s.call(&["run", "ls"]);
+        assert_eq!(code, 64, "{asks}: {r}");
+        s.call(&["send", "\\x03"]);
+    }
+}
+
+#[test]
+fn a_refusal_leaves_the_last_output_to_be_told() {
+    let s = Session::new("refused-end");
+    s.start_bash();
+    s.call(&["send", "--quiet_ms", "10", "sleep 0.3; seq 100; exit 3\\r"]);
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    let (code, _) = s.call(&["run", "ls"]);
+    assert_eq!(code, 64);
+    let (_, r) = s.call(&["wait"]);
+    assert!(
+        view(&r).starts_with("1\n2\n") && view(&r).contains("\n100\n"),
+        "{r}"
+    );
+}
+
+#[test]
 fn a_guarded_prompt_that_is_slow_to_come_is_waited_for() {
     let s = Session::new("slow-guard");
     s.start_bash();
