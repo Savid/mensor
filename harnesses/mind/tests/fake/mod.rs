@@ -1,4 +1,4 @@
-//! A fake of mensor's minds API on a loopback port: the endpoints the harness uses, minds held in memory, every
+//! A fake of mensor's minds API on a loopback port: the endpoints its tests use, minds held in memory, every
 //! request recorded, and failures given on demand.
 
 use std::fmt::Write as _;
