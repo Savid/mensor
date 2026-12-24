@@ -66,9 +66,7 @@ hands. Their directories and histories stay on disk, and no session opens them a
             Spec::new(
                 "mind_make",
                 "Make a mind on this deployment, starting it on the first, and give it a hand: it stops once the hand \
-has joined. Made the same way before, its hand is started again if it has stopped. `mind_ask` gives it work. Calls \
-here run one at a time: to have several minds work at once, `mind_ask` each with `timeout_ms` 0, then `mind_wait` for \
-each.",
+has joined. Made the same way before, its hand is started again if it has stopped. `mind_ask` gives it work.",
             )
             .field(
                 Field::line(
