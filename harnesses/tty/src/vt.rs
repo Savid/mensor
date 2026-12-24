@@ -120,8 +120,8 @@ pub struct Vt {
     autowrap: bool,
     /// Characters push the rest of the row along rather than overwrite it.
     insert: bool,
-    /// Whether the program tells what is pasted from what is typed, by the marks around it, once it said.
-    bracketed: Option<bool>,
+    /// The program tells what is pasted from what is typed, by the marks around it.
+    bracketed: bool,
     application_keys: bool,
     /// The last character drawn, which a program may ask to repeat.
     last: Option<char>,
@@ -139,6 +139,8 @@ pub struct Vt {
     text_esc: bool,
     osc: Vec<u8>,
     osc_over: bool,
+    /// The row up to the last mark that a prompt ends there (OSC 133;B).
+    prompt: Option<String>,
     /// Each with where the cursor was.
     oscs: VecDeque<(String, Pos)>,
     /// The rows whose text goes on in the next, having reached the last column.
@@ -166,7 +168,7 @@ impl Vt {
             wrap: false,
             autowrap: true,
             insert: false,
-            bracketed: None,
+            bracketed: false,
             application_keys: false,
             last: None,
             saved: Pos::new(0, 0),
@@ -181,6 +183,7 @@ impl Vt {
             text_esc: false,
             osc: Vec::with_capacity(256),
             osc_over: false,
+            prompt: None,
             oscs: VecDeque::with_capacity(OSCS_MAX),
             scrolled: VecDeque::new(),
             scrolled_bytes: 0,
@@ -307,9 +310,25 @@ impl Vt {
         self.application_keys
     }
 
-    /// Whether the program asks for what is pasted to be marked as such, or `None` when it never did. A line editor does
-    /// while it takes a line, and no longer while the line runs.
-    pub fn bracketed(&self) -> Option<bool> {
+    /// What the cursor's row says up to the cursor.
+    fn before_cursor(&self) -> String {
+        let mut text = String::new();
+        self.grid
+            .row_text_to(self.cursor.y, self.cursor.x, &mut text);
+        text
+    }
+
+    /// Whether the cursor is where the program last marked that a prompt ends, with nothing after it. A question that it
+    /// asks in the same place says something else.
+    pub fn at_marked_prompt(&self) -> bool {
+        let before = self.before_cursor();
+        let mut row = String::new();
+        self.grid.row_text(self.cursor.y, &mut row);
+        self.prompt.as_ref() == Some(&before) && row.trim_end() == before.trim_end()
+    }
+
+    /// Whether the program asks for what is pasted to be marked as such.
+    pub fn bracketed(&self) -> bool {
         self.bracketed
     }
 
@@ -427,6 +446,9 @@ impl Vt {
                     .iter()
                     .position(|(osc, _)| !osc.starts_with("133;"));
                 self.oscs.remove(title.unwrap_or(0));
+            }
+            if self.osc == b"133;B" || self.osc.starts_with(b"133;B;") {
+                self.prompt = Some(self.before_cursor());
             }
             self.oscs
                 .push_back((String::from_utf8_lossy(&self.osc).into_owned(), self.cursor));
@@ -609,7 +631,7 @@ impl Vt {
         match mode {
             1 => self.application_keys = on,
             7 => self.autowrap = on,
-            2004 => self.bracketed = Some(on),
+            2004 => self.bracketed = on,
             47 | 1047 | 1049 => self.show_alternate(on),
             _ => {}
         }
@@ -1111,6 +1133,25 @@ mod tests {
         assert!(news.len() < SCROLLED_MAX + 100, "{}", news.len());
         assert!(news.starts_with('[') && news.contains("rows before these are lost]\nline "));
         assert!(news.ends_with("line 4998\nline 4999\n"));
+    }
+
+    #[test]
+    fn a_prompt_is_where_the_program_marks_its_end() {
+        let mut vt = Vt::new(3, 20);
+        vt.feed(b"\x1b[3;1H>>> ");
+        assert!(!vt.at_marked_prompt());
+        vt.feed(b"\x1b]133;B\x07");
+        assert!(vt.at_marked_prompt());
+        // Keys typed at it, or behind the cursor.
+        vt.feed(b"1+1");
+        assert!(!vt.at_marked_prompt());
+        vt.feed(b"\x1b[3D");
+        assert!(!vt.at_marked_prompt());
+        // A question in the same place, and then the prompt again.
+        vt.feed(b"\r\nok? ");
+        assert!(!vt.at_marked_prompt());
+        vt.feed(b"\r\n>>> \x1b]133;B\x1b\\");
+        assert!(vt.at_marked_prompt());
     }
 
     #[test]

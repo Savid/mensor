@@ -47,7 +47,7 @@ Exit codes: 0 done, 2 changed, guard or bound, 3 ended, 64 refused, 1 error.
 
 ## Working, done, or waiting
 
-`facts.at_prompt` is true when an integrated shell has run what it was given. Otherwise `facts.waiting` says what the
+`facts.at_prompt` is true when a shell or REPL has run what `run` gave it. Otherwise `facts.waiting` says what the
 program in the foreground is seen to wait for: a `line`, a `hidden` line, as a password is, or `keys`, which an editor,
 a pager, a menu or a REPL takes as they are typed. With neither, it is working, or cannot be seen.
 
@@ -61,12 +61,12 @@ a read of the terminal, or, when it takes keys, in a `poll` (`/proc/PID/task/*/s
   quiet does not.
 - One that polls before it reads a line, as `read -t` and Node's `process.stdin` do, is not seen to wait.
 
-`run` goes by this in a REPL, such as Python's, psql or gdb, started as the program or from a shell: it waits until the
-REPL takes keys again. An exit status is only an integrated shell's to give. A question that something in the REPL asks
-is not taken for its prompt, as a REPL with a line editor asks for pastes to be marked only while it takes a line. One
-without, such as Node's, Python's before 3.13, or `sh`, counts when it is the program that was started. A question with
-a line editor of its own, as many installers' and Python prompt libraries' are, looks the same: `run` refuses while no
-reply has shown it, and after that types into it. A block in Python ends with an empty line, as when it is typed.
+`run` gives a line only to a prompt: an integrated shell's, or one whose end the program marks, as OSC 133;B does.
+`facts.at_prompt` is true at either. Python's REPL marks its own, as `start` hands it a startup file that sees to it,
+after the user's (`PYTHONSTARTUP`), whether Python is the program or a shell in it starts it, unless that shell sets the
+variable itself. A Python built with libedit, as uv's before 3.13 are, shows no mark. psql, gdb and Node mark none: use
+`send` and `wait --ready` there, or give their prompt the mark. A question is not a prompt, so `run` leaves it alone. An
+exit status is only an integrated shell's to give. A block in Python ends with an empty line, as when it is typed.
 
 A program runs on between requests: a thread reads what it writes, and answers what it asks its terminal.
 
@@ -86,7 +86,7 @@ not rewrite it, though zsh's `bracketed-paste-magic` may still quote a URL. A pr
 each time, as starship's and powerlevel10k's do, is marked each time. Startup files that are read again and set all of
 bash's `PROMPT_COMMAND`, as `PROMPT_COMMAND=(a b)` does, take the marks away, and `run` is refused from then on.
 `--plain`, or arguments that choose other startup files (`--norc`, `--rcfile`, zsh's `-f`, bash's `-l` and `--posix`) or
-a script, leave the shell as it is; `run` then takes it for a REPL, and gives no exit status.
+a script, leave the shell as it is; `send` and `wait` still work.
 
 Use `start --clean bash` or `start --clean zsh` (JSON `"clean": true`) to keep command
 tracking while skipping the user's startup files and persistent shell history. The

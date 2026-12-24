@@ -1,4 +1,4 @@
-//! Shell integration: for bash and zsh, startup files that optionally load the user's own and then mark the prompt and each
+//! Shell integration: a startup file that has Python's REPL mark its prompt, and, for bash and zsh, startup files that optionally load the user's own and then mark the prompt and each
 //! command with the semantic-prompt sequences (OSC 133) and report the working directory (OSC 7). The marks tell the
 //! harness exactly when a command started and ended, and its exit status.
 
@@ -211,6 +211,37 @@ typeset -ga precmd_functions preexec_functions
 precmd_functions=(__tty_harness_precmd ${precmd_functions:#__tty_harness_precmd})
 zmodload zsh/zle && autoload -Uz add-zle-hook-widget
 "#;
+
+/// The variable that has Python read a file as it starts a REPL.
+pub const PYTHON_STARTUP: &str = "PYTHONSTARTUP";
+/// The variable that hands that file the user's own.
+pub const USER_PYTHON_STARTUP: &str = "TTY_HARNESS_PYTHONSTARTUP";
+/// Python's REPL marks no prompt, so its first is given a mark at its end, after the user's own startup file. What Python
+/// starts has the user's variable again.
+const PYTHON: &str = r#"def _tty_harness():
+    import os, sys
+    user = os.environ.pop("TTY_HARNESS_PYTHONSTARTUP", "")
+    os.environ.pop("PYTHONSTARTUP", None)
+    if user:
+        os.environ["PYTHONSTARTUP"] = user
+        with open(user, "rb") as file:
+            code = compile(file.read(), user, "exec")
+        exec(code, globals())
+    prompt = getattr(sys, "ps1", ">>> ")
+    if isinstance(prompt, str):
+        sys.ps1 = prompt + "\1\33]133;B\7\2"
+try:
+    _tty_harness()
+finally:
+    del _tty_harness
+"#;
+
+/// Writes the file that has Python mark its prompt: its path.
+pub fn write_python(dir: &Path) -> Result<String, String> {
+    let path = dir.join("python.py");
+    std::fs::write(&path, PYTHON).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(path.to_string_lossy().into_owned())
+}
 
 /// Write the session's startup files, whose marks end in `key`. No clean-mode switch is passed to descendants.
 pub fn write_file(dir: &Path, shell: Shell, clean: bool, key: &str) -> Result<(), String> {

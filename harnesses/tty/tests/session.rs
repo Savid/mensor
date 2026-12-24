@@ -189,23 +189,16 @@ fn run_does_not_answer_a_question() {
         assert_eq!(code, 64, "{asks}: {r}");
         s.call(&["send", "\\x03"]);
     }
-    // One of another program's, which looks like a REPL, came while no one looked.
-    let asks = "sleep 0.3; bash --norc -c \"read -e -p 'Sure? ' x\"\\r";
-    s.call(&["send", "--quiet_ms", "10", asks]);
-    std::thread::sleep(std::time::Duration::from_millis(700));
-    let (code, r) = s.call(&["run", "ls"]);
-    assert_eq!(code, 64, "{r}");
-    assert!(detail(&r).contains("Sure?"), "{r}");
-    s.call(&["send", "\\r"]);
-    // Neither one key nor a full-screen program is a line editor.
+    // Another program's, whatever its editor or its modes.
     for program in [
+        "bash --norc -c \"read -e -p 'Delete? ' x\"",
         "bash -c \"read -n1 -p 'Delete? ' x\"",
         r#"bash -c 'printf "\e[?1049h\e[?2004h"; read -n1; printf "\e[?2004l\e[?1049l"'"#,
     ] {
         s.call(&["run", program]);
         let (code, r) = s.call(&["run", "ls"]);
         assert_eq!(code, 64, "{program}: {r}");
-        s.call(&["send", "x"]);
+        s.call(&["send", "x\\r"]);
     }
 }
 
@@ -562,7 +555,8 @@ fn a_prompt_the_users_own_hook_writes_each_time_is_still_marked() {
         // A shell it starts is not taken for this one, though it may inherit its prompt.
         let (_, r) = s.call(&["run", &format!("export PS1; {shell} {plain}")]);
         assert_eq!(reason(&r), "changed", "{r}");
-        assert_eq!(r["facts"]["at_prompt"], false, "{r}");
+        let (_, r) = s.call(&["run", "(exit 9)"]);
+        assert_eq!(r["facts"]["last_exit"]["value"], 1, "{r}");
         // Nor is what another program marks.
         s.call(&["send", "\\x04"]);
         let (_, r) = s.call(&["run", r"printf '\033]133;D;5\007\033]133;B\007'; false"]);
@@ -630,10 +624,11 @@ fn a_reply_shows_what_no_reply_showed_before() {
 }
 
 #[test]
-fn run_works_in_a_repl() {
+fn run_works_where_a_program_marks_its_prompt() {
     let s = Session::new("repl");
-    // A REPL that reads whole lines, is slow, and asks no one to mark pastes.
-    let repl = "while printf '> ' && read -r line; do sleep 0.3; echo \"got $line\"; done";
+    // A REPL that reads whole lines, and is slow.
+    let repl =
+        r#"while printf '> \033]133;B\007' && read -r line; do sleep 0.3; echo "got $line"; done"#;
     s.call(&["start", "bash", "-c", repl]);
     let (_, r) = s.call(&["run", "one"]);
     assert_eq!(
@@ -643,30 +638,54 @@ fn run_works_in_a_repl() {
     );
     // What the line was is on the screen: the trace has no need of it.
     assert_eq!(r["trace"], serde_json::json!([]), "{r}");
-    // What the program starts may ask something, and that is not the REPL's to answer.
-    let s = Session::new("repl-asks");
-    s.call(&["start", "sh"]);
-    let (_, r) = s.call(&["run", "sh -c 'printf \"Delete? \"; read x; echo got $x'"]);
-    assert_eq!(reason(&r), "changed", "{r}");
-    let (code, _) = s.call(&["run", "ls"]);
-    assert_eq!(code, 64);
-    s.call(&["send", "n\\r"]);
-    // Something in it that writes all the while does not hold its answer up.
-    s.call(&["run", "(while sleep 0.05; do echo beat; done) &"]);
-    let (_, r) = s.call(&["run", "echo $((40+2))"]);
-    assert_eq!(reason(&r), "done", "{r}");
-    assert!(view(&r).contains("42\n"), "{r}");
-    // One in a shell counts when it has a line editor, as a question there might be taken for the shell's prompt.
-    let s = Session::new("repl-in-shell");
-    s.start_bash();
-    s.call(&["run", "env -u PS1 bash --norc"]);
-    let (_, r) = s.call(&["run", "sleep 0.3; echo two"]);
-    assert_eq!(reason(&r), "done", "{r}");
-    assert!(view(&r).contains("\ntwo\n"), "{r}");
-    s.call(&["send", "exit\\r"]);
-    s.call(&["run", "read -p 'Delete? ' x"]);
-    let (code, r) = s.call(&["run", "ls"]);
+    let (code, _) = s.call(&["send", "tw"]);
+    assert_eq!(code, 0);
+    let (code, r) = s.call(&["run", "three"]);
     assert_eq!(code, 64, "{r}");
+}
+
+#[test]
+fn run_works_in_python_and_leaves_its_questions_alone() {
+    for (name, basic) in [("new", "0"), ("basic", "1")] {
+        let s = Session::new(&format!("python-{name}"));
+        let user = s.root.join("home/startup.py");
+        std::fs::write(&user, "import os\nmine = 40\n").unwrap();
+        s.start_bash();
+        s.call(&[
+            "run",
+            &format!("[ {basic} = 0 ] || export PYTHON_BASIC_REPL=1"),
+        ]);
+        let (_, r) = s.call(&["run", "python3 -q"]);
+        assert_eq!(r["facts"]["at_prompt"], true, "{r}");
+        let (_, r) = s.call(&["run", "import time; time.sleep(0.4); 40 + 2"]);
+        assert_eq!(reason(&r), "done", "{r}");
+        assert!(view(&r).contains("\n42\n"), "{r}");
+        // The rest of a block is no prompt, and neither is a question.
+        for asks in ["if True:", "\n\nx = input('Delete? ')"] {
+            s.call(&["send", "--paste", asks, "\\r"]);
+            let (code, r) = s.call(&["run", "y"]);
+            assert_eq!(code, 64, "{asks}: {r}");
+            s.call(&["send", "\\x03"]);
+        }
+        s.call(&["send", "\\x04"]);
+        // What the user has Python read as it starts is read too.
+        s.call(&["stop"]);
+        let out = Command::new(BIN)
+            .env("HOME", s.root.join("home"))
+            .env("PYTHONSTARTUP", &user)
+            .env("PYTHON_BASIC_REPL", if basic == "0" { "" } else { "1" })
+            .arg("--dir")
+            .arg(s.root.join("s"))
+            .args(["start", "python3", "-q"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let (_, r) = s.call(&["run", "mine + 2, os.environ['PYTHONSTARTUP']"]);
+        assert!(
+            view(&r).contains("(42, '") && view(&r).contains("startup.py"),
+            "{r}"
+        );
+    }
 }
 
 #[test]

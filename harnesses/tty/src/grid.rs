@@ -133,8 +133,13 @@ impl Grid {
 
     /// Writes row `y`'s characters into `out`, replacing its contents, trailing blanks included.
     pub fn row_text(&self, y: u16, out: &mut String) {
+        self.row_text_to(y, self.cols, out);
+    }
+
+    /// The same, up to column `x`.
+    pub(crate) fn row_text_to(&self, y: u16, x: u16, out: &mut String) {
         out.clear();
-        for cell in self.row(y) {
+        for cell in self.row(y).iter().take(usize::from(x)) {
             out.extend(cell.ch);
             out.push_str(&cell.marks);
         }

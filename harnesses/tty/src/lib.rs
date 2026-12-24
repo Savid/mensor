@@ -58,6 +58,8 @@ const REST: Duration = Duration::from_millis(200);
 const REST_MAX: Duration = Duration::from_secs(2);
 /// After output arrives, how much longer the same observation gathers more.
 const BURST: Duration = Duration::from_millis(15);
+/// Longest a REPL is given to show what was pasted.
+const PASTE_SHOWN: Duration = Duration::from_secs(1);
 /// Longest the last output of a program that has ended is read for.
 const LAST_OUTPUT: Duration = Duration::from_millis(500);
 /// The default screen.
@@ -78,8 +80,6 @@ struct Program {
     phase: Phase,
     /// What was typed at the prompt since it came.
     typed: Typed,
-    /// Whether the last keys sent were text that no Enter, or other control key, ended.
-    half: bool,
     /// Whether the last keys went to a running command. Those it did not read are at the next prompt, where the shell runs
     /// a line of them at once, and otherwise the cursor is past `input`, the column the prompt ended at.
     ahead: bool,
@@ -165,25 +165,13 @@ impl Program {
         self.phase == Phase::Prompt && self.typed != Typed::Line
     }
 
-    /// Whether the line the cursor is on says something that no reply showed.
-    fn asks_unseen(&self) -> bool {
-        self.vt.lines().iter().any(|line| line.cursor && line.new)
-    }
-
-    /// Whether a REPL, or any other program that is not an integrated shell, waits for a line, and not something in it
-    /// that asks a question. One with a line editor asks for pastes to be marked while it takes a line. One that never did
-    /// counts when it is the program that was started, and reads the line itself.
-    fn takes_lines(&self) -> bool {
-        // An integrated shell that reads and is not at its prompt asks for the rest of a command, or runs `read`.
-        if self.shell.is_some() && self.pty.foreground() {
-            return false;
-        }
-        match (self.pty.waiting(), self.vt.bracketed()) {
-            (Some(Input::Keys), Some(marked)) => marked && !self.vt.alternate(),
-            (Some(Input::Keys), None) => self.shell.is_none() && !self.vt.alternate(),
-            (Some(Input::Line), None) => self.shell.is_none() && self.pty.reads_line(),
-            _ => false,
-        }
+    /// Whether a REPL, or any other program that is not an integrated shell, is at a prompt whose end it marks. A question
+    /// has no such mark, and is not for `run` to answer: models that sent lines one after another confirmed one so.
+    fn at_marked_prompt(&self) -> bool {
+        // The rest of a command that an integrated shell asks for may look like its prompt.
+        let other = self.shell.is_none() || !self.pty.foreground();
+        let takes = matches!(self.pty.waiting(), Some(Input::Keys | Input::Line));
+        other && takes && self.vt.at_marked_prompt()
     }
 }
 
@@ -247,7 +235,7 @@ struct Target<'a> {
     quiet: Option<Duration>,
     /// The program waits for input, or an integrated shell is at its prompt.
     ready: bool,
-    /// Ready is a REPL that takes another line, which a `run` gave one.
+    /// Ready is a REPL at its prompt again, after a `run` gave it a line.
     repl: bool,
 }
 
@@ -286,6 +274,8 @@ enum Step {
 struct Obs {
     /// The observation waited a whole quiet period and nothing came.
     quiet: bool,
+    /// There is something that no reply told.
+    news: bool,
     /// The program has ended, with this status.
     ended: Option<i32>,
     marks: Vec<Mark>,
@@ -295,8 +285,6 @@ struct Obs {
     waiting: Option<Input>,
     /// With a guard given, whether the program is seen to wait for the next line.
     asks: bool,
-    /// An integrated shell is at its prompt, with nothing on the screen its caller has not seen.
-    resting: bool,
 }
 
 /// The program as the bounded loop drives it.
@@ -310,8 +298,6 @@ struct Session<'a> {
     asked: &'a str,
     started: Instant,
     deadline: Instant,
-    /// When a REPL whose output does not rest was last looked at.
-    looked: Instant,
     /// How many bytes of this action's keys went, and whether the program took no more in time.
     sent: usize,
     cut: bool,
@@ -326,7 +312,9 @@ impl Session<'_> {
         let Mode::Wait(target) = self.mode else {
             return false;
         };
-        target.met(&self.p.vt).is_some() || target.any() && self.changed() || self.over(target)
+        target.met(&self.p.vt).is_some()
+            || (target.any() && (self.changed() || self.p.phase == Phase::Prompt))
+            || self.over(target)
     }
 
     /// Whether the screen is not the one last shown. While a shell is about to show its prompt it is not said to be.
@@ -544,15 +532,7 @@ impl Env for Session<'_> {
         obs.asks = !self.guards.is_empty()
             && obs.quiet
             && (self.p.prompted() || self.p.pty.waiting().is_some());
-        if let Mode::Wait(Target { repl: true, .. }) = self.mode
-            && obs.waiting.is_none()
-            && self.looked.elapsed() >= REST
-        {
-            // Something in it may write all the while.
-            self.looked = Instant::now();
-            obs.waiting = self.p.pty.waiting().filter(|_| self.p.takes_lines());
-        }
-        obs.resting = self.p.phase == Phase::Prompt && self.p.vt.grid().text() == self.shown;
+        obs.news = self.p.vt.has_news();
         Ok(obs)
     }
 
@@ -567,7 +547,6 @@ impl Env for Session<'_> {
                 let line = keys.ends_with(b"\r") || keys.ends_with(b"\n");
                 let running = self.p.phase != Phase::Prompt || self.p.typed == Typed::Line;
                 self.p.ahead = running;
-                self.p.half = keys.last().is_some_and(|&b| b >= b' ' && b != 0x7f);
                 self.p.typed = if line || self.p.typed == Typed::Line {
                     Typed::Line
                 } else {
@@ -645,14 +624,23 @@ impl Env for Session<'_> {
             return Verdict::Stop(Reason::Changed, detail);
         }
         if let Some(input) = after.waiting {
+            let prompt = self.p.at_marked_prompt();
             let reason = match target {
-                Some(t) if t.ready && (!t.repl || self.p.takes_lines()) => Reason::Done,
+                Some(t) if t.ready && (!t.repl || prompt) => Reason::Done,
                 _ => Reason::Changed,
             };
-            return Verdict::Stop(reason, waits_for(input).to_owned());
+            let detail = if prompt {
+                "the program is at its prompt"
+            } else {
+                waits_for(input)
+            };
+            return Verdict::Stop(reason, detail.to_owned());
         }
         if target.is_some_and(|t| t.any()) && self.changed() {
             return Verdict::Stop(Reason::Changed, "the screen changed".to_owned());
+        }
+        if target.is_some_and(|t| t.any()) && self.p.phase == Phase::Prompt {
+            return Verdict::Stop(Reason::Done, "the shell is at its prompt".to_owned());
         }
         Verdict::Same
     }
@@ -748,7 +736,7 @@ impl Tty {
                 col: p.vt.cursor().x,
             },
             shell: p.shell,
-            at_prompt: p.prompted() && status.is_none(),
+            at_prompt: status.is_none() && (p.prompted() || p.at_marked_prompt()),
             waiting: p.pty.waiting().filter(|_| status.is_none()),
             last_exit: &p.last_exit,
             cwd: &p.cwd,
@@ -821,7 +809,6 @@ impl Tty {
             asked: &self.asked,
             started: self.started,
             deadline: bounds.deadline,
-            looked: Instant::now(),
             sent: 0,
             cut: false,
         };
@@ -885,6 +872,15 @@ impl Tty {
         {
             return Reply::error(why);
         }
+        if !input.flag("plain") {
+            match shell::write_python(&self.dir) {
+                Ok(path) => env.push((shell::PYTHON_STARTUP, path)),
+                Err(why) => return Reply::error(why),
+            }
+            if !clean && let Ok(user) = std::env::var(shell::PYTHON_STARTUP) {
+                env.push((shell::USER_PYTHON_STARTUP, user));
+            }
+        }
         // The session's folder takes the place of the user's, which the startup files there read.
         if shell == Some(Shell::Zsh)
             && !clean
@@ -904,7 +900,6 @@ impl Tty {
             key,
             phase: Phase::Running,
             typed: Typed::Nothing,
-            half: false,
             ahead: false,
             input: 0,
             last_exit: Known::Unknown,
@@ -1035,9 +1030,7 @@ impl Tty {
 
     /// Whether the program asked for what is pasted to be marked as such.
     fn takes_paste(&self) -> bool {
-        self.program
-            .as_ref()
-            .is_some_and(|p| p.vt.bracketed() == Some(true))
+        self.program.as_ref().is_some_and(|p| p.vt.bracketed())
     }
 
     fn run(&mut self, args: &Args) -> Reply {
@@ -1064,33 +1057,23 @@ impl Tty {
         let Some(p) = &self.program else {
             return Reply::refused("no program; start one");
         };
-        let shell = p.shell.is_some() && p.phase == Phase::Prompt;
-        let typed = if shell { p.typed_at_prompt() } else { p.half };
-        let mode = match (shell, typed) {
-            (_, true) => {
+        let mode = if p.shell.is_some() && p.phase == Phase::Prompt {
+            if p.typed_at_prompt() {
                 return Reply::refused(
                     "keys are typed at the prompt already; send \\r to run them, or \\x03 to drop them",
                 );
             }
-            (true, _) => Mode::Command { started: false },
-            // Questions have line editors too.
-            (false, _) if p.asks_unseen() => {
-                let detail = format!(
-                    "the program waits at {:?}, which no reply showed; look, and answer it with send if it asks something",
-                    p.prompt()
-                );
-                return Reply::refused(detail);
-            }
-            (false, _) if p.takes_lines() => Mode::Wait(Target {
+            Mode::Command { started: false }
+        } else if p.at_marked_prompt() {
+            Mode::Wait(Target {
                 ready: true,
                 repl: true,
                 ..Target::default()
-            }),
-            (false, _) => {
-                return Reply::refused(
-                    "no shell or REPL is seen to wait for a line; wait with ready, or answer what asks with send",
-                );
-            }
+            })
+        } else {
+            return Reply::refused(
+                "nothing is at a prompt that run knows, bash's, zsh's, Python's or one that marks its end; use send, and wait with ready",
+            );
         };
         // As a paste it is taken as it is: typed, the user's key bindings could rewrite it.
         let mut line = if self.takes_paste() {
@@ -1102,9 +1085,25 @@ impl Tty {
         } else {
             line.as_bytes().to_vec()
         };
-        line.push(b'\r');
         let timeout = args.int("timeout_ms").unwrap_or(RUN_TIMEOUT_MS);
         let deadline = Instant::now() + Duration::from_millis(timeout);
+        if let Mode::Wait(_) = mode
+            && self.takes_paste()
+        {
+            // Python 3.14 takes an Enter that comes with a paste for a part of it: it goes once the paste shows.
+            let mut paste = Some(std::mem::take(&mut line));
+            let shown = deadline.min(Instant::now() + PASTE_SHOWN);
+            self.drive(
+                Mode::Quiet(2 * BURST),
+                Guards::default(),
+                shown,
+                |obs| match paste.take() {
+                    Some(paste) => Some(Step::Keys(paste)),
+                    None => (!obs.quiet || !obs.news).then_some(Step::Idle),
+                },
+            );
+        }
+        line.push(b'\r');
         let mut keys = Some(line);
         let mut reply = self.act(mode, Guards::new(args.texts("guard")), deadline, "", |_| {
             Some(keys.take().map_or(Step::Idle, Step::Keys))
@@ -1138,17 +1137,12 @@ impl Tty {
         if let Some(met) = self.program.as_ref().and_then(|p| target.met(&p.vt)) {
             return self.reply(Reason::Done, met, false);
         }
-        let any = target.any();
         let mut reply = self.act(
             Mode::Wait(target),
             Guards::new(args.texts("guard")),
             deadline,
-            if any {
-                "the shell is at its prompt"
-            } else {
-                "quiet"
-            },
-            move |obs| (!(obs.quiet || any && obs.resting)).then_some(Step::Idle),
+            "quiet",
+            |obs| (!obs.quiet).then_some(Step::Idle),
         );
         if reply.reason() == Reason::Bound
             && let Some(text) = text.filter(|text| self.shown.contains(text))
@@ -1195,7 +1189,7 @@ included. The next command begins with no program.";
             .field(Field::int("rows", "Rows of the terminal (default 30).", u64::from(ROWS_MIN), u64::from(ROWS_MAX)))
             .field(Field::int("cols", "Columns of the terminal (default 100).", u64::from(COLS_MIN), u64::from(COLS_MAX)))
             .field(Field::line("cwd", "The directory to start in.", 1, ARG_MAX))
-            .field(Field::flag("plain", "Do not integrate a bash or zsh."))
+            .field(Field::flag("plain", "Integrate nothing: not bash, zsh, nor Python's prompt."))
             .field(Field::flag("clean", "Start integrated non-login bash or zsh without the user's startup file or saved history. Accepts only -i and bash --noprofile. Incompatible with plain."))
             .field(timeout_field("Longest to wait for the program to be ready, in ms (default 10000)."))
             .operand("argv"),
@@ -1212,9 +1206,9 @@ included. The next command begins with no program.";
             .operand("keys"),
             Spec::new(
                 "run",
-                "Give a shell at its prompt, or a REPL such as Python's, psql or gdb, a line and wait until it ends. It types into whatever waits for a line there: answer a question with send. In an integrated bash or zsh the reply's detail and facts.last_exit hold its exit status. Stops when the command asks for something, at a guarded prompt, or at timeout_ms with the command still running; wait with ready then waits for its end. A program under sudo is not seen to ask, but for a password: give it a short timeout_ms and read the screen. One that takes keys, as ssh does, may be working.",
+                "Give bash, zsh or Python at its prompt, or another program that marks its prompt's end (OSC 133;B), a line and wait until it ends. Refused anywhere else, as at a question or in psql or gdb: use send there, and wait with ready. In an integrated bash or zsh the reply's detail and facts.last_exit hold its exit status. Stops when the command asks for something, at a guarded prompt, or at timeout_ms with the command still running; wait with ready then waits for its end. A program under sudo is not seen to ask, but for a password: give it a short timeout_ms and read the screen. One that takes keys, as ssh does, may be working.",
             )
-            .field(Field::text("line", "The command line, or several lines, such as a loop or a here-document. In Python, end several lines with an empty one, or they wait for more at `...`; gdb takes one line.", 1, KEYS_MAX).required())
+            .field(Field::text("line", "The command line, or several lines, such as a loop or a here-document. In Python, end several lines with an empty one, or they wait for more at `...`.", 1, KEYS_MAX).required())
             .field(guard_field())
             .field(timeout_field("Longest the command may run before the action stops, in ms; it keeps running (default 30000)."))
             .operand("line"),
