@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use harness_kit::{Known, Reason, Trace};
 use serde_json::Value;
 
+use crate::lines::{self, Changes, Line, SAVED};
 use crate::methods::{
     Area, CallArgument, CallFunctionOn, CaptureSnapshot, Clip, DescribeNode, GetBoxModel,
     GetContentQuads, GetFullAxTree, GetLayoutMetrics, GetTargetInfo, ScrollIntoViewIfNeeded,
@@ -15,7 +16,7 @@ use crate::methods::{
 use crate::outcome::{Dialog, Fail, Outcome, note_lines, refused};
 use crate::session::{DRAWN, REACH, READ_LATE, Session};
 use crate::settle::Settled;
-use crate::snapshot::{self, Document, Line, Ref, Snapshot, quoted};
+use crate::snapshot::{self, Document, Ref, Snapshot, quoted};
 use crate::watch::Tab;
 use crate::{MAX_FIELD, field};
 
@@ -99,7 +100,15 @@ impl Session {
         opened: &[String],
         trace: &mut Trace,
     ) -> Outcome {
-        let tab = self.tab(&tab.target).unwrap_or_else(|| tab.clone());
+        let Some(tab) = self.tab(&tab.target) else {
+            "the action was done\n".clone_into(&mut out.view);
+            out.facts.opened = opened.to_vec();
+            out.stop(
+                Reason::Changed,
+                format!("{} closed: tabs lists the others", tab.short),
+            );
+            return out;
+        };
         if let Err(Fail(_, why)) = self.view(&mut out, &tab, Show::Changes, trace) {
             let why = field(&why, 300);
             out.view = format!(
@@ -242,28 +251,77 @@ impl Session {
         let Some(seen) = seen else {
             return Ok(said);
         };
-        let page = &said.page;
-        let last = self.shown.as_ref().filter(|last| {
+        let page = &said.page.lines;
+        let same = |last: &&Seen| {
             (&last.target, &last.loader, &last.path) == (&seen.target, &seen.loader, &seen.path)
-        });
-        let changes = match (show, last) {
-            (Show::Changes, Some(last)) => page.since(&last.lines),
-            _ => None,
         };
-        if let Some((text, changed)) = changes {
-            out.view.push_str(&text);
-            out.facts.changed = Some(changed);
-        } else {
-            let from = match show {
-                Show::From(from) => from,
-                Show::Changes => 0,
+        let last = self.shown.as_ref().filter(same);
+        let mut from = match show {
+            Show::From(from) => from,
+            Show::Changes => 0,
+        };
+        let (mut text, mut shown) = lines::window(page, from);
+        if let (Show::Changes, Some(last)) = (show, last) {
+            let whole = lines::since(page, &last.lines);
+            // What a menu or a dialog hid while it was open is new to the last reply, not to the one before.
+            let before = self.before.as_ref().filter(same);
+            let before = before.map(|before| lines::since(page, &before.lines));
+            let size = |changes: &Changes| match changes {
+                Changes::None => 0,
+                Changes::Told(text, _) => text.len(),
+                Changes::From(_) => usize::MAX,
             };
-            let (text, shown) = page.window(from);
-            out.view.push_str(&text);
-            out.facts.from = Some(from.min(page.lines.len()));
+            let (since, when) = match before {
+                Some(before) if size(&before) + SAVED < size(&whole) => {
+                    (before, "the reply before the last")
+                }
+                _ => (whole, "the last reply"),
+            };
+            out.facts.changed = match since {
+                Changes::None => {
+                    let nothing = format!("nothing on the page is other than in {when}\n");
+                    text = if nothing.len() + SAVED < text.len() {
+                        nothing
+                    } else {
+                        nothing + &text
+                    };
+                    Some(0)
+                }
+                Changes::Told(told, changed) if told.len() + SAVED < text.len() => {
+                    text = format!(
+                        "what changed since {when}, + new and - gone (snapshot shows all {} lines):\n{told}",
+                        page.len()
+                    );
+                    Some(changed)
+                }
+                Changes::Told(..) => None,
+                Changes::From(first) => {
+                    // Shown from there, if it is past what the page is shown of from its top.
+                    if first >= shown {
+                        from = first;
+                        (text, shown) = lines::window(page, from);
+                    }
+                    text.insert_str(
+                        0,
+                        &format!("too much changed to tell apart, from line {first} on:\n"),
+                    );
+                    None
+                }
+            };
+        }
+        out.view.push_str(&text);
+        if out
+            .facts
+            .changed
+            .is_none_or(|changed| changed == 0 && text.len() > SAVED)
+        {
+            out.facts.from = Some(from.min(page.len()));
             out.facts.shown = Some(shown);
         }
-        self.read = Some(seen);
+        // A part of a page that was shown before leaves the rest for the next reply to tell.
+        if matches!(show, Show::Changes) || last.is_none() || shown == page.len() {
+            self.read = Some(seen);
+        }
         Ok(said)
     }
 

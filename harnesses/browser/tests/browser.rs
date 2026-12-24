@@ -947,7 +947,8 @@ fn an_action_on_a_long_page_shows_what_it_changed_wherever_that_is() {
     let idle = json!({"ref": ref_of(&page, "\"Idle\"")});
     let nothing = h.ok("wait", json!({"text": "Item 899"}));
     assert!(
-        nothing.contains("nothing on the page changed") && nothing.contains("link \"Item 899\" [r")
+        nothing.contains("nothing on the page is other than in the last reply")
+            && nothing.contains("link \"Item 899\" [r")
     );
 
     let found = h.expect(Reason::Done, "find", json!({"text": "item 77"}));

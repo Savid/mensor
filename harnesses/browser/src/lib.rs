@@ -12,6 +12,7 @@ mod cdp;
 mod downloads;
 mod keys;
 mod launch;
+mod lines;
 mod methods;
 mod outcome;
 mod page;
@@ -359,7 +360,7 @@ impl Harness for Browser {
             && let Some(read) = session.read.take()
             && result.is_ok()
         {
-            session.shown = Some(read);
+            session.show(read);
         }
         match result {
             Ok(out) => Reply::new(out.reason.unwrap_or(Reason::Done), out.detail)

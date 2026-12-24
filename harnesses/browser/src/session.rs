@@ -14,6 +14,7 @@ use crate::cdp::{self, Client, Got, Method};
 use crate::downloads::Downloads;
 use crate::keys;
 use crate::launch::{self, Owned};
+use crate::lines;
 use crate::methods::{
     ActivateTarget, BrowserClose, CallArgument, CallFunctionOn, CaptureScreenshot, Clip,
     CloseTarget, CreateIsolatedWorld, CreateTarget, DispatchKeyEvent, DispatchMouseEvent, Evaluate,
@@ -175,6 +176,8 @@ pub(crate) struct Session {
     /// The page this command read last, and the one the last reply showed.
     pub(crate) read: Option<Seen>,
     pub(crate) shown: Option<Seen>,
+    /// The one before that.
+    pub(crate) before: Option<Seen>,
 }
 
 /// Fails with why, if what [`FILL`] says of `target` is that it does not take `text`.
@@ -257,6 +260,7 @@ impl Session {
             until: started,
             read: None,
             shown: None,
+            before: None,
         };
         session.client.send(
             None,
@@ -285,6 +289,13 @@ impl Session {
                 .map(|tab| tab.target.clone())
         });
         Ok(session)
+    }
+
+    /// The page as the reply now shows it.
+    pub(crate) fn show(&mut self, page: Seen) {
+        if self.shown.as_ref() != Some(&page) {
+            self.before = self.shown.replace(page);
+        }
     }
 
     /// Why the browser is gone, if it is.
@@ -800,11 +811,17 @@ impl Session {
         let mut out = Outcome::default();
         // The next action still tells what changed since the last page shown, of which this is only a part.
         let (said, _) = self.look(&mut out, &tab, trace)?;
-        let (found, count) = said.page.find(text);
+        let (found, count) = lines::find(&said.page.lines, text);
         out.view.push_str(&found);
         out.facts.found = Some(count);
         if count == 0 {
-            out.stop(Reason::Done, format!("no line of the page says {text:?}"));
+            let said = said.page.said.to_lowercase();
+            let why = if said.contains(&snapshot::clean(text).to_lowercase()) {
+                format!("the page says {text:?} across several lines: find a part of it")
+            } else {
+                format!("no line of the page says {text:?}")
+            };
+            out.stop(Reason::Done, why);
         }
         Ok(out)
     }
@@ -1511,6 +1528,10 @@ impl Session {
             .collect();
             match met {
                 Some(met) if met.is_empty() => {
+                    if !out.facts.notes.is_empty() {
+                        out.stop(Reason::Changed, "something happened: see the notes");
+                        return Ok(out);
+                    }
                     let now = self.read.clone();
                     if first.is_some() && first != now {
                         out.stop(Reason::Changed, "the page changed");
@@ -1520,12 +1541,17 @@ impl Session {
                 }
                 Some(met) => {
                     // Where the text is, if what is shown has it not.
+                    let mut met = met.join(", and ");
                     if let Some((_, sought)) = &text
                         && !out.view.to_lowercase().contains(sought)
                     {
-                        out.view.push_str(&said.page.find(sought).0);
+                        let (found, count) = lines::find(&said.page.lines, sought);
+                        out.view.push_str(&found);
+                        if count == 0 {
+                            met.push_str(", across several lines: find a part of it");
+                        }
                     }
-                    out.stop(Reason::Done, met.join(", and "));
+                    out.stop(Reason::Done, met);
                     return Ok(out);
                 }
                 None => {}
