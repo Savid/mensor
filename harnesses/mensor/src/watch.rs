@@ -21,8 +21,9 @@ use rustix::process::umask;
 
 /// The longest path a Unix socket takes, as the hands' sockets are held to.
 const PATH_MAX: usize = 100;
-/// How many watchers are served at once.
-const WATCHERS: usize = 8;
+/// How many watchers are served at once: a stream for each of the 64 minds a policy may allow, their children's, and
+/// what a dashboard asks beside them.
+const WATCHERS: usize = 128;
 /// The most bytes of a watcher's request head, and the buffer each watcher is served through.
 const HEAD_MAX: usize = 8 * 1024;
 const BUFFER: usize = 16 * 1024;
@@ -56,7 +57,7 @@ pub(crate) struct Watch {
 
 impl Watch {
     /// Serves the watch socket `<folder>/<id>.sock`, mode 0600, on threads of its own, making the folder if it is not
-    /// there. `id` is the session's own, so each session's socket is its own; anything already at that path is kept.
+    /// there. `id` is the session's own, so each session's socket is its own.
     pub(crate) fn serve(folder: &Path, id: &str) -> Result<Watch, String> {
         let path = folder.join(format!("{id}.sock"));
         if path.as_os_str().len() > PATH_MAX {
@@ -67,11 +68,16 @@ impl Watch {
         }
         std::fs::create_dir_all(folder)
             .map_err(|e| format!("cannot make {}: {e}", folder.display()))?;
-        // Made 0600 from the start: the daemon runs no other thread yet, so the mask changes nothing else.
+        sweep(folder);
+        // Made 0600 from the start: the daemon runs no other thread yet, so the mask changes nothing else. It takes its
+        // name once it listens, so that no other session's `sweep` finds it refusing.
+        let new = folder.join(id);
         let before = umask(Mode::from_raw_mode(0o177));
-        let listener = UnixListener::bind(&path);
+        let listener = UnixListener::bind(&new);
         umask(before);
-        let listener = listener.map_err(|e| format!("cannot serve {}: {e}", path.display()))?;
+        let listener = listener
+            .and_then(|listener| std::fs::rename(&new, &path).map(|()| listener))
+            .map_err(|e| format!("cannot serve {}: {e}", path.display()))?;
         let watch = Watch {
             path,
             upstream: Upstream::default(),
@@ -99,6 +105,24 @@ impl Drop for Watch {
     fn drop(&mut self) {
         self.host(Host::Exited);
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Removes the sockets in `folder` that daemons killed before they could left: those named as [`Watch::serve`] names one
+/// that refuse a connection.
+fn sweep(folder: &Path) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let ours = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_suffix(".sock"))
+            .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        if ours
+            && UnixStream::connect(&path).is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
+        {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 

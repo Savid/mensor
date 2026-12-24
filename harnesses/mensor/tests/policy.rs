@@ -146,7 +146,7 @@ fn a_policy_that_cannot_run_stops_the_daemon_and_says_why() {
 }
 
 #[test]
-fn the_watch_socket_serves_eight_watchers_and_cuts_one_whose_request_drags() {
+fn the_watch_socket_serves_128_watchers_and_cuts_one_whose_request_drags() {
     let dir = tempfile::tempdir().unwrap();
     let policy = json!({"watch": dir.path().join("w")});
     let (code, reply, _) = harness(dir.path(), &policy, &["minds"]);
@@ -154,7 +154,7 @@ fn the_watch_socket_serves_eight_watchers_and_cuts_one_whose_request_drags() {
     let socket = PathBuf::from(reply["facts"]["watch"].as_str().unwrap());
     assert_eq!(socket.parent(), Some(dir.path().join("w").as_path()));
     let began = Instant::now();
-    let slow: Vec<UnixStream> = (0..8)
+    let slow: Vec<UnixStream> = (0..128)
         .map(|_| UnixStream::connect(&socket).unwrap())
         .collect();
     // Each sends a byte of its request at a time, never the whole of it.
@@ -168,10 +168,10 @@ fn the_watch_socket_serves_eight_watchers_and_cuts_one_whose_request_drags() {
         }
     });
     std::thread::sleep(Duration::from_millis(300));
-    let mut ninth = UnixStream::connect(&socket).unwrap();
-    ninth.write_all(b"GET /v1/minds HTTP/1.1\r\n\r\n").unwrap();
+    let mut last = UnixStream::connect(&socket).unwrap();
+    last.write_all(b"GET /v1/minds HTTP/1.1\r\n\r\n").unwrap();
     let mut answer = String::new();
-    ninth.read_to_string(&mut answer).unwrap();
+    last.read_to_string(&mut answer).unwrap();
     assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
     for mut stream in slow {
         stream
@@ -222,6 +222,26 @@ fn two_sessions_under_one_policy_each_serve_a_watch_socket_of_their_own_in_its_f
         // Served, with no host yet.
         assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
     }
+    // One whose daemon is killed is left, refusing, until the next session starts: it is removed, and no live one is.
+    let record = std::fs::read(one.path().join("session/daemon.json")).unwrap();
+    let pid = serde_json::from_slice::<Value>(&record).unwrap()["pid"].to_string();
+    let killed = Command::new("kill").args(["-KILL", &pid]).status();
+    assert!(killed.unwrap().success());
+    let refused = || {
+        let mut sockets = sockets.iter();
+        sockets.any(|s| UnixStream::connect(s).is_err())
+    };
+    while !refused() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (code, reply, _) = harness(one.path(), &policy, &["minds"]);
+    assert_eq!(code, 0, "{reply}");
+    let live: Vec<PathBuf> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(live.len(), 2, "{live:?}");
+    assert!(live.iter().all(|s| UnixStream::connect(s).is_ok()));
     for dir in [one.path(), two.path()] {
         let (code, _, _) = harness(dir, &policy, &["stop"]);
         assert_eq!(code, 0);

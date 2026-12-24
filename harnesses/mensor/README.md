@@ -62,10 +62,11 @@ Exit codes: 0 done, 2 bound, 3 ended, 1 error (the host or a hand did not start,
 | `compact_at` | The host's `--compact-at`: how many tokens a mind's conversation may hold before it is summed up. Set it below the smallest context of `models`: mensor's default is 150000, and a server with less refuses every request of a mind that has passed its context. |
 | `mind_tools` | The host's `--mind-tools`, a comma list, such as `spawn,wait,end`. mensor's own default if not given; `""` for none. |
 | `watch` | A short absolute folder in which each session serves a Unix socket of its own, mode 0600, through which the policy's writer reads the minds while the harness works: see Watching. None if not given; a relative one stops the daemon from starting, since each clone of a hand runs from a folder of its own. |
-| `dir` | Where the hands' directories go, relative to where the harness runs: the calling hand's directory, which it is if not given. Keep it short when a template runs a harness: see Sockets. |
+| `dir` | Where the hands' directories go, relative to where the harness runs: the calling hand's directory, which it is if not given. Best a short absolute folder outside that directory: a hand that can be cloned has its directory copied for each fork, its minds' files in it; and a template that runs a harness needs it short: see Sockets. |
 
 Under a policy that cannot run, the daemon does not start, and says why: one that names a model or hand twice, an API at
-two places, a `url` without `http://` or `https://`, or in `env` a variable the daemon was not given.
+two places, a `url` without `http://` or `https://`, or in `env` a variable the daemon was not given. A
+daemon keeps the environment of the client that started it: after a change to that, such as to `PATH`, `stop` first.
 
 ## What it keeps where
 
@@ -73,7 +74,8 @@ two places, a `url` without `http://` or `https://`, or in `env` a variable the 
   host's store (`store.sqlite`) and the logs of the host (`serve.log`) and each hand (`<mind>.log`). When it first
   makes a mind it makes a folder for the hands' directories in `dir`, named by the first number not yet taken there: `0`,
   `1`, and so on, short for the sockets. So two sessions, or a session started again in one directory, never share
-  a store or a hand's directory. A stopped deployment is not opened again. `schema` says `"sessions": "independent"`,
+  a store or a hand's directory. A stopped deployment is not opened again; to read its histories,
+  run `mensor serve --store` on a copy of its store. `schema` says `"sessions": "independent"`,
   unless a template's harness acts on something that exists once: one with `share`, or whose own `schema`, under its
   policy, does not say `independent`, as android-harness's does not, or has not said within 5 s, every harness
   asked once per policy and all by one deadline. Then it says `shared`. A `watch` folder changes nothing, since each
@@ -101,23 +103,27 @@ two places, a `url` without `http://` or `https://`, or in `env` a variable the 
 
 With `watch` set, the daemon serves `<watch>/<id>.sock`, `<id>` being the 16 hex digits that name its own folder,
 from its start until `stop`, which removes it. Two sessions under one policy, such as a hand and its clones, each
-serve their own there. `minds` says which is this session's, under `watch` in its facts. It forwards a `GET`
+serve their own there. `minds` and `mind_make` say which is this session's, under `watch` in their facts, so the history
+of the mind that made a deployment ties the two. It forwards a `GET`
 of `/v1/minds`, `/v1/minds/{m}`, `/v1/minds/{m}/history` or `/v1/minds/{m}/events`, with `?after=N` on the last two,
 to the host, with the daemon's token, and passes the host's answer back as it comes: an event stream follows the
 mind live. Any other method is answered 405, any other path 403, every request 503 until `mind_make` has started
 the host, and 502 once it has exited. Nothing that comes through it prompts, ends or makes a mind, and the token is in no answer.
 
-It answers while a `mind_ask` or `mind_wait` holds the harness: it is served on threads of its own, at most 8
-watchers at once, each with 5 s to send its whole request and a deadline on every read and write after. So a dashboard or a grader follows the minds as they work:
+It answers while a `mind_ask` or `mind_wait` holds the harness: it is served on threads of its own, at most 128
+watchers at once, each with 5 s to send its whole request and a deadline on every read and write after. An event stream
+stays open past its mind's `ended` item, and holds a place until its watcher hangs up. So a dashboard or a grader follows
+the minds as they work:
 
 ```sh
 S=$(mensor-harness --json --policy $P minds | jq -r .facts.watch)                # this session's socket
-curl --unix-socket "$S" http://mensor/v1/minds                                    # every mind here
+curl --unix-socket "$S" http://mensor/v1/minds                                    # every mind that has not ended
 curl -N --unix-socket "$S" 'http://mensor/v1/minds/justice1/events?after=0'       # justice1, as it goes
 ```
 
 The socket's whole path is held to 100 bytes, as the hands' sockets are, so `watch` has 78 at most.
-A daemon that was killed leaves its socket behind, refusing every connection.
+A daemon that was killed leaves its socket behind, refusing every connection, until the next session that serves one in
+the folder starts and removes it.
 
 ## Processes
 
@@ -128,8 +134,9 @@ however it ends.
 - **`mind_end`** asks the mind's hand to end with SIGTERM. A hand that ends stops its commands, and runs each of its
   harness sessions' `stop` at once, each killed at 12 s; a hand that has not ended within 13 s is killed with
   SIGKILL. A hand that died before, or is killed so, leaves its harness sessions running: `mind_end` runs the `stop` of
-  each, the hand's clones' too, and is bound, naming them, when one could not be made sure of. A command such a hand was
-  running may still run, as `mind_end` says: `stop` ends it, unless the daemon has to be killed.
+  each, the hand's clones' too, and is bound, naming them, when one could not be made sure of. That takes 9 s
+  more at most. A command such a hand was running may still run, as `mind_end` says: `stop` ends it, unless the daemon
+  has to be killed.
 - **The host's end**, if it dies by itself, ends its hands at once, and the request under way with an error. Every request after
   it says so too, until `stop`.
 - **`stop`** asks every hand to end the same way, and then the host, within the 5 s the kit's `stop` waits: a hand
@@ -138,8 +145,15 @@ however it ends.
 - **A `stop` during a request**, as when the hand that called it ends mid-`mind_ask`, cannot be served, since the
   daemon serves one request at a time. Past `stop --timeout`, the kit kills the daemon's group with SIGKILL: the
   host with it. The hands are outside that group, and the daemon's death sends each the SIGTERM it ends on cleanly,
-  its harness sessions and commands with it.
+  its harness sessions and commands with it. `stop` does not wait for them: they may run for some seconds after it
+  returns, longer the more deployments are inside one another.
 - **A daemon killed alone**, as by the system, likewise takes the host and every hand with it.
+- **What a killed daemon leaves**: the commands and harness sessions of a hand that had died before it. End such a session
+  with `<harness> --dir <the hand's directory>.clones/.state/<id>/<name> stop`.
+- **What nothing here ends**: a command that leaves its session, as `setsid` does; and this whole deployment, when the hand
+  that runs this harness is killed with SIGKILL, until that hand runs again or the session directory is removed. A
+  supervisor that owns every process, such as a systemd service with `KillMode=mixed` around the outermost hand, ends
+  both.
 
 ## Sockets
 

@@ -310,7 +310,7 @@ another mind"
             .map(|(_, hand, _)| hand.dir.clone())
             .unwrap_or_default();
         let again = if made.is_some() { " again" } else { "" };
-        Ok(Reply::new(Reason::Done, "")
+        let mut reply = Reply::new(Reason::Done, "")
             .view(format!(
                 "{name} is made{again}: it asks {}, and its hand {} has joined, working in {}",
                 model.name,
@@ -322,7 +322,11 @@ another mind"
                 "model": model.name,
                 "hand": template.name,
                 "dir": dir,
-            })))
+            }));
+        if let Some(watch) = &self.watch {
+            reply.facts.insert("watch".to_owned(), json!(watch.path()));
+        }
+        Ok(reply)
     }
 
     /// `mind_end`: the mind, which the host ends with its descendants, then its hand; and a wait, to `ENDING`, until
