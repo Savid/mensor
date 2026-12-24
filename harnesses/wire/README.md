@@ -15,6 +15,8 @@ wire-harness stop                                             # ends the relays
 wire-harness schema                                           # every command and its bounded input, as JSON Schema
 ```
 
+A session is in `./.wire-harness`, or where `--dir` says: a command run elsewhere starts another.
+
 One `relay` may do it all: `--listen`, the server and the rules. What `show` said of mensor behind such a relay, whose
 client cut off once and turned away twice got through the fourth time:
 
@@ -23,7 +25,7 @@ relay http://127.0.0.1:8192 to http://127.0.0.1:8191
 #1 17:04:40.260 :8192 POST /v1/chat/completions 200, sent 144 B, got 300 B, first byte 0 ms, 34 ms, reset by rule 1 after 300 B
 > POST /v1/chat/completions HTTP/1.1
 > content-type: application/json
-> authorization: Bearer [hidden, 18 B]
+> authorization: Bearer [hidden 3fa9, 18 B]
 > accept: */*
 > host: 127.0.0.1:8192
 > content-length: 144
@@ -85,12 +87,12 @@ is a script: reset one, pass one, answer two with 529.
 |---|---|---|
 | `reset` | The connection is reset (RST) on both sides: before the server gets the request, or once `after` bytes of the answer's body have passed, exactly | `after` |
 | `close` | The same with an orderly close (FIN): a body of no stated length then looks whole | `after` |
-| `hold` | Nothing passes either way and neither side is told, as when a network goes silent: for `ms`, a delay, or until the rules change or the client leaves | `after`, `ms` |
-| `lose` | The server gets the request and answers; the client gets none of it, and a reset. So a client that tries again asks twice for what was done once | |
-| `status` | The client is answered in the server's place, which never gets the request | `status`, `headers`, `body` |
+| `hold` | Nothing passes either way and neither side is told, as when a network goes silent: for `ms`, a delay, or until the rules change or the client closes its side. One piece already on its way may still pass | `after`, `ms` |
+| `lose` | The server gets the request and answers; the client gets none of it but a `100 Continue`, and a reset. So a client that tries again asks twice for what was done once | |
+| `status` | The client is answered in the server's place, which never gets the request, though it must be there to connect to | `status`, `headers`, `body` |
 | `pass` | Nothing: the exchange is left alone, and no later rule takes it | |
 
-`match` is plain text, not a pattern, looked for in `METHOD PATH?QUERY`. `times` is how many exchanges the rule takes,
+`match` is plain text, not a pattern, looked for in `METHOD PATH?QUERY` as the client sent it. `times` is how many exchanges the rule takes,
 1 if not given. `after` counts the body without the sizes of its chunks, and as it is on the wire if it is compressed; 0
 is right after the head. For what is not HTTP, it counts all the server sent. A rule whose bytes never came says so on
 the exchange's line.
@@ -117,7 +119,8 @@ What does differ, and cannot be helped or is worth it:
 - While a rule may yet take a request, and for `https://` always, a request's head goes on once it is whole.
 - A segment may be split or joined on the way, as on any network. A relay holds a buffer more, so a slow client slows
   its server a little later.
-- 500 connections are open at once; more wait to be accepted.
+- 150 connections are open at once; more wait to be accepted.
+- TCP's urgent data, which hardly anything uses, is not passed.
 
 HTTP/1.1 is told apart into exchanges, and a WebSocket's messages with it, `permessage-deflate` undone. HTTP/2 without TLS,
 gRPC and what is not HTTP pass as raw bytes, a connection one exchange, which `reset`, `close` and `hold` take. An
@@ -128,15 +131,22 @@ to the relay without TLS, so no certificate authority of the relay's own is need
 ## Credentials
 
 The value of a header or query parameter named for a credential (`authorization`, `cookie`, `x-api-key`, `?key=`,
-`access_token` and the like), of any header that begins with `Bearer` or `Basic`, and of a WebSocket subprotocol that
-carries one, is shown as `[hidden, 51 B]`. That value is hidden wherever else the same exchange repeats it: in its
-bodies, messages and close reason. A credential that is only in a body, such as a login's answer, is shown: it is what
-was sent. Nothing that passed is written to a file or a log. It is in the daemon's memory until `stop`.
+`access_token`, `accessKey` and the like), of any header that begins with `Bearer` or `Basic`, and of a WebSocket
+subprotocol that carries one, is shown as `[hidden 3fa9, 51 B]`: the same digits, within a session, for the same value,
+so a token that changed shows as changed. That value is hidden wherever else the same exchange repeats it as it was or
+percent-decoded, if it has 6 bytes or more: in other headers, the path, bodies, messages and close reasons. In what is
+not read as HTTP, on a `tcp://` relay too, each line like a header or a request's first is shown the same way.
+
+A credential that is only in a body, such as a login's answer, is shown: it is what was sent. So is one in another form,
+such as a password a server took out of `Basic`, or in what is no text. Nothing that passed is written to a file or a
+log. It is in the daemon's memory until `stop`.
 
 ## What is kept
 
 The latest 1000 exchanges; 256 KiB of each body, from its start; 256 KiB of a WebSocket's messages, the latest, 4 KiB
-of each; and 64 MiB in all, past which the oldest lose their bodies. `show` gives the start of each body, unpacked if it
+of each; and 64 MiB in all, past which the oldest lose their heads
+and bodies. When 1000 are open, or 100 requests of one connection wait for answers, what else comes on a connection
+passes and is one exchange, not told apart. `show` gives the start of each body, unpacked if it
 is gzip or deflate, and says how to ask for more: `show --exchange 3 --part response --from 1000`. For a WebSocket,
 `--from` is a message's number. One call shows at most 50 exchanges, and past about 12 KB each is its line alone.
 
@@ -168,5 +178,5 @@ cargo test -p wire-harness                               # needs openssl, for a 
 
 Dependencies beside harness-kit and serde_json, all in the workspace's lock before it: `rustls` with ring and
 `rustls-native-certs`, for an `https://` server; `httparse`, to read heads; `miniz_oxide`, to show what gzip and deflate
-hold; and `rustix`, to wait on two sockets at once, to reset one, and for the limit on open files, without `unsafe`. No
+hold; and `rustix`, to wait on two sockets at once and to reset one, without `unsafe`. No
 async runtime: two threads a connection, which block.

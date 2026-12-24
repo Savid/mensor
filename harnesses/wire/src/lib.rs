@@ -34,9 +34,8 @@ const RELAYS_MAX: usize = 16;
 const RULES_MAX: usize = 32;
 /// How long `show` waits unless told, in ms.
 const WAIT_MS: u64 = 30_000;
-/// The most exchanges shown at once, and those shown when nothing is new.
+/// The most exchanges shown at once.
 const SHOWN_MAX: usize = 50;
-const LATEST: usize = 5;
 /// About the most bytes shown at once: past it an exchange is its line alone.
 const VIEW_MAX: usize = 12_000;
 /// About the most bytes of bodies shown at once, of each direction.
@@ -133,10 +132,11 @@ client does when the network fails.";
             shared: Arc::default(),
             relays: Vec::new(),
             listen: policy.text("listen").unwrap_or(LISTEN).to_owned(),
+            // An IPv6 address as a URL has it, in brackets, or without.
             to: policy
                 .texts("to")
                 .into_iter()
-                .map(str::to_ascii_lowercase)
+                .map(|to| to.to_ascii_lowercase().replace(['[', ']'], ""))
                 .collect(),
             tls: None,
         })
@@ -164,7 +164,7 @@ impl Wire {
         let rules = rules(args)?;
         let listen = args.int("listen").and_then(|port| u16::try_from(port).ok());
         let stands = |relay: &&Arc<Relay>| listen.is_none_or(|port| port == relay.port);
-        let mut same = self.relays.iter().filter(|r| r.server.url == server.url);
+        let mut same = (self.relays.iter()).filter(|relay| relay.server.is(&server, tls));
         if let Some(relay) = same.find(stands).cloned() {
             return self.set(&relay, rules);
         }
@@ -200,7 +200,7 @@ impl Wire {
             server.tls.clone_from(&self.tls);
         }
         // Checked before anything listens, so that a refusal does nothing.
-        self.breakable(rules.as_deref())?;
+        self.breakable(None, rules.as_deref())?;
         match relay::listen(address, listen.unwrap_or(0), server, &self.shared) {
             Ok(relay) => {
                 self.relays.push(Arc::clone(&relay));
@@ -213,13 +213,18 @@ impl Wire {
         }
     }
 
-    /// Whether each open exchange `rules` name is there to break.
-    fn breakable(&self, rules: Option<&[Asked]>) -> Result<(), String> {
+    /// Whether each exchange `rules` name is open on the relay at `port`; none is on one yet to be.
+    fn breakable(&self, port: Option<u16>, rules: Option<&[Asked]>) -> Result<(), String> {
         let mut state = self.shared.state();
         for id in rules.into_iter().flatten().filter_map(|rule| rule.exchange) {
             let x = known(&mut state, id)?;
             if x.ended.is_some() {
                 return Err(format!("exchange {id} has ended: {}", view::line(x)));
+            }
+            let link = x.link;
+            let conn = state.links.get(&link).and_then(|link| link.conn.upgrade());
+            if conn.map(|conn| conn.port()) != port {
+                return Err(format!("exchange {id} is not this relay's"));
             }
         }
         Ok(())
@@ -227,7 +232,7 @@ impl Wire {
 
     /// Gives `relay` the rules asked for, if any were, in place of those it had, and shows what is new.
     fn set(&self, relay: &Relay, rules: Option<Vec<Asked>>) -> Result<Reply, String> {
-        self.breakable(rules.as_deref())?;
+        self.breakable(Some(relay.port), rules.as_deref())?;
         if let Some(rules) = rules {
             let mut state = self.shared.state();
             let held = state.drop_rules(relay.port);
@@ -264,7 +269,7 @@ impl Wire {
             drop(state);
             for (conn, id) in now {
                 // Severed, the connection ends its threads by itself.
-                let _ = conn.act(id, ARRIVE);
+                let _ = conn.act(id, Some(ARRIVE));
             }
             for latch in held {
                 latch.release();
@@ -306,7 +311,12 @@ impl Wire {
             (None, None, Some(_)) => {
                 return Err("from goes with part: whether request or response".to_owned());
             }
-            (Some(part), _, _) => view::alone(x, part, start),
+            (Some(_), Some(_), _) => {
+                return Err(
+                    "a WebSocket has messages, not a body: from is the first to show".to_owned(),
+                );
+            }
+            (Some(part), None, _) => view::alone(x, part, start),
             (None, _, None) => view::whole(x, &[], view::PART_ALONE / 2),
         };
         Ok(Reply::new(Reason::Done, "").view(view))
@@ -357,15 +367,10 @@ impl Wire {
         let fresh = |x: &&Exchange| x.news || x.seen.is_none() || x.ended.is_none();
         let found: Vec<&Exchange> = state.exchanges.iter().filter(fresh).collect();
         if found.is_empty() {
-            let all = &state.exchanges;
-            out.push_str(if all.is_empty() {
-                "no exchange yet\n"
-            } else {
-                "nothing new; the latest:\n"
-            });
-            for x in all.iter().skip(all.len().saturating_sub(LATEST)) {
-                let _ = writeln!(out, "{}", view::line(x));
-            }
+            let _ = match state.exchanges.back() {
+                Some(last) => writeln!(out, "nothing new since #{}", last.id),
+                None => writeln!(out, "no exchange yet"),
+            };
         }
         let cut = found.len().saturating_sub(SHOWN_MAX);
         if cut > 0 {
@@ -425,7 +430,7 @@ fn rule_spec() -> Spec {
         .field(Field::int("after", "Bytes of the response's body let through first.", 0, MANY))
         .field(Field::int("ms", "How long to hold; until the rules change if not given.", 1, ACTION_MAX_MS))
         .field(Field::int("status", "Such as 529.", 200, 599))
-        .field(Field::texts("headers", "For status, each \"name: value\".", 16, (3, 1000)))
+        .field(Field::texts("headers", "For status, each \"name: value\"; its length and connection are set for you.", 16, (3, 1000)))
         .field(Field::text("body", "For status.", 1, 16_384))
         .field(Field::int("exchange", "Break this open one, now or after `after` more bytes.", 1, MANY))
 }

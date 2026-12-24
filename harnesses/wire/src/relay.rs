@@ -9,7 +9,6 @@ use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use rustls::ClientConfig;
 
 use crate::frames::Frames;
@@ -20,15 +19,12 @@ use crate::record::{self, Act, Hold, Kind, Shared, State, Talk};
 
 /// The most bytes read at once, in each direction of each connection.
 const BUFFER: usize = 64 * 1024;
-/// The most connections open at once. Past it more wait to be accepted.
-pub(crate) const CONNECTIONS_MAX: usize = 500;
-/// The open files those take, two sockets and two pipes each, and room for the rest.
-const FILES: u64 = 6 * CONNECTIONS_MAX as u64 + 100;
+/// The most connections open at once, for the six files each takes and the 1024 a process most often may open. Past it
+/// more wait to be accepted.
+pub(crate) const CONNECTIONS_MAX: usize = 150;
 /// How an exchange ends whose server reset the connection.
 const RESET: &str = "the server reset the connection";
 const STACK: usize = 512 * 1024;
-/// How long what was passed on is given to arrive before a reset.
-const ARRIVE: Duration = Duration::from_secs(10);
 
 /// Where a relay passes its connections.
 #[derive(Clone, Debug)]
@@ -44,6 +40,12 @@ pub(crate) struct Server {
 }
 
 impl Server {
+    /// Whether `other`, spoken to with TLS or not, is the same.
+    pub(crate) fn is(&self, other: &Server, tls: bool) -> bool {
+        let of = |s: &Server| (s.port, s.http);
+        self.host == other.host && of(self) == of(other) && self.tls.is_some() == tls
+    }
+
     /// The `Host` its requests are given: an `https://` server is most often one of many at its address, told apart by
     /// that.
     fn name(&self) -> Option<String> {
@@ -75,18 +77,6 @@ pub(crate) fn listen(
     server: Server,
     shared: &Arc<Shared>,
 ) -> std::io::Result<Arc<Relay>> {
-    // As many files as the connections take, if the system lets it.
-    let limit = getrlimit(Resource::Nofile);
-    if limit.current.is_some_and(|now| now < FILES) {
-        let wanted = limit.maximum.map_or(FILES, |most| most.min(FILES));
-        let _ = setrlimit(
-            Resource::Nofile,
-            Rlimit {
-                current: Some(wanted),
-                maximum: limit.maximum,
-            },
-        );
-    }
     let listener = TcpListener::bind((address, port))?;
     let relay = Arc::new(Relay {
         port: listener.local_addr()?.port(),
@@ -122,6 +112,7 @@ fn accept(listener: &TcpListener, relay: &Arc<Relay>, shared: &Arc<Shared>) {
 
 /// One connection, from its client's to its end.
 fn connection(client: TcpStream, link: u64, relay: &Arc<Relay>, shared: &Arc<Shared>) {
+    let began = Instant::now();
     let Ok(client) = End::client(client) else {
         return;
     };
@@ -134,9 +125,11 @@ fn connection(client: TcpStream, link: u64, relay: &Arc<Relay>, shared: &Arc<Sha
             let mut state = shared.state();
             let x = state.open(
                 link,
-                format!(":{} connection", relay.port),
+                &format!(":{} connection", relay.port),
                 Hidden::default(),
             );
+            x.at -= began.elapsed();
+            x.began = began;
             let id = x.id;
             state.end(id, format!("cannot connect to {}: {error}", server.url));
             drop(state);
@@ -197,6 +190,8 @@ struct Read {
     /// How many there are, and whether they pass.
     used: usize,
     pass: bool,
+    /// What passes if they do not: an answer before the one a rule keeps back.
+    instead: Vec<u8>,
     /// An exchange they end.
     ends: Option<u64>,
     /// An exchange whose rule acts after them.
@@ -215,6 +210,11 @@ pub(crate) struct Conn {
 }
 
 impl Conn {
+    /// The port of its relay.
+    pub(crate) fn port(&self) -> u16 {
+        self.relay.port
+    }
+
     /// Passes on what the client sends.
     fn up(&self) {
         let mut up = Up {
@@ -228,14 +228,14 @@ impl Conn {
         };
         let mut buffer = vec![0; BUFFER];
         loop {
-            match self.client.read(&mut buffer, &self.cut) {
-                Ok(0) => return self.client_closed(&up.head),
+            match self.client.read(&mut buffer, None, &self.cut) {
+                Ok(0) => return self.client_closed(&up),
                 Ok(read) => {
                     if self.requests(&mut up, &buffer[..read]).is_err() {
                         return;
                     }
                 }
-                Err(Stop::Cut) => return,
+                Err(Stop::Cut | Stop::Other) => return,
                 Err(Stop::Failed(_)) => return self.client_gone("the client reset the connection"),
             }
         }
@@ -248,6 +248,11 @@ impl Conn {
         loop {
             let rest = &bytes[at..];
             if up.messages.idle() && !up.raw && !rest.is_empty() {
+                let crowded = up.head.is_empty() && self.shared.state().crowded(self.link);
+                if crowded && self.shared.state().link(self.link).raw.is_none() {
+                    self.pass(&mut out)?;
+                    self.raw("more requests at once than are followed", &[], false)?;
+                }
                 self.begin(up);
             }
             if up.raw {
@@ -279,6 +284,10 @@ impl Conn {
                 Step::Lost(begun) if begun.is_empty() => {
                     out.extend_from_slice(if sends { piece } else { &[] });
                     up.raw = true;
+                    // Where its next request begins is not known, so an answer given to this is the last.
+                    if let Some((_, _, close)) = &mut up.answers {
+                        *close = true;
+                    }
                     self.answered(up)?;
                 }
                 Step::Lost(begun) => {
@@ -314,10 +323,6 @@ impl Conn {
         }
         up.raw = true;
         up.exchange = raw.or(up.exchange);
-        let x = up.exchange.and_then(|id| state.exchange(id));
-        up.frames = x
-            .filter(|x| x.talk.is_some())
-            .map(|x| Frames::new(deflates(&x.answer.head)));
     }
 
     /// Records bytes of the client's.
@@ -326,12 +331,27 @@ impl Conn {
         let Some(x) = up.exchange.and_then(|id| state.exchange(id)) else {
             return;
         };
-        x.request.add(bytes);
-        if let (Some(frames), Some(talk)) = (&mut up.frames, &mut x.talk) {
+        if x.ended.is_some() {
+            return;
+        }
+        if let Some(talk) = &mut x.talk {
+            // What it sent before the answer that made it a WebSocket is in its body.
+            let early = &x.request;
+            let frames = up.frames.get_or_insert_with(|| {
+                let mut frames = Frames::new(deflates(&x.answer.head));
+                for message in frames.read(&early.body) {
+                    talk.add(true, message);
+                }
+                frames
+            });
             for message in frames.read(bytes) {
                 talk.add(true, message);
             }
+            x.request.count(bytes);
+        } else {
+            x.request.add(bytes);
         }
+        state.trim();
     }
 
     /// Records a request, and has the rule that takes it, if one does, act on it. What goes on to the server joins
@@ -345,11 +365,15 @@ impl Conn {
         let shown = hidden.head(&head.raw);
         let mut state = self.shared.state();
         let rule = if up.whole {
-            state.pick(self.relay.port, &line, true)
+            state.pick(
+                self.relay.port,
+                &format!("{} {}", head.method, head.target),
+                true,
+            )
         } else {
             None
         };
-        let x = state.open(self.link, line, hidden);
+        let x = state.open(self.link, &line, hidden);
         let id = x.id;
         x.method.clone_from(&head.method);
         x.request.head = shown;
@@ -377,7 +401,7 @@ impl Conn {
                 // A client that waits to be asked for the body is told now, and not asked.
                 return if waits { self.answered(up) } else { Ok(()) };
             }
-            self.act(id, ARRIVE)?;
+            self.act(id, None)?;
             self.gate()?;
         }
         match self.relay.server.name() {
@@ -392,13 +416,22 @@ impl Conn {
     fn raw(&self, what: &str, begun: &[u8], whole: bool) -> Result<u64, Stop> {
         let line = format!(":{} {what}", self.relay.port);
         let mut state = self.shared.state();
+        // The server may have spoken first.
+        if let Some(id) = state.link(self.link).raw {
+            if let Some(x) = state.exchange(id) {
+                x.request.add(begun);
+            }
+            return Ok(id);
+        }
         let rule = if whole {
-            state.pick(self.relay.port, &line, false)
+            state.pick(self.relay.port, what, false)
         } else {
             None
         };
-        let x = state.open(self.link, line, Hidden::default());
+        let x = state.open(self.link, &line, Hidden::default());
         let id = x.id;
+        x.request.loose = true;
+        x.answer.loose = true;
         x.request.add(begun);
         x.due = rule.as_ref().and_then(|(_, act)| act.after);
         x.rule.clone_from(&rule);
@@ -406,7 +439,7 @@ impl Conn {
         drop(state);
         self.shared.tell();
         if rule.is_some_and(|(_, act)| act.after.is_none()) {
-            self.act(id, ARRIVE)?;
+            self.act(id, None)?;
             self.gate()?;
         }
         Ok(id)
@@ -440,11 +473,12 @@ impl Conn {
         self.shared.until(None, |state| {
             let next = state.link(self.link).pending.front() == Some(&id);
             let over = state.exchange(id).is_none_or(|x| x.ended.is_some());
-            (next || over || self.cut.released()).then_some(())
+            let closing = state.link(self.link).closing;
+            (next || over || closing || self.cut.released()).then_some(())
         });
         let mut state = self.shared.state();
-        if state.link(self.link).pending.front() != Some(&id) {
-            return Err(Stop::Cut);
+        if state.link(self.link).closing || state.link(self.link).pending.front() != Some(&id) {
+            return Ok(());
         }
         let (head, body) = &act.answer;
         let mut answer = head.clone();
@@ -472,7 +506,6 @@ impl Conn {
             id,
             format!("answered by rule {rule}: the server never got it"),
         );
-        state.link(self.link).pending.pop_front();
         drop(state);
         self.shared.tell();
         if close {
@@ -491,7 +524,7 @@ impl Conn {
         };
         let mut buffer = vec![0; BUFFER];
         loop {
-            match self.server.read(&mut buffer, &self.cut) {
+            match self.server.read(&mut buffer, Some(&self.client), &self.cut) {
                 Ok(0) => return self.server_closed(&down),
                 Ok(read) => {
                     if self.answers(&mut down, &buffer[..read]).is_err() {
@@ -499,6 +532,7 @@ impl Conn {
                     }
                 }
                 Err(Stop::Cut) => return,
+                Err(Stop::Other) => return self.client_gone("the client reset the connection"),
                 Err(Stop::Failed(error)) if error.kind() == ErrorKind::ConnectionReset => {
                     return self.server_gone(RESET);
                 }
@@ -523,7 +557,8 @@ impl Conn {
             drop(state);
             let piece = &bytes[at..at + read.used];
             at += read.used;
-            if read.pass && !piece.is_empty() {
+            let piece = if read.pass { piece } else { &read.instead };
+            if !piece.is_empty() {
                 let written = self.client.write(piece, &self.cut);
                 if let Err(Stop::Failed(_)) = &written {
                     self.client_gone("the client left");
@@ -534,7 +569,7 @@ impl Conn {
                 self.complete(id)?;
             }
             if let Some(id) = read.acts {
-                self.act(id, ARRIVE)?;
+                self.act(id, None)?;
             }
             if read.used == 0 && read.ends.is_none() && read.acts.is_none() {
                 return Ok(());
@@ -553,7 +588,10 @@ impl Conn {
             let link = state.link(self.link);
             let (next, raw) = (link.pending.front().copied(), link.raw);
             let Some(id) = next else {
-                if !rest.is_empty() {
+                // Line ends between answers are nobody's.
+                if raw.is_none() && rest.iter().all(|b| matches!(b, b'\r' | b'\n')) {
+                    read.used += rest.len();
+                } else {
                     let id = raw.unwrap_or_else(|| self.unasked(state));
                     read_raw(state, id, down, rest, &mut read);
                 }
@@ -576,10 +614,17 @@ impl Conn {
                     down.messages.body(head.answer_body(&x.method));
                     down.interim = head.status < 200 && head.status != 101;
                     if down.interim {
+                        if x.lost() {
+                            read.instead.extend_from_slice(&head.raw);
+                        }
                         continue;
                     }
                     x.status = Some(head.status);
                     x.first = Some(down.began.saturating_duration_since(x.began));
+                    // It may have left, or only have no more to send.
+                    if self.client.closed() {
+                        x.whole = "complete, but the client had closed its side before the answer";
+                    }
                     x.answer.head = x.hidden.head(&head.raw);
                     x.answer.coding = head.value("content-encoding");
                     let changed = head.status == 101
@@ -588,7 +633,8 @@ impl Conn {
                         x.talk = Some(Talk::default());
                         down.frames = Some(Frames::new(deflates(&x.answer.head)));
                     }
-                    let acts = x.room() == 0;
+                    // What follows a change of protocol has no end to wait for.
+                    let acts = x.room() == 0 || changed && x.lost();
                     if changed {
                         self.change(state, down, id);
                     }
@@ -599,7 +645,9 @@ impl Conn {
                 }
                 Step::Body => {
                     x.answer.add(&rest[..used]);
-                    if x.room() == 0 {
+                    let full = x.room() == 0;
+                    state.trim();
+                    if full {
                         read.acts = Some(id);
                         return read;
                     }
@@ -615,7 +663,12 @@ impl Conn {
                     } else {
                         &begun
                     });
+                    let lost = x.lost();
                     self.change(state, down, id);
+                    if lost {
+                        read.acts = Some(id);
+                        return read;
+                    }
                 }
             }
         }
@@ -627,12 +680,19 @@ impl Conn {
         link.raw = Some(id);
         link.pending.pop_front();
         down.messages = Messages::new(false);
+        if let Some(x) = state.exchange(id) {
+            x.request.loose = true;
+            x.answer.loose = true;
+        }
     }
 
     /// Records bytes the server sent with no request to answer.
     fn unasked(&self, state: &mut State) -> u64 {
         let line = format!(":{} sent by the server unasked", self.relay.port);
-        let id = state.open(self.link, line, Hidden::default()).id;
+        let x = state.open(self.link, &line, Hidden::default());
+        x.request.loose = true;
+        x.answer.loose = true;
+        let id = x.id;
         state.link(self.link).raw = Some(id);
         id
     }
@@ -642,24 +702,26 @@ impl Conn {
         let mut state = self.shared.state();
         if state.exchange(id).is_some_and(|x| x.lost()) {
             drop(state);
-            return self.act(id, ARRIVE);
+            return self.act(id, None);
         }
-        state.end(id, "complete");
-        state.link(self.link).pending.pop_front();
+        let whole = state.exchange(id).map_or("", |x| x.whole);
+        state.end(id, whole);
         drop(state);
         self.shared.tell();
         Ok(())
     }
 
     /// Has the rule that took the exchange `id` act on it now. What was passed back is given `most` to arrive before a
-    /// reset.
-    pub(crate) fn act(&self, id: u64, most: Duration) -> Result<(), Stop> {
+    /// reset, or if none, as long as the client is there.
+    pub(crate) fn act(&self, id: u64, most: Option<Duration>) -> Result<(), Stop> {
         let mut state = self.shared.state();
-        let Some(x) = state.exchange(id) else {
+        let live: Vec<u64> = state.rules.iter().map(|rule| rule.id).collect();
+        let Some(x) = state.exchange(id).filter(|x| x.ended.is_none()) else {
             return Ok(());
         };
         x.due = None;
-        let Some((rule, act)) = x.rule.clone() else {
+        // Other rules may have come since it was taken.
+        let Some((rule, act)) = x.rule.clone().filter(|(rule, _)| live.contains(rule)) else {
             return Ok(());
         };
         let place = match act.after {
@@ -672,28 +734,47 @@ impl Conn {
                 x.held = act.ms.is_none();
                 x.news |= x.held;
                 let until = act.ms.map(|ms| Instant::now() + Duration::from_millis(ms));
-                state.link(self.link).hold = Some(Hold {
+                let hold = Hold {
                     exchange: id,
                     rule,
                     latch,
                     since: Instant::now(),
                     until,
-                });
+                };
+                // Who waits on one it takes over waits on it from here.
+                if let Some(old) = state.link(self.link).hold.replace(hold) {
+                    old.latch.release();
+                }
             }
             Kind::Close => {
                 state.end(id, format!("closed by rule {rule} {place}"));
                 drop(state);
+                self.end_all(&format!("closed with #{id} by rule {rule}"));
                 self.close();
                 return Ok(());
             }
             Kind::Reset | Kind::Lose | Kind::Status | Kind::Pass => {
-                let how = match act.kind {
-                    Kind::Lose => format!("reset by rule {rule}, the answer kept from the client"),
+                let mut how = match act.kind {
+                    Kind::Lose => {
+                        format!(
+                            "the server answered, and the client got only a reset, by rule {rule}"
+                        )
+                    }
                     _ => format!("reset by rule {rule} {place}"),
                 };
+                if act.kind == Kind::Lose && x.status.is_none() {
+                    how = format!(
+                        "the server did not answer, and the client got a reset, by rule {rule}"
+                    );
+                }
+                // Nothing more passes while what did arrives.
+                state.link(self.link).closing = true;
                 drop(state);
-                self.client.arrive(most, &self.cut);
+                if !self.client.arrive(most, &self.cut) {
+                    how.push_str(", not all of which had arrived");
+                }
                 self.shared.state().end(id, how);
+                self.end_all(&format!("reset with #{id} by rule {rule}"));
                 self.client.reset_on_close();
                 self.server.reset_on_close();
                 self.sever();
@@ -720,14 +801,15 @@ impl Conn {
                 Held::Released | Held::Late => {
                     let mut state = self.shared.state();
                     let now = &mut state.link(self.link).hold;
+                    // Another may have taken it over.
                     if now
                         .as_ref()
                         .is_some_and(|now| Arc::ptr_eq(&now.latch, &hold.latch))
                     {
                         *now = None;
-                    }
-                    if let Some(x) = state.exchange(hold.exchange) {
-                        x.held = false;
+                        if let Some(x) = state.exchange(hold.exchange) {
+                            x.held = false;
+                        }
                     }
                     drop(state);
                     self.shared.tell();
@@ -742,11 +824,11 @@ impl Conn {
         self.shared.tell();
     }
 
-    /// Closes both sides, once all that was written has gone out. What still comes is dropped.
+    /// Closes both sides. What still comes is dropped.
     fn close(&self) {
         self.shared.state().link(self.link).closing = true;
-        self.client.finish(&self.cut);
-        self.server.finish(&self.cut);
+        self.client.finish_now(false);
+        self.server.finish_now(true);
         self.shared.tell();
     }
 
@@ -778,8 +860,8 @@ impl Conn {
         self.sever();
     }
 
-    /// The client closed its side, `head` the part of a request it had sent that was not passed on.
-    fn client_closed(&self, head: &[u8]) {
+    /// The client closed its side: `up.head` is the part of a request it had sent that was not passed on.
+    fn client_closed(&self, up: &Up) {
         let hold = self.shared.state().link(self.link).hold.clone();
         if let Some(hold) = hold
             && hold.until.is_none()
@@ -787,12 +869,21 @@ impl Conn {
         {
             return self.left(&hold);
         }
-        if self.pass(&mut head.to_vec()).is_err() || self.gate().is_err() {
+        if self.pass(&mut up.head.clone()).is_err() || self.gate().is_err() {
             return;
+        }
+        // A request it began and never ended is on record too.
+        if let Some(begun) = up.messages.begun().filter(|_| !up.raw) {
+            let _ = self.raw("part of a request", begun, false);
         }
         let mut state = self.shared.state();
         let link = state.link(self.link);
         link.client_closed = true;
+        // One a rule was to answer once it was whole, which it will not be now.
+        if let Some(id) = up.exchange.filter(|_| up.answers.is_some()) {
+            state.end(id, "the client closed before its request's end");
+        }
+        let link = state.link(self.link);
         let (closing, over, raw) = (link.closing, link.server != record::Server::Open, link.raw);
         if let Some(id) = raw.filter(|_| over) {
             closed(&mut state, id, "the server first");
@@ -803,6 +894,10 @@ impl Conn {
         }
         self.server.finish(&self.cut);
         self.shared.tell();
+        // It may reset what it has closed, which is the server's to see.
+        if self.client.gone(&self.cut) {
+            self.client_gone("the client reset the connection");
+        }
     }
 
     /// The server closed its side.
@@ -827,6 +922,14 @@ impl Conn {
             return self.server_gone(RESET);
         }
         link.server = record::Server::Closed;
+        // A rule that keeps an answer back does so to one cut short too.
+        let front = link.pending.front().copied();
+        if let Some(id) = front.filter(|&id| state.exchange(id).is_some_and(|x| x.lost())) {
+            drop(state);
+            let _ = self.act(id, None);
+            return;
+        }
+        let link = state.link(self.link);
         let (raw, left, next) = (link.raw, link.client_closed, link.pending.front().copied());
         if let Some(id) = next.filter(|_| down.messages.to_close()) {
             drop(state);
@@ -835,13 +938,21 @@ impl Conn {
             }
             state = self.shared.state();
         }
-        for id in std::mem::take(&mut state.link(self.link).pending) {
+        for id in state.link(self.link).pending.clone() {
             let answered = state.exchange(id).is_some_and(|x| x.status.is_some());
+            let rule = state.exchange(id).and_then(|x| x.rule.clone());
+            if let Some((rule, _)) = rule.filter(|(_, act)| act.kind == Kind::Status) {
+                state.end(
+                    id,
+                    format!("the connection closed before rule {rule} answered it"),
+                );
+                continue;
+            }
             state.end(
                 id,
                 match (left, answered) {
-                    (true, _) => "the client left",
-                    (false, true) => "the server closed before its answer's end",
+                    (_, true) => "the server closed before its answer's end",
+                    (true, false) => "the client left",
                     (false, false) => "the server closed without answering",
                 },
             );
@@ -864,7 +975,7 @@ impl Conn {
         if self.gate().is_err() {
             return;
         }
-        self.client.arrive(ARRIVE, &self.cut);
+        self.client.arrive(None, &self.cut);
         self.end_all(how);
         self.client.reset_on_close();
         self.sever();
@@ -874,7 +985,7 @@ impl Conn {
     fn over(&self) {
         let mut state = self.shared.state();
         for id in state.open_on(self.link) {
-            closed(&mut state, id, "before it was answered");
+            closed(&mut state, id, "before its answer's end");
         }
         drop(state);
         self.shared.tell();
@@ -902,18 +1013,25 @@ fn read_raw(state: &mut State, id: u64, down: &mut Down, bytes: &[u8], read: &mu
         read.used += bytes.len();
         return;
     };
+    if x.ended.is_some() {
+        read.used += bytes.len();
+        return;
+    }
     let used = usize::try_from(x.room())
         .unwrap_or(usize::MAX)
         .min(bytes.len());
     x.first.get_or_insert_with(|| x.began.elapsed());
-    x.answer.add(&bytes[..used]);
     if let (Some(frames), Some(talk)) = (&mut down.frames, &mut x.talk) {
         for message in frames.read(&bytes[..used]) {
             talk.add(false, message);
         }
+        x.answer.count(&bytes[..used]);
+    } else {
+        x.answer.add(&bytes[..used]);
     }
     read.used += used;
     read.acts = (x.room() == 0).then_some(id);
+    state.trim();
 }
 
 /// Whether an answer's head agrees to compress a WebSocket's messages.

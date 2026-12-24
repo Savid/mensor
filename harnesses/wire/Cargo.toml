@@ -21,9 +21,8 @@ harness-kit.workspace = true
 httparse = "1.10"
 # gzip and deflate bodies and WebSocket messages, inflated for the record alone.
 miniz_oxide = "0.9"
-# `event` to wait on two sockets and a cut at once, `net` for the linger that makes a close a reset, and `process` for
-# the limit on open files.
-rustix = { workspace = true, features = ["std", "event", "net", "process"] }
+# `event` to wait on two sockets and a cut at once, and `net` for the linger that makes a close a reset.
+rustix = { workspace = true, features = ["std", "event", "net"] }
 # TLS to an https:// server, with the system's certificates.
 rustls = { workspace = true, features = ["tls12"] }
 rustls-native-certs.workspace = true

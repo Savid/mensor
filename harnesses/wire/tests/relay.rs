@@ -283,8 +283,13 @@ fn a_reset_comes_after_exactly_the_bytes_the_rule_says() {
         let client = connect(port);
         (&client).write_all(b"GET /s HTTP/1.1\r\n\r\n").unwrap();
         // A client that is slow to read gets them all the same.
+        let mut got = vec![0; 200_000];
         std::thread::sleep(Duration::from_millis(100));
-        let (got, reset) = rest(&client);
+        let first = (&client).read(&mut got).unwrap();
+        got.truncate(first);
+        std::thread::sleep(Duration::from_millis(300));
+        let (more, reset) = rest(&client);
+        got.extend(more);
         assert!(reset);
         assert_eq!(String::from_utf8(got).unwrap().matches('x').count(), after);
         let line = wait(&mut wire, 1);
@@ -401,7 +406,7 @@ fn a_reset_before_the_server_and_one_after_it_differ_in_what_the_server_got() {
         }
         assert_eq!(rest(&client), (Vec::new(), does != "close"), "{does}");
         let line = wait(&mut wire, 1);
-        assert_eq!(line.contains(" 200, sent 2 B, got 5 B"), reaches, "{line}");
+        assert_eq!(line.contains("the server answered"), reaches, "{line}");
     }
 }
 
@@ -460,6 +465,115 @@ fn a_hold_ends_when_cleared_or_timed_out_or_the_client_leaves() {
         left.contains("the client left, held ") && left.contains(" ms by rule 4"),
         "{left}"
     );
+}
+
+#[test]
+fn rules_that_go_leave_nothing_held() {
+    let (mut wire, port) = served("http", hello);
+    // Two holds on one connection, the second taking it over.
+    rules(
+        &mut wire,
+        &json!([{"do": "hold", "after": 2}, {"do": "hold"}]),
+    );
+    let mut client = connect(port);
+    for _ in 0..2 {
+        client.write_all(b"GET /h HTTP/1.1\r\n\r\n").unwrap();
+        wait(&mut wire, 1);
+    }
+    rules(&mut wire, &json!([]));
+    let mut reader = BufReader::new(client);
+    assert!(message(&mut reader).unwrap().ends_with("hello"));
+    assert!(message(&mut reader).unwrap().ends_with("hello"));
+    // Rules that go as one of them takes an exchange.
+    for i in 0..300 {
+        rules(&mut wire, &json!([{"do": "hold"}]));
+        let mut client = connect(port);
+        client.write_all(b"GET /h HTTP/1.1\r\n\r\n").unwrap();
+        std::thread::sleep(Duration::from_micros(i));
+        rules(&mut wire, &json!([]));
+        let answer = message(&mut BufReader::new(client));
+        assert!(answer.is_some_and(|a| a.ends_with("hello")), "round {i}");
+    }
+}
+
+#[test]
+fn a_connection_whose_client_left_a_rule_waiting_is_let_go() {
+    let (mut wire, port) = served("http", hello);
+    rules(
+        &mut wire,
+        &json!([{"do": "status", "status": 503, "times": 200}]),
+    );
+    // More than may be open at once, each gone before its request is whole.
+    for _ in 0..200 {
+        let mut client = connect(port);
+        client
+            .write_all(b"POST / HTTP/1.1\r\ncontent-length: 9\r\n\r\nabc")
+            .unwrap();
+    }
+    rules(&mut wire, &json!([]));
+    assert!(
+        ask(&connect(port), "GET / HTTP/1.1\r\n\r\n")
+            .unwrap()
+            .ends_with("hello")
+    );
+}
+
+#[test]
+fn a_lost_answer_is_lost_whatever_it_is() {
+    for answer in [
+        "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\r\n\u{1}\u{5}hello",
+        "HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\ncut",
+        "no HTTP at all\r\n\r\n",
+    ] {
+        let (mut wire, port, connections) = relayed("http");
+        rules(&mut wire, &json!([{"do": "lose"}]));
+        let mut client = connect(port);
+        client
+            .write_all(b"GET / HTTP/1.1\r\nupgrade: websocket\r\n\r\n")
+            .unwrap();
+        let mut server = connections.recv().unwrap();
+        message(&mut BufReader::new(server.try_clone().unwrap())).unwrap();
+        server.write_all(answer.as_bytes()).unwrap();
+        server.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(rest(&client), (Vec::new(), true), "{answer}");
+    }
+}
+
+#[test]
+fn a_reset_now_says_how_much_had_passed() {
+    let (mut wire, port, connections) = relayed("tcp");
+    let client = connect(port);
+    let mut server = connections.recv().unwrap();
+    std::thread::spawn(move || while server.write_all(&[b'x'; 10_000]).is_ok() {});
+    let reader = std::thread::spawn(move || rest(&client));
+    std::thread::sleep(Duration::from_millis(100));
+    let line = rules(&mut wire, &json!([{"do": "reset", "exchange": 1}]));
+    let (got, reset) = reader.join().unwrap();
+    assert!(
+        reset && line.contains(&format!("reset by rule 1 after {} B", got.len())),
+        "{} B: {line}",
+        got.len()
+    );
+}
+
+#[test]
+fn a_compressed_body_is_shown_unpacked() {
+    fn gzip(_: &str) -> Vec<u8> {
+        // "hello hello hello hello", as `gzip` packs it.
+        let body = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xcbH\xcd\xc9\xc9W\xc8@'\x01\xe3Q=\x8d\x17\x00\x00\x00";
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        [head.as_bytes(), body].concat()
+    }
+    let (mut wire, port) = served("http", gzip);
+    let mut client = connect(port);
+    client
+        .write_all(b"GET / HTTP/1.1\r\nconnection: close\r\n\r\n")
+        .unwrap();
+    let shown = wait(&mut wire, 1);
+    assert!(shown.contains("hello hello hello hello"), "{shown}");
 }
 
 #[test]

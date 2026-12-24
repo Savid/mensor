@@ -27,7 +27,7 @@ pub(crate) fn line(x: &Exchange) -> String {
         "#{} {} {}",
         x.id,
         clock(x, x.began),
-        clipped(&x.line, LINE_MAX)
+        clipped(&x.hidden.text(&x.line), LINE_MAX)
     );
     if let Some(status) = x.status {
         let _ = write!(out, " {status}");
@@ -101,7 +101,18 @@ pub(crate) fn rule(rule: &Rule) -> String {
 /// in `shown`, those shown with it, or a response of the same status as one's, is what differs from the latest such.
 pub(crate) fn whole(x: &Exchange, shown: &[&Exchange], most: usize) -> String {
     let mut out = line(x);
-    for (mark, name) in SIDES {
+    out.push_str(&sides(x, &SIDES, shown, most));
+    if let Some(talk) = &x.talk {
+        out.push('\n');
+        out.push_str(&messages(x, talk, None));
+    }
+    out
+}
+
+/// The head and the start of the body of `which` of the sides of `x`.
+fn sides(x: &Exchange, which: &[(char, &str)], shown: &[&Exchange], most: usize) -> String {
+    let mut out = String::new();
+    for &(mark, name) in which {
         let now = x.side(name);
         let mut like = shown.iter().rev().filter(|b| {
             let headed = !b.side(name).head.is_empty() && !now.head.is_empty();
@@ -112,8 +123,8 @@ pub(crate) fn whole(x: &Exchange, shown: &[&Exchange], most: usize) -> String {
         let mut same = false;
         if let Some(b) = before {
             let had = b.side(name);
-            same = had.size == now.size && had.body == now.body && had.coding == now.coding;
-            let differs = differs(now, had);
+            same = now.whole() && had.body == now.body && had.coding == now.coding;
+            let differs = x.hidden.text(&differs(now, had));
             let but = if differs.is_empty() { "" } else { ", but:" };
             let _ = write!(out, "\n{mark} {name} as #{}'s{but}{differs}", b.id);
             if had.size > 0 && now.size == 0 {
@@ -125,16 +136,12 @@ pub(crate) fn whole(x: &Exchange, shown: &[&Exchange], most: usize) -> String {
             }
         } else {
             for text in now.head.lines() {
-                let _ = write!(out, "\n{mark} {}", clipped(text, HEAD_LINE));
+                let _ = write!(out, "\n{mark} {}", clipped(&x.hidden.text(text), HEAD_LINE));
             }
         }
         if body && !same {
             let _ = write!(out, "\n{mark} body, {}", part(x, name, 0, most));
         }
-    }
-    if let Some(talk) = &x.talk {
-        out.push('\n');
-        out.push_str(&messages(x, talk, None));
     }
     out
 }
@@ -175,9 +182,7 @@ pub(crate) fn since(x: &Exchange, seen: u64) -> String {
             out.push('\n');
             out.push_str(&messages(x, talk, Some(seen + 1)));
         }
-        None if x.ended.is_some() && x.answer.size > 0 => {
-            let _ = write!(out, "\n< body, {}", part(x, "response", 0, PART));
-        }
+        None if x.ended.is_some() => out.push_str(&sides(x, &SIDES[1..], &[], PART)),
         _ => {}
     }
     out
@@ -188,7 +193,7 @@ pub(crate) fn alone(x: &Exchange, name: &str, from: usize) -> String {
     let mut out = String::new();
     if from == 0 {
         for text in x.side(name).head.lines() {
-            let _ = writeln!(out, "{}", clipped(text, HEAD_LINE));
+            let _ = writeln!(out, "{}", clipped(&x.hidden.text(text), HEAD_LINE));
         }
     }
     let _ = write!(out, "body, {}", part(x, name, from, PART_ALONE));
@@ -200,7 +205,7 @@ fn part(x: &Exchange, name: &str, from: usize, most: usize) -> String {
     let side = x.side(name);
     let mut out = format!("{} B", side.size);
     if side.body.is_empty() {
-        out.push_str(if side.size > 0 {
+        out.push_str(if side.dropped || side.size > 0 {
             ", no longer kept"
         } else {
             ""
@@ -221,13 +226,23 @@ fn part(x: &Exchange, name: &str, from: usize, most: usize) -> String {
     if side.size > side.body.len() as u64 {
         let _ = write!(out, ", the first {} B kept", side.body.len());
     }
-    let kept = x.hidden.mask(kept);
+    let mut hidden = x.hidden.clone();
+    let looser;
+    if side.loose {
+        looser = hidden.loose(kept);
+        kept = &looser;
+    }
+    let kept = hidden.mask(kept);
     let Some(text) = text(&kept) else {
         let rest = kept.get(from..).unwrap_or_default();
         let _ = write!(out, ", not text; from byte {from}:{}", hex(rest));
         return out;
     };
-    let mut start = from.min(text.len());
+    if from >= text.len() && from > 0 {
+        let _ = write!(out, ", nothing from byte {from} on");
+        return out;
+    }
+    let mut start = from;
     while !text.is_char_boundary(start) {
         start -= 1;
     }

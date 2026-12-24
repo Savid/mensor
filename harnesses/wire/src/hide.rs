@@ -1,8 +1,14 @@
 //! Credentials kept out of what is shown: the values of headers and query parameters named for one, and those same
 //! values wherever else an exchange repeats them.
 
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
+use std::sync::LazyLock;
+
+use harness_kit::reply::clip;
+
 /// Words that name a credential, alone or among others in a name: `x-api-key`, `session_token`.
-const SECRET: [&str; 21] = [
+const SECRET: [&str; 23] = [
     "apikey",
     "auth",
     "authentication",
@@ -13,7 +19,9 @@ const SECRET: [&str; 21] = [
     "credentials",
     "jwt",
     "key",
+    "keys",
     "pass",
+    "passphrase",
     "passwd",
     "password",
     "pwd",
@@ -32,92 +40,176 @@ const OPEN: [&str; 4] = [
     "sec-websocket-key",
     "x-idempotency-key",
 ];
+/// The words an `Authorization` may begin with that are no part of the credential.
+const SCHEMES: [&str; 6] = ["apikey", "basic", "bearer", "bot", "digest", "token"];
+/// The most bytes of one line of a head kept.
+const LINE_MAX: usize = 2000;
 /// The fewest bytes of a hidden value looked for elsewhere: a shorter one is in too much that is no secret.
 const REPEAT_MIN: usize = 6;
 
 /// Whether what `name` names is a credential.
 fn secret(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    if OPEN.contains(&name.as_str()) {
+    if OPEN.contains(&name.to_ascii_lowercase().as_str()) {
         return false;
     }
-    let compact: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
-    name.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|word| SECRET.contains(&word))
+    // `accessKey` is two words, as `access_key` is.
+    let mut words = String::with_capacity(name.len() + 4);
+    let mut lower = false;
+    for c in decoded(name).chars() {
+        if lower && c.is_ascii_uppercase() {
+            words.push(' ');
+        }
+        lower = c.is_ascii_lowercase();
+        words.push(if c.is_ascii_alphanumeric() {
+            c.to_ascii_lowercase()
+        } else {
+            ' '
+        });
+    }
+    let compact = words.replace(' ', "");
+    words.split(' ').any(|word| SECRET.contains(&word))
         || ["apikey", "token", "secret", "password"]
             .iter()
             .any(|end| compact.ends_with(end))
 }
 
-/// What a hidden value is shown as.
-fn hidden(value: &str) -> String {
-    format!("[hidden, {} B]", value.len())
+/// `text` with each `%41` as the byte it stands for.
+fn decoded(text: &str) -> String {
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&first, after)) = rest.split_first() {
+        let pair = after.get(..2).and_then(|hex| std::str::from_utf8(hex).ok());
+        match pair.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+            Some(byte) if first == b'%' => {
+                out.push(byte);
+                rest = &after[2..];
+            }
+            _ => {
+                out.push(first);
+                rest = after;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
-/// What one exchange's record must not show.
+/// What a hidden value is shown as: the same digits for the same value, by a key that is this process's alone, so that a
+/// changed credential shows as changed.
+fn hidden(value: &[u8]) -> String {
+    static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    format!(
+        "[hidden {:04x}, {} B]",
+        KEY.hash_one(value) & 0xffff,
+        value.len()
+    )
+}
+
+/// What one exchange's record must not show, by its first bytes.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Hidden(Vec<String>);
+pub(crate) struct Hidden(HashMap<[u8; REPEAT_MIN], HashSet<Vec<u8>>>);
 
 impl Hidden {
     fn hide(&mut self, value: &str) -> String {
         // A scheme says how a credential is given, and is none itself.
         let (scheme, rest) = match value.split_once(' ') {
-            Some((scheme, rest))
-                if ["bearer", "basic", "token", "digest"]
-                    .contains(&scheme.to_ascii_lowercase().as_str()) =>
-            {
+            Some((scheme, rest)) if SCHEMES.contains(&scheme.to_ascii_lowercase().as_str()) => {
                 (format!("{scheme} "), rest.trim())
             }
             _ => (String::new(), value),
         };
-        // A cookie's values, each on its own, as a body would repeat them.
-        for part in rest.split([';', ',']) {
-            let part = part.split_once('=').map_or(part, |(_, v)| v).trim();
-            self.keep(part);
+        // A cookie's values, or a scheme's, each on its own, as a body would repeat them.
+        for part in rest.split([';', ',', ' ']) {
+            let part = part.trim();
+            self.keep(part.trim_matches('"'));
+            if let Some((_, value)) = part.split_once('=') {
+                self.keep(value.trim_matches('"'));
+            }
         }
         self.keep(rest);
-        format!("{scheme}{}", hidden(rest))
+        self.keep(&decoded(rest));
+        format!("{scheme}{}", hidden(rest.as_bytes()))
     }
 
     fn keep(&mut self, value: &str) {
-        if value.len() >= REPEAT_MIN && !self.0.iter().any(|v| v == value) {
-            self.0.push(value.to_owned());
-            // The longest first, so that no part of one is left when another is in it.
-            self.0.sort_by_key(|v| std::cmp::Reverse(v.len()));
+        if let Some(first) = value.as_bytes().first_chunk() {
+            self.0
+                .entry(*first)
+                .or_default()
+                .insert(value.as_bytes().to_vec());
         }
     }
 
-    /// A head's lines as shown, one a line.
+    /// How many bytes it holds.
+    pub(crate) fn weight(&self) -> usize {
+        self.0
+            .values()
+            .flatten()
+            .map(|value| value.len() + 64)
+            .sum()
+    }
+
+    /// A head's lines as shown, one a line, each at most `LINE_MAX` bytes.
     pub(crate) fn head(&mut self, raw: &[u8]) -> String {
         let text = String::from_utf8_lossy(raw);
         let mut lines = text
             .trim_start()
             .lines()
             .take_while(|line| !line.is_empty());
-        let mut out = self.query(lines.next().unwrap_or_default());
+        let first = self.query(lines.next().unwrap_or_default());
+        let mut out = clip(&first, LINE_MAX).to_owned();
         for line in lines {
             out.push('\n');
-            match line.split_once(':') {
-                Some((name, value)) => {
-                    let value = value.trim();
-                    out.push_str(name);
-                    out.push_str(": ");
-                    let (lower, shown) = (name.to_ascii_lowercase(), value.to_ascii_lowercase());
-                    if lower == "www-authenticate" || lower == "proxy-authenticate" {
-                        out.push_str(value);
-                    } else if secret(name)
-                        || shown.starts_with("bearer ")
-                        || shown.starts_with("basic ")
-                    {
-                        out.push_str(&self.hide(value));
-                    } else if lower == "sec-websocket-protocol" {
-                        // A browser has no other place for a credential of a WebSocket's.
-                        out.push_str(&self.protocols(value));
-                    } else {
-                        out.push_str(&self.query(value));
-                    }
-                }
-                None => out.push_str(&hidden(line)),
+            let shown = match line.split_once(':') {
+                Some((name, value)) => self.header(name, value),
+                None => hidden(line.as_bytes()),
+            };
+            out.push_str(clip(&shown, LINE_MAX));
+        }
+        out
+    }
+
+    /// One header as shown.
+    fn header(&mut self, name: &str, value: &str) -> String {
+        let value = value.trim();
+        let (lower, start) = (name.trim().to_ascii_lowercase(), value.to_ascii_lowercase());
+        let shown = if lower == "www-authenticate" || lower == "proxy-authenticate" {
+            value.to_owned()
+        } else if secret(name.trim()) || start.starts_with("bearer ") || start.starts_with("basic ")
+        {
+            self.hide(value)
+        } else if lower == "sec-websocket-protocol" {
+            // A browser has no other place for a credential of a WebSocket's.
+            self.protocols(value)
+        } else {
+            self.query(value)
+        };
+        format!("{name}: {shown}")
+    }
+
+    /// Bytes that were not read as HTTP but may hold it: each line that looks like a head's, as a head shows it.
+    pub(crate) fn loose(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len());
+        // Whether the line before was a header that was hidden, which a line that begins with a space goes on.
+        let mut under = false;
+        for line in bytes.split_inclusive(|&b| b == b'\n') {
+            let body = line.trim_ascii_end();
+            let folded = line.starts_with(b" ") || line.starts_with(b"\t");
+            let text = String::from_utf8_lossy(body);
+            let header = text.split_once(':').filter(|(name, _)| {
+                name.len() <= 100 && !name.is_empty() && !name.contains(['"', '/', '{', '?'])
+            });
+            let shown = match header {
+                _ if folded && under => hidden(body),
+                Some((name, value)) => self.header(name, value),
+                None if text.contains(" HTTP/1.") => self.query(&text),
+                None => String::new(),
+            };
+            under = (folded && under) || shown.contains("[hidden ");
+            if under {
+                out.extend_from_slice(shown.as_bytes());
+                out.extend_from_slice(&line[body.len()..]);
+            } else {
+                out.extend_from_slice(line);
             }
         }
         out
@@ -174,18 +266,19 @@ impl Hidden {
     pub(crate) fn mask(&self, bytes: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(bytes.len());
         let mut rest = bytes;
-        while !rest.is_empty() {
-            let found = self.0.iter().map(String::as_bytes).find(|value| {
-                rest.starts_with(value) || rest.len() >= REPEAT_MIN && value.starts_with(rest)
-            });
-            if let Some(value) = found {
-                out.extend_from_slice(format!("[hidden, {} B]", value.len()).as_bytes());
+        while let Some(first) = rest.first_chunk::<REPEAT_MIN>() {
+            let values = self.0.get(first).into_iter().flatten();
+            let here = values.filter(|value| rest.starts_with(value) || value.starts_with(rest));
+            // The longest, so that no part of one is left when another is in it.
+            if let Some(value) = here.max_by_key(|value| value.len()) {
+                out.extend_from_slice(hidden(value).as_bytes());
                 rest = rest.get(value.len()..).unwrap_or_default();
             } else {
                 out.push(rest[0]);
                 rest = &rest[1..];
             }
         }
+        out.extend_from_slice(rest);
         out
     }
 }
@@ -217,15 +310,43 @@ mod tests {
             "user=bob&",
             "&page=2 HTTP/1.1",
             "Host: a.example",
-            "Bearer [hidden, 8 B]",
+            "Bearer [hidden ",
             "realtime, ",
         ] {
             assert!(shown.contains(kept), "{kept:?} in {shown}");
         }
         let body = b"the server saw SECRET-2 and SECRET-4, and SECRET-";
-        assert_eq!(
-            String::from_utf8(hidden.mask(body)).unwrap(),
-            "the server saw [hidden, 8 B] and [hidden, 8 B], and [hidden, 8 B]"
+        let masked = String::from_utf8(hidden.mask(body)).unwrap();
+        assert_eq!(masked.matches("[hidden ").count(), 3, "{masked}");
+        assert!(!masked.contains("SECRET"), "{masked}");
+    }
+
+    #[test]
+    fn a_credential_is_hidden_in_whatever_form_it_is_given_and_repeated() {
+        for (given, repeated) in [
+            ("Authorization: Bot SECRET-1", "SECRET-1"),
+            ("Authorization: Token token=\"SECRET-1\"", "SECRET-1"),
+            ("X-AccessKey: SECRET-1", "SECRET-1"),
+            ("Referer: https://a.example/?key=SECRET%2D1", "SECRET-1"),
+            ("Referer: https://a.example/?api%5Fkey=SECRET-1", "SECRET-1"),
+        ] {
+            let mut hidden = Hidden::default();
+            let shown = hidden.head(format!("GET / HTTP/1.1\r\n{given}\r\n\r\n").as_bytes());
+            assert!(!shown.contains("SECRET"), "{shown}");
+            let echo = String::from_utf8(hidden.mask(repeated.as_bytes())).unwrap();
+            assert!(!echo.contains("SECRET"), "{given}: {echo}");
+        }
+    }
+
+    #[test]
+    fn a_head_that_was_not_read_as_one_shows_no_credential() {
+        let bytes = b"GET /?token=SECRET-1 HTTP/1.1\r\nX : 1\r\nCookie : a=SECRET-2;\r\n  b=SECRET-3\r\n\r\n\xff{\"key\": 1}";
+        let shown = Hidden::default().loose(bytes);
+        let shown = String::from_utf8_lossy(&shown);
+        assert!(!shown.contains("SECRET"), "{shown}");
+        assert!(
+            shown.contains("X : 1\r\n") && shown.contains("{\"key\": 1}"),
+            "{shown}"
         );
     }
 

@@ -5,6 +5,8 @@ use std::fmt::Write as _;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
+use harness_kit::reply::clip;
+
 use crate::frames::Message;
 use crate::hide::Hidden;
 use crate::net::{Latch, lock};
@@ -12,9 +14,13 @@ use crate::relay::Conn;
 
 /// The most exchanges kept. Past it the oldest that has ended goes.
 const EXCHANGES_MAX: usize = 1000;
+/// The most requests of one connection that wait for their answers and are still followed.
+const PENDING_MAX: usize = 100;
+/// The most bytes of an exchange's line kept.
+const LINE_MAX: usize = 2000;
 /// The most bytes of one body kept, from its start, and of one WebSocket's messages, from its end.
 pub(crate) const BODY_MAX: usize = 256 * 1024;
-/// The most bytes of all bodies and messages kept. Past it the oldest exchanges lose theirs.
+/// The most bytes of all heads, bodies and messages kept. Past it the oldest exchanges lose theirs.
 const KEPT_MAX: usize = 64 * 1024 * 1024;
 
 /// What a rule does to an exchange.
@@ -54,7 +60,7 @@ pub(crate) struct Rule {
     /// The port of the relay it was set on.
     pub(crate) port: u16,
     pub(crate) act: Act,
-    /// What an exchange's line holds.
+    /// What an exchange's method and target hold.
     pub(crate) matches: Option<String>,
     /// How many exchanges it takes, and how many it has.
     pub(crate) times: u64,
@@ -78,13 +84,36 @@ pub(crate) struct Side {
     pub(crate) body: Vec<u8>,
     /// All its bytes.
     pub(crate) size: u64,
+    /// Whether they were not read as HTTP, and may hold a head.
+    pub(crate) loose: bool,
+    /// Whether what was kept is kept no longer.
+    pub(crate) dropped: bool,
 }
 
 impl Side {
+    /// Adds the next bytes of the body.
     pub(crate) fn add(&mut self, bytes: &[u8]) {
-        let room = (BODY_MAX - self.body.len()).min(bytes.len());
-        self.body.extend_from_slice(&bytes[..room]);
         self.size += bytes.len() as u64;
+        if !self.dropped {
+            let room = (BODY_MAX - self.body.len()).min(bytes.len());
+            self.body.extend_from_slice(&bytes[..room]);
+        }
+    }
+
+    /// Counts bytes of which the messages are kept instead.
+    pub(crate) fn count(&mut self, bytes: &[u8]) {
+        self.size += bytes.len() as u64;
+    }
+
+    /// Whether all of its body is kept.
+    pub(crate) fn whole(&self) -> bool {
+        self.size == self.body.len() as u64
+    }
+
+    fn drop(&mut self) {
+        self.dropped = true;
+        self.body = Vec::new();
+        self.head = String::new();
     }
 }
 
@@ -147,7 +176,7 @@ pub(crate) fn close(message: &Message) -> String {
 pub(crate) struct Exchange {
     pub(crate) id: u64,
     pub(crate) link: u64,
-    /// What a rule's `match` is looked for in: `:PORT METHOD TARGET`, its credentials hidden.
+    /// What it is: `:PORT METHOD TARGET`, its credentials hidden.
     pub(crate) line: String,
     pub(crate) method: String,
     pub(crate) at: SystemTime,
@@ -159,6 +188,8 @@ pub(crate) struct Exchange {
     pub(crate) upgrade: bool,
     /// How long until the answer's first byte.
     pub(crate) first: Option<Duration>,
+    /// How it will have ended once all of the answer has passed.
+    pub(crate) whole: &'static str,
     pub(crate) talk: Option<Talk>,
     /// The rule that took it, and what it does.
     pub(crate) rule: Option<(u64, Act)>,
@@ -197,8 +228,11 @@ impl Exchange {
     }
 
     fn weight(&self) -> usize {
-        self.request.body.len()
-            + self.answer.body.len()
+        let side = |side: &Side| side.body.len() + side.head.len();
+        side(&self.request)
+            + side(&self.answer)
+            + self.line.len()
+            + self.hidden.weight()
             + self.talk.as_ref().map_or(0, |talk| talk.kept)
     }
 }
@@ -269,30 +303,17 @@ impl State {
     }
 
     /// Records the start of an exchange on the connection `on`.
-    pub(crate) fn open(&mut self, on: u64, line: String, hidden: Hidden) -> &mut Exchange {
+    pub(crate) fn open(&mut self, on: u64, line: &str, hidden: Hidden) -> &mut Exchange {
         self.exchange_ids += 1;
         if self.exchanges.len() >= EXCHANGES_MAX
             && let Some(at) = self.exchanges.iter().position(|x| x.ended.is_some())
         {
             self.exchanges.remove(at);
         }
-        let mut kept: usize = self.exchanges.iter().map(Exchange::weight).sum();
-        for old in &mut self.exchanges {
-            if kept <= KEPT_MAX {
-                break;
-            }
-            kept -= old.weight();
-            old.request.body = Vec::new();
-            old.answer.body = Vec::new();
-            if let Some(talk) = &mut old.talk {
-                talk.messages.clear();
-                talk.kept = 0;
-            }
-        }
         self.exchanges.push_back(Exchange {
             id: self.exchange_ids,
             link: on,
-            line,
+            line: clip(line, LINE_MAX).to_owned(),
             method: String::new(),
             at: SystemTime::now(),
             began: Instant::now(),
@@ -301,6 +322,7 @@ impl State {
             status: None,
             upgrade: false,
             first: None,
+            whole: "complete",
             talk: None,
             rule: None,
             due: None,
@@ -314,12 +336,42 @@ impl State {
         &mut self.exchanges[last]
     }
 
-    /// The rule that takes an exchange on the relay at `port` whose line is `line`: the first set there that has uses
+    /// Keeps what is kept within its bound.
+    pub(crate) fn trim(&mut self) {
+        let mut kept: usize = self.exchanges.iter().map(Exchange::weight).sum();
+        for old in &mut self.exchanges {
+            if kept <= KEPT_MAX {
+                break;
+            }
+            kept -= old.weight();
+            old.request.drop();
+            old.answer.drop();
+            if let Some(talk) = &mut old.talk {
+                talk.messages.clear();
+                talk.kept = 0;
+            }
+            // What may still come may repeat them.
+            if old.ended.is_some() {
+                old.hidden = Hidden::default();
+            }
+            kept += old.weight();
+        }
+    }
+
+    /// Whether another request on the connection `on` is too many to follow: so many wait for their answers there, or
+    /// everywhere.
+    pub(crate) fn crowded(&mut self, on: u64) -> bool {
+        let all = self.exchanges.len() >= EXCHANGES_MAX;
+        self.link(on).pending.len() >= PENDING_MAX
+            || all && self.exchanges.iter().all(|x| x.ended.is_none())
+    }
+
+    /// The rule that takes an exchange on the relay at `port` that is `text`: the first set there that has uses
     /// left. One that answers in the server's place, or loses an answer, takes only HTTP/1.1, which `http` says it is.
-    pub(crate) fn pick(&mut self, port: u16, line: &str, http: bool) -> Option<(u64, Act)> {
+    pub(crate) fn pick(&mut self, port: u16, text: &str, http: bool) -> Option<(u64, Act)> {
         let rule = self.rules.iter_mut().find(|rule| {
             let fits = http || !matches!(rule.act.kind, Kind::Status | Kind::Lose);
-            let matches = rule.matches.as_ref().is_none_or(|text| line.contains(text));
+            let matches = rule.matches.as_ref().is_none_or(|m| text.contains(m));
             rule.port == port && fits && matches && rule.live()
         })?;
         rule.taken += 1;
@@ -350,6 +402,9 @@ impl State {
             if x.rule.as_ref().is_some_and(|(rule, _)| gone.contains(rule)) {
                 x.due = None;
                 x.held = false;
+                if x.lost() && x.status.is_none() {
+                    x.rule = None;
+                }
             }
         }
         let holds = self.links.values().filter_map(|link| link.hold.as_ref());
@@ -367,11 +422,16 @@ impl State {
             let mut how = how.into();
             if let (Some(due), Some((rule, _))) = (x.due, &x.rule) {
                 let _ = write!(how, "; rule {rule} did not act, as {due} B never passed");
+                x.rule = None;
             }
             x.ended = Some((x.began.elapsed(), how));
             x.held = false;
             x.due = None;
             x.news = true;
+            let on = x.link;
+            if let Some(link) = self.links.get_mut(&on) {
+                link.pending.retain(|&other| other != id);
+            }
         }
     }
 

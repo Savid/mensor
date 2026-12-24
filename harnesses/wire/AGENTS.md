@@ -9,6 +9,9 @@ only read along: a mistake in one spoils the record, never the bytes. Two things
 it is whole: a rule that may yet take it, and the `Host` an `https://` server is given. Whatever else would change what
 passes, or when, belongs to a rule.
 
+No command waits for a connection's threads, nor holds the state while it waits: one of them may be blocked on a peer
+that reads nothing. A rule acts only while it is still set, under the state's lock.
+
 A close stays a close and a reset a reset, each way. A reset after N bytes waits until those have arrived, since a
 reset drops what has not (`End::arrive`).
 

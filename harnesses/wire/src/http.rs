@@ -64,14 +64,17 @@ impl Head {
             });
         }
         let length = self.value("content-length");
-        // A list of one value repeated is that value.
-        length
-            .split(',')
-            .next()?
-            .trim()
-            .parse()
-            .ok()
-            .map(Body::Length)
+        let mut lengths = length.split(',').map(|n| n.trim().parse().ok());
+        let first = if length.is_empty() {
+            return None;
+        } else {
+            lengths.next()?
+        };
+        // One repeated is that one. What it means otherwise is the server's to say: all that follows is taken for body.
+        Some(match first {
+            Some(n) if lengths.all(|other| other == first) => Body::Length(n),
+            _ => Body::ToClose,
+        })
     }
 }
 
@@ -139,6 +142,11 @@ impl Messages {
     /// Whether no message is under way.
     pub(crate) fn idle(&self) -> bool {
         self.body.is_none() && self.head.is_empty()
+    }
+
+    /// What has come of a head that is not whole, if one has begun.
+    pub(crate) fn begun(&self) -> Option<&[u8]> {
+        (!self.head.is_empty()).then_some(&self.head)
     }
 
     /// Whether the message under way ends with the connection.
@@ -353,9 +361,16 @@ mod tests {
         check(
             b"POST /a HTTP/1.1\r\nContent-Length: 3\r\n\r\nabcGET /b HTTP/1.1\r\n\r\n\r\nPOST /c HTTP/1.1\r\n\
               content-length: 9\r\nTransfer-Encoding: gzip, Chunked\r\n\r\n4;x=y\r\nA\r\nb\r\n1\r\n!\r\n0\r\nt: v\r\n\r\n\
-              GET /d HTTP/1.0\n\n",
+              GET /d HTTP/1.0\n\nPOST /e HTTP/1.1\r\ncontent-length: -1\r\n\r\nGET /f HTTP/1.1\r\n\r\n",
             true,
-            &[("/a0", "abc"), ("/b0", ""), ("/c0", "A\r\nb!"), ("/d0", "")],
+            &[
+                ("/a0", "abc"),
+                ("/b0", ""),
+                ("/c0", "A\r\nb!"),
+                ("/d0", ""),
+                ("/e0", "GET /f HTTP/1.1\r\n\r\n"),
+                ("open", ""),
+            ],
         );
     }
 

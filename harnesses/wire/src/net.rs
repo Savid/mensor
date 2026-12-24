@@ -8,17 +8,21 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore};
+use rustls::{CertificateError, ClientConfig, ClientConnection, RootCertStore};
 
 /// How long connecting to a server may take, its TLS handshake included.
 const CONNECT: Duration = Duration::from_secs(30);
-const DRAIN_LOOK: Duration = Duration::from_millis(2);
+/// How often it is looked whether what was written has arrived: at first, and at last.
+const LOOK: Duration = Duration::from_millis(2);
+const LOOK_MAX: Duration = Duration::from_millis(200);
 
 /// Why a read or write did not go on.
 #[derive(Debug)]
 pub(crate) enum Stop {
     /// The connection was cut from this side.
     Cut,
+    /// The connection's other side was reset.
+    Other,
     /// The other end is gone, or reset it.
     Failed(std::io::Error),
 }
@@ -133,7 +137,7 @@ impl End {
                 Err(error) => last = error,
             }
         }
-        let mut tcp = tcp.ok_or(last)?;
+        let tcp = tcp.ok_or(last)?;
         tcp.set_nodelay(true)?;
         let tls = match tls {
             None => None,
@@ -141,10 +145,12 @@ impl End {
                 let name = ServerName::try_from(host.to_owned()).map_err(std::io::Error::other)?;
                 let mut session = ClientConnection::new(Arc::clone(config), name)
                     .map_err(std::io::Error::other)?;
-                let left = deadline.saturating_duration_since(Instant::now());
-                tcp.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+                let mut timed = Timed {
+                    tcp: &tcp,
+                    deadline,
+                };
                 while session.is_handshaking() {
-                    session.complete_io(&mut tcp)?;
+                    session.complete_io(&mut timed).map_err(untrusted)?;
                 }
                 session.set_buffer_limit(None);
                 Some(Tls {
@@ -157,10 +163,16 @@ impl End {
         Ok(End { tcp, tls })
     }
 
-    /// Reads what has come, waiting for it; 0 once the other end has closed its side.
-    pub(crate) fn read(&self, buffer: &mut [u8], cut: &Latch) -> Result<usize, Stop> {
+    /// Reads what has come, waiting for it; 0 once the other end has closed its side. A reset of `other`, if given, ends
+    /// the wait.
+    pub(crate) fn read(
+        &self,
+        buffer: &mut [u8],
+        other: Option<&End>,
+        cut: &Latch,
+    ) -> Result<usize, Stop> {
         let Some(tls) = &self.tls else {
-            return self.receive(buffer, cut);
+            return self.receive(buffer, other, cut);
         };
         let mut sealed = [0u8; 16 * 1024];
         loop {
@@ -174,7 +186,8 @@ impl End {
                     Err(error) => return Err(error.into()),
                 }
             }
-            let read = self.receive(&mut sealed, cut)?;
+            let read = self.receive(&mut sealed, other, cut)?;
+            let mut opened = 0;
             let mut rest = &sealed[..read];
             let mut session = lock(&tls.session);
             loop {
@@ -182,6 +195,8 @@ impl End {
                 session
                     .process_new_packets()
                     .map_err(std::io::Error::other)?;
+                // It takes no more while it holds much of what it has opened.
+                opened += session.reader().read(&mut buffer[opened..]).unwrap_or(0);
                 if rest.is_empty() {
                     break;
                 }
@@ -192,14 +207,23 @@ impl End {
             if answers && let Ok(_out) = tls.out.try_lock() {
                 self.flush(tls, cut)?;
             }
+            if opened > 0 {
+                return Ok(opened);
+            }
         }
     }
 
-    fn receive(&self, buffer: &mut [u8], cut: &Latch) -> Result<usize, Stop> {
+    fn receive(&self, buffer: &mut [u8], other: Option<&End>, cut: &Latch) -> Result<usize, Stop> {
         loop {
-            let ready = waits([PollFd::new(&self.tcp, PollFlags::IN), cut.watch()], None)?;
+            // A socket tells of a reset without being asked.
+            let watched = PollFd::new(&other.unwrap_or(self).tcp, PollFlags::empty());
+            let fds = [PollFd::new(&self.tcp, PollFlags::IN), cut.watch(), watched];
+            let ready = waits(fds, None)?;
             if !ready[1].is_empty() {
                 return Err(Stop::Cut);
+            }
+            if other.is_some() && ready[2].contains(PollFlags::ERR) {
+                return Err(Stop::Other);
             }
             match (&self.tcp).read(buffer) {
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
@@ -247,7 +271,8 @@ impl End {
         Ok(())
     }
 
-    /// Closes this side: the other end reads to the end of what was written, and may still write.
+    /// Closes this side once all that was written has gone out: the other end reads to the end of it, and may still
+    /// write.
     pub(crate) fn finish(&self, cut: &Latch) {
         if let Some(tls) = &self.tls {
             let _out = lock(&tls.out);
@@ -257,18 +282,35 @@ impl End {
         let _ = self.tcp.shutdown(Shutdown::Write);
     }
 
+    /// Closes this side now, whatever another thread still writes, and `both` sides if what still comes is to be refused.
+    pub(crate) fn finish_now(&self, both: bool) {
+        let how = if both {
+            Shutdown::Both
+        } else {
+            Shutdown::Write
+        };
+        let _ = self.tcp.shutdown(how);
+    }
+
     /// Has the socket's close, once nothing uses it, be a reset, which drops what has not arrived.
     pub(crate) fn reset_on_close(&self) {
         let _ = rustix::net::sockopt::set_socket_linger(&self.tcp, Some(Duration::ZERO));
     }
 
-    /// Waits, for `most`, until all that was written has arrived at the other end, so that a reset takes none of it
-    /// back.
-    pub(crate) fn arrive(&self, most: Duration, cut: &Latch) {
-        let deadline = Instant::now() + most;
-        while !cut.released() && Instant::now() < deadline && self.unsent() {
-            std::thread::sleep(DRAIN_LOOK);
+    /// Waits until all that was written has arrived at the other end, so that a reset takes none of it back: for `most`,
+    /// or if none, for as long as the other end is there. Whether it has.
+    pub(crate) fn arrive(&self, most: Option<Duration>, cut: &Latch) -> bool {
+        let deadline = most.map(|most| Instant::now() + most);
+        let mut pause = LOOK;
+        while self.unsent() {
+            let late = deadline.is_some_and(|at| Instant::now() >= at);
+            if late || cut.released() || self.has(PollFlags::ERR) {
+                return false;
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(LOOK_MAX);
         }
+        true
     }
 
     /// Whether the kernel holds bytes the other end has not acknowledged, as `/proc/net/tcp` has it: nothing tells of
@@ -293,6 +335,16 @@ impl End {
                 // Its state, then what it has to send and to read.
                 && fields.nth(1).is_some_and(|queues| !queues.starts_with("00000000:"))
         })
+    }
+
+    /// Whether the other end has closed its side, read to there or not.
+    pub(crate) fn closed(&self) -> bool {
+        self.has(PollFlags::RDHUP)
+    }
+
+    fn has(&self, flag: PollFlags) -> bool {
+        let fds = [PollFd::new(&self.tcp, flag)];
+        waits(fds, Some(Instant::now())).is_ok_and(|ready| ready[0].intersects(flag))
     }
 
     /// Waits, once the other end has closed its side, until it is gone: whether it went with a reset.
@@ -320,6 +372,61 @@ impl End {
             Err(_) => Held::Cut,
         }
     }
+}
+
+/// A socket all of whose reads and writes end by one deadline.
+struct Timed<'a> {
+    tcp: &'a TcpStream,
+    deadline: Instant,
+}
+
+impl Timed<'_> {
+    fn left(&self) -> std::io::Result<Option<Duration>> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            Err(ErrorKind::TimedOut.into())
+        } else {
+            Ok(Some(left))
+        }
+    }
+}
+
+impl Read for Timed<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.tcp.set_read_timeout(self.left()?)?;
+        self.tcp.read(buffer)
+    }
+}
+
+impl Write for Timed<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.tcp.set_write_timeout(self.left()?)?;
+        self.tcp.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A handshake's error, in plain words when it is the certificate's.
+fn untrusted(error: std::io::Error) -> std::io::Error {
+    let inner = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<rustls::Error>());
+    let Some(rustls::Error::InvalidCertificate(why)) = inner else {
+        return error;
+    };
+    let why = match why {
+        CertificateError::Expired | CertificateError::ExpiredContext { .. } => "has expired",
+        CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => {
+            "is not for that name"
+        }
+        _ => "is not one this machine trusts",
+    };
+    std::io::Error::other(format!(
+        "its certificate {why}; a file of those to trust may be given in SSL_CERT_FILE when the harness starts"
+    ))
 }
 
 /// An address as `/proc/net/tcp` writes it: each 32 bits in the machine's order, and the port, in hex.
