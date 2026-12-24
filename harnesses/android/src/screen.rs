@@ -115,7 +115,7 @@ impl Screen {
     /// participant checking availability and must not interrupt an idle owner.
     fn retry_pending(&self) -> io::Result<bool> {
         let gate = open(&self.path.with_added_extension("intent"))?;
-        match gate.try_lock() {
+        let pending = match gate.try_lock() {
             Ok(()) => Ok(false),
             Err(TryLockError::WouldBlock) => match gate.try_lock_shared() {
                 Ok(()) => Ok(true),
@@ -123,7 +123,10 @@ impl Screen {
                 Err(TryLockError::Error(e)) => Err(e),
             },
             Err(TryLockError::Error(e)) => Err(e),
-        }
+        };
+        // As in `Idle::release`: a fork under way would keep the lock past the close.
+        let _ = gate.unlock();
+        pending
     }
 
     /// Take the idle lease back for the entire request, including all steps and waits.
@@ -337,7 +340,9 @@ mod tests {
             let (file, fresh) = screen.acquire(&mut None).unwrap();
             assert!(fresh);
             screen.finish(file, None, reason);
-            open(&path).unwrap().try_lock().unwrap();
+            let other = open(&path).unwrap();
+            other.try_lock().unwrap();
+            other.unlock().unwrap();
         }
     }
 
@@ -354,9 +359,9 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let locked = other.lock();
-            // Notify only once the competing descriptor has let go. Otherwise
-            // the next acquisition races the thread returning.
-            drop(other);
+            // Notify only once the competing lock is let go. Otherwise the
+            // next acquisition races the thread returning.
+            let _ = other.unlock();
             let _ = tx.send(locked);
         });
         rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
