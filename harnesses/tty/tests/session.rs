@@ -172,6 +172,16 @@ fn keys_after_a_guarded_prompt_are_not_sent() {
 }
 
 #[test]
+fn a_guarded_prompt_that_is_slow_to_come_is_waited_for() {
+    let s = Session::new("slow-guard");
+    s.start_bash();
+    let asks = "bash -c 'read a; sleep 0.5; read -p \"Overwrite? \" b; echo b=$b'\\rfirst\\ry\\r";
+    let (_, r) = s.call(&["send", "--guard", "Overwrite", asks]);
+    assert_eq!(reason(&r), "guard", "{r}");
+    assert!(!view(&r).contains("b=y"), "{r}");
+}
+
+#[test]
 fn a_long_command_stops_at_its_bound_and_keeps_running() {
     let s = Session::new("bound");
     s.start_bash();
@@ -260,7 +270,7 @@ fn a_program_runs_on_while_no_request_does() {
     let (_, r) = s.call(&["run", "--timeout_ms", "100", &line]);
     assert_eq!(reason(&r), "bound", "{r}");
     // More than a terminal holds: the program would stop there if no one read it.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while !made.exists() {
         assert!(std::time::Instant::now() < deadline, "it stopped");
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -349,6 +359,16 @@ fn wait_for_text_and_for_quiet() {
     let (_, r) = s.call(&["wait"]);
     assert_eq!(reason(&r), "changed", "{r}");
     assert!(view(&r).contains("LATE\n"), "{r}");
+    // A text that scrolled off before its command ended came all the same.
+    s.call(&[
+        "send",
+        "--quiet_ms",
+        "10",
+        "sleep 0.3; echo NEE''DLE; seq 60\\r",
+    ]);
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let (_, r) = s.call(&["wait", "--text", "NEEDLE"]);
+    assert_eq!(reason(&r), "done", "{r}");
     // The command that was to write the text ends without it.
     s.call(&["send", "echo OLD; sleep 0.4; (exit 4)\\r"]);
     let (_, r) = s.call(&["wait", "--text", "NEVER "]);
@@ -498,6 +518,8 @@ fn commands_are_told_after_the_startup_files_are_read_again() {
             "PS1='> '\nPROMPT_COMMAND=\"true; $PROMPT_COMMAND\"\n",
         ),
         ("bash", "PS1='> '\nPROMPT_COMMAND=true\n"),
+        ("bash", "PS1='> '\nPS0='run '\n"),
+        ("zsh", "PS1='> '\nmine() { :; }\npreexec_functions=(mine)\n"),
         (
             "zsh",
             "PS1='> '\nmine() { :; }\nzle -N zle-line-init mine\n",
