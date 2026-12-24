@@ -304,7 +304,11 @@ fn a_deployment_makes_asks_forks_and_ends_minds_within_its_policy() {
         let (_, minds) = session.run(&["minds"]);
         view(&minds).matches("clerk.").count()
     };
-    eventually("clerk never forked", || children() == 2);
+    // Both have answered too, so that only those it spawns next are at work.
+    eventually("clerk's fork never rested", || {
+        let (_, minds) = session.run(&["minds"]);
+        view(&minds).matches(": idle, 1 hand(s), ").count() == 4
+    });
     let (code, spawned) = session.ask("clerk", "spawn slowly please");
     assert_eq!(code, 0, "{spawned}");
     // The clerk rests, and is told nothing when they finish: its answer is not theirs.
