@@ -6,8 +6,8 @@ use std::time::Duration;
 use mensor_mind::{
     AllThinking, Block, CLONE, Conflict, Content, Fork, HandRecord, Image, Item, MadeFrom, Media,
     MemoryStore, Message, Mind, MindRecord, MindSettings, MindTool, ModelError, ModelReply,
-    ModelRequest, Outcome, Output, Quiet, Report, Retrying, Role, Settings, State, Status, Stop,
-    Store, Switch, Trim, Unbranched, Untold, Usage, images_shown_from, tail_from,
+    ModelRequest, Offered, Outcome, Output, Quiet, Report, Retrying, Role, Settings, State, Status,
+    Stop, Store, Switch, Trim, Unbranched, Untold, Usage, images_shown_from, tail_from,
 };
 use mensor_protocol::{
     Call, CallId, CallResult, CapabilityDecl, FromHand, FromMind, Hello, MAX_DEPTH, MAX_MEDIA,
@@ -2784,6 +2784,24 @@ fn terra() -> Switch {
     }
 }
 
+/// The settings of a host that offers `terra` and `haiku`, the second with
+/// the efforts of its API.
+fn offering() -> Settings {
+    Settings {
+        models: vec![
+            Offered {
+                name: terra().model,
+                efforts: None,
+            },
+            Offered {
+                name: haiku().model,
+                efforts: Some(&["low", "high"]),
+            },
+        ],
+        ..Settings::default()
+    }
+}
+
 /// The model the mind's last request went to, and at what effort.
 fn asks(host: &Host) -> (Option<&str>, Option<&str>) {
     let asked = host.asked.last().expect("the mind asked nothing");
@@ -4477,6 +4495,123 @@ fn a_spawned_child_is_asked_with_its_prompt_alone_yet_keeps_its_kin_and_share() 
         child.stored.last(),
         Some(Item::Forked { left: Some(15), .. })
     ));
+}
+
+#[test]
+fn each_child_asks_the_model_it_was_given_or_its_parents() {
+    for tool in ["fork", "spawn"] {
+        let mut host = Host::with(offering());
+        host.attach(&cloning("a1", "boot-a"));
+        host.prompt("compare");
+        let outputs = host.mind.switch(terra()).unwrap();
+        host.perform(outputs);
+        let prompts = json!([
+            {"prompt": "one", "model": "claude-haiku-5-5", "effort": "low"},
+            {"prompt": "two", "model": "claude-haiku-5-5"},
+            {"prompt": "three", "model": null, "effort": null},
+            "four",
+        ]);
+        host.reply(vec![own("tu_1", tool, json!({"prompts": prompts}))]);
+        let (id, _) = clone_call(&mut host, "a1");
+
+        // The host stops with the clone on its way, and starts again
+        // offering neither model: each child is still made as it was asked for.
+        let mut host = Host::around(
+            Mind::load(name("m"), 0, host.stored.clone(), Settings::default()),
+            host.stored.clone(),
+        );
+        host.attach(&Hello {
+            last_id: id,
+            held: vec![held(id, json!({}))],
+            ..cloning("a1", "boot-a")
+        });
+        let asked: Vec<_> = (0..4)
+            .map(|at| {
+                let child = child_of(&host, at);
+                let (model, effort) = asks(&child);
+                let said = notes(&child).pop().unwrap();
+                (said, model.map(str::to_owned), effort.map(str::to_owned))
+            })
+            .collect();
+        let (terra, haiku) = (terra().model, haiku().model);
+        let expected = [
+            ("one", &haiku, Some("low")),
+            ("two", &haiku, None),
+            ("three", &terra, Some("high")),
+            ("four", &terra, Some("high")),
+        ]
+        .map(|(prompt, model, effort)| {
+            (
+                format!("(From m:)\n\n{prompt}"),
+                Some(model.clone()),
+                effort.map(str::to_owned),
+            )
+        });
+        assert_eq!(asked, expected, "{tool}");
+    }
+}
+
+#[test]
+fn a_child_given_what_its_host_does_not_offer_is_refused_before_any_is_cloned() {
+    let mut host = Host::with(offering());
+    host.attach(&cloning("a1", "boot-a"));
+    host.prompt("compare");
+    for (at, (child, why)) in [
+        (
+            json!({"prompt": "x", "model": "gpt-9"}),
+            "it offers responses:gpt-6.1-terra, claude-haiku-5-5",
+        ),
+        (
+            json!({"prompt": "x", "model": "claude-haiku-5-5", "effort": "max"}),
+            "it takes low, high",
+        ),
+        (
+            json!({"prompt": "x", "effort": "low"}),
+            "say which model works at the effort low",
+        ),
+        (json!({"model": "claude-haiku-5-5"}), "with its prompt"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tool_use = format!("tu_{at}");
+        let good = json!({"prompt": "y", "model": "claude-haiku-5-5"});
+        host.reply(vec![own(
+            &tool_use,
+            "spawn",
+            json!({"prompts": [good, child]}),
+        )]);
+        assert!(
+            matches!(outcome(&host.stored, &tool_use), Outcome::NotRun(said) if said.contains(why)),
+            "{:?}",
+            outcome(&host.stored, &tool_use)
+        );
+    }
+    assert!(host.sent().is_empty() && host.forks.is_empty());
+}
+
+#[test]
+fn a_mind_is_shown_a_choice_of_models_only_where_its_host_offers_several() {
+    let shown = |models: Vec<Offered>| {
+        let mut host = Host::with(Settings {
+            models,
+            ..Settings::default()
+        });
+        host.attach(&cloning("a1", "boot-a"));
+        host.prompt("hi");
+        host.asked.pop().unwrap().tools
+    };
+    let several = offering().models;
+    assert_eq!(shown(several[..1].to_vec()), shown(Vec::new()));
+    for tool in shown(several) {
+        let child = &tool.input["properties"]["prompts"]["items"]["properties"];
+        let models = &child["model"]["enum"];
+        if ["fork", "spawn"].contains(&tool.name.as_str()) {
+            assert_eq!(models, &json!([terra().model, haiku().model]));
+        } else {
+            assert!(models.is_null(), "{}", tool.name);
+        }
+    }
 }
 
 #[test]

@@ -55,8 +55,8 @@ many there may be.",
     .field(Field::line("mensor", "The mensor binary; `mensor` on PATH if not given.", 1, 4096))
     .field(Field::objects(
         "models",
-        "The models a mind may be made with, each at a server that needs no key; the first is the host's own. \
-Models behind chat and responses share one url, and those behind messages another.",
+        "The models a mind may be made with, or give a child, each at a server that needs no key; the first is the \
+host's own. Models behind chat and responses share one url, and those behind messages another.",
         16,
         model,
     ))

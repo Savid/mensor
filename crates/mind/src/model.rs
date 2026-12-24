@@ -61,6 +61,72 @@ pub struct ModelReply {
     pub usage: Usage,
 }
 
+/// A model a host offers its minds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offered {
+    /// Its name, as a mind asks for it.
+    pub name: String,
+    /// The efforts its API takes, or none when it takes any that is not
+    /// empty.
+    pub efforts: Option<&'static [&'static str]>,
+}
+
+/// Why a mind may not ask the model, or at the effort, asked for.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum NotOffered {
+    /// The host does not offer the model.
+    #[error("this host does not offer the model {asked}: it offers {}", .offered.join(", "))]
+    Model {
+        /// The model asked for.
+        asked: String,
+        /// Those it offers.
+        offered: Vec<String>,
+    },
+    /// The model's API does not take the effort.
+    #[error("{}", effort_refused(.asked, .taken.as_deref()))]
+    Effort {
+        /// The effort asked for.
+        asked: String,
+        /// Those the API takes, or none when it takes any that is not empty.
+        taken: Option<String>,
+    },
+}
+
+/// Why an effort is refused, for a person.
+fn effort_refused(asked: &str, taken: Option<&str>) -> String {
+    match (asked, taken) {
+        ("", _) => "an effort is not empty".into(),
+        (asked, Some(taken)) => {
+            format!("this host's model does not take the effort {asked}: it takes {taken}")
+        }
+        (asked, None) => format!("this host's model does not take the effort {asked}"),
+    }
+}
+
+/// Whether a host that offers `models` may ask `model` at `effort`.
+///
+/// # Errors
+///
+/// A model it does not offer, or an effort that model's API does not take.
+pub fn offers(models: &[Offered], model: &str, effort: Option<&str>) -> Result<(), NotOffered> {
+    let Some(offered) = models.iter().find(|offered| offered.name == model) else {
+        return Err(NotOffered::Model {
+            asked: model.to_owned(),
+            offered: models.iter().map(|offered| offered.name.clone()).collect(),
+        });
+    };
+    let takes = |effort: &str| {
+        !effort.is_empty() && offered.efforts.is_none_or(|taken| taken.contains(&effort))
+    };
+    match effort {
+        Some(effort) if !takes(effort) => Err(NotOffered::Effort {
+            asked: effort.to_owned(),
+            taken: offered.efforts.map(|taken| taken.join(", ")),
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Why a model could not answer.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]

@@ -179,6 +179,16 @@ model's `cancel` of a call in the background, cancels what runs.
   clone or the mind has a parent or children, `end` while a hand can clone
   or the mind has children, and `background` and `cancel` while a hand has
   a tool.
+- On a host that offers several models (`--models`), `fork` and `spawn`
+  show them, and each prompt may be `{"prompt", "model"?, "effort"?}`: easy
+  work for a cheap model, or one task on several. A child given no model
+  keeps its parent's and its effort; one given a model works at the
+  effort given with it, or else the host's for that model, and
+  `switched` in its status says which. A model or effort not offered, or an
+  effort without a model, is refused before anything is cloned. A forked
+  child on another model rereads the whole history at full price, without
+  its parent's reasoning; a spawned one starts empty. With one model, the
+  tools say nothing of models.
 - A call in the background is for one that waits for something to happen,
   such as a harness's `wait` for text on a screen: the mind spends nothing
   until it returns. Its hand runs nothing else until then. A mind with one
@@ -208,8 +218,8 @@ model's `cancel` of a call in the background, cancels what runs.
   wake budget. Returns arriving during or after the final answer are
   held for the owner's next prompt.
 - A child is `<root>.<code>`, such as `m.d3342iuj`, where the root is the
-  mind it descends from, and has its parent's settings. A waiting parent
-  needs no hand, and survives a host restart.
+  mind it descends from, and has its parent's settings but for a model it
+  was given. A waiting parent needs no hand, and survives a host restart.
 
 ## Configuration
 
@@ -217,7 +227,7 @@ model's `cancel` of a call in the background, cancels what runs.
 | --- | --- | --- |
 | `--listen` | `127.0.0.1:7878` | Anything else needs `MENSOR_TOKEN`. Plain HTTP: put TLS in front off loopback. Port `0` takes a free one, which the log names (`serving hands and the API listen=…`). |
 | `--store` | memory | A SQLite file, which one host holds at a time. `MENSOR_POSTGRES` names a Postgres database instead: [docs/postgres.md](docs/postgres.md). |
-| `--model` | `claude-opus-5-5` | The model. A `messages:`, `chat:` or `responses:` prefix names its API; without one, Messages if a Claude key is set, else Chat. `--models a,responses:b` adds others a mind may be made with, on any API. |
+| `--model` | `claude-opus-5-5` | The model. A `messages:`, `chat:` or `responses:` prefix names its API; without one, Messages if a Claude key is set, else Chat. `--models a,responses:b` adds others a mind may be made with, or a [child](#the-minds-own-tools) given, on any API. |
 | `--effort` | the model's | For `--model` and the models behind its API: `low`, `medium`, `high`, `xhigh` or `max` for Claude. |
 | `--system-file` | none | The system prompt. |
 | `--max-tokens` | `16000` | Caps one Messages reply, reasoning included: that API needs a cap. Chat and Responses are sent none, so a server's own limit applies. |
@@ -317,7 +327,7 @@ as `--trim-keep 8`.
 | `POST /v1/minds/{m}/prompt` | `{"text", "key"?}`: 202 stored, 409 if `m` ended. A `key` makes retries safe: 200 if stored already, 409 if with other text. A mind forked or made `from` another keeps that one's keys. Mid-turn, it [steers](#hands) the turn. |
 | `POST /v1/minds/{m}/interrupt` | Stops the turn, and every call in the background, at rest too. |
 | `POST /v1/minds/{m}/release` | `{"hand"}`: releases that hand. |
-| `PUT /v1/minds/{m}/model` | `{"model", "effort"?}`: from its next request on, `m` asks another model the host offers, at that effort or the host's. Its history, hands and turn carry on; a `switched` item records it, so a restart keeps it and the children it forks or spawns after it ask it too. `GET` says it as `switched`. 400 a model or effort not offered, 409 if `m` ended. |
+| `PUT /v1/minds/{m}/model` | `{"model", "effort"?}`: from its next request on, `m` asks another model the host offers, at that effort or the host's. Its history, hands and turn carry on; a `switched` item records it, so a restart keeps it and the children it forks or spawns after it ask it too, but for those given another. `GET` says it as `switched`. 400 a model or effort not offered, 409 if `m` ended. |
 | `POST /v1/minds/{m}/trim` | `{"keep"?}`: from now on, shows every result but the newest `keep` (its own `trim`'s, or none) as a one-line note. One the model has not seen stays whole, but every image is a note. |
 | `POST /v1/minds/{m}/end` | Stops the turn, releases every hand and takes no new prompt, and ends every child `m` forked or spawned, and theirs. Ending a child deletes its copy of the directory. A mind made `from` `m`'s history is no kin, and carries on. A host that stopped before they ended ends them as it starts, before any of them runs. The history stays. |
 | `GET /v1/minds/{m}/history?after=` | Up to 512 items from index `after`, and the next cursor. |

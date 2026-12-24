@@ -2912,6 +2912,54 @@ async fn a_fork_child_is_made_with_its_parents_settings() {
     );
 }
 
+/// Answers a mind that spawns one child on a model no host offers, then one
+/// on `other` and one on its own.
+fn comparing(request: &ModelRequest) -> ModelReply {
+    let told = told(request);
+    let spawn = |id, prompts| vec![own(id, "spawn", json!({"prompts": prompts}))];
+    reply(
+        if told.contains("(m spawned") || told.contains("children") {
+            vec![text("Done.")]
+        } else if told.contains("it offers scripted, other") {
+            let on_other = json!({"prompt": "compare", "model": "other", "effort": "low"});
+            spawn("tu_2", json!([on_other, "compare"]))
+        } else {
+            spawn("tu_1", json!([{"prompt": "compare", "model": "gpt-9"}]))
+        },
+    )
+}
+
+#[tokio::test]
+async fn a_mind_spawns_children_on_the_models_its_host_offers_alone() {
+    let other = Arc::new(Scripted::new());
+    let server = Server::start(Config {
+        models: [("other".to_owned(), other.clone() as Arc<dyn Model>)].into(),
+        ..Config::default()
+    })
+    .await;
+    for _ in 0..4 {
+        server.model.then_with(comparing);
+    }
+    other.then_with(comparing);
+    let root = tempfile::tempdir().unwrap();
+    let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
+    std::fs::create_dir(&dir).unwrap();
+    let _a1 = server.cloning_hand("m", "a1", &dir, &clones);
+    server.settled("m").await;
+    server.prompt("m", "try both").await;
+    eventually("each child has answered on its model", || async {
+        server.host.minds().await.unwrap().len() == 3
+            && server.model.requests().len() == 4
+            && other.requests().len() == 1
+    })
+    .await;
+    let asked = &other.requests()[0];
+    assert_eq!(
+        (asked.model.as_deref(), asked.effort.as_deref()),
+        (Some("other"), Some("low"))
+    );
+}
+
 #[tokio::test]
 async fn a_message_to_a_child_that_has_ended_does_not_run() {
     let server = Server::start(Config::default()).await;

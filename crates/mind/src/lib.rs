@@ -58,7 +58,10 @@ pub use mind::{
     AllThinking, Conflict, MAX_IMAGE_BYTES, MIN_IMAGE_BYTES, Mind, NoHand, Output, Prompted,
     Report, Retrying, Settings, State, Status, Unbranched, Untold, images_shown_from, in_force,
 };
-pub use model::{Content, Message, ModelError, ModelReply, ModelRequest, Role, Tool, tidy_error};
+pub use model::{
+    Content, Message, ModelError, ModelReply, ModelRequest, NotOffered, Offered, Role, Tool,
+    offers, tidy_error,
+};
 pub use store::{
     KNOWING, Latest, MadeFrom, MemoryStore, MindRecord, MindSettings, Origin, Store, StoreError,
     Trim, prompt_under, tail_from,
