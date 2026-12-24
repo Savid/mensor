@@ -36,8 +36,6 @@ pub(crate) struct Tab {
     pub(crate) refs: HashSet<Ref>,
     /// The elements that show frames of other processes, by the number of each.
     pub(crate) frames: HashMap<u32, Ref>,
-    /// The first line of the document last shown.
-    pub(crate) from: usize,
     /// A JavaScript dialog the page opened and no one has answered: its kind and message.
     pub(crate) dialog: Option<(String, String)>,
     /// What a prompt's box holds to begin with.
@@ -180,7 +178,6 @@ fn take(client: &Client, shared: &Arc<Shared>, event: &Event) {
                     {
                         tab.loader.clone_from(&navigated.frame.loader_id);
                         tab.refs.clear();
-                        tab.from = 0;
                     }
                     let next = state.next_frame + 1;
                     if let Some(frame) = state.frames.iter_mut().find(|frame| {
@@ -275,7 +272,6 @@ fn attach(client: &Client, shared: &Arc<Shared>, attached: AttachedToTarget) {
                 loading: false,
                 refs: HashSet::new(),
                 frames: HashMap::new(),
-                from: 0,
                 dialog: None,
                 prompt: String::new(),
             });

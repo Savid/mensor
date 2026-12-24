@@ -22,9 +22,9 @@ use crate::methods::{
     ResolveNode, SetAutoAttach, SetDownloadBehavior, TerminateExecution,
 };
 use crate::outcome::{Fail, Outcome, Scroll, TabFact, refused};
-use crate::page::{Place, named};
+use crate::page::{Place, Seen, Show, named};
 use crate::settle::{Asked, REST, Settled, Watch, dialog_opened, loaded, navigated, settle, shown};
-use crate::snapshot::{Limits, Ref};
+use crate::snapshot::{self, Ref};
 use crate::watch::{self, Shared, Tab};
 use crate::{MAX_FIELD, field};
 
@@ -156,7 +156,6 @@ pub(crate) struct Settings {
 pub(crate) struct Session {
     pub(crate) client: Client,
     pub(crate) shared: Arc<Shared>,
-    pub(crate) limits: Limits,
     pub(crate) current: Option<String>,
     pub(crate) owned: Option<Owned>,
     /// Where the browser's own files are, removed when it stops.
@@ -166,9 +165,9 @@ pub(crate) struct Session {
     pub(crate) last: Option<(String, String, u64)>,
     /// When the command being answered stops waiting.
     pub(crate) until: Instant,
-    /// The page this command read last, and the one the last reply showed: the tab, and all its text.
-    pub(crate) read: Option<(String, String)>,
-    pub(crate) shown: Option<(String, String)>,
+    /// The page this command read last, and the one the last reply showed.
+    pub(crate) read: Option<Seen>,
+    pub(crate) shown: Option<Seen>,
 }
 
 /// A page that did not answer while there was time.
@@ -248,7 +247,6 @@ impl Session {
         let mut session = Session {
             client,
             shared,
-            limits: Limits::default(),
             current: None,
             owned: Some(owned),
             runtime: runtime.to_path_buf(),
@@ -776,7 +774,21 @@ impl Session {
     pub(crate) fn snapshot(&mut self, from: usize, trace: &mut Trace) -> Result<Outcome, Fail> {
         let tab = self.current()?;
         let mut out = Outcome::default();
-        self.view(&mut out, &tab, Some(from), trace)?;
+        self.view(&mut out, &tab, Show::From(from), trace)?;
+        Ok(out)
+    }
+
+    pub(crate) fn find(&mut self, text: &str, trace: &mut Trace) -> Result<Outcome, Fail> {
+        let tab = self.page()?;
+        let mut out = Outcome::default();
+        // The next action still tells what changed since the last page shown, of which this is only a part.
+        let (said, _) = self.look(&mut out, &tab, trace)?;
+        let (found, count) = said.page.find(text);
+        out.view.push_str(&found);
+        out.facts.found = Some(count);
+        if count == 0 {
+            out.stop(Reason::Done, format!("no line of the page says {text:?}"));
+        }
         Ok(out)
     }
 
@@ -1240,8 +1252,7 @@ impl Session {
                 return Ok(self.finish(out, &tab, settled, &[], trace));
             }
         }
-        self.view(&mut out, &tab, None, trace)?;
-        out.facts.loading = self.tab(&tab.target).is_some_and(|tab| tab.loading);
+        self.view(&mut out, &tab, Show::From(0), trace)?;
         Ok(out)
     }
 
@@ -1387,14 +1398,15 @@ impl Session {
     ) -> Result<Outcome, Fail> {
         let started = Instant::now();
         // Without a target, any change from the page the last reply showed ends it.
-        let mut first = (self.shown.clone())
-            .filter(|(target, _)| *target == tab.target)
-            .map(|(_, whole)| whole);
+        let mut first = self.shown.clone();
+        first = first.filter(|first| first.target == tab.target);
+        let [text, gone] =
+            [text, gone].map(|text| text.map(|t| (t, snapshot::clean(t).to_lowercase())));
         loop {
             let mut watch = self.watch();
             let mut out = Outcome::default();
             let tab = self.tab(&tab.target).unwrap_or_else(|| tab.clone());
-            let said = self.view(&mut out, &tab, None, trace)?;
+            let said = self.view(&mut out, &tab, Show::Changes, trace)?;
             if out.facts.dialog.is_some() {
                 out.stop(
                     Reason::Changed,
@@ -1403,18 +1415,20 @@ impl Session {
                 return Ok(out);
             }
             // The snapshot reads shadow roots and names, the page's own text every line as it is laid out.
-            let laid = if text.or(gone).is_some() {
+            let laid = if text.is_some() || gone.is_some() {
                 self.laid_out(&tab, &said.documents)
             } else {
                 None
             };
-            let has =
-                |t: &str| said.text.contains(t) || laid.as_ref().is_some_and(|l| l.contains(t));
+            let laid = laid.map(|laid| laid.to_lowercase());
+            let all = said.page.said.to_lowercase();
+            let has = |t: &String| all.contains(t) || laid.as_ref().is_some_and(|l| l.contains(t));
             let met: Option<Vec<String>> = [
-                text.map(|t| (has(t), format!("{t:?} is on the page"))),
+                text.as_ref()
+                    .map(|(t, sought)| (has(sought), format!("{t:?} is on the page"))),
                 // Text is not gone from a page that could not be read.
-                gone.map(|g| {
-                    let gone = said.whole && laid.is_some() && !has(g);
+                gone.as_ref().map(|(g, sought)| {
+                    let gone = said.page.whole && laid.is_some() && !has(sought);
                     (gone, format!("{g:?} is not on the page"))
                 }),
             ]
@@ -1424,18 +1438,20 @@ impl Session {
             .collect();
             match met {
                 Some(met) if met.is_empty() => {
-                    let whole = self
-                        .read
-                        .clone()
-                        .map(|(_, whole)| whole)
-                        .unwrap_or_default();
-                    if first.as_ref().is_some_and(|first| *first != whole) {
+                    let now = self.read.clone();
+                    if first.is_some() && first != now {
                         out.stop(Reason::Changed, "the page changed");
                         return Ok(out);
                     }
-                    first.get_or_insert(whole);
+                    first = now;
                 }
                 Some(met) => {
+                    // Where the text is, if what is shown has it not.
+                    if let Some((_, sought)) = &text
+                        && !out.view.to_lowercase().contains(sought)
+                    {
+                        out.view.push_str(&said.page.find(sought).0);
+                    }
                     out.stop(Reason::Done, met.join(", and "));
                     return Ok(out);
                 }

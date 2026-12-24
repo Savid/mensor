@@ -264,6 +264,19 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
              <a href=\"#ad\">Ad</a><a href=\"#guide\" \
              onmouseenter=\"document.getElementById('late').style.height = '40px'\">Guide</a><div style=\"height: 3000px\"></div>",
         )),
+        // More than one reply shows, and what a button on it opens comes at its end.
+        "/shop" => ok(page(
+            "Shop",
+            &format!(
+                "<button onclick=\"document.body.insertAdjacentHTML('beforeend', \
+                 '<div role=dialog aria-label=Confirm><button>Yes, delete</button></div>')\">Delete</button>\
+                 <button>Idle</button><ul>{}</ul><p>The very end</p>",
+                (0..900)
+                    .map(|n| format!("<li><a href=\"/item/{n}\">Item {n}</a></li>"))
+                    .collect::<Vec<_>>()
+                    .concat()
+            ),
+        )),
         "/confirm" => ok(page(
             "Confirm",
             "<h1 id=\"h\">Not yet</h1><button onclick=\"document.getElementById('h').textContent = \
@@ -864,6 +877,46 @@ fn an_action_shows_what_it_led_to_and_waits_for_nothing_endless() {
     );
     assert!(stuck.view.contains("\"Readable\""), "{}", stuck.view);
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn an_action_on_a_long_page_shows_what_it_changed_wherever_that_is() {
+    needs_chromium();
+    let (mut h, port) = start("shop", json!({}));
+    let page = h.ok(
+        "open",
+        json!({"url": format!("http://127.0.0.1:{port}/shop")}),
+    );
+    assert!(!page.contains("The very end"));
+    let opened = h.ok("click", json!({"ref": ref_of(&page, "\"Delete\"")}));
+    assert!(
+        opened.contains("+ - dialog \"Confirm\"") && opened.contains("button \"Yes, delete\" [r")
+    );
+    assert!(opened.len() < 600, "{opened}");
+    let idle = json!({"ref": ref_of(&page, "\"Idle\"")});
+    let nothing = h.ok("wait", json!({"text": "Item 899"}));
+    assert!(
+        nothing.contains("nothing on the page changed") && nothing.contains("link \"Item 899\" [r")
+    );
+
+    let found = h.expect(Reason::Done, "find", json!({"text": "item 77"}));
+    assert_eq!(found.facts["found"], 11);
+    assert!(
+        found.view.contains("link \"Item 779\" [r"),
+        "{}",
+        found.view
+    );
+    h.ok(
+        "eval",
+        json!({"js": "document.querySelector('p').textContent = 'New end'"}),
+    );
+    h.ok("find", json!({"text": "New end"}));
+    let told = h.ok("click", idle);
+    assert!(
+        told.contains("+ - text: New end") && told.contains("- - text: The very end"),
+        "{told}"
+    );
+    assert!(h.ok("snapshot", json!({})).contains("\"Item 1\""));
 }
 
 /// The lines under the frame titled `title`.

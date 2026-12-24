@@ -43,15 +43,7 @@ const REF: &str = "A ref from the last snapshot, such as r15.";
 
 /// `text` on one line and at most `max` characters, for what a page chooses: its title, its URL.
 pub(crate) fn field(text: &str, max: usize) -> String {
-    let mut out: String = text
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(max)
-        .collect();
-    if text.chars().count() > max {
-        out.push('…');
-    }
-    out
+    snapshot::cut(&snapshot::clean(text), max)
 }
 
 /// The browser the daemon serves, and the startup policy it holds to.
@@ -142,6 +134,7 @@ impl Browser {
                 let from = usize::try_from(args.int("from").unwrap_or(0)).unwrap_or(usize::MAX);
                 session.snapshot(from, trace)
             }
+            "find" => session.find(text("text").unwrap_or_default(), trace),
             "click" => session.click(text("ref").unwrap_or_default(), trace),
             "type" => session.type_in(
                 text("ref").unwrap_or_default(),
@@ -206,14 +199,23 @@ impl Harness for Browser {
             Spec::new(
                 "snapshot",
                 "The current page as text: its accessibility tree, one line an element, each element you can act on \
-                 marked with a ref such as [r15]. A long page is cut: ask again with from for the rest, and what acts on \
-                 the page then shows it from there. What a frame shows is under its Iframe line.",
+                 marked with a ref such as [r15]. A long page is cut: ask again with from for the rest, or find a text \
+                 in it. What a frame shows is under its Iframe line. What acts on a page shows only what changed, once \
+                 it has been shown.",
             )
             .field(Field::int("from", "The first line to show.", 0, 1_000_000)),
+            Spec::new(
+                "find",
+                "The lines of the whole page's snapshot that hold a text, in capitals or not, each under the elements \
+                 it is in, with its ref and the number of its line for snapshot's from. A line may be found by its \
+                 role too: button.",
+            )
+            .field(Field::line("text", "The text, on one line of the snapshot.", 1, 200).required())
+            .operand("text"),
             loads(
                 Spec::new(
                     "click",
-                    "Click an element, wait for any page it opens, and show the snapshot. Clicking an option selects it \
+                    "Click an element, wait for any page it opens, and show what changed. Clicking an option selects it \
                      in its select, or in one that takes several, turns it on or off.",
                 )
                     .field(Field::line("ref", REF, 2, 24).required())
@@ -223,7 +225,7 @@ impl Harness for Browser {
                 Spec::new(
                     "type",
                     "Type text into an element, replacing what it holds unless append, and press Enter after if \
-                     submit; show the snapshot. A date or time input takes its value whole, as 2026-05-12 or 14:30.",
+                     submit; show what changed. A date or time input takes its value whole, as 2026-05-12 or 14:30.",
                 )
                 .field(Field::text("text", "The text.", 0, 16_384).required())
                 .field(Field::line("ref", REF, 2, 24).required())
@@ -235,7 +237,7 @@ impl Harness for Browser {
                 Spec::new(
                     "key",
                     "Press a key in the page: Enter, Tab, Escape, Backspace, Delete, ArrowUp, ArrowDown, ArrowLeft, \
-                     ArrowRight, PageUp, PageDown, Home, End, Space, or one character. Show the snapshot.",
+                     ArrowRight, PageUp, PageDown, Home, End, Space, or one character. Show what changed.",
                 )
                 .field(Field::line("key", "The key.", 1, 16).required())
                 .field(Field::texts("modifiers", "Held while it is pressed: alt, ctrl, meta, shift.", 4, (3, 7)))
@@ -243,7 +245,7 @@ impl Harness for Browser {
             ),
             Spec::new(
                 "scroll",
-                "Scroll the page, or the element with ref, and show the snapshot: that is of the whole page, wherever it \
+                "Scroll the page, or the element with ref, and show what changed: that is of the whole page, wherever it \
                  is scrolled, so scroll for a screenshot, or for a page that loads more as it goes.",
             )
                 .field(Field::int("px", "How far, in CSS pixels (600 unless set).", 1, 100_000))
@@ -260,8 +262,9 @@ impl Harness for Browser {
             loads(Spec::new("forward", "Go forward a page in the current tab, and show it.")),
             Spec::new(
                 "wait",
-                "Wait until text is in, and gone is not in, the page's text and title; with neither, until the page is not \
-                 as last shown: at once if it is not already. Show the snapshot.",
+                "Wait until text is in, and gone is not in, all of the page's text and title, in capitals or not; with \
+                 neither, until the page is not as last shown: at once if it is not already. Show what changed, and \
+                 where the text is.",
             )
             .field(Field::line("text", "Text to wait for.", 1, 200))
             .field(Field::line("gone", "Text to wait to be gone.", 1, 200))
@@ -270,7 +273,7 @@ impl Harness for Browser {
                 Spec::new(
                     "dialog",
                     "Answer the JavaScript dialog the current page opened: dismiss it, or accept it, with text for a \
-                     prompt. Show the snapshot.",
+                     prompt. Show what changed.",
                 )
                 .field(Field::flag("accept", "Accept it (OK), not dismiss it (Cancel)."))
                 .field(Field::line("text", "What to answer a prompt with.", 0, 2000)),

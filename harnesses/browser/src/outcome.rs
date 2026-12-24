@@ -59,11 +59,20 @@ pub(crate) struct Facts {
     pub(crate) notes: Vec<String>,
     /// Tabs this action opened.
     pub(crate) opened: Vec<String>,
-    /// The refs of the last snapshot, and its lines: shown from `from`, `shown` of `lines`.
+    /// The page's refs and lines.
     pub(crate) refs: usize,
     pub(crate) lines: usize,
-    pub(crate) from: usize,
-    pub(crate) shown: usize,
+    /// Which lines are shown, from `from` on, when the page is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) from: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) shown: Option<usize>,
+    /// How many lines are new or gone since the last reply, when only those are shown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) changed: Option<usize>,
+    /// How many lines say what `find` looked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) found: Option<usize>,
     /// The action was done but the page could not be read after it: why.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) view_failed: Option<String>,

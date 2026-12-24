@@ -31,6 +31,7 @@ fn the_schema_offers_every_command_and_the_policy() {
             "tab",
             "close",
             "snapshot",
+            "find",
             "click",
             "type",
             "key",

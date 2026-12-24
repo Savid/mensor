@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use harness_kit::{Known, Reason, Trace};
@@ -14,20 +15,38 @@ use crate::methods::{
 use crate::outcome::{Dialog, Fail, Outcome, note_lines, refused};
 use crate::session::{DRAWN, REACH, READ_LATE, Session};
 use crate::settle::Settled;
-use crate::snapshot::{self, Document, Ref};
+use crate::snapshot::{self, Document, Line, Ref, Snapshot};
 use crate::watch::Tab;
 use crate::{MAX_FIELD, field};
 
 /// How long one frame may take to be read, when a page must not wait for a frame that hangs.
 const FRAME_LATE: Duration = Duration::from_secs(1);
 
+/// What of a page a reply shows.
+#[derive(Clone, Copy)]
+pub(crate) enum Show {
+    /// Its lines from this one on.
+    From(usize),
+    /// What changed since the last reply, or all of it from the top where that says more.
+    Changes,
+}
+
+/// A page as a reply showed it: what the next is told against.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Seen {
+    pub(crate) target: String,
+    /// The document, and its address without what comes after its path: a page at another is another page.
+    loader: String,
+    path: String,
+    title: String,
+    pub(crate) lines: Arc<[Line]>,
+}
+
 /// What a page says, to look in.
 pub(crate) struct Said {
-    pub(crate) text: String,
+    pub(crate) page: Snapshot,
     /// Its documents: its own, and those of the frames it shows.
     pub(crate) documents: Vec<Ref>,
-    /// All of them could be read.
-    pub(crate) whole: bool,
 }
 
 /// Where an element is in the view of a session, which is a tab's, or that of a frame in a process of its own.
@@ -81,7 +100,7 @@ impl Session {
         trace: &mut Trace,
     ) -> Outcome {
         let tab = self.tab(&tab.target).unwrap_or_else(|| tab.clone());
-        if let Err(Fail(_, why)) = self.view(&mut out, &tab, None, trace) {
+        if let Err(Fail(_, why)) = self.view(&mut out, &tab, Show::Changes, trace) {
             let why = field(&why, 300);
             out.view = format!(
                 "the action was done, but the page could not be read after it ({why}); the tab may have closed or \
@@ -188,32 +207,61 @@ impl Session {
         self.left().max(READ_LATE)
     }
 
-    /// Fills `out` with the page in `tab` from snapshot line `from`, or if none is given, from where this document was
-    /// shown last, and gives all the page says, uncut. A page a dialog holds up is not read: reading it would wait for
-    /// the dialog.
+    /// Fills `out` with what `show` says of the page in `tab`, and gives all the page says. A page a dialog holds up is not
+    /// read: reading it would wait for the dialog.
     pub(crate) fn view(
         &mut self,
         out: &mut Outcome,
         tab: &Tab,
-        from: Option<usize>,
+        show: Show,
         trace: &mut Trace,
     ) -> Result<Said, Fail> {
+        let (said, seen) = self.look(out, tab, trace)?;
+        let Some(seen) = seen else {
+            return Ok(said);
+        };
+        let page = &said.page;
+        let last = self.shown.as_ref().filter(|last| {
+            (&last.target, &last.loader, &last.path) == (&seen.target, &seen.loader, &seen.path)
+        });
+        let changes = match (show, last) {
+            (Show::Changes, Some(last)) => page.since(&last.lines),
+            _ => None,
+        };
+        if let Some((text, changed)) = changes {
+            out.view.push_str(&text);
+            out.facts.changed = Some(changed);
+        } else {
+            let from = match show {
+                Show::From(from) => from,
+                Show::Changes => 0,
+            };
+            let (text, shown) = page.window(from);
+            out.view.push_str(&text);
+            out.facts.from = Some(from.min(page.lines.len()));
+            out.facts.shown = Some(shown);
+        }
+        self.read = Some(seen);
+        Ok(said)
+    }
+
+    /// Reads the page in `tab`, and fills `out` with its header and facts: nothing is seen of one a dialog holds up.
+    pub(crate) fn look(
+        &mut self,
+        out: &mut Outcome,
+        tab: &Tab,
+        trace: &mut Trace,
+    ) -> Result<(Said, Option<Seen>), Fail> {
         if tab.dialog.is_some() {
             self.header(out, tab, trace)?;
-            return Ok(Said {
-                text: String::new(),
-                documents: Vec::new(),
-                whole: false,
-            });
+            let page = Snapshot::default();
+            let documents = Vec::new();
+            return Ok((Said { page, documents }, None));
         }
-        let shows = |session: &Session| {
-            let kept = session.tab(&tab.target);
-            kept.map(|kept| (kept.loader, kept.from))
-                .unwrap_or_default()
-        };
+        let shows = |session: &Session| session.tab(&tab.target).map(|kept| kept.loader);
         let mut tries = 0;
-        let (tree, loader, last) = loop {
-            let (loader, last) = shows(self);
+        let (tree, loader) = loop {
+            let loader = shows(self);
             let tree = self.client.send_within(
                 Some(&tab.session),
                 &GetFullAxTree { frame_id: None },
@@ -222,8 +270,8 @@ impl Session {
             let tree = self.answered(tree)?;
             tries += 1;
             // A document that came meanwhile has none of these refs: it is read instead.
-            if shows(self).0 == loader || tries == 3 {
-                break (tree, loader, last);
+            if shows(self) == loader || tries == 3 {
+                break (tree, loader.unwrap_or_default());
             }
         };
         let documents = self.with_frames(
@@ -236,38 +284,34 @@ impl Session {
         );
         let clickable = self.clickable(tab, &documents);
         self.header(out, tab, trace)?;
-        let mut from = from.unwrap_or(last);
-        let mut snapshot = snapshot::render(&documents, &clickable, from, self.limits);
-        if from == last && from >= snapshot.lines {
-            from = 0;
-            snapshot = snapshot::render(&documents, &clickable, from, self.limits);
-        }
-        out.facts.refs = snapshot.refs.len();
-        out.facts.lines = snapshot.lines;
-        out.facts.from = from.min(snapshot.lines);
-        out.facts.shown = snapshot.shown;
+        let mut page = snapshot::render(&documents, &clickable);
+        out.facts.refs = page.refs.len();
+        out.facts.lines = page.lines.len();
         self.shared.change(|state| {
             if let Some(kept) = state.tab_mut(&tab.target)
                 && kept.loader == loader
             {
-                kept.refs = snapshot.refs;
+                kept.refs = std::mem::take(&mut page.refs);
                 kept.frames = documents
                     .iter()
                     .filter_map(|document| Some((document.frame, document.owner?)))
                     .filter(|(frame, owner)| *frame != owner.frame)
                     .collect();
-                kept.from = from;
+                out.facts.loading = kept.loading;
             }
         });
-        out.view.push_str(&snapshot.text);
         let title = out.facts.title.value().cloned().unwrap_or_default();
-        self.read = Some((tab.target.clone(), format!("{title}\n{}", snapshot.whole)));
-        let named: Vec<Option<Ref>> = documents.iter().map(Document::node).collect();
-        Ok(Said {
-            text: format!("{title}\n{}", snapshot.said),
-            whole: named.iter().all(Option::is_some),
-            documents: named.into_iter().flatten().collect(),
-        })
+        page.said.insert_str(0, &format!("{title}\n"));
+        let url = out.facts.url.value().cloned().unwrap_or_default();
+        let seen = Seen {
+            target: tab.target.clone(),
+            loader,
+            path: url.split(['?', '#']).next().unwrap_or_default().to_owned(),
+            title,
+            lines: Arc::from(page.lines.as_slice()),
+        };
+        let documents = documents.iter().filter_map(Document::node).collect();
+        Ok((Said { page, documents }, Some(seen)))
     }
 
     /// The elements of `documents` a pointer shows can be clicked, whatever their role: none of a process that does not
