@@ -163,6 +163,20 @@ class X11Test(unittest.TestCase):
             self.backend.chord(["Return"], target=target)
         self.assertFalse(self.events())
 
+    def test_connecting_releases_what_a_dead_session_left_pressed(self):
+        from Xlib.ext import xtest
+
+        dead = display.Display()
+        xtest.fake_input(dead, X.ButtonPress, 1)
+        xtest.fake_input(dead, X.KeyPress, dead.keysym_to_keycode(XK.XK_Control_L))
+        dead.sync()
+        dead.close()
+        self.assertTrue(self.root.query_pointer().mask & X.Button1Mask)
+        again = type(self.backend)()
+        self.addCleanup(again.close)
+        again._check_input()
+        self.assertFalse(self.root.query_pointer().mask & (X.ControlMask | X.Button1Mask))
+
     def test_unavailable_chord_key_sends_no_modifier(self):
         target = self.backend.active()["id"]
         with self.assertRaisesRegex(ValueError, "keysym unavailable"):

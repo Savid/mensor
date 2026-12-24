@@ -44,6 +44,15 @@ class CompositorTest(unittest.TestCase):
             hypr.query("fixture")
             self.assertEqual(self.proc.call_args.kwargs["timeout"], 8)
 
+    def test_a_chord_releases_its_modifiers_and_an_unknown_key_is_refused(self):
+        self.dev.chord(["Control_L", "Shift_L", "v"])
+        args = self.proc.call_args.args[0]
+        self.assertGreater(args.index("-m"), args.index("-k"))
+        self.assertEqual([args[i + 1] for i, arg in enumerate(args) if arg == "-m"], ["ctrl", "shift"])
+        self.proc.return_value = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"Unknown key 'Bogus'\n")
+        with self.assertRaisesRegex(ValueError, "Bogus"):
+            self.dev.chord(["Bogus"])
+
     def test_expired_budget_cannot_start_a_process(self):
         with self.dev.budget(14.75), self.assertRaisesRegex(ValueError, "time budget"):
             self.dev.chord(["Return"])

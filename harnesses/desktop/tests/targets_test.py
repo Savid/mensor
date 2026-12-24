@@ -21,6 +21,7 @@ from PIL import Image
 class Hyprland:
     budget = contextlib.nullcontext
     calls = 0
+    def __init__(self, **kwargs): pass
     def capture(self):
         im = Image.new("RGB", (320, 240))
         if self.calls % 2:

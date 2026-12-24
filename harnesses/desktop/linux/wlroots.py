@@ -19,11 +19,15 @@ def run(*args, data=None):
     if timeout <= 0:
         raise ValueError("insert time budget exhausted")
     try:
-        result = subprocess.run(args, stdout=subprocess.PIPE, input=data, timeout=timeout)
+        result = subprocess.run(args, capture_output=True, input=data, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise RuntimeError(args[0] + " timed out") from None
     if result.returncode:
-        raise RuntimeError(args[0] + " failed")
+        why = result.stderr.decode("utf-8", "replace").strip()
+        # wtype reads all its arguments before it opens a keyboard.
+        if args[0] == "wtype" and why.startswith("Unknown key"):
+            raise ValueError(why + ", use an XKB name such as Return, Page_Down or F5")
+        raise RuntimeError(args[0] + " failed: " + why[-200:])
     return result.stdout
 
 
@@ -91,12 +95,15 @@ class _Direct:
 
     def chord(self, keys):
         modifiers = {"Control_L": "ctrl", "Shift_L": "shift", "Alt_L": "alt", "Super_L": "logo"}
-        args = []
-        for mod in keys[:-1]:
-            args.extend(["-M", modifiers[mod]])
+        press = [arg for mod in keys[:-1] for arg in ("-M", modifiers[mod])]
+        # Sway keeps the modifiers of a keyboard that goes away while holding them.
+        release = [arg for mod in keys[:-1] for arg in ("-m", modifiers[mod])]
         # A transient virtual keyboard can disappear before the client sees
         # its focus and key events. Keep it around on both sides of the chord.
-        run("wtype", "-s", "12", *args, "-k", keys[-1], "-s", "12")
+        try:
+            run("wtype", "-s", "12", *press, "-k", keys[-1], *release, "-s", "12")
+        except RuntimeError as e:
+            raise RuntimeError(f"{e}. The chord may be sent, inspect the screen before trying again") from None
 
     def insert(self, text, *, foreground, submit=False, validate=None, role=None, deadline=float("inf")):
         # Offering a selection exposes it to every client, even before paste.

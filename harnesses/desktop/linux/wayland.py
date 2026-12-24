@@ -385,8 +385,11 @@ class Wayland:
             raise ValueError("Mutter insert needs a single printable ASCII line")
 
         def tap(symbol):
-            self.key(symbol, True)
-            self.key(symbol, False)
+            # The press can arrive even when its acknowledgement does not.
+            try:
+                self.key(symbol, True)
+            finally:
+                self.key(symbol, False)
 
         validate()
         if time.monotonic() >= deadline:

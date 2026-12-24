@@ -1,6 +1,7 @@
 """Private adapter for the Rust daemon. Only load the embedded modules it sends at startup."""
 import base64
 import contextlib
+import ctypes
 import hashlib
 import io
 import itertools
@@ -8,9 +9,14 @@ import json
 import os
 import re
 import secrets
+import signal
 import sys
 import time
 from typing import NamedTuple
+
+# A daemon that crashes must not leave this process typing. The exit still releases held input.
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+ctypes.CDLL(None).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
 
 # Never share the protocol socket with a desktop application or library diagnostics.
 source = os.fdopen(os.dup(0), "rb")
@@ -61,7 +67,7 @@ def display():
         if direct:
             visual = load("wlroots")[backend.title()]()
         elif backend == "x11":
-            visual = load("x11")["X11"]()
+            visual = load("x11")["X11"](read_only=readonly)
         else:
             visual = load("wayland")["Wayland"](private=private, read_only=readonly)
     return visual
@@ -416,26 +422,30 @@ def raw(cmd, args, insert_deadline):
                           validate=check_field if field else None, deadline=insert_deadline, **options)
     if cmd in ("key", "page"):
         return send_chord(keys, foreground)
-    with contextlib.ExitStack() as up:
-        dev.move(x, y)
-        if cmd == "drag":
-            dev.button("left", True)
-            up.callback(dev.button, "left", False)
-            for i in range(1, 13):
-                dev.move(x + (tx-x)*i//12, y + (ty-y)*i//12)
-        elif cmd == "scroll":
-            dx, dy = {"left": (-1, 0), "right": (1, 0),
-                      "up": (0, -1), "down": (0, 1)}[args["direction"]]
-            n = args.get("ticks", 3)
-            dev.scroll(dx*n, dy*n)
-        elif cmd == "click":
-            button = args.get("button", "left")
-            for _ in range(2 if args.get("double") else 1):
-                dev.button(button, True)
-                try:
-                    time.sleep(.04)
-                finally:
-                    dev.button(button, False)
+    dev.move(x, y)
+    try:
+        # The press can arrive even when its acknowledgement does not, so its release is
+        # registered first.
+        with contextlib.ExitStack() as up:
+            if cmd == "drag":
+                up.callback(dev.button, "left", False)
+                dev.button("left", True)
+                for i in range(1, 13):
+                    dev.move(x + (tx-x)*i//12, y + (ty-y)*i//12)
+            elif cmd == "scroll":
+                dx, dy = {"left": (-1, 0), "right": (1, 0),
+                          "up": (0, -1), "down": (0, 1)}[args["direction"]]
+                n = args.get("ticks", 3)
+                dev.scroll(dx*n, dy*n)
+            elif cmd == "click":
+                button = args.get("button", "left")
+                for _ in range(2 if args.get("double") else 1):
+                    with contextlib.ExitStack() as press:
+                        press.callback(dev.button, button, False)
+                        dev.button(button, True)
+                        time.sleep(.04)
+    except Exception:
+        raise RuntimeError(f"{cmd} may be partly sent, inspect the screen before trying again") from None
     return x, y
 
 
@@ -820,6 +830,11 @@ try:
         except Exception as e:
             reset()
             response = dict(reason="error", detail="desktop backend failed (" + type(e).__name__ + ")")
+            if backend == "x11" and visual is not None:
+                # The X server may have gone. The next request connects again.
+                with contextlib.suppress(Exception):
+                    visual.close()
+                visual = None
         # Compositor JSON can contain unpaired surrogates in window titles.
         sink.write(json.dumps(response, ensure_ascii=False).encode("utf-8", "replace") + b"\n")
         sink.flush()

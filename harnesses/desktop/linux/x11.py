@@ -7,7 +7,7 @@ import time
 
 
 class X11:
-    def __init__(self):
+    def __init__(self, read_only=False):
         if not os.getenv("DISPLAY"):
             raise RuntimeError("X11 requires DISPLAY")
         try:
@@ -27,6 +27,20 @@ class X11:
         self.seen = {}
         self.atoms = {}
         self.captured_size = None
+        if self.xtest and not read_only:
+            self._release_leftovers()
+
+    def _release_leftovers(self):
+        # The server keeps an XTEST key or button down after its client has died. Only
+        # the XTEST devices are released: what a person holds is on a device of its own.
+        from Xlib import X
+        for index, byte in enumerate(self.d.query_keymap()):
+            for bit in range(8):
+                if byte >> bit & 1:
+                    self._send(X.KeyRelease, index * 8 + bit)
+        for button in range(1, 6):
+            if self.root.query_pointer().mask >> 7 + button & 1:
+                self._send(X.ButtonRelease, button)
 
     def _size(self):
         geom = self.root.get_geometry()

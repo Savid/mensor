@@ -585,5 +585,10 @@ class Accessibility:
             raise ValueError("use insert with a fresh frame for terminal input, submit=true for a command")
         if not element["editable"] or "\x00" in text:
             raise ValueError("cannot set that text on this element")
-        if not node.set_text_contents(text):
+        try:
+            accepted = node.set_text_contents(text)
+        except GLib.Error:
+            raise RuntimeError("no answer from the application, which may have taken the text. "
+                               "Look before trying again") from None
+        if not accepted:
             raise RuntimeError("AT-SPI edit failed")
