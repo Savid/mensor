@@ -42,7 +42,7 @@ An exchange, against the test suite's stand-in for Amp's API:
 
 | Command | Input | Stops with |
 |---|---|---|
-| `thread_start` | `prompt` (operand), `project`, `key`, `size`, `model`, `title` | done: the thread, `starting`; refused (the key used before in another project; its last start got no answer in the last two minutes; the day's or the concurrent count reached; no `AMP_API_KEY`); error (Amp's: 400, 401, 402 out of credits, 403, 404, 5xx, or no answer) |
+| `thread_start` | `prompt` (operand), `project`, `key`, `size`, `model`, `title` | done: the thread, `starting`; refused (Amp has not said whether the key's last start made its thread; the day's or the concurrent count reached; no `AMP_API_KEY`); error (Amp's: 400, 401, 402 out of credits, 403, 404, 5xx, or no answer) |
 | `thread_send` | `thread`, `text` (operand), `queue` | done; refused (not a thread of this session; a settled thread while the concurrent count is reached; 409, the thread archived) |
 | `thread_wait` | `threads`, `timeout_ms` (120000, at most 600000), `chars` (4000) | done as soon as one settles idle, with its answer; changed when a follow-up is missing or a turn is interrupted, ends incomplete, fails, is archived, waits for approval or is gone (404, or too long to read); bound (none in time) |
 | `thread_read` | `thread` (operand), `chars` (at most 100000), `timeout_ms` (60000) | done: its state and last answer, or its words so far; changed (interrupted, incomplete, failed, archived, missing follow-up or gone); bound (Amp did not answer in time) |
@@ -76,9 +76,9 @@ key's label among the 200 threads the owner's list shows first. The list leaves 
 that is updated meanwhile. A key whose thread it misses starts another. So do two sessions that start a new key at the
 same moment, since Amp's create takes no idempotency key.
 
-A start that gets no answer may still have made its thread, so the harness notes it in the ledger before it asks. For
-two minutes that key starts no other thread, and the start counts towards `max_threads` and `max_concurrent`. The same
-start again finds the thread once Amp lists it.
+A start that gets no answer, or a 5xx other than 503, may still have made its thread, so the harness notes it in the
+ledger before it asks. For two minutes, by this machine's clock, that key starts no other thread, and the start counts
+towards `max_threads` and `max_concurrent`. The same start again finds the thread once Amp lists it.
 
 ## Follow-ups and interrupts
 

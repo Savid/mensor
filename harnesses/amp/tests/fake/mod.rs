@@ -31,6 +31,8 @@ pub(crate) struct Thread {
 pub(crate) enum Trouble {
     /// A successful response with a chosen body, including a page that changes between passes.
     Page(Value),
+    /// A successful response with a body no JSON value can hold.
+    Text(String),
     /// This status and error, with nothing done.
     Status(u16, String),
     /// Done, then the connection closed with no answer.
@@ -204,8 +206,13 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
         .iter()
         .position(|(route, _)| matches(route, &method, &path))
         .map(|at| s.trouble.remove(at).1);
+    let mut raw = None;
     let (status, answer) = match trouble {
         Some(Trouble::Page(value)) => (200, value),
+        Some(Trouble::Text(text)) => {
+            raw = Some(text);
+            (200, Value::Null)
+        }
         Some(Trouble::Status(code, error)) => (code, json!({"error": error})),
         Some(Trouble::Lost) => {
             let _ = route(&mut s, &method, &path, query, &body);
@@ -243,7 +250,7 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
     if let Some((_, delay)) = delay {
         std::thread::sleep(delay);
     }
-    let text = answer.to_string();
+    let text = raw.unwrap_or_else(|| answer.to_string());
     let mut stream = stream;
     let _ = write!(
         stream,

@@ -1,6 +1,6 @@
 //! amp-harness: Amp threads behind the harness contract. A thread runs in an Amp orb through the Threads API; the
 //! harness starts one, sends it follow-ups, waits for it to settle and reads its answer, and keeps a ledger of what it
-//! started so that a key given twice, or a call run again after a restart, never starts a second thread.
+//! started so that a key given twice, or a call run again after a restart, finds its thread again.
 
 #![forbid(unsafe_code)]
 
@@ -64,10 +64,9 @@ struct Policy {
 }
 
 /// Said when a follow-up may have been taken.
-const RESEND: &str = "; the message may have arrived: the same text sent again is not taken twice";
+const RESEND: &str = "; the message may have arrived: the same text sent next is not taken twice";
 /// Said when a key gives back a thread started before.
-const UNSENT: &str = "It has the prompt it was started with, and nothing was sent now: thread_send follows it up, and another key starts \
-another thread.";
+const UNSENT: &str = "It has the prompt it was started with, and nothing was sent now: another key starts another thread.";
 
 /// The state of a thread Amp no longer has, or cannot give: it counts as settled, and against no cap.
 const GONE: &str = "gone";
@@ -296,8 +295,8 @@ impl Amp {
                 Known::Remembered { value, at: when }
             },
             settled: entry.settled,
-            elapsed_s: if entry.settled && entry.told >= entry.sent {
-                entry.told
+            elapsed_s: if entry.settled {
+                entry.ended
             } else {
                 time::now()
             }
@@ -323,6 +322,9 @@ project and key finds it again"
     fn lose(&mut self, at: usize) {
         let entry = &mut self.ledger.threads[at];
         GONE.clone_into(&mut entry.state);
+        if !entry.settled {
+            entry.ended = time::now();
+        }
         entry.settled = true;
         entry.seen = time::now();
         self.dirty = true;
@@ -350,14 +352,8 @@ project and key finds it again"
         let mut trace = Trace::new();
         let key = args.text("key").unwrap_or_default();
         let project = args.text("project").unwrap_or_default();
-        if let Some(at) = self.ledger.by_key(key) {
+        if let Some(at) = self.ledger.by_key(project, key) {
             let entry = &self.ledger.threads[at];
-            if !entry.project.eq_ignore_ascii_case(project) {
-                return Reply::refused(format!(
-                    "the key {key:?} started {} in {}, not {project}: give another key",
-                    entry.thread, entry.project
-                ));
-            }
             trace.push("known", &format!("{key} is {}", entry.thread));
             let view = format!(
                 "{key} was started before: thread {} ({}), {}. {UNSENT}",
@@ -371,11 +367,6 @@ project and key finds it again"
         let label = ledger::label(project, key);
         match self.find(&label, until) {
             Ok(Some(meta)) => {
-                if self.ledger.unanswered.contains_key(&label) {
-                    let how =
-                        "was started by the last call, which got no answer, and found by its label";
-                    return self.adopt(meta, key, project, trace, how, until);
-                }
                 let how = "was started before, and found again by its label";
                 let mut reply = self.adopt(meta, key, project, trace, how, until);
                 if reply.reason() == Reason::Done {
@@ -419,59 +410,78 @@ project and key finds it again"
                 self.ledger.unanswered.remove(&label);
                 match self.save() {
                     Ok(()) => Amp::failed(&failure),
-                    Err(why) => Reply::error(why),
+                    Err(why) => Reply::error(format!("{}; {why}", failure.describe())),
                 }
             }
             // The thread may have been made with its answer lost or too long to read: then it carries the label.
             Err(failure) => {
                 trace.push("lost", &failure.describe());
-                match self.find(&label, until) {
+                let why = match self.find(&label, until) {
                     Ok(Some(meta)) => {
                         let how = "started, its answer lost, and found by its label";
-                        self.adopt(meta, key, project, trace, how, until)
+                        let reply = self.adopt(meta, key, project, trace, how, until);
+                        if reply.reason() == Reason::Done {
+                            return reply;
+                        }
+                        reply.stopped.detail
                     }
-                    _ => Reply::error(format!(
-                        "{}; the thread may have started: start it again with the same key, which finds it",
-                        failure.describe()
-                    ))
-                    .trace(trace),
-                }
+                    _ => failure.describe(),
+                };
+                Reply::error(format!(
+                    "{why}; the thread may have started: start it again with the same key, which finds it"
+                ))
             }
         }
     }
 
     /// Why a thread may not be started under `key` now, if it may not: its last start may still give one, or the
-    /// policy's counts are reached. A start with no answer counts, as it may be running.
+    /// policy's counts are reached.
     fn may_start(&mut self, key: &str, label: &str) -> Result<(), String> {
         let now = time::now();
-        let age = |at: u64| now.saturating_sub(at);
-        let unanswered = &mut self.ledger.unanswered;
-        unanswered.retain(|_, at| age(*at) < UNANSWERED_MS);
-        if let Some(at) = unanswered.get(label) {
+        let unanswered = self.unanswered();
+        if let Some(at) = self.ledger.unanswered.get(label) {
             return Err(format!(
-                "the last start of {key:?} got no answer, and its thread may still appear: start it again with the same \
-key, which finds it, or starts it from {} s on",
-                (UNANSWERED_MS - age(*at)).div_ceil(1000)
+                "Amp did not say whether the last start of {key:?} made its thread, which may still appear: start it \
+again with the same key, which finds it, or starts it from {} s on",
+                (UNANSWERED_MS - now.abs_diff(*at)).div_ceil(1000)
             ));
         }
-        let unanswered = unanswered.len();
         let today = (self.ledger.started_on_day_of(now) + unanswered) as u64;
         if let Some(most) = self.policy.max_threads.filter(|most| today >= *most) {
             return Err(format!(
-                "{most} threads were started today, the policy's most"
+                "{today} threads were started today, and the policy's most is {most}"
             ));
         }
-        let unsettled = (self.ledger.unsettled() + unanswered) as u64;
-        if self
-            .policy
-            .max_concurrent
-            .is_some_and(|most| unsettled >= most)
-        {
-            return Err(format!(
-                "{unsettled} threads have not settled, the policy's most at once: thread_wait for one first"
-            ));
+        self.room()
+    }
+
+    /// Why no other thread may be set to work now, if none may.
+    fn room(&mut self) -> Result<(), String> {
+        let unanswered = self.unanswered();
+        let unsettled = self.ledger.unsettled();
+        let Some(most) = self.policy.max_concurrent else {
+            return Ok(());
+        };
+        if ((unsettled + unanswered) as u64) < most {
+            return Ok(());
         }
-        Ok(())
+        let next = if unsettled == 0 {
+            "try again in two minutes"
+        } else {
+            "thread_wait for one first"
+        };
+        Err(format!(
+            "{unsettled} threads have not settled and {unanswered} may be starting, and the policy's most at once is \
+{most}: {next}"
+        ))
+    }
+
+    /// How many starts Amp has not said the outcome of, those held long enough let go. Each may be running a thread.
+    fn unanswered(&mut self) -> usize {
+        let now = time::now();
+        let unanswered = &mut self.ledger.unanswered;
+        unanswered.retain(|_, at| now.abs_diff(*at) < UNANSWERED_MS);
+        unanswered.len()
     }
 
     /// What Amp is asked for: the thread of `args`, under the policy, carrying `label`.
@@ -536,10 +546,11 @@ key, which finds it, or starts it from {} s on",
             .unanswered
             .remove(&ledger::label(&entry.project, &entry.key));
         let at = self.ledger.add(entry);
-        if let Err(why) = self.save() {
-            return Reply::error(why);
-        }
+        let saved = self.save();
         let entry = &self.ledger.threads[at];
+        if let Err(why) = saved {
+            return Reply::error(format!("thread {} {how}, but {why}", entry.thread));
+        }
         let view = format!(
             "thread {} {how}: {}\nIt works on its own; thread_wait for its answer.",
             entry.thread, entry.url
@@ -575,16 +586,10 @@ key, which finds it, or starts it from {} s on",
             Ok(at) => at,
             Err(why) => return Reply::refused(why),
         };
-        let unsettled = self.ledger.unsettled() as u64;
         if self.ledger.threads[at].settled
-            && self
-                .policy
-                .max_concurrent
-                .is_some_and(|most| unsettled >= most)
+            && let Err(why) = self.room()
         {
-            return Reply::refused(format!(
-                "{unsettled} threads have not settled, the policy's most at once: thread_wait for one first"
-            ));
+            return Reply::refused(why);
         }
         self.post(at, text, steer, Instant::now() + CALL)
     }
@@ -724,7 +729,9 @@ key, which finds it, or starts it from {} s on",
             ..Look::default()
         };
         if meta.archived || matches!(state.as_str(), "idle" | "error" | "awaiting_approval") {
-            let mut tail = match messages::tail(&self.api, entry, reported, until) {
+            // Archiving stops the agent, and Amp may go on reporting the state it had: its messages say how far it got.
+            let last = if meta.archived { u64::MAX } else { reported };
+            let mut tail = match messages::tail(&self.api, entry, last, until) {
                 Err(Failure::HistoryLimit) => {
                     self.dirty |= entry.settled;
                     entry.settled = false;
@@ -742,7 +749,7 @@ key, which finds it, or starts it from {} s on",
             // Expiry drops the missing IDs. Keep its outcome on a reread of the same report.
             // A new send clears settled, even if Amp still shows the previous report.
             let expired = entry.settled && entry.state == "undelivered" && reported == entry.told;
-            if !fresh {
+            if !fresh || state == "working" {
                 "pending".clone_into(&mut state);
             } else if expired || !tail.missing.is_empty() || state == "awaiting_approval" {
                 look.settled = state != "awaiting_approval"
@@ -753,7 +760,7 @@ key, which finds it, or starts it from {} s on",
                 if state == "idle" {
                     "undelivered".clone_into(&mut state);
                 }
-                if look.settled {
+                if look.settled && !meta.archived {
                     tail.missing.clear();
                 }
                 look.news = reported > entry.told;
@@ -772,12 +779,11 @@ key, which finds it, or starts it from {} s on",
                 look.settled = true;
                 look.changed = true;
             }
-            // Archiving stops the agent and its orb, and Amp may go on reporting the state it had.
             if meta.archived && !look.settled {
-                "archived".clone_into(&mut state);
+                let answered = tail.end == messages::End::Answered && tail.missing.is_empty();
+                if answered { "idle" } else { "archived" }.clone_into(&mut state);
                 look.settled = true;
-                look.changed = true;
-                tail.missing.clear();
+                look.changed = !answered;
             }
             look.external = tail.external;
             look.chars = tail.reply.chars().count();
@@ -792,6 +798,13 @@ key, which finds it, or starts it from {} s on",
         }
         if look.settled {
             self.dirty |= entry.told != reported;
+            if !entry.settled || entry.told != reported {
+                entry.ended = if state == "archived" {
+                    time::now()
+                } else {
+                    reported
+                };
+            }
             entry.told = reported;
         }
         self.dirty |= entry.state != state || entry.settled != look.settled;
@@ -868,8 +881,9 @@ key, which finds it, or starts it from {} s on",
                     }
                     Err(Failure::HistoryLimit) => {
                         let id = &self.ledger.threads[at].thread;
+                        let why = format!("{id}: {}", Failure::HistoryLimit.describe());
                         trace.push("history limit", id);
-                        limited = Some(id.clone());
+                        limited = Some(Reply::new(Reason::Bound, why));
                     }
                     Err(Failure::Late) => {
                         late = true;
@@ -896,12 +910,19 @@ key, which finds it, or starts it from {} s on",
                     {
                         failed = Some(failure);
                     }
-                    Err(failure) => fatal = Some((at, failure)),
+                    Err(failure) => {
+                        let thread = &self.ledger.threads[at].thread;
+                        trace.push("failed", &format!("{thread}: {}", failure.describe()));
+                        let mut reply = Amp::failed(&failure);
+                        reply.stopped.detail = format!("{thread}: {}", reply.stopped.detail);
+                        fatal = Some(reply);
+                    }
                 }
             }
             self.mark_told(&stops);
+            // The answer matters more: a daemon started again tells it again.
             if let Err(why) = self.save_if_changed() {
-                return Reply::error(why);
+                trace.push("unsaved", &why);
             }
             round += 1;
             if !stops.is_empty() {
@@ -909,18 +930,8 @@ key, which finds it, or starts it from {} s on",
                 trace.push("settled", &format!("after {after} ms, {round} looks"));
                 return self.answer(&targets, &stops, &external, since, trace);
             }
-            if let Some((at, failure)) = fatal {
-                let mut reply = Amp::failed(&failure);
-                let thread = &self.ledger.threads[at].thread;
-                reply.stopped.detail = format!("{thread}: {}", reply.stopped.detail);
+            if let Some(reply) = fatal.or(limited) {
                 return reply.trace(trace);
-            }
-            if let Some(id) = limited {
-                return Reply::new(
-                    Reason::Bound,
-                    format!("{id}: {}", Failure::HistoryLimit.describe()),
-                )
-                .trace(trace);
             }
             let left = until.saturating_duration_since(Instant::now());
             if late || left.is_zero() {
@@ -929,9 +940,9 @@ key, which finds it, or starts it from {} s on",
             // Amp reports a thread's state up to about ten seconds late: look often at first, then less; and back
             // off while it cannot be reached.
             let pause = if let Some(failure) = failed {
-                failures += 1;
                 trace.push("unreached", &failure.describe());
-                Duration::from_secs(1 << failures.min(FAILURES))
+                failures += u32::from(!matches!(failure, Failure::Status(429, _)));
+                Duration::from_secs(1 << failures.max(1))
             } else {
                 failures = 0;
                 if began.elapsed() < Duration::from_secs(20) {
@@ -959,7 +970,12 @@ key, which finds it, or starts it from {} s on",
             let entry = &self.ledger.threads[at];
             let mut fact = self.seen(at, since);
             let stop = stops.iter().find(|(a, _)| *a == at).map(|(_, look)| look);
-            status.push(line(entry, fact.elapsed_s, stop.is_none()));
+            let how = match stop {
+                Some(_) => "is",
+                None if entry.seen >= since => "is still",
+                None => "was last seen",
+            };
+            status.push(line(entry, fact.elapsed_s, how));
             fact.external_prompt = external.contains(&at);
             if let Some(look) = stop {
                 fact.reply_chars = Some(look.chars);
@@ -1017,7 +1033,7 @@ key, which finds it, or starts it from {} s on",
         fact.external_prompt = look.external;
         fact.reply_chars = Some(look.chars);
         fact.truncated = look.truncated;
-        let status = [line(entry, fact.elapsed_s, false)];
+        let status = [line(entry, fact.elapsed_s, "is")];
         let mut view = shown(&status, &[(thread, &look)]);
         if look.reply.is_empty() && look.tool.is_empty() && !look.settled {
             view.push_str("\nno answer yet");
@@ -1078,15 +1094,14 @@ fn change(entry: &Entry, lost: bool) -> &'static str {
 }
 
 /// One line on a thread's state.
-fn line(entry: &Entry, elapsed_s: u64, still: bool) -> String {
-    let still = if still { "still " } else { "" };
+fn line(entry: &Entry, elapsed_s: u64, how: &str) -> String {
     let at = if entry.state == "awaiting_approval" {
         format!("approve at {}", entry.url)
     } else {
         entry.url.clone()
     };
     format!(
-        "{} ({}) is {still}{} after {elapsed_s} s: {at}",
+        "{} ({}) {how} {} after {elapsed_s} s: {at}",
         entry.thread, entry.key, entry.state
     )
 }

@@ -44,9 +44,9 @@ impl Failure {
         }
     }
 
-    /// Whether Amp answered, and so did nothing.
+    /// Whether Amp answered, and so did nothing. It gives a 503 when it could not check the rate limit.
     pub fn answered(&self) -> bool {
-        matches!(self, Failure::Status(..=499, _))
+        matches!(self, Failure::Status(..=499 | 503, _))
     }
 
     /// One line for the caller.
@@ -387,7 +387,6 @@ mod tests {
     #[test]
     fn half_a_surrogate_pair_is_replaced_and_nothing_else_is() {
         for (json, want) in [
-            (r#""cut \ud83d""#, "cut \u{fffd}"),
             (r#""\ud83d\ud83d\ude00\ude00""#, "\u{fffd}\u{1f600}\u{fffd}"),
             (r#""a \\ud83d path \n""#, "a \\ud83d path \n"),
         ] {
