@@ -556,7 +556,9 @@ fn the_token_goes_to_curl_on_its_input_and_to_the_host_in_a_header() {
     assert_eq!(requests.len(), 5);
     assert!(requests.iter().all(|r| r.auth == format!("Bearer {TOKEN}")));
     let log = std::fs::read_to_string(&log).unwrap();
-    assert!(log.contains("--config") && !log.contains(TOKEN), "{log}");
+    assert!(log.contains("--config"), "{log}");
+    // Nor the url, which may hold a password.
+    assert!(!log.contains(TOKEN) && !log.contains("http:"), "{log}");
 }
 
 #[test]
