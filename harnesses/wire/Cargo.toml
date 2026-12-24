@@ -1,0 +1,37 @@
+[package]
+name = "wire-harness"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "A harness that stands between two programs, records each exchange, and breaks a chosen one on purpose"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "wire-harness"
+path = "src/main.rs"
+
+[dependencies]
+harness-kit.workspace = true
+# A message's start line and headers, for the record: what passes is never written from it.
+httparse = "1.10"
+# gzip and deflate bodies and WebSocket messages, inflated for the record alone.
+miniz_oxide = "0.9"
+# `event` to wait on two sockets and a cut at once, `net` for the linger that makes a close a reset, and `process` for
+# the limit on open files.
+rustix = { workspace = true, features = ["std", "event", "net", "process"] }
+# TLS to an https:// server, with the system's certificates.
+rustls = { workspace = true, features = ["tls12"] }
+rustls-native-certs.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -432,6 +432,7 @@ The harnesses are programs of their own, in `harnesses/`, built with
 | [android-harness](harnesses/android) | An Android device's screen, from the device itself: `make build-android` |
 | [desktop-harness](harnesses/desktop) | Linux and experimental [macOS](harnesses/desktop/macos/README.md) desktops through accessibility, screenshots and input. Use `make test-desktop` for isolated Linux sessions or `make test-macos` on a Mac. |
 | [browser-harness](harnesses/browser) | A headless Chromium it owns |
+| [wire-harness](harnesses/wire) | The wire between two programs: a relay that records each exchange, and breaks the ones it is told to |
 | [amp-harness](harnesses/amp) | Amp threads, through the Threads API |
 | [mind-harness](harnesses/mind) | Other mensor minds, through a host's API: ask one, wait for it, read it |
 | [mensor-harness](harnesses/mensor) | A mensor deployment of its own: make minds with the hands and models its policy allows, ask them, end them |

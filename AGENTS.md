@@ -69,8 +69,8 @@ CI runs each of them for a change that needs it.
 ## Harnesses
 
 - `harnesses/` holds harness-kit (`kit`, with the contract in `HARNESS.md`)
-  and the harnesses built on it: `tty`, `android`, `desktop`, `browser`, `amp`, `mind`
-  and `mensor`. Each is a program mensor runs through `--harness`, not a library it
+  and the harnesses built on it: `tty`, `android`, `desktop`, `browser`, `wire`, `amp`,
+  `mind` and `mensor`. Each is a program mensor runs through `--harness`, not a library it
   links. `minds-client` is the library `mind` and `mensor` share to ask a host's
   minds.
 - Neither side depends on the other: `make boundary` checks both, over
@@ -89,8 +89,8 @@ CI runs each of them for a change that needs it.
   mensor by a harness. Only mensor-harness runs it outside its tests, as a
   program.
 - The browser and Android page tests need `CHROMIUM_BIN`. The Android page
-  tests also use `timeout`. The tty tests need zsh and `make lint` needs
-  shellcheck. CI provides these.
+  tests also use `timeout`. The tty tests need zsh, the wire tests openssl, and
+  `make lint` needs shellcheck. CI provides these.
 - A harness follows its own `AGENTS.md` and `README.md` too. It takes the
   workspace lints, and is built with `--profile harness` (opt-level 3),
   not the size-built release profile.
