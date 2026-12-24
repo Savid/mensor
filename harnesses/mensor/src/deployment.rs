@@ -20,16 +20,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use harness_kit::session::kill_strays;
-use harness_kit::{Reason, Reply};
-use minds_client::Client;
+use harness_kit::{Args, Reason, Reply};
 use minds_client::api::{Api, Failure, Status};
 use minds_client::history::{Item, line_of};
+use minds_client::{CALL, Client};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Signal, kill_process, pidfd_open, pidfd_send_signal};
 
 use crate::policy::{HarnessUse, Policy, Template, variable};
-use crate::{MAY_RUN, watch};
+use crate::{AGAIN, MAY_RUN, descendants, watch};
 
 /// The variables no process here takes from this one's environment: a host's token, a store's URL, a model's keys and
 /// where a model is. Each is set here, or not at all. mensor's own list is `CREDENTIALS` in `crates/mensor/src/lib.rs`:
@@ -490,6 +490,61 @@ impl Deployment {
         let died = matches!(hand.child.try_wait(), Ok(Some(status)) if !status.success());
         end(&mut [&mut hand.child], HAND_GRACE);
         Some((died, end_sessions(&hand.sessions(), SESSIONS)))
+    }
+
+    /// `mind_ask` and `mind_wait`, as the client answers them, and what this deployment alone knows: that a hand the
+    /// mind waits for has stopped, so it comes only when `mind_make` starts it, and that children of a mind that rests
+    /// still work.
+    pub(crate) fn wait(&mut self, command: &str, mind: &str, args: &Args) -> Reply {
+        if let Some(why) = self.stalled(mind) {
+            return if command == "mind_ask" {
+                Reply::refused(why)
+            } else {
+                Reply::new(Reason::Changed, why)
+            };
+        }
+        let mut reply = self.client.handle(command, mind, args);
+        match reply.reason() {
+            Reason::Changed | Reason::Bound => {
+                if let Some(why) = self.stalled(mind) {
+                    reply.stopped.detail = why;
+                }
+            }
+            Reason::Done => {
+                let working = (self.client.api().minds(Instant::now() + CALL)).map_or_else(
+                    |_| Vec::new(),
+                    |minds| {
+                        (descendants(&minds, mind, &[]).iter())
+                            .filter(|m| m.state != "idle")
+                            .map(|m| m.name.clone())
+                            .collect()
+                    },
+                );
+                if !working.is_empty() {
+                    reply.view = format!(
+                        "still at work under {mind}, which is told nothing when they finish: {}\n{}",
+                        working.join(", "),
+                        reply.view
+                    );
+                }
+            }
+            _ => {}
+        }
+        reply
+    }
+
+    /// Why `mind` waits for a hand that will not come by itself, if it does: its root's, whose process runs its
+    /// clones too, has stopped.
+    fn stalled(&mut self, mind: &str) -> Option<String> {
+        let root = mind.split('.').next().unwrap_or(mind);
+        let template = self.hands.get(root)?.template.clone();
+        if self.runs(root) {
+            return None;
+        }
+        let status = (self.client.api().mind(mind, Instant::now() + CALL)).ok()?;
+        (status.state == "waiting").then(|| {
+            format!("{mind} waits for a hand, and {root}'s hand {template} has stopped: {AGAIN}, and {mind} goes on")
+        })
     }
 
     /// Whether `mind`'s hand runs.

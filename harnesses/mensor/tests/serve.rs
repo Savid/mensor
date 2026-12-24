@@ -23,7 +23,7 @@ const SLEEP: &str = "31415926";
 type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
 /// A Chat Completions server. A prompt to "fork please" is answered with a fork into two, one to "spawn please" with
-/// a spawn of two, one to "make a judge" with mensor-harness's `mind_make` of one, one to "start sleep" with
+/// a spawn of two, "spawn slowly please" with one of two that "slow down", one to "make a judge" with mensor-harness's `mind_make` of one, one to "start sleep" with
 /// tty-harness's `start` of a `sleep`, one to "slow down" 5 s late, a tool's result with "done", and any other with
 /// `pong: ` and its start.
 fn model() -> (u16, Seen) {
@@ -97,6 +97,8 @@ fn answer(stream: std::net::TcpStream, kept: &Seen) {
         call("fork", json!({"prompts": ["one", "two"]}))
     } else if said.contains("spawn please") {
         call("spawn", json!({"prompts": ["three", "four"]}))
+    } else if said.contains("spawn slowly please") {
+        call("spawn", json!({"prompts": ["slow down", "slow down"]}))
     } else if said.contains("make a judge") {
         call(
             "mind_make",
@@ -268,7 +270,10 @@ fn a_deployment_makes_asks_forks_and_ends_minds_within_its_policy() {
         .into_iter()
         .find(|(_, line)| line.contains(" serve --listen "));
     let host = host.unwrap().1;
-    assert!(host.contains(" --max-forks 4 --compact-at 90000 "), "{host}");
+    assert!(
+        host.contains(" --max-forks 4 --compact-at 90000 "),
+        "{host}"
+    );
 
     // A mind made with one hand is not made again with another.
     let (code, other) = session.make("judge", "brood");
@@ -300,8 +305,15 @@ fn a_deployment_makes_asks_forks_and_ends_minds_within_its_policy() {
         view(&minds).matches("clerk.").count()
     };
     eventually("clerk never forked", || children() == 2);
-    let (code, spawned) = session.ask("clerk", "spawn please");
+    let (code, spawned) = session.ask("clerk", "spawn slowly please");
     assert_eq!(code, 0, "{spawned}");
+    // The clerk rests, and is told nothing when they finish: its answer is not theirs.
+    let working = view(&spawned).lines().next().unwrap();
+    assert!(
+        working.starts_with("still at work under clerk"),
+        "{spawned}"
+    );
+    assert_eq!(working.matches("clerk.").count(), 2, "{spawned}");
     eventually("clerk never spawned", || children() == 4);
     let (code, ended) = session.run(&["mind_end", "--mind", "clerk"]);
     assert_eq!(code, 0, "{ended}");
@@ -448,6 +460,27 @@ fn a_daemon_that_ends_mid_request_takes_its_hosts_hands_and_harnesses_with_it() 
         let hand = hand.unwrap().0.to_string();
         let killed = Command::new("kill").args(["-KILL", &hand]).status();
         assert!(killed.unwrap().success());
+        // Its mind waits for a hand that never comes by itself: a wait says so at once, and what starts it.
+        let began = Instant::now();
+        session.run(&[
+            "mind_ask",
+            "--mind",
+            "w12345678901",
+            "--timeout_ms",
+            "0",
+            "hello",
+        ]);
+        let (code, waited) = session.run(&["mind_wait", "--mind", "w12345678901"]);
+        assert_eq!(code, 2, "{waited}");
+        assert!(
+            detail(&waited).contains("`mind_make` with the same name"),
+            "{waited}"
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            began.elapsed()
+        );
         let (code, ended) = session.run(ending);
         assert_eq!(code, 0, "{ended}");
         let left = leftovers(&session);

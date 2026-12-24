@@ -20,7 +20,7 @@ P=@policy.json
 mensor-harness --policy $P mind_make --name justice1 --template justice --model qwen3 \
   --prompt 'You are a justice of the Hot Dog Supreme Court. Write your opinions in opinion.md.'
 mensor-harness --policy $P mind_ask --mind justice1 'Is a hot dog a sandwich?'   # gives it and waits, 90 s at most
-mensor-harness --policy $P minds                         # every mind here, its hand, the templates and models, and the watch socket
+mensor-harness --policy $P minds                         # the minds here, their hands, what mind_make may use, and the watch socket
 mensor-harness --policy $P mind_end --mind justice1
 mensor-harness stop                                                            # the host and every hand
 ```
@@ -37,14 +37,15 @@ mensor hand --mind chief --hand bench --capabilities '' \
 | Command | Input | Stops with |
 |---|---|---|
 | `mind_make` | `name`, `prompt` (its system prompt), `template` (one the policy's `hands` names), `model` (one the policy allows), `timeout_ms` (60000, at least 1000 and at most 600000) | done once its hand has joined; bound at `timeout_ms`, the hand left to join, or the mind it made ended if no time was left to start one; refused, with nothing done, for a template or model the policy does not name, a name that is taken or ended, a name too long for the sockets of its template's harnesses, or a deployment that holds `max_minds`; error when its hand could not start, the mind it made then ended, so it holds no place |
-| `mind_ask`, `mind_wait`, `mind_read`, `mind_interrupt` | as [mind-harness](../mind)'s, with `mind` always named: a mind made here, or one of its children | as mind-harness's |
-| `minds` | | done: every mind here, with state, hands and length; each hand this session started, with its directory and whether it runs; the templates and models `mind_make` may use; and, under `watch`, this session's watch socket |
+| `mind_ask`, `mind_wait`, `mind_read`, `mind_interrupt` | as [mind-harness](../mind)'s, with `mind` always named: a mind made here, or one of its children | as mind-harness's, but for a mind that waits for a hand this session started and that has stopped: `mind_wait` stops at once with changed, and `mind_ask` is refused, each saying that `mind_make` starts it again. When a mind rests, the view names its children still at work, since it is told nothing when they finish. |
+| `minds` | | done: every mind here that has not ended, with state, hands and length; each hand this session started, with its directory and whether it runs; the templates, models and numbers of minds `mind_make` may use; and, under `watch`, this session's watch socket |
 | `mind_end` | `mind` | done once the mind and every mind it forked or spawned, theirs too, have ended, and its hand has stopped. Their histories stay. A mind that has ended already is done again. bound, naming them, when some are still ending after 10 s, or when the host could not be asked which are; and naming a session of its hand's harnesses that may still run. |
 | `stop` | | done: every hand and the host have ended. The store stays in the session directory. |
 
-A mind's `prompt` is its system prompt: who it is and how it works. `mind_ask` gives it work. `mind_make` again with
+A mind's `prompt` is its system prompt: who it is and how it works. `mind_ask` gives it work. A session serves one call
+at a time, so several minds work at once when each is asked with `timeout_ms` 0, and then waited for in turn. `mind_make` again with
 the same name, prompt, template and model is done again, and starts its hand anew if it has stopped; with another
-template it is refused. The ask commands are [minds-client](../minds-client)'s, which mind-harness shares: their
+template, prompt or model it is refused. The ask commands are [minds-client](../minds-client)'s, which mind-harness shares: their
 replies are the same.
 
 Exit codes: 0 done, 2 bound, 3 ended, 1 error (the host or a hand did not start, with the end of its log), 64 refused.

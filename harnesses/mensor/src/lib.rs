@@ -28,6 +28,8 @@ const ENDING: Duration = Duration::from_secs(10);
 const LOOK: Duration = Duration::from_millis(100);
 /// What the harness sessions a hand left, and could not be stopped, are told as.
 const MAY_RUN: &str = "harness sessions that may still run";
+/// How a mind's hand that has stopped is started again.
+const AGAIN: &str = "`mind_make` with the same name, prompt, template and model starts it again";
 
 /// The harness: the owner's policy, and the deployment once a mind is made.
 pub struct Mensor {
@@ -66,7 +68,9 @@ hands. Their directories and histories stay on disk, and no session opens them a
             Spec::new(
                 "mind_make",
                 "Make a mind on this deployment, starting it on the first, and give it a hand: it stops once the hand \
-has joined. Made the same way before, its hand is started again if it has stopped. `mind_ask` gives it work.",
+has joined. Made the same way before, its hand is started again if it has stopped. `mind_ask` gives it work. Calls \
+here run one at a time: to have several minds work at once, `mind_ask` each with `timeout_ms` 0, then `mind_wait` for \
+each.",
             )
             .field(
                 Field::line(
@@ -102,8 +106,9 @@ has joined. Made the same way before, its hand is started again if it has stoppe
             )),
         ];
         all.extend(minds_client::commands(
-            "List the minds here, with their state, hands and length, the hands this session started, the \
-templates and models `mind_make` may use, and this session's watch socket if the policy has one.",
+            "List the minds here that have not ended, with their state, hands and length, the hands this session \
+started, the templates, models and numbers of minds `mind_make` may use, and this session's watch socket if the policy \
+has one. An idle mind may have answered, failed or been interrupted: `mind_wait` says which, at once.",
             mind,
         ));
         all.push(
@@ -175,6 +180,9 @@ templates and models `mind_make` may use, and this session's watch socket if the
                     return Reply::refused("no mind is made yet: `mind_make` makes one");
                 };
                 match named(args.text("mind").unwrap_or_default()) {
+                    Ok(mind) if matches!(command, "mind_ask" | "mind_wait") => {
+                        deployment.wait(command, &mind, args)
+                    }
                     Ok(mind) => deployment.client.handle(command, &mind, args),
                     Err(why) => Reply::refused(why),
                 }
@@ -267,19 +275,7 @@ impl Mensor {
                     )));
                 }
             }
-            None => {
-                let minds = deployment
-                    .client
-                    .api()
-                    .minds(until)
-                    .map_err(|f| Problem::failed(&f))?;
-                let roots = minds.iter().filter(|m| !m.name.contains('.')).count();
-                if roots as u64 >= self.policy.max_minds {
-                    return Err(Problem::refused(format!(
-                        "the deployment holds {roots} mind(s), as many as the policy allows: `mind_end` one first"
-                    )));
-                }
-            }
+            None => room(deployment, self.policy.max_minds, until)?,
         }
         let hands_dir = hands_dir(&self.hands_base, &mut self.hands_dir)?;
         let settings =
@@ -288,6 +284,10 @@ impl Mensor {
             let problem = Problem::failed(&failure);
             // One the host did not answer may have been made all the same.
             return Err(match failure {
+                Failure::Status(409, _) if made.is_some() => Problem::refused(format!(
+                    "{name} was made with another prompt or model: give the same to start its hand again, or name \
+another mind"
+                )),
                 Failure::Status(..) => problem,
                 _ if made.is_some() => problem,
                 _ => deployment.abandon(&name, problem),
@@ -347,7 +347,11 @@ impl Mensor {
         let (mut seen, mut ending) = (Vec::new(), Vec::new());
         let failed = loop {
             match api.minds(until) {
-                Ok(minds) => ending = descendants(&minds, &name, &seen),
+                Ok(minds) => {
+                    ending = (descendants(&minds, &name, &seen).iter())
+                        .map(|m| m.name.clone())
+                        .collect();
+                }
                 Err(failure) => break Some(failure.describe()),
             }
             for mind in &ending {
@@ -420,7 +424,7 @@ impl Mensor {
             if !runs {
                 let _ = write!(
                     reply.view,
-                    "\n{mind}'s hand {} has stopped: `mind_make` starts it again",
+                    "\n{mind}'s hand {} has stopped: {AGAIN}",
                     hand.template
                 );
             }
@@ -435,25 +439,22 @@ impl Mensor {
 
 /// The minds among `minds` that `mind` forked or spawned, and theirs: for a root, every mind named after it; for a
 /// child, those whose parent is it, one of them, or one `seen` before, so that one whose parent has ended is found too.
-fn descendants(minds: &[Status], mind: &str, seen: &[String]) -> Vec<String> {
+fn descendants<'a>(minds: &'a [Status], mind: &str, seen: &[String]) -> Vec<&'a Status> {
     if !mind.contains('.') {
         let prefix = format!("{mind}.");
         return (minds.iter())
             .filter(|m| m.name.starts_with(&prefix))
-            .map(|m| m.name.clone())
             .collect();
     }
-    let mut found: Vec<String> = Vec::new();
+    let mut found: Vec<&Status> = Vec::new();
     loop {
-        let more: Vec<String> = minds
-            .iter()
-            .filter(|m| !found.contains(&m.name))
+        let more: Vec<&Status> = (minds.iter())
+            .filter(|m| !found.iter().any(|f| f.name == m.name))
             .filter(|m| {
-                m.parent
-                    .as_deref()
-                    .is_some_and(|p| p == mind || found.iter().chain(seen).any(|f| f == p))
+                m.parent.as_deref().is_some_and(|p| {
+                    p == mind || found.iter().any(|f| f.name == p) || seen.iter().any(|s| s == p)
+                })
             })
-            .map(|m| m.name.clone())
             .collect();
         if more.is_empty() {
             return found;
@@ -471,6 +472,18 @@ fn fits(template: &Template, hands_dir: &Path, name: &str) -> Result<(), Problem
         ))),
         None => Ok(()),
     }
+}
+
+/// Whether the deployment has room for another mind.
+fn room(deployment: &Deployment, max_minds: u64, until: Instant) -> Result<(), Problem> {
+    let minds = (deployment.client.api().minds(until)).map_err(|f| Problem::failed(&f))?;
+    let roots = minds.iter().filter(|m| !m.name.contains('.')).count();
+    if roots as u64 >= max_minds {
+        return Err(Problem::refused(format!(
+            "the deployment holds {roots} mind(s), as many as the policy allows: `mind_end` one first"
+        )));
+    }
+    Ok(())
 }
 
 /// The name, template and model `mind_make` asks for, if the policy allows them.
@@ -498,7 +511,7 @@ fn allowed<'a>(
     Ok((name, template, model))
 }
 
-/// The templates and models the policy allows, for the caller: a line for the view, and facts.
+/// The templates, models and numbers of minds the policy allows, for the caller: a line for the view, and facts.
 fn offered(policy: &Policy) -> (String, serde_json::Map<String, Value>) {
     let templates: Vec<String> = policy
         .hands
@@ -516,9 +529,11 @@ fn offered(policy: &Policy) -> (String, serde_json::Map<String, Value>) {
     let models: Vec<&str> = policy.models.iter().map(|m| m.name.as_str()).collect();
     let template_names: Vec<&str> = templates.iter().map(String::as_str).collect();
     let line = format!(
-        "templates: {}; models: {}",
+        "templates: {}; models: {}; at most {} mind(s) made and not ended, each with {} forked or spawned under it",
         listed(&template_names),
-        listed(&models)
+        listed(&models),
+        policy.max_minds,
+        policy.max_forks
     );
     let mut facts = serde_json::Map::new();
     let described: Vec<Value> = policy
@@ -531,6 +546,8 @@ fn offered(policy: &Policy) -> (String, serde_json::Map<String, Value>) {
         .collect();
     facts.insert("templates".to_owned(), Value::Array(described));
     facts.insert("models".to_owned(), json!(models));
+    facts.insert("max_minds".to_owned(), json!(policy.max_minds));
+    facts.insert("max_forks".to_owned(), json!(policy.max_forks));
     (line, facts)
 }
 
