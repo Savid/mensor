@@ -628,9 +628,7 @@ impl Amp {
         match tail.end {
             End::Interrupted => Some("interrupted"),
             End::Incomplete => Some("incomplete"),
-            End::Pending
-                if !tail.external && entry.halted.is_some_and(|before| reported > before) =>
-            {
+            End::Pending if entry.halted.is_some_and(|before| reported > before) => {
                 Some("interrupted")
             }
             End::Answered => Some("idle"),
@@ -691,6 +689,10 @@ impl Amp {
             entry.pending = tail.missing;
             entry.after = tail.after;
             entry.cursor = tail.cursor;
+        }
+        if look.settled {
+            self.dirty |= entry.told != reported;
+            entry.told = reported;
         }
         self.dirty |= entry.state != state || entry.settled != look.settled;
         entry.state = state;

@@ -71,6 +71,7 @@ it comes after that turn. Either starts a turn when the thread is idle. A steer 
 The harness shows the last visible turn. If a follow-up is still missing, `thread_wait` returns `changed` once per
 fresh state report and keeps the thread unsettled. `thread_read` can still show later answers. If someone removes
 a queued message, Amp's transcript alone cannot distinguish that from a delay.
+The thread then holds a `max_concurrent` slot for the rest of the session.
 
 A follow-up's message ID comes from its thread, send number and text. An immediate retry after a failed send
 uses the same ID, including after a daemon restart with the ledger intact. Amp takes that ID once. A later

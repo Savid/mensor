@@ -1427,3 +1427,45 @@ fn losing_a_previously_visible_prompt_cannot_settle_it_with_the_previous_answer(
     assert_eq!(reason(&reply), "changed", "{reply}");
     assert_eq!(reply["facts"]["threads"][0]["settled"], false);
 }
+
+#[test]
+fn an_unseen_follow_up_does_not_repeat_the_settled_answer() {
+    let fake = Fake::start();
+    let dir = Dir::new("unseen-follow-up");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.answer_at(&root, "first answer", "2026-01-01T00:00:01Z");
+    let wait = |amp: &mut Amp| run(amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(reason(&wait(&mut amp)), "done");
+    assert_eq!(reason(&send(&mut amp, &root, "again")), "done");
+    fake.state().threads[0].messages.pop();
+    let reply = wait(&mut amp);
+    assert_eq!(reason(&reply), "bound", "{reply}");
+    assert!(!view(&reply).contains("first answer"), "{reply}");
+}
+
+#[test]
+fn a_halt_can_end_a_silent_outside_turn() {
+    let fake = Fake::start();
+    let dir = Dir::new("halt-outside");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.answer_at(&root, "first answer", "2026-01-01T00:00:01Z");
+    let wait = |amp: &mut Amp| run(amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(reason(&wait(&mut amp)), "done");
+    fake.state().threads[0].messages.push(json!({
+        "role":"user","content":"outside","createdAt":"2026-01-01T00:00:02Z"
+    }));
+    fake.report(&root, "working", "2026-01-01T00:00:03Z");
+    assert_eq!(
+        reason(&run(&mut amp, "thread_halt", json!({"thread":root}))),
+        "done"
+    );
+    fake.report(&root, "idle", "2026-01-01T00:00:04Z");
+    let reply = wait(&mut amp);
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    let thread = &reply["facts"]["threads"][0];
+    assert_eq!(thread["state"]["value"], "interrupted");
+    assert_eq!(thread["settled"], true);
+    assert_eq!(thread["external_prompt"], true);
+}
