@@ -624,9 +624,6 @@ impl Amp {
             } else if fresh && state == "error" {
                 look.settled = true;
                 look.changed = true;
-            } else if fresh && state == "awaiting_approval" && reported > entry.told {
-                look.changed = true;
-                look.approval = Some(reported);
             }
             if state == "idle" {
                 match tail.end {
@@ -649,6 +646,11 @@ impl Amp {
             (look.reply, look.truncated) = messages::cap(&tail.reply, chars);
             look.tool = tail.tool;
             cursor = tail.cursor;
+        }
+        // An approval can block a queued follow-up before its ID appears.
+        if fresh && state == "awaiting_approval" && reported > entry.told {
+            look.changed = true;
+            look.approval = Some(reported);
         }
         let entry = &mut self.ledger.threads[at];
         self.dirty |=
@@ -705,6 +707,7 @@ impl Amp {
             let mut stops = Vec::new();
             let mut failed = None;
             let mut late = false;
+            let mut limited = None;
             for &at in &targets {
                 match self.look(at, chars, until) {
                     Ok(look) => {
@@ -714,6 +717,11 @@ impl Amp {
                         if look.settled || look.changed {
                             stops.push((at, look));
                         }
+                    }
+                    Err(Failure::HistoryLimit) => {
+                        let id = &self.ledger.threads[at].thread;
+                        trace.push("history limit", id);
+                        limited = Some(id.clone());
                     }
                     Err(Failure::Late) => {
                         late = true;
@@ -757,6 +765,13 @@ impl Amp {
                 let after = began.elapsed().as_millis();
                 trace.push("settled", &format!("after {after} ms, {round} looks"));
                 return self.answer(&targets, &stops, &external, since, trace);
+            }
+            if let Some(id) = limited {
+                return Reply::new(
+                    Reason::Bound,
+                    format!("{id}: {}", Failure::HistoryLimit.describe()),
+                )
+                .trace(trace);
             }
             let left = until.saturating_duration_since(Instant::now());
             if late || left.is_zero() {

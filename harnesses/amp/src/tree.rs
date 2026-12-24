@@ -36,12 +36,16 @@ struct Activity {
     messages: usize,
     latest: Option<u64>,
     last: Option<u64>,
+    history: u64,
     prompts: usize,
 }
 
 impl Activity {
     fn observe(&mut self, msg: &Value) {
         self.messages += 1;
+        let revision = messages::revision(msg);
+        self.last = Some(revision);
+        self.history = messages::revision(&(self.history, revision));
         self.latest = self.latest.max(messages::created_at(msg));
         if msg["role"] == "user" && !messages::text(msg).is_empty() {
             self.prompts += 1;
@@ -55,7 +59,9 @@ impl Activity {
         }
         let fresh_work =
             self.state == "working" && old.state == "working" && self.reported > old.reported;
-        matches!(old.state.as_str(), "idle" | "error") || self.prompts > old.prompts || fresh_work
+        matches!(old.state.as_str(), "idle" | "error")
+            || (old.messages > 0 && self.prompts > old.prompts)
+            || fresh_work
     }
 }
 
@@ -126,9 +132,6 @@ impl Children {
         let mut cursor = None;
         for _ in 0..messages::PAGES {
             let page = api.messages(thread, cursor.as_deref(), until)?;
-            if let Some(last) = page.items.last() {
-                self.activity.last = Some(messages::revision(last));
-            }
             for message in page.items {
                 self.message(&message, pass);
             }
@@ -257,10 +260,24 @@ impl Node {
                 Ok(()) => None,
             };
             self.latest = self.latest.max(children.activity.latest);
+            if matches!(pass, Pass::Watch { .. }) && !complete && self.previous.is_none() {
+                // Even without history, a later working timestamp can identify a restart.
+                self.previous = Some(Activity {
+                    state: state.clone(),
+                    reported: meta.state_at,
+                    ..Activity::default()
+                });
+            }
             if complete && matches!(pass, Pass::Watch { .. }) {
                 let mut sample = std::mem::take(&mut children.activity);
                 sample.reported = meta.state_at;
-                sample.state = observed(&state, meta.state_at, self.latest);
+                // A first POST on an idle root may have done nothing. A prompt
+                // appearing in the subsequent scan must not hide the next start.
+                sample.state = if initial && terminal {
+                    state.clone()
+                } else {
+                    observed(&state, meta.state_at, self.latest)
+                };
                 self.monitor(
                     sample,
                     api,
@@ -413,7 +430,8 @@ impl Amp {
                     root.issue = Some("latest turn not settled".into());
                 }
                 if root.previous.as_ref().is_some_and(|sample| {
-                    sample.reported != look.reported || sample.last != look.last
+                    sample.reported != look.reported
+                        || (look.last.is_some() && sample.last != look.last)
                 }) || !matches!(
                     entry.state.as_str(),
                     "idle" | "error" | "incomplete" | "interrupted"
@@ -592,6 +610,7 @@ mod tests {
         Activity {
             state: state.into(),
             reported: Some(reported),
+            messages: prompts,
             prompts,
             ..Activity::default()
         }

@@ -59,23 +59,28 @@ pub fn tail(
         Ok(None) | Err(Failure::Status(400, _)) if entry.cursor.is_some() => read(None)?,
         other => other?,
     };
-    let Some((since, cursor, sent)) = found else {
+    let Some((since, cursor)) = found else {
         return Ok(None);
     };
-    // A thread's own first message is a person's; what the agent says follows it.
-    let from = usize::from(after.is_none() && since.first().is_some_and(is_user));
+    // Include the boundary in revision and time comparisons, but never in the reply.
+    let from = usize::from(after.is_some() || since.first().is_some_and(is_user));
     let answer = &since[from.min(since.len())..];
     // Amp also uses the user role for tool results. Only a new prompt starts another answer.
-    let external = answer
+    let prompt = answer
         .iter()
         .rposition(|m| is_user(m) && !text(m).is_empty());
-    let answer = external.map_or(answer, |i| &answer[i + 1..]);
+    // A queued prompt can appear after a more recently sent steering message.
+    let external = match prompt {
+        Some(i) => !ours(entry, &answer[i], until)?,
+        None => false,
+    };
+    let answer = prompt.map_or(answer, |i| &answer[i + 1..]);
     let agent = || answer.iter().rev().filter(|m| m["role"] == "assistant");
     Ok(Some(Tail {
         end: answer.last().map_or(End::Pending, |m| end(m, reported)),
-        external: external.is_some(),
+        external,
         last: since.last().map(revision),
-        latest: since.iter().filter_map(created_at).chain(sent).max(),
+        latest: since.iter().filter_map(created_at).max(),
         reply: agent()
             .map(text)
             .find(|t| !t.trim().is_empty())
@@ -85,9 +90,26 @@ pub fn tail(
     }))
 }
 
+// At most one full history's worth of follow-up numbers, most recent first.
+fn ours(entry: &Entry, message: &Value, until: Instant) -> Result<bool, Failure> {
+    let Some(id) = message["messageID"].as_str().filter(|s| s.len() == 24) else {
+        return Ok(false);
+    };
+    let body = text(message);
+    for n in (0..entry.sends).rev().take(PAGES * 100) {
+        if Instant::now() >= until {
+            return Err(Failure::Late);
+        }
+        if id == ledger::message_id(&entry.thread, n, &body) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 // Include block changes even if a streaming message still has the same ID.
-pub(crate) fn revision(message: &Value) -> u64 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
+pub(crate) fn revision(message: &impl std::hash::Hash) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
     let mut hash = DefaultHasher::new();
     message.hash(&mut hash);
     hash.finish()
@@ -129,9 +151,9 @@ fn end(message: &Value, reported: u64) -> End {
 }
 
 /// Messages since one sent, and the cursor of the page holding it.
-type Found = (Vec<Value>, Option<String>, Option<u64>);
+type Found = (Vec<Value>, Option<String>);
 
-/// The messages after `after` (all of them if `None`) reading from `cursor`, and the cursor of the page holding it;
+/// The messages starting with `after` (all of them if `None`) reading from `cursor`, and the cursor of the page holding it;
 /// `None` if it is not there.
 fn since(
     api: &Api,
@@ -142,7 +164,6 @@ fn since(
 ) -> Result<Option<Found>, Failure> {
     let mut cursor = start.map(str::to_owned);
     let mut held = None;
-    let mut sent = None;
     let mut found = after.is_none();
     let mut since = Vec::new();
     for _ in 0..PAGES {
@@ -151,15 +172,15 @@ fn since(
             if after.is_some() && message["messageID"].as_str() == after {
                 found = true;
                 held.clone_from(&cursor);
-                sent = created_at(&message);
                 since.clear();
-            } else if found {
+            }
+            if found {
                 since.push(message);
             }
         }
         match page.next {
             Some(next) => cursor = Some(next),
-            None => return Ok(found.then_some((since, held, sent))),
+            None => return Ok(found.then_some((since, held))),
         }
     }
     Err(Failure::HistoryLimit)
@@ -178,27 +199,68 @@ pub struct Taken {
     pub cursor: Option<String>,
 }
 
+struct Prompt {
+    position: usize,
+    id: String,
+    body: String,
+    at: Option<u64>,
+    page: usize,
+}
+
 /// The follow-ups this harness sent `thread`, found among its messages.
 pub fn taken(api: &Api, thread: &str, until: Instant) -> Result<Taken, Failure> {
-    let mut taken = Taken::default();
     let mut cursor: Option<String> = None;
-    for _ in 0..PAGES {
+    let mut prompts = std::collections::VecDeque::new();
+    let mut cursors = Vec::new();
+    for page_index in 0..PAGES {
         let page = api.messages(thread, cursor.as_deref(), until)?;
+        cursors.push(cursor);
         for message in page.items.iter().filter(|m| is_user(m)) {
-            let id = message["messageID"].as_str().unwrap_or_default();
-            if id == ledger::message_id(thread, taken.sends, &text(message)) {
-                taken.sends += 1;
-                taken.after = Some(id.to_owned());
-                taken.sent = message["createdAt"].as_str().and_then(crate::time::parse);
-                taken.cursor.clone_from(&cursor);
+            let Some(id) = message["messageID"].as_str().filter(|s| s.len() == 24) else {
+                continue;
+            };
+            let body = text(message);
+            if !body.is_empty() {
+                prompts.push_back(Prompt {
+                    position: prompts.len(),
+                    id: id.to_owned(),
+                    body,
+                    at: created_at(message),
+                    page: page_index,
+                });
             }
         }
         match page.next {
+            Some(_) if page_index + 1 == PAGES => return Err(Failure::HistoryLimit),
             Some(next) => cursor = Some(next),
-            None => return Ok(taken),
+            None => break,
         }
     }
-    Err(Failure::HistoryLimit)
+    // Match IDs in send order, retaining the last prompt in delivery order.
+    let mut taken = Taken::default();
+    let mut latest = 0;
+    for n in 0..u32::try_from(prompts.len()).map_err(|_| Failure::HistoryLimit)? {
+        let mut index = None;
+        for (i, prompt) in prompts.iter().enumerate() {
+            if Instant::now() >= until {
+                return Err(Failure::Late);
+            }
+            if prompt.id == ledger::message_id(thread, n, &prompt.body) {
+                index = Some(i);
+                break;
+            }
+        }
+        if let Some(prompt) = index.and_then(|i| prompts.remove(i)) {
+            taken.sends = n + 1;
+            if prompt.position >= latest {
+                latest = prompt.position;
+                taken.after = Some(prompt.id);
+                taken.sent = prompt.at;
+                taken.cursor.clone_from(&cursors[prompt.page]);
+            }
+        }
+    }
+    Ok(taken)
 }
 
 fn is_user(message: &Value) -> bool {

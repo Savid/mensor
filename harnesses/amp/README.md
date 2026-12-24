@@ -59,7 +59,8 @@ A 429 from Amp (more than 100 creates or messages a minute) is refused: nothing 
 `elapsed_s` since the message it is answering, and on an answer `reply_chars`, its whole length, and `truncated`.
 `thread_wait`, `threads` and `thread_halt` with either flag give `{"threads": […]}`, the others one thread's facts.
 
-A message history still incomplete after 40 pages returns `bound`. The harness leaves the turn unsettled.
+A message history still incomplete after 40 pages leaves the turn unsettled. A wait still returns
+other ready threads and names the limited thread in its trace. Otherwise the page limit returns `bound`.
 Every status line comes first, then each answer under its thread's id. A thread Amp no longer has, or answers too
 long to read, is `gone`: reported once, then settled, and counted against no cap.
 
@@ -68,6 +69,8 @@ long to read, is `gone`: reported once, then settled, and counted against no cap
 `thread_send` now steers by default. If the agent is working, Amp delivers the message into its current
 turn at the next opportunity. Use `--queue` to deliver it after that turn. Both start a turn when idle.
 On an ambiguous send, repeat the same text and mode. Amp deduplicates by message ID even if the mode changes.
+A queued prompt can arrive after a later steering message. The harness checks their IDs in send order
+during recovery and reads answers in delivery order. Recovery can only account for prompts visible in history.
 The old `--steer` flag is gone. Run `amp-harness stop` on an existing daemon before using the new binary.
 
 By default, `thread_halt` sends [one interrupt](https://ampcode.com/api/external#threads-interrupt) to the
@@ -143,13 +146,14 @@ Every thread is `private` and carries the label `mk-<hash of its project and key
   start was lost is found again, not started twice: the create endpoint has no idempotency key. A thread found again
   is read for the follow-ups the harness sent it, which its message ids give.
 - **Follow-ups** go under a `messageID` made from the thread, the number of follow-ups it has taken and the text. A
-  follow-up whose answer was lost is sent again under the same id, and a later call with the same text, even from a
-  new daemon, sends the same id, which Amp never adds twice.
+  retry after a lost acknowledgement uses the same ID. Once the send is acknowledged, another call with
+  the same text gets a new ID.
 - **Settling.** Amp reports a thread's state up to about ten seconds late, and the old state stays until then: a
   thread idle before a follow-up still reads `idle` after it. A complete answer needs a final assistant message after
   the latest prompt. The harness recognizes `awaiting_approval` and `error` only when reported after the
-  message was sent (with 2 s for local clock skew). A newer message timestamp from Amp takes precedence. An approval stops a wait once, with the agent's last words or tool call and
-  where to approve it; then the thread is waited on again. `thread_wait` looks every 2 s for 20 s, then every 5 s,
+  message was sent (with 2 s for local clock skew). A newer message timestamp from Amp takes precedence. An approval
+  stops a wait once and gives the approval URL, even while a follow-up is still queued. The last words or
+  tool call are included when visible. `thread_wait` looks every 2 s for 20 s, then every 5 s,
   and rides out three rounds in a row that Amp does not answer, backing off.
 - **Answers** are the text blocks of the agent's last message with text after the one sent. Amp keeps only a
   message's `messageID`, `messageVersion` and `createdAt` stable, so `role` and `content` are read leniently. Past

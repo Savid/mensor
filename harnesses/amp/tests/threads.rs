@@ -1217,3 +1217,123 @@ fn a_lost_sustained_interrupt_is_not_retried_and_does_not_hide_new_work() {
         false
     );
 }
+
+#[test]
+fn an_approval_can_block_a_follow_up_that_is_still_queued() {
+    let fake = Fake::start();
+    let dir = Dir::new("queue-approval");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    run(
+        &mut amp,
+        "thread_send",
+        json!({"thread": root, "queue":true, "text":"later"}),
+    );
+    fake.state().threads[0].messages.pop();
+    fake.report(&root, "awaiting_approval", &fake::now());
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert_eq!(reply["facts"]["threads"][0]["settled"], false);
+    assert_eq!(
+        reason(&run(&mut amp, "thread_wait", json!({"timeout_ms":1000}))),
+        "bound"
+    );
+}
+
+#[test]
+fn a_steer_overtaking_a_queue_keeps_ownership_and_send_numbers_after_recovery() {
+    let fake = Fake::start();
+    let dir = Dir::new("overtake");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    run(
+        &mut amp,
+        "thread_send",
+        json!({"thread":root,"queue":true,"text":"later"}),
+    );
+    let queued = fake.state().threads[0].messages.pop().unwrap();
+    send(&mut amp, &root, "now");
+    fake.answer(&root, "steered");
+    fake.state().threads[0].messages.push(queued);
+    fake.answer(&root, "queued answer");
+    let reply = run(&mut amp, "thread_read", json!({"thread":root}));
+    assert!(view(&reply).contains("queued answer"), "{reply}");
+    assert!(reply["facts"]["external_prompt"].is_null(), "{reply}");
+    std::fs::remove_file(dir.0.join("ledger.json")).unwrap();
+    let mut amp = open(&dir.0, &fake, policy());
+    assert_eq!(started(&mut amp, "a"), root);
+    let before = fake.messages(&root).len();
+    send(&mut amp, &root, "now");
+    assert_eq!(fake.messages(&root).len(), before + 1);
+}
+
+#[test]
+fn a_long_history_cannot_swallow_a_siblings_answer_in_either_order() {
+    let fake = Fake::start();
+    let dir = Dir::new("long-sibling");
+    let mut amp = open(&dir.0, &fake, policy());
+    let long = started(&mut amp, "long");
+    let short = started(&mut amp, "short");
+    fake.state().page = Some(1);
+    fake.state().threads[0]
+        .messages
+        .resize(41, json!({"role":"user","content":"still going"}));
+    fake.report(&long, "idle", &fake::now());
+    for order in [json!([long, short]), json!([short, long])] {
+        send(&mut amp, &short, "answer");
+        fake.answer(&short, "ready");
+        let reply = run(
+            &mut amp,
+            "thread_wait",
+            json!({"threads":order,"timeout_ms":3000}),
+        );
+        assert_eq!(reason(&reply), "done", "{reply}");
+        assert!(view(&reply).contains("ready"), "{reply}");
+        assert!(
+            reply["trace"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["event"] == "history limit" && e["text"] == long)
+        );
+    }
+}
+
+#[test]
+fn an_error_immediately_after_a_follow_up_can_be_confirmed_stopped() {
+    let fake = Fake::start();
+    let dir = Dir::new("quiet-error");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    send(&mut amp, &root, "again");
+    fake.report(&root, "error", &fake::now());
+    let reply = run(
+        &mut amp,
+        "thread_halt",
+        json!({"thread":root,"until-idle":true}),
+    );
+    assert_eq!(reason(&reply), "done", "{reply}");
+    assert_eq!(reply["facts"]["threads"][0]["state"]["value"], "error");
+}
+
+#[test]
+fn a_turn_starting_as_an_idle_root_is_interrupted_is_still_stopped() {
+    let fake = Fake::start();
+    let dir = Dir::new("race-at-start");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.answer(&root, "done");
+    fake.report(&root, "idle", "2020-01-01T00:00:00Z");
+    fake.state().threads[0].body["stop"] = json!(true);
+    fake.state().resume = Some((
+        root.clone(),
+        json!({"role":"user","content":"next","createdAt":fake::now()}),
+    ));
+    let reply = run(
+        &mut amp,
+        "thread_halt",
+        json!({"thread":root,"until-idle":true}),
+    );
+    assert_eq!(reason(&reply), "done", "{reply}");
+    assert_eq!(interrupts(&fake), [root.clone(), root]);
+}

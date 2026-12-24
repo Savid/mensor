@@ -50,6 +50,8 @@ pub(crate) struct State {
     pub page: Option<usize>,
     /// Append a delegation after serving the first page of this thread.
     pub late: Option<(String, Vec<Value>)>,
+    /// Deliver the next prompt as the first interrupt completes.
+    pub resume: Option<(String, Value)>,
 }
 
 fn matches(route: &str, method: &str, path: &str) -> bool {
@@ -313,6 +315,12 @@ fn route(s: &mut State, method: &str, path: &str, query: &str, body: &Value) -> 
             {
                 t.state = Some(("idle".into(), now()));
                 t.messages.push(json!({"role":"user","content":[{"type":"tool_result","run":{"status":"cancelled"}}]}));
+            }
+            if s.resume.as_ref().is_some_and(|(target, _)| target == id) {
+                let (_, prompt) = s.resume.take().unwrap();
+                let t = s.threads.iter_mut().find(|t| t.id == *id).unwrap();
+                t.state = Some(("working".into(), now()));
+                t.messages.push(prompt);
             }
             (204, Value::Null)
         }
