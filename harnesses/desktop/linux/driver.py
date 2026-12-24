@@ -2,7 +2,6 @@
 import base64
 import contextlib
 import ctypes
-import hashlib
 import io
 import itertools
 import json
@@ -34,11 +33,8 @@ images = not (allowed or policy.get("no_images"))
 direct = backend in ("hyprland", "sway")
 managed = direct or backend == "x11"
 local_capture = managed or private
-target_checks = managed and policy.get("target_checks", False)
-terminal_text = target_checks and images and policy.get("terminal_text", False)
 last_view = None
 observed_focus = None
-observed_player = None
 visual = None
 tree = None
 frame = None
@@ -49,7 +45,6 @@ seen = set()
 windows = {}
 lapsed = False
 browser_view = False
-auto = policy.get("auto_observe", False)
 RAW_ACTIONS = {"move", "click", "drag", "scroll", "page", "key", "insert"}
 
 
@@ -77,7 +72,7 @@ def display():
 def accessibility():
     global tree
     if tree is None:
-        foreground = display().active if direct or target_checks else None
+        foreground = display().active if managed else None
         headless = private and os.environ.get("WAYLAND_DISPLAY") == "wayland-test"
         tree = load("accessibility")["Accessibility"](headless=headless, foreground=foreground)
     return tree
@@ -93,29 +88,24 @@ def signature(info):
             tuple((e["id"], e.get("focused")) for e in info["elements"]))
 
 
-def observe(browser=False, *, retry=True, automatic=False):
-    global browser_view, last_view, observed_focus, observed_player
+def observe(browser=False, *, retry=True):
+    global browser_view, last_view, observed_focus
     browser_view = browser
-    observed_player = None
     seen.clear()
     reader = accessibility()
     try:
         if allowed:
             check_app(reader.active())
-        before = active() if browser and target_checks and images else None
-        info = reader.browser(read_text=images) if browser else reader.look(terminal_text=terminal_text)
+        before = active() if browser and managed and images else None
+        info = reader.browser(read_text=images) if browser else reader.look(terminal_text=managed and images)
         if before and before.get("id") and active() == before:
             observed_focus = before
             info["focused"] = before["id"]
-            # Only browser_state establishes a player. A link activation
-            # can automatically refresh an entirely different document.
-            if not automatic and info.get("playback"):
-                observed_player = (before, info.get("url"), info["playback"]["player"])
     except reader.Transition:
         if not retry:
             raise
         time.sleep(.06)
-        return observe(browser, retry=False, automatic=automatic)
+        return observe(browser, retry=False)
     check_app(info)
     last_view = None if browser else signature(info)
     seen.update(item["id"] for item in info["elements"])
@@ -136,7 +126,7 @@ def wait_for(args):
     from gi.repository import Atspi, GLib
     timeout = min(args.get("timeout", 3000), policy.get("wait_limit_ms", 15000))
     end = time.monotonic() + timeout / 1000
-    visual_wait = auto and images and local_capture
+    visual_wait = images and local_capture
     text = args.get("text")
     baseline = last_view
     # An app can open a new window between the last action and this call,
@@ -148,7 +138,7 @@ def wait_for(args):
     listener = Atspi.EventListener.new(lambda *_: loop.quit(), None)
     events = ("object:children-changed", "object:property-change:accessible-name",
               "object:state-changed", "window")
-    if terminal_text:
+    if managed and images:
         events += ("object:text-changed",)
     registered = []
     try:
@@ -247,7 +237,7 @@ class Frame(NamedTuple):
     size: tuple
     native: tuple
     foreground: dict | None
-    digest: object
+    pixels: object
     field: InputTarget | None
 
 
@@ -257,7 +247,7 @@ def input_target(foreground, *, continuing=False):
     try:
         if private:
             field = accessibility().focused_input(window=foreground["window"], continuing=continuing)
-        elif target_checks and foreground.get("pid"):
+        elif managed and foreground.get("pid"):
             field = accessibility().focused_input(foreground["pid"])
         else:
             return None
@@ -274,16 +264,15 @@ def input_target(foreground, *, continuing=False):
 def snapshot(args):
     global frame, last_view
     frame = None
-    before = active() if target_checks or private else None
+    before = active() if local_capture else None
     field = input_target(before)
     im = pixels()
     native = im.size
-    digest = (im.copy() if target_checks or (local_capture and policy.get("allow_motion"))
-              else hashlib.sha256(im.tobytes()).digest())
+    pixels_seen = im.copy()
     foreground = active()
     if managed and foreground is None:
         raise RuntimeError("cannot verify active compositor window")
-    if target_checks and foreground != before:
+    if managed and foreground != before:
         raise ValueError("window changed during screenshot, take another")
     if private:
         # A loading app may still be changing focus. Preserve the screenshot,
@@ -303,12 +292,12 @@ def snapshot(args):
     if output.tell() > 3 * 1024**2:
         raise RuntimeError("image too large, request a smaller size")
     token = f"f{next(frame_ids)}{secrets.randbelow(100_000_000):08d}"
-    frame = Frame(token, im.size, native, foreground, digest, field)
+    frame = Frame(token, im.size, native, foreground, pixels_seen, field)
     facts = dict(frame=token, width=im.width, height=im.height,
                  native_width=native[0], native_height=native[1])
     if field and field.role == "terminal":
         facts["input_role"] = "terminal"
-        if terminal_text:
+        if managed:
             try:
                 info = accessibility().look(terminal_text=True)
                 if "terminal_text" in info and active() == foreground and input_target(foreground) == field:
@@ -346,27 +335,15 @@ def chord(name):
     return mods + [key]
 
 
-def unchanged(now, expected, points, field):
-    if isinstance(expected, bytes):
-        return hashlib.sha256(now.tobytes()).digest() == expected
+def unchanged(now, expected, field):
+    """Whether the keyboard's surroundings are as observed, but for a blinking caret."""
     from PIL import ImageChops
-    terminal = not points and field and field.role == "terminal"
-    if terminal and field.bounds:
+    if now.size != expected.size:
+        return False
+    if field and field.role == "terminal" and field.bounds:
         now, expected = now.crop(field.bounds), expected.crop(field.bounds)
-    delta = ImageChops.difference(now, expected)
-    if not policy.get("allow_motion"):
-        return delta.getbbox() is None
-    if not points:
-        # A short prompt can appear below the global motion limit. An
-        # unidentified field could also be a terminal. Tolerate a caret only.
-        box = delta.getbbox()
-        return box is None or (box[2] - box[0] <= 16 and box[3] - box[1] <= 32)
-    for x, y in points:
-        if delta.crop((x-12, y-12, x+13, y+13)).getbbox():
-            return False
-    red, green, blue = delta.split()
-    changed = ImageChops.lighter(red, ImageChops.lighter(green, blue))
-    return sum(changed.histogram()[1:]) <= now.width * now.height // 200
+    box = ImageChops.difference(now, expected).getbbox()
+    return box is None or (box[2] - box[0] <= 16 and box[3] - box[1] <= 32)
 
 
 class TargetChanged(ValueError):
@@ -384,7 +361,7 @@ def raw(cmd, args, insert_deadline):
     if frame is None or args.get("frame") != frame.token:
         raise TargetChanged(("frame expired while the screen was idle" if lapsed else
                              "frame already used or replaced") + ", take a screenshot")
-    _, (w, h), (nw, nh), foreground, digest, field = frame
+    _, (w, h), (nw, nh), foreground, observed, field = frame
 
     def point(prefix=""):
         x, y = args[prefix + "x"], args[prefix + "y"]
@@ -423,12 +400,12 @@ def raw(cmd, args, insert_deadline):
     # focused. Terminals keep the same widget across shell prompts.
     if private or points or not field or field.role == "terminal" or (cmd == "key" and len(keys) > 1):
         now = pixels()
-        if target_checks and points:
-            if not targets["same_region"](digest, now, points):
+        if points:
+            if not targets["same_region"](observed, now, points):
                 raise TargetChanged("pointer target changed, take a new screenshot")
-        elif now.size != (nw, nh) or not unchanged(now, digest, points, field):
+        elif not unchanged(now, observed, field):
             raise TargetChanged("screen changed, take a new screenshot")
-    if (target_checks or private) and not points:
+    if local_capture and not points:
         check_field(TargetChanged)
     if active() != foreground:
         raise TargetChanged("active window changed, take a new screenshot")
@@ -500,9 +477,8 @@ def done(facts):
 
 
 def reset():
-    global frame, observed_focus, last_view, observed_player
+    global frame, observed_focus, last_view
     observed_focus = None
-    observed_player = None
     last_view = None
     frame = None
     seen.clear()
@@ -528,7 +504,9 @@ def state():
     if readonly:
         for row in rows.values():
             row["closeable"] = False
-    info = {"windows": list(rows.values())}
+    # Panels and the desktop take no commands. They are listed only when they have the focus.
+    info = {"windows": [row for row in rows.values()
+                        if row.get("active") or row.get("kind") not in ("dock", "desktop")]}
     if managed and not allowed:
         if direct:
             info["workspace"] = manager.workspace()
@@ -558,19 +536,18 @@ def close_windows(requested):
     facts = targets["close_windows"](display(), windows, requested)
     reset()
     incomplete = bool(facts["pending"] or facts["skipped"])
-    response = action_result(facts, auto and incomplete)
+    response = action_result(facts, incomplete)
     if not incomplete:
         return response
     detail = "Close unconfirmed or target changed. Check pending and skipped IDs before continuing."
     response.update(reason="bound", detail=detail)
-    if auto:
-        try:
-            info = observe()
-            if info.get("dialog"):
-                facts.update(info)
-                response["detail"] = "A dialog needs attention. No response was selected."
-        except Exception:
-            facts["controls_unavailable"] = True
+    try:
+        info = observe()
+        if info.get("dialog"):
+            facts.update(info)
+            response["detail"] = "A dialog needs attention. No response was selected."
+    except Exception:
+        facts["controls_unavailable"] = True
     return response
 
 
@@ -594,7 +571,7 @@ def action_result(facts, capture):
                 shot = snapshot({})
             # Focus can move between listing windows and capturing the screen.
             # Keep the new frame but discard IDs belonging to the old view.
-            if target_checks and "focused" in current and observed_focus != (
+            if managed and "focused" in current and observed_focus != (
                     frame.foreground if frame.foreground["id"] else None):
                 observed_focus = None
                 windows.clear()
@@ -612,19 +589,17 @@ def navigate(args):
     request = targets["navigate"](entries, args, default_handler)
     reset()
     facts = dict(request, sent="navigate", navigation="submitted")
-    if not auto:
-        return done(facts)
     # Submission is irreversible. A slow browser or an unavailable accessibility
     # tree must never lead to a second launch or an automatic URL retry.
     observed = None
-    if target_checks and images:
+    if managed and images:
         try:
             observed = targets["watch_browser"](entries[request["app"]], request, active,
                                                 lambda: accessibility().browser())
         except Exception:
             facts["observation_failed"] = True
     response = action_result(facts, managed)
-    if not (target_checks and images):
+    if not (managed and images):
         return response
     facts = response["facts"]
     facts["navigation"] = "pending"
@@ -649,65 +624,9 @@ def navigate(args):
     return response
 
 
-def media(args):
-    global observed_player
-    if not (target_checks and images):
-        raise ValueError("media requires target checks and unrestricted images")
-    if observed_player is None:
-        raise ValueError("media requires a player observed by browser_state")
-    before = active()
-    if (not observed_focus or args["window"] != observed_focus["id"]
-            or before != observed_focus):
-        raise ValueError("focus changed, check state")
-    reader = accessibility()
-    try:
-        view = reader.browser()
-    except RuntimeError:
-        view = {}
-    control = view.get("playback")
-    if not control:
-        observed_player = None
-        detail = "No single accessible player. No input sent."
-        if auto:
-            return screen_result("bound", detail)
-        raise ValueError(detail)
-    if observed_player != (before, view.get("url"), control["player"]):
-        observed_player = None
-        raise ValueError("browser document or player changed")
-    action = args["action"]
-    if active() != before:
-        raise ValueError("focus changed, check state")
-    if control["action"] != action:
-        return done(dict(available_action=control["action"], input_sent=False,
-                         detail="Opposite control already visible. Nothing pressed."))
-    reader.activate(control["element"], playback=control)
-    reset()
-    facts = dict(sent="media", action=action)
-    # Only read back the control. Retrying a toggle can undo the request.
-    try:
-        deadline = time.monotonic() + .65
-        while time.monotonic() < deadline and targets["same_window"](before, active()):
-            time.sleep(.06)
-            current = reader.browser()
-            next_control = current.get("playback")
-            if (next_control and next_control["player"] == control["player"]
-                    and current.get("url") == view.get("url") and next_control["action"] != action
-                    and targets["same_window"](before, active())):
-                facts["available_action"] = next_control["action"]
-                observed_player = (before, current.get("url"), next_control["player"])
-                return action_result(facts, False)
-    except Exception:
-        facts["controls_unavailable"] = True
-    result = action_result(facts, auto)
-    result.update(reason="bound", detail="Control pressed once. Playback change unconfirmed.")
-    return result
-
-
 def after_action(cmd, point=None, before=None):
     reset()
     report = {"sent": cmd}
-    if not auto:
-        return done(report)
     # Delivery already succeeded. A failed observation must not prompt the
     # caller to replay the action, particularly when it included Return.
     if managed and images and cmd in ("click", "scroll", "page", "focus", "launch", "key"):
@@ -721,11 +640,11 @@ def after_action(cmd, point=None, before=None):
         time.sleep(.3 if cmd == "activate" else .085)
     if cmd in ("activate", "type"):
         try:
-            return done(dict(observe(browser_view, automatic=True), **report))
+            return done(dict(observe(browser_view), **report))
         except Exception:
             report["controls"] = "unavailable; use look or screenshot"
     result = action_result(report, cmd in RAW_ACTIONS or managed and cmd in ("focus", "launch"))
-    if cmd == "page" and target_checks and frame and not report.get("settling"):
+    if cmd == "page" and managed and frame and not report.get("settling"):
         try:
             info = accessibility().browser(read_text=True)
             if info.get("document_text") and active() == frame.foreground:
@@ -735,25 +654,33 @@ def after_action(cmd, point=None, before=None):
     return result
 
 
+def explain(e):
+    """What an operator can act on. Text from an application never gets here."""
+    if isinstance(e, ImportError):
+        return f"missing Python module {e.name}"
+    if isinstance(e, FileNotFoundError):
+        return f"missing program {e.filename}"
+    return str(e) if isinstance(e, RuntimeError) else type(e).__name__
+
+
 def handle(cmd, args):
     global frame
     if cmd == "status":
-        info = dict(backend=backend, read_only=readonly, restricted=bool(allowed),
-                    terminal_text=terminal_text)
+        info = dict(backend=backend, read_only=readonly, restricted=bool(allowed))
         if images:
             try:
                 info.update(display().status())
-            except (ImportError, RuntimeError):
-                info["capture"] = info["input"] = False
+            except (OSError, ImportError, RuntimeError) as e:
+                info.update(capture=False, input=False, display_error=explain(e))
         else:
             info.update(capture=False, input=False)
         if readonly:
             info["input"] = False
         try:
-            accessibility().windows()
-            info["accessibility"] = True
-        except (ImportError, RuntimeError):
-            info["accessibility"] = False
+            info["accessible_windows"] = len(accessibility().windows())
+            info["accessibility_enabled"] = accessibility().enabled()
+        except (ImportError, RuntimeError) as e:
+            info.update(accessible_windows=0, accessibility_error=explain(e))
         return done(info)
     if cmd == "apps":
         apps = sorted(applications().items())
@@ -765,12 +692,14 @@ def handle(cmd, args):
         try:
             return done(observe(cmd == "browser_state"))
         except RuntimeError:
-            if not auto or allowed or not local_capture:
+            if allowed or not local_capture:
                 raise
             if cmd == "browser_state":
                 if not images:
                     raise
-                return screen_result("bound", "Browser controls unavailable. Inspect the visible screen.")
+                why = ("Accessibility is off in this session, so browsers show no controls"
+                       if accessibility().enabled() is False else "Browser controls unavailable")
+                return screen_result("bound", why + ". Use this screen.")
             if private and images:
                 response = snapshot({})
                 response["facts"].update(state(), controls="unavailable, inspect this screenshot")
@@ -782,9 +711,9 @@ def handle(cmd, args):
         if not images:
             raise ValueError("capture disabled by policy")
         return snapshot(args)
-    if cmd in ("windows", "state"):
+    if cmd == "state":
         info = state()
-        if cmd == "state" and target_checks and not allowed:
+        if managed and not allowed:
             try:
                 if accessibility().look().get("dialog"):
                     info["dialog"] = True
@@ -795,11 +724,9 @@ def handle(cmd, args):
         raise ValueError("read-only session")
     if cmd == "close":
         return close_windows(args["windows"])
-    if cmd == "media":
-        return media(args)
     if cmd == "navigate":
         return navigate(args)
-    before = active() if auto and managed and images and cmd == "launch" else None
+    before = active() if managed and images and cmd == "launch" else None
     if cmd == "focus":
         manager = window_manager()
         rows = listed(manager)
@@ -832,7 +759,7 @@ def handle(cmd, args):
                 with budget(deadline):
                     point = raw(cmd, args, deadline)
             except TargetChanged as change:
-                if not auto or not local_capture:
+                if not local_capture:
                     raise
                 return screen_result("changed", "No input sent. " + str(change).split(",")[0]
                                      + ". Check the latest frame.", input_sent=False)
@@ -861,7 +788,7 @@ try:
             response = dict(reason="error", detail=str(e)[:300])
         except Exception as e:
             reset()
-            response = dict(reason="error", detail="desktop backend failed (" + type(e).__name__ + ")")
+            response = dict(reason="error", detail="desktop backend failed: " + explain(e))
             if backend == "x11" and visual is not None:
                 # The X server may have gone. The next request connects again.
                 with contextlib.suppress(Exception):

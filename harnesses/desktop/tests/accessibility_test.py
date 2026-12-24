@@ -172,34 +172,6 @@ class BrowserTest(unittest.TestCase):
             self.assertEqual(self.reader.browser(read_text=True)["document_text"], "a" * 4096)
             read.assert_called_once_with(para, 0, 4096)
 
-    def test_playback_rechecks_player_and_rejects_ambiguity(self):
-        button = self.visible("button", "Play")
-        other = self.visible("button", "play")
-        panel = self.visible("panel", "", button, other, self.visible("slider", "Position"))
-        banner = self.node("alert")
-        self.tree = self.visible("frame", "", banner, self.visible("document-web", "", panel))
-        control = self.reader.browser()["playback"]
-        self.assertEqual(control["action"], "play")
-        second = self.node("video", "", self.visible("button", "Play"))
-        links = [self.node("link", str(i)) for i in range(128)]
-        self.tree = self.visible("frame", "", self.visible("document-web", "", panel, *links, second))
-        with self.assertRaisesRegex(ValueError, "player changed"):
-            self.reader.activate(control["element"], playback=control)
-        button.do_action.assert_not_called()
-        self.assertNotIn("playback", self.reader.browser())
-
-    def test_playback_rejects_navigation_with_the_same_title_and_controls(self):
-        play = self.visible("button", "Play")
-        doc = self.visible("document-web", "", self.node("video", "", play))
-        doc.is_document.return_value = True
-        doc.get_document_attribute_value.return_value = "https://example.org/first"
-        self.tree = self.visible("frame", "", doc)
-        control = self.reader.browser()["playback"]
-        doc.get_document_attribute_value.return_value = "https://example.org/second"
-        with self.assertRaisesRegex(ValueError, "player changed"):
-            self.reader.activate(control["element"], playback=control)
-        play.do_action.assert_not_called()
-
     def test_gtk3_check_boxes_and_selected_tabs_show_their_state(self):
         # GTK 3 reports CHECKED without ever reporting CHECKABLE.
         self.tree = self.node("frame", "", self.node("check-box", "On", states=[self.state.CHECKED]),
@@ -281,14 +253,6 @@ class BrowserTest(unittest.TestCase):
         first.do_action.assert_called_once_with(0)
         last.do_action.assert_not_called()
 
-    def test_clipped_player_is_not_offered_for_playback(self):
-        video = self.node("video", "", self.visible("button", "Play"))
-        links = [self.node("link", str(i)) for i in range(128)]
-        self.tree = self.visible("frame", "", self.visible("document-web", "", *links, video))
-        view = self.reader.browser()
-        self.assertTrue(view["controls_clipped"])
-        self.assertNotIn("playback", view)
-
     def test_truncated_page_cannot_authorize_controls_before_an_unseen_modal(self):
         button = self.visible("button", "Buy now")
         field = self.node("entry", "", states=[self.state.EDITABLE])
@@ -327,44 +291,22 @@ class BrowserTest(unittest.TestCase):
         button.do_action.assert_not_called()
         field.set_text_contents.assert_not_called()
 
-    def test_playback_rejects_navigation_in_an_embedded_document(self):
+    def test_navigation_in_an_embedded_document_invalidates_its_controls(self):
         play = self.visible("button", "Play")
-        inner = self.visible("document-frame", "", self.node("video", "", play))
+        inner = self.visible("document-frame", "", play)
         inner.is_document.return_value = True
         inner.get_document_attribute_value.return_value = "https://example.org/one"
         self.tree = self.visible("frame", "", self.visible("document-web", "", inner))
-        control = self.reader.browser()["playback"]
+        ident = self.reader.browser()["elements"][0]["id"]
         inner.get_document_attribute_value.return_value = "https://example.org/two"
-        with self.assertRaisesRegex(ValueError, "player changed"):
-            self.reader.activate(control["element"], playback=control)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            self.reader.activate(ident)
         play.do_action.assert_not_called()
 
-    def test_playback_requires_player_context_and_no_modal(self):
-        play = self.visible("button", "Play")
-        video = self.node("video", "", play)
-        self.tree = self.visible("frame", "", self.visible("document-web", "", video))
-        self.assertEqual(self.reader.browser()["playback"]["action"], "play")
-        for nodes in [(play,), (video, self.node("dialog")),
-                      (video, self.node("alert", states=[self.state.MODAL])),
-                      (play, self.node("slider"), self.node("slider"))]:
-            self.tree = self.visible("frame", "", self.visible("document-web", "", *nodes))
-            self.assertNotIn("playback", self.reader.browser())
-
-    def test_playback_needs_a_visible_seek_control_in_the_same_panel(self):
-        play = self.visible("button", "Play")
-        seek = self.visible("slider", "Position")
-        offscreen = self.visible("slider", "Position")
-        offscreen.get_extents.return_value.y = 300
-        for nodes in [(play, seek), (self.visible("panel", "", play, offscreen),),
-                      (self.visible("panel", "", play, self.visible("slider", "Font size")),)]:
-            self.tree = self.visible("frame", "", self.visible("document-web", "", *nodes))
-            self.assertNotIn("playback", self.reader.browser())
-
-    def test_nested_document_and_window_clip_playback_and_text(self):
+    def test_nested_document_and_window_clip_text(self):
         para = self.visible("paragraph")
         para.get_character_count.return_value = 10
-        video = self.node("video", "", self.visible("button", "Play"))
-        inner = self.visible("document-frame", "", para, video)
+        inner = self.visible("document-frame", "", para)
         outer = self.visible("document-web", "", inner)
         self.tree = self.visible("frame", "", outer)
         for node in (inner, self.tree):
@@ -373,10 +315,10 @@ class BrowserTest(unittest.TestCase):
                 with patch.object(self.atspi.Text, "get_text") as read:
                     view = self.reader.browser(read_text=True)
                     read.assert_not_called()
-                    self.assertNotIn("playback", view)
                     self.assertNotIn("document_text", view)
             node.get_extents.return_value.height = 200
-        self.assertIn("playback", self.reader.browser())
+        with patch.object(self.atspi.Text, "get_text", return_value="paragraph"):
+            self.assertEqual(self.reader.browser(read_text=True)["document_text"], "paragraph")
 
     def foreground(self, *rows):
         del self.reader._current
@@ -526,7 +468,7 @@ class BrowserTest(unittest.TestCase):
 
     def test_browser_scopes_controls_to_the_document_and_rechecks_actions(self):
         tab = self.node("page-tab", "Docs", states=[self.state.SELECTED])
-        field = self.node("entry", "secret", states=[self.state.EDITABLE])
+        field = self.node("entry", "Search", states=[self.state.EDITABLE])
         password = self.node("password-text", "secret")
         link = self.node("link", "Guide")
         doc = self.node("document-web", "", link, field, password)
@@ -536,8 +478,7 @@ class BrowserTest(unittest.TestCase):
         view = self.reader.browser()
         self.assertEqual(view["url"], "https://site.test:8080/guide")
         self.assertTrue(view["tabs"][0]["selected"])
-        self.assertEqual([e["role"] for e in view["elements"]], ["link", "entry"])
-        field.get_name.assert_not_called()
+        self.assertEqual([(e["role"], e["name"]) for e in view["elements"]], [("link", "Guide"), ("entry", "Search")])
         password.get_name.assert_not_called()
         self.reader.activate(view["tabs"][0]["id"])
         tab.do_action.assert_called_once_with(0)

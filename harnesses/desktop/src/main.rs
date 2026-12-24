@@ -28,62 +28,119 @@ struct Answer {
     image: Option<Media>,
 }
 
-impl Answer {
-    fn reply(self, compact: bool) -> Reply {
-        // Tools already receive structured facts. Keep the compact view from
-        // repeating an entire list of windows, applications or AT-SPI tree.
-        let view = if compact && !self.facts.is_empty() {
-            self.facts
-                .get("sent")
-                .or_else(|| self.facts.get("title"))
-                .and_then(Value::as_str)
-                .unwrap_or("See facts")
-                .to_owned()
-        } else if let Some(elements) = self.facts.get("elements").and_then(Value::as_array) {
-            // A dialog can obscure the document and leave no window metadata.
-            let mut lines = Vec::new();
-            if let (Some(app), Some(title)) = (self.facts.get("app"), self.facts.get("title")) {
-                lines.push(format!("{app} — {title}"));
-            } else if !self.detail.is_empty() {
-                lines.push(self.detail.clone());
-            }
-            if let (Some(url), Some(tabs)) = (self.facts.get("url"), self.facts.get("tabs")) {
-                lines.push(format!("url {url} tabs {tabs}"));
-            }
-            if let Some(text) = self.facts.get("terminal_text").and_then(Value::as_str) {
-                lines.push(text.to_owned());
-            }
-            if let Some(text) = self.facts.get("document_text").and_then(Value::as_str) {
-                lines.push(text.to_owned());
-            }
-            for e in elements {
-                let state = ["editable", "activate", "focused", "disabled", "checked"]
-                    .into_iter()
-                    .filter(|key| e[*key] == true)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                lines.push(
-                    format!(
-                        "{} {} {} {state}",
-                        e["id"].as_str().unwrap_or_default(),
-                        e["role"].as_str().unwrap_or_default(),
-                        e["name"]
-                    )
-                    .trim_end()
-                    .to_owned(),
-                );
-            }
-            if self.facts.get("truncated") == Some(&Value::Bool(true)) {
-                lines.push("[incomplete scan, controls read-only]".into());
-            } else if self.facts.get("controls_clipped") == Some(&Value::Bool(true)) {
-                lines.push("[more controls omitted]".into());
-            }
-            lines.join("\n")
-        } else if self.facts.is_empty() {
-            self.detail.clone()
+/// The fields of a listed row that are said only when they hold.
+const FLAGS: [&str; 10] = [
+    "active",
+    "closeable",
+    "editable",
+    "activate",
+    "focused",
+    "selected",
+    "checked",
+    "disabled",
+    "floating",
+    "fullscreen",
+];
+
+/// One window, tab, application or control: its ID, what it is, its name and state.
+fn row(item: &Value) -> String {
+    let text = |key: &str| item[key].as_str().unwrap_or_default();
+    let mut words = vec![text("id").to_owned()];
+    // Names come from applications. Quoted, they cannot pass for a flag or a line.
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    for word in [text("app"), text("role")] {
+        if word.chars().all(plain) {
+            words.extend((!word.is_empty()).then(|| word.to_owned()));
         } else {
-            Value::Object(self.facts.clone()).to_string()
-        };
+            words.push(json!(word).to_string());
+        }
+    }
+    let name = [&item["title"], &item["name"]]
+        .into_iter()
+        .find(|name| name.is_string());
+    words.push(name.unwrap_or(&json!("")).to_string());
+    if !matches!(text("kind"), "" | "normal") {
+        words.push(text("kind").to_owned());
+    }
+    words.extend(
+        FLAGS
+            .into_iter()
+            .filter(|key| item[*key] == true)
+            .map(str::to_owned),
+    );
+    if item["checked"] == false {
+        words.push("unchecked".into());
+    }
+    if item["visible"] == false {
+        words.push("hidden".into());
+    }
+    if item["web"] == true {
+        words.push("web".into());
+    }
+    if !text("workspace").is_empty() {
+        words.push(format!("workspace {}", item["workspace"]));
+    }
+    if item["at"].is_array() {
+        words.push(format!("at {} size {}", item["at"], item["size"]));
+    }
+    words.join(" ")
+}
+
+/// What a caller reads. Lists and text leave the facts for it, so nothing is told twice.
+fn view(facts: &mut serde_json::Map<String, Value>, detail: &str) -> String {
+    let mut lines = Vec::new();
+    let elements = facts.remove("elements");
+    if elements.is_some() {
+        if let (Some(app), Some(title)) = (facts.get("app"), facts.get("title")) {
+            lines.push(format!("{app} — {title}"));
+        } else if !detail.is_empty() {
+            // A dialog can obscure the document and leave no window metadata.
+            lines.push(detail.to_owned());
+        }
+        if let Some(url) = facts.get("url") {
+            lines.push(format!("url {url}"));
+        }
+        if facts.get("dialog") == Some(&Value::Bool(true)) {
+            lines.push("[a dialog is open]".into());
+        }
+    }
+    for key in ["terminal_text", "document_text"] {
+        if let Some(Value::String(text)) = facts.remove(key) {
+            // The bar keeps text on the screen from passing for a line of the harness.
+            lines.extend(text.lines().map(|line| format!("| {line}")));
+        }
+    }
+    for (key, heading) in [("tabs", "tabs"), ("windows", "windows"), ("apps", "apps")] {
+        if let Some(Value::Array(rows)) = facts.remove(key) {
+            lines.push(format!("{heading}:"));
+            lines.extend(rows.iter().map(row));
+        }
+    }
+    if let Some(Value::Array(elements)) = elements {
+        if elements.is_empty() {
+            lines.push("[no accessible controls, use screenshot]".into());
+        } else {
+            lines.push("controls:".into());
+            lines.extend(elements.iter().map(row));
+        }
+        if facts.get("truncated") == Some(&Value::Bool(true)) {
+            lines.push("[incomplete scan, controls read-only, use screenshot]".into());
+        } else if facts.get("controls_clipped") == Some(&Value::Bool(true)) {
+            lines.push("[more controls omitted, use screenshot]".into());
+        }
+    }
+    if !lines.is_empty() {
+        lines.join("\n")
+    } else if facts.is_empty() {
+        detail.to_owned()
+    } else {
+        Value::Object(facts.clone()).to_string()
+    }
+}
+
+impl Answer {
+    fn reply(mut self) -> Reply {
+        let view = view(&mut self.facts, &self.detail);
         Reply::new(self.reason, self.detail)
             .facts(&self.facts)
             .view(view)
@@ -160,21 +217,20 @@ app it opened may close if an action is still under way.";
                 Reply::refused("Set backend in the startup policy first.")
             };
         };
-        if self.policy["backend"] == "macos" {
-            if self.policy["allow"]
+        if self.policy["backend"] == "macos"
+            && self.policy["allow"]
                 .as_array()
                 .is_some_and(|list| !list.is_empty())
-            {
-                return Reply::refused("AT-SPI allow restrictions are unavailable on macOS");
-            }
-            for key in ["target_checks", "terminal_text"] {
-                if self.policy[key] == true {
-                    return Reply::refused(format!("{key} is unavailable on macOS"));
-                }
-            }
+        {
+            return Reply::refused("AT-SPI allow restrictions are unavailable on macOS");
         }
         let (lease, fresh) = match screen.acquire() {
             Ok(Some(lease)) => lease,
+            Ok(None) if command == "status" => {
+                return Reply::new(Reason::Done, "")
+                    .view("Screen locked by another session.")
+                    .facts(&json!({"backend":self.policy["backend"], "locked":true}));
+            }
             Ok(None) => {
                 return Reply::refused(
                     "Screen locked by another session. Nothing ran. Look again once free.",
@@ -185,12 +241,14 @@ app it opened may close if an action is still under way.";
         let result = self.request(command, args, fresh);
         match result {
             Ok(answer) => {
-                if !(fresh && (command == "status" || answer.reason == Reason::Refused))
+                if !(fresh
+                    && (command == "status"
+                        || matches!(answer.reason, Reason::Refused | Reason::Error)))
                     && let Some(screen) = &self.screen
                 {
                     screen.hold(lease);
                 }
-                answer.reply(self.policy["compact"] == true)
+                answer.reply()
             }
             Err(e) => {
                 self.release();

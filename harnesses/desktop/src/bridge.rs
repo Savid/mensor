@@ -39,8 +39,8 @@ impl Bridge {
         let child = command
             .stdin(OwnedFd::from(other.try_clone().map_err(|e| failed(&e))?))
             .stdout(OwnedFd::from(other))
-            // Keep the transport's own diagnostics in the daemon log, separate from replies.
-            .stderr(if mac { Stdio::inherit() } else { Stdio::null() })
+            // The helper's own diagnostics go to the daemon log, separate from replies.
+            .stderr(Stdio::inherit())
             .spawn()
             .map_err(|e| {
                 format!(

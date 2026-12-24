@@ -2,9 +2,12 @@
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from itertools import islice
+import errno
+import importlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 
@@ -86,6 +89,10 @@ class _Direct:
 
     def status(self):
         self.monitor()
+        for program in ("grim", "wtype"):
+            if not shutil.which(program):
+                raise FileNotFoundError(errno.ENOENT, "missing", program)
+        importlib.import_module("mensor_pointer.wlr_virtual_pointer_unstable_v1")
         return dict(capture=True, input=True)
 
     def capture(self):

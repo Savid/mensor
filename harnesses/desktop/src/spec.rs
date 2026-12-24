@@ -19,7 +19,7 @@ pub(super) fn policy() -> Spec {
     ))
     .field(Field::int(
         "screen_idle_ms",
-        "Release after this many idle ms, default 15000.",
+        "Give up the screen, and forget frames and IDs, after this many idle ms. Default 60000.",
         100,
         120_000,
     ))
@@ -47,31 +47,11 @@ pub(super) fn policy() -> Spec {
         "launch_installed",
         "Allow all visible installed desktop entries on a dedicated guest.",
     ))
-    .field(Field::flag(
-        "compact",
-        "Keep structured facts and omit duplicate detail in the text view.",
-    ))
-    .field(Field::flag(
-        "auto_observe",
-        "After actions refresh the windows, accessible controls or input frame.",
-    ))
-    .field(Field::flag(
-        "terminal_text",
-        "Linux only. Include visible focused terminal text with target checks and images enabled. May expose sensitive output.",
-    ))
     .field(Field::int(
         "image_size",
-        "Default screenshot long edge, including automatic frames.",
+        "Longest edge of a screenshot in pixels, when the request names none. Default 1600.",
         320,
         2560,
-    ))
-    .field(Field::flag(
-        "target_checks",
-        "X11, Hyprland or Sway. Check focused input or pointer region and verify chords against the frame.",
-    ))
-    .field(Field::flag(
-        "allow_motion",
-        "Allow small pixel changes in a stable X11, Hyprland or Sway window, or away from a macOS scroll target.",
     ))
     .field(Field::texts(
         "launch",
@@ -108,18 +88,19 @@ pub(super) fn commands() -> Vec<Spec> {
         ),
         Spec::new(
             "state",
-            "Inspect windows, focus and IDs for close. Only closeable windows can be closed. No screenshot.",
+            "List the windows with their IDs, and which has focus. No screenshot.",
         ),
         Spec::new(
             "browser_state",
-            "Read visible browser text, links, tabs and playback controls without a screenshot.",
+            "Read the page in the focused browser: its URL, text, tabs, links, buttons and fields, with an ID each. look also reads the browser's own controls.",
         ),
-        media(),
         navigate(),
-        Spec::new("look", "Read the active window's controls and visible terminal text when enabled."),
-        Spec::new("windows", "List visible windows with IDs for focus."),
+        Spec::new(
+            "look",
+            "Read the active window's controls, with an ID each, and a focused terminal's text. IDs last until the next input.",
+        ),
         close(),
-        Spec::new("focus", "Request focus for a window from windows.")
+        Spec::new("focus", "Bring a window from state to the front.")
             .field(Field::line("window", "Window ID.", 1, 32).required())
             .operand("window"),
         Spec::new(
@@ -132,12 +113,12 @@ pub(super) fn commands() -> Vec<Spec> {
         )
         .field(Field::line("app", "Desktop file ID including .desktop or macOS bundle ID.", 1, 200).required())
         .operand("app"),
-        Spec::new("activate", "Invoke an accessible control's action.")
+        Spec::new("activate", "Press, toggle or open a control marked activate. Click the others in a screenshot.")
             .field(element())
             .operand("element"),
         Spec::new(
             "type",
-            "Replace an editable=true field. Terminals require insert.",
+            "Replace the whole contents of a control marked editable. Terminals take insert.",
         )
         .field(element())
         .field(Field::text("text", "Replacement text.", 0, 4096).required())
@@ -156,11 +137,11 @@ pub(super) fn commands() -> Vec<Spec> {
         )),
         Spec::new(
             "screenshot",
-            "Capture a frame for raw input. Wayland may request permission.",
+            "See the screen. The frame it returns is what click, key, insert and the others need. Actions return a new one themselves.",
         )
         .field(Field::int(
             "size",
-            "Maximum image edge in pixels, default 1600.",
+            "Longest edge of the image in pixels. The session sets the default.",
             320,
             2560,
         )),
@@ -181,7 +162,7 @@ pub(super) fn commands() -> Vec<Spec> {
         key(),
         frame(Spec::new(
             "insert",
-            "Type a whole line. Optional submit presses Return. Printable ASCII on X11 and focused Mutter lab fields, text on Hyprland or Sway.",
+            "Type a line where the keyboard focus is. X11 and the Mutter lab take printable ASCII only, for other text use type. The portal has no insert.",
         ))
         .field(Field::text("text", "Text to insert.", 1, 4096).required())
         .field(Field::flag(
@@ -206,15 +187,6 @@ fn scroll() -> Spec {
         .field(Field::int("ticks", "Wheel steps, default 3.", 1, 30))
 }
 
-fn media() -> Spec {
-    Spec::new(
-        "media",
-        "Play or pause the single accessible player observed by browser_state in the focused document.",
-    )
-    .field(Field::line("window", "Focused window ID from browser_state.", 1, 32).required())
-    .field(Field::choice("action", "Desired action.", &["play", "pause"]).required())
-}
-
 fn close() -> Spec {
     Spec::new(
         "close",
@@ -231,9 +203,14 @@ fn close() -> Spec {
 fn key() -> Spec {
     frame(Spec::new(
         "key",
-        "Send a key such as Return or a chord using the latest frame from screenshot or input.",
+        "Press one key or chord in the focused window.",
     ))
-    .field(Field::line("key", "XKB key or chord.", 1, 80).required())
+    .field(Field::line(
+            "key",
+            "An XKB name such as Return, Escape, Tab, BackSpace, Page_Down, Down, F5, minus or a, after any of ctrl, alt, shift, super and primary (Command on a Mac, ctrl elsewhere): ctrl+s, ctrl+shift+Tab.",
+            1,
+            80,
+        ).required())
     .operand("key")
 }
 

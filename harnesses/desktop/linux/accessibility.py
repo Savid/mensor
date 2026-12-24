@@ -18,7 +18,7 @@ _DEAD = {_STATE.DEFUNCT, _STATE.STALE, _STATE.ICONIFIED}
 _DIALOGS = {"dialog", "alert", "file-chooser", "color-chooser"}
 _WINDOWS = {"frame", "window"} | _DIALOGS
 _ACTIVATE = {"click", "press", "activate", "toggle", "invoke", "jump", "open",
-             "check", "uncheck", "select"}
+             "check", "uncheck", "select", "switch"}
 _BROWSERS = {"google chrome", "google-chrome", "chrome", "chromium", "chromium-browser",
              "brave", "brave browser", "brave-browser", "firefox", "firefox-esr", "mozilla firefox"}
 _DOCUMENTS = {"document-web", "document-frame"}
@@ -100,6 +100,29 @@ def _safe(method):
     return call
 
 
+def _call(connection, name, path, interface, method, args=None):
+    return connection.call_sync(name, path, interface, method, args, None,
+                                Gio.DBusCallFlags.NONE, 500, None).unpack()[0]
+
+
+def _session():
+    # Without an address, a library may start an empty bus of its own.
+    if not (os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+            or os.path.exists(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/"), "bus"))):
+        raise RuntimeError("no session bus, pass DBUS_SESSION_BUS_ADDRESS from the desktop session")
+    return Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+
+def _bus_address():
+    # libatspi aborts the whole process when it cannot find this bus. Ask first.
+    try:
+        return os.environ.get("AT_SPI_BUS_ADDRESS") or _call(
+            _session(), "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress")
+    except GLib.Error as e:
+        raise RuntimeError("no accessibility bus in this session, check DBUS_SESSION_BUS_ADDRESS "
+                           f"and at-spi2-core ({e.message[:120]})") from None
+
+
 def _clean(s, limit=256):
     return " ".join("".join(c if c.isprintable() else " " for c in (s or "")[:limit]).split())
 
@@ -169,6 +192,7 @@ class Accessibility:
 
     @_safe
     def __init__(self, headless=False, foreground=None):
+        self.address = _bus_address()
         Atspi.init()
         Atspi.set_timeout(300, 500)
         self.headless = headless
@@ -190,19 +214,11 @@ class Accessibility:
         # on it, even a disconnect, can deadlock the application. So each action
         # gets a connection to the application of its own, left open and unused.
         flags = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
-
-        def call(connection, name, path, interface, method, args=None):
-            return connection.call_sync(name, path, interface, method, args, None,
-                                        Gio.DBusCallFlags.NONE, 500, None).unpack()[0]
-
         try:
             if self._bus is None or self._bus.is_closed():
-                session = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-                address = os.environ.get("AT_SPI_BUS_ADDRESS") or call(
-                    session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress")
                 self._bus = Gio.DBusConnection.new_for_address_sync(
-                    address, flags | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
-            address = call(self._bus, node.app.bus_name, "/org/a11y/atspi/accessible/root",
+                    self.address, flags | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+            address = _call(self._bus, node.app.bus_name, "/org/a11y/atspi/accessible/root",
                            "org.a11y.atspi.Application", "GetApplicationBusAddress")
             peer = Gio.DBusConnection.new_for_address_sync(address, flags, None, None) if address else None
         except GLib.Error:
@@ -210,13 +226,22 @@ class Accessibility:
         if peer is None:
             return node.do_action(index)
         self._acted.append(peer)
-        return call(peer, None, node.path, "org.a11y.atspi.Action", "DoAction", GLib.Variant("(i)", (index,)))
+        return _call(peer, None, node.path, "org.a11y.atspi.Action", "DoAction", GLib.Variant("(i)", (index,)))
 
     def _ref(self, prefix, node, *parts):
         # The bus name distinguishes applications with identical object paths.
         # A new worker invalidates every reference from the previous one.
         data = repr((node.app.bus_name, node.path, parts)).encode()
-        return prefix + blake2s(data, key=self._key, digest_size=8).hexdigest()
+        return prefix + blake2s(data, key=self._key, digest_size=5).hexdigest()
+
+    @staticmethod
+    def enabled():
+        """Whether the session tells browsers and Electron to expose their content."""
+        try:
+            return _call(_session(), "org.a11y.Bus", "/org/a11y/bus", "org.freedesktop.DBus.Properties", "Get",
+                         GLib.Variant("(ss)", ("org.a11y.Status", "IsEnabled")))
+        except (GLib.Error, RuntimeError):
+            return None
 
     def _windows(self):
         context = GLib.MainContext.default()
@@ -359,10 +384,7 @@ class Accessibility:
         # Never read editable values via Text.get_text. GTK can expose
         # an invisible entry's cleartext under an ordinary text role.
         password = role == "password-text"
-        if self._browser and (_STATE.EDITABLE in states or role in ("entry", "text")):
-            name = "[field]"
-        else:
-            name = "[password]" if password else child.get_name()
+        name = "[password]" if password else child.get_name()
         editable = (not password and role != "terminal" and _STATE.EDITABLE in states
                     and _STATE.READ_ONLY not in states and child.is_editable_text())
         action = None if password or _STATE.SENSITIVE not in states else _action(child)
@@ -393,15 +415,13 @@ class Accessibility:
         bounds = _rect(window) if self._browser else None
         paragraphs = []
         text_left = 4096
-        players = {}
-        sliders = {}
         nodes = {}
         dialog_nodes = {}
         deadline = time.monotonic() + 1.5
         remaining = 2048
         truncated = False
 
-        def visit(parent, depth, parent_name, page=None, player=None, viewport=None, dialog=False):
+        def visit(parent, depth, parent_name, page=None, viewport=None, dialog=False):
             nonlocal remaining, truncated, document, text_left, blocked
             for index in range(parent.get_child_count()):
                 if remaining <= 0 or depth > 64 or time.monotonic() >= deadline:
@@ -421,10 +441,11 @@ class Accessibility:
                 role = child.get_role().value_nick
                 in_dialog = dialog
                 if role in _DIALOGS:
-                    details["dialog"] = True
                     # A non-modal alert can be a banner above the page.
                     if role != "alert" or _STATE.MODAL in states:
                         blocked = in_dialog = True
+                    if blocked or not self._browser:
+                        details["dialog"] = True
                     if self._browser:
                         continue
                 # Reused object paths and window titles can survive navigation.
@@ -453,14 +474,8 @@ class Accessibility:
                         if line:
                             paragraphs.append(line)
                             text_left -= len(line) + 1
-                    if (page and role == "slider" and parent.get_role().value_nick == "panel"
-                            and _inside(child, _clip(viewport, _rect(parent)))
-                            and _clean(child.get_name()).casefold() in ("position", "seek", "playback position")):
-                        panel = self._ref("p", parent, page)
-                        sliders[panel] = sliders.get(panel, 0) + 1
                     if not (role in _CONTROLS if page else role == "page-tab"):
-                        group = self._ref("p", child, page) if role in ("video", "audio") else player
-                        visit(child, depth + 1, "", page, group, viewport)
+                        visit(child, depth + 1, "", page, viewport)
                         continue
                 owner = (info["window"], scope) if scope else info["window"]
                 element, _ = self._element(owner, child, states, role)
@@ -472,12 +487,6 @@ class Accessibility:
                     nodes[element["id"]] = element, child, owner
                     if in_dialog:
                         dialog_nodes[element["id"]] = nodes[element["id"]]
-                    if (self._browser and page and role in ("button", "toggle-button")
-                            and element["activate"] and not element["disabled"]
-                            and element["name"].casefold() in ("play", "pause")
-                            and _inside(child, viewport)):
-                        group = player or self._ref("p", parent, page)
-                        players.setdefault(group, []).append((element, bool(player)))
                     if self._browser and element["role"] == "page-tab":
                         tabs[element["id"]] = dict(id=element["id"], title=element["name"],
                                                    selected=_STATE.SELECTED in states,
@@ -486,8 +495,11 @@ class Accessibility:
                     if (role == "password-text" or _STATE.EDITABLE in states
                             or self._browser and role in ("page-tab", "entry", "text")):
                         continue
-                visit(child, depth + 1, element.get("name", ""), scope, player, viewport, in_dialog)
+                visit(child, depth + 1, element.get("name", ""), scope, viewport, in_dialog)
 
+        if window.get_child_count() == 0:
+            # Chromium builds its tree once something asks for attributes.
+            window.get_attributes()
         visit(window, 1, info["title"], dialog=blocked)
         truncated = truncated or time.monotonic() >= deadline
         if blocked:
@@ -498,7 +510,7 @@ class Accessibility:
                 nodes = {}
         elif self._browser and document is None and not tabs:
             raise RuntimeError("browser exposes no accessible document or tabs")
-        # A later dialog or second player matters even when the reply is full.
+        # A later dialog matters even when the reply is full.
         # Cap the IDs only after traversal, both here and on action rescans.
         if len(nodes) > _CONTROL_LIMIT:
             details["controls_clipped"] = True
@@ -507,15 +519,6 @@ class Accessibility:
             details["tabs"] = [tabs[key] for key in nodes if key in tabs]
         if paragraphs and not blocked:
             details["document_text"] = "\n".join(paragraphs)
-        # Some providers expose two equivalent Play buttons alongside
-        # a seek slider. Never choose between different players.
-        if not truncated and not blocked and len(players) == 1:
-            group, buttons = next(iter(players.items()))
-            first, native = buttons[0]
-            actions = {b["name"].casefold() for b, _ in buttons}
-            if (first["id"] in nodes and len(actions) == 1 and len(buttons) <= 2
-                    and (native or sliders.get(group) == 1)):
-                details["playback"] = dict(player=group, element=first["id"], action=actions.pop())
         return info, nodes, truncated, details
 
     @_safe
@@ -552,15 +555,13 @@ class Accessibility:
             self._seen = set(nodes)
         return dict(info, elements=elements, truncated=truncated, **details)
 
-    def _target(self, ident, playback=None):
+    def _target(self, ident):
         if ident not in self._seen:
             raise ValueError("unknown element, look again")
-        info, nodes, truncated, details = self._scan()
+        info, nodes, truncated, _ = self._scan()
         if truncated:
             self._seen.clear()
             raise ValueError("incomplete accessibility scan")
-        if playback and details.get("playback") != playback:
-            raise ValueError("player changed, check browser_state")
         if ident not in nodes:
             raise ValueError("stale element, look again")
         # Scanning other controls can take time. Recheck this exact object
@@ -574,8 +575,8 @@ class Accessibility:
         return element, node, action
 
     @_safe
-    def activate(self, ident, playback=None):
-        _, node, action = self._target(ident, playback)
+    def activate(self, ident):
+        _, node, action = self._target(ident)
         if action is None:
             raise ValueError("element has no activation action")
         try:

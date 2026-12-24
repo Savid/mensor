@@ -45,7 +45,7 @@ class Hyprland:
 
 
 class Input(unittest.TestCase):
-    def begin(self, *, field='("entry", "first")', display=DISPLAY, checks=True, auto=False,
+    def begin(self, *, field='("entry", "first")', display=DISPLAY,
               extra="", backend="hyprland", **policy):
         proc = subprocess.Popen([sys.executable, "-I", str(LINUX / "driver.py")],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -57,10 +57,12 @@ class Input(unittest.TestCase):
     def __init__(self, **kwargs): self.calls = 0
     def windows(self): return []
     def active(self): return None
+    def look(self, terminal_text=False): raise RuntimeError("no tree")
+    def enabled(self): return True
     def focused_input(self, pid):
         self.calls += 1
         return """ + field + "\n" + extra
-        self.send(dict(policy=dict(backend=backend, target_checks=checks, auto_observe=auto, **policy),
+        self.send(dict(policy=dict(backend=backend, **policy),
                        targets=(LINUX / "targets.py").read_text(), wlroots=display,
                        wayland=display + "\ndef Wayland(**kwargs): return Hyprland()",
                        x11=display.replace("class Hyprland:", "class X11:"),
@@ -107,16 +109,16 @@ Atspi.init()
         self.assertEqual(self.call("wait", text="Ready", timeout=300)["title"], "Ready")
 
     def test_wait_for_change_uses_last_observation(self):
-        self.simulate_wait([("one", "Shell", "old"), ("one", "Shell", "new")], terminal_text=True)
+        self.simulate_wait([("one", "Shell", "old"), ("one", "Shell", "new")])
         self.assertEqual(self.call("look")["terminal_text"], "old")
-        self.assertEqual(self.call("wait", timeout=100)["terminal_text"], "new")
+        self.assertIn("frame", self.call("wait", timeout=100))
 
-    def test_wait_matches_enabled_terminal_text(self):
-        self.simulate_wait([("one", "Shell", "Build finished")], terminal_text=True)
-        self.assertEqual(self.call("wait", text="finished")["terminal_text"], "Build finished")
+    def test_wait_matches_terminal_text(self):
+        self.simulate_wait([("one", "Shell", "Build finished")])
+        self.assertIn("frame", self.call("wait", text="finished"))
 
     def test_images_disabled_also_excludes_terminal_output(self):
-        self.simulate_wait([("one", "Shell", "private")], terminal_text=True, no_images=True)
+        self.simulate_wait([("one", "Shell", "private")], no_images=True)
         self.assertNotIn("terminal_text", self.call("look"))
 
     def test_wait_detects_real_window_changes(self):
@@ -125,53 +127,53 @@ Atspi.init()
 
     def test_wait_expires_without_stale_elements_after_losing_focus(self):
         self.simulate_wait([("one", "Loading"), None])
-        self.assertIsNone(self.call("wait", "bound", text="Ready", timeout=60))
+        self.assertNotIn("elements", self.call("wait", "bound", text="Ready", timeout=60))
 
     def test_new_dialog_before_wait_returns_frame_without_accessibility(self):
         display = DISPLAY.replace('return dict(id="0x1"', 'self.reads = getattr(self, "reads", 0) + 1\n'
                                   '        return dict(id="0x1" if self.reads <= 2 else "0x2"')
-        self.simulate_wait([None], display=display, auto=True, field="None")
+        self.simulate_wait([None], display=display, field="None")
         self.call("state")
         result = self.call("wait", "changed", text="Article", timeout=1500)
         self.assertEqual(result["focused"], "0x2")
         self.assertIn("frame", result)
 
     def test_native_title_does_not_require_accessible_focus(self):
-        self.simulate_wait([None], auto=True)
+        self.simulate_wait([None])
         result = self.call("wait", text="Example", timeout=500)
         self.assertIn("frame", result)
 
     def test_wait_cap_and_no_false_positive_for_spelling_difference(self):
-        self.simulate_wait([("one", "OpenMedia")], auto=True, wait_limit_ms=150)
+        self.simulate_wait([("one", "OpenMedia")], wait_limit_ms=150)
         start = time.monotonic()
         result = self.call("wait", "bound", text="Open Media", timeout=5000)
         self.assertLess(time.monotonic() - start, 2)
         self.assertIn("frame", result)
 
     def test_no_images_wait_does_not_read_an_unrestricted_title(self):
-        self.simulate_wait([None], auto=True, no_images=True)
+        self.simulate_wait([None], no_images=True)
         self.assertIsNone(self.call("wait", "bound", text="Example", timeout=50))
 
     def test_terminal_wait_matches_labels_but_skips_polling_for_output(self):
         terminal = dict(role="terminal", name="Terminal", focused=True, id="e1")
         self.simulate_wait([("one", "Shell"), ("one", "Shell"), ("one", "Ready")],
-                           elements=[terminal], auto=True)
+                           elements=[terminal])
         self.assertEqual(self.call("wait", text="Terminal")["title"], "Shell")
         self.assertIn("frame", self.call("wait", "bound", text="Ready"))
 
     def test_mutter_terminal_wait_returns_a_frame_before_the_next_scan(self):
         terminal = dict(role="terminal", name="Terminal", focused=True, id="e1")
         self.simulate_wait([("one", "Shell"), ("one", "Ready")], elements=[terminal],
-                           backend="mutter-test", auto=True)
+                           backend="mutter-test")
         self.assertIn("frame", self.call("wait", "bound", text="Ready", timeout=500))
 
     def test_unfocused_terminal_does_not_interrupt_a_label_wait(self):
         terminal = dict(role="terminal", name="Terminal", focused=False, id="e1")
-        self.simulate_wait([("one", "Shell"), ("one", "Ready")], elements=[terminal], auto=True)
+        self.simulate_wait([("one", "Shell"), ("one", "Ready")], elements=[terminal])
         self.assertEqual(self.call("wait", text="Ready")["title"], "Ready")
 
     def test_missing_browser_tree_falls_back_to_screen(self):
-        self.begin(auto=True, extra="""
+        self.begin(extra="""
     class Transition(RuntimeError): pass
     def browser(self, **kwargs): raise RuntimeError("no document")
 """)
@@ -180,7 +182,7 @@ Atspi.init()
         self.assertNotIn("url", result)
 
     def test_new_lease_forgets_the_previous_frame(self):
-        self.begin(auto=True)
+        self.begin()
         token = self.shot()
         self.send(dict(cmd="page", fresh=True, args=dict(frame=token, direction="down")))
         result = json.loads(self.proc.stdout.readline())
@@ -191,7 +193,7 @@ Atspi.init()
     def test_changed_reply_drops_window_ids_if_focus_moves_during_capture(self):
         display = DISPLAY.replace('return dict(id="0x1"', 'self.reads = getattr(self, "reads", 0) + 1\n'
                                   '        return dict(id="0x1" if self.reads <= 2 else "0x2"')
-        self.begin(display=display, auto=True)
+        self.begin(display=display)
         facts = self.call("page", "changed", frame="invented", direction="down")
         self.assertIs(facts["input_sent"], False)
         self.assertIn("frame", facts)
@@ -200,7 +202,7 @@ Atspi.init()
         self.assertTrue(facts["settling"])
 
     def test_focus_change_while_listing_drops_ids(self):
-        self.begin(auto=True, display=DISPLAY + """
+        self.begin(display=DISPLAY + """
     def windows(self):
         return [dict(self.active(), active=False), dict(self.active(), id="old", active=True)]
 """)
@@ -219,7 +221,7 @@ Atspi.init()
     def test_page_uses_one_frame_and_rejects_reuse(self):
         display = DISPLAY.replace("if self.calls % 2:", "if False:").replace(
             "def chord(self, keys): pass", 'def chord(self, keys): assert keys == ["Page_Down"]')
-        self.begin(display=display, field="None", auto=True, extra="""
+        self.begin(display=display, field="None", extra="""
     def browser(self, read_text=False):
         assert read_text
         return dict(document_text="next paragraph")
@@ -237,70 +239,6 @@ Atspi.init()
             self.begin(field=repr((role, "id")))
             self.call("page", "refused", frame=self.shot(), direction="up")
 
-    def test_media_observes_focus_and_does_not_toggle_twice(self):
-        self.begin(extra="""
-    action = "play"
-    def browser(self, read_text=False):
-        return dict(elements=[], playback=dict(action=self.action, element="button", player="player"))
-    def activate(self, ident, playback=None):
-        assert ident == "button" and playback["action"] == self.action == "play"
-        self.action = "pause"
-""")
-        window = self.call("browser_state")["focused"]
-        self.call("media", "refused", window="0x2", action="play")
-        self.assertEqual(self.call("media", window=window, action="play")["available_action"], "pause")
-        self.assertIs(self.call("media", window=window, action="play")["input_sent"], False)
-
-    def test_media_refuses_replaced_player_between_observation_and_action(self):
-        self.begin(extra="""
-    player = "first"
-    def browser(self, read_text=False):
-        control = dict(player=self.player, action="play", element="button")
-        self.player = "second"
-        return dict(elements=[], playback=control)
-    def activate(self, *args, **kwargs): raise AssertionError("pressed stale player")
-""")
-        window = self.call("browser_state")["focused"]
-        self.call("state")
-        self.call("media", "refused", window=window, action="play")
-
-    def test_media_refuses_restricted_sessions(self):
-        for policy in [dict(no_images=True), dict(read_only=True), dict(checks=False)]:
-            self.begin(**policy)
-            self.call("state")
-            self.call("media", "refused", window="0x1", action="play")
-
-    def test_media_requires_browser_observation_after_navigation(self):
-        for auto in (False, True):
-            self.begin(auto=auto, extra="""
-    page = "first"
-    def browser(self, read_text=False):
-        control = dict(player=self.page, action="play", element="button")
-        return dict(url="https://example.org/" + self.page, elements=[dict(id="link")], playback=control)
-    def activate(self, ident, playback=None):
-        assert ident == "link", "pressed an unobserved player"
-        self.page = "second"
-""")
-            self.call("state")
-            self.call("media", "refused", window="0x1", action="play")
-            window = self.call("browser_state")["focused"]
-            self.call("activate", element="link")
-            self.call("state")
-            self.call("media", "refused", window=window, action="play")
-
-    def test_media_refuses_reused_player_after_url_change(self):
-        self.begin(extra="""
-    page = "first"
-    def browser(self, read_text=False):
-        url = "https://example.org/" + self.page
-        self.page = "second"
-        return dict(elements=[], url=url, playback=dict(player="same", action="play", element="button"))
-    def activate(self, *args, **kwargs): raise AssertionError("pressed stale player")
-""")
-        window = self.call("browser_state")["focused"]
-        self.call("state")
-        self.call("media", "refused", window=window, action="play")
-
     def test_lone_surrogate_in_window_title_does_not_break_the_next_request(self):
         self.begin(display=DISPLAY.replace('title="Example"', r'title="ok試験\ud800"'))
         title = self.call("state")["windows"][0]["title"]
@@ -308,7 +246,7 @@ Atspi.init()
         self.assertEqual(self.call("state")["focused"], "0x1")
 
     def test_focus_returns_a_new_usable_frame(self):
-        self.begin(auto=True)
+        self.begin()
         old = self.shot()
         self.call("state")
         frame = self.call("focus", window="0x1")["frame"]
@@ -326,7 +264,7 @@ Atspi.init()
             self.call("key", key=name, frame=self.shot())
 
     def test_a_request_refused_before_input_keeps_its_frame(self):
-        self.begin(auto=True, display=DISPLAY.replace("if self.calls % 2:", "if False:"))
+        self.begin(display=DISPLAY.replace("if self.calls % 2:", "if False:"))
         token = self.shot()
         self.call("key", "refused", key="ctrl+?", frame=token)
         self.call("click", "refused", x=9999, y=1, frame=token)
@@ -345,49 +283,45 @@ Atspi.init()
         self.begin(display=DISPLAY.replace("if self.calls % 2:", "if False:"))
         token = self.shot()
         self.call("key", key="primary+l", frame=token)
-        self.call("key", "refused", key="primary+l", frame=token)
+        self.call("key", "changed", key="primary+l", frame=token)
 
     def test_chord_checks_pixels_even_in_the_same_field(self):
-        self.begin(auto=True)
+        self.begin()
         result = self.call("key", "changed", key="ctrl+w", frame=self.shot())
         self.assertIs(result["input_sent"], False)
 
     def test_chord_checks_the_focused_field_on_an_unchanged_screen(self):
         self.begin(field='("entry", self.calls > 2)', display=DISPLAY.replace("if self.calls % 2:", "if False:"))
-        self.call("key", "refused", key="ctrl+Return", frame=self.shot())
+        self.call("key", "changed", key="ctrl+Return", frame=self.shot())
 
     def test_chord_checks_the_title_within_the_same_window(self):
         stable = DISPLAY.replace("if self.calls % 2:", "if False:")
         self.begin(display=stable.replace('title="Example"', 'title=str(self.calls >= 2)'))
-        self.call("key", "refused", key="alt+Left", frame=self.shot())
+        self.call("key", "changed", key="alt+Left", frame=self.shot())
 
     def test_chord_requires_a_focused_client(self):
         stable = DISPLAY.replace("if self.calls % 2:", "if False:")
         self.begin(display=stable.replace('id="0x1"', 'id=""'))
-        self.call("key", "refused", key="super+Return", frame=self.shot())
+        self.call("key", "changed", key="super+Return", frame=self.shot())
 
     def test_input_identity_and_pointer_region(self):
         self.begin()
         self.call("insert", frame=self.shot(), text="hello")
         self.call("click", frame=self.shot(), x=38, y=38)
-        self.call("click", "refused", frame=self.shot(), x=155, y=124)
+        self.call("click", "changed", frame=self.shot(), x=155, y=124)
 
     def test_focus_change_during_capture_rejects_the_frame(self):
         self.begin(field='("entry", self.calls)')
         self.call("screenshot", "refused")
 
-    def test_changed_field_blocks_typing(self):
-        self.begin(field='("entry", self.calls > 2)')
-        self.call("insert", "refused", frame=self.shot(), text="hello")
-
     def test_changed_field_returns_a_replacement_before_delivery(self):
-        self.begin(field='("entry", self.calls > 2)', auto=True)
+        self.begin(field='("entry", self.calls > 2)')
         result = self.call("insert", "changed", frame=self.shot(), text="hello")
         self.assertIs(result["input_sent"], False)
         self.assertIn("frame", result)
 
     def terminal(self, bounds, display=DISPLAY):
-        self.begin(backend="x11", field='("terminal", "term")', auto=True, allow_motion=True,
+        self.begin(backend="x11", field='("terminal", "term")',
                    display=display + "    def client_bounds(self, foreground): return " + bounds)
 
     def test_terminal_ignores_motion_outside_the_client(self):
@@ -410,12 +344,12 @@ Atspi.init()
         self.call("insert", "changed", frame=self.shot(), text="hello")
 
     def test_unknown_field_rejects_a_short_prompt_before_submit(self):
-        self.begin(field="None", allow_motion=True, auto=True, display=DISPLAY.replace("285, 200", "150, 100"))
+        self.begin(field="None", display=DISPLAY.replace("285, 200", "150, 100"))
         result = self.call("insert", "changed", frame=self.shot(), text="hello", submit=True)
         self.assertIs(result["input_sent"], False)
 
     def test_unknown_field_tolerates_a_blinking_caret(self):
-        self.begin(field="None", allow_motion=True, display=DISPLAY.replace("285, 200", "130, 110"))
+        self.begin(field="None", display=DISPLAY.replace("285, 200", "130, 110"))
         self.call("key", frame=self.shot(), key="Return")
 
     def test_terminal_with_unknown_bounds_keeps_whole_screen_check(self):
@@ -423,7 +357,7 @@ Atspi.init()
         self.call("key", "changed", frame=self.shot(), key="Return")
 
     def test_wayland_terminal_blocks_a_short_new_prompt_without_client_bounds(self):
-        self.begin(field='("terminal", "term")', auto=True, allow_motion=True,
+        self.begin(field='("terminal", "term")',
                    display=DISPLAY.replace("285, 200", "150, 100"))
         result = self.call("insert", "changed", frame=self.shot(), text="hello", submit=True)
         self.assertFalse(result["input_sent"])
@@ -432,7 +366,7 @@ Atspi.init()
         display = DISPLAY.replace("285, 200", "130, 110").replace(
             "def insert(self, text, **kwargs): pass",
             'def insert(self, text, **kwargs): assert kwargs["role"] == "terminal"')
-        self.begin(field='("terminal", "term")', allow_motion=True, display=display)
+        self.begin(field='("terminal", "term")', display=display)
         self.call("insert", frame=self.shot(), text="hello")
 
     def test_moving_the_terminal_invalidates_the_frame(self):
@@ -441,15 +375,7 @@ Atspi.init()
 
     def test_strict_visual_check_catches_one_blue_level(self):
         self.begin(field="None", display=DISPLAY.replace('"white"', '(0, 0, 1)'))
-        self.call("key", "refused", frame=self.shot(), key="Return")
-
-    def test_no_field_uses_visual_check(self):
-        self.begin(field="None")
-        self.call("insert", "refused", frame=self.shot(), text="hello")
-
-    def test_default_still_checks_every_pixel(self):
-        self.begin(checks=False)
-        self.call("key", "refused", frame=self.shot(), key="primary+l")
+        self.call("key", "changed", frame=self.shot(), key="Return")
 
     def window_set(self, **options):
         self.begin(display=DISPLAY + """
@@ -463,7 +389,7 @@ Atspi.init()
 """, **options)
 
     def test_close_requires_observed_ids_and_returns_verified_state_without_images(self):
-        self.window_set(auto=True)
+        self.window_set()
         self.call("close", "refused", windows=["one"])
         self.call("state")
         self.call("close", "refused", windows=["one", "missing"])

@@ -22,6 +22,8 @@ if [[ $# == 1 ]]; then
 fi
 export XDG_SESSION_DESKTOP=$XDG_CURRENT_DESKTOP
 gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus --method org.a11y.Bus.GetAddress >/dev/null
+gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus --method org.freedesktop.DBus.Properties.Set \
+    org.a11y.Status IsEnabled '<true>' >/dev/null
 case "$1" in
     xfce)
         backend=x11
