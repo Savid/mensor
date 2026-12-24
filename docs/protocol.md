@@ -174,3 +174,5 @@ as new.
 | 4003 | Its mind released it, or ended: no hand of its name joins it again | ends |
 | 4004 | A new mind's name is over 55 bytes | ends |
 | 4005 | Its token was made for another mind | ends |
+
+A proof run.
