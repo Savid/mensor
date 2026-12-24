@@ -132,13 +132,7 @@ fn a_key_never_starts_a_second_thread_not_again_not_after_a_restart_not_with_the
         format!("{}/threads/{thread}", fake.origin())
     );
     assert_eq!(fake.creates(), 1);
-    // Only the caller knows this is an intentional new copy after losing the ledger.
-    let new = run(
-        &mut amp,
-        "thread_send",
-        json!({"thread":thread,"text":"more","key":"second"}),
-    );
-    assert_eq!(reason(&new), "done");
+    assert_eq!(reason(&send(&mut amp, &thread, "more")), "done");
     assert_eq!(
         fake.messages(&thread).len(),
         3,
@@ -1271,6 +1265,10 @@ fn a_stale_idle_report_cannot_confirm_undated_text() {
     let mut amp = open(&dir.0, &fake, policy());
     let root = started(&mut amp, "a");
     fake.answer(&root, "part");
+    fake.state().threads[0].messages[1]
+        .as_object_mut()
+        .unwrap()
+        .remove("createdAt");
     fake.report(&root, "idle", "2020-01-01T00:00:00Z");
     let reply = run(&mut amp, "thread_read", json!({"thread":root}));
     assert_eq!(reply["facts"]["settled"], false);
@@ -1278,48 +1276,6 @@ fn a_stale_idle_report_cannot_confirm_undated_text() {
     fake.report(&root, "idle", &fake::now());
     let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
     assert_eq!(reply["facts"]["threads"][0]["state"]["value"], "incomplete");
-}
-
-#[test]
-fn rediscovery_cannot_credit_a_previous_answer_to_an_invisible_queue() {
-    let fake = Fake::start();
-    let dir = Dir::new("recovery");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
-    fake.answer(&root, "previous answer");
-    run(
-        &mut amp,
-        "thread_send",
-        json!({"thread":root,"queue":true,"text":"still queued"}),
-    );
-    fake.state().threads[0].messages.pop();
-    std::fs::remove_file(dir.0.join("ledger.json")).unwrap();
-    let mut amp = open(&dir.0, &fake, policy());
-    started(&mut amp, "a");
-    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
-    assert_eq!(reason(&reply), "changed", "{reply}");
-    assert_eq!(
-        reply["facts"]["threads"][0]["state"]["value"],
-        "unconfirmed"
-    );
-}
-
-#[test]
-fn a_keyed_send_is_safe_to_retry_even_before_delivery_with_the_ledger_lost() {
-    let fake = Fake::start();
-    let dir = Dir::new("keyed-send");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
-    let args = json!({"thread":root,"key":"one","text":"later","queue":true});
-    run(&mut amp, "thread_send", args.clone());
-    let queued = fake.state().threads[0].messages.pop().unwrap();
-    // Delivery of a different message changes the recovered counter.
-    send(&mut amp, &root, "steer");
-    std::fs::remove_file(dir.0.join("ledger.json")).unwrap();
-    let mut amp = open(&dir.0, &fake, policy());
-    started(&mut amp, "a");
-    run(&mut amp, "thread_send", args);
-    assert_eq!(fake.messages(&root)[2]["messageID"], queued["messageID"]);
 }
 
 #[test]
@@ -1343,43 +1299,6 @@ fn a_sibling_error_does_not_consume_a_ready_answer_in_either_order() {
         );
         assert!(view(&reply).ends_with("ready"), "{reply}");
     }
-}
-
-#[test]
-fn a_keyed_retry_can_confirm_an_answer_after_rediscovery() {
-    let fake = Fake::start();
-    let dir = Dir::new("confirm-key");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
-    let args = json!({"thread":root,"key":"one","text":"later"});
-    run(&mut amp, "thread_send", args.clone());
-    fake.answer(&root, "ready");
-    std::fs::remove_file(dir.0.join("ledger.json")).unwrap();
-    let mut amp = open(&dir.0, &fake, policy());
-    started(&mut amp, "a");
-    run(&mut amp, "thread_send", args);
-    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
-    assert_eq!(reason(&reply), "done", "{reply}");
-    assert!(view(&reply).ends_with("ready"), "{reply}");
-    assert_eq!(fake.messages(&root).len(), 3);
-}
-
-#[test]
-fn a_repeat_after_ledger_loss_cannot_duplicate_an_ambiguous_send() {
-    let fake = Fake::start();
-    let dir = Dir::new("ambiguous");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
-    fake.fail("POST /messages", Trouble::Lost);
-    for _ in 0..2 {
-        fake.fail("POST /messages", Trouble::Status(503, "unavailable".into()));
-    }
-    assert_eq!(reason(&send(&mut amp, &root, "more")), "error");
-    std::fs::remove_file(dir.0.join("ledger.json")).unwrap();
-    let mut amp = open(&dir.0, &fake, policy());
-    started(&mut amp, "a");
-    assert_eq!(reason(&send(&mut amp, &root, "more")), "refused");
-    assert_eq!(fake.messages(&root).len(), 2);
 }
 
 #[test]
@@ -1409,4 +1328,102 @@ fn cyclic_ancestry_does_not_authorize_an_interrupt() {
     let reply = halt_tree(&mut amp, &root);
     assert_eq!(reason(&reply), "changed", "{reply}");
     assert_eq!(interrupts(&fake), [root]);
+}
+
+#[test]
+fn retrying_a_send_after_its_answer_does_not_age_out_the_answer() {
+    let fake = Fake::start();
+    let dir = Dir::new("retry-answered");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    for _ in 0..3 {
+        fake.fail("POST /messages", Trouble::Lost);
+    }
+    assert_eq!(reason(&send(&mut amp, &root, "again")), "error");
+    // Amp had already answered at acceptance. The lost replies took more than the clock allowance.
+    let at = fake.messages(&root)[1]["createdAt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fake.answer_at(&root, "already done", &at);
+    send(&mut amp, &root, "again");
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(reason(&reply), "done", "{reply}");
+    assert!(view(&reply).ends_with("already done"));
+}
+
+#[test]
+fn an_answer_and_report_on_amps_clock_settle_even_when_our_clock_is_ahead() {
+    let fake = Fake::start();
+    let dir = Dir::new("clock");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.answer_at(&root, "finished", "2025-12-24T00:00:00Z");
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(reason(&reply), "done", "{reply}");
+    assert!(view(&reply).ends_with("finished"));
+}
+
+#[test]
+fn a_missing_queue_cannot_hide_the_running_or_a_later_turn() {
+    let fake = Fake::start();
+    let dir = Dir::new("missing-queue");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    run(
+        &mut amp,
+        "thread_send",
+        json!({"thread":root,"queue":true,"text":"removed"}),
+    );
+    fake.state().threads[0].messages.pop();
+    fake.answer(&root, "first answer");
+    let read = run(&mut amp, "thread_read", json!({"thread":root}));
+    assert_eq!(reason(&read), "changed", "{read}");
+    assert!(view(&read).ends_with("first answer"));
+    let wait = |amp: &mut Amp| run(amp, "thread_wait", json!({"timeout_ms":1000}));
+    let first = wait(&mut amp);
+    assert!(view(&first).ends_with("first answer"), "{first}");
+    assert_eq!(reason(&wait(&mut amp)), "bound");
+    send(&mut amp, &root, "next");
+    fake.answer(&root, "next answer");
+    let next = wait(&mut amp);
+    assert_eq!(reason(&next), "changed", "{next}");
+    assert_eq!(next["facts"]["threads"][0]["settled"], false);
+    assert!(view(&next).ends_with("next answer"), "{next}");
+}
+
+#[test]
+fn a_halt_before_delivery_can_end_a_silent_follow_up() {
+    let fake = Fake::start();
+    let dir = Dir::new("halt-before-delivery");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.report(&root, "working", "2020-01-01T00:00:00Z");
+    send(&mut amp, &root, "next");
+    let deferred = fake.state().threads[0].messages.pop().unwrap();
+    run(&mut amp, "thread_halt", json!({"thread":root}));
+    fake.state().threads[0].messages.push(deferred);
+    fake.report(&root, "idle", &fake::now());
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(
+        reply["facts"]["threads"][0]["state"]["value"], "interrupted",
+        "{reply}"
+    );
+    assert_eq!(reply["facts"]["threads"][0]["settled"], true);
+}
+
+#[test]
+fn losing_a_previously_visible_prompt_cannot_settle_it_with_the_previous_answer() {
+    let fake = Fake::start();
+    let dir = Dir::new("removed-prompt");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.answer(&root, "old answer");
+    send(&mut amp, &root, "next");
+    run(&mut amp, "thread_read", json!({"thread":root}));
+    fake.state().threads[0].messages.pop();
+    fake.report(&root, "idle", &fake::now());
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert_eq!(reply["facts"]["threads"][0]["settled"], false);
 }

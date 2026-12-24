@@ -43,11 +43,9 @@ pub struct Entry {
     pub sent: u64,
     /// The id of the follow-up it now answers; `None` while it answers its first message.
     pub after: Option<String>,
-    /// Accepted sends not yet seen together in the transcript. A steer can overtake a queued message.
+    /// Accepted sends not yet visible in the transcript. A steer can overtake a queued message.
     pub pending: std::collections::BTreeSet<String>,
-    /// State timestamp at rediscovery. That report cannot establish what was still queued.
-    pub recovered: Option<u64>,
-    /// Numbered (unkeyed) follow-ups sent.
+    /// Follow-ups sent.
     pub sends: u32,
     /// The last state seen: `starting` until the agent first reports, then the API's.
     pub state: String,
@@ -156,25 +154,10 @@ pub fn label(project: &str, key: &str) -> String {
 
 /// The idempotency key of the `n`th follow-up to `thread` with this text: `M-` and 22 letters and digits.
 pub fn message_id(thread: &str, n: u32, text: &str) -> String {
-    id(thread, &n.to_string(), text)
-}
-
-/// A caller can name a send independently of the local counter, even in a new session.
-pub fn keyed_id(thread: &str, key: &str, text: &str) -> String {
-    // Two 11-digit halves. The first identifies a keyed send on rediscovery without storing the caller's key.
-    let mut message = keyed_prefix(thread, text);
-    message.push_str(&id(thread, &format!("key-{key}"), text)[2..13]);
-    message
-}
-
-pub(crate) fn keyed_prefix(thread: &str, text: &str) -> String {
-    id(thread, "keyed", text)[..13].to_owned()
-}
-
-fn id(thread: &str, n: &str, text: &str) -> String {
     const DIGITS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    let mut v = (u128::from(hash(&["id", thread, n, text])) << 64)
-        | u128::from(hash(&["id2", thread, n, text]));
+    let n = n.to_string();
+    let mut v = (u128::from(hash(&["id", thread, &n, text])) << 64)
+        | u128::from(hash(&["id2", thread, &n, text]));
     let mut id = String::from("M-");
     for _ in 0..22 {
         id.push(char::from(DIGITS[(v % 62) as usize]));

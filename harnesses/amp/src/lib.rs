@@ -151,7 +151,6 @@ its next chance. Then `thread_wait` for its answer.",
             )
             .field(thread())
             .field(Field::text("text", "The follow-up.", 1, 20_000).required())
-            .field(Field::line("key", "Optional retry key for this text on this thread. Reuse it to retry after ledger loss.", 1, 64))
             .field(Field::flag("queue", "If it is working, deliver the message after the running turn, not into it."))
             .operand("text"),
             Spec::new(
@@ -210,7 +209,6 @@ and the threads it started run on unless `recursive`.",
                 thread,
                 args.text("text").unwrap_or_default(),
                 !args.flag("queue"),
-                args.text("key"),
             ),
             "thread_halt" => self.halt(thread, args.flag("recursive")),
             "thread_wait" => self.wait(args),
@@ -457,7 +455,6 @@ impl Amp {
             sent: taken.sent.or(meta.created).unwrap_or(0),
             after: taken.after,
             sends: taken.sends,
-            recovered: Some(meta.state_at.unwrap_or(0)),
             cursor: taken.cursor,
             state: meta.state.unwrap_or_else(|| "starting".to_owned()),
             seen: now,
@@ -503,7 +500,7 @@ impl Amp {
         Ok(None)
     }
 
-    fn send(&mut self, thread: &str, text: &str, steer: bool, key: Option<&str>) -> Reply {
+    fn send(&mut self, thread: &str, text: &str, steer: bool) -> Reply {
         let at = match self.mine(thread) {
             Ok(at) => at,
             Err(why) => return Reply::refused(why),
@@ -519,54 +516,17 @@ impl Amp {
                 "{unsettled} threads have not settled, the policy's most at once: thread_wait for one first"
             ));
         }
-        self.post(at, text, steer, key, Instant::now() + CALL)
+        self.post(at, text, steer, Instant::now() + CALL)
     }
 
     /// Sends the thread at `at` a message.
-    fn post(
-        &mut self,
-        at: usize,
-        text: &str,
-        steer: bool,
-        key: Option<&str>,
-        until: Instant,
-    ) -> Reply {
+    fn post(&mut self, at: usize, text: &str, steer: bool, until: Instant) -> Reply {
         let mut trace = Trace::new();
         let entry = &self.ledger.threads[at];
         let thread = entry.thread.clone();
-        let id = key.map_or_else(
-            || ledger::message_id(&thread, entry.sends, text),
-            |key| ledger::keyed_id(&thread, key, text),
-        );
-        if key.is_none()
-            && entry.recovered.is_some()
-            && entry.sends.checked_sub(1).is_some_and(|n| {
-                entry.after.as_ref() == Some(&ledger::message_id(&thread, n, text))
-            })
-        {
-            return Reply::refused(
-                "The same follow-up is already visible after ledger loss. A new copy needs a distinct key.",
-            );
-        }
-        if entry.pending.contains(&id) || entry.after.as_ref() == Some(&id) {
-            // A keyed retry identifies the exact visible prompt even after losing the ledger.
-            if entry.recovered.is_some() {
-                self.ledger.threads[at].recovered = None;
-                self.ledger.threads[at].settled = false;
-                if let Err(why) = self.save() {
-                    return Reply::error(why);
-                }
-            }
-            return Reply::new(Reason::Done, "")
-                .view(format!("{thread} already accepted {id}"))
-                .facts(&self.seen(at, u64::MAX));
-        }
-        if entry.pending.len() >= 1000 {
-            return Reply::new(
-                Reason::Bound,
-                "1000 follow-ups still await confirmation of delivery",
-            );
-        }
+        // The id follows from the thread, the follow-ups it has taken and the text: sent again after a failure or a
+        // restart, the same follow-up is the same message.
+        let id = ledger::message_id(&thread, entry.sends, text);
         let body = json!({"message": text, "messageID": id, "steer": steer});
         let sent = time::now();
         if let Err(failure) = self.api.post(&thread, &body, until) {
@@ -576,10 +536,7 @@ impl Amp {
         let entry = &mut self.ledger.threads[at];
         entry.pending.insert(id);
         entry.sent = sent;
-        if key.is_none() {
-            entry.sends += 1;
-        }
-        entry.recovered = None;
+        entry.sends += 1;
         entry.settled = false;
         entry.halted = None;
         if let Err(why) = self.save() {
@@ -632,11 +589,11 @@ impl Amp {
             (!over && !looked.as_ref().is_err_and(gone)).then(|| self.api.interrupt(thread, until));
         match &own {
             Some(Ok(())) => {
-                entry.halted = entry.pending.is_empty().then(|| {
+                entry.halted = Some(
                     looked
                         .as_ref()
-                        .map_or(before.saturating_sub(1), |look| look.reported)
-                });
+                        .map_or(before.saturating_sub(1), |look| look.reported),
+                );
                 if let Err(why) = self.save() {
                     return Reply::error(why);
                 }
@@ -665,74 +622,61 @@ impl Amp {
             .facts(&self.seen(at, u64::MAX))
     }
 
-    /// An idle report can resolve a delivered turn. After rediscovery the old transcript alone
-    /// cannot distinguish an unanswered halt or a still-queued prompt from a completed turn.
-    fn idle(
-        entry: &Entry,
-        tail: &messages::Tail,
-        reported: u64,
-        fresh: bool,
-    ) -> Option<&'static str> {
+    /// An interrupt can end a delivered turn before the agent has said anything.
+    fn idle(entry: &Entry, tail: &messages::Tail, reported: u64) -> Option<&'static str> {
         use messages::End;
         match tail.end {
-            End::Interrupted if fresh => Some("interrupted"),
-            End::Incomplete if fresh => Some("incomplete"),
+            End::Interrupted => Some("interrupted"),
+            End::Incomplete => Some("incomplete"),
             End::Pending
                 if !tail.external && entry.halted.is_some_and(|before| reported > before) =>
             {
                 Some("interrupted")
             }
-            End::Answered | End::Pending
-                if entry.recovered.is_some_and(|before| reported <= before) =>
-            {
-                Some("unconfirmed")
-            }
             End::Answered => Some("idle"),
-            _ => None,
+            End::Pending => None,
         }
     }
 
     /// Looks at one thread: its state now, and its answer once settled.
     fn look(&mut self, at: usize, chars: usize, until: Instant) -> Result<Look, Failure> {
-        let entry = &self.ledger.threads[at];
+        let entry = &mut self.ledger.threads[at];
         let meta = self.api.metadata(&entry.thread, until)?;
         let mut state = meta.state.unwrap_or_else(|| "starting".to_owned());
         let reported = meta.state_at.unwrap_or(0);
-        let fresh = meta
-            .state_at
-            .is_some_and(|t| t.saturating_add(SKEW_MS) >= entry.sent);
         let mut look = Look {
             reported,
             ..Look::default()
         };
-        let mut cursor = entry.cursor.clone();
-        let mut after = entry.after.clone();
-        // A halt (chars == 0) also needs to know if the follow-up was delivered before the interrupt.
-        let check = state == "idle"
-            || (chars == 0 && !entry.pending.is_empty())
-            || (fresh && matches!(state.as_str(), "error" | "awaiting_approval"));
-        let tail = if check {
-            match messages::tail(&self.api, entry, reported, until) {
+        if matches!(state.as_str(), "idle" | "error" | "awaiting_approval") {
+            let tail = match messages::tail(&self.api, entry, reported, until) {
                 Err(Failure::HistoryLimit) => {
                     self.dirty |= entry.settled;
-                    self.ledger.threads[at].settled = false;
+                    entry.settled = false;
                     return Err(Failure::HistoryLimit);
                 }
                 other => other?,
-            }
-        } else {
-            None
-        };
-        let undelivered = check && tail.is_none();
-        if let Some(tail) = tail {
-            if state != "working" && (!fresh || tail.latest.is_some_and(|at| at > reported)) {
+            };
+            // Only compare against this machine's clock when Amp gave no message time.
+            let fresh = meta.state_at.is_some_and(|at| {
+                tail.latest.map_or_else(
+                    || at.saturating_add(SKEW_MS) >= entry.sent,
+                    |latest| at >= latest,
+                )
+            });
+            if !fresh {
                 "pending".clone_into(&mut state);
-            } else if fresh && state == "error" {
+            } else if !tail.missing.is_empty() || state == "awaiting_approval" {
+                // An unseen prompt may still arrive. Show the latest visible turn once per report.
+                if state == "idle" {
+                    "undelivered".clone_into(&mut state);
+                }
+                look.news = reported > entry.told;
+                look.changed = look.news;
+            } else if state == "error" {
                 look.settled = true;
                 look.changed = true;
-            } else if state == "idle"
-                && let Some(outcome) = Self::idle(entry, &tail, reported, fresh)
-            {
+            } else if let Some(outcome) = Self::idle(entry, &tail, reported) {
                 outcome.clone_into(&mut state);
                 look.settled = true;
                 look.changed = outcome != "idle";
@@ -741,29 +685,16 @@ impl Amp {
             look.chars = tail.reply.chars().count();
             (look.reply, look.truncated) = messages::cap(&tail.reply, chars);
             look.tool = tail.tool;
-            cursor = tail.cursor;
-            after = tail.after;
+            self.dirty |= entry.pending != tail.missing
+                || entry.after != tail.after
+                || entry.cursor != tail.cursor;
+            entry.pending = tail.missing;
+            entry.after = tail.after;
+            entry.cursor = tail.cursor;
         }
-        // Either can hold up a follow-up the thread does not show yet. It is told once and the thread waited on still, as
-        // its turn may go on.
-        if fresh
-            && reported > entry.told
-            && (state == "awaiting_approval" || state == "error" && undelivered)
-        {
-            look.changed = true;
-            look.news = true;
-        }
-        let entry = &mut self.ledger.threads[at];
-        if check && !undelivered && !entry.pending.is_empty() {
-            entry.pending.clear();
-            entry.after = after;
-            self.dirty = true;
-        }
-        self.dirty |=
-            entry.state != state || entry.settled != look.settled || entry.cursor != cursor;
+        self.dirty |= entry.state != state || entry.settled != look.settled;
         entry.state = state;
         entry.settled = look.settled;
-        entry.cursor = cursor;
         entry.seen = time::now();
         Ok(look)
     }
@@ -938,7 +869,7 @@ impl Amp {
             (Reason::Bound, "no thread settled in time")
         } else if let Some((at, _)) = stops.iter().find(|(_, look)| look.changed) {
             let detail = match self.ledger.threads[*at].state.as_str() {
-                "unconfirmed" => "ledger lost, the last visible turn may predate a queued message",
+                "undelivered" => "a follow-up is still missing, showing the last visible turn",
                 "interrupted" => "the turn was interrupted",
                 "incomplete" => "the turn ended with a partial answer",
                 "awaiting_approval" => "a thread waits for approval",
@@ -973,19 +904,14 @@ impl Amp {
             Err(failure) => return self.failed_on(at, &failure),
         };
         let entry = &self.ledger.threads[at];
-        if look.reply.is_empty()
-            && look.tool.is_empty()
-            && !look.settled
-            && !matches!(entry.state.as_str(), "idle" | "pending")
-        {
+        if matches!(entry.state.as_str(), "working" | "starting") {
             match messages::tail(&self.api, entry, 0, until) {
-                Ok(Some(tail)) => {
+                Ok(tail) => {
                     look.external = tail.external;
                     look.chars = tail.reply.chars().count();
                     (look.reply, look.truncated) = messages::cap(&tail.reply, chars);
                     look.tool = tail.tool;
                 }
-                Ok(None) => {}
                 Err(failure) => return Amp::failed(&failure),
             }
         }
@@ -998,10 +924,10 @@ impl Amp {
         if look.reply.is_empty() && look.tool.is_empty() && !look.settled {
             view.push_str("\nno answer yet");
         }
-        let reply = if entry.state == "unconfirmed" {
+        let reply = if entry.state == "undelivered" {
             Reply::new(
                 Reason::Changed,
-                "ledger lost, the last visible turn may predate a queued message",
+                "a follow-up is still missing, showing the last visible turn",
             )
         } else if matches!(entry.state.as_str(), "interrupted" | "incomplete") {
             Reply::new(Reason::Changed, "the turn ended without a complete answer")

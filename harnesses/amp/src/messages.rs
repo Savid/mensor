@@ -2,6 +2,7 @@
 //! keeps only `messageID`, `messageVersion` and `createdAt` stable, so the rest is read leniently: a message's `role`,
 //! and its `content` as a string or as blocks whose `type` is `text` or `tool_use`.
 
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use serde_json::Value;
@@ -35,6 +36,8 @@ pub struct Tail {
     pub end: End,
     /// Last delivered send in transcript order, which may differ from POST order.
     pub after: Option<String>,
+    /// Sends that Amp has accepted but has not shown yet.
+    pub missing: BTreeSet<String>,
     /// A later prompt appeared outside this session.
     pub external: bool,
     /// Newest message time, to detect a state from an earlier turn.
@@ -47,32 +50,15 @@ pub struct Tail {
     pub cursor: Option<String>,
 }
 
-/// Reads `entry`'s thread from the page holding its last message sent; from the start if that page no longer holds
-/// it. `None` if the thread does not hold it yet.
-pub fn tail(
-    api: &Api,
-    entry: &Entry,
-    reported: u64,
-    until: Instant,
-) -> Result<Option<Tail>, Failure> {
+/// Anchor the answer at the last visible send in transcript order, even when a queue is overtaken.
+pub fn tail(api: &Api, entry: &Entry, reported: u64, until: Instant) -> Result<Tail, Failure> {
     let read = |cursor: Option<&str>| since(api, entry, cursor, until);
-    let found = match read(entry.cursor.as_deref()) {
-        Ok(None) | Err(Failure::Status(400, _)) if entry.cursor.is_some() => read(None)?,
+    let (since, tail) = match read(entry.cursor.as_deref()) {
+        Ok((_, ref tail)) if entry.cursor.is_some() && tail.after.is_none() => read(None)?,
+        Err(Failure::Status(400, _)) if entry.cursor.is_some() => read(None)?,
         other => other?,
     };
-    let Some((since, cursor)) = found else {
-        return Ok(None);
-    };
-    // The message sent counts toward the newest time, never toward the reply.
-    let after = if entry.pending.is_empty() {
-        entry.after.clone()
-    } else {
-        since
-            .first()
-            .and_then(|m| m["messageID"].as_str())
-            .map(str::to_owned)
-    };
-    let from = usize::from(after.is_some() || since.first().is_some_and(is_user));
+    let from = usize::from(tail.after.is_some() || since.first().is_some_and(is_user));
     let answer = &since[from.min(since.len())..];
     // Amp also uses the user role for tool results. Only a new prompt starts another answer.
     let prompt = answer
@@ -82,13 +68,12 @@ pub fn tail(
     let external = prompt.is_some();
     let answer = prompt.map_or(answer, |i| &answer[i + 1..]);
     let agent = || answer.iter().rev().filter(|m| m["role"] == "assistant");
-    Ok(Some(Tail {
+    Ok(Tail {
         // A note of Amp's own, as of a compaction, may follow the last answer.
         end: answer
             .iter()
             .rfind(|m| m["role"] != "info")
             .map_or(End::Pending, |m| end(m, reported)),
-        after,
         external,
         latest: since.iter().filter_map(created_at).max(),
         reply: agent()
@@ -96,8 +81,8 @@ pub fn tail(
             .find(|t| !t.trim().is_empty())
             .unwrap_or_default(),
         tool: agent().find_map(tool).unwrap_or_default(),
-        cursor,
-    }))
+        ..tail
+    })
 }
 
 pub(crate) fn created_at(message: &Value) -> Option<u64> {
@@ -135,42 +120,36 @@ fn end(message: &Value, reported: u64) -> End {
     End::Answered
 }
 
-/// Messages since one sent, and the cursor of the page holding it.
-type Found = (Vec<Value>, Option<String>);
-
-/// Read from the last delivered send in transcript order. Keep the page cursor there only
-/// once every outstanding ID is present. An earlier queue may appear after a later steer.
+/// Keep earlier results visible until their replacement is delivered.
 fn since(
     api: &Api,
     entry: &Entry,
     start: Option<&str>,
     until: Instant,
-) -> Result<Option<Found>, Failure> {
+) -> Result<(Vec<Value>, Tail), Failure> {
     let mut cursor = start.map(str::to_owned);
-    let mut held = None;
-    let mut missing = entry.pending.clone();
-    if missing.is_empty()
-        && let Some(id) = &entry.after
-    {
-        missing.insert(id.clone());
-    }
+    let mut tail = Tail {
+        missing: entry.pending.clone(),
+        ..Tail::default()
+    };
+    // If the last visible prompt disappears, its predecessor's answer cannot settle it.
+    tail.missing.extend(entry.after.iter().cloned());
     let mut since = Vec::new();
     for _ in 0..PAGES {
         let page = api.messages(&entry.thread, cursor.as_deref(), until)?;
         for message in page.items {
             if let Some(id) = message["messageID"].as_str()
-                && missing.remove(id)
-                && missing.is_empty()
+                && tail.missing.remove(id)
             {
-                held.clone_from(&cursor);
+                tail.after = Some(id.to_owned());
+                tail.cursor.clone_from(&cursor);
+                since.clear();
             }
-            if missing.is_empty() {
-                since.push(message);
-            }
+            since.push(message);
         }
         match page.next {
             Some(next) => cursor = Some(next),
-            None => return Ok(missing.is_empty().then_some((since, held))),
+            None => return Ok((since, tail)),
         }
     }
     Err(Failure::HistoryLimit)
@@ -203,14 +182,10 @@ pub fn taken(api: &Api, thread: &str, until: Instant) -> Result<Taken, Failure> 
                 return Err(Failure::Late);
             }
             let body = text(message);
-            if !id.starts_with(&ledger::keyed_prefix(thread, &body)) {
-                let Some(n) = (0..SENDS).find(|n| id == ledger::message_id(thread, *n, &body))
-                else {
-                    continue;
-                };
-                // POST order sets the next number. Delivery order determines the answer.
-                taken.sends = taken.sends.max(n + 1);
-            }
+            let Some(n) = (0..SENDS).find(|n| id == ledger::message_id(thread, *n, &body)) else {
+                continue;
+            };
+            taken.sends = taken.sends.max(n + 1);
             taken.after = Some(id.to_owned());
             taken.sent = created_at(message);
             taken.cursor.clone_from(&cursor);

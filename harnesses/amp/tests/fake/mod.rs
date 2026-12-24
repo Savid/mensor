@@ -106,14 +106,18 @@ impl Fake {
 
     /// The agent answers `thread`'s last message with `text` and goes idle, reporting now.
     pub(crate) fn answer(&self, thread: &str, text: &str) {
+        self.answer_at(thread, text, &now());
+    }
+
+    pub(crate) fn answer_at(&self, thread: &str, text: &str, at: &str) {
         let mut state = self.state();
         let t = state.threads.iter_mut().find(|t| t.id == thread).unwrap();
         let n = t.messages.len();
         t.messages.push(
-            json!({"messageID": format!("M-reply{n}"), "role": "assistant",
+            json!({"messageID": format!("M-reply{n}"), "role": "assistant", "createdAt": at,
             "content": [{"type": "thinking", "thinking": "hm"}, {"type": "text", "text": text}]}),
         );
-        t.state = Some(("idle".into(), now()));
+        t.state = Some(("idle".into(), at.into()));
     }
 
     /// The agent is mid-turn: it said something and ran a tool, and someone else wrote to the thread meanwhile.
