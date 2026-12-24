@@ -194,6 +194,9 @@ impl Deployment {
             serve.args(["--models", &others.join(",")]);
         }
         serve.args(["--max-forks", &policy.max_forks.to_string()]);
+        if let Some(tokens) = policy.compact_at {
+            serve.args(["--compact-at", &tokens.to_string()]);
+        }
         if let Some(tools) = &policy.mind_tools {
             serve.args(["--mind-tools", tools]);
         }

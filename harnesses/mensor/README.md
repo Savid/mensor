@@ -14,7 +14,7 @@ the host.
 cat > policy.json <<'JSON'
 {"models": [{"name": "qwen3", "api": "chat", "url": "http://basalt:8080/v1"}],
  "hands": [{"name": "justice", "capabilities": ["commands", "files"]}, {"name": "judge"}],
- "max_minds": 6, "dir": "t", "watch": "/tmp/court"}
+ "max_minds": 6, "compact_at": 24000, "dir": "t", "watch": "/tmp/court"}
 JSON
 P=@policy.json
 mensor-harness --policy $P mind_make --name justice1 --template justice --model qwen3 \
@@ -58,6 +58,7 @@ Exit codes: 0 done, 2 bound, 3 ended, 1 error (the host or a hand did not start,
 | `hands` | Named templates, which `mind_make`'s `template` names: `name`, `capabilities` (from `commands`, `files` and `clone`; none if not given), and `harnesses`, each with `name`, `path`, `policy`, `env` (variables the daemon itself was given, as `--harness-env` takes them) and `share` (`--harness-share`). The caller picks a name, never a path or a flag. |
 | `max_minds` | How many minds `mind_make` may have made and not ended, in one session. 4 if not given, at most 64. Each clone of the hand that runs this harness, as a fork's is, has a session of its own, and so a deployment with as many again: a hand without `clone` keeps it to one. |
 | `max_forks` | The host's `--max-forks`: how many child minds each of those minds may make, by forking or spawning, its children's included. 0 if not given. A deployment holds at most `max_minds × (1 + max_forks)` minds. |
+| `compact_at` | The host's `--compact-at`: how many tokens a mind's conversation may hold before it is summed up. Set it below the smallest context of `models`: mensor's default is 150000, and a server with less refuses every request of a mind that has passed its context. |
 | `mind_tools` | The host's `--mind-tools`, a comma list, such as `spawn,wait,end`. mensor's own default if not given; `""` for none. |
 | `watch` | A short absolute folder in which each session serves a Unix socket of its own, mode 0600, through which the policy's writer reads the minds while the harness works: see Watching. None if not given; a relative one stops the daemon from starting, since each clone of a hand runs from a folder of its own. |
 | `dir` | Where the hands' directories go, relative to where the harness runs: the calling hand's directory, which it is if not given. Keep it short when a template runs a harness: see Sockets. |

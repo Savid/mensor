@@ -69,6 +69,13 @@ host's own. Models behind chat and responses share one url, and those behind mes
         0,
         MOST_FORKS,
     ))
+    .field(Field::int(
+        "compact_at",
+        "The tokens a mind's conversation may hold before it is summed up (`--compact-at`): below the smallest context \
+of `models`. mensor's own if not given.",
+        1000,
+        10_000_000,
+    ))
     .field(Field::line(
         "mind_tools",
         "The minds' own tools, a comma list as `--mind-tools` takes it; mensor's own if not given, empty for none.",
@@ -136,6 +143,7 @@ pub(crate) struct Policy {
     pub(crate) hands: Vec<Template>,
     pub(crate) max_minds: u64,
     pub(crate) max_forks: u64,
+    pub(crate) compact_at: Option<u64>,
     pub(crate) mind_tools: Option<String>,
     /// Where the hands' directories go, if the policy says.
     pub(crate) dir: Option<PathBuf>,
@@ -202,6 +210,7 @@ impl Policy {
             hands: policy.objects("hands").iter().map(template).collect(),
             max_minds: policy.int("max_minds").unwrap_or(MAX_MINDS),
             max_forks: policy.int("max_forks").unwrap_or(0),
+            compact_at: policy.int("compact_at"),
             mind_tools: policy.text("mind_tools").map(str::to_owned),
             dir: policy.text("dir").map(|d| cwd.join(d)),
             watch,

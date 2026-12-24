@@ -242,6 +242,7 @@ fn a_deployment_makes_asks_forks_and_ends_minds_within_its_policy() {
         "hands": [{"name": "plain"}, {"name": "brood", "capabilities": ["clone"]}],
         "max_minds": 2,
         "max_forks": 4,
+        "compact_at": 90_000,
         "dir": "team",
     }));
 
@@ -261,13 +262,13 @@ fn a_deployment_makes_asks_forks_and_ends_minds_within_its_policy() {
         requests.last().unwrap(),
         &("\"You are judge.\"".to_owned(), "Bearer keyless".to_owned())
     );
-    // The host forks as the policy says.
+    // The host forks and sums up as the policy says.
     let host = session
         .running()
         .into_iter()
         .find(|(_, line)| line.contains(" serve --listen "));
     let host = host.unwrap().1;
-    assert!(host.contains(" --max-forks 4 "), "{host}");
+    assert!(host.contains(" --max-forks 4 --compact-at 90000 "), "{host}");
 
     // A mind made with one hand is not made again with another.
     let (code, other) = session.make("judge", "brood");
