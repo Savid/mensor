@@ -151,3 +151,6 @@ fn takes_hangup() -> bool {
     // Signal n is bit n - 1, and SIGHUP is 1.
     ignored.is_some_and(|ignored| ignored & 1 == 0)
 }
+
+#[cfg(target_env = "musl")]
+compile_error!("a break only the release build sees");

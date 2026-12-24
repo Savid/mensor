@@ -80,7 +80,7 @@ missing_errors_doc = "allow"
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
 
-# Built for size. Measured over 400 tool turns against an instant model,
+# Built for size: measured over 400 tool turns against an instant model,
 # this costs no CPU beside `opt-level = 3` (1.6 ms a turn either way), and
 # the binary is 4.5 MB in place of 7.3.
 [profile.release]
