@@ -89,7 +89,7 @@ class X11:
         if (width, height) != self.captured_size:
             raise RuntimeError("capture the X11 screen before pointer input")
         self._check_input()
-        self._send(X.MotionNotify, root=self.root, x=x, y=y)
+        self._send(X.MotionNotify, root=self.root, x=y, y=x)
 
     _buttons = {"left": 1, "middle": 2, "right": 3}
 
