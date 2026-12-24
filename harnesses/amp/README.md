@@ -45,7 +45,7 @@ An exchange, against the test suite's stand-in for Amp's API:
 | `thread_start` | `prompt` (operand), `project`, `key`, `size`, `model`, `title` | done: the thread, `starting`; refused (the key used before in another project; its last start got no answer in the last two minutes; the day's or the concurrent count reached; no `AMP_API_KEY`); error (Amp's: 400, 401, 402 out of credits, 403, 404, 5xx, or no answer) |
 | `thread_send` | `thread`, `text` (operand), `queue` | done; refused (not a thread of this session; a settled thread while the concurrent count is reached; 409, the thread archived) |
 | `thread_wait` | `threads`, `timeout_ms` (120000, at most 600000), `chars` (4000) | done as soon as one settles idle, with its answer; changed when a follow-up is missing or a turn is interrupted, ends incomplete, fails, is archived, waits for approval or is gone (404, or too long to read); bound (none in time) |
-| `thread_read` | `thread` (operand), `chars`, `timeout_ms` (60000) | done: its state and last answer, or its words so far; changed (interrupted, incomplete, failed, archived, missing follow-up or gone); bound (Amp did not answer in time) |
+| `thread_read` | `thread` (operand), `chars` (at most 100000), `timeout_ms` (60000) | done: its state and last answer, or its words so far; changed (interrupted, incomplete, failed, archived, missing follow-up or gone); bound (Amp did not answer in time) |
 | `thread_halt` | `thread` (operand), `recursive` | done: Amp took the interrupt; refused (its turn is over, unless `recursive`); changed (gone; or with `recursive`, some may still run) |
 | `threads` | | done: the ledger, with no request to Amp |
 | `stop` | | done: the daemon ends; the threads keep running |
@@ -54,9 +54,10 @@ Exit codes: 0 done, 2 changed or bound, 1 error, 64 refused.
 
 A 429 from Amp (such as more than 100 creates or messages a minute) is refused: nothing was done, and trying later may
 work. `thread_wait` waits it out instead.
-`facts` holds a thread's `thread`, `key`, `url`, `project`, `model` and `agentMode` (once Amp gives them), `state` (a
-`Known`: `seen` by this call, or `remembered` from an earlier one, `at` ms since the ledger began), `settled`,
-`elapsed_s` since the message it is answering, and on an answer `reply_chars`, its whole length, and `truncated`.
+`facts` holds a thread's `thread`, `key`, `url`, `project`, `model` (if Amp gave it), `state` (a `Known`: `seen` by
+this call, or `remembered` from an earlier one, `at` ms since the ledger began), `settled`, `elapsed_s` from the
+message it is answering until it settled, or until now, and on an answer `reply_chars`, its whole length, and
+`truncated`.
 `thread_wait` and `threads` give `{"threads": […]}`. A recursive halt lists accepted interrupts in `interrupted`,
 interrupt errors in `failed`, and lookup errors by thread or list pass in `unresolved`. Other replies give one thread's facts.
 
@@ -119,7 +120,7 @@ a settled thread: `thread_read` shows what came since. That includes a failed on
 
 | Field | Means |
 |---|---|
-| `sandbox` | The orb sandbox profile every thread runs in (`orbSandbox`), such as `isolated`. Requires sandbox modes on the account. Omit it to use the project default. |
+| `sandbox` | The orb sandbox profile every thread runs in (`orbSandbox`), such as `isolated`. Requires sandbox modes on the account. Without it, the orb is not sandboxed. |
 | `labels` | Labels every thread carries, besides its key's. |
 | `preamble` | Text put before every thread's first message, such as what it must not do. Without it, nothing. |
 | `max_threads` | The most threads started in one UTC day. Without it, no limit. |

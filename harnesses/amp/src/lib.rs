@@ -113,8 +113,6 @@ struct Seen<'a> {
     project: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<&'a str>,
-    #[serde(rename = "agentMode", skip_serializing_if = "Option::is_none")]
-    mode: Option<&'a str>,
     state: Known<&'a str>,
     settled: bool,
     elapsed_s: u64,
@@ -135,12 +133,12 @@ start one, follow it up, wait for it to settle and read its answer.";
 
     fn commands() -> Vec<Spec> {
         let thread = || Field::line("thread", "The thread, `T-…`.", 3, 80).required();
-        let chars = || {
+        let chars = |most| {
             Field::int(
                 "chars",
-                "The most characters of an answer to give; 4000 if not given.",
+                "The most characters of an answer to give, cut from its middle; 4000 if not given.",
                 200,
-                20_000,
+                most,
             )
         };
         vec![
@@ -149,7 +147,7 @@ start one, follow it up, wait for it to settle and read its answer.";
                 "Start an Amp thread: an agent that works on its own, in a cloud sandbox on a project. It answers at once with the thread; then `thread_wait` for it. A `key` names the task: starting with a key used \
 before gives that thread back and sends nothing.",
             )
-            .field(Field::text("prompt", "The task, as you would put it to a person.", 1, 20_000).required())
+            .field(Field::text("prompt", "The task, whole: the agent sees this and the project, and nothing of this conversation.", 1, 20_000).required())
             .field(Field::line("project", "The project, `namespace/name`.", 1, 200).required())
             .field(Field::line("key", "A name for this task, unique in the project among all the account's sessions. Use it again only to find the thread it started.", 1, 64).required())
             .field(Field::line("size", "The orb's size, such as `a1.small`, `a1.medium` or `a1.large`; the project's default if not given.", 1, 40))
@@ -172,11 +170,11 @@ approval, and give its answer; or until `timeout_ms`. Without `threads`, every t
             )
             .field(Field::texts("threads", "The threads, `T-…`; those already settled are skipped.", 8, (3, 80)))
             .field(Field::int("timeout_ms", "How long to wait, in ms; 120000 if not given.", 1000, 600_000))
-            .field(chars()),
+            .field(chars(20_000)),
             Spec::new("thread_read", "Read a thread's state and its last answer, or its words so far. It looks again at a settled \
 thread too: someone may have written to it since.")
                 .field(thread())
-                .field(chars())
+                .field(chars(100_000))
                 .field(Field::int("timeout_ms", "How long the read may take, in ms; 60000 if not given.", 1000, 600_000))
                 .operand("thread"),
             Spec::new(
@@ -195,7 +193,7 @@ and the threads it started run on unless `recursive`.",
 
     fn policy_spec() -> Spec {
         Spec::new("policy", "How threads run, how many, and what they are told.")
-            .field(Field::line("sandbox", "The orb sandbox profile every thread runs in, such as `isolated`.", 1, 100))
+            .field(Field::line("sandbox", "The orb sandbox profile every thread runs in, such as `isolated`; unsandboxed if not given.", 1, 100))
             .field(Field::texts("labels", "Labels every thread carries besides its key's.", 8, (1, 40)))
             .field(Field::text("preamble", "Put before every thread's first message; nothing if not given.", 1, 4000))
             .field(Field::int("max_threads", "The most threads started in one UTC day; no limit if not given.", 1, 100))
@@ -292,14 +290,19 @@ impl Amp {
             url: &entry.url,
             project: &entry.project,
             model: entry.model.as_deref(),
-            mode: entry.mode.as_deref(),
             state: if entry.seen >= since {
                 Known::Seen { value, at: when }
             } else {
                 Known::Remembered { value, at: when }
             },
             settled: entry.settled,
-            elapsed_s: time::now().saturating_sub(entry.sent) / 1000,
+            elapsed_s: if entry.settled && entry.told >= entry.sent {
+                entry.told
+            } else {
+                time::now()
+            }
+            .saturating_sub(entry.sent)
+                / 1000,
             external_prompt: false,
             reply_chars: None,
             truncated: false,
@@ -404,7 +407,6 @@ project and key finds it again"
                     url: created.url,
                     project: project.to_owned(),
                     model: created.model,
-                    mode: created.mode,
                     started: sent,
                     sent,
                     state: "starting".to_owned(),

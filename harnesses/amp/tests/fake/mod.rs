@@ -308,7 +308,7 @@ fn route(s: &mut State, method: &str, path: &str, query: &str, body: &Value) -> 
             });
             (
                 201,
-                json!({"thread": {"id": id, "url": format!("https://ampcode.com/threads/{id}"), "model": "m", "agentMode": "m"}}),
+                json!({"thread": {"id": id, "url": format!("https://ampcode.com/threads/{id}"), "model": "m"}}),
             )
         }
         ("POST", ["threads", id, "interrupt"]) => {

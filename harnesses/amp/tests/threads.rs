@@ -244,8 +244,8 @@ fn a_thread_starts_private_labelled_and_prefaced_by_the_policy_in_its_project_si
     assert_eq!(reason(&reply), "done", "{reply}");
     let facts = &reply["facts"];
     assert_eq!(
-        (&facts["project"], &facts["model"], &facts["agentMode"]),
-        (&json!("acme/web"), &json!("m"), &json!("m"))
+        (&facts["project"], &facts["model"]),
+        (&json!("acme/web"), &json!("m"))
     );
     assert_eq!(facts["state"]["source"], "seen", "{facts}");
     let body = fake.state().threads[0].body.clone();
@@ -607,6 +607,25 @@ fn a_follow_up_whose_ledger_was_not_saved_is_one_message_when_sent_again() {
     std::fs::set_permissions(&dir.0, mode(0o700)).unwrap();
     assert_eq!(reason(&send(&mut amp, &t, "more")), "done");
     assert_eq!(fake.messages(&t).len(), 2);
+}
+
+#[test]
+fn a_finished_turn_shows_its_answer_and_how_long_it_took() {
+    let fake = Fake::start();
+    let dir = Dir::new("finished");
+    let mut amp = open(&dir.0, &fake, policy());
+    let t = started(&mut amp, "a");
+    fake.state().threads[0]
+        .messages
+        .push(json!({"role": "assistant",
+        "content": [{"type": "tool_use", "name": "Bash", "input": {"cmd": "cargo test"}}]}));
+    fake.answer(&t, "All 12 pass.");
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
+    assert!(view(&reply).ends_with("All 12 pass."), "{reply}");
+    // Read later, it took no longer.
+    std::thread::sleep(Duration::from_millis(1100));
+    let took = |reply: Value| reply["facts"]["elapsed_s"].as_u64().unwrap();
+    assert_eq!(took(run(&mut amp, "thread_read", json!({"thread": t}))), 0);
 }
 
 #[test]

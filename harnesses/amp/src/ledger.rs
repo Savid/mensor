@@ -38,8 +38,6 @@ pub struct Entry {
     pub project: String,
     /// The model it runs on, if the API said.
     pub model: Option<String>,
-    /// Its agent mode, if the API said.
-    pub mode: Option<String>,
     /// When it was started; ms since the epoch.
     pub started: u64,
     /// When the message it now answers was sent.

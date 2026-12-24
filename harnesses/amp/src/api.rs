@@ -131,8 +131,6 @@ pub struct Created {
     pub url: String,
     /// The model it runs on, if the API says.
     pub model: Option<String>,
-    /// Its agent mode, if the API says.
-    pub mode: Option<String>,
 }
 
 /// One page of a list, and the cursor of the next.
@@ -188,7 +186,6 @@ impl Api {
                 id,
                 url,
                 model: text("model"),
-                mode: text("agentMode"),
             }),
             _ => Err(Failure::Unreached(
                 "the thread created has no id or url".to_owned(),
