@@ -8,6 +8,7 @@ pub mod api;
 pub mod ledger;
 pub mod messages;
 pub mod time;
+mod tree;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -22,9 +23,6 @@ use ledger::{Entry, Ledger};
 
 /// The API every thread is started through unless the policy names another, such as a workspace's own domain.
 pub const API: &str = "https://ampcode.com/api/v2";
-
-/// Sent, steering, to ask a thread to stop: the API has no way to cancel one.
-pub const HALT: &str = "Stop now. Do nothing more: end this turn and say in one or two sentences where you left things.";
 
 /// How long `thread_wait` and `thread_read` take at most unless told.
 const WAIT_MS: u64 = 120_000;
@@ -77,12 +75,18 @@ fn gone(failure: &Failure) -> bool {
     reason = "each is a separate fact about one look, not a state"
 )]
 struct Look {
+    /// Agent state and transcript versions for the last check of a sustained stop.
+    reported: Option<u64>,
+    last: Option<u64>,
     /// Its turn on the last message sent is over.
     settled: bool,
-    /// It waits for a person's approval, or failed: the caller may have to act.
+    /// The turn stopped for something other than a completed answer.
     changed: bool,
-    /// Its state was reported after the last message was sent.
-    fresh: bool,
+    /// A newer user message came from outside the session.
+    external: bool,
+    /// Report time of a new approval, consumed only when a wait returns it.
+    approval: Option<u64>,
+    /// Text from the latest turn.
     reply: String,
     /// The reply's whole length, before it was cut.
     chars: usize,
@@ -103,6 +107,8 @@ struct Seen<'a> {
     state: Known<&'a str>,
     settled: bool,
     elapsed_s: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    external_prompt: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     reply_chars: Option<usize>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -141,31 +147,35 @@ before gives that thread back, never a second one.",
             .operand("prompt"),
             Spec::new(
                 "thread_send",
-                "Send a thread this session started a follow-up. It answers after the current turn, or within it \
-with `steer`. Then `thread_wait` for it.",
+                "Send a follow-up to a session thread. By default it steers the running turn at its next opportunity.",
             )
             .field(thread())
             .field(Field::text("text", "The follow-up.", 1, 20_000).required())
-            .field(Field::flag("steer", "Deliver it into the turn that is running, at its next chance."))
+            .field(Field::flag("queue", "If working, wait until the running turn ends before delivering the follow-up."))
             .operand("text"),
             Spec::new(
                 "thread_wait",
-                "Wait until one of the threads settles (its turn is over: idle, or failed) or waits for a person's \
+                "Wait until one of the threads settles (its turn is over: idle, interrupted or failed) or waits for a person's \
 approval, and give its answer; or until `timeout_ms`. Without `threads`, every thread not yet settled.",
             )
             .field(Field::texts("threads", "The threads, `T-…`; those already settled are skipped.", 8, (3, 80)))
             .field(Field::int("timeout_ms", "How long to wait, in ms; 120000 if not given.", 1000, 600_000))
             .field(chars()),
-            Spec::new("thread_read", "Read a thread's state and its last answer, or its words so far.")
+            Spec::new("thread_read", "Refresh a thread even if settled, including activity outside this session. Return its state and latest answer or partial text.")
                 .field(thread())
                 .field(chars())
                 .field(Field::int("timeout_ms", "How long the read may take, in ms; 60000 if not given.", 1000, 600_000))
                 .operand("thread"),
             Spec::new(
                 "thread_halt",
-                "Stop a thread that is working: it is sent a steering message telling it to end its turn, as the API \
-has no cancel, so `thread_wait` for it to settle.",
+                "Interrupt the current turn. Queued messages stay queued. By default only the named thread is targeted.",
             )
+            .field(Field::flag("recursive",
+                "Also interrupt verified descendant orb threads, even when the named thread is idle. Report each result.",
+            ))
+            .field(Field::flag("until-idle",
+                "Watch for up to 60 seconds for 10 seconds of inactivity. Interrupt resumed work, including manual prompts. Combine with recursive to include descendants.",
+            ))
             .field(thread())
             .operand("thread"),
             Spec::new("threads", "List the threads this session started, as last seen, with no request to Amp."),
@@ -199,9 +209,9 @@ has no cancel, so `thread_wait` for it to settle.",
             "thread_send" => self.send(
                 thread,
                 args.text("text").unwrap_or_default(),
-                args.flag("steer"),
+                !args.flag("queue"),
             ),
-            "thread_halt" => self.halt(thread),
+            "thread_halt" => self.halt(thread, args.flag("recursive"), args.flag("until-idle")),
             "thread_wait" => self.wait(args),
             "thread_read" => self.read(thread, args),
             "threads" => self.list(),
@@ -245,7 +255,7 @@ impl Amp {
         let detail = failure.describe();
         match failure {
             Failure::NoKey | Failure::Status(409 | 429, _) => Reply::refused(detail),
-            Failure::Late => Reply::new(Reason::Bound, detail),
+            Failure::Late | Failure::HistoryLimit => Reply::new(Reason::Bound, detail),
             _ => Reply::error(detail),
         }
     }
@@ -279,6 +289,7 @@ impl Amp {
             },
             settled: entry.settled,
             elapsed_s: time::now().saturating_sub(entry.sent) / 1000,
+            external_prompt: false,
             reply_chars: None,
             truncated: false,
         }
@@ -529,19 +540,26 @@ impl Amp {
         if let Err(why) = self.save() {
             return Reply::error(why);
         }
-        let how = if steer { ", steering" } else { "" };
+        let how = if steer {
+            ", steer if working"
+        } else {
+            ", queue if working"
+        };
         Reply::new(Reason::Done, "")
             .view(format!("sent to {thread}{how}; thread_wait for its answer"))
             .facts(&self.seen(at, u64::MAX))
             .trace(trace)
     }
 
-    fn halt(&mut self, thread: &str) -> Reply {
+    fn halt(&mut self, thread: &str, recursive: bool, sustain: bool) -> Reply {
         let until = Instant::now() + CALL;
         let at = match self.mine(thread) {
             Ok(at) => at,
             Err(why) => return Reply::refused(why),
         };
+        if recursive || sustain {
+            return self.halt_tree(at, until, recursive, sustain);
+        }
         let looked = self.look(at, 0, until);
         if let Err(why) = self.save_if_changed() {
             return Reply::error(why);
@@ -557,49 +575,117 @@ impl Amp {
                 entry.state
             ));
         }
-        self.post(at, HALT, true, until)
+        // A successful interrupt can also mean the turn already ended. It creates no message.
+        if let Err(failure) = self.api.interrupt(thread, until) {
+            return match failure {
+                Failure::Status(404 | 410, _) => self.failed_on(at, &failure),
+                _ => Amp::failed(&failure),
+            };
+        }
+        Reply::new(Reason::Done, "")
+            .view(format!(
+                "interrupt requested for {thread}; queued messages are unaffected"
+            ))
+            .facts(&self.seen(at, u64::MAX))
     }
 
     /// Looks at one thread: its state now, and its answer once settled.
     fn look(&mut self, at: usize, chars: usize, until: Instant) -> Result<Look, Failure> {
         let entry = &self.ledger.threads[at];
         let meta = self.api.metadata(&entry.thread, until)?;
-        let state = meta.state.unwrap_or_else(|| "starting".to_owned());
+        let mut state = meta.state.unwrap_or_else(|| "starting".to_owned());
         let reported = meta.state_at.unwrap_or(0);
+        let fresh = meta
+            .state_at
+            .is_some_and(|t| t.saturating_add(SKEW_MS) >= entry.sent);
         let mut look = Look {
-            fresh: meta.state_at.is_some_and(|t| t + SKEW_MS >= entry.sent),
+            reported: meta.state_at,
             ..Look::default()
         };
-        let mut told = entry.told;
-        match state.as_str() {
-            "error" if look.fresh => (look.settled, look.changed) = (true, true),
-            "awaiting_approval" if look.fresh && reported > told => {
-                look.changed = true;
-                told = reported;
-            }
-            _ => {}
-        }
         let mut cursor = entry.cursor.clone();
-        if (state == "idle" || look.changed)
-            && let Some(tail) = messages::tail(&self.api, entry, until)?
-        {
-            look.settled |= state == "idle" && tail.answered;
+        let check =
+            state == "idle" || (fresh && matches!(state.as_str(), "error" | "awaiting_approval"));
+        let tail = if check {
+            match messages::tail(&self.api, entry, reported, until) {
+                Err(Failure::HistoryLimit) => {
+                    self.dirty |= entry.settled;
+                    self.ledger.threads[at].settled = false;
+                    return Err(Failure::HistoryLimit);
+                }
+                other => other?,
+            }
+        } else {
+            None
+        };
+        if let Some(tail) = tail {
+            look.last = tail.last;
+            if tail.latest.is_some_and(|at| at > reported) {
+                "pending".clone_into(&mut state);
+            } else if fresh && state == "error" {
+                look.settled = true;
+                look.changed = true;
+            } else if fresh && state == "awaiting_approval" && reported > entry.told {
+                look.changed = true;
+                look.approval = Some(reported);
+            }
+            if state == "idle" {
+                match tail.end {
+                    messages::End::Answered => look.settled = true,
+                    messages::End::Interrupted | messages::End::Incomplete if fresh => {
+                        if tail.end == messages::End::Interrupted {
+                            "interrupted"
+                        } else {
+                            "incomplete"
+                        }
+                        .clone_into(&mut state);
+                        look.settled = true;
+                        look.changed = true;
+                    }
+                    _ => {}
+                }
+            }
+            look.external = tail.external;
             look.chars = tail.reply.chars().count();
             (look.reply, look.truncated) = messages::cap(&tail.reply, chars);
             look.tool = tail.tool;
             cursor = tail.cursor;
         }
         let entry = &mut self.ledger.threads[at];
-        self.dirty |= entry.state != state
-            || entry.settled != look.settled
-            || entry.cursor != cursor
-            || entry.told != told;
+        self.dirty |=
+            entry.state != state || entry.settled != look.settled || entry.cursor != cursor;
         entry.state = state;
         entry.settled = look.settled;
         entry.cursor = cursor;
-        entry.told = told;
         entry.seen = time::now();
         Ok(look)
+    }
+
+    fn wait_targets(&self, args: &Args) -> Result<Vec<usize>, String> {
+        let mut targets = Vec::new();
+        if args.has("threads") {
+            for thread in args.texts("threads") {
+                let at = self.mine(thread)?;
+                if !self.ledger.threads[at].settled && !targets.contains(&at) {
+                    targets.push(at);
+                }
+            }
+            if targets.is_empty() {
+                return Err(
+                    "the ledger shows every named thread settled. thread_read refreshes its state"
+                        .into(),
+                );
+            }
+        } else {
+            targets.extend(
+                (0..self.ledger.threads.len()).filter(|&at| !self.ledger.threads[at].settled),
+            );
+            if targets.is_empty() {
+                return Err(
+                    "the ledger has no unsettled threads. thread_read refreshes a thread".into(),
+                );
+            }
+        }
+        Ok(targets)
     }
 
     fn wait(&mut self, args: &Args) -> Reply {
@@ -608,33 +694,11 @@ impl Amp {
         let since = time::now();
         let until = began + Duration::from_millis(args.int("timeout_ms").unwrap_or(WAIT_MS));
         let chars = chars(args);
-        let mut targets = Vec::new();
-        if args.has("threads") {
-            for thread in args.texts("threads") {
-                match self.mine(thread) {
-                    Ok(at) if !self.ledger.threads[at].settled && !targets.contains(&at) => {
-                        targets.push(at);
-                    }
-                    Ok(_) => {}
-                    Err(why) => return Reply::refused(why),
-                }
-            }
-            if targets.is_empty() {
-                return Reply::refused(
-                    "every thread named has settled: thread_read for its answer",
-                );
-            }
-        } else {
-            targets = (0..self.ledger.threads.len())
-                .filter(|&at| {
-                    let entry = &self.ledger.threads[at];
-                    !entry.settled
-                })
-                .collect();
-            if targets.is_empty() {
-                return Reply::refused("no thread is working: nothing to wait for");
-            }
-        }
+        let targets = match self.wait_targets(args) {
+            Ok(targets) => targets,
+            Err(why) => return Reply::refused(why),
+        };
+        let mut external = std::collections::BTreeSet::new();
         let mut failures = 0;
         let mut round = 0u32;
         loop {
@@ -643,8 +707,14 @@ impl Amp {
             let mut late = false;
             for &at in &targets {
                 match self.look(at, chars, until) {
-                    Ok(look) if look.settled || look.changed => stops.push((at, look)),
-                    Ok(_) => {}
+                    Ok(look) => {
+                        if look.external {
+                            external.insert(at);
+                        }
+                        if look.settled || look.changed {
+                            stops.push((at, look));
+                        }
+                    }
                     Err(Failure::Late) => {
                         late = true;
                         break;
@@ -672,6 +742,13 @@ impl Amp {
                     }
                 }
             }
+            // Only a wait returning the approval consumes the notification.
+            for (at, look) in &stops {
+                if let Some(reported) = look.approval {
+                    self.ledger.threads[*at].told = reported;
+                    self.dirty = true;
+                }
+            }
             if let Err(why) = self.save_if_changed() {
                 return Reply::error(why);
             }
@@ -679,11 +756,11 @@ impl Amp {
             if !stops.is_empty() {
                 let after = began.elapsed().as_millis();
                 trace.push("settled", &format!("after {after} ms, {round} looks"));
-                return self.answer(&targets, &stops, since, trace);
+                return self.answer(&targets, &stops, &external, since, trace);
             }
             let left = until.saturating_duration_since(Instant::now());
             if late || left.is_zero() {
-                return self.answer(&targets, &[], since, trace);
+                return self.answer(&targets, &[], &external, since, trace);
             }
             // Amp reports a thread's state up to about ten seconds late: look often at first, then less; and back
             // off while it cannot be reached.
@@ -707,6 +784,7 @@ impl Amp {
         &self,
         targets: &[usize],
         stops: &[(usize, Look)],
+        external: &std::collections::BTreeSet<usize>,
         since: u64,
         trace: Trace,
     ) -> Reply {
@@ -718,6 +796,7 @@ impl Amp {
             let mut fact = self.seen(at, since);
             let stop = stops.iter().find(|(a, _)| *a == at).map(|(_, look)| look);
             status.push(line(entry, fact.elapsed_s, stop.is_none()));
+            fact.external_prompt = external.contains(&at);
             if let Some(look) = stop {
                 fact.reply_chars = Some(look.chars);
                 fact.truncated = look.truncated;
@@ -727,11 +806,15 @@ impl Amp {
         }
         let (reason, detail) = if stops.is_empty() {
             (Reason::Bound, "no thread settled in time")
-        } else if stops.iter().any(|(_, look)| look.changed) {
-            (
-                Reason::Changed,
-                "a thread waits for approval, failed or is gone",
-            )
+        } else if let Some((at, _)) = stops.iter().find(|(_, look)| look.changed) {
+            let detail = match self.ledger.threads[*at].state.as_str() {
+                "interrupted" => "the turn was interrupted",
+                "incomplete" => "the turn ended with a partial answer",
+                "awaiting_approval" => "a thread waits for approval",
+                GONE => "a thread is gone",
+                _ => "a thread failed",
+            };
+            (Reason::Changed, detail)
         } else {
             (Reason::Done, "")
         };
@@ -759,9 +842,14 @@ impl Amp {
             Err(failure) => return self.failed_on(at, &failure),
         };
         let entry = &self.ledger.threads[at];
-        if look.reply.is_empty() && look.tool.is_empty() && entry.state != "idle" {
-            match messages::tail(&self.api, entry, until) {
+        if look.reply.is_empty()
+            && look.tool.is_empty()
+            && !look.settled
+            && !matches!(entry.state.as_str(), "idle" | "pending")
+        {
+            match messages::tail(&self.api, entry, 0, until) {
                 Ok(Some(tail)) => {
+                    look.external = tail.external;
                     look.chars = tail.reply.chars().count();
                     (look.reply, look.truncated) = messages::cap(&tail.reply, chars);
                     look.tool = tail.tool;
@@ -771,15 +859,20 @@ impl Amp {
             }
         }
         let mut fact = self.seen(at, since);
+        fact.external_prompt = look.external;
         fact.reply_chars = Some(look.chars);
         fact.truncated = look.truncated;
         let status = [line(entry, fact.elapsed_s, false)];
-        let view = if look.reply.is_empty() && look.tool.is_empty() {
-            format!("{}\nno answer yet", status[0])
+        let mut view = shown(&status, &[(thread, &look)]);
+        if look.reply.is_empty() && look.tool.is_empty() && !look.settled {
+            view.push_str("\nno answer yet");
+        }
+        let reply = if matches!(entry.state.as_str(), "interrupted" | "incomplete") {
+            Reply::new(Reason::Changed, "the turn ended without a complete answer")
         } else {
-            shown(&status, &[(thread, &look)])
+            Reply::new(Reason::Done, "")
         };
-        Reply::new(Reason::Done, "").view(view).facts(&fact)
+        reply.view(view).facts(&fact)
     }
 
     fn list(&self) -> Reply {
@@ -827,6 +920,12 @@ fn line(entry: &Entry, elapsed_s: u64, still: bool) -> String {
 fn shown(status: &[String], answers: &[(&str, &Look)]) -> String {
     let mut view = status.join("\n");
     for (thread, look) in answers {
+        if look.external {
+            let _ = write!(
+                view,
+                "\n{thread} received a later prompt outside this session."
+            );
+        }
         if look.reply.is_empty() && look.tool.is_empty() {
             continue;
         }

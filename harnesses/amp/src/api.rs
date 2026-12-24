@@ -24,6 +24,8 @@ pub enum Failure {
     Status(u16, String),
     /// The answer ran past `ANSWER_MAX` bytes, and was not read further.
     TooLong,
+    /// The last allowed page still had a successor.
+    HistoryLimit,
 }
 
 impl Failure {
@@ -32,7 +34,7 @@ impl Failure {
         match self {
             Failure::Unreached(_) => true,
             Failure::Status(code, _) => curl::retriable(*code),
-            Failure::NoKey | Failure::Late | Failure::TooLong => false,
+            Failure::NoKey | Failure::Late | Failure::TooLong | Failure::HistoryLimit => false,
         }
     }
 
@@ -42,6 +44,7 @@ impl Failure {
             Failure::NoKey => "AMP_API_KEY is not set for the harness".to_owned(),
             Failure::Late => "Amp did not answer in the time given".to_owned(),
             Failure::Unreached(why) => format!("Amp was not reached: {why}"),
+            Failure::HistoryLimit => "message history exceeds the page limit".to_owned(),
             Failure::TooLong => format!("Amp answered more than {ANSWER_MAX} bytes"),
             Failure::Status(400, why) => {
                 format!("Amp refused the request as malformed (400: {why})")
@@ -67,6 +70,8 @@ pub struct Meta {
     pub state_at: Option<u64>,
     /// When the thread was created, in ms since the epoch.
     pub created: Option<u64>,
+    /// Its direct parent as reported by Amp, if any.
+    pub parent: Option<String>,
     /// Its labels, as Amp keeps them.
     pub labels: Vec<String>,
 }
@@ -79,6 +84,7 @@ impl Meta {
             state: state["state"].as_str().map(str::to_owned),
             state_at: state["updatedAt"].as_str().and_then(crate::time::parse),
             created: value["createdAt"].as_str().and_then(crate::time::parse),
+            parent: value["parentThreadID"].as_str().map(str::to_owned),
             labels: value["labels"]
                 .as_array()
                 .map(|l| {
@@ -117,6 +123,9 @@ pub struct Api {
 }
 
 impl Api {
+    pub(crate) fn key_missing(&self) -> bool {
+        self.curl.is_none()
+    }
     /// The API at `base`, such as `https://ampcode.com/api/v2`, asked with `key`. A base with no scheme, or a key
     /// holding a character a config line cannot carry, is refused.
     pub fn new(base: &str, key: Option<String>) -> Result<Api, String> {
@@ -171,12 +180,21 @@ impl Api {
             .map(drop)
     }
 
+    /// Interrupt only the current turn. A retry after a lost response could stop the next turn.
+    pub fn interrupt(&self, thread: &str, until: Instant) -> Result<(), Failure> {
+        let path = format!("/threads/{thread}/interrupt");
+        self.call("POST", &path, None, until, 0).map(drop)
+    }
+
     /// `GET /threads/{id}/metadata`.
     pub fn metadata(&self, thread: &str, until: Instant) -> Result<Meta, Failure> {
         let path = format!("/threads/{thread}/metadata");
         let answer = self.call("GET", &path, None, until, RETRIES)?;
         Meta::from(&answer)
-            .ok_or_else(|| Failure::Unreached("the thread's metadata has no id".to_owned()))
+            .filter(|meta| meta.id == thread)
+            .ok_or_else(|| {
+                Failure::Unreached("the metadata does not identify this thread".to_owned())
+            })
     }
 
     /// One page of `GET /threads/{id}/messages`, oldest first.
@@ -192,10 +210,13 @@ impl Api {
             cursor,
             until,
         )?;
-        let items = answer["messages"].as_array().cloned().unwrap_or_default();
+        let items = answer["messages"]
+            .as_array()
+            .cloned()
+            .ok_or_else(|| Failure::Unreached("Amp returned no messages page".to_owned()))?;
         Ok(Page {
             items,
-            next: next(&answer),
+            next: next(&answer)?,
         })
     }
 
@@ -212,7 +233,7 @@ impl Api {
             .unwrap_or_default();
         Ok(Page {
             items,
-            next: next(&answer),
+            next: next(&answer)?,
         })
     }
 
@@ -296,11 +317,12 @@ fn listing(path: &str, limit: u32, cursor: Option<&str>) -> String {
     url
 }
 
-fn next(answer: &Value) -> Option<String> {
-    answer["nextCursor"]
-        .as_str()
-        .filter(|c| !c.is_empty())
-        .map(str::to_owned)
+fn next(answer: &Value) -> Result<Option<String>, Failure> {
+    match &answer["nextCursor"] {
+        Value::Null => Ok(None),
+        Value::String(c) => Ok((!c.is_empty()).then(|| c.clone())),
+        _ => Err(Failure::Unreached("invalid page cursor".into())),
+    }
 }
 
 #[cfg(test)]

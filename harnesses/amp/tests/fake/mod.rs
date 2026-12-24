@@ -48,6 +48,8 @@ pub(crate) struct State {
     pub delay: Option<(&'static str, Duration)>,
     /// The most items a page holds, below what a request asks.
     pub page: Option<usize>,
+    /// Append a delegation after serving the first page of this thread.
+    pub late: Option<(String, Vec<Value>)>,
 }
 
 fn matches(route: &str, method: &str, path: &str) -> bool {
@@ -245,6 +247,9 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
 fn meta(t: &Thread) -> Value {
     let mut m =
         json!({"id": t.id, "creatorUserID": "U-1", "labels": t.labels, "createdAt": t.created});
+    if let Some(parent) = t.body.get("parentThreadID") {
+        m["parentThreadID"] = parent.clone();
+    }
     if let Some((state, at)) = &t.state {
         m["agentState"] = json!({"state": state, "updatedAt": at});
     }
@@ -297,6 +302,20 @@ fn route(s: &mut State, method: &str, path: &str, query: &str, body: &Value) -> 
                 json!({"thread": {"id": id, "url": format!("https://ampcode.com/threads/{id}"), "model": "m", "agentMode": "m"}}),
             )
         }
+        ("POST", ["threads", id, "interrupt"]) => {
+            if !s.threads.iter().any(|t| t.id == *id) {
+                return (404, json!({"error":"no thread"}));
+            }
+            if let Some(t) = s
+                .threads
+                .iter_mut()
+                .find(|t| t.id == *id && t.body["stop"] == true)
+            {
+                t.state = Some(("idle".into(), now()));
+                t.messages.push(json!({"role":"user","content":[{"type":"tool_result","run":{"status":"cancelled"}}]}));
+            }
+            (204, Value::Null)
+        }
         ("POST", ["threads", id, "messages"]) => {
             let Some(t) = s.threads.iter_mut().find(|t| t.id == *id) else {
                 return (404, json!({"error": "no thread"}));
@@ -320,6 +339,15 @@ fn route(s: &mut State, method: &str, path: &str, query: &str, body: &Value) -> 
         ("GET", ["threads", id, "messages"]) => match s.threads.iter().find(|t| t.id == *id) {
             Some(t) => {
                 let (items, next) = page(&t.messages, query, s.page);
+                if s.late.as_ref().is_some_and(|(target, _)| target == id) {
+                    let (_, messages) = s.late.take().unwrap();
+                    s.threads
+                        .iter_mut()
+                        .find(|t| t.id == *id)
+                        .unwrap()
+                        .messages
+                        .extend(messages);
+                }
                 (200, json!({"messages": items, "nextCursor": next}))
             }
             None => (404, json!({"error": "no thread"})),

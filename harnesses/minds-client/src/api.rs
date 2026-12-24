@@ -127,7 +127,7 @@ impl Api {
 
     /// The same API, asked only while `up` says its host runs.
     #[must_use]
-    pub fn only_while(mut self, up: impl Fn() -> bool + Send + 'static) -> Api {
+    pub fn only_while(mut self, up: impl Fn() -> bool + Send + Sync + 'static) -> Api {
         self.curl.only_while(up);
         self
     }
