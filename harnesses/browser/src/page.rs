@@ -8,9 +8,8 @@ use harness_kit::{Known, Reason, Trace};
 use serde_json::Value;
 
 use crate::methods::{
-    Area, CallArgument, CallFunctionOn, CaptureSnapshot, Clip, DescribeNode, Evaluate, Evaluated,
-    GetBoxModel, GetContentQuads, GetFullAxTree, GetLayoutMetrics, GetTargetInfo, ResolveNode,
-    ScrollIntoViewIfNeeded,
+    Area, CallArgument, CallFunctionOn, CaptureSnapshot, Clip, DescribeNode, GetBoxModel,
+    GetContentQuads, GetFullAxTree, GetLayoutMetrics, GetTargetInfo, ScrollIntoViewIfNeeded,
 };
 use crate::outcome::{Dialog, Fail, Outcome, note_lines, refused};
 use crate::session::{DRAWN, REACH, READ_LATE, Session};
@@ -361,29 +360,22 @@ impl Session {
     /// The text of each of `documents` in `tab` as it is laid out, a line each, its spaces and lines each one space, if
     /// all could be read.
     pub(crate) fn laid_out(&self, tab: &Tab, documents: &[Ref]) -> Option<String> {
+        let until = Instant::now() + self.reading();
+        let left = || until.saturating_duration_since(Instant::now());
         let texts: Option<Vec<String>> = documents
             .iter()
             .map(|&document| {
                 let session = self.session_of(tab, document).ok()?;
-                let node = ResolveNode {
-                    backend_node_id: document.node,
-                };
-                let resolved = self
-                    .client
-                    .send_within(Some(&session), &node, self.reading())
-                    .ok()?;
+                let object = self.object(&session, document, left()).ok()?;
                 let text = CallFunctionOn {
                     function_declaration: "function () { return this.body?.innerText || ''; }",
-                    object_id: resolved.object.object_id.as_deref()?,
+                    object_id: &object,
                     arguments: [CallArgument::Value("")],
                     return_by_value: true,
                     user_gesture: false,
                 };
-                let evaluated: Evaluated = self
-                    .client
-                    .send_within(Some(&session), &text, self.reading())
-                    .ok()?;
-                Some(snapshot::clean(evaluated.result.value?.as_str()?))
+                let text = self.client.send_within(Some(&session), &text, left());
+                Some(snapshot::clean(text.ok()?.result.value?.as_str()?))
             })
             .collect();
         Some(texts?.join("\n"))
@@ -393,14 +385,10 @@ impl Session {
     pub(crate) fn status(&self, tab: &Tab) -> Option<u64> {
         let script = "(() => { const e = performance.getEntriesByType('navigation')[0]; \
                       return e && e.responseStatus ? e.responseStatus : null; })()";
-        let evaluated: Evaluated = self
-            .client
-            .send_within(
-                Some(&tab.session),
-                &evaluate(script, false),
-                Duration::from_secs(2),
-            )
-            .ok()?;
+        let wait = Duration::from_secs(2);
+        let script = self.script(&tab.session, script, wait).ok()?;
+        let evaluated = self.client.send_within(Some(&tab.session), &script, wait);
+        let evaluated = evaluated.ok()?;
         evaluated.result.value.as_ref().and_then(Value::as_u64)
     }
 
@@ -431,8 +419,9 @@ impl Session {
         while place.target.frame != 0 {
             let owner = *(tab.frames.get(&place.target.frame)).ok_or_else(|| left(target))?;
             let session = self.session_of(tab, owner)?;
-            let size = evaluate("[innerWidth, innerHeight]", false);
-            let size = self.send_to(&place.session, &size)?.result.value;
+            let size = self.script(&place.session, "[innerWidth, innerHeight]", self.left());
+            let size = self.send_to(&place.session, &self.answered(size)?)?;
+            let size = size.result.value;
             let size = size.and_then(|size| serde_json::from_value::<[f64; 2]>(size).ok());
             let [width, height] = size
                 .filter(|s| s[0] > 0.0 && s[1] > 0.0)
@@ -487,11 +476,10 @@ impl Session {
                 // A frame of another process draws by itself, and what is around it shows that later.
                 if places.len() > 1 {
                     for place in &places {
-                        let drawn = self.client.send_within(
-                            Some(&place.session),
-                            &evaluate(DRAWN, true),
-                            self.left().min(REACH),
-                        );
+                        let wait = self.left().min(REACH);
+                        let drawn = self.script(&place.session, DRAWN, wait).and_then(|drawn| {
+                            self.client.send_within(Some(&place.session), &drawn, wait)
+                        });
                         // The browser draws no frame that is out of view.
                         drawn.map_err(|why| match self.gone() {
                             Some(_) => Fail::from(why),
@@ -568,15 +556,6 @@ impl Session {
             .filter(|tab| !before.contains(&tab.target))
             .map(|tab| tab.short.clone())
             .collect()
-    }
-}
-
-pub(crate) fn evaluate(expression: &str, await_promise: bool) -> Evaluate<'_> {
-    Evaluate {
-        expression,
-        return_by_value: true,
-        await_promise,
-        user_gesture: false,
     }
 }
 

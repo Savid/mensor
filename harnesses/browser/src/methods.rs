@@ -146,6 +146,9 @@ pub(crate) struct Evaluate<'a> {
     pub(crate) return_by_value: bool,
     pub(crate) await_promise: bool,
     pub(crate) user_gesture: bool,
+    /// The world to run in: the page's own unless given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) context_id: Option<i64>,
 }
 method!("Runtime.evaluate", Evaluate<'_> => Evaluated);
 
@@ -186,8 +189,21 @@ pub(crate) enum CallArgument<'a> {
 
 #[derive(Deserialize)]
 pub(crate) struct ExceptionDetails {
-    pub(crate) text: String,
-    pub(crate) exception: Option<RemoteObject>,
+    text: String,
+    exception: Option<RemoteObject>,
+}
+
+impl ExceptionDetails {
+    /// What was thrown, in words.
+    pub(crate) fn said(self) -> String {
+        let thrown = self.exception.and_then(|thrown| {
+            let value = |value: Value| value.to_string();
+            thrown.description.or_else(|| thrown.value.map(value))
+        });
+        format!("{} {}", self.text, thrown.unwrap_or_default())
+            .trim()
+            .to_owned()
+    }
 }
 
 // Page
@@ -208,6 +224,53 @@ pub(crate) struct Navigated {
     /// None for a navigation within the same document.
     pub(crate) loader_id: Option<String>,
     pub(crate) error_text: Option<String>,
+}
+
+/// A world of a frame's document that shares its nodes and none of its scripts' names: the same one for the same name.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CreateIsolatedWorld<'a> {
+    pub(crate) frame_id: &'a str,
+    pub(crate) world_name: &'static str,
+}
+method!("Page.createIsolatedWorld", CreateIsolatedWorld<'_> => World);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct World {
+    pub(crate) execution_context_id: i64,
+}
+
+/// The frames of a session's own process.
+#[derive(Serialize)]
+pub(crate) struct GetFrameTree {}
+method!("Page.getFrameTree", GetFrameTree => Frames);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Frames {
+    pub(crate) frame_tree: FrameTree,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FrameTree {
+    frame: Frame,
+    #[serde(default)]
+    child_frames: Vec<FrameTree>,
+}
+
+impl FrameTree {
+    /// The ids of the frames in this one.
+    pub(crate) fn inner(self) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut trees = self.child_frames;
+        while let Some(tree) = trees.pop() {
+            found.push(tree.frame.id);
+            trees.extend(tree.child_frames);
+        }
+        found
+    }
 }
 
 #[derive(Serialize)]
@@ -397,6 +460,7 @@ impl Captured {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ResolveNode {
     pub(crate) backend_node_id: i64,
+    pub(crate) execution_context_id: i64,
 }
 method!("DOM.resolveNode", ResolveNode => Resolved);
 

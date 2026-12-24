@@ -74,6 +74,14 @@ impl State {
         self.tabs.iter_mut().find(|tab| tab.target == target)
     }
 
+    /// The id of the frame whose document `session` shows: a tab's own, or that of a frame in a process of its own.
+    pub(crate) fn shown_by(&self, session: &str) -> Option<String> {
+        let tab = self.tabs.iter().find(|tab| tab.session == session);
+        let frame = || self.frames.iter().find(|frame| frame.session == session);
+        tab.map(|tab| tab.target.clone())
+            .or_else(|| frame().map(|frame| frame.id.clone()))
+    }
+
     fn by_session(&mut self, session: Option<&str>) -> Option<&mut Tab> {
         self.tabs
             .iter_mut()

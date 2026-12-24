@@ -17,13 +17,13 @@ use crate::keys;
 use crate::launch::{self, Owned};
 use crate::methods::{
     ActivateTarget, BrowserClose, CallArgument, CallFunctionOn, CaptureScreenshot, Clip,
-    CloseTarget, CreateTarget, DispatchKeyEvent, DispatchMouseEvent, Evaluate, Focus,
-    GetLayoutMetrics, GetNavigationHistory, GetNodeForLocation, GetTargetInfo,
-    HandleJavaScriptDialog, InsertText, Navigate, NavigateToHistoryEntry, ResolveNode,
-    SetAutoAttach, SetDownloadBehavior, TerminateExecution,
+    CloseTarget, CreateIsolatedWorld, CreateTarget, DispatchKeyEvent, DispatchMouseEvent, Evaluate,
+    Evaluated, Focus, GetFrameTree, GetLayoutMetrics, GetNavigationHistory, GetNodeForLocation,
+    GetTargetInfo, HandleJavaScriptDialog, InsertText, Navigate, NavigateToHistoryEntry,
+    ResolveNode, SetAutoAttach, SetDownloadBehavior, TerminateExecution,
 };
 use crate::outcome::{Fail, Outcome, Scroll, TabFact, refused};
-use crate::page::{Place, evaluate, named};
+use crate::page::{Place, named};
 use crate::settle::{Asked, Settled, Watch, dialog_opened, loaded, main_shows, navigated, settle};
 use crate::snapshot::{Limits, Ref};
 use crate::watch::{self, Shared, Tab};
@@ -83,7 +83,7 @@ const FILL: &str = "function (text) {
 }";
 
 /// Run on what a click lands on: "" when that is a part of `target` or of its label, and else what it is. `target` is
-/// "" when it is in another document.
+/// "" when it is in a document of another origin.
 const HIT: &str = "function (target) {
     const hit = this instanceof Node ? this : this.element; // the element whose ::before or ::after it is
     if (target) {
@@ -444,7 +444,7 @@ impl Session {
         argument: CallArgument,
     ) -> Result<Option<String>, Fail> {
         let session = self.session_of(tab, target)?;
-        let object = self.object(&session, target)?;
+        let object = self.object(&session, target, self.left())?;
         // A document that came meanwhile may have another element of that number.
         self.session_of(tab, target)?;
         let call = CallFunctionOn {
@@ -454,20 +454,79 @@ impl Session {
             return_by_value: true,
             user_gesture: true,
         };
-        let done = self.input_in(watch, tab, &session, &call)?;
-        Ok(done.map(|done| match done.result.value {
-            Some(Value::String(said)) => said,
-            _ => String::new(),
-        }))
+        let Some(done) = self.input_in(watch, tab, &session, &call)? else {
+            return Ok(None);
+        };
+        match (done.exception_details, done.result.value) {
+            (None, Some(Value::String(said))) => Ok(Some(said)),
+            (None, _) => Ok(Some(String::new())),
+            (Some(thrown), _) => Err(Fail(Reason::Error, thrown.said())),
+        }
     }
 
-    /// `target` as a script of `session` is given it.
-    fn object(&self, session: &str, target: Ref) -> Result<String, Fail> {
-        let node = ResolveNode {
-            backend_node_id: target.node,
+    /// The harness's own world in the document of `frame`, where its scripts run: a page that gives `Node` or
+    /// `innerWidth` another meaning gives them none there.
+    fn world(&self, session: &str, frame: &str, wait: Duration) -> Result<i64, String> {
+        let world = CreateIsolatedWorld {
+            frame_id: frame,
+            world_name: "harness",
         };
-        let resolved = self.send_to(session, &node)?;
-        Ok(resolved.object.object_id.unwrap_or_default())
+        let world = self.client.send_within(Some(session), &world, wait)?;
+        Ok(world.execution_context_id)
+    }
+
+    /// The frame whose document `session` shows.
+    fn shown_by(&self, session: &str) -> Result<String, String> {
+        let frame = self.shared.state().shown_by(session);
+        frame.ok_or_else(|| "the page has closed".to_owned())
+    }
+
+    /// `expression`, to be run in the harness's own world of `session`.
+    pub(crate) fn script<'a>(
+        &self,
+        session: &str,
+        expression: &'a str,
+        wait: Duration,
+    ) -> Result<Evaluate<'a>, String> {
+        Ok(Evaluate {
+            expression,
+            return_by_value: true,
+            await_promise: true,
+            user_gesture: false,
+            context_id: Some(self.world(session, &self.shown_by(session)?, wait)?),
+        })
+    }
+
+    /// `target` as a script in the harness's own world of its document is given it.
+    pub(crate) fn object(
+        &self,
+        session: &str,
+        target: Ref,
+        wait: Duration,
+    ) -> Result<String, Fail> {
+        let until = Instant::now() + wait;
+        let left = || until.saturating_duration_since(Instant::now());
+        let page = self.shown_by(session)?;
+        let in_world = |frame: &str| {
+            let node = ResolveNode {
+                backend_node_id: target.node,
+                execution_context_id: self.world(session, frame, left())?,
+            };
+            let resolved = self.client.send_within(Some(session), &node, left())?;
+            Ok(resolved.object.object_id)
+        };
+        if let Some(object) = self.answered(in_world(&page))? {
+            return Ok(object);
+        }
+        // A world is given no node of another origin: that is in one of the other frames in the same process.
+        let frames = self
+            .client
+            .send_within(Some(session), &GetFrameTree {}, left());
+        let frames = self.answered(frames)?.frame_tree.inner();
+        let mut found = frames.iter().filter_map(|frame| in_world(frame).ok()?);
+        found
+            .next()
+            .ok_or_else(|| refused(format!("{target} is not on this page any more")))
     }
 
     /// What is under the pointer in the middle of the element at `places`, and what that is if it is no part of the
@@ -509,9 +568,9 @@ impl Session {
             if hit == place.target {
                 continue;
             }
-            let meant = self.object(&place.session, place.target)?;
+            let meant = self.object(&place.session, place.target, self.left())?;
             let said = match self.on_node(watch, tab, hit, HIT, CallArgument::ObjectId(&meant)) {
-                // A script is given nothing of another document's.
+                // A script is given nothing of another origin's document.
                 Err(Fail(Reason::Error, _)) => {
                     self.on_node(watch, tab, hit, HIT, CallArgument::Value(""))
                 }
@@ -571,10 +630,16 @@ impl Session {
                 }
                 Some(_) => {}
             }
-            if self.input(watch, tab, &evaluate(DRAWN, true))?.is_none() {
+            if self.drawn(watch, tab)?.is_none() {
                 return Ok(false);
             }
         }
+    }
+
+    /// Waits until the page in `tab` has drawn what was done to it: none when a dialog holds it up.
+    fn drawn(&self, watch: &mut Watch, tab: &Tab) -> Result<Option<Evaluated>, Fail> {
+        let drawn = self.answered(self.script(&tab.session, DRAWN, self.left()))?;
+        self.input(watch, tab, &drawn)
     }
 
     // Commands.
@@ -883,9 +948,7 @@ impl Session {
         if settled == Settled::Done && self.input(&mut watch, &tab, &wheel)?.is_none() {
             settled = Settled::Dialog;
         }
-        if settled == Settled::Done
-            && let Asked::Dialog = self.ask(&mut watch, &tab, &evaluate(DRAWN, true), self.until)?
-        {
+        if settled == Settled::Done && self.drawn(&mut watch, &tab)?.is_none() {
             settled = Settled::Dialog;
         }
         let mut out = self.finish(Outcome::default(), &tab, settled, &[], trace);
@@ -1163,13 +1226,9 @@ impl Session {
             "new Promise(r => {{ if (document.readyState === 'complete') return r(true); \
              addEventListener('load', () => r(true), {{once: true}}); setTimeout(() => r(false), {ms}); }})"
         );
+        let script = self.script(&tab.session, &script, self.reading())?;
         Ok(
-            match self.ask(
-                watch,
-                tab,
-                &evaluate(&script, true),
-                until + Duration::from_secs(1),
-            )? {
+            match self.ask(watch, tab, &script, until + Duration::from_secs(1))? {
                 Asked::Answer(done) if done.result.value == Some(Value::Bool(true)) => {
                     Settled::Done
                 }
@@ -1288,7 +1347,10 @@ impl Session {
              setTimeout(() => r(true), 50); }}); const t = setTimeout(() => {{ o.disconnect(); r(false); }}, {ms}); \
              o.observe(document, {{subtree: true, childList: true, characterData: true, attributes: true}}); }})"
         );
-        match self.ask(watch, tab, &evaluate(&script, true), until) {
+        let asked = self
+            .script(&tab.session, &script, LOOK_AGAIN)
+            .and_then(|script| self.ask(watch, tab, &script, until));
+        match asked {
             Ok(Asked::Answer(answer)) if answer.exception_details.is_none() => Ok(Settled::Done),
             Ok(Asked::Dialog) => Ok(Settled::Dialog),
             Ok(Asked::Late) => Ok(Settled::Loading),
@@ -1310,6 +1372,7 @@ impl Session {
             return_by_value: true,
             await_promise: true,
             user_gesture: true,
+            context_id: None,
         };
         let mut out = Outcome::default();
         let evaluated = match self.ask(&mut watch, &tab, &script, self.until)? {
@@ -1326,15 +1389,8 @@ impl Session {
         };
         self.header(&mut out, &tab, trace)?;
         if let Some(exception) = evaluated.exception_details {
-            let detail = exception
-                .exception
-                .and_then(|e| e.description.or_else(|| Some(e.value?.to_string())))
-                .unwrap_or_default();
-            let thrown = format!("{} {detail}", exception.text);
-            out.unless_stopped(
-                Reason::Error,
-                format!("the script threw: {}", field(thrown.trim(), 2000)),
-            );
+            let thrown = field(&exception.said(), 2000);
+            out.unless_stopped(Reason::Error, format!("the script threw: {thrown}"));
             return Ok(out);
         }
         let result = evaluated.result;

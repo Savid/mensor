@@ -204,6 +204,25 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
              <i style=\"position: absolute; inset: 0\" onclick=\"this.textContent = 'Took it'\">Lid</i></div>"
                 .to_owned(),
         ),
+        // A page, and a frame of another site, that give the names a script relies on a meaning of their own.
+        "/renames" => ok(page(
+            "Renames",
+            &format!(
+                "<script>class Node {{}} class Event {{ constructor() {{ throw 'no'; }} }}</script>\
+                 <select aria-label=\"Size\" onchange=\"document.title = value\"><option>S</option><option>L</option></select>\
+                 <div style=\"position: relative; width: 200px\"><button>Buy</button>\
+                 <i style=\"position: absolute; inset: 0\">Ad</i></div>\
+                 <iframe style=\"display: block; border: 0; width: 300px; height: 150px\" \
+                 src=\"http://localhost:{port}/shrinks\"></iframe>\
+                 <button style=\"display: block; width: 300px; height: 300px\" \
+                 onclick=\"document.title = 'Paid'\">Pay</button>"
+            ),
+        )),
+        "/shrinks" => ok(page(
+            "Shrinks",
+            "<script>class Node {} Object.defineProperty(window, 'innerHeight', {value: 30})</script>\
+             <button style=\"width: 200px; height: 90px\" onclick=\"this.textContent = 'Closed'\">Close</button>",
+        )),
         "/confirm" => ok(page(
             "Confirm",
             "<h1 id=\"h\">Not yet</h1><button onclick=\"document.getElementById('h').textContent = \
@@ -686,6 +705,28 @@ fn plain_elements_that_act_as_controls_are_used_as_controls() {
     assert!(page.matches("clickable").count() == 1, "{page}");
     let chosen = h.ok("click", json!({"ref": ref_of(&page, "clickable")}));
     assert!(chosen.starts_with("tab t1: \"Chosen\""), "{chosen}");
+}
+
+#[test]
+fn a_page_that_renames_what_a_script_relies_on_misleads_no_action() {
+    needs_chromium();
+    let (mut h, port) = start("renames", json!({}));
+    let page = h.ok(
+        "open",
+        json!({"url": format!("http://127.0.0.1:{port}/renames")}),
+    );
+    let chosen = h.ok("click", json!({"ref": ref_of(&page, "option \"L\"")}));
+    assert!(chosen.starts_with("tab t1: \"L\""), "{chosen}");
+    let missed = h.expect(
+        Reason::Done,
+        "click",
+        json!({"ref": ref_of(&page, "button \"Buy\"")}),
+    );
+    let detail = &missed.stopped.detail;
+    assert!(detail.contains("landed on <i> \"Ad\""), "{detail}");
+    // The frame says it is smaller than it is, which would put the click on what is under it.
+    let closed = h.ok("click", json!({"ref": ref_of(&page, "button \"Close\"")}));
+    assert!(closed.contains("button \"Closed\""), "{closed}");
 }
 
 /// The lines under the frame titled `title`.
