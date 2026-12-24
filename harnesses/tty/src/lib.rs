@@ -621,7 +621,7 @@ impl Tty {
         {
             env.push((shell::USER_ZDOTDIR, user));
         }
-        let cwd = input.text("cwd").map(Path::new);
+        let cwd = Some(Path::new(input.text("cwd").unwrap_or("/")));
         let pty = match Pty::spawn(&spawn_argv, rows, cols, cwd, &env) {
             Ok(pty) => pty,
             Err(why) => return Reply::error(why),
