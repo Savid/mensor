@@ -9,7 +9,7 @@ The binaries and the image are attested by that workflow. Check either
 with a logged-in `gh`:
 
 ```bash
-v=0.2.0 f="mensor-$v-$(uname -m)-unknown-linux-musl.tar.gz"
+v=0.2.1 f="mensor-$v-$(uname -m)-unknown-linux-musl.tar.gz"
 gh attestation verify "$f" -R Savid/mensor \
   --signer-workflow Savid/mensor/.github/workflows/release.yml --source-ref "refs/tags/v$v"
 gh attestation verify "oci://ghcr.io/savid/mensor:$v" -R Savid/mensor \
@@ -30,8 +30,8 @@ mensor-X.Y.Z-binaries.sigstore.json`, or `-image`) and a root from
    while one runs cancels the one waiting.
 
 ```bash
-git tag -a v0.2.0 -m "What changed."
-git push origin v0.2.0
+git tag -a v0.2.1 -m "What changed."
+git push origin v0.2.1
 ```
 
 ![A release, from a pushed tag. verify checks the tag, ci runs every CI job and builds the static binaries and the image, image pushes ghcr.io/savid/mensor as X.Y.Z, X.Y and latest, attested, and release makes the GitHub Release with the tarballs, SHA256SUMS and attestation bundles. A failure before the push publishes nothing; after it, the version is out.](images/release.svg)
