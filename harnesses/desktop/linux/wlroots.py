@@ -110,7 +110,8 @@ class _Direct:
         # A transient virtual keyboard can disappear before the client sees
         # its focus and key events. Keep it around on both sides of the chord.
         try:
-            run("wtype", "-s", "12", *press, "-k", keys[-1], *release, "-s", "12")
+            # GTK 3 does not find the last key of a keymap, so end this one with another.
+            run("wtype", "-s", "12", *press, "-k", keys[-1], *release, "-p", "Shift_L", "-s", "12")
         except RuntimeError as e:
             raise RuntimeError(f"{e}. The chord may be sent, inspect the screen before trying again") from None
 

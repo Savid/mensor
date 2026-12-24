@@ -167,6 +167,16 @@ Atspi.init()
                            backend="mutter-test")
         self.assertIn("frame", self.call("wait", "bound", text="Ready", timeout=500))
 
+    def test_a_dialog_already_told_of_does_not_end_the_next_wait(self):
+        self.begin(extra="""
+    class Transition(RuntimeError): pass
+    observed_window = "one"
+    def look(self, terminal_text=False):
+        return dict(window="one", title="Saving", app="test", elements=[], dialog=True)
+""")
+        self.call("wait", "changed", text="Never", timeout=300)
+        self.call("wait", "bound", text="Never", timeout=300)
+
     def test_unfocused_terminal_does_not_interrupt_a_label_wait(self):
         terminal = dict(role="terminal", name="Terminal", focused=False, id="e1")
         self.simulate_wait([("one", "Shell"), ("one", "Ready")], elements=[terminal])

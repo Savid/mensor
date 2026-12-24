@@ -106,7 +106,7 @@ fn an_obscured_document_needs_no_window_metadata() {
     mac.transport(r#"print('{"reason":"changed","detail":"Dialog","facts":{"dialog_present":true,"elements":[]}}')"#);
     let reply = mac.request(&json!({"backend":"macos"}), "browser_state");
     assert_eq!(reply["stopped"]["reason"], "changed", "{reply}");
-    assert_eq!(reply["view"], "Dialog");
+    assert_eq!(reply["view"], "Dialog\n[a dialog is open]\n[read the dialog with look]");
 }
 
 #[test]

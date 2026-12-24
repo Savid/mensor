@@ -42,6 +42,25 @@ const FLAGS: [&str; 10] = [
     "fullscreen",
 ];
 
+/// The facts a view has told in lines of its own, or that say nothing to its reader.
+const TOLD: [&str; 15] = [
+    "app",
+    "title",
+    "url",
+    "window",
+    "focused",
+    "truncated",
+    "controls_clipped",
+    "text_clipped",
+    "dialog",
+    "dialog_present",
+    "frame",
+    "width",
+    "height",
+    "native_width",
+    "native_height",
+];
+
 /// One window, tab, application or control: its ID, what it is, its name and state.
 fn row(item: &Value) -> String {
     let text = |key: &str| item[key].as_str().unwrap_or_default();
@@ -100,9 +119,12 @@ fn view(facts: &mut serde_json::Map<String, Value>, detail: &str) -> String {
         if let Some(url) = facts.get("url") {
             lines.push(format!("url {url}"));
         }
-        if facts.get("dialog").is_some_and(|dialog| dialog != false) {
-            lines.push("[a dialog is open]".into());
-        }
+    }
+    let dialog = ["dialog", "dialog_present"]
+        .iter()
+        .any(|key| facts.get(*key).is_some_and(|open| open != false));
+    if dialog {
+        lines.push("[a dialog is open]".into());
     }
     for key in ["terminal_text", "document_text"] {
         if let Some(Value::String(text)) = facts.remove(key) {
@@ -110,15 +132,19 @@ fn view(facts: &mut serde_json::Map<String, Value>, detail: &str) -> String {
             lines.extend(text.lines().map(|line| format!("| {line}")));
         }
     }
-    for (key, heading) in [("tabs", "tabs"), ("windows", "windows"), ("apps", "apps")] {
+    for key in ["tabs", "windows", "apps"] {
         if let Some(Value::Array(rows)) = facts.remove(key) {
-            lines.push(format!("{heading}:"));
+            if !rows.is_empty() {
+                lines.push(format!("{key}:"));
+            }
             lines.extend(rows.iter().map(row));
         }
     }
     if let Some(Value::Array(elements)) = elements {
         if elements.is_empty() {
-            if facts.contains_key("title") {
+            if dialog {
+                lines.push("[read the dialog with look]".into());
+            } else if facts.contains_key("title") {
                 lines.push("[no accessible controls, use screenshot]".into());
             }
         } else {
@@ -131,7 +157,19 @@ fn view(facts: &mut serde_json::Map<String, Value>, detail: &str) -> String {
             lines.push("[more controls omitted, use screenshot]".into());
         }
     }
+    if facts.contains_key("text_clipped") {
+        lines.push("[more text omitted, scroll or use screenshot]".into());
+    }
     if !lines.is_empty() {
+        // The frame stays out: it changes when nothing on the screen has.
+        let rest: serde_json::Map<_, _> = facts
+            .iter()
+            .filter(|(key, _)| !TOLD.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        if !rest.is_empty() {
+            lines.push(Value::Object(rest).to_string());
+        }
         lines.join("\n")
     } else if facts.is_empty() {
         detail.to_owned()

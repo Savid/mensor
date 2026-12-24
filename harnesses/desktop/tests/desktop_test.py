@@ -42,6 +42,23 @@ def frame():
     return reply["facts"]["frame"]
 
 
+def accessibility_enabled():
+    return subprocess.run(["gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus",
+                           "--method", "org.freedesktop.DBus.Properties.Get", "org.a11y.Status", "IsEnabled"],
+                          capture_output=True, text=True, timeout=5).stdout
+
+
+def check_wait_leaves_accessibility_on():
+    # It goes off for the whole session when the last client listening for events leaves.
+    subprocess.run(["gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus",
+                    "--method", "org.freedesktop.DBus.Properties.Set", "org.a11y.Status", "IsEnabled", "<true>"],
+                   check=True, capture_output=True, timeout=5)
+    run("wait", 2, text="not present", timeout=100)
+    run("release")
+    time.sleep(.5)
+    assert "true" in accessibility_enabled()
+
+
 def check_accessible_actions():
     deadline = time.monotonic() + 5
     while not rows(run("state")):
@@ -196,6 +213,7 @@ def check_automatic_observations():
 try:
     check_accessible_actions()
     check_frame_lifetime_and_handoff()
+    check_wait_leaves_accessibility_on()
     if backend == "x11":
         check_blocking_dialog()
     check_restrictions()

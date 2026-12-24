@@ -169,8 +169,33 @@ class BrowserTest(unittest.TestCase):
         with patch.object(self.atspi.Text, "get_text", return_value="a" * 5000) as read:
             self.assertNotIn("document_text", self.reader.browser())
             read.assert_not_called()
-            self.assertEqual(self.reader.browser(read_text=True)["document_text"], "a" * 4096)
+            view = self.reader.browser(read_text=True)
+            self.assertEqual((view["document_text"], view["text_clipped"]), ("a" * 4096, True))
             read.assert_called_once_with(para, 0, 4096)
+
+    def test_a_paragraph_is_read_with_its_links_but_not_with_an_editor_in_it(self):
+        para = self.visible("paragraph")
+        para.get_character_count.return_value = 9
+        inline = [self.node("link", "docs"), self.node("static", "", states=[self.state.EDITABLE])]
+        para.get_link.side_effect = lambda i: Mock(get_object=lambda _: inline[i])
+        for child in inline:
+            child.get_character_count.return_value = 4
+        texts = {id(para): "See \ufffc or \ufffc", id(inline[0]): "docs", id(inline[1]): "mine"}
+        self.tree = self.visible("frame", "", self.visible("document-web", "", para))
+        with patch.object(self.atspi.Text, "get_text", side_effect=lambda node, *_: texts[id(node)]):
+            self.assertEqual(self.reader.browser(read_text=True)["document_text"], "See docs or …")
+
+    def test_a_firefox_prompt_blocks_the_page_and_a_sidebar_does_not(self):
+        ok = self.node("button", "OK")
+        prompt = self.node("panel", "The page says:", ok)
+        frame = self.node("internal-frame", "", self.node("document-web", "", self.node("link", "Buy")), prompt)
+        prompt.get_parent.return_value = frame
+        self.tree = self.node("frame", "", frame)
+        for above, blocked in (("section", False), ("scroll-pane", True)):
+            frame.get_parent.return_value = self.node(above)
+            view = self.reader.browser()
+            self.assertEqual((view.get("dialog", False), bool(view["elements"])), (blocked, not blocked))
+        self.assertEqual([e["name"] for e in self.reader.look()["elements"]], ["The page says:", "OK"])
 
     def test_gtk3_check_boxes_and_selected_tabs_show_their_state(self):
         # GTK 3 reports CHECKED without ever reporting CHECKABLE.
@@ -409,6 +434,7 @@ class BrowserTest(unittest.TestCase):
             self.assertNotIn("terminal_text", self.reader.look(terminal_text=True))
 
     def test_window_and_embedded_dialogs_are_reported_without_reading_the_terminal(self):
+        self.window["app"] = "Editor"
         for root in (self.node("dialog", "Confirm"),
                      self.node("frame", "", self.terminal([]), self.node("alert", "Save Changes?"))):
             self.tree = root
@@ -478,7 +504,8 @@ class BrowserTest(unittest.TestCase):
         view = self.reader.browser()
         self.assertEqual(view["url"], "https://site.test:8080/guide")
         self.assertTrue(view["tabs"][0]["selected"])
-        self.assertEqual([(e["role"], e["name"]) for e in view["elements"]], [("link", "Guide"), ("entry", "Search")])
+        self.assertEqual([(e["role"], e["name"]) for e in view["elements"]],
+                         [("link", "Guide"), ("entry", "Search"), ("password-text", "[password]")])
         password.get_name.assert_not_called()
         self.reader.activate(view["tabs"][0]["id"])
         tab.do_action.assert_called_once_with(0)

@@ -23,8 +23,10 @@ _BROWSERS = {"google chrome", "google-chrome", "chrome", "chromium", "chromium-b
              "brave", "brave browser", "brave-browser", "firefox", "firefox-esr", "mozilla firefox"}
 _DOCUMENTS = {"document-web", "document-frame"}
 _CONTROLS = {"link", "button", "push-button-menu", "toggle-button", "check-box",
-             "radio-button", "combo-box", "entry", "text", "spin-button"}
-_PROSE = {"heading", "paragraph", "block-quote", "list-item"}
+             "radio-button", "combo-box", "entry", "text", "spin-button", "password-text"}
+_PROSE = {"heading", "paragraph", "block-quote", "list-item", "table-cell", "column-header", "row-header",
+          "description-term", "description-value", "caption", "section"}
+_INLINE = {"static", "link", "label"}
 _CHECKS = {"check-box", "radio-button", "check-menu-item", "radio-menu-item"}
 _CONTROL_LIMIT = 128
 
@@ -52,6 +54,19 @@ def _inside(node, viewport):
                 and rect[2] <= viewport[2] and rect[3] <= viewport[3])
 
 
+def _inline(node, index):
+    # The text of a link, code or emphasis inside a paragraph, which holds only a mark for it.
+    try:
+        child = node.get_link(index).get_object(0) if index < 16 else None
+        if (child and child.get_role().value_nick in _INLINE and child.is_text()
+                and _STATE.EDITABLE not in _states(child)):
+            text = Atspi.Text.get_text(child, 0, min(256, child.get_character_count()))
+            return text.replace("\ufffc", "…")
+    except (AttributeError, GLib.Error, TypeError):
+        pass
+    return "…"
+
+
 def _prose(node, viewport, limit):
     # Only static prose roles in the showing document. Never query Text on
     # entries, controls, an editable ancestor or the whole document.
@@ -62,12 +77,15 @@ def _prose(node, viewport, limit):
         if n <= 0:
             return ""
         raw = Atspi.Text.get_text(node, 0, n)
+        if not raw or not raw.replace("\ufffc", "").strip() and node.get_role().value_nick == "section":
+            return ""  # A container. What it holds is read on its own.
         states = _states(node)
         if (not raw or _STATE.EDITABLE in states or _STATE.SHOWING not in states
                 or _DEAD & states or node.get_role().value_nick not in _PROSE
                 or not _inside(node, viewport)):
             return ""
-        return _clean(raw.replace("\ufffc", "…"), limit=n)
+        head, *rest = raw.split("\ufffc")
+        return _clean(head + "".join(_inline(node, i) + part for i, part in enumerate(rest)), limit=limit)
     except (AttributeError, GLib.Error, TypeError, UnicodeError):
         return ""
 
@@ -184,6 +202,15 @@ def _action(node):
         # Never guess the default action.
         return None
     return None
+
+
+def _firefox_prompt(parent, role):
+    # A page's alert, confirm or prompt has no dialog role. It is a panel beside the
+    # page, where a sidebar's panel is elsewhere.
+    if role != "panel" or parent.get_role().value_nick != "internal-frame":
+        return False
+    above = parent.get_parent()
+    return bool(above) and above.get_role().value_nick == "scroll-pane"
 
 
 class Accessibility:
@@ -444,11 +471,12 @@ class Accessibility:
                     continue
                 role = child.get_role().value_nick
                 in_dialog = dialog
-                if role in _DIALOGS:
+                if role in _DIALOGS or _firefox_prompt(parent, role):
                     # A non-modal alert can be a banner above the page.
                     if role != "alert" or _STATE.MODAL in states:
                         blocked = in_dialog = True
-                    if blocked or not self._browser:
+                    # In a browser it is an infobar.
+                    if blocked or info["app"].casefold() not in _BROWSERS:
                         details["dialog"] = True
                     if self._browser:
                         continue
@@ -459,8 +487,6 @@ class Accessibility:
                     url = _document_url(child)
                     scope = self._ref("d", child, page, url)
                 if self._browser:
-                    if role == "password-text":
-                        continue
                     if _STATE.EDITABLE in states and role not in _CONTROLS:
                         continue
                     if role in _DOCUMENTS:
@@ -478,6 +504,8 @@ class Accessibility:
                         if line:
                             paragraphs.append(line)
                             text_left -= len(line) + 1
+                            if text_left <= 0:
+                                details["text_clipped"] = True
                     if not (role in _CONTROLS if page else role == "page-tab"):
                         visit(child, depth + 1, "", page, viewport)
                         continue

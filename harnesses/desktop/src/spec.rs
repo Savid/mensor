@@ -92,7 +92,7 @@ pub(super) fn commands() -> Vec<Spec> {
         ),
         Spec::new(
             "browser_state",
-            "Read the page in the focused browser: its URL, text, tabs, links, buttons and fields, with an ID each. look also reads the browser's own controls.",
+            "Read what the focused browser shows of its page now: URL, text, tabs, links, buttons and fields, with an ID each. Scroll or find with ctrl+f for the rest. Dialogs and the browser's own controls need look.",
         ),
         navigate(),
         Spec::new(
@@ -118,7 +118,7 @@ pub(super) fn commands() -> Vec<Spec> {
             .operand("element"),
         Spec::new(
             "type",
-            "Replace the whole contents of a control marked editable. Terminals take insert.",
+            "Replace the whole contents of a control marked editable. The focus stays where it was: activate the field to submit it, or click it before a key. Terminals take insert.",
         )
         .field(element())
         .field(Field::text("text", "Replacement text.", 0, 4096).required())

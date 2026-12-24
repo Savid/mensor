@@ -103,6 +103,7 @@ turn on **Allow Remote Interaction**, which is off to begin with.
 | --- | --- | --- | --- | --- | --- |
 | Monitors | all | all | the one shared | one | the main one |
 | `insert` | printable ASCII | any text | no | printable ASCII | one line of any text |
+| `key` with Shift | yes | not to GTK applications, which ignore `wtype`'s | yes | yes | yes |
 | `focus` | yes | yes | if the application takes it | as portal | yes |
 | `close` | yes | native tiled windows | no | no | yes |
 | A click's target is checked | yes | yes | yes | yes | yes |

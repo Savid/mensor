@@ -44,6 +44,7 @@ frame_ids = itertools.count(1)
 seen = set()
 windows = {}
 lapsed = False
+dialog_told = False
 browser_view = False
 RAW_ACTIONS = {"move", "click", "drag", "scroll", "page", "key", "insert"}
 
@@ -122,8 +123,8 @@ def screen_result(reason, detail, **facts):
 
 
 def wait_for(args):
-    reader = accessibility()  # Select the AT-SPI version before importing.
-    from gi.repository import Atspi, GLib
+    global dialog_told
+    reader = accessibility()
     timeout = min(args.get("timeout", 3000), policy.get("wait_limit_ms", 15000))
     end = time.monotonic() + timeout / 1000
     visual_wait = images and local_capture
@@ -134,78 +135,61 @@ def wait_for(args):
     previous = None
     if visual_wait:
         previous = frame.foreground if frame else observed_focus
-    loop = GLib.MainLoop()
-    listener = Atspi.EventListener.new(lambda *_: loop.quit(), None)
-    events = ("object:children-changed", "object:property-change:accessible-name",
-              "object:state-changed", "window")
-    if managed and images:
-        events += ("object:text-changed",)
-    registered = []
-    try:
-        for event in events:
-            if listener.register(event):
-                registered.append(event)
-        initial = None
-        while True:
-            if visual_wait and managed:
-                current = active()
-                if current and current.get("id"):
-                    if previous is not None and not targets["same_window"](previous, current):
-                        return screen_result("changed", "Focus changed. Check the new screen.")
-                    if text and text in current["title"]:
-                        return screen_result("done", "Matched the active window title.")
-                    if previous is not None and current["title"] != previous["title"]:
-                        return screen_result("changed", "Title changed. Check the new screen.")
-                    previous = current
-            try:
-                info = observe(retry=False)
-            except reader.Transition:
-                info = None
-            if info is not None:
-                if initial and reader.observed_window != initial:
-                    if visual_wait:
-                        return screen_result("changed", "Active window changed. Check the new screen.")
-                    return {"reason": "changed", "facts": info, "detail": "active window changed"}
-                initial = reader.observed_window
-                if text and any(text in s for s in [info["title"], *(e["name"] for e in info["elements"])]):
-                    return done(info)
-                if info.get("dialog") and visual_wait:
-                    return screen_result("changed", "A dialog needs attention. Inspect the screen.")
-                if text and text in info.get("terminal_text", ""):
-                    if visual_wait:
-                        return screen_result("done", "Matched visible terminal text.")
-                    return done(info)
-                if not text:
-                    if baseline is not None and baseline != last_view:
-                        if visual_wait:
-                            return screen_result("done", "Accessible content changed.")
-                        return done(info)
-                    baseline = last_view
-                if (visual_wait and "terminal_text" not in info
-                        and any(e["role"] == "terminal" and e["focused"] for e in info["elements"])):
-                    return screen_result("bound", "Terminal output is not searchable by wait. "
-                                         "Read this screen. Use insert with submit=true for a command.")
-            remaining = end - time.monotonic()
-            if remaining <= 0:
+    # Probe instead of listening: at-spi2-core turns accessibility off for the whole
+    # session when the last client that registered for events leaves.
+    initial = None
+    while True:
+        if visual_wait and managed:
+            current = active()
+            if current and current.get("id"):
+                if previous is not None and not targets["same_window"](previous, current):
+                    return screen_result("changed", "Focus changed. Check the new screen.")
+                if text and text in current["title"]:
+                    return screen_result("done", "Matched the active window title.")
+                if previous is not None and current["title"] != previous["title"]:
+                    return screen_result("changed", "Title changed. Check the new screen.")
+                previous = current
+        try:
+            info = observe(retry=False)
+        except reader.Transition:
+            info = None
+        if info is not None:
+            if initial and reader.observed_window != initial:
                 if visual_wait:
-                    detail = "No accessible focus" if info is None else "Label not found"
-                    if not text:
-                        detail = "No change observed"
-                    return screen_result("bound", detail + ". Inspect the current screen before continuing.")
-                if info is None:
-                    return {"reason": "bound", "detail": "focus unavailable, use state or screenshot"}
-                return {"reason": "bound", "facts": info, "detail": "wait expired"}
-            # A compositor change need not emit an AT-SPI event. Probe
-            # occasionally even if a provider silently changes the title.
-            delay = min(remaining, .1 if visual_wait or info is None else .5)
-            timer = GLib.timeout_source_new(max(1, int(1000 * delay)))
-            timer.set_callback(lambda *_: loop.quit())
-            timer.attach(None)
-            loop.run()
-            timer.destroy()
-    finally:
-        for event in registered:
-            listener.deregister(event)
+                    return screen_result("changed", "Active window changed. Check the new screen.")
+                return {"reason": "changed", "facts": info, "detail": "active window changed"}
+            initial = reader.observed_window
+            dialog_told = dialog_told and info.get("dialog", False)
+            if text and any(text in s for s in [info["title"], *(e["name"] for e in info["elements"])]):
+                return done(info)
+            if info.get("dialog") and visual_wait and not dialog_told:
+                dialog_told = True
+                return screen_result("changed", "A dialog needs attention. Inspect the screen.")
+            if text and text in info.get("terminal_text", ""):
+                if visual_wait:
+                    return screen_result("done", "Matched visible terminal text.")
+                return done(info)
+            if not text:
+                if baseline is not None and baseline != last_view:
+                    if visual_wait:
+                        return screen_result("done", "Accessible content changed.")
+                    return done(info)
+                baseline = last_view
+            if (visual_wait and "terminal_text" not in info
+                    and any(e["role"] == "terminal" and e["focused"] for e in info["elements"])):
+                return screen_result("bound", "Terminal output is not searchable by wait. "
+                                     "Read this screen. Use insert with submit=true for a command.")
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            if visual_wait:
+                detail = "No accessible focus" if info is None else "Label not found"
+                if not text:
+                    detail = "No change observed"
+                return screen_result("bound", detail + ". Inspect the current screen before continuing.")
+            if info is None:
+                return {"reason": "bound", "detail": "focus unavailable, use state or screenshot"}
+            return {"reason": "bound", "facts": info, "detail": "wait expired"}
+        time.sleep(min(remaining, .1 if visual_wait else .25))
 
 
 def active():
@@ -325,7 +309,7 @@ KEYS = {"enter": "Return", "return": "Return", "esc": "Escape", "escape": "Escap
 def chord(name):
     *prefix, key = name.split("+")
     mods = [MODIFIERS.get(s.lower()) for s in prefix]
-    key = KEYS.get(key.lower(), key)
+    key = KEYS.get(key.lower(), key.upper() if re.fullmatch("f[0-9]+", key) else key)
     if None in mods or len(set(mods)) != len(mods) or not re.fullmatch("[A-Za-z0-9_]+", key):
         raise ValueError(f"unknown key {name!r}, use names such as Return, Page_Down, F5, minus or ctrl+shift+s")
     if len(key) == 1 and key.isupper():
@@ -425,6 +409,7 @@ def raw(cmd, args, insert_deadline):
                 dev.button("left", True)
                 for i in range(1, 13):
                     dev.move(x + (tx-x)*i//12, y + (ty-y)*i//12)
+                    time.sleep(.02)  # A toolkit starts a drag, and finds its target, from motion over time.
             elif cmd == "scroll":
                 dx, dy = {"left": (-1, 0), "right": (1, 0),
                           "up": (0, -1), "down": (0, 1)}[args["direction"]]
@@ -470,6 +455,15 @@ def launch(app):
         raise ValueError("not in apps, which lists what the startup policy permits")
     if not entry.launch([], None):
         raise RuntimeError("desktop application unavailable")
+
+
+def shown(info):
+    """An observation the caller reads. A dialog in it need not end the next wait."""
+    global dialog_told
+    dialog_told = info.get("dialog", False)
+    if managed and not allowed:
+        info.pop("window", None)  # AT-SPI's own, which no command takes here.
+    return done(info)
 
 
 def done(facts):
@@ -640,7 +634,7 @@ def after_action(cmd, point=None, before=None):
         time.sleep(.3 if cmd == "activate" else .085)
     if cmd in ("activate", "type"):
         try:
-            return done(dict(observe(browser_view), **report))
+            return shown(dict(observe(browser_view), **report))
         except Exception:
             report["controls"] = "unavailable; use look or screenshot"
     result = action_result(report, cmd in RAW_ACTIONS or managed and cmd in ("focus", "launch"))
@@ -690,7 +684,7 @@ def handle(cmd, args):
                               for key, app in apps[:256]], "truncated": len(apps) > 256})
     if cmd in ("look", "browser_state"):
         try:
-            return done(observe(cmd == "browser_state"))
+            return shown(observe(cmd == "browser_state"))
         except RuntimeError:
             if allowed or not local_capture:
                 raise
