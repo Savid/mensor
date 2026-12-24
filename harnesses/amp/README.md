@@ -71,8 +71,9 @@ it comes after that turn. Either starts a turn when the thread is idle. A steer 
 The harness shows the last visible turn. If a follow-up is still missing, `thread_wait` returns `changed` once per
 fresh state report and keeps the thread unsettled. `thread_read` can still show later answers. Amp does not say what
 is queued, so a follow-up still missing after the thread has been idle or failed for a minute is taken to have been
-removed: the thread settles, `changed`, and gives up its `max_concurrent` slot. Should it run after all, it counts as
-a prompt from outside this session.
+removed. The thread settles as `undelivered` with reason `changed` and gives up its `max_concurrent` slot.
+Reading the same report again preserves that outcome, even after a restart. A message that arrives after expiry
+counts as a prompt from outside this session.
 
 A follow-up's message ID comes from its thread, send number and text. An immediate retry after a failed send
 uses the same ID, including after a daemon restart with the ledger intact. Amp takes that ID once. A later

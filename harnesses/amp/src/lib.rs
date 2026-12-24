@@ -665,15 +665,17 @@ impl Amp {
                     |latest| at >= latest,
                 )
             });
+            // Expiry drops the missing IDs. Keep its outcome on a reread of the same report.
+            // A new send clears settled, even if Amp still shows the previous report.
+            let expired = entry.settled && entry.state == "undelivered" && reported == entry.told;
             if !fresh {
                 "pending".clone_into(&mut state);
-            } else if !tail.missing.is_empty() || state == "awaiting_approval" {
-                // An unseen prompt may still arrive. Show the latest visible turn once per report.
-                if state == "idle" {
+            } else if expired || !tail.missing.is_empty() || state == "awaiting_approval" {
+                look.settled = state != "awaiting_approval"
+                    && (expired || time::now() >= reported.max(entry.sent).saturating_add(LOST_MS));
+                if state == "idle" || look.settled {
                     "undelivered".clone_into(&mut state);
                 }
-                look.settled = state != "awaiting_approval"
-                    && time::now() >= reported.max(entry.sent).saturating_add(LOST_MS);
                 if look.settled {
                     tail.missing.clear();
                 }
