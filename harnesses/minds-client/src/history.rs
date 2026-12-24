@@ -93,16 +93,10 @@ impl Entry {
         Entry { index, kind, item }
     }
 
-    /// What a step says, its text blocks joined, and what cut it short, in the words the host tells it; nothing for any
-    /// other item.
+    /// What a step says, its text blocks joined; nothing for any other item.
     pub fn said(&self) -> String {
-        let Item::Step { content, stop, .. } = &self.item else {
+        let Item::Step { content, .. } = &self.item else {
             return String::new();
-        };
-        let cut = match stop.as_str() {
-            "max_tokens" => Some("(Its reply was cut off here: it was too long.)"),
-            "refusal" => Some("(Its model declined to go on.)"),
-            _ => None,
         };
         let said: Vec<&str> = content
             .iter()
@@ -110,9 +104,20 @@ impl Entry {
                 Block::Text { text } => Some(text.as_str()),
                 _ => None,
             })
-            .chain(cut)
             .collect();
         plain(&said.join("\n"))
+    }
+
+    /// Why a step is not all its model had to say, if it is not.
+    pub fn cut_off(&self) -> Option<&'static str> {
+        let Item::Step { stop, .. } = &self.item else {
+            return None;
+        };
+        match stop.as_str() {
+            "max_tokens" => Some("its reply was cut off, too long for its model"),
+            "refusal" => Some("its model declined to go on"),
+            _ => None,
+        }
     }
 
     /// The tools a step asks for.
@@ -160,10 +165,15 @@ impl Entry {
             Item::Prompt { text, .. } => format!("prompt: {text}"),
             Item::Step { .. } => {
                 let (said, uses) = (self.said(), self.uses());
+                let how = self
+                    .cut_off()
+                    .map_or_else(String::new, |why| format!(" ({why})"));
                 match (said.is_empty(), uses.is_empty()) {
-                    (_, true) => format!("said: {said}"),
+                    (_, true) => format!("said{how}: {said}"),
                     (true, false) => format!("asked for {}", uses.join(", ")),
-                    (false, false) => format!("said: {said}\nand asked for {}", uses.join(", ")),
+                    (false, false) => {
+                        format!("said{how}: {said}\nand asked for {}", uses.join(", "))
+                    }
                 }
             }
             Item::Call {

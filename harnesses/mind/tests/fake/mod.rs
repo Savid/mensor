@@ -39,7 +39,7 @@ pub(crate) enum Trouble {
     Garbled,
     /// A 200 whose body stops inside a history item, the connection then closed.
     Cut,
-    /// A 200 with no body, the connection left open.
+    /// No answer, the connection left open.
     Silent,
 }
 
@@ -207,15 +207,18 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
             let _ = stream.write_all(&vec![b'a'; size]);
             return;
         }
-        Some(trouble @ (Trouble::Cut | Trouble::Silent)) => {
+        Some(Trouble::Cut) => {
             drop(s);
             let mut stream = stream;
-            let _ = write!(stream, "HTTP/1.1 200 X\r\nConnection: close\r\n\r\n");
-            if matches!(trouble, Trouble::Cut) {
-                let _ = write!(stream, "id: 0\ndata: {{\"type\": \"pro");
-            } else {
-                std::thread::sleep(std::time::Duration::from_secs(30));
-            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 X\r\nConnection: close\r\n\r\nid: 0\ndata: {{\"type\": \"pro"
+            );
+            return;
+        }
+        Some(Trouble::Silent) => {
+            drop(s);
+            std::thread::sleep(std::time::Duration::from_secs(30));
             return;
         }
         Some(Trouble::Garbled) => (200, json!("not a mind")),
@@ -278,7 +281,7 @@ fn events(mut stream: TcpStream, state: &Mutex<State>, path: &str, query: &str) 
 
 fn status(m: &Mind) -> Value {
     json!({"name": m.name, "origin": "root", "state": m.state, "hands": m.hands,
-        "waiting": m.waiting, "watching": [], "background": vec![json!({"call": 1}); m.background], "length": m.history.len()})
+        "waiting": m.waiting, "watching": [], "background": vec![json!({"call": 1, "hand": "h"}); m.background], "length": m.history.len()})
 }
 
 fn route(s: &mut State, method: &str, path: &str, body: &Value) -> (u16, Value) {

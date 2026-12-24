@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use harness_kit::curl::{self, ANSWER_MAX, Curl};
 use serde::Deserialize;
-use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::history::Entry;
@@ -82,7 +82,10 @@ pub struct Status {
     pub waiting: Vec<String>,
     /// Its calls running in the background, which may wake it.
     #[serde(default)]
-    pub background: Vec<IgnoredAny>,
+    pub background: Vec<Background>,
+    /// How many returns are held until its next prompt, past what may wake it.
+    #[serde(default)]
+    pub held: u64,
     /// How many items its history holds.
     pub length: u64,
     /// The mind that forked or spawned it, if one did.
@@ -96,6 +99,13 @@ pub struct Status {
     pub read: Instant,
 }
 
+/// A call running in the background.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Background {
+    /// The hand it runs on.
+    pub hand: String,
+}
+
 /// Why a mind is `retrying`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Retrying {
@@ -106,6 +116,21 @@ pub struct Retrying {
     /// How long after the last failure its model is asked again.
     #[serde(rename = "waitMs")]
     pub wait_ms: u64,
+}
+
+impl Status {
+    /// Whether a call in its background may return: one on a hand that is connected.
+    pub fn may_wake(&self) -> bool {
+        self.background.iter().any(|b| self.hands.contains(&b.hand))
+    }
+}
+
+/// What a host that took a prompt answers.
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum Prompted {
+    Accepted,
+    Existing,
 }
 
 #[derive(Deserialize)]
@@ -146,12 +171,12 @@ impl Api {
 
     /// `GET /v1/minds`: every mind the token reaches that has not ended.
     pub fn minds(&self, until: Instant) -> Result<Vec<Status>, Failure> {
-        self.call("GET", "/v1/minds", None, until, RETRIES)
+        self.call("GET", "/v1/minds", None, until)
     }
 
     /// `GET /v1/minds/{m}`: its state, hands and length.
     pub fn mind(&self, mind: &str, until: Instant) -> Result<Status, Failure> {
-        self.call("GET", &format!("/v1/minds/{mind}"), None, until, RETRIES)
+        self.call("GET", &format!("/v1/minds/{mind}"), None, until)
     }
 
     /// `POST /v1/minds/{m}/prompt` under `key`, which makes it safe to send again. A failure comes with whether the
@@ -169,44 +194,46 @@ impl Api {
             self.curl
                 .ask("POST", &path, Some(&body), until, RETRIES, RETRY_DELAY);
         match answer {
-            Ok((200..=299, _)) => Ok(()),
+            Ok((200..=299, body)) => match serde_json::from_slice(&body) {
+                Ok(Prompted::Accepted | Prompted::Existing) => Ok(()),
+                Err(e) => Err((Failure::Garbled(format!("not understood: {e}")), true)),
+            },
             Ok((code, body)) => Err((problem(code, &body, self.tokened), unsure)),
             Err(failure) => Err((failure.into(), unsure)),
         }
     }
 
-    /// `POST /v1/minds/{m}/interrupt`: the mind as it is after. Sent once: a second could stop a turn that began since.
-    pub fn interrupt(&self, mind: &str, until: Instant) -> Result<Status, Failure> {
-        self.call(
-            "POST",
-            &format!("/v1/minds/{mind}/interrupt"),
-            None,
-            until,
-            0,
-        )
+    /// `POST /v1/minds/{m}/interrupt`: the mind as it is after. Sent again only while no try can have reached the host,
+    /// as a second could stop a turn that began since. A failure comes with whether the mind may be interrupted all the
+    /// same.
+    pub fn interrupt(&self, mind: &str, until: Instant) -> Result<Status, (Failure, bool)> {
+        let path = format!("/v1/minds/{mind}/interrupt");
+        let mut tries = 0;
+        loop {
+            let (answer, unsure) = self.curl.ask("POST", &path, None, until, 0, RETRY_DELAY);
+            match answer.map_err(Failure::from) {
+                Err(failure) if !unsure && failure.retriable() && tries < RETRIES => {
+                    tries += 1;
+                    std::thread::sleep(RETRY_DELAY);
+                }
+                answer => {
+                    return answer
+                        .and_then(|(code, body)| self.read(code, &body))
+                        .map_err(|failure| (failure, unsure));
+                }
+            }
+        }
     }
 
     /// `PUT /v1/minds/{m}` with `settings`, such as its model and system prompt: the mind as it is after. Made the same
     /// way before, it is answered the same; made otherwise, 409.
     pub fn make(&self, mind: &str, settings: &Value, until: Instant) -> Result<Status, Failure> {
-        self.call(
-            "PUT",
-            &format!("/v1/minds/{mind}"),
-            Some(settings),
-            until,
-            RETRIES,
-        )
+        self.call("PUT", &format!("/v1/minds/{mind}"), Some(settings), until)
     }
 
     /// `POST /v1/minds/{m}/end`: the mind as it is after. It takes no prompt from then on.
     pub fn end(&self, mind: &str, until: Instant) -> Result<Status, Failure> {
-        self.call(
-            "POST",
-            &format!("/v1/minds/{mind}/end"),
-            None,
-            until,
-            RETRIES,
-        )
+        self.call("POST", &format!("/v1/minds/{mind}/end"), None, until)
     }
 
     /// `GET /v1/minds/{m}/events?after=`: the history from index `after` on, each item as it is stored, until
@@ -231,24 +258,27 @@ impl Api {
         })
     }
 
-    /// One request, sent again up to `retries` times while it may be and time is left.
+    /// One request, sent again up to `RETRIES` times while it may be and time is left.
     fn call<T: DeserializeOwned>(
         &self,
         method: &str,
         path: &str,
         body: Option<&Value>,
         until: Instant,
-        retries: u32,
     ) -> Result<T, Failure> {
         let (code, answer) = self
             .curl
-            .ask(method, path, body, until, retries, RETRY_DELAY)
+            .ask(method, path, body, until, RETRIES, RETRY_DELAY)
             .0?;
+        self.read(code, &answer)
+    }
+
+    /// What an answer says, or the failure it tells.
+    fn read<T: DeserializeOwned>(&self, code: u16, answer: &[u8]) -> Result<T, Failure> {
         if !(200..300).contains(&code) {
-            return Err(problem(code, &answer, self.tokened));
+            return Err(problem(code, answer, self.tokened));
         }
-        serde_json::from_slice(&answer)
-            .map_err(|e| Failure::Garbled(format!("not understood: {e}")))
+        serde_json::from_slice(answer).map_err(|e| Failure::Garbled(format!("not understood: {e}")))
     }
 }
 
@@ -367,24 +397,17 @@ fn follow(
 }
 
 /// Reads one line of at most `ANSWER_MAX` bytes into `line`: false at the end of the output, which may cut a line short.
-/// An item past the bound is read as one that says so.
 fn next_line(out: &mut impl BufRead, line: &mut Vec<u8>) -> Result<bool, Failure> {
     line.clear();
-    let unread = |e| Failure::Unreached(format!("curl's output was not read: {e}"));
-    out.take(ANSWER_MAX + 1)
-        .read_until(b'\n', line)
-        .map_err(unread)?;
-    if line.len() as u64 > ANSWER_MAX {
-        out.skip_until(b'\n').map_err(unread)?;
-        if !line.starts_with(b"data:") {
-            return Err(Failure::Garbled(format!(
-                "a line of more than {ANSWER_MAX} bytes"
-            )));
-        }
-        line.clear();
-        line.extend_from_slice(b"data: {\"type\": \"an item too big to read\"}\n");
+    match out.take(ANSWER_MAX + 1).read_until(b'\n', line) {
+        Ok(_) if line.len() as u64 > ANSWER_MAX => Err(Failure::Garbled(format!(
+            "an event of more than {ANSWER_MAX} bytes"
+        ))),
+        Ok(_) => Ok(line.ends_with(b"\n")),
+        Err(e) => Err(Failure::Unreached(format!(
+            "curl's output was not read: {e}"
+        ))),
     }
-    Ok(line.ends_with(b"\n"))
 }
 
 /// The failure an error status and its body tell: the problem's `detail`, or the body's start.
