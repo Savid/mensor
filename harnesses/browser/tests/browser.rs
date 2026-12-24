@@ -264,6 +264,13 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
              <a href=\"#ad\">Ad</a><a href=\"#guide\" \
              onmouseenter=\"document.getElementById('late').style.height = '40px'\">Guide</a><div style=\"height: 3000px\"></div>",
         )),
+        "/upload" => ok(page(
+            "Upload",
+            "<input type=\"file\" aria-label=\"Photo\" onchange=\"document.title = files[0].name\">\
+             <input type=\"file\" multiple hidden onchange=\"document.title = \
+             [...files].map(file => file.name + ' ' + file.size)\">\
+             <button onclick=\"document.querySelector('[hidden]').click()\">Attach</button>",
+        )),
         // More than one reply shows, and what a button on it opens comes at its end.
         "/shop" => ok(page(
             "Shop",
@@ -877,6 +884,45 @@ fn an_action_shows_what_it_led_to_and_waits_for_nothing_endless() {
     );
     assert!(stuck.view.contains("\"Readable\""), "{}", stuck.view);
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn a_file_is_given_to_the_input_that_asks_for_it() {
+    needs_chromium();
+    let (mut h, port) = start("upload", json!({}));
+    let files = TestDir::new("upload-files");
+    let path = |name: &str| files.path().join(name).display().to_string();
+    std::fs::write(path("one.txt"), "one").unwrap();
+    std::fs::write(path("three.txt"), "three").unwrap();
+    let page = h.ok(
+        "open",
+        json!({"url": format!("http://127.0.0.1:{port}/upload")}),
+    );
+    h.expect(
+        Reason::Refused,
+        "upload",
+        json!({"paths": [path("one.txt")]}),
+    );
+
+    let photo = ref_of(&page, "\"Photo\"");
+    let given = h.ok("upload", json!({"ref": photo, "paths": [path("one.txt")]}));
+    assert!(given.starts_with("tab t1: \"one.txt\""), "{given}");
+
+    // The button's own input is not on the page to be named.
+    let attach = json!({"ref": ref_of(&page, "\"Attach\"")});
+    let asked = h.expect(Reason::Changed, "click", attach);
+    assert!(asked.stopped.detail.contains("asks for a file"));
+    h.expect(
+        Reason::Refused,
+        "upload",
+        json!({"paths": [path("none.txt")]}),
+    );
+    let both = [path("one.txt"), path("three.txt")];
+    let given = h.ok("upload", json!({"paths": both}));
+    assert!(
+        given.starts_with("tab t1: \"one.txt 3,three.txt 5\""),
+        "{given}"
+    );
 }
 
 #[test]

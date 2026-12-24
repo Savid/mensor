@@ -137,6 +137,16 @@ impl Session {
         if !opened.is_empty() {
             out.stop(Reason::Changed, format!("opened {}", opened.join(", ")));
         }
+        let asks = self.shared.state().asks.as_mut().map(|asks| {
+            let told = std::mem::replace(&mut asks.told, true);
+            !told
+        });
+        if asks == Some(true) {
+            out.stop(
+                Reason::Changed,
+                "the page asks for a file: upload gives it one",
+            );
+        }
         if settled == Settled::Loading {
             out.facts.loading = true;
             out.stop(

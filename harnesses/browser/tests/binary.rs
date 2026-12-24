@@ -34,6 +34,7 @@ fn the_schema_offers_every_command_and_the_policy() {
             "find",
             "click",
             "type",
+            "upload",
             "key",
             "scroll",
             "screenshot",

@@ -66,6 +66,135 @@ fn loads(spec: Spec) -> Spec {
     ))
 }
 
+/// The commands that open and read pages.
+fn pages() -> Vec<Spec> {
+    vec![
+            loads(
+                Spec::new(
+                    "open",
+                    "Open a URL in the current tab, or a new one, wait for it to load, and show its snapshot.",
+                )
+                .field(Field::line("url", "The page's URL.", 1, 4096).required())
+                .field(Field::flag("new_tab", "Open it in a new tab."))
+                .operand("url"),
+            ),
+            Spec::new("tabs", "The open tabs, and which is current. Starts no browser."),
+            Spec::new("tab", "Make a tab current, by its id from tabs, and show its snapshot.")
+                .field(Field::line("id", "A tab id, such as t2.", 2, 12).required())
+                .operand("id"),
+            Spec::new("close", "Close a tab, the current one unless id is given, and list the tabs left.")
+                .field(Field::line("id", "A tab id, such as t2.", 2, 12))
+                .operand("id"),
+            Spec::new(
+                "snapshot",
+                "The current page as text: its accessibility tree, one line an element, each element you can act on \
+                 marked with a ref such as [r15]. A long page is cut: ask again with from for the rest, or find a text \
+                 in it. What a frame shows is under its Iframe line. What acts on a page shows only what changed, once \
+                 it has been shown.",
+            )
+            .field(Field::int("from", "The first line to show.", 0, 1_000_000)),
+            Spec::new(
+                "find",
+                "The lines of the whole page's snapshot that hold a text, in capitals or not, each under the elements \
+                 it is in, with its ref and the number of its line for snapshot's from. A line may be found by its \
+                 role too: button.",
+            )
+            .field(Field::line("text", "The text, on one line of the snapshot.", 1, 200).required())
+            .operand("text"),
+    ]
+}
+
+/// The commands that act on a page, and wait on one.
+fn actions() -> Vec<Spec> {
+    vec![
+            loads(
+                Spec::new(
+                    "click",
+                    "Click an element, wait for any page it opens, and show what changed. Clicking an option selects it \
+                     in its select, or in one that takes several, turns it on or off.",
+                )
+                    .field(Field::line("ref", REF, 2, 24).required())
+                    .operand("ref"),
+            ),
+            loads(
+                Spec::new(
+                    "type",
+                    "Type text into an element, replacing what it holds unless append, and press Enter after if \
+                     submit; show what changed. A date or time input takes its value whole, as 2026-05-12 or 14:30.",
+                )
+                .field(Field::text("text", "The text.", 0, 16_384).required())
+                .field(Field::line("ref", REF, 2, 24).required())
+                .field(Field::flag("append", "Keep what the element holds and add to it."))
+                .field(Field::flag("submit", "Press Enter after typing."))
+                .operand("text"),
+            ),
+            loads(
+                Spec::new(
+                    "upload",
+                    "Give files to a file input, or, with no ref, to the page that asked for one when something on it was \
+                     clicked; show what changed.",
+                )
+                .field(Field::line("ref", REF, 2, 24))
+                .field(Field::texts("paths", "The files, each as its whole path.", 20, (1, 4096)).required())
+                .operand("paths"),
+            ),
+            loads(
+                Spec::new(
+                    "key",
+                    "Press a key in the page: Enter, Tab, Escape, Backspace, Delete, ArrowUp, ArrowDown, ArrowLeft, \
+                     ArrowRight, PageUp, PageDown, Home, End, Space, or one character. Show what changed.",
+                )
+                .field(Field::line("key", "The key.", 1, 16).required())
+                .field(Field::texts("modifiers", "Held while it is pressed: alt, ctrl, meta, shift.", 4, (3, 7)))
+                .operand("key"),
+            ),
+            Spec::new(
+                "scroll",
+                "Scroll the page, or the element with ref, and show what changed: that is of the whole page, wherever it \
+                 is scrolled, so scroll for a screenshot, or for a page that loads more as it goes.",
+            )
+                .field(Field::int("px", "How far, in CSS pixels (600 unless set).", 1, 100_000))
+                .field(Field::flag("up", "Scroll up, not down."))
+                .field(Field::line("ref", REF, 2, 24)),
+            Spec::new(
+                "screenshot",
+                "A PNG of what the current tab shows, of the whole page, or of one element, its long edge at most \
+                 1568 px. A snapshot is cheaper: take one when the layout matters.",
+            )
+            .field(Field::flag("full", "The whole page, not only what is in view."))
+            .field(Field::line("ref", REF, 2, 24)),
+            loads(Spec::new("back", "Go back a page in the current tab, and show it.")),
+            loads(Spec::new("forward", "Go forward a page in the current tab, and show it.")),
+            Spec::new(
+                "wait",
+                "Wait until text is in, and gone is not in, all of the page's text and title, in capitals or not; with \
+                 neither, until the page is not as last shown: at once if it is not already. Show what changed, and \
+                 where the text is.",
+            )
+            .field(Field::line("text", "Text to wait for.", 1, 200))
+            .field(Field::line("gone", "Text to wait to be gone.", 1, 200))
+            .field(timeout("How long to wait, in ms (5000 unless set).")),
+            loads(
+                Spec::new(
+                    "dialog",
+                    "Answer the JavaScript dialog the current page opened: dismiss it, or accept it, with text for a \
+                     prompt. Show what changed.",
+                )
+                .field(Field::flag("accept", "Accept it (OK), not dismiss it (Cancel)."))
+                .field(Field::line("text", "What to answer a prompt with.", 0, 2000)),
+            ),
+            loads(
+                Spec::new(
+                    "eval",
+                    "Run JavaScript in the current page and show its value as JSON. A script still running when \
+                     time runs out is stopped.",
+                )
+                .field(Field::text("js", "The script: an expression, or a promise to wait for.", 1, 65_536).required())
+                .operand("js"),
+            ),
+    ]
+}
+
 /// The browser binary: `CHROMIUM_BIN`, or the first Chromium on `PATH`.
 fn browser_bin() -> Result<PathBuf, String> {
     match std::env::var_os("CHROMIUM_BIN") {
@@ -143,6 +272,7 @@ impl Browser {
                 args.flag("submit"),
                 trace,
             ),
+            "upload" => session.upload(text("ref"), &args.texts("paths"), trace),
             "key" => session.key(
                 text("key").unwrap_or_default(),
                 &args.texts("modifiers"),
@@ -179,115 +309,7 @@ impl Harness for Browser {
         "Close the browser, with every tab. The next command starts another.";
 
     fn commands() -> Vec<Spec> {
-        vec![
-            loads(
-                Spec::new(
-                    "open",
-                    "Open a URL in the current tab, or a new one, wait for it to load, and show its snapshot.",
-                )
-                .field(Field::line("url", "The page's URL.", 1, 4096).required())
-                .field(Field::flag("new_tab", "Open it in a new tab."))
-                .operand("url"),
-            ),
-            Spec::new("tabs", "The open tabs, and which is current. Starts no browser."),
-            Spec::new("tab", "Make a tab current, by its id from tabs, and show its snapshot.")
-                .field(Field::line("id", "A tab id, such as t2.", 2, 12).required())
-                .operand("id"),
-            Spec::new("close", "Close a tab, the current one unless id is given, and list the tabs left.")
-                .field(Field::line("id", "A tab id, such as t2.", 2, 12))
-                .operand("id"),
-            Spec::new(
-                "snapshot",
-                "The current page as text: its accessibility tree, one line an element, each element you can act on \
-                 marked with a ref such as [r15]. A long page is cut: ask again with from for the rest, or find a text \
-                 in it. What a frame shows is under its Iframe line. What acts on a page shows only what changed, once \
-                 it has been shown.",
-            )
-            .field(Field::int("from", "The first line to show.", 0, 1_000_000)),
-            Spec::new(
-                "find",
-                "The lines of the whole page's snapshot that hold a text, in capitals or not, each under the elements \
-                 it is in, with its ref and the number of its line for snapshot's from. A line may be found by its \
-                 role too: button.",
-            )
-            .field(Field::line("text", "The text, on one line of the snapshot.", 1, 200).required())
-            .operand("text"),
-            loads(
-                Spec::new(
-                    "click",
-                    "Click an element, wait for any page it opens, and show what changed. Clicking an option selects it \
-                     in its select, or in one that takes several, turns it on or off.",
-                )
-                    .field(Field::line("ref", REF, 2, 24).required())
-                    .operand("ref"),
-            ),
-            loads(
-                Spec::new(
-                    "type",
-                    "Type text into an element, replacing what it holds unless append, and press Enter after if \
-                     submit; show what changed. A date or time input takes its value whole, as 2026-05-12 or 14:30.",
-                )
-                .field(Field::text("text", "The text.", 0, 16_384).required())
-                .field(Field::line("ref", REF, 2, 24).required())
-                .field(Field::flag("append", "Keep what the element holds and add to it."))
-                .field(Field::flag("submit", "Press Enter after typing."))
-                .operand("text"),
-            ),
-            loads(
-                Spec::new(
-                    "key",
-                    "Press a key in the page: Enter, Tab, Escape, Backspace, Delete, ArrowUp, ArrowDown, ArrowLeft, \
-                     ArrowRight, PageUp, PageDown, Home, End, Space, or one character. Show what changed.",
-                )
-                .field(Field::line("key", "The key.", 1, 16).required())
-                .field(Field::texts("modifiers", "Held while it is pressed: alt, ctrl, meta, shift.", 4, (3, 7)))
-                .operand("key"),
-            ),
-            Spec::new(
-                "scroll",
-                "Scroll the page, or the element with ref, and show what changed: that is of the whole page, wherever it \
-                 is scrolled, so scroll for a screenshot, or for a page that loads more as it goes.",
-            )
-                .field(Field::int("px", "How far, in CSS pixels (600 unless set).", 1, 100_000))
-                .field(Field::flag("up", "Scroll up, not down."))
-                .field(Field::line("ref", REF, 2, 24)),
-            Spec::new(
-                "screenshot",
-                "A PNG of what the current tab shows, of the whole page, or of one element, its long edge at most \
-                 1568 px. A snapshot is cheaper: take one when the layout matters.",
-            )
-            .field(Field::flag("full", "The whole page, not only what is in view."))
-            .field(Field::line("ref", REF, 2, 24)),
-            loads(Spec::new("back", "Go back a page in the current tab, and show it.")),
-            loads(Spec::new("forward", "Go forward a page in the current tab, and show it.")),
-            Spec::new(
-                "wait",
-                "Wait until text is in, and gone is not in, all of the page's text and title, in capitals or not; with \
-                 neither, until the page is not as last shown: at once if it is not already. Show what changed, and \
-                 where the text is.",
-            )
-            .field(Field::line("text", "Text to wait for.", 1, 200))
-            .field(Field::line("gone", "Text to wait to be gone.", 1, 200))
-            .field(timeout("How long to wait, in ms (5000 unless set).")),
-            loads(
-                Spec::new(
-                    "dialog",
-                    "Answer the JavaScript dialog the current page opened: dismiss it, or accept it, with text for a \
-                     prompt. Show what changed.",
-                )
-                .field(Field::flag("accept", "Accept it (OK), not dismiss it (Cancel)."))
-                .field(Field::line("text", "What to answer a prompt with.", 0, 2000)),
-            ),
-            loads(
-                Spec::new(
-                    "eval",
-                    "Run JavaScript in the current page and show its value as JSON. A script still running when \
-                     time runs out is stopped.",
-                )
-                .field(Field::text("js", "The script: an expression, or a promise to wait for.", 1, 65_536).required())
-                .operand("js"),
-            ),
-        ]
+        [pages(), actions()].concat()
     }
 
     fn policy_spec() -> Spec {

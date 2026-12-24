@@ -19,7 +19,7 @@ use crate::methods::{
     CloseTarget, CreateIsolatedWorld, CreateTarget, DispatchKeyEvent, DispatchMouseEvent, Evaluate,
     Evaluated, Focus, GetFrameTree, GetLayoutMetrics, GetNavigationHistory, GetNodeForLocation,
     GetTargetInfo, HandleJavaScriptDialog, InsertText, Navigate, NavigateToHistoryEntry,
-    ResolveNode, SetAutoAttach, SetDownloadBehavior, TerminateExecution,
+    ResolveNode, SetAutoAttach, SetDownloadBehavior, SetFileInputFiles, TerminateExecution,
 };
 use crate::outcome::{Fail, Outcome, Scroll, TabFact, refused};
 use crate::page::{Place, Seen, Show, named};
@@ -99,6 +99,9 @@ const HOLDS: &str = "function (text) {
     const plain = text => text.replace(/\\s+/g, '');
     return plain(on.value ?? on.innerText ?? '').includes(plain(text)) ? '' : 'differs';
 }";
+
+/// "file" when the element it is run on takes files.
+const FILES: &str = "function () { return this.type === 'file' ? 'file' : ''; }";
 
 /// Run on what a click lands on: "" when that is a part of `target` or of its label, and else what it is. `target` is
 /// "" when it is in a document of another origin.
@@ -193,7 +196,7 @@ fn fillable(filled: &str, target: Ref, text: &str) -> Result<(), Fail> {
         ))),
         "fixed" => Err(refused(format!("{target} cannot be changed"))),
         "file" => Err(refused(format!(
-            "{target} takes a file, which this cannot give it"
+            "{target} takes a file: upload gives it one"
         ))),
         "untyped" => Err(untyped(target)),
         _ => Ok(()),
@@ -1005,6 +1008,52 @@ impl Session {
             out.stop(reason, why);
         }
         Ok(out)
+    }
+
+    pub(crate) fn upload(
+        &mut self,
+        target: Option<&str>,
+        paths: &[&str],
+        trace: &mut Trace,
+    ) -> Result<Outcome, Fail> {
+        let tab = self.page()?;
+        // The daemon's directory is not the caller's.
+        if let Some(path) = paths.iter().find(|path| !Path::new(path).is_absolute()) {
+            return Err(refused(format!("{path} is not a whole path, from /")));
+        }
+        if let Some(path) = paths.iter().find(|path| !Path::new(path).is_file()) {
+            return Err(refused(format!("{path} is not a file that can be read")));
+        }
+        let mut watch = self.watch();
+        let before = self.page_tabs();
+        let (session, node) = if let Some(target) = target {
+            let target = named(&tab, target)?;
+            let takes = self.on_node(&mut watch, &tab, target, FILES, CallArgument::Value(""))?;
+            if takes.is_none_or(|takes| takes.is_empty()) {
+                return Err(refused(format!(
+                    "{target} is no file input: click it, and once the page asks for a file, upload without a ref"
+                )));
+            }
+            (self.session_of(&tab, target)?, target.node)
+        } else {
+            let asks = self.shared.state().asks.take();
+            let asks = asks.ok_or_else(|| {
+                refused("the page has not asked for a file: click what does, or give the ref of a file input")
+            })?;
+            (asks.session, asks.node)
+        };
+        let files = SetFileInputFiles {
+            files: paths,
+            backend_node_id: node,
+        };
+        trace.push("upload", &field(&paths.join(", "), MAX_FIELD));
+        let settled = if self.input_in(&mut watch, &tab, &session, &files)?.is_none() {
+            Settled::Dialog
+        } else {
+            self.settle(&mut watch, &tab)
+        };
+        let opened = self.opened(&before);
+        Ok(self.finish(Outcome::default(), &tab, settled, &opened, trace))
     }
 
     /// What [`TAKES`] says of `target`: none when a dialog holds up the page.

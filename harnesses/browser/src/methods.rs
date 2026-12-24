@@ -371,6 +371,29 @@ pub(crate) struct Frame {
     pub(crate) loader_id: String,
 }
 
+/// Has a page that asks for a file tell of it: a browser with no window has nowhere to ask.
+#[derive(Serialize)]
+pub(crate) struct SetInterceptFileChooserDialog {
+    pub(crate) enabled: bool,
+}
+method!("Page.setInterceptFileChooserDialog", SetInterceptFileChooserDialog => Empty);
+
+/// `Page.fileChooserOpened`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FileChooserOpened {
+    /// The input that asks: none when a script does without one.
+    pub(crate) backend_node_id: Option<i64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SetFileInputFiles<'a> {
+    pub(crate) files: &'a [&'a str],
+    pub(crate) backend_node_id: i64,
+}
+method!("DOM.setFileInputFiles", SetFileInputFiles<'_> => Empty);
+
 // Network
 
 #[derive(Serialize)]

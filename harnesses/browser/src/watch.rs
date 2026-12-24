@@ -12,8 +12,9 @@ use serde::Deserialize;
 use crate::cdp::{ANSWER, Client, Event, Got, Hook, lock};
 use crate::downloads::Downloads;
 use crate::methods::{
-    AttachedToTarget, DetachedFromTarget, DialogOpening, DownloadProgress, DownloadWillBegin,
-    Enable, EnableNetwork, FrameEvent, FrameNavigated, RunIfWaitingForDebugger, SetAutoAttach,
+    self, AttachedToTarget, DetachedFromTarget, DialogOpening, DownloadProgress, DownloadWillBegin,
+    Enable, EnableNetwork, FileChooserOpened, FrameEvent, FrameNavigated, RunIfWaitingForDebugger,
+    SetAutoAttach, SetInterceptFileChooserDialog,
 };
 use crate::snapshot::Ref;
 
@@ -52,12 +53,23 @@ pub(crate) struct Frame {
     loader: String,
 }
 
+/// A file input a page has opened, as a click on it or on its button does.
+#[derive(Clone, Debug)]
+pub(crate) struct Asks {
+    pub(crate) session: String,
+    pub(crate) node: i64,
+    /// The caller knows.
+    pub(crate) told: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) tabs: Vec<Tab>,
     pub(crate) frames: Vec<Frame>,
     next: u32,
     next_frame: u32,
+    /// The file input a page last asked for a file with.
+    pub(crate) asks: Option<Asks>,
     /// What happened on its own since the caller last read a page, such as a download.
     pub(crate) notes: Vec<String>,
     pub(crate) downloads: Downloads,
@@ -84,6 +96,27 @@ impl State {
         self.tabs
             .iter_mut()
             .find(|tab| Some(tab.session.as_str()) == session)
+    }
+
+    /// `session` shows a new document in `frame`: the refs of the old one name nothing in it.
+    fn moved(&mut self, session: Option<&str>, shown: methods::Frame) {
+        if let Some(tab) = self.by_session(session)
+            && tab.target == shown.id
+            && tab.loader != shown.loader_id
+        {
+            tab.loader.clone_from(&shown.loader_id);
+            tab.refs.clear();
+        }
+        let next = self.next_frame + 1;
+        let mut frames = self.frames.iter_mut();
+        if let Some(frame) =
+            frames.find(|frame| Some(frame.session.as_str()) == session && frame.id == shown.id)
+            && frame.loader != shown.loader_id
+        {
+            frame.loader = shown.loader_id;
+            frame.number = next;
+            self.next_frame = next;
+        }
     }
 
     pub(crate) fn note(&mut self, note: String) {
@@ -170,25 +203,7 @@ fn take(client: &Client, shared: &Arc<Shared>, event: &Event) {
         }
         "Page.frameNavigated" => {
             if let Ok(navigated) = FrameNavigated::deserialize(params) {
-                // A new document in a tab: the refs of the old one name nothing in it.
-                shared.change(|state| {
-                    if let Some(tab) = state.by_session(session)
-                        && tab.target == navigated.frame.id
-                        && tab.loader != navigated.frame.loader_id
-                    {
-                        tab.loader.clone_from(&navigated.frame.loader_id);
-                        tab.refs.clear();
-                    }
-                    let next = state.next_frame + 1;
-                    if let Some(frame) = state.frames.iter_mut().find(|frame| {
-                        Some(frame.session.as_str()) == session && frame.id == navigated.frame.id
-                    }) && frame.loader != navigated.frame.loader_id
-                    {
-                        frame.loader = navigated.frame.loader_id;
-                        frame.number = next;
-                        state.next_frame = next;
-                    }
-                });
+                shared.change(|state| state.moved(session, navigated.frame));
             }
         }
         // The first load of a tab a page opens is told only as a navigation.
@@ -213,6 +228,22 @@ fn take(client: &Client, shared: &Arc<Shared>, event: &Event) {
                             Some((dialog.kind, crate::field(&dialog.message, crate::MAX_FIELD)));
                         tab.prompt = dialog.default_prompt;
                     }
+                });
+            }
+        }
+        "Page.fileChooserOpened" => {
+            if let Ok(FileChooserOpened {
+                backend_node_id: Some(node),
+            }) = FileChooserOpened::deserialize(params)
+                && let Some(session) = session
+            {
+                let session = session.to_owned();
+                shared.change(|state| {
+                    state.asks = Some(Asks {
+                        session,
+                        node,
+                        told: false,
+                    });
                 });
             }
         }
@@ -316,6 +347,9 @@ fn attach(client: &Client, shared: &Arc<Shared>, attached: AttachedToTarget) {
         if page {
             // Of the requests its scripts start, an action waits for the first few moments.
             client.post(session, &EnableNetwork {});
+        }
+        if page || kind == "iframe" {
+            client.post(session, &SetInterceptFileChooserDialog { enabled: true });
         }
         if attached.waiting_for_debugger {
             client.post(session, &RunIfWaitingForDebugger {});
