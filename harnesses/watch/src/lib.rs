@@ -17,7 +17,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use harness_kit::{ACTION_MAX_MS, Args, Field, Harness, Reason, Reply, Sessions, Spec};
+use harness_kit::reply::clip;
+use harness_kit::{Args, Field, Harness, Reason, Reply, Sessions, Spec};
 use regex_lite::{Regex, RegexBuilder};
 use serde::Serialize;
 
@@ -31,18 +32,19 @@ const ARG_MAX: usize = 4096;
 /// Most patterns of a wait, the longest, and the most memory each may compile to.
 const PATTERNS_MAX: usize = 16;
 const PATTERN_MAX: usize = 400;
-const PATTERN_SIZE: usize = 256 * 1024;
-/// How long a wait lasts if not told.
+const PATTERN_SIZE: usize = 64 * 1024;
+/// How long a wait lasts if not told, and at most: with what it may take to catch up, less than any action may.
 const TIMEOUT_MS: u64 = 60_000;
+const WAIT_MAX_MS: u64 = 590_000;
 /// How often a probe may run.
 const EVERY_MIN_MS: u64 = 100;
 const EVERY_MAX_MS: u64 = 600_000;
-/// How old a line that has not ended is before it is told: a prompt, not one cut by a read.
-const UNENDED_MS: u64 = 500;
 /// Most entries a read shows, and if not told; the most bytes of each, unless it shows only one; and of all.
 const READ_MAX: u64 = 500;
 const READ_DEFAULT: u64 = 40;
 const READ_LINE: usize = 1000;
+/// The highest line number JSON holds exactly.
+const LINE_LAST: u64 = 1 << 53;
 const READ_VIEW: usize = 16 * 1024;
 /// Most commands a policy allows.
 const ALLOW_MAX: usize = 64;
@@ -110,40 +112,43 @@ fn allows(rule: &str, argv: &[String]) -> bool {
 fn status(source: &Source, now: u64) -> String {
     let ago = |at: u64| seconds(now.saturating_sub(at));
     let mut text = match (source.run, source.exit) {
-        (Run::On(_, since), Some((exit, at))) if source.probed() => {
-            format!(
-                "running for {}; the run before {exit} {} ago",
-                ago(since),
-                ago(at)
-            )
+        (_, Some((exit, at))) if source.probed() => {
+            let since = ago(source.since);
+            let mut text = if exit.ok() {
+                format!("succeeds for {since}, last {} ago", ago(at))
+            } else {
+                format!("fails for {since}: {exit} {} ago", ago(at))
+            };
+            if !source.answer.is_empty() {
+                let _ = write!(text, ": {}", source.answer);
+            }
+            return text;
+        }
+        (Run::On(_, since), None) if source.probed() => {
+            return format!("in its first run for {}", ago(since));
         }
         (Run::On(..), _) => "running".to_owned(),
-        (Run::Between, Some((exit, at))) => format!("{exit} {} ago, to run again", ago(at)),
+        (Run::Between, Some((exit, at))) => format!("{exit} {} ago, to start again", ago(at)),
         (Run::Between, None) => "ending".to_owned(),
-        (Run::Over, Some((exit, at))) => format!("{exit} at {}", when(at)),
-        (Run::Over, None) => "ended".to_owned(),
+        (Run::Over, Some((exit, at))) => return format!("{exit} at {}", when(at)),
+        (Run::Over, None) => return "ended".to_owned(),
     };
     if source.restarts() > 0 {
         let _ = write!(text, ", restarted {} times", source.restarts());
     }
     let _ = match (source.lines - source.told.lines, source.last) {
         (0, None) => write!(text, ", has printed nothing"),
-        (0, Some(at)) => write!(text, ", nothing new, last printed {} ago", ago(at)),
+        (0, Some(at)) => write!(text, ", nothing new for {}", ago(at)),
         (n, at) => write!(text, ", {n} new, last {} ago", ago(at.unwrap_or(now))),
     };
     if source.lost > 0 {
         let _ = write!(text, ", {} of them lost", source.lost);
     }
-    if let Some((line, at)) = &source.unended
-        && now.saturating_sub(*at) >= UNENDED_MS
-    {
-        let _ = write!(text, ", in an unended line: {line:?}");
-    }
     text
 }
 
-fn timeout_field(name: &'static str, about: &'static str, min: u64) -> Field {
-    Field::int(name, about, min, ACTION_MAX_MS)
+fn time_field(name: &'static str, about: &'static str, min: u64) -> Field {
+    Field::int(name, about, min, WAIT_MAX_MS)
 }
 
 impl Watch {
@@ -189,14 +194,20 @@ impl Watch {
                 "the {name} that runs did not end when killed; nothing was started"
             ));
         }
-        let pid = match self.timeline.add(name, &argv, mode) {
-            Ok(pid) => pid.as_raw_nonzero().get(),
+        let (pid, unread) = match self.timeline.add(name, &argv, mode) {
+            Ok((pid, unread)) => (pid.as_raw_nonzero().get(), unread),
             Err(why) => return Reply::error(why),
         };
-        let before = match known {
-            Some(true) => "; the one that ran was ended",
-            _ => "",
-        };
+        let mut before = String::new();
+        if known == Some(true) {
+            before.push_str("; the one that ran was ended");
+        }
+        if unread > 0 {
+            let _ = write!(
+                before,
+                "; {unread} lines of the one before are unread, and only read shows them"
+            );
+        }
         let dir =
             std::env::current_dir().map_or_else(|_| "?".to_owned(), |d| d.display().to_string());
         Reply::new(
@@ -227,7 +238,7 @@ impl Watch {
                 s.after(from.unwrap_or(0).saturating_sub(1))
                     .map(|e| (s.name.as_str(), e))
             })
-            .map(|(name, e)| (name, e, wait::shown(e)))
+            .map(|(name, e)| (name, e, wait::display(e)))
             .filter(|(.., text)| regex.as_ref().is_none_or(|r| r.is_match(text)))
             .filter(|(.., text)| !ignore.as_ref().is_some_and(|r| r.is_match(text)))
             .collect();
@@ -242,7 +253,16 @@ impl Watch {
         let mut room = READ_VIEW;
         for (name, e, text) in found.iter().take(limit) {
             let mut row = String::new();
-            wait::put(&mut row, "", e.n, e.at, name, text, most);
+            let kept = clip(text, most);
+            wait::put(&mut row, "", e.n, e.at, name, kept);
+            if kept.len() < text.len() {
+                let more = text.len() - kept.len();
+                let _ = writeln!(
+                    row,
+                    "  … {more} more bytes: read it from {} with limit 1",
+                    e.n
+                );
+            }
             if row.len() > room && !rows.is_empty() {
                 break;
             }
@@ -265,6 +285,16 @@ impl Watch {
         if from.is_none() {
             rows.reverse();
         }
+        // `wait` takes NAME=REGEX, and here the name would be looked for in the line.
+        if let Some((name, _)) = args.text("match").and_then(|m| m.split_once('='))
+            && all == 0
+            && state.sources.iter().any(|s| s.name == name)
+        {
+            let _ = write!(
+                detail,
+                "; match is only a REGEX here: name {name} with source"
+            );
+        }
         let facts = Found {
             matching: all,
             shown: count,
@@ -278,7 +308,7 @@ impl Watch {
     fn sources(&self) -> Reply {
         let now = self.timeline.now();
         let state = self.timeline.lock();
-        let mut view = format!("at {}:", when(now));
+        let mut view = format!("at {}, {}:", when(now), self.timeline.clock(now));
         for s in &state.sources {
             let _ = write!(
                 view,
@@ -337,27 +367,27 @@ in one timeline, and waits for the first line that matters.";
             )
             .field(Field::line("name", "What to call the source: ASCII letters, digits, '.', '_' and '-'.", 1, NAME_MAX).required())
             .field(Field::texts("argv", "The command and its arguments.", ARGV_MAX, (1, ARG_MAX)).required())
-            .field(Field::flag("restart", "Start it again 1 s after it exits, as a log follower that loses its connection needs. Its exit then stops no wait; the gap is told."))
-            .field(Field::int("every_ms", "Make it a probe: a short command run again this often. Only what a run prints that the run before did not is kept, and a wait stops when its exit status goes from 0 to another or back.", EVERY_MIN_MS, EVERY_MAX_MS))
+            .field(Field::flag("restart", "Start it again 1 s after it exits, as a log follower that loses its connection needs. Its exit then stops no wait; the gap is told. If it begins again at its start, lines come twice: give it the option that begins at the end."))
+            .field(Field::int("every_ms", "Make it a probe: a short command run again this often, such as curl -fsS URL. Only what a run prints that the run before did not is kept. It fails when it does not exit 0, or runs longer than 10 s and than this; a wait stops when it begins to fail, or to succeed.", EVERY_MIN_MS, EVERY_MAX_MS))
             .operand("argv"),
             Spec::new(
                 "wait",
-                "Wait until a line matches, or a source ends, whichever is first; with steady_ms, until neither has happened for that long. It looks first at every line no wait has passed yet, so nothing printed between calls is missed. The reply shows the line that ended it and what followed, and of the lines before it each kind not told yet, once; later lines of a kind are only counted. It says how each source is and what it did not see.",
+                "Wait until a line matches, a source ends, or a probe begins to fail or to succeed, whichever is first; with steady_ms, until all has been well for that long. It looks first at every line no wait has passed yet, so nothing printed between calls is missed. The reply shows the line that ended it and what followed, and of the lines before it each kind not told yet, once; later lines of a kind are only counted. It says what became of every source, and what it did not see. With only timeout_ms 0 it takes all that is unread and stops at nothing: what happened of late.",
             )
-            .field(Field::texts("match", "NAME=REGEX: a line of the source NAME, or of any if NAME is *, that REGEX matches, such as api=listening or *=(?i)error|panic. The first line any of them matches ends the wait. There is no look-around: give ignore too. The lines of a source none of them names stay unread, though its end still ends the wait.", PATTERNS_MAX, (3, PATTERN_MAX)))
-            .field(Field::texts("ignore", "NAME=REGEX, as in match: a line one of these matches is not what the wait looks for, whatever else it is.", PATTERNS_MAX, (3, PATTERN_MAX)))
-            .field(Field::flag("new", "Stop at a line unlike any before it, too: of a kind, numbers and ids aside, that its source has not printed yet. For trouble you cannot name. Let the source print its usual lines first, as tail -n 1000 -F does, and pass over them with from_now."))
-            .field(timeout_field("steady_ms", "Succeed once this long has passed from now with no match and no source ending. A match is then what went wrong.", 1))
-            .field(timeout_field("timeout_ms", "Give up after this long (default 60000, or steady_ms). 0 only takes what is unread.", 0))
-            .field(Field::flag("from_now", "Begin with what is printed from now on, passing over the unread lines before: for a wait on what you are about to do, or have just done. A source that ended still ends the wait.")),
+            .field(Field::texts("match", "NAME=REGEX: a line of the source NAME, or of any if NAME is *, that REGEX matches, such as api=listening or *=(?i)error|panic. The first line any of them matches ends the wait. How a run ended matches too, such as build=exited 0. There is no look-around: give ignore too. The lines of a source none of them names stay unread, though its end still ends the wait.", PATTERNS_MAX, (3, PATTERN_MAX)))
+            .field(Field::texts("ignore", "NAME=REGEX, as in match: what one of these matches is not what the wait looks for, whatever else it is: a line, or an end, such as migrate=exited 0.", PATTERNS_MAX, (3, PATTERN_MAX)))
+            .field(Field::flag("new", "Stop at a line unlike any before it, too: of a kind, numbers and ids aside, that its source has not printed yet. It looks at every source, whatever match names. For trouble you cannot name; trouble that has been told is not new again, so match it. Let the source print its usual lines first, as tail -n 1000 -F does, and pass over them with from_now."))
+            .field(time_field("steady_ms", "Succeed once all has been well for this long: no match, no end, every probe succeeding and nothing restarting. The time begins again when a source restarts, and only once every probe succeeds, so 1 waits until they do. A source that has failed ends the wait at once.", 1))
+            .field(time_field("timeout_ms", "Give up after this long (default 60000, and steady_ms more).", 0))
+            .field(Field::flag("from_now", "Begin with what is printed from now on, passing over the unread lines before, which are only counted and told by kind. For a wait on what you are about to do: after you have done it, what you wait for may be among them. A source that ended still ends the wait.")),
             Spec::new(
                 "read",
-                "Look back at the lines themselves: the newest, or the first ones from a number on, 1 being the first of all. For what has happened of late, a wait with timeout_ms 0 is shorter, as it tells each kind of line once. A read changes nothing: a wait still looks at every line no wait has passed.",
+                "Look back at the lines themselves: the newest, or the first ones from a number on, 1 being the first of all. At most 16 KB are shown. For what happened of late, a wait with only timeout_ms 0 is shorter, as it tells each kind of line once. A read changes nothing: a wait still looks at every line no wait has passed.",
             )
             .field(Field::line("source", "Only this source's.", 1, NAME_MAX))
             .field(Field::line("match", "Only lines this regular expression matches.", 1, PATTERN_MAX))
             .field(Field::line("ignore", "Leave out the lines this one matches.", 1, PATTERN_MAX))
-            .field(Field::int("from", "Begin at this line number and go forward.", 1, u64::from(u32::MAX)))
+            .field(Field::int("from", "Begin at this line number and go forward.", 1, LINE_LAST))
             .field(Field::int("limit", "Most lines (default 40). With 1, the line is shown whole.", 1, READ_MAX)),
             Spec::new("sources", "Every source: its command, whether it runs, how it last exited, and when it last printed."),
             Spec::new("drop", "End sources, with everything they started, and forget their lines.")
