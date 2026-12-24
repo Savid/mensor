@@ -560,20 +560,20 @@ fn a_hosts_refusals_and_failures_are_told_apart() {
         let reply = run(&mut minds, "minds", json!({}));
         (reason(&reply).to_owned(), detail(&reply).to_owned())
     };
+    let another = "; a session keeps the MIND_TOKEN it started with: to give another, start its hand again with it \
+(`--harness-env NAME=MIND_TOKEN`), or without a hand, `stop` the session";
     assert_eq!(
         told(Trouble::Status(401, "who".into())),
         (
             "refused".into(),
-            "the token is wrong: the host refused it (401); this session keeps the MIND_TOKEN it started with: `stop` \
-it to give another"
-                .into()
+            format!("the token is wrong: the host refused it (401){another}")
         )
     );
     assert_eq!(
         told(Trouble::Status(403, "no".into())),
         (
             "refused".into(),
-            "the token does not reach that mind (403)".into()
+            format!("the token does not reach that mind (403){another}")
         )
     );
     assert_eq!(
@@ -597,7 +597,6 @@ it to give another"
     );
     assert_eq!(
         detail(&tokenless),
-        "the host wants a token, and this session started with no MIND_TOKEN (a hand passes it with `--harness-env \
-NAME=MIND_TOKEN`): `stop` it to give one"
+        format!("the host wants a token, and none was given{another}")
     );
 }
