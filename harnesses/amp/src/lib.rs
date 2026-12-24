@@ -2,6 +2,7 @@
 //! harness starts one, sends it follow-ups, waits for it to settle and reads its answer, and keeps a ledger of what it
 //! started so that a key given twice, or a call run again after a restart, never starts a second thread.
 
+// A proof run.
 #![forbid(unsafe_code)]
 
 pub mod api;
