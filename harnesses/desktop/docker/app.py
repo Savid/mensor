@@ -5,6 +5,11 @@ from gi.repository import Gtk, GLib, Gdk
 GLib.set_prgname("DesktopFixture")
 GLib.set_application_name("DesktopFixture")
 Gtk.init()
+# A focus ring that fades in when a session presses its first key, and goes
+# seconds later, changes the screen between a test's screenshot and its input.
+still = Gtk.CssProvider()
+still.load_from_data(b"* { outline: none; transition: none; }", -1)
+Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), still, 800)
 w = Gtk.Window(title="Isolated desktop")
 w.set_default_size(320, 200)
 b = Gtk.Button(label="Before")
