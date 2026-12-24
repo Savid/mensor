@@ -85,7 +85,7 @@ const FILL: &str = "function (text) {
 /// Run on what a click lands on: "" when that is a part of `target` or of its label, and else what it is. `target` is
 /// "" when it is in another document.
 const HIT: &str = "function (target) {
-    const hit = this.element || this; // the element whose ::before or ::after it is
+    const hit = this instanceof Node ? this : this.element; // the element whose ::before or ::after it is
     if (target) {
         if (hit.closest?.('label')?.control === target) return '';
         // Of a shadow root the browser made, only the host is told.
@@ -100,20 +100,20 @@ const HIT: &str = "function (target) {
 /// Has the element it is run on note the next move of the pointer over it. `:hover` would not do: it may be left from an
 /// earlier move.
 const EXPECT: &str = "function () {
-    const [on, moved] = [this.element || this, Symbol.for('browser-harness')];
+    const [on, moved] = [this instanceof Node ? this : this.element, Symbol.for('browser-harness')];
     on[moved] = '';
     on.addEventListener('pointermove', () => { on[moved] = 'over'; }, {capture: true, once: true});
 }";
 
 /// Whether the pointer has moved over the element since [`EXPECT`]: "over" when it has.
-const OVER: &str = "function () { return (this.element || this)[Symbol.for('browser-harness')]; }";
+const OVER: &str = "function () { return (this instanceof Node ? this : this.element)[Symbol.for('browser-harness')]; }";
 
 /// Done once the page has drawn twice, and so shows what was done before it.
 pub(crate) const DRAWN: &str =
     "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))";
 
-/// How long a pointer is moved to an element in a frame before no click is given.
-const REACH: Duration = Duration::from_secs(2);
+/// How long an element in a frame is waited for, to be drawn or to have the pointer come to it, before it is refused.
+pub(crate) const REACH: Duration = Duration::from_secs(2);
 
 /// How the browser is started: the startup policy, read.
 #[derive(Clone, Debug)]
@@ -524,20 +524,22 @@ impl Session {
         Ok((under, None))
     }
 
-    /// Moves the pointer to `x` and `y`, where `target` is. Of a frame in a process of its own, the browser knows where it
-    /// is only once it has drawn it there, and until then gives what is done there to the page, or to another place in
-    /// the frame: so the pointer is moved until `target` says it is there. False if a dialog holds it up.
+    /// Moves the pointer to `x` and `y`, where `under` is, for an action on `target`. Of a frame in a process of its own,
+    /// the browser knows where it is only once it has drawn it there, and until then gives what is done there to the
+    /// page, or to another place in the frame: so the pointer is moved until `under` says it is there. False if a dialog
+    /// holds it up.
     fn point(
         &self,
         watch: &mut Watch,
         tab: &Tab,
         target: Ref,
+        under: Ref,
         (x, y): (f64, f64),
     ) -> Result<bool, Fail> {
         let until = self.until.min(Instant::now() + REACH);
-        if target.frame != 0
+        if under.frame != 0
             && self
-                .on_node(watch, tab, target, EXPECT, CallArgument::Value(""))?
+                .on_node(watch, tab, under, EXPECT, CallArgument::Value(""))?
                 .is_none()
         {
             return Ok(false);
@@ -555,10 +557,10 @@ impl Session {
             if self.input(watch, tab, &moved)?.is_none() {
                 return Ok(false);
             }
-            if target.frame == 0 {
+            if under.frame == 0 {
                 return Ok(true);
             }
-            let over = self.on_node(watch, tab, target, OVER, CallArgument::Value(""))?;
+            let over = self.on_node(watch, tab, under, OVER, CallArgument::Value(""))?;
             match over.as_deref() {
                 None => return Ok(false),
                 Some("over") => return Ok(true),
@@ -676,7 +678,7 @@ impl Session {
         }
         trace.push("click", &format!("{target} at {x:.0},{y:.0}"));
         let mut settled = Settled::Done;
-        if !self.point(&mut watch, &tab, under, (x, y))? {
+        if !self.point(&mut watch, &tab, target, under, (x, y))? {
             settled = Settled::Dialog;
         }
         for kind in ["mousePressed", "mouseReleased"] {
@@ -859,7 +861,7 @@ impl Session {
             let at = places.last().map(Place::middle).unwrap_or_default();
             if target.frame != 0 {
                 let (under, _) = self.covered(&mut watch, &tab, target, &places)?;
-                if !self.point(&mut watch, &tab, under, at)? {
+                if !self.point(&mut watch, &tab, target, under, at)? {
                     settled = Settled::Dialog;
                 }
             }

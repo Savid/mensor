@@ -13,7 +13,7 @@ use crate::methods::{
     ScrollIntoViewIfNeeded,
 };
 use crate::outcome::{Dialog, Fail, Outcome, note_lines, refused};
-use crate::session::{DRAWN, READ_LATE, Session};
+use crate::session::{DRAWN, REACH, READ_LATE, Session};
 use crate::settle::Settled;
 use crate::snapshot::{self, Document, Ref};
 use crate::watch::Tab;
@@ -464,7 +464,18 @@ impl Session {
                 // A frame of another process draws by itself, and what is around it shows that later.
                 if places.len() > 1 {
                     for place in &places {
-                        self.send_to(&place.session, &evaluate(DRAWN, true))?;
+                        let drawn = self.client.send_within(
+                            Some(&place.session),
+                            &evaluate(DRAWN, true),
+                            self.left().min(REACH),
+                        );
+                        // The browser draws no frame that is out of view.
+                        drawn.map_err(|why| match self.gone() {
+                            Some(_) => Fail::from(why),
+                            None => refused(format!(
+                                "{target} is not drawn: its frame may be out of view"
+                            )),
+                        })?;
                     }
                 }
                 places.last().map(|place| (target, place.area()))
