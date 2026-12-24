@@ -382,6 +382,13 @@ fn wait_for_text_and_for_quiet() {
     s.call(&["wait", "--ready"]);
     let (_, r) = s.call(&["wait", "--text", "OLD", "--timeout_ms", "100"]);
     assert!(detail(&r).contains("did not come again"), "{r}");
+    // One on a row that says something else meanwhile came again.
+    let again =
+        r"printf 'up'; sleep 0.4; printf '\r\033[Kdown'; sleep 0.4; printf '\r\033[Kup'; sleep 0.4";
+    s.call(&["run", "--timeout_ms", "200", again]);
+    let (_, r) = s.call(&["wait", "--text", "up"]);
+    assert_eq!(reason(&r), "done", "{r}");
+    s.call(&["wait", "--ready"]);
     // A program that has ended still shows its text.
     s.call(&["send", "--quiet_ms", "10", "sleep 0.3; echo B''YE; exit\\r"]);
     std::thread::sleep(std::time::Duration::from_millis(600));
@@ -583,6 +590,19 @@ fn run_works_in_a_repl() {
     );
     // What the line was is on the screen: the trace has no need of it.
     assert_eq!(r["trace"], serde_json::json!([]), "{r}");
+    // What the program starts may ask something, and that is not the REPL's to answer.
+    let s = Session::new("repl-asks");
+    s.call(&["start", "sh"]);
+    let (_, r) = s.call(&["run", "sh -c 'printf \"Delete? \"; read x; echo got $x'"]);
+    assert_eq!(reason(&r), "changed", "{r}");
+    let (code, _) = s.call(&["run", "ls"]);
+    assert_eq!(code, 64);
+    s.call(&["send", "n\\r"]);
+    // Something in it that writes all the while does not hold its answer up.
+    s.call(&["run", "(while sleep 0.05; do echo beat; done) &"]);
+    let (_, r) = s.call(&["run", "echo $((40+2))"]);
+    assert_eq!(reason(&r), "done", "{r}");
+    assert!(view(&r).contains("42\n"), "{r}");
     // One in a shell counts when it has a line editor, as a question there might be taken for the shell's prompt.
     let s = Session::new("repl-in-shell");
     s.start_bash();

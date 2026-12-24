@@ -120,8 +120,8 @@ pub struct Vt {
     autowrap: bool,
     /// Characters push the rest of the row along rather than overwrite it.
     insert: bool,
-    /// The program tells what is pasted from what is typed, by the marks around it.
-    bracketed: bool,
+    /// Whether the program tells what is pasted from what is typed, by the marks around it, once it said.
+    bracketed: Option<bool>,
     application_keys: bool,
     /// The last character drawn, which a program may ask to repeat.
     last: Option<char>,
@@ -166,7 +166,7 @@ impl Vt {
             wrap: false,
             autowrap: true,
             insert: false,
-            bracketed: false,
+            bracketed: None,
             application_keys: false,
             last: None,
             saved: Pos::new(0, 0),
@@ -206,6 +206,21 @@ impl Vt {
         for &b in bytes {
             self.byte(b);
         }
+        // A row that says something else is new, though it say the same as before by the time it is told.
+        let mut row = String::new();
+        for y in 0..self.grid.rows() {
+            self.grid.row_text(y, &mut row);
+            if self.is_new(y, row.trim_end())
+                && let Some(told) = self.told.get_mut(usize::from(y))
+            {
+                *told = None;
+            }
+        }
+    }
+
+    /// Whether there is something to tell.
+    pub fn has_news(&self) -> bool {
+        !self.scrolled.is_empty() || self.lines().iter().any(|l| l.new && !l.text.is_empty())
     }
 
     /// The screen's cells.
@@ -237,8 +252,8 @@ impl Vt {
         told != Some(text) && !(text.is_empty() && told.is_some())
     }
 
-    /// Tells what the program wrote and was not told before: the rows that scrolled off, then those on the screen, or all
-    /// of the screen when `whole` is asked for, or a full-screen program shows its own.
+    /// Tells what the program wrote and was not told before: the rows that scrolled off, then those on the screen, with a
+    /// note where others are left out between them, or all of the screen when `whole` is asked for, or a full-screen program shows its own.
     pub fn news(&mut self, whole: bool) -> String {
         let whole = whole || self.alternate();
         let mut news = String::new();
@@ -252,7 +267,7 @@ impl Vt {
         }
         self.scrolled_bytes = 0;
         let mut row = String::new();
-        let mut blank = 0;
+        let (mut blank, mut same) = (0, None);
         for y in 0..self.grid.rows() {
             self.grid.row_text(y, &mut row);
             let text = row.trim_end();
@@ -260,11 +275,16 @@ impl Vt {
                 if text.is_empty() {
                     blank += 1;
                 } else {
+                    if let Some(same @ 1..) = same.replace(0) {
+                        news.extend(["[rows as before: ", &same.to_string(), "]\n"]);
+                    }
                     // Blank rows at the end are not output, but for those above others.
                     news.extend(std::iter::repeat_n('\n', std::mem::take(&mut blank)));
                     news.push_str(text);
                     news.push('\n');
                 }
+            } else if !text.is_empty() {
+                same = same.map(|n| n + 1);
             }
             if let Some(told) = self.told.get_mut(usize::from(y)) {
                 // A row the program has yet to come to is not told by being blank.
@@ -284,8 +304,9 @@ impl Vt {
         self.application_keys
     }
 
-    /// Whether the program asked for what is pasted to be marked as such.
-    pub fn bracketed(&self) -> bool {
+    /// Whether the program asks for what is pasted to be marked as such, or `None` when it never did. A line editor does
+    /// while it takes a line, and no longer while the line runs.
+    pub fn bracketed(&self) -> Option<bool> {
         self.bracketed
     }
 
@@ -578,7 +599,7 @@ impl Vt {
         match mode {
             1 => self.application_keys = on,
             7 => self.autowrap = on,
-            2004 => self.bracketed = on,
+            2004 => self.bracketed = Some(on),
             47 | 1047 | 1049 => self.show_alternate(on),
             _ => {}
         }
@@ -1043,6 +1064,10 @@ mod tests {
         // A row that changed is told again, and one that is only drawn again is not.
         vt.feed(b"\rfive\r\nsix\x1b[1;1Hfour");
         assert_eq!(vt.news(false), "five\nsix\n");
+        // One that said something else meanwhile is told, and that rows were left out before it.
+        vt.feed(b"\x1b[1;1H\x1b[Kup\x1b[3;1Hseven");
+        vt.feed(b"\x1b[1;1H\x1b[Kfour\x1b[3;1Hsix\x1b[K");
+        assert_eq!(vt.news(false), "four\n[rows as before: 1]\nsix\n");
         // A row told before it scrolls off is not told again, and neither is what an inner region scrolls away.
         vt.feed(b"\x1b[3;4H\r\nseven\x1b[2;3r\x1b[3;1H\n");
         assert_eq!(vt.news(false), "seven\n");

@@ -22,7 +22,7 @@ tty-harness schema                           # every command and its bounded inp
 Options go before the operand: all that follows it is typed.
 
 A reply shows what the program wrote that no reply showed before: the rows that scrolled off, the newest 16 KiB of them,
-then those on the screen that say something new. A full-screen program's screen is shown whole, as `look` shows any.
+then those on the screen that say something new, with a note where rows between them are left out. A full-screen program's screen is shown whole, as `look` shows any.
 
 With `--json` every reply is the contract's envelope: `view` is that text; `facts` holds `running`, `ctty`, `cursor`,
 `shell`, `at_prompt`, `waiting`, the `Known` values `last_exit`, `cwd` and `title`, and, once the program has ended, its
@@ -58,9 +58,10 @@ a read of the terminal, or, when it takes keys, in a `poll` (`/proc/PID/task/*/s
 - One that polls before it reads a line, as `read -t` and Node's `process.stdin` do, is not seen to wait.
 
 `run` goes by this in a REPL, such as Python's, psql or gdb, started as the program or from a shell: it waits until the REPL
-takes keys again. An exit status is only an integrated shell's to give. In a shell, a REPL counts when it asks for pastes to
-be marked, as most do and Node's does not: anything else might be a question. A block in Python ends with an empty line, as
-when it is typed.
+takes keys again. An exit status is only an integrated shell's to give. A question that something in the REPL asks is not
+taken for its prompt, as a REPL with a line editor asks for pastes to be marked only while it takes a line. One without,
+such as Node's, Python's before 3.13, or `sh`, counts when it is the program that was started. A block in Python ends with
+an empty line, as when it is typed.
 
 A program runs on between requests: a thread reads what it writes, and answers what it asks its terminal.
 

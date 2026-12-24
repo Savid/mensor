@@ -268,6 +268,15 @@ impl Pty {
             .then_some(input)
     }
 
+    /// Whether the program itself reads a line, and not one that it started.
+    pub fn reads_line(&self) -> bool {
+        let task = format!("/proc/{}/task", self.pid());
+        let threads = std::fs::read_dir(task).into_iter().flatten().flatten();
+        threads
+            .map(|thread| self.asks(&thread.path(), false, Input::Line))
+            .any(|asks| asks == Some(true))
+    }
+
     /// Whether the thread at `proc` sleeps until something is typed: in a read of the terminal, or, but for a line it
     /// would see typed, in a call that waits on several files. Only the `first` of a process counts there, as others wait
     /// for work in such calls. `None` when that cannot be seen.
