@@ -324,6 +324,73 @@ pub(crate) struct AxTree {
     pub(crate) nodes: Vec<AxNode>,
 }
 
+/// Every document of a session's process as it is laid out, with the pointer's shape over each node.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CaptureSnapshot {
+    pub(crate) computed_styles: [&'static str; 1],
+}
+method!("DOMSnapshot.captureSnapshot", CaptureSnapshot => Captured);
+
+/// Nodes are named by their place in their document's lists, and strings by theirs in `strings`.
+#[derive(Deserialize)]
+pub(crate) struct Captured {
+    pub(crate) documents: Vec<LaidOut>,
+    pub(crate) strings: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LaidOut {
+    pub(crate) nodes: NodeTree,
+    pub(crate) layout: LayoutTree,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NodeTree {
+    /// -1 for the document.
+    pub(crate) parent_index: Vec<i64>,
+    pub(crate) node_type: Vec<u8>,
+    pub(crate) backend_node_id: Vec<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LayoutTree {
+    pub(crate) node_index: Vec<usize>,
+    /// The styles asked for: none for a text.
+    pub(crate) styles: Vec<Vec<usize>>,
+}
+
+impl Captured {
+    /// The elements the pointer becomes a hand over, but for those that only take it from the one they are in.
+    pub(crate) fn clickable(&self) -> Vec<i64> {
+        let mut found = Vec::new();
+        for LaidOut { nodes, layout } in &self.documents {
+            let mut hand = vec![None; nodes.backend_node_id.len()];
+            for (&node, styles) in layout.node_index.iter().zip(&layout.styles) {
+                let cursor = styles.first().and_then(|&style| self.strings.get(style));
+                if let (Some(hand), Some(cursor)) = (hand.get_mut(node), cursor) {
+                    *hand = Some(cursor == "pointer");
+                }
+            }
+            // A parent comes before its children. One that is not laid out, such as a shadow root, is as its own.
+            for node in 0..hand.len() {
+                let parent = nodes.parent_index.get(node).copied();
+                let parent = parent.and_then(|parent| *hand.get(usize::try_from(parent).ok()?)?);
+                if hand[node] == Some(true)
+                    && parent != Some(true)
+                    && nodes.node_type.get(node) == Some(&1)
+                {
+                    found.push(nodes.backend_node_id[node]);
+                }
+                hand[node] = hand[node].or(parent);
+            }
+        }
+        found
+    }
+}
+
 // DOM
 
 #[derive(Serialize)]

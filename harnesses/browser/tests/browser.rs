@@ -165,6 +165,12 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
             "<select aria-label=\"Fruit\" onchange=\"document.title = value\"><option>Apple</option>\
              <option>Pear</option></select><input aria-label=\"Day\" type=\"date\">",
         )),
+        // Controls as many a web app makes them: of plain elements, known by their pointer.
+        "/app" => ok(page(
+            "App",
+            "<div style=\"cursor: pointer\" onclick=\"document.title = 'Chosen'\"><i>Choice</i></div>\
+             <div style=\"cursor: pointer; visibility: hidden\">Unseen</div>",
+        )),
         "/frame" => ok(page(
             "Framed",
             &format!("<h1>Framed</h1><iframe src=\"http://localhost:{port}/elsewhere\"></iframe>"),
@@ -667,6 +673,19 @@ fn a_click_says_what_took_it_and_wait_reads_a_line_as_a_person_does() {
         "wait",
         json!({"text": "button", "timeout_ms": 300}),
     );
+}
+
+#[test]
+fn plain_elements_that_act_as_controls_are_used_as_controls() {
+    needs_chromium();
+    let (mut h, port) = start("app", json!({}));
+    let page = h.ok(
+        "open",
+        json!({"url": format!("http://127.0.0.1:{port}/app")}),
+    );
+    assert!(page.matches("clickable").count() == 1, "{page}");
+    let chosen = h.ok("click", json!({"ref": ref_of(&page, "clickable")}));
+    assert!(chosen.starts_with("tab t1: \"Chosen\""), "{chosen}");
 }
 
 /// The lines under the frame titled `title`.

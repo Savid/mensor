@@ -8,8 +8,8 @@ use harness_kit::{Known, Reason, Trace};
 use serde_json::Value;
 
 use crate::methods::{
-    Area, CallArgument, CallFunctionOn, Clip, DescribeNode, Evaluate, Evaluated, GetBoxModel,
-    GetContentQuads, GetFullAxTree, GetLayoutMetrics, GetTargetInfo, ResolveNode,
+    Area, CallArgument, CallFunctionOn, CaptureSnapshot, Clip, DescribeNode, Evaluate, Evaluated,
+    GetBoxModel, GetContentQuads, GetFullAxTree, GetLayoutMetrics, GetTargetInfo, ResolveNode,
     ScrollIntoViewIfNeeded,
 };
 use crate::outcome::{Dialog, Fail, Outcome, note_lines, refused};
@@ -229,12 +229,13 @@ impl Session {
                 nodes: tree.nodes,
             },
         );
+        let clickable = self.clickable(tab, &documents);
         self.header(out, tab, trace)?;
         let mut from = from.unwrap_or(last);
-        let mut snapshot = snapshot::render(&documents, from, self.limits);
+        let mut snapshot = snapshot::render(&documents, &clickable, from, self.limits);
         if from == last && from >= snapshot.lines {
             from = 0;
-            snapshot = snapshot::render(&documents, from, self.limits);
+            snapshot = snapshot::render(&documents, &clickable, from, self.limits);
         }
         out.facts.refs = snapshot.refs.len();
         out.facts.lines = snapshot.lines;
@@ -262,6 +263,28 @@ impl Session {
             whole: named.iter().all(Option::is_some),
             documents: named.into_iter().flatten().collect(),
         })
+    }
+
+    /// The elements of `documents` a pointer shows can be clicked, whatever their role: none of a process that does not
+    /// say in time.
+    fn clickable(&self, tab: &Tab, documents: &[Document]) -> HashSet<Ref> {
+        let until = Instant::now() + self.reading();
+        let frames: HashSet<u32> = documents.iter().map(|document| document.frame).collect();
+        let mut found = HashSet::new();
+        for frame in frames {
+            let Ok(session) = self.session_of(tab, Ref { frame, node: 0 }) else {
+                continue;
+            };
+            let styles = CaptureSnapshot {
+                computed_styles: ["cursor"],
+            };
+            let left = until.saturating_duration_since(Instant::now());
+            if let Ok(captured) = self.client.send_within(Some(&session), &styles, left) {
+                let nodes = captured.clickable().into_iter();
+                found.extend(nodes.map(|node| Ref { frame, node }));
+            }
+        }
+        found
     }
 
     /// `page`, the document `tab` shows, and those of the frames in it, each after the one it is in.
