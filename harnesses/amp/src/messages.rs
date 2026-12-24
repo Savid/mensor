@@ -2,6 +2,7 @@
 //! keeps only `messageID`, `messageVersion` and `createdAt` stable, so the rest is read leniently: a message's `role`,
 //! and its `content` as a string or as blocks whose `type` is `text` or `tool_use`.
 
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use serde_json::Value;
@@ -11,12 +12,36 @@ use crate::ledger::{self, Entry};
 
 /// The most pages one read follows.
 const PAGES: usize = 40;
+/// The most follow-ups to one thread told from others' messages by their ids.
+const SENDS: u32 = 1000;
+
+/// What the final message establishes when Amp reports idle.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum End {
+    /// No final message for the current turn yet.
+    #[default]
+    Pending,
+    /// The assistant gave a final answer.
+    Answered,
+    /// The last message, or the last tool's result, was cancelled.
+    Interrupted,
+    /// An unfinished assistant block followed by an idle report.
+    Incomplete,
+}
 
 /// What the messages since the last one sent say.
 #[derive(Debug, Default)]
 pub struct Tail {
-    /// The agent's messages after the last one sent end the thread: its turn is over.
-    pub answered: bool,
+    /// The end of the latest turn, only conclusive with a matching idle report.
+    pub end: End,
+    /// Last delivered send in transcript order, which may differ from POST order.
+    pub after: Option<String>,
+    /// Sends that Amp has accepted but has not shown yet.
+    pub missing: BTreeSet<String>,
+    /// A later prompt appeared outside this session.
+    pub external: bool,
+    /// Newest message time, to detect a state from an earlier turn.
+    pub latest: Option<u64>,
     /// The text of the agent's last message after it with text.
     pub reply: String,
     /// The last tool the agent called after it, and its input.
@@ -25,66 +50,109 @@ pub struct Tail {
     pub cursor: Option<String>,
 }
 
-/// Reads `entry`'s thread from the page holding its last message sent; from the start if that page no longer holds
-/// it. `None` if the thread does not hold it yet.
-pub fn tail(api: &Api, entry: &Entry, until: Instant) -> Result<Option<Tail>, Failure> {
-    let after = entry.after.as_deref();
-    let read = |cursor: Option<&str>| since(api, &entry.thread, after, cursor, until);
-    let found = match read(entry.cursor.as_deref()) {
-        Ok(None) | Err(Failure::Status(400, _)) if entry.cursor.is_some() => read(None)?,
+/// Anchor the answer at the last visible send in transcript order, even when a queue is overtaken.
+pub fn tail(api: &Api, entry: &Entry, reported: u64, until: Instant) -> Result<Tail, Failure> {
+    let read = |cursor: Option<&str>| since(api, entry, cursor, until);
+    let (since, tail) = match read(entry.cursor.as_deref()) {
+        Ok((_, ref tail)) if entry.cursor.is_some() && tail.after.is_none() => read(None)?,
+        Err(Failure::Status(400, _)) if entry.cursor.is_some() => read(None)?,
         other => other?,
     };
-    let Some((since, cursor)) = found else {
-        return Ok(None);
-    };
-    // A thread's own first message is a person's; what the agent says follows it.
-    let from = usize::from(after.is_none() && since.first().is_some_and(is_user));
+    let from = usize::from(tail.after.is_some() || since.first().is_some_and(is_user));
     let answer = &since[from.min(since.len())..];
-    let agent = || answer.iter().rev().filter(|m| !is_user(m));
-    Ok(Some(Tail {
-        answered: answer.last().is_some_and(|m| !is_user(m)),
+    // Amp also uses the user role for tool results. Only a new prompt starts another answer.
+    let prompt = answer
+        .iter()
+        .rposition(|m| is_user(m) && !text(m).is_empty());
+    // The anchor is the last of this session's delivered sends, even when delivery was reordered.
+    let external = prompt.is_some();
+    let answer = prompt.map_or(answer, |i| &answer[i + 1..]);
+    let agent = || answer.iter().rev().filter(|m| m["role"] == "assistant");
+    Ok(Tail {
+        // A note of Amp's own, as of a compaction, may follow the last answer.
+        end: answer
+            .iter()
+            .rfind(|m| m["role"] != "info")
+            .map_or(End::Pending, |m| end(m, reported)),
+        external,
+        latest: since.iter().filter_map(created_at).max(),
         reply: agent()
             .map(text)
             .find(|t| !t.trim().is_empty())
             .unwrap_or_default(),
         tool: agent().find_map(tool).unwrap_or_default(),
-        cursor,
-    }))
+        ..tail
+    })
 }
 
-/// Messages since one sent, and the cursor of the page holding it.
-type Found = (Vec<Value>, Option<String>);
+pub(crate) fn created_at(message: &Value) -> Option<u64> {
+    message["createdAt"].as_str().and_then(crate::time::parse)
+}
 
-/// The messages after `after` (all of them if `None`) reading from `cursor`, and the cursor of the page holding it;
-/// `None` if it is not there.
+/// How a turn ends whose last message is `message`, with the state `reported` then. An interrupt can leave a message
+/// marked cancelled, its text whole or not, a cancelled tool's result, which is a user message, or a block still
+/// streaming. A report older than the message says nothing of it.
+fn end(message: &Value, reported: u64) -> End {
+    let blocks = message["content"].as_array().map_or(&[][..], Vec::as_slice);
+    let created = created_at(message);
+    if created.is_some_and(|at| at > reported) {
+        return End::Pending;
+    }
+    if is_user(message)
+        && blocks
+            .iter()
+            .any(|b| b["type"] == "tool_result" && b["run"]["status"] == "cancelled")
+    {
+        return End::Interrupted;
+    }
+    if message["role"] != "assistant" {
+        return End::Pending;
+    }
+    if message["stopReason"] == "cancelled" || message["state"]["type"] == "cancelled" {
+        return End::Interrupted;
+    }
+    if blocks.iter().any(|b| b["blockState"] == "streaming") {
+        return End::Incomplete;
+    }
+    if blocks.iter().any(|b| b["type"] == "tool_use") || text(message).trim().is_empty() {
+        return End::Pending;
+    }
+    End::Answered
+}
+
+/// Keep earlier results visible until their replacement is delivered.
 fn since(
     api: &Api,
-    thread: &str,
-    after: Option<&str>,
+    entry: &Entry,
     start: Option<&str>,
     until: Instant,
-) -> Result<Option<Found>, Failure> {
+) -> Result<(Vec<Value>, Tail), Failure> {
     let mut cursor = start.map(str::to_owned);
-    let mut held = None;
-    let mut found = after.is_none();
+    let mut tail = Tail {
+        missing: entry.pending.clone(),
+        ..Tail::default()
+    };
+    // If the last visible prompt disappears, its predecessor's answer cannot settle it.
+    tail.missing.extend(entry.after.iter().cloned());
     let mut since = Vec::new();
     for _ in 0..PAGES {
-        let page = api.messages(thread, cursor.as_deref(), until)?;
+        let page = api.messages(&entry.thread, cursor.as_deref(), until)?;
         for message in page.items {
-            if after.is_some() && message["messageID"].as_str() == after {
-                found = true;
-                held.clone_from(&cursor);
+            if let Some(id) = message["messageID"].as_str()
+                && tail.missing.remove(id)
+            {
+                tail.after = Some(id.to_owned());
+                tail.cursor.clone_from(&cursor);
                 since.clear();
-            } else if found {
-                since.push(message);
             }
+            since.push(message);
         }
         match page.next {
             Some(next) => cursor = Some(next),
-            None => break,
+            None => return Ok((since, tail)),
         }
     }
-    Ok(found.then_some((since, held)))
+    Err(Failure::HistoryLimit)
 }
 
 /// What a thread whose ledger entry was lost has taken: the follow-ups this harness sent it, known by their ids.
@@ -107,20 +175,27 @@ pub fn taken(api: &Api, thread: &str, until: Instant) -> Result<Taken, Failure> 
     for _ in 0..PAGES {
         let page = api.messages(thread, cursor.as_deref(), until)?;
         for message in page.items.iter().filter(|m| is_user(m)) {
-            let id = message["messageID"].as_str().unwrap_or_default();
-            if id == ledger::message_id(thread, taken.sends, &text(message)) {
-                taken.sends += 1;
-                taken.after = Some(id.to_owned());
-                taken.sent = message["createdAt"].as_str().and_then(crate::time::parse);
-                taken.cursor.clone_from(&cursor);
+            let Some(id) = message["messageID"].as_str().filter(|s| s.len() == 24) else {
+                continue;
+            };
+            if Instant::now() >= until {
+                return Err(Failure::Late);
             }
+            let body = text(message);
+            let Some(n) = (0..SENDS).find(|n| id == ledger::message_id(thread, *n, &body)) else {
+                continue;
+            };
+            taken.sends = taken.sends.max(n + 1);
+            taken.after = Some(id.to_owned());
+            taken.sent = created_at(message);
+            taken.cursor.clone_from(&cursor);
         }
         match page.next {
             Some(next) => cursor = Some(next),
-            None => break,
+            None => return Ok(taken),
         }
     }
-    Ok(taken)
+    Err(Failure::HistoryLimit)
 }
 
 fn is_user(message: &Value) -> bool {

@@ -43,6 +43,8 @@ pub struct Entry {
     pub sent: u64,
     /// The id of the follow-up it now answers; `None` while it answers its first message.
     pub after: Option<String>,
+    /// Accepted sends not yet visible in the transcript. A steer can overtake a queued message.
+    pub pending: std::collections::BTreeSet<String>,
     /// Follow-ups sent.
     pub sends: u32,
     /// The last state seen: `starting` until the agent first reports, then the API's.
@@ -51,8 +53,10 @@ pub struct Entry {
     pub seen: u64,
     /// Whether its turn on the last message sent is over: the thread is waiting for the caller.
     pub settled: bool,
-    /// When the approval it last asked for, already told, was reported.
+    /// When what a wait last told of an unsettled turn was reported: an approval it asked for, or a failure.
     pub told: u64,
+    /// State timestamp before interrupting a delivered turn. A newer idle can end even a silent turn.
+    pub halted: Option<u64>,
     /// The cursor of the page of its messages holding the last one sent, so a read pages from there.
     pub cursor: Option<String>,
 }

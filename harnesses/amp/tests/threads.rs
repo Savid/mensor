@@ -6,7 +6,7 @@ mod fake;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use amp_harness::{Amp, HALT};
+use amp_harness::Amp;
 use fake::{Fake, Trouble};
 use harness_kit::{Harness, Reason, Reply};
 use serde_json::{Map, Value, json};
@@ -388,22 +388,24 @@ fn a_state_reported_before_a_follow_up_does_not_answer_it() {
     // Still idle from before, its first answer the last message: not an answer to the follow-up.
     let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
     assert_eq!(reason(&reply), "bound", "{reply}");
-    // Mid-turn, a tool's result and another's message last: no answer yet, and the agent's words so far.
+    // A later external prompt has no answer yet. Do not attribute earlier progress to it.
     fake.progress(&t);
     let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
     assert_eq!(reason(&reply), "bound", "{reply}");
     let read = run(&mut amp, "thread_read", json!({"thread": t}));
-    assert!(
-        view(&read).ends_with("\nOn it.\n[its last tool call] Bash"),
-        "{read}"
-    );
+    assert!(view(&read).contains("outside this session"), "{read}");
+    assert!(!view(&read).contains("On it."), "{read}");
     // Waiting on a person, reported before the follow-up: no answer either.
     fake.report(&t, "awaiting_approval", "2020-01-01T00:00:00Z");
     assert_eq!(
         reason(&run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}))),
         "bound"
     );
-    // Reported since: the caller is told once, with where to approve and what it asked to run.
+    // A new tool call after the external prompt now needs approval.
+    fake.state().threads[0]
+        .messages
+        .push(json!({"role":"assistant",
+        "content":[{"type":"tool_use", "name":"Edit"}]}));
     fake.report(&t, "awaiting_approval", &fake::now());
     let reply = run(&mut amp, "thread_wait", json!({}));
     assert_eq!(reason(&reply), "changed", "{reply}");
@@ -412,7 +414,7 @@ fn a_state_reported_before_a_follow_up_does_not_answer_it() {
         text.contains("awaiting_approval") && text.contains("approve at https://"),
         "{text}"
     );
-    assert!(text.contains("[its last tool call] Bash"), "{text}");
+    assert!(text.contains("[its last tool call] Edit"), "{text}");
     let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
     assert_eq!(reason(&reply), "bound", "{reply}");
     fake.answer(&t, "added the test");
@@ -480,7 +482,7 @@ fn a_follow_up_sent_again_is_one_message() {
 }
 
 #[test]
-fn a_halt_steers_a_stop_into_a_working_turn_and_is_refused_once_it_is_over() {
+fn a_halt_interrupts_without_sending_a_message_or_claiming_the_turn_has_ended() {
     let fake = Fake::start();
     let dir = Dir::new("halt");
     let mut amp = open(&dir.0, &fake, policy());
@@ -488,23 +490,159 @@ fn a_halt_steers_a_stop_into_a_working_turn_and_is_refused_once_it_is_over() {
     fake.report(&t, "working", &fake::now());
     let reply = run(&mut amp, "thread_halt", json!({"thread": t}));
     assert_eq!(reason(&reply), "done", "{reply}");
-    let last = fake.messages(&t).last().unwrap().clone();
+    assert_eq!(reply["facts"]["settled"], false);
+    let state = fake.state();
+    let request = state.requests.last().unwrap();
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.path, format!("/threads/{t}/interrupt"));
+    assert!(request.body.is_null());
+    assert_eq!(state.threads[0].messages.len(), 1);
+}
+
+#[test]
+fn a_lost_interrupt_is_not_retried_against_a_later_turn() {
+    let fake = Fake::start();
+    let dir = Dir::new("lost-interrupt");
+    let mut amp = open(&dir.0, &fake, policy());
+    let t = started(&mut amp, "h");
+    fake.fail("POST /interrupt", Trouble::Lost);
+    let reply = run(&mut amp, "thread_halt", json!({"thread": t}));
+    assert_eq!(reason(&reply), "error");
     assert_eq!(
-        (last["content"].as_str().unwrap(), &last["steer"]),
-        (HALT, &json!(true))
+        fake.state()
+            .requests
+            .iter()
+            .filter(|r| r.path.ends_with("/interrupt"))
+            .count(),
+        1
     );
-    fake.answer(&t, "stopped");
-    run(&mut amp, "thread_wait", json!({}));
-    // A follow-up just sent: the idle reported a moment before it is the turn before, so the halt goes.
-    send(&mut amp, &t, "one more thing");
-    let reply = run(&mut amp, "thread_halt", json!({"thread": t}));
-    assert_eq!(reason(&reply), "done", "{reply}");
-    fake.answer(&t, "stopped again");
-    run(&mut amp, "thread_wait", json!({}));
-    let messages = fake.messages(&t).len();
-    let reply = run(&mut amp, "thread_halt", json!({"thread": t}));
-    assert_eq!(reason(&reply), "refused", "{reply}");
-    assert_eq!(fake.messages(&t).len(), messages);
+}
+
+#[test]
+fn only_a_working_turn_of_this_session_can_be_interrupted() {
+    let fake = Fake::start();
+    let dir = Dir::new("halt-refused");
+    let mut amp = open(&dir.0, &fake, policy());
+    let t = started(&mut amp, "h");
+    fake.answer(&t, "done");
+    assert_eq!(
+        reason(&run(&mut amp, "thread_halt", json!({"thread":t}))),
+        "refused"
+    );
+    assert!(
+        !fake
+            .state()
+            .requests
+            .iter()
+            .any(|r| r.path.ends_with("/interrupt"))
+    );
+}
+
+#[test]
+fn an_idle_cancelled_tool_ends_a_wait_without_an_assistant_reply() {
+    let fake = Fake::start();
+    let dir = Dir::new("cancelled");
+    let mut amp = open(&dir.0, &fake, policy());
+    let t = started(&mut amp, "h");
+    fake.state().threads[0].messages.extend([
+        json!({"role":"assistant","content":[{"type":"tool_use","name":"shell_command"}]}),
+        json!({"role":"user","content":[{"type":"tool_result","run":{"status":"cancelled","reason":"User canceled"}}],"createdAt":fake::now()}),
+    ]);
+    fake.report(&t, "working", &fake::now());
+    assert_eq!(
+        run(&mut amp, "thread_read", json!({"thread":t}))["facts"]["settled"],
+        false
+    );
+    fake.report(&t, "idle", &fake::now());
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert_eq!(
+        reply["facts"]["threads"][0]["state"]["value"],
+        "interrupted"
+    );
+    assert_eq!(reply["facts"]["threads"][0]["settled"], true);
+    let mut amp = open(&dir.0, &fake, policy());
+    assert_eq!(
+        reason(&run(&mut amp, "thread_read", json!({"thread":t}))),
+        "changed"
+    );
+    send(&mut amp, &t, "resume");
+    fake.answer(&t, "resumed");
+    // A note of Amp's own after it ends nothing and hides nothing.
+    fake.state().threads[0]
+        .messages
+        .push(json!({"role": "info", "content": []}));
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(reason(&reply), "done");
+    assert!(view(&reply).contains("resumed"));
+}
+
+#[test]
+fn only_a_newer_idle_report_can_end_a_partial_reply() {
+    let fake = Fake::start();
+    let dir = Dir::new("partial");
+    let mut amp = open(&dir.0, &fake, policy());
+    let t = started(&mut amp, "h");
+    fake.state().threads[0]
+        .messages
+        .push(json!({"role":"assistant","createdAt":fake::now(),
+      "content":[{"type":"text","text":"part","blockState":"streaming"}]}));
+    fake.report(&t, "idle", "2020-01-01T00:00:00Z");
+    assert_eq!(
+        run(&mut amp, "thread_read", json!({"thread":t}))["facts"]["settled"],
+        false
+    );
+    fake.report(&t, "idle", &fake::now());
+    let reply = run(&mut amp, "thread_read", json!({"thread":t}));
+    assert_eq!(reason(&reply), "changed");
+    assert_eq!(reply["facts"]["state"]["value"], "incomplete");
+    assert!(view(&reply).ends_with("part"));
+    // Marked cancelled, its text is no answer though it is whole.
+    for mark in [
+        json!({"stopReason": "cancelled"}),
+        json!({"state": {"type": "cancelled"}}),
+    ] {
+        let last = fake.state().threads[0].messages.pop().unwrap();
+        let mut message = json!({"role": "assistant", "createdAt": last["createdAt"],
+            "content": [{"type": "text", "text": "part"}]});
+        for (name, value) in mark.as_object().unwrap() {
+            message[name] = value.clone();
+        }
+        fake.state().threads[0].messages.push(message);
+        let reply = run(&mut amp, "thread_read", json!({"thread":t}));
+        assert_eq!(reason(&reply), "changed", "{mark}");
+        assert_eq!(reply["facts"]["state"]["value"], "interrupted", "{mark}");
+    }
+}
+
+#[test]
+fn a_later_prompt_outside_the_session_supersedes_a_cancelled_turn() {
+    let fake = Fake::start();
+    let dir = Dir::new("outside");
+    let mut amp = open(&dir.0, &fake, policy());
+    let t = started(&mut amp, "h");
+    fake.state().threads[0].messages.extend([
+        json!({"role":"assistant","content":"old reply"}),
+        json!({"role":"user","content":[{"type":"tool_result","run":{"status":"cancelled"}}]}),
+        json!({"role":"user","content":[{"type":"text","text":"from Amp"}]}),
+    ]);
+    fake.report(&t, "idle", &fake::now());
+    let reply = run(&mut amp, "thread_read", json!({"thread":t}));
+    assert_eq!(reply["facts"]["settled"], false);
+    assert!(!view(&reply).contains("old reply"));
+    fake.answer(&t, "new answer");
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(reason(&reply), "done");
+    assert!(view(&reply).contains("outside this session"));
+    assert_eq!(reply["facts"]["threads"][0]["external_prompt"], true);
+    assert!(view(&reply).ends_with("new answer"));
+}
+
+#[test]
+fn a_session_cannot_drive_another_thread() {
+    let fake = Fake::start();
+    let dir = Dir::new("other");
+    let mut amp = open(&dir.0, &fake, policy());
     for (command, input) in [
         ("thread_halt", json!({"thread": "T-other"})),
         ("thread_send", json!({"thread": "T-other", "text": "x"})),
@@ -691,4 +829,643 @@ fn a_wait_rides_out_amp_unreached_for_a_round_and_saves_only_what_changed() {
     fake.answer(&t, "done");
     let reply = run(&mut amp, "thread_wait", json!({}));
     assert_eq!(reason(&reply), "done", "{reply}");
+}
+
+/// A working thread that `parent` started.
+fn child(parent: &str, id: &str) -> fake::Thread {
+    fake::Thread {
+        id: id.into(),
+        body: json!({"parentThreadID": parent, "stop": true}),
+        labels: vec![],
+        state: Some(("working".into(), fake::now())),
+        messages: vec![],
+        created: fake::now(),
+    }
+}
+
+fn halt_tree(amp: &mut Amp, root: &str) -> Value {
+    run(amp, "thread_halt", json!({"thread":root,"recursive":true}))
+}
+
+fn interrupts(fake: &Fake) -> Vec<String> {
+    fake.state()
+        .requests
+        .iter()
+        .filter(|r| r.method == "POST" && r.path.ends_with("/interrupt"))
+        .map(|r| r.path.split('/').nth(2).unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_recursive_halt_stops_what_runs_under_a_thread_and_nothing_else() {
+    let fake = Fake::start();
+    let dir = Dir::new("tree");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.answer(&root, "finished");
+    let other = started(&mut amp, "other");
+    fake.state().threads.extend([
+        child(&root, "T-child"),
+        child("T-child", "T-grand"),
+        child(&other, "T-stranger"),
+    ]);
+    fake.answer("T-child", "finished");
+    fake.state().page = Some(1);
+    let reply = halt_tree(&mut amp, &root);
+    assert_eq!(reason(&reply), "done", "{reply}");
+    assert_eq!(reply["facts"]["interrupted"], json!(["T-grand"]));
+    assert_eq!(interrupts(&fake), ["T-grand"]);
+    // A child is no thread of this session's.
+    assert_eq!(reason(&halt_tree(&mut amp, "T-child")), "refused");
+}
+
+#[test]
+fn a_recursive_halt_finds_a_child_that_starts_as_its_parent_is_stopped() {
+    let fake = Fake::start();
+    let dir = Dir::new("late");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.state().threads.push(child(&root, "T-child"));
+    fake.state().late = Some(("T-child".into(), child("T-child", "T-late")));
+    let reply = halt_tree(&mut amp, &root);
+    assert_eq!(reason(&reply), "done", "{reply}");
+    assert_eq!(interrupts(&fake), [&root, "T-child", "T-late"]);
+}
+
+#[test]
+fn a_recursive_halt_goes_on_past_what_fails_and_says_what_may_still_run() {
+    let fake = Fake::start();
+    let dir = Dir::new("partly");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.state()
+        .threads
+        .extend([child(&root, "T-a"), child(&root, "T-b")]);
+    // The root cannot be read, and one child's interrupt has no answer: that one is not sent again.
+    fake.fail("GET /metadata", Trouble::Status(400, "not now".into()));
+    fake.fail("POST /T-a/interrupt", Trouble::Lost);
+    let reply = halt_tree(&mut amp, &root);
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert_eq!(interrupts(&fake), [&root, "T-b", "T-a"]);
+    assert_eq!(reply["facts"]["interrupted"], json!(["T-b", root]));
+    assert!(reply["facts"]["failed"]["T-a"].is_string(), "{reply}");
+
+    // A running thread whose parent is not listed and cannot be looked up may be one of them.
+    fake.state().threads.push(child("T-unlisted", "T-c"));
+    for _ in 0..2 {
+        for _ in 0..3 {
+            fake.fail(
+                "GET /T-unlisted/metadata",
+                Trouble::Status(503, "busy".into()),
+            );
+        }
+    }
+    let reply = halt_tree(&mut amp, &root);
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert!(!interrupts(&fake).contains(&"T-c".to_owned()));
+}
+
+#[test]
+fn an_interrupt_before_the_agent_said_anything_settles_the_thread_once_it_reports_idle_again() {
+    let fake = Fake::start();
+    let dir = Dir::new("silent");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.answer(&root, "done");
+    run(&mut amp, "thread_wait", json!({}));
+    send(&mut amp, &root, "again");
+    run(&mut amp, "thread_halt", json!({"thread": root}));
+    // Still the report of the turn before.
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
+    assert_eq!(reason(&reply), "bound", "{reply}");
+    fake.report(&root, "idle", &fake::now());
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert_eq!(
+        reply["facts"]["threads"][0]["state"]["value"],
+        "interrupted"
+    );
+    // The next follow-up is not taken for interrupted too.
+    send(&mut amp, &root, "and again");
+    fake.report(&root, "idle", &fake::now());
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
+    assert_eq!(reason(&reply), "bound", "{reply}");
+}
+
+#[test]
+fn a_new_prompt_supersedes_a_previous_error_or_approval() {
+    let fake = Fake::start();
+    let dir = Dir::new("manual");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    let other = started(&mut amp, "b");
+    fake.answer(&other, "done");
+    fake.state().threads[0]
+        .messages
+        .push(json!({"role":"user","content":"again","createdAt":"2090-01-01T00:00:00Z"}));
+    fake.report(&root, "error", &fake::now());
+    let reply = run(&mut amp, "thread_read", json!({"thread":root}));
+    assert_eq!(reply["facts"]["settled"], false, "{reply}");
+    fake.report(&root, "awaiting_approval", &fake::now());
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(reason(&reply), "done", "{reply}");
+    assert_eq!(reply["facts"]["threads"][0]["external_prompt"], true);
+    assert_eq!(reply["facts"]["threads"][0]["state"]["value"], "pending");
+}
+
+#[test]
+fn a_failed_interrupt_does_not_consume_an_approval_notification() {
+    let fake = Fake::start();
+    let dir = Dir::new("told");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.report(&root, "awaiting_approval", &fake::now());
+    fake.fail("POST /interrupt", Trouble::Status(500, "lost".into()));
+    assert_eq!(
+        reason(&run(&mut amp, "thread_halt", json!({"thread":root}))),
+        "error"
+    );
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert!(view(&reply).contains("approve at"));
+}
+
+#[test]
+fn an_empty_assistant_placeholder_does_not_complete_a_turn() {
+    let fake = Fake::start();
+    let dir = Dir::new("empty-answer");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.answer(&root, "Working on it");
+    fake.state().threads[0]
+        .messages
+        .push(json!({"role":"assistant","content":[]}));
+    let reply = run(&mut amp, "thread_read", json!({"thread":root}));
+    assert_eq!(reply["facts"]["settled"], false, "{reply}");
+}
+
+#[test]
+fn the_page_limit_cannot_turn_an_old_answer_into_the_latest_one() {
+    let fake = Fake::start();
+    let dir = Dir::new("history-cap");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.answer(&root, "old");
+    run(&mut amp, "thread_read", json!({"thread":root}));
+    {
+        let mut state = fake.state();
+        state.page = Some(1);
+        let messages = &mut state.threads[0].messages;
+        messages.resize(40, json!({"role":"assistant","content":"old"}));
+        messages.push(json!({"role":"user","content":"new"}));
+    }
+    let reply = run(&mut amp, "thread_read", json!({"thread":root}));
+    assert_eq!(reason(&reply), "bound", "{reply}");
+    let list = run(&mut amp, "threads", json!({}));
+    assert_eq!(list["facts"]["threads"][0]["settled"], false);
+}
+
+#[test]
+fn disappearance_during_an_interrupt_releases_the_concurrent_slot() {
+    let fake = Fake::start();
+    let dir = Dir::new("halt-gone");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.fail("POST /interrupt", Trouble::Status(404, "gone".into()));
+    let reply = run(&mut amp, "thread_halt", json!({"thread":root}));
+    assert_eq!(reply["facts"]["settled"], true, "{reply}");
+    assert_eq!(reply["facts"]["state"]["value"], "gone");
+}
+
+#[test]
+fn follow_ups_steer_by_default_and_queue_only_on_request() {
+    let fake = Fake::start();
+    let dir = Dir::new("queue");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    send(&mut amp, &root, "now");
+    run(
+        &mut amp,
+        "thread_send",
+        json!({"thread":root, "queue":true, "text":"later"}),
+    );
+    let messages = fake.messages(&root);
+    assert_eq!(messages[1]["steer"], true);
+    assert_eq!(messages[2]["steer"], false);
+}
+
+#[test]
+fn an_approval_or_a_failure_before_a_follow_up_is_delivered_is_told_once() {
+    let fake = Fake::start();
+    let dir = Dir::new("queue-approval");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    run(
+        &mut amp,
+        "thread_send",
+        json!({"thread": root, "queue":true, "text":"later"}),
+    );
+    fake.state().threads[0].messages.pop();
+    for state in ["awaiting_approval", "error"] {
+        fake.report(&root, state, &fake::now());
+        let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
+        assert_eq!(reason(&reply), "changed", "{reply}");
+        assert_eq!(reply["facts"]["threads"][0]["settled"], false);
+        assert_eq!(
+            reason(&run(&mut amp, "thread_wait", json!({"timeout_ms":1000}))),
+            "bound"
+        );
+    }
+}
+
+#[test]
+fn a_steer_overtaking_a_queue_keeps_ownership_and_send_numbers_after_recovery() {
+    let fake = Fake::start();
+    let dir = Dir::new("overtake");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    run(
+        &mut amp,
+        "thread_send",
+        json!({"thread":root,"queue":true,"text":"later"}),
+    );
+    let queued = fake.state().threads[0].messages.pop().unwrap();
+    send(&mut amp, &root, "now");
+    fake.answer(&root, "steered");
+    let interim = run(&mut amp, "thread_read", json!({"thread":root}));
+    assert_eq!(interim["facts"]["settled"], false, "{interim}");
+    let mut amp = open(&dir.0, &fake, policy());
+    fake.state().threads[0].messages.push(queued);
+    fake.answer(&root, "queued answer");
+    let reply = run(&mut amp, "thread_read", json!({"thread":root}));
+    assert!(view(&reply).contains("queued answer"), "{reply}");
+    assert!(reply["facts"]["external_prompt"].is_null(), "{reply}");
+    std::fs::remove_file(dir.0.join("ledger.json")).unwrap();
+    let mut amp = open(&dir.0, &fake, policy());
+    assert_eq!(started(&mut amp, "a"), root);
+    let before = fake.messages(&root).len();
+    send(&mut amp, &root, "now");
+    assert_eq!(fake.messages(&root).len(), before + 1);
+}
+
+#[test]
+fn a_long_history_cannot_swallow_a_siblings_answer_in_either_order() {
+    let fake = Fake::start();
+    let dir = Dir::new("long-sibling");
+    let mut amp = open(&dir.0, &fake, policy());
+    let long = started(&mut amp, "long");
+    let short = started(&mut amp, "short");
+    fake.state().page = Some(1);
+    fake.state().threads[0]
+        .messages
+        .resize(41, json!({"role":"user","content":"still going"}));
+    fake.report(&long, "idle", &fake::now());
+    for order in [json!([long, short]), json!([short, long])] {
+        send(&mut amp, &short, "answer");
+        fake.answer(&short, "ready");
+        let reply = run(
+            &mut amp,
+            "thread_wait",
+            json!({"threads":order,"timeout_ms":3000}),
+        );
+        assert_eq!(reason(&reply), "done", "{reply}");
+        assert!(view(&reply).contains("ready"), "{reply}");
+        assert!(
+            reply["trace"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["event"] == "history limit" && e["text"] == long)
+        );
+    }
+}
+
+#[test]
+fn a_deep_running_child_is_reached_through_idle_parents() {
+    let fake = Fake::start();
+    let dir = Dir::new("deep");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    let mut parent = root.clone();
+    for n in 0..17 {
+        let id = format!("T-{n}");
+        let mut node = child(&parent, &id);
+        if n < 16 {
+            node.state = Some(("idle".into(), fake::now()));
+        }
+        fake.state().threads.push(node);
+        parent = id;
+    }
+    halt_tree(&mut amp, &root);
+    assert_eq!(interrupts(&fake), [root, parent]);
+}
+
+#[test]
+fn an_unreadable_parent_remains_unresolved_when_the_child_leaves_the_list() {
+    let fake = Fake::start();
+    let dir = Dir::new("unresolved");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.fail(
+        "GET /user/threads",
+        Trouble::Page(json!({"threads":[{"id":"T-child","parentThreadID":"T-hidden"}]})),
+    );
+    fake.fail(
+        "GET /T-hidden/metadata",
+        Trouble::Status(403, "private".into()),
+    );
+    let reply = halt_tree(&mut amp, &root);
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert!(
+        reply["facts"]["unresolved"]["T-child"]
+            .as_str()
+            .unwrap()
+            .contains("T-hidden")
+    );
+    assert_eq!(interrupts(&fake), [root]);
+}
+
+#[test]
+fn a_bad_second_page_does_not_discard_the_children_already_found() {
+    let fake = Fake::start();
+    let dir = Dir::new("bad-page");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.state().threads.push(child(&root, "T-child"));
+    for _ in 0..2 {
+        fake.fail(
+            "GET /user/threads",
+            Trouble::Page(
+                json!({"threads":[{"id":"T-child","parentThreadID":root}],"nextCursor":"c1"}),
+            ),
+        );
+        fake.fail("GET /user/threads", Trouble::Page(json!({})));
+    }
+    let reply = halt_tree(&mut amp, &root);
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert_eq!(interrupts(&fake), [root, "T-child".to_owned()]);
+}
+
+#[test]
+fn a_gone_root_still_has_live_children() {
+    let fake = Fake::start();
+    let dir = Dir::new("gone-root");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.state().threads.clear();
+    fake.state().threads.push(child(&root, "T-child"));
+    let reply = halt_tree(&mut amp, &root);
+    assert_eq!(reason(&reply), "changed");
+    assert_eq!(interrupts(&fake), ["T-child"]);
+}
+
+#[test]
+fn an_interrupt_cannot_settle_an_undelivered_queue() {
+    let fake = Fake::start();
+    let dir = Dir::new("queued-halt");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.report(&root, "working", "2020-01-01T00:00:00Z");
+    run(
+        &mut amp,
+        "thread_send",
+        json!({"thread":root,"queue":true,"text":"later"}),
+    );
+    let queued = fake.state().threads[0].messages.pop().unwrap();
+    run(&mut amp, "thread_halt", json!({"thread":root}));
+    fake.report(&root, "idle", &fake::now());
+    let interim = run(&mut amp, "thread_read", json!({"thread":root}));
+    assert_eq!(interim["facts"]["settled"], false, "{interim}");
+    fake.state().threads[0].messages.push(queued);
+    fake.answer(&root, "queued answer");
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert!(view(&reply).ends_with("queued answer"), "{reply}");
+}
+
+#[test]
+fn a_silent_interruption_can_settle_even_when_the_initial_lookup_fails() {
+    let fake = Fake::start();
+    let dir = Dir::new("silent-lookup");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.fail("GET /metadata", Trouble::Status(400, "cannot read".into()));
+    run(&mut amp, "thread_halt", json!({"thread":root}));
+    fake.report(&root, "idle", &fake::now());
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(
+        reply["facts"]["threads"][0]["state"]["value"],
+        "interrupted"
+    );
+}
+
+#[test]
+fn a_stale_idle_report_cannot_confirm_undated_text() {
+    let fake = Fake::start();
+    let dir = Dir::new("undated");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.answer(&root, "part");
+    fake.state().threads[0].messages[1]
+        .as_object_mut()
+        .unwrap()
+        .remove("createdAt");
+    fake.report(&root, "idle", "2020-01-01T00:00:00Z");
+    let reply = run(&mut amp, "thread_read", json!({"thread":root}));
+    assert_eq!(reply["facts"]["settled"], false);
+    fake.state().threads[0].messages[1]["content"][1]["blockState"] = json!("streaming");
+    fake.report(&root, "idle", &fake::now());
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(reply["facts"]["threads"][0]["state"]["value"], "incomplete");
+}
+
+#[test]
+fn a_sibling_error_does_not_consume_a_ready_answer_in_either_order() {
+    let fake = Fake::start();
+    let dir = Dir::new("sibling-error");
+    let mut amp = open(&dir.0, &fake, policy());
+    let a = started(&mut amp, "a");
+    let b = started(&mut amp, "b");
+    for threads in [json!([a, b]), json!([b, a])] {
+        send(&mut amp, &a, "now");
+        fake.answer(&a, "ready");
+        fake.fail(
+            "GET /T-fake2/metadata",
+            Trouble::Status(400, "unavailable".into()),
+        );
+        let reply = run(
+            &mut amp,
+            "thread_wait",
+            json!({"threads":threads,"timeout_ms":1000}),
+        );
+        assert!(view(&reply).ends_with("ready"), "{reply}");
+    }
+}
+
+#[test]
+fn a_failed_turn_can_end_before_the_send_acknowledgement_arrives() {
+    let fake = Fake::start();
+    let dir = Dir::new("slow-ack");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.state().delay = Some(("POST /messages", Duration::from_millis(2100)));
+    send(&mut amp, &root, "next");
+    let messages = fake.messages(&root);
+    fake.report(&root, "error", messages[1]["createdAt"].as_str().unwrap());
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert_eq!(reply["facts"]["threads"][0]["settled"], true);
+}
+
+#[test]
+fn cyclic_ancestry_does_not_authorize_an_interrupt() {
+    let fake = Fake::start();
+    let dir = Dir::new("parent-cycle");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.state()
+        .threads
+        .extend([child("T-b", "T-a"), child("T-a", "T-b")]);
+    let reply = halt_tree(&mut amp, &root);
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert_eq!(interrupts(&fake), [root]);
+}
+
+#[test]
+fn retrying_a_send_after_its_answer_does_not_age_out_the_answer() {
+    let fake = Fake::start();
+    let dir = Dir::new("retry-answered");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    for _ in 0..3 {
+        fake.fail("POST /messages", Trouble::Lost);
+    }
+    assert_eq!(reason(&send(&mut amp, &root, "again")), "error");
+    // Amp had already answered at acceptance. The lost replies took more than the clock allowance.
+    let at = fake.messages(&root)[1]["createdAt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fake.answer_at(&root, "already done", &at);
+    send(&mut amp, &root, "again");
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(reason(&reply), "done", "{reply}");
+    assert!(view(&reply).ends_with("already done"));
+}
+
+#[test]
+fn an_answer_and_report_on_amps_clock_settle_even_when_our_clock_is_ahead() {
+    let fake = Fake::start();
+    let dir = Dir::new("clock");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.answer_at(&root, "finished", "2025-12-24T00:00:00Z");
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(reason(&reply), "done", "{reply}");
+    assert!(view(&reply).ends_with("finished"));
+}
+
+#[test]
+fn a_missing_queue_cannot_hide_the_running_or_a_later_turn() {
+    let fake = Fake::start();
+    let dir = Dir::new("missing-queue");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    run(
+        &mut amp,
+        "thread_send",
+        json!({"thread":root,"queue":true,"text":"removed"}),
+    );
+    fake.state().threads[0].messages.pop();
+    fake.answer(&root, "first answer");
+    let read = run(&mut amp, "thread_read", json!({"thread":root}));
+    assert_eq!(reason(&read), "changed", "{read}");
+    assert!(view(&read).ends_with("first answer"));
+    let wait = |amp: &mut Amp| run(amp, "thread_wait", json!({"timeout_ms":1000}));
+    let first = wait(&mut amp);
+    assert!(view(&first).ends_with("first answer"), "{first}");
+    assert_eq!(reason(&wait(&mut amp)), "bound");
+    send(&mut amp, &root, "next");
+    fake.answer(&root, "next answer");
+    let next = wait(&mut amp);
+    assert_eq!(reason(&next), "changed", "{next}");
+    assert_eq!(next["facts"]["threads"][0]["settled"], false);
+    assert!(view(&next).ends_with("next answer"), "{next}");
+}
+
+#[test]
+fn a_halt_before_delivery_can_end_a_silent_follow_up() {
+    let fake = Fake::start();
+    let dir = Dir::new("halt-before-delivery");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.report(&root, "working", "2020-01-01T00:00:00Z");
+    send(&mut amp, &root, "next");
+    let deferred = fake.state().threads[0].messages.pop().unwrap();
+    run(&mut amp, "thread_halt", json!({"thread":root}));
+    fake.state().threads[0].messages.push(deferred);
+    fake.report(&root, "idle", &fake::now());
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(
+        reply["facts"]["threads"][0]["state"]["value"], "interrupted",
+        "{reply}"
+    );
+    assert_eq!(reply["facts"]["threads"][0]["settled"], true);
+}
+
+#[test]
+fn losing_a_previously_visible_prompt_cannot_settle_it_with_the_previous_answer() {
+    let fake = Fake::start();
+    let dir = Dir::new("removed-prompt");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.answer(&root, "old answer");
+    send(&mut amp, &root, "next");
+    run(&mut amp, "thread_read", json!({"thread":root}));
+    fake.state().threads[0].messages.pop();
+    fake.report(&root, "idle", &fake::now());
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert_eq!(reply["facts"]["threads"][0]["settled"], false);
+}
+
+#[test]
+fn an_unseen_follow_up_does_not_repeat_the_settled_answer() {
+    let fake = Fake::start();
+    let dir = Dir::new("unseen-follow-up");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.answer_at(&root, "first answer", "2026-01-01T00:00:01Z");
+    let wait = |amp: &mut Amp| run(amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(reason(&wait(&mut amp)), "done");
+    assert_eq!(reason(&send(&mut amp, &root, "again")), "done");
+    fake.state().threads[0].messages.pop();
+    let reply = wait(&mut amp);
+    assert_eq!(reason(&reply), "bound", "{reply}");
+    assert!(!view(&reply).contains("first answer"), "{reply}");
+}
+
+#[test]
+fn a_halt_can_end_a_silent_outside_turn() {
+    let fake = Fake::start();
+    let dir = Dir::new("halt-outside");
+    let mut amp = open(&dir.0, &fake, policy());
+    let root = started(&mut amp, "a");
+    fake.answer_at(&root, "first answer", "2026-01-01T00:00:01Z");
+    let wait = |amp: &mut Amp| run(amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(reason(&wait(&mut amp)), "done");
+    fake.state().threads[0].messages.push(json!({
+        "role":"user","content":"outside","createdAt":"2026-01-01T00:00:02Z"
+    }));
+    fake.report(&root, "working", "2026-01-01T00:00:03Z");
+    assert_eq!(
+        reason(&run(&mut amp, "thread_halt", json!({"thread":root}))),
+        "done"
+    );
+    fake.report(&root, "idle", "2026-01-01T00:00:04Z");
+    let reply = wait(&mut amp);
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    let thread = &reply["facts"]["threads"][0];
+    assert_eq!(thread["state"]["value"], "interrupted");
+    assert_eq!(thread["settled"], true);
+    assert_eq!(thread["external_prompt"], true);
 }

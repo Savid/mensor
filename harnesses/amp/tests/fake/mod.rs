@@ -28,6 +28,8 @@ pub(crate) struct Thread {
 
 /// What a request gets instead of its answer.
 pub(crate) enum Trouble {
+    /// A successful response with a chosen body, including a page that changes between passes.
+    Page(Value),
     /// This status and error, with nothing done.
     Status(u16, String),
     /// Done, then the connection closed with no answer.
@@ -48,6 +50,8 @@ pub(crate) struct State {
     pub delay: Option<(&'static str, Duration)>,
     /// The most items a page holds, below what a request asks.
     pub page: Option<usize>,
+    /// A thread that starts as this one is interrupted.
+    pub late: Option<(String, Thread)>,
 }
 
 fn matches(route: &str, method: &str, path: &str) -> bool {
@@ -102,14 +106,18 @@ impl Fake {
 
     /// The agent answers `thread`'s last message with `text` and goes idle, reporting now.
     pub(crate) fn answer(&self, thread: &str, text: &str) {
+        self.answer_at(thread, text, &now());
+    }
+
+    pub(crate) fn answer_at(&self, thread: &str, text: &str, at: &str) {
         let mut state = self.state();
         let t = state.threads.iter_mut().find(|t| t.id == thread).unwrap();
         let n = t.messages.len();
         t.messages.push(
-            json!({"messageID": format!("M-reply{n}"), "role": "assistant",
+            json!({"messageID": format!("M-reply{n}"), "role": "assistant", "createdAt": at,
             "content": [{"type": "thinking", "thinking": "hm"}, {"type": "text", "text": text}]}),
         );
-        t.state = Some(("idle".into(), now()));
+        t.state = Some(("idle".into(), at.into()));
     }
 
     /// The agent is mid-turn: it said something and ran a tool, and someone else wrote to the thread meanwhile.
@@ -183,9 +191,6 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
         .unwrap()
         .delay
         .filter(|(route, _)| matches(route, &method, &path));
-    if let Some((_, delay)) = delay {
-        std::thread::sleep(delay);
-    }
     let mut s = state.lock().unwrap();
     s.requests.push(Request {
         method: method.clone(),
@@ -199,6 +204,7 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
         .position(|(route, _)| matches(route, &method, &path))
         .map(|at| s.trouble.remove(at).1);
     let (status, answer) = match trouble {
+        Some(Trouble::Page(value)) => (200, value),
         Some(Trouble::Status(code, error)) => (code, json!({"error": error})),
         Some(Trouble::Lost) => {
             let _ = route(&mut s, &method, &path, query, &body);
@@ -233,6 +239,9 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
         None => route(&mut s, &method, &path, query, &body),
     };
     drop(s);
+    if let Some((_, delay)) = delay {
+        std::thread::sleep(delay);
+    }
     let text = answer.to_string();
     let mut stream = stream;
     let _ = write!(
@@ -245,6 +254,9 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
 fn meta(t: &Thread) -> Value {
     let mut m =
         json!({"id": t.id, "creatorUserID": "U-1", "labels": t.labels, "createdAt": t.created});
+    if let Some(parent) = t.body.get("parentThreadID") {
+        m["parentThreadID"] = parent.clone();
+    }
     if let Some((state, at)) = &t.state {
         m["agentState"] = json!({"state": state, "updatedAt": at});
     }
@@ -296,6 +308,24 @@ fn route(s: &mut State, method: &str, path: &str, query: &str, body: &Value) -> 
                 201,
                 json!({"thread": {"id": id, "url": format!("https://ampcode.com/threads/{id}"), "model": "m", "agentMode": "m"}}),
             )
+        }
+        ("POST", ["threads", id, "interrupt"]) => {
+            if !s.threads.iter().any(|t| t.id == *id) {
+                return (404, json!({"error":"no thread"}));
+            }
+            if let Some(t) = s
+                .threads
+                .iter_mut()
+                .find(|t| t.id == *id && t.body["stop"] == true)
+            {
+                t.state = Some(("idle".into(), now()));
+                t.messages.push(json!({"role":"user","content":[{"type":"tool_result","run":{"status":"cancelled"}}]}));
+            }
+            if s.late.as_ref().is_some_and(|(target, _)| target == id) {
+                let (_, late) = s.late.take().unwrap();
+                s.threads.push(late);
+            }
+            (204, Value::Null)
         }
         ("POST", ["threads", id, "messages"]) => {
             let Some(t) = s.threads.iter_mut().find(|t| t.id == *id) else {
