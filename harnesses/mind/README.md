@@ -12,7 +12,7 @@ a lost answer is stored once, and two callers' prompts are never taken for one.
 export MIND_TOKEN=…                                  # one `mensor token --mind NAME` made, for that mind alone
 P='{"url": "http://127.0.0.1:7878", "default_mind": "main"}'
 mind-harness --policy "$P" minds                    # the minds the token reaches, with state, hands and length
-mind-harness --policy "$P" mind_ask 'Sum up what changed in docs/ today'   # gives it and waits, 90 s at most
+mind-harness --policy "$P" mind_ask --timeout_ms 300000 'Sum up docs/'      # gives it and waits; options go first
 mind-harness --policy "$P" mind_wait                # waits on, after a bound
 mind-harness --policy "$P" mind_read --limit 10     # its newest items
 mind-harness --policy "$P" mind_interrupt           # stop its turn
@@ -20,12 +20,13 @@ mind-harness stop
 ```
 
 A mind drives another through a hand that runs this harness. The hand runs it with a cleared environment, so the
-token is passed by name:
+token is passed by name. It is made with the token of the host asked, here `FAR_TOKEN`, not of the one the hand dials.
+Give the hand no other capability: a shell beside the harness could read the token, which can also end the mind.
 
 ```sh
-MIND_TOKEN=$(mensor token --mind main) mensor hand --mind boss --hand minds \
-  --harness mind=/usr/local/bin/mind-harness \
-  --harness-policy mind='{"url": "http://127.0.0.1:7878", "default_mind": "main"}' \
+MIND_TOKEN=$(MENSOR_TOKEN=$FAR_TOKEN mensor token --mind main) mensor hand --mind boss --hand minds \
+  --capabilities '' --harness mind=/usr/local/bin/mind-harness \
+  --harness-policy mind='{"url": "https://far.example.com", "default_mind": "main"}' \
   --harness-env mind=MIND_TOKEN
 ```
 
