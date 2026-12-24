@@ -84,6 +84,17 @@ enum Text {
     Ignored,
 }
 
+/// One line of the screen, which may take several rows.
+#[derive(Debug, Default)]
+pub struct Line {
+    /// What it says.
+    pub text: String,
+    /// The cursor is on it.
+    pub cursor: bool,
+    /// It was written since the screen was last shown.
+    pub unseen: bool,
+}
+
 /// The main screen, kept while a full-screen program shows the alternate one.
 struct Main {
     grid: Grid,
@@ -198,27 +209,22 @@ impl Vt {
         &self.grid
     }
 
-    /// The screen's lines, each with the rows it wrapped into joined, and the one the cursor is on.
-    pub fn lines(&self) -> (String, String) {
-        let (mut all, mut line, mut at) = (String::new(), String::new(), String::new());
+    /// The screen's lines, each with the rows it wrapped into joined, without the blanks at its end.
+    pub fn lines(&self) -> Vec<Line> {
+        let mut lines = Vec::new();
+        let mut line = Line::default();
         let mut row = String::new();
-        let mut here = false;
         for y in 0..self.grid.rows() {
             self.grid.row_text(y, &mut row);
-            line.push_str(&row);
-            here |= y == self.cursor.y;
-            if self.wraps.get(usize::from(y)) == Some(&true) {
-                continue;
+            line.text.push_str(&row);
+            line.cursor |= y == self.cursor.y;
+            line.unseen |= self.unseen.get(usize::from(y)) == Some(&true);
+            if self.wraps.get(usize::from(y)) != Some(&true) {
+                line.text.truncate(line.text.trim_end().len());
+                lines.push(std::mem::take(&mut line));
             }
-            all.push_str(line.trim_end());
-            all.push('\n');
-            if here {
-                line.trim_end().clone_into(&mut at);
-                here = false;
-            }
-            line.clear();
         }
-        (all, at)
+        lines
     }
 
     /// Notes that the screen was shown: a row on it now is not told again when it scrolls off, unless it changes.

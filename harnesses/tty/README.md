@@ -32,8 +32,11 @@ screen before a reply showed them, the newest 16 KiB.
 | `look` | | done |
 | `send` | `paste`, `keys` (operand, escapes `\e \r \n \t \\ \xHH`), `guard`, `quiet_ms`, `timeout_ms` | done once output is quiet, which is not to say the program is; guard (keys after the prompt are not sent); ended; bound, saying how much went |
 | `run` | `line` (operand), `guard`, `timeout_ms` | done with `exit N`; changed when the command waits for input, or the shell ran nothing; guard; bound (still running); ended |
-| `wait` | `ready`, `text`, `gone`, `quiet_ms`, `guard`, `timeout_ms` | done, saying which; changed when the command ends or waits for input before the text comes; guard; ended; bound. With no target: changed once the screen is not the one last shown, at once if it is not already; done at once when an integrated shell is at its prompt with nothing new |
+| `wait` | `ready`, `text`, `new`, `gone`, `quiet_ms`, `guard`, `timeout_ms` | done, saying which; changed when the command ends or waits for input before the text comes; guard; ended; bound. With no target: changed once the screen is not the one last shown, at once if it is not already; done at once when an integrated shell is at its prompt with nothing new |
 | `stop` | | done |
+
+A `run` line, the keys and a paste are each at most 32,768 characters, and a request 64 KiB. The terminal has a limit of its
+own: a program that reads whole lines, as `cat` does, gets at most 4,095 bytes of each.
 
 Exit codes: 0 done, 2 changed, guard or bound, 3 ended, 64 refused, 1 error.
 
@@ -62,7 +65,8 @@ two sessions never touch each other.
 prompt end, command start, command end with its status) and the working directory (OSC 7). Each mark ends in a value made
 for this start, so another shell's marks, or a file that holds some, are not taken for this one's. bash gets
 `--rcfile <session>/bashrc`; zsh gets `ZDOTDIR=<session>/zsh`. `run` needs them: it waits for the command's end mark,
-not for a guess at quiet. A prompt the user's own hook writes anew each time, as starship's and powerlevel10k's do, is marked each time.
+not for a guess at quiet. The line, or several, goes to the shell as one paste, so the user's key bindings do not rewrite
+it. A prompt the user's own hook writes anew each time, as starship's and powerlevel10k's do, is marked each time.
 `--plain`, or arguments that choose other startup files (`--norc`, `--rcfile`, zsh's `-f`, bash's `-l` and `--posix`) or
 a script, leave the shell as it is; `send` and `wait` still work.
 

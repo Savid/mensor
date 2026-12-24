@@ -164,16 +164,17 @@ pub fn integrate(argv: &[String], dir: &Path, clean: bool) -> Option<Integrated>
 const BASH_USER: &str = r#"if [ -f "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
 "#;
 const BASH_CLEAN: &str = "unset HISTFILE PS0 PROMPT_COMMAND\nPS1='$ '\n";
-/// The prompt is marked again before each is shown, as the user's own hook may write it anew every time. A shell started
-/// from this one has none of the functions, so it does not inherit the hook.
+/// The prompt is marked again before each is shown, as the user's own hook may write it anew every time. From bash 5.1 on
+/// each hook in the array is given the command's status, and startup files that are read again set its first element
+/// only: so these go last. A shell started from an older one, which has none of the functions, does not inherit them.
 const BASH_MARKS: &str = r#"__tty_harness_mark() { local s=$?; printf '\033]133;D;%s;KEY\007\033]7;file://%s%s\007' "$s" "${HOSTNAME:-}" "${PWD//%/%25}"; return $s; }
 __tty_harness_prompt() { [[ $PS1 == *KEY* ]] || PS1="$PS1"'\[\033]133;B;$$;KEY\007\]'; }
-if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a'* ]]; then
-  PROMPT_COMMAND=(__tty_harness_mark "${PROMPT_COMMAND[@]}" __tty_harness_prompt)
+if ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 501)); then
+  PROMPT_COMMAND=("${PROMPT_COMMAND[@]:-}" '__tty_harness_mark; __tty_harness_prompt')
 else
   PROMPT_COMMAND=__tty_harness_mark$'\n'"${PROMPT_COMMAND:-}"$'\n'__tty_harness_prompt
+  export -n PROMPT_COMMAND
 fi
-export -n PROMPT_COMMAND
 PS0="\033]133;C;KEY\007${PS0:-}"
 "#;
 
@@ -194,14 +195,15 @@ if [[ -f "${ZDOTDIR:-$HOME}/.zshrc" ]]; then source "${ZDOTDIR:-$HOME}/.zshrc"; 
 "#;
 const ZSH_CLEAN: &str = "unset HISTFILE ZDOTDIR\nPS1='$ '\n";
 /// The prompt's end is marked as the line editor starts, once every hook has written the prompt it wants. It starts for
-/// the rest of an unfinished command too, which is not marked.
-const ZSH_MARKS: &str = r#"__tty_harness_precmd() { local s=$?; print -n "\e]133;D;${s};KEY\a\e]7;file://${HOST}${PWD//\%/%25}\a"; }
+/// the rest of an unfinished command too, which is not marked. Startup files that are read again may take the line
+/// editor's hook away, so each prompt sets it.
+const ZSH_MARKS: &str = r#"__tty_harness_precmd() { local s=$?; print -n "\e]133;D;${s};KEY\a\e]7;file://${HOST}${PWD//\%/%25}\a"; add-zle-hook-widget line-init __tty_harness_line; }
 __tty_harness_preexec() { print -n "\e]133;C;KEY\a"; }
 __tty_harness_line() { if [[ $CONTEXT == start ]]; then print -n "\e]133;B;$$;KEY\a"; fi; }
 typeset -ga precmd_functions preexec_functions
 precmd_functions=(__tty_harness_precmd ${precmd_functions:#__tty_harness_precmd})
 preexec_functions+=(__tty_harness_preexec)
-zmodload zsh/zle && autoload -Uz add-zle-hook-widget && add-zle-hook-widget line-init __tty_harness_line
+zmodload zsh/zle && autoload -Uz add-zle-hook-widget
 "#;
 
 /// Write the session's startup files, whose marks end in `key`. No clean-mode switch is passed to descendants.

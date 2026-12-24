@@ -324,6 +324,13 @@ fn wait_for_text_and_for_quiet() {
     assert_eq!((reason(&r), detail(&r)), ("changed", ended), "{r}");
     let (_, r) = s.call(&["wait", "--text", "OLD "]);
     assert!(detail(&r).contains("already"), "{r}");
+    s.call(&["send", "--quiet_ms", "10", "sleep 0.4; echo O''LD\\r"]);
+    let (_, r) = s.call(&["wait", "--new", "--text", "OLD"]);
+    assert_eq!(reason(&r), "done", "{r}");
+    assert!(
+        view(&r).ends_with("''LD\nOLD\n") || view(&r).ends_with("''LD\nOLD\n$\n"),
+        "{r}"
+    );
     // A program that has ended still shows its text.
     s.call(&["send", "echo BYE; exit\\r"]);
     let (_, r) = s.call(&["wait", "--text", "BYE"]);
@@ -355,10 +362,10 @@ fn output_that_never_stops_holds_up_nothing_else() {
     let started = std::time::Instant::now();
     let (_, r) = s.call(&["run", "(while sleep 0.005; do echo noise; done) &"]);
     assert_eq!(detail(&r), "exit 0", "{r}");
-    let (code, r) = s.call(&["wait", "--text", "noise", "--quiet_ms", "5000"]);
+    let (code, r) = s.call(&["wait", "--new", "--text", "noise", "--quiet_ms", "5000"]);
     assert_eq!(
         (code, detail(&r)),
-        (0, "\"noise\" is already on the screen".to_owned())
+        (0, "\"noise\" is on the screen".to_owned())
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(3));
 }
@@ -436,6 +443,43 @@ fn a_prompt_the_users_own_hook_writes_each_time_is_still_marked() {
         s.call(&["send", "\\x04"]);
         let (_, r) = s.call(&["run", r"printf '\033]133;D;5\007\033]133;B\007'; false"]);
         assert_eq!(detail(&r), "exit 1", "{r}");
+    }
+}
+
+#[test]
+fn commands_are_told_after_the_startup_files_are_read_again() {
+    for (shell, rc) in [
+        (
+            "bash",
+            "PS1='> '\nPROMPT_COMMAND=\"true; $PROMPT_COMMAND\"\n",
+        ),
+        ("bash", "PS1='> '\nPROMPT_COMMAND=true\n"),
+        (
+            "zsh",
+            "PS1='> '\nmine() { :; }\nzle -N zle-line-init mine\n",
+        ),
+    ] {
+        let s = Session::new(&format!("reread-{shell}"));
+        std::fs::write(s.root.join(format!("home/.{shell}rc")), rc).unwrap();
+        s.call(&["start", shell]);
+        let (_, r) = s.call(&["run", &format!(". ~/.{shell}rc")]);
+        assert_eq!(detail(&r), "exit 0", "{rc}: {r}");
+        let (_, r) = s.call(&["run", "(exit 3)"]);
+        assert_eq!(detail(&r), "exit 3", "{rc}: {r}");
+    }
+}
+
+#[test]
+fn run_takes_its_line_as_it_is() {
+    for shell in ["bash", "zsh"] {
+        let s = Session::new(&format!("as-is-{shell}"));
+        // A key of the user's that writes something else, as one that pairs quotes does.
+        std::fs::write(s.root.join("home/.inputrc"), "\"x\": \"rewritten\"\n").unwrap();
+        std::fs::write(s.root.join("home/.zshrc"), "bindkey -s x rewritten\n").unwrap();
+        s.call(&["start", shell]);
+        let (_, r) = s.call(&["run", "cat <<'E'\n\tx\nE\n(exit 5)"]);
+        assert_eq!(detail(&r), "exit 5", "{r}");
+        assert!(view(&r).contains("\n        x\n"), "{r}");
     }
 }
 
