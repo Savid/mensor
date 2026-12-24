@@ -26,6 +26,8 @@ pub enum Failure {
     TooLong,
     /// The last allowed page still had a successor.
     HistoryLimit,
+    /// Threads came without their labels.
+    NoLabels,
 }
 
 impl Failure {
@@ -34,21 +36,40 @@ impl Failure {
         match self {
             Failure::Unreached(_) => true,
             Failure::Status(code, _) => curl::retriable(*code),
-            Failure::NoKey | Failure::Late | Failure::TooLong | Failure::HistoryLimit => false,
+            Failure::NoKey
+            | Failure::Late
+            | Failure::TooLong
+            | Failure::HistoryLimit
+            | Failure::NoLabels => false,
         }
+    }
+
+    /// Whether Amp answered, and so did nothing.
+    pub fn answered(&self) -> bool {
+        matches!(self, Failure::Status(..=499, _))
     }
 
     /// One line for the caller.
     pub fn describe(&self) -> String {
         match self {
-            Failure::NoKey => "AMP_API_KEY is not set for the harness".to_owned(),
+            Failure::NoKey => {
+                "AMP_API_KEY was not set when the harness's daemon started: stop it, and start it \
+with the key set"
+                    .to_owned()
+            }
             Failure::Late => "Amp did not answer in the time given".to_owned(),
-            Failure::Unreached(why) => format!("Amp was not reached: {why}"),
+            Failure::Unreached(why) => format!("Amp gave no usable answer: {why}"),
+            Failure::NoLabels => {
+                "AMP_API_KEY may not read labels, so a key's thread cannot be found: it needs \
+amp.api:threads.contents:read"
+                    .to_owned()
+            }
             Failure::HistoryLimit => "message history exceeds the page limit".to_owned(),
             Failure::TooLong => format!("Amp answered more than {ANSWER_MAX} bytes"),
             Failure::Status(400, why) => {
                 format!("Amp refused the request as malformed (400: {why})")
             }
+            Failure::Status(401, why) => format!("Amp refused AMP_API_KEY (401: {why})"),
             Failure::Status(402, why) => {
                 format!("Amp: the token's owner is out of credits (402: {why})")
             }
@@ -74,8 +95,8 @@ pub struct Meta {
     pub parent: Option<String>,
     /// Whether it is archived: its agent is stopped and it takes no message.
     pub archived: bool,
-    /// Its labels, as Amp keeps them.
-    pub labels: Vec<String>,
+    /// Its labels, as Amp keeps them; `None` if the key may not read them.
+    pub labels: Option<Vec<String>>,
 }
 
 impl Meta {
@@ -93,14 +114,11 @@ impl Meta {
             created: value["createdAt"].as_str().and_then(crate::time::parse),
             parent,
             archived: value["archived"] == true,
-            labels: value["labels"]
-                .as_array()
-                .map(|l| {
-                    l.iter()
-                        .filter_map(|l| l.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default(),
+            labels: value["labels"].as_array().map(|l| {
+                l.iter()
+                    .filter_map(|l| l.as_str().map(str::to_owned))
+                    .collect()
+            }),
         })
     }
 }

@@ -6,7 +6,7 @@ A thread is an Amp agent working on its own in an orb, Amp's cloud sandbox, on o
 `AMP_API_KEY`, which must be a personal access token: the API refuses the CLI's own sign-in with 401.
 
 The harness starts threads, sends them follow-ups, waits for them to settle and reads their answers. It keeps a ledger
-of what it started, so the same `key` never starts a second thread, not even after a restart.
+of what it started, so a `key` used again gives its thread back, after a restart too. See [Keys](#keys) for the limits.
 
 It drives orbs only. To run Amp on this machine, drive the `amp` CLI interactively with
 [tty-harness](../tty): its execute mode (`amp -x`) stalls part way through most turns.
@@ -42,7 +42,7 @@ An exchange, against the test suite's stand-in for Amp's API:
 
 | Command | Input | Stops with |
 |---|---|---|
-| `thread_start` | `prompt` (operand), `project`, `key`, `size`, `model`, `title` | done: the thread, `starting`; refused (the key used before in another project; the day's or the concurrent count reached; no `AMP_API_KEY`); error (Amp's: 400, 401, 402 out of credits, 403, 404, 5xx) |
+| `thread_start` | `prompt` (operand), `project`, `key`, `size`, `model`, `title` | done: the thread, `starting`; refused (the key used before in another project; its last start got no answer in the last two minutes; the day's or the concurrent count reached; no `AMP_API_KEY`); error (Amp's: 400, 401, 402 out of credits, 403, 404, 5xx, or no answer) |
 | `thread_send` | `thread`, `text` (operand), `queue` | done; refused (not a thread of this session; a settled thread while the concurrent count is reached; 409, the thread archived) |
 | `thread_wait` | `threads`, `timeout_ms` (120000, at most 600000), `chars` (4000) | done as soon as one settles idle, with its answer; changed when a follow-up is missing or a turn is interrupted, ends incomplete, fails, is archived, waits for approval or is gone (404, or too long to read); bound (none in time) |
 | `thread_read` | `thread` (operand), `chars`, `timeout_ms` (60000) | done: its state and last answer, or its words so far; changed (interrupted, incomplete, failed, archived, missing follow-up or gone); bound (Amp did not answer in time) |
@@ -64,6 +64,20 @@ A thread with more than 40 pages of messages since the last one sent is not read
 is `bound` on it unless another thread is ready.
 Every status line comes first, then each answer under its thread's id. A thread Amp no longer has, or answers too
 long to read, is `gone`: reported once, then settled, and counted against no cap.
+
+## Keys
+
+A key names one task in one project, among all the sessions of the key's owner. A start under a key used before sends
+nothing: it gives the thread back with the prompt, sandbox, labels and preamble that thread was started with.
+
+The ledger answers first. It keeps the last 200 threads. Past them, or without the ledger, the harness looks for the
+key's label among the 200 threads the owner's list shows first. The list leaves out archived threads, and may miss one
+that is updated meanwhile. A key whose thread it misses starts another. So do two sessions that start a new key at the
+same moment, since Amp's create takes no idempotency key.
+
+A start that gets no answer may still have made its thread, so the harness notes it in the ledger before it asks. For
+two minutes that key starts no other thread, and the start counts towards `max_threads` and `max_concurrent`. The same
+start again finds the thread once Amp lists it.
 
 ## Follow-ups and interrupts
 
@@ -128,11 +142,8 @@ Every thread is `private` and carries the label `mk-<hash of its project and key
   tried up to three times, 1 s apart, within the deadline, never a create.
 - **The ledger.** `ledger.json` (0600) in the session directory, written whole and renamed, and only when it changed:
   each thread's key, project, URL, the follow-ups it has taken, the message it is answering, its last state, and the
-  cursor of the page holding that message. Past 200 threads, the oldest settled ones go. A start under a key in the
-  ledger gives that thread back without asking Amp. A key not in it is looked for among the owner's newest 200
-  threads by its label first, and so is a thread whose create failed unanswered or with a 5xx, so a thread whose
-  start was lost is found again, not started twice: the create endpoint has no idempotency key. A thread found again
-  is read for the follow-ups visible in its messages. Losing the ledger also loses pending IDs and silent
+  cursor of the page holding that message. Past 200 threads, the oldest settled ones go. A thread found again by its
+  label is read for the follow-ups visible in its messages. Losing the ledger also loses pending IDs and silent
   interrupt records. A retry after ledger loss can duplicate a message and a read can show a previous answer.
 - **Settling.** Amp reports a thread's state up to about ten seconds late, and the old state stays until then: a
   thread idle before a follow-up still reads `idle` after it. So `idle` counts only once the thread's messages show how

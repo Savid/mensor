@@ -35,6 +35,9 @@ const SKEW_MS: u64 = 2000;
 /// How long a thread stays stopped before a follow-up it does not show is taken to have been removed, or a turn with no
 /// answer to have ended without one. An idle agent takes a queued message at once.
 const LOST_MS: u64 = 60_000;
+/// How long a start that got no answer keeps its key from starting another thread: Amp may still be making the first, or
+/// not list it yet.
+const UNANSWERED_MS: u64 = 120_000;
 /// How much of an answer a reply holds unless told.
 const REPLY_CHARS: u64 = 4000;
 /// How many pages of the key owner's threads are searched for a key's label.
@@ -59,6 +62,12 @@ struct Policy {
     max_threads: Option<u64>,
     max_concurrent: Option<u64>,
 }
+
+/// Said when a follow-up may have been taken.
+const RESEND: &str = "; the message may have arrived: the same text sent again is not taken twice";
+/// Said when a key gives back a thread started before.
+const UNSENT: &str = "It has the prompt it was started with, and nothing was sent now: thread_send follows it up, and another key starts \
+another thread.";
 
 /// The state of a thread Amp no longer has, or cannot give: it counts as settled, and against no cap.
 const GONE: &str = "gone";
@@ -138,13 +147,13 @@ start one, follow it up, wait for it to settle and read its answer.";
             Spec::new(
                 "thread_start",
                 "Start an Amp thread: an agent that works on its own, in a cloud sandbox on a project. It answers at once with the thread; then `thread_wait` for it. A `key` names the task: starting with a key used \
-before gives that thread back, never a second one.",
+before gives that thread back and sends nothing.",
             )
             .field(Field::text("prompt", "The task, as you would put it to a person.", 1, 20_000).required())
             .field(Field::line("project", "The project, `namespace/name`.", 1, 200).required())
-            .field(Field::line("key", "A name for this task, unique to it: the same key never starts a second thread.", 1, 64).required())
-            .field(Field::line("size", "The orb's size; the project's default if not given.", 1, 40))
-            .field(Field::line("model", "The model; the owner's default if not given.", 1, 100))
+            .field(Field::line("key", "A name for this task, unique in the project among all the account's sessions. Use it again only to find the thread it started.", 1, 64).required())
+            .field(Field::line("size", "The orb's size, such as `a1.small`, `a1.medium` or `a1.large`; the project's default if not given.", 1, 40))
+            .field(Field::line("model", "The model, such as `anthropic/claude-opus-5-5`; the owner's default if not given.", 1, 100))
             .field(Field::line("title", "The thread's title; Amp makes one if not given.", 1, 200))
             .operand("prompt"),
             Spec::new(
@@ -301,7 +310,10 @@ impl Amp {
     fn mine(&self, thread: &str) -> Result<usize, String> {
         self.ledger
             .by_thread(thread)
-            .ok_or_else(|| format!("{thread} is not a thread this session started"))
+            .ok_or_else(|| format!(
+                    "{thread} is not in this session's ledger; if it was started under a key, thread_start with its \
+project and key finds it again"
+                ))
     }
 
     /// Marks the thread at `at` gone: settled, and counted against no cap.
@@ -333,7 +345,6 @@ impl Amp {
     fn start(&mut self, args: &Args) -> Reply {
         let until = Instant::now() + CALL;
         let mut trace = Trace::new();
-        let prompt = args.text("prompt").unwrap_or_default();
         let key = args.text("key").unwrap_or_default();
         let project = args.text("project").unwrap_or_default();
         if let Some(at) = self.ledger.by_key(key) {
@@ -346,7 +357,7 @@ impl Amp {
             }
             trace.push("known", &format!("{key} is {}", entry.thread));
             let view = format!(
-                "{key} was started before: thread {} ({}), {}",
+                "{key} was started before: thread {} ({}), {}. {UNSENT}",
                 entry.thread, entry.url, entry.state
             );
             return Reply::new(Reason::Done, "")
@@ -357,49 +368,32 @@ impl Amp {
         let label = ledger::label(project, key);
         match self.find(&label, until) {
             Ok(Some(meta)) => {
+                if self.ledger.unanswered.contains_key(&label) {
+                    let how =
+                        "was started by the last call, which got no answer, and found by its label";
+                    return self.adopt(meta, key, project, trace, how, until);
+                }
                 let how = "was started before, and found again by its label";
-                return self.adopt(meta, key, project, trace, how, until);
+                let mut reply = self.adopt(meta, key, project, trace, how, until);
+                if reply.reason() == Reason::Done {
+                    let _ = write!(reply.view, "\n{UNSENT}");
+                }
+                return reply;
             }
             Ok(None) => {}
             Err(failure) => return Amp::failed(&failure),
         }
-        if let Some(most) = self.policy.max_threads
-            && self.ledger.started_on_day_of(time::now()) as u64 >= most
-        {
-            return Reply::refused(format!(
-                "{most} threads were started today, the policy's most"
-            ));
+        if let Err(why) = self.may_start(key, &label) {
+            return Reply::refused(why);
         }
-        let unsettled = self.ledger.unsettled() as u64;
-        if self
-            .policy
-            .max_concurrent
-            .is_some_and(|most| unsettled >= most)
-        {
-            return Reply::refused(format!(
-                "{unsettled} threads have not settled, the policy's most at once: thread_wait for one first"
-            ));
-        }
-        let mut labels = self.policy.labels.clone();
-        labels.push(label.clone());
-        let mut body = json!({
-            "project": project,
-            "message": format!("{}{prompt}", self.policy.preamble),
-            "visibility": "private",
-            "labels": labels,
-        });
-        let extra = [
-            ("title", args.text("title").map(str::to_owned)),
-            ("orbSize", args.text("size").map(str::to_owned)),
-            ("model", args.text("model").map(str::to_owned)),
-            ("orbSandbox", self.policy.sandbox.clone()),
-        ];
-        for (name, value) in extra {
-            if let Some(value) = value {
-                body[name] = Value::String(value);
-            }
-        }
+        let body = self.request(args, &label);
+        // Written first, so that a daemon killed before the answer does not start it twice.
         let sent = time::now();
+        self.ledger.unanswered.insert(label.clone(), sent);
+        if let Err(why) = self.save() {
+            self.ledger.unanswered.remove(&label);
+            return Reply::error(format!("nothing was started: {why}"));
+        }
         match self.api.create(&body, until) {
             Ok(created) => {
                 trace.push("created", &created.id);
@@ -419,19 +413,87 @@ impl Amp {
                 };
                 self.record(entry, trace, "started")
             }
+            Err(failure) if failure.answered() => {
+                self.ledger.unanswered.remove(&label);
+                match self.save() {
+                    Ok(()) => Amp::failed(&failure),
+                    Err(why) => Reply::error(why),
+                }
+            }
             // The thread may have been made with its answer lost or too long to read: then it carries the label.
-            Err(failure) if failure.retriable() || matches!(failure, Failure::TooLong) => {
+            Err(failure) => {
                 trace.push("lost", &failure.describe());
                 match self.find(&label, until) {
                     Ok(Some(meta)) => {
                         let how = "started, its answer lost, and found by its label";
                         self.adopt(meta, key, project, trace, how, until)
                     }
-                    _ => Amp::failed(&failure),
+                    _ => Reply::error(format!(
+                        "{}; the thread may have started: start it again with the same key, which finds it",
+                        failure.describe()
+                    ))
+                    .trace(trace),
                 }
             }
-            Err(failure) => Amp::failed(&failure),
         }
+    }
+
+    /// Why a thread may not be started under `key` now, if it may not: its last start may still give one, or the
+    /// policy's counts are reached. A start with no answer counts, as it may be running.
+    fn may_start(&mut self, key: &str, label: &str) -> Result<(), String> {
+        let now = time::now();
+        let age = |at: u64| now.saturating_sub(at);
+        let unanswered = &mut self.ledger.unanswered;
+        unanswered.retain(|_, at| age(*at) < UNANSWERED_MS);
+        if let Some(at) = unanswered.get(label) {
+            return Err(format!(
+                "the last start of {key:?} got no answer, and its thread may still appear: start it again with the same \
+key, which finds it, or starts it from {} s on",
+                (UNANSWERED_MS - age(*at)).div_ceil(1000)
+            ));
+        }
+        let unanswered = unanswered.len();
+        let today = (self.ledger.started_on_day_of(now) + unanswered) as u64;
+        if let Some(most) = self.policy.max_threads.filter(|most| today >= *most) {
+            return Err(format!(
+                "{most} threads were started today, the policy's most"
+            ));
+        }
+        let unsettled = (self.ledger.unsettled() + unanswered) as u64;
+        if self
+            .policy
+            .max_concurrent
+            .is_some_and(|most| unsettled >= most)
+        {
+            return Err(format!(
+                "{unsettled} threads have not settled, the policy's most at once: thread_wait for one first"
+            ));
+        }
+        Ok(())
+    }
+
+    /// What Amp is asked for: the thread of `args`, under the policy, carrying `label`.
+    fn request(&self, args: &Args, label: &str) -> Value {
+        let mut labels = self.policy.labels.clone();
+        labels.push(label.to_owned());
+        let mut body = json!({
+            "project": args.text("project"),
+            "message": format!("{}{}", self.policy.preamble, args.text("prompt").unwrap_or_default()),
+            "visibility": "private",
+            "labels": labels,
+        });
+        let extra = [
+            ("title", args.text("title").map(str::to_owned)),
+            ("orbSize", args.text("size").map(str::to_owned)),
+            ("model", args.text("model").map(str::to_owned)),
+            ("orbSandbox", self.policy.sandbox.clone()),
+        ];
+        for (name, value) in extra {
+            if let Some(value) = value {
+                body[name] = Value::String(value);
+            }
+        }
+        body
     }
 
     /// Takes into the ledger a thread found by its label, with the follow-ups this harness had sent it.
@@ -468,6 +530,9 @@ impl Amp {
     }
 
     fn record(&mut self, entry: Entry, trace: Trace, how: &str) -> Reply {
+        self.ledger
+            .unanswered
+            .remove(&ledger::label(&entry.project, &entry.key));
         let at = self.ledger.add(entry);
         if let Err(why) = self.save() {
             return Reply::error(why);
@@ -488,12 +553,12 @@ impl Amp {
         let mut cursor = None;
         for _ in 0..LOOKUP_PAGES {
             let page = self.api.threads(cursor.as_deref(), until)?;
-            if let Some(meta) = page
-                .items
-                .into_iter()
-                .find(|m| m.labels.iter().any(|l| l == label))
-            {
-                return Ok(Some(meta));
+            for meta in page.items {
+                match &meta.labels {
+                    Some(labels) if labels.iter().any(|l| l == label) => return Ok(Some(meta)),
+                    Some(_) => {}
+                    None => return Err(Failure::NoLabels),
+                }
             }
             match page.next {
                 Some(next) => cursor = Some(next),
@@ -533,17 +598,24 @@ impl Amp {
         let body = json!({"message": text, "messageID": id, "steer": steer});
         let sent = time::now();
         if let Err(failure) = self.api.post(&thread, &body, until) {
-            return self.failed_on(at, &failure);
+            let mut reply = self.failed_on(at, &failure);
+            if matches!(reply.reason(), Reason::Error | Reason::Bound) && !failure.answered() {
+                reply.stopped.detail.push_str(RESEND);
+            }
+            return reply;
         }
         trace.push("sent", &id);
         let entry = &mut self.ledger.threads[at];
+        let before = entry.clone();
         entry.pending.insert(id);
         entry.sent = sent;
         entry.sends += 1;
         entry.settled = false;
         entry.halted = None;
         if let Err(why) = self.save() {
-            return Reply::error(why);
+            // As it was, so that the same text sent again is the same message.
+            self.ledger.threads[at] = before;
+            return Reply::error(why + RESEND);
         }
         let how = if steer {
             ", steer if working"

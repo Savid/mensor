@@ -2,6 +2,7 @@
 //! started again, after a crash or a restart, knows them: a `key` the caller gave once never starts a second
 //! thread, and a follow-up sent again goes under the same idempotency key, which follows from what it has taken.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -20,6 +21,8 @@ pub struct Ledger {
     pub began: u64,
     /// The threads started, oldest first.
     pub threads: Vec<Entry>,
+    /// Starts that have had no answer: the label each thread would carry, and when it was asked for.
+    pub unanswered: BTreeMap<String, u64>,
 }
 
 /// A thread this session started.
@@ -44,7 +47,7 @@ pub struct Entry {
     /// The id of the follow-up it now answers; `None` while it answers its first message.
     pub after: Option<String>,
     /// Accepted sends not yet visible in the transcript. A steer can overtake a queued message.
-    pub pending: std::collections::BTreeSet<String>,
+    pub pending: BTreeSet<String>,
     /// Follow-ups sent.
     pub sends: u32,
     /// The last state seen: `starting` until the agent first reports, then the API's.

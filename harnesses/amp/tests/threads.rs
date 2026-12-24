@@ -110,10 +110,9 @@ fn a_key_never_starts_a_second_thread_not_again_not_after_a_restart_not_with_the
     // A new daemon on the same session: the ledger gives the thread back without asking Amp.
     let mut amp = open(&dir.0, &fake, empty());
     let asked = fake.state().requests.len();
-    assert_eq!(
-        start(&mut amp, "build-fix")["facts"]["thread"],
-        thread.as_str()
-    );
+    let again = start(&mut amp, "build-fix");
+    assert_eq!(again["facts"]["thread"], thread.as_str());
+    assert!(view(&again).contains("nothing was sent"), "{again}");
     assert_eq!(fake.state().requests.len(), asked);
     // The same key in another project is refused, not given this thread.
     let other = json!({"prompt": "p", "project": "acme/app", "key": "build-fix"});
@@ -127,6 +126,7 @@ fn a_key_never_starts_a_second_thread_not_again_not_after_a_restart_not_with_the
     let mut amp = open(&dir.0, &fake, empty());
     let again = start(&mut amp, "build-fix");
     assert_eq!(again["facts"]["thread"], thread.as_str(), "{again}");
+    assert!(view(&again).contains("nothing was sent"), "{again}");
     assert_eq!(
         again["facts"]["url"],
         format!("{}/threads/{thread}", fake.origin())
@@ -182,6 +182,54 @@ fn a_create_whose_answer_was_lost_is_found_by_its_label_not_made_twice() {
         fake.state().threads[0].id.as_str()
     );
     assert_eq!(fake.creates(), 1);
+}
+
+#[test]
+fn a_start_with_no_answer_holds_its_key_and_its_place_until_its_thread_appears() {
+    let fake = Fake::start();
+    let dir = Dir::new("unanswered");
+    let one = || json!({"max_threads": 1});
+    let unlisted = || fake.fail("GET /user/threads", Trouble::Page(json!({"threads": []})));
+    let mut amp = open(&dir.0, &fake, one());
+    unlisted();
+    fake.fail("POST /threads", Trouble::Lost);
+    unlisted();
+    let reply = start(&mut amp, "u");
+    assert_eq!(reason(&reply), "error", "{reply}");
+    let detail = reply["stopped"]["detail"].as_str().unwrap();
+    assert!(detail.contains("may have started"), "{detail}");
+
+    // Not listed yet: neither the key, after a restart too, nor another key starts a second thread.
+    let mut amp = open(&dir.0, &fake, one());
+    for key in ["u", "v"] {
+        unlisted();
+        assert_eq!(reason(&start(&mut amp, key)), "refused", "{key}");
+    }
+    let reply = start(&mut amp, "u");
+    assert_eq!(reply["facts"]["thread"], "T-fake1", "{reply}");
+    assert!(!view(&reply).contains("nothing was sent"), "{reply}");
+    assert_eq!(fake.creates(), 1);
+
+    // An answer that refuses the start frees the key at once.
+    let dir = Dir::new("refused-start");
+    let mut amp = open(&dir.0, &fake, json!({}));
+    fake.fail("POST /threads", Trouble::Status(400, "no such size".into()));
+    assert_eq!(reason(&start(&mut amp, "w")), "error");
+    assert_eq!(reason(&start(&mut amp, "w")), "done");
+}
+
+#[test]
+fn a_key_is_not_looked_for_among_threads_without_their_labels() {
+    let fake = Fake::start();
+    let dir = Dir::new("unlabelled");
+    let mut amp = open(&dir.0, &fake, policy());
+    let threads = json!({"threads": [{"id": "T-x", "creatorUserID": "U-1"}]});
+    fake.fail("GET /user/threads", Trouble::Page(threads));
+    let reply = start(&mut amp, "n");
+    assert_eq!(reason(&reply), "error", "{reply}");
+    let detail = reply["stopped"]["detail"].as_str().unwrap();
+    assert!(detail.contains("threads.contents:read"), "{detail}");
+    assert_eq!(fake.creates(), 0);
 }
 
 #[test]
@@ -544,6 +592,21 @@ fn a_follow_up_sent_again_is_one_message() {
         .map(|m| m["content"].clone())
         .collect();
     assert_eq!(texts, [json!("more"), json!("again"), json!("more")]);
+}
+
+#[test]
+fn a_follow_up_whose_ledger_was_not_saved_is_one_message_when_sent_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = Fake::start();
+    let dir = Dir::new("unsaved");
+    let mut amp = open(&dir.0, &fake, policy());
+    let t = started(&mut amp, "a");
+    let mode = |mode| std::fs::Permissions::from_mode(mode);
+    std::fs::set_permissions(&dir.0, mode(0o500)).unwrap();
+    assert_eq!(reason(&send(&mut amp, &t, "more")), "error");
+    std::fs::set_permissions(&dir.0, mode(0o700)).unwrap();
+    assert_eq!(reason(&send(&mut amp, &t, "more")), "done");
+    assert_eq!(fake.messages(&t).len(), 2);
 }
 
 #[test]
