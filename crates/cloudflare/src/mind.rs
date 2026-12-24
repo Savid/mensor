@@ -467,7 +467,7 @@ impl Mind {
                 self.armed.set(false);
                 let retrying = object.borrow().retrying();
                 match retrying {
-                    Some(wait) => storage.set_alarm(wait).await?,
+                    Some(wait) => storage.set_alarm(wait * 100).await?,
                     None => storage.delete_alarm().await?,
                 }
             }
