@@ -7,13 +7,13 @@ A source is any command, never one the harness knows by name: nothing here is ab
 format. What is told apart in a line is only its numbers and ids (`shape` in `src/digest.rs`), and patterns are matched
 on the lines themselves, never on what a digest makes of them.
 
-A reply never implies more than was looked at. A wait that says nothing matched has passed every line there was, and
-one that says all was steady looked at sources that were up. What is skipped, dropped or cut is named in the reply, and a
+A reply never implies more than was looked at. A wait that says nothing matched has passed every line there was, and one
+that says all was steady looked at sources that were up. What is skipped, dropped or cut is named in the reply, and a
 line that matches is never passed without being shown or counted.
 
 Each source's command leads a session of its own, through `setsid`, so that harness-kit's `stop` finds and kills it when
-the daemon is wedged in a wait, and is started through `setpriv`, so that it dies with the daemon. Its pid is signalled only under the timeline's lock and while the source is `On`: it is
-reaped after that, and may then be another's.
+the daemon is wedged in a wait, and is started through `setpriv`, so that it dies with the daemon. Its pid is signalled
+only under the timeline's lock and while the source is `On`: it is reaped after that, and may then be another's.
 
 | File | What |
 |---|---|

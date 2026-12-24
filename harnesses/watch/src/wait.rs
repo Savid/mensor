@@ -41,37 +41,37 @@ const LOOK_BACK: Duration = Duration::from_millis(300);
 /// How long a source must have printed nothing at the least for that to be told.
 const SILENT_MS: u64 = 200;
 
-/// What a wait looks for: a line of `source`, or of any, that `regex` matches.
+/// What a wait looks for: a line that `regex` matches, of the source `name`, or of `each` whose name begins so.
 struct Pattern {
-    source: Option<String>,
+    name: String,
+    each: bool,
     regex: Regex,
     given: String,
 }
 
 impl Pattern {
-    /// Reads `NAME=REGEX`, where `NAME` is a source's or `*`.
-    fn read(given: &str, state: &mut State) -> Result<Pattern, String> {
-        let source = match given.split_once('=') {
-            Some(("*", _)) => None,
-            Some((name, _)) if state.find(name).is_some() => Some(name.to_owned()),
-            _ => {
-                let names: Vec<&str> = state.sources.iter().map(|s| s.name.as_str()).collect();
-                return Err(format!(
-                    "a pattern is NAME=REGEX, and {given:?} begins with no source's name; the sources are {}, and * is any",
-                    names.join(", ")
-                ));
-            }
-        };
-        let regex = pattern(given.split_once('=').map_or("", |(_, regex)| regex))?;
-        Ok(Pattern {
-            source,
-            regex,
+    /// Reads `NAME=REGEX`, where `NAME` is a source's, or the beginning of some and a `*`.
+    fn read(given: &str, state: &State) -> Result<Pattern, String> {
+        let (name, regex) = given.split_once('=').unwrap_or_default();
+        let begins = name.strip_suffix('*');
+        let read = Pattern {
+            name: begins.unwrap_or(name).to_owned(),
+            each: begins.is_some(),
+            regex: pattern(regex)?,
             given: given.to_owned(),
-        })
+        };
+        if state.sources.iter().any(|s| read.of(&s.name)) {
+            return Ok(read);
+        }
+        let names: Vec<&str> = state.sources.iter().map(|s| s.name.as_str()).collect();
+        Err(format!(
+            "a pattern is NAME=REGEX, and {given:?} begins with no source's name; the sources are {}, and * is any",
+            names.join(", ")
+        ))
     }
 
     fn of(&self, source: &str) -> bool {
-        self.source.as_deref().is_none_or(|s| s == source)
+        source == self.name || self.each && source.starts_with(&self.name)
     }
 
     fn matches(&self, source: &str, entry: &Entry) -> bool {
@@ -96,8 +96,8 @@ struct Wanted {
 }
 
 impl Wanted {
-    fn read(args: &Args, state: &mut State, began: u64) -> Result<Wanted, String> {
-        let mut patterns = |field: &str| -> Result<Vec<Pattern>, String> {
+    fn read(args: &Args, state: &State, began: u64) -> Result<Wanted, String> {
+        let patterns = |field: &str| -> Result<Vec<Pattern>, String> {
             let given = args.texts(field).into_iter();
             given.map(|g| Pattern::read(g, state)).collect()
         };
@@ -238,7 +238,7 @@ impl Wanted {
             return None;
         }
         for (i, pattern) in self.patterns.iter().enumerate() {
-            let named = |s: &&Source| s.probed() && pattern.source.as_ref() == Some(&s.name);
+            let named = |s: &&Source| s.probed() && !pattern.each && pattern.name == s.name;
             let Some(source) = state.sources.iter().find(named) else {
                 continue;
             };
@@ -585,7 +585,7 @@ pub(crate) fn wait(timeline: &Timeline, args: &Args) -> Reply {
     if state.sources.is_empty() {
         return Reply::refused("there is no source to wait for; add one");
     }
-    let wanted = match Wanted::read(args, &mut state, timeline.now()) {
+    let wanted = match Wanted::read(args, &state, timeline.now()) {
         Ok(wanted) => wanted,
         Err(why) => return Reply::refused(why),
     };

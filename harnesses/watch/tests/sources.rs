@@ -127,6 +127,19 @@ fn sources_ready_in_another_order_are_each_waited_for() {
 }
 
 #[test]
+fn a_name_with_a_star_stands_for_the_sources_that_begin_so() {
+    let mut s = open(json!({}));
+    s.add("my-web", "echo ready; exec sleep 50");
+    s.until("ready");
+    s.add("web-1", "exec sleep 50");
+    s.add("web-2", "sleep 0.2; echo ready; exec sleep 50");
+    let (reason, detail, _) = s.wait(json!({"match": ["web-*=ready"], "timeout_ms": 5000}));
+    assert_eq!(reason, "done", "{detail}");
+    assert!(detail.starts_with("web-2 matched"), "{detail}");
+    assert_eq!(s.wait(json!({"match": ["my-web=ready"]})).0, "done");
+}
+
+#[test]
 fn a_steady_stretch_is_broken_by_a_match_or_an_end() {
     let mut s = open(json!({}));
     s.add("api", "sleep 0.1; echo 'ERROR one'; exec sleep 50");
