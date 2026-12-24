@@ -12,13 +12,86 @@
 //!
 //! A ref is `r` and the node's `backendDOMNodeId`, which stays the same for
 //! as long as the element does, so a ref from an earlier snapshot of the
-//! same page still works.
+//! same page still works. What a frame shows is under the frame's line. A
+//! frame of another site is a process of its own, whose nodes have numbers
+//! of their own: a ref in it is `f2r15`.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write;
+use std::fmt::{self, Write};
 
 use serde::Deserialize;
 use serde_json::Value;
+
+/// An element of a page: its node, in the page's own process (`frame` 0) or in that of a frame of another site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Ref {
+    pub(crate) frame: u32,
+    pub(crate) node: i64,
+}
+
+impl Ref {
+    /// The element `text` names, brackets or not.
+    pub(crate) fn parse(text: &str) -> Option<Ref> {
+        let text = text.trim().trim_start_matches('[').trim_end_matches(']');
+        let (frame, node) = text.split_once(['r', 'R']).unwrap_or(("", text));
+        let frame = match frame {
+            "" => 0,
+            frame => frame.strip_prefix(['f', 'F'])?.parse().ok()?,
+        };
+        let node = node.parse().ok()?;
+        Some(Ref { frame, node })
+    }
+}
+
+impl fmt::Display for Ref {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.frame != 0 {
+            write!(f, "f{}", self.frame)?;
+        }
+        write!(f, "r{}", self.node)
+    }
+}
+
+/// What one document of a page shows.
+#[derive(Debug)]
+pub(crate) struct Document {
+    /// The process its nodes are in, as in [`Ref`].
+    pub(crate) frame: u32,
+    /// The frame element it is in, or `None` for the page's own.
+    pub(crate) owner: Option<Ref>,
+    /// Its tree: empty if it could not be read.
+    pub(crate) nodes: Vec<AxNode>,
+}
+
+impl Document {
+    fn root(&self) -> Option<&AxNode> {
+        let top = self.nodes.iter().find(|n| n.parent_id.is_none());
+        top.or_else(|| self.nodes.first())
+    }
+
+    /// The document itself, as a node.
+    pub(crate) fn node(&self) -> Option<Ref> {
+        let node = self.root()?.backend_dom_node_id?;
+        Some(Ref {
+            frame: self.frame,
+            node,
+        })
+    }
+
+    /// The frames it shows.
+    pub(crate) fn frames(&self) -> Vec<Ref> {
+        self.nodes
+            .iter()
+            .filter(|node| !node.ignored && text_of(node.role.as_ref()).starts_with("Iframe"))
+            .filter_map(|node| {
+                Some(Ref {
+                    frame: self.frame,
+                    node: node.backend_dom_node_id?,
+                })
+            })
+            .collect()
+    }
+}
 
 /// One node of `Accessibility.getFullAXTree`.
 #[derive(Clone, Debug, Deserialize)]
@@ -72,7 +145,7 @@ pub(crate) struct Snapshot {
     /// The lines shown, and a note of any left out.
     pub(crate) text: String,
     /// Every ref in the whole tree, shown or not.
-    pub(crate) refs: HashSet<i64>,
+    pub(crate) refs: HashSet<Ref>,
     /// Every element, a line each, its text and address whole, to look for text in, and for a change.
     pub(crate) whole: String,
     /// What the page says, without this harness's words for it: its running text, then each name and value.
@@ -160,24 +233,26 @@ struct Line {
     has_ref: bool,
 }
 
-/// Renders `nodes`, starting at line `from` of the whole rendering.
-pub(crate) fn render(nodes: &[AxNode], from: usize, limits: Limits) -> Snapshot {
-    let by_id: HashMap<&str, &AxNode> = nodes.iter().map(|n| (n.node_id.as_str(), n)).collect();
+/// Renders a page's `documents`, starting at line `from` of the whole rendering.
+pub(crate) fn render(documents: &[Document], from: usize, limits: Limits) -> Snapshot {
+    let trees: HashMap<Option<Ref>, Tree> = documents
+        .iter()
+        .map(|document| {
+            let nodes = document.nodes.iter();
+            let by_id = nodes.map(|n| (n.node_id.as_str(), n)).collect();
+            (document.owner, Tree { document, by_id })
+        })
+        .collect();
     let mut walk = Walk {
-        by_id: &by_id,
+        trees: &trees,
+        tree: None,
         lines: Vec::new(),
         refs: HashSet::new(),
         whole: String::new(),
         texts: String::new(),
         names: String::new(),
     };
-    if let Some(root) = nodes
-        .iter()
-        .find(|n| n.parent_id.is_none())
-        .or_else(|| nodes.first())
-    {
-        walk.node(root, 0, "", 0);
-    }
+    walk.document(None, 0, 0);
 
     let total = walk.lines.len();
     let mut text = String::new();
@@ -223,16 +298,53 @@ pub(crate) fn render(nodes: &[AxNode], from: usize, limits: Limits) -> Snapshot 
     }
 }
 
+/// A document, and its nodes by their ids.
+struct Tree<'a> {
+    document: &'a Document,
+    by_id: HashMap<&'a str, &'a AxNode>,
+}
+
 struct Walk<'a> {
-    by_id: &'a HashMap<&'a str, &'a AxNode>,
+    /// Each document by the frame element it is in.
+    trees: &'a HashMap<Option<Ref>, Tree<'a>>,
+    /// The one being walked.
+    tree: Option<&'a Tree<'a>>,
     lines: Vec<Line>,
-    refs: HashSet<i64>,
+    refs: HashSet<Ref>,
     whole: String,
     texts: String,
     names: String,
 }
 
 impl Walk<'_> {
+    /// Adds the lines of the document in `owner`, if one is there.
+    fn document(&mut self, owner: Option<Ref>, depth: usize, level: usize) {
+        let Some(tree) = self.trees.get(&owner) else {
+            return;
+        };
+        let around = self.tree.replace(tree);
+        if let Some(root) = tree.document.root() {
+            self.node(root, depth, "", level);
+        } else if owner.is_some() {
+            let text = "(this frame could not be read)".to_owned();
+            let _ = writeln!(self.whole, "{text}");
+            self.lines.push(Line {
+                depth,
+                text,
+                has_ref: false,
+            });
+        }
+        self.tree = around;
+    }
+
+    /// The name of `node` in the document being walked.
+    fn named(&self, node: &AxNode) -> Option<Ref> {
+        Some(Ref {
+            frame: self.tree?.document.frame,
+            node: node.backend_dom_node_id?,
+        })
+    }
+
     /// Adds the lines of `node` and its children at `depth`. `above` is the
     /// name of the nearest node shown above it, if it is shown whole.
     fn node(&mut self, node: &AxNode, depth: usize, above: &str, level: usize) {
@@ -296,10 +408,10 @@ impl Walk<'_> {
             let _ = write!(self.whole, " {state}");
         }
         let active = ACTIVE.contains(&role) || flag(node, "focusable");
-        let id = node.backend_dom_node_id.filter(|_| active);
+        let id = self.named(node).filter(|_| active);
         if let Some(id) = id {
             self.refs.insert(id);
-            let _ = write!(line, " [r{id}]");
+            let _ = write!(line, " [{id}]");
         }
         if role == "link"
             && let Some(url) = property(node, "url").and_then(Value::as_str)
@@ -334,9 +446,12 @@ impl Walk<'_> {
 
     fn children(&mut self, node: &AxNode, depth: usize, above: &str, level: usize) {
         for id in &node.child_ids {
-            if let Some(child) = self.by_id.get(id.as_str()) {
+            if let Some(child) = self.tree.and_then(|tree| tree.by_id.get(id.as_str())) {
                 self.node(child, depth, above, level + 1);
             }
+        }
+        if let Some(owner) = self.named(node) {
+            self.document(Some(owner), depth, level + 1);
         }
     }
 }
@@ -427,13 +542,36 @@ fn pieces(text: &str, max: usize) -> Vec<&str> {
 mod tests {
     use super::*;
 
-    fn fixture() -> Vec<AxNode> {
+    /// A page of one document.
+    fn page(nodes: Vec<AxNode>) -> [Document; 1] {
+        [Document {
+            frame: 0,
+            owner: None,
+            nodes,
+        }]
+    }
+
+    fn fixture() -> [Document; 1] {
         #[derive(Deserialize)]
         struct Tree {
             nodes: Vec<AxNode>,
         }
         let tree: Tree = serde_json::from_str(include_str!("../tests/fixtures/form.json")).unwrap();
-        tree.nodes
+        page(tree.nodes)
+    }
+
+    #[test]
+    fn a_ref_is_read_as_it_is_shown() {
+        for (text, frame, node) in [("r15", 0, 15), ("f2r15", 2, 15)] {
+            let named = Ref { frame, node };
+            assert_eq!(named.to_string(), text);
+            assert_eq!(Ref::parse(text), Some(named));
+            assert_eq!(Ref::parse(&format!("[{text}]")), Some(named));
+        }
+        assert_eq!(Ref::parse("15"), Ref::parse("r15"));
+        for not in ["", "r", "fr1", "2r15", "fxr1", "button"] {
+            assert_eq!(Ref::parse(not), None, "{not}");
+        }
     }
 
     #[test]
@@ -441,7 +579,10 @@ mod tests {
         let snapshot = render(&fixture(), 0, Limits::default());
         let goldens = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens");
         harness_kit::golden::check(&goldens, "form.snapshot", &snapshot.text).unwrap();
-        assert_eq!(snapshot.refs, HashSet::from([3, 15, 18, 4]));
+        assert_eq!(
+            snapshot.refs,
+            HashSet::from([3, 15, 18, 4].map(|node| Ref { frame: 0, node }))
+        );
     }
 
     #[test]
@@ -461,7 +602,7 @@ mod tests {
         );
         assert!(cut.text.contains("[r15]") && !cut.text.contains("[r18]"));
         // Every ref of the page is known, shown or not.
-        assert!(cut.refs.contains(&18));
+        assert!(cut.refs.contains(&Ref { frame: 0, node: 18 }));
         let rest = render(&nodes, 7, Limits::default());
         assert!(rest.text.starts_with("... 7 lines above"));
         assert!(rest.text.contains("[r18]"));
@@ -515,7 +656,7 @@ mod tests {
                 serde_json::json!({"properties": [{"name": "expanded", "value": {"value": false}}]}),
             ),
         ];
-        let snapshot = render(&nodes, 0, Limits::default());
+        let snapshot = render(&page(nodes), 0, Limits::default());
         assert_eq!(
             snapshot.text,
             "- textbox \"Say \\\"hi\\\"\" value=\"pear\" disabled [r2]\n- button \"Menu\" collapsed [r3]\n"

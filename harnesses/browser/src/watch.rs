@@ -3,7 +3,7 @@
 //! knows the state already holds it. The reader wakes only for the browser's events, and never waits for the
 //! browser: what needs answers runs in a thread of its own.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -15,6 +15,7 @@ use crate::methods::{
     AttachedToTarget, DetachedFromTarget, DialogOpening, DownloadProgress, DownloadWillBegin,
     Enable, FrameEvent, FrameNavigated, RunIfWaitingForDebugger, SetAutoAttach,
 };
+use crate::snapshot::Ref;
 
 /// The most notes kept between two views.
 const KEPT: usize = 20;
@@ -32,7 +33,9 @@ pub(crate) struct Tab {
     pub(crate) loader: String,
     /// Its main frame is loading.
     pub(crate) loading: bool,
-    pub(crate) refs: HashSet<i64>,
+    pub(crate) refs: HashSet<Ref>,
+    /// The elements that show frames of other processes, by the number of each.
+    pub(crate) frames: HashMap<u32, Ref>,
     /// The first line of the document last shown.
     pub(crate) from: usize,
     /// A JavaScript dialog the page opened and no one has answered: its kind and message.
@@ -41,10 +44,22 @@ pub(crate) struct Tab {
     pub(crate) prompt: String,
 }
 
+/// A frame in a process of its own, as one of another site is: a target the harness is attached to, as a tab is.
+#[derive(Clone, Debug)]
+pub(crate) struct Frame {
+    /// What refs in it begin with: another for each document, so that none names an element of the next.
+    pub(crate) number: u32,
+    pub(crate) id: String,
+    pub(crate) session: String,
+    loader: String,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) tabs: Vec<Tab>,
+    pub(crate) frames: Vec<Frame>,
     next: u32,
+    next_frame: u32,
     /// What happened on its own since the caller last read a page, such as a download.
     pub(crate) notes: Vec<String>,
     pub(crate) downloads: Downloads,
@@ -139,7 +154,12 @@ fn take(client: &Client, shared: &Arc<Shared>, event: &Event) {
         }
         "Target.detachedFromTarget" => {
             if let Ok(detached) = DetachedFromTarget::deserialize(params) {
-                shared.change(|state| state.tabs.retain(|tab| tab.session != detached.session_id));
+                shared.change(|state| {
+                    state.tabs.retain(|tab| tab.session != detached.session_id);
+                    state
+                        .frames
+                        .retain(|frame| frame.session != detached.session_id);
+                });
             }
         }
         "Page.frameNavigated" => {
@@ -150,9 +170,18 @@ fn take(client: &Client, shared: &Arc<Shared>, event: &Event) {
                         && tab.target == navigated.frame.id
                         && tab.loader != navigated.frame.loader_id
                     {
-                        tab.loader = navigated.frame.loader_id;
+                        tab.loader.clone_from(&navigated.frame.loader_id);
                         tab.refs.clear();
                         tab.from = 0;
+                    }
+                    let next = state.next_frame + 1;
+                    if let Some(frame) = state.frames.iter_mut().find(|frame| {
+                        Some(frame.session.as_str()) == session && frame.id == navigated.frame.id
+                    }) && frame.loader != navigated.frame.loader_id
+                    {
+                        frame.loader = navigated.frame.loader_id;
+                        frame.number = next;
+                        state.next_frame = next;
                     }
                 });
             }
@@ -237,9 +266,21 @@ fn attach(client: &Client, shared: &Arc<Shared>, attached: AttachedToTarget) {
                 loader: String::new(),
                 loading: false,
                 refs: HashSet::new(),
+                frames: HashMap::new(),
                 from: 0,
                 dialog: None,
                 prompt: String::new(),
+            });
+        });
+    }
+    if kind == "iframe" {
+        shared.change(|state| {
+            state.next_frame += 1;
+            state.frames.push(Frame {
+                number: state.next_frame,
+                id: attached.target_info.target_id.clone(),
+                session: attached.session_id.clone(),
+                loader: String::new(),
             });
         });
     }
@@ -258,6 +299,10 @@ fn attach(client: &Client, shared: &Arc<Shared>, attached: AttachedToTarget) {
                 flatten: true,
             };
             client.post(session, &nested);
+        }
+        if kind == "iframe" {
+            // It tells of each new document in it.
+            client.post(session, &Enable {});
         }
         let enabled = if page {
             client.send_into(session, &Enable {}, &answers).ok()

@@ -207,7 +207,7 @@ impl Harness for Browser {
                 "snapshot",
                 "The current page as text: its accessibility tree, one line an element, each element you can act on \
                  marked with a ref such as [r15]. A long page is cut: ask again with from for the rest, and what acts on \
-                 the page then shows it from there. What is in a frame is not shown: open its URL to read it.",
+                 the page then shows it from there. What a frame shows is under its Iframe line.",
             )
             .field(Field::int("from", "The first line to show.", 0, 1_000_000)),
             loads(
