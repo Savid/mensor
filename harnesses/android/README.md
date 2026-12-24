@@ -84,9 +84,9 @@ While Chrome is in front, and for two minutes after it was last seen, the tab in
 and answer with its headers, cookies, post data and body. `net` lists them (`n17 GET 200 fetch 42 B 3 s ago <address>`)
 and `net 17` shows one. Nothing is changed, blocked or replayed.
 
-A tab Chrome opens while the recorder is connected is held at its start until it is watched, so its page's own request
-is there too. When `launch` starts Chrome itself, there is nothing to connect to yet, and the first requests are missed.
-Chrome lets go of a held tab when the connection closes, however the daemon ends.
+A tab Chrome opens while the recorder is connected is held at its start until it is watched, and Chrome lets go of it
+when the connection closes, however the daemon ends. A tab that `launch` opens may still lack its page's own request;
+when `launch` starts Chrome itself, the first requests are missed. Frames of other sites and workers are not recorded.
 
 It is kept in the session's folder, in `net/`: the newest 200 MiB, a body up to 4 MiB.
 
@@ -110,8 +110,8 @@ one without takes the daemon's. The harness has no list of its own, and no comma
 
 - `deny`: packages never read or worked, nor any under them: `a.b` denies `a.b` and `a.b.c`, not `a.bc`. Everything is
   refused while one owns the app in front, the focused window, any visible window or any element read, and while the
-  list of windows cannot be trusted, as when a title forges lines of it. Back, home and wake go through, so the caller
-  can leave. An action checks again before each step. Denying Chrome refuses `net`.
+  list of windows cannot be trusted, as when a title forges lines of it. Back, home, wake and the launch of another
+  app go through, so the caller can leave. An action checks again before each step. Denying Chrome refuses `net`.
 - `wake`: before each command, wake a screen that is off and take away a lock screen that is not secure, within 2.5 s.
   A PIN, pattern, password or SIM PIN is never got past: the command is refused before anything is pressed.
 - `dark`: before each command, turn the physical panel off, as scrcpy's `--turn-screen-off` does. Apps still draw, and
@@ -189,5 +189,4 @@ with `tests/goldens` (`GOLDENS_WRITE=1` rewrites them).
 After changing the Java, run `helper/build.sh` (JDK 17, and the Android SDK's build-tools 34.0.0 and android-34
 platform; `ANDROID_HOME` defaults to `~/Android/Sdk`) and commit `helper/reader.jar`. CI fails unless the two match.
 
-It depends on std, serde, serde_json, and `rustix` to end a timed-out tool's whole process group. The fallback's PNG
-is written by its own `src/deflate.rs`, which the tests decode with `miniz_oxide`.
+The fallback's PNG is written by its own `src/deflate.rs`, which the tests decode with `miniz_oxide`.

@@ -1885,13 +1885,13 @@ fn net_shows_what_was_recorded_while_chrome_was_in_front_and_runs_as_a_step() {
     );
     assert_eq!(ran.reason(), Reason::Done, "{}", ran.stopped.detail);
     assert!(ran.view.starts_with("n1 GET"), "{}", ran.view);
-    let denied = call_in(
-        &mut phone,
-        r#"{"deny": ["com.android.chrome"]}"#,
-        "net",
-        &[],
-    );
-    assert_eq!(denied.reason(), Reason::Refused);
+    // Denied, Chrome's traffic is not told, nor recorded once a look has met it.
+    let deny = r#"{"deny": ["com.android.chrome"]}"#;
+    for command in ["net", "look"] {
+        let denied = call_in(&mut phone, deny, command, &[]);
+        assert_eq!(denied.reason(), Reason::Refused);
+    }
+    assert!(!net.on());
 }
 
 #[test]
@@ -1916,6 +1916,21 @@ fn typing_stops_when_a_tap_navigates_within_the_same_package() {
     let reply = guarded(&mut phone, "type", &["--element", "e3", "--submit", "Text"]);
     assert_eq!(reply.reason(), Reason::Changed);
     assert_eq!(device(&mut phone).acts().len(), 1);
+}
+
+#[test]
+fn an_error_after_an_act_says_the_act_was_done() {
+    let mut phone = phone();
+    let size = |s: &Screen| s.window.replace("cur=1440x3040", "cur=?");
+    let broken = size(&device(&mut phone).screens[1].1);
+    device(&mut phone).screens[1].1.window = broken;
+    let reply = call(&mut phone, "tap", &["--x", "1", "--y", "1"]);
+    assert_eq!(reply.reason(), Reason::Error);
+    assert!(
+        reply.stopped.detail.starts_with("after 1 of 1 steps ran: "),
+        "{}",
+        reply.stopped.detail
+    );
 }
 
 #[test]

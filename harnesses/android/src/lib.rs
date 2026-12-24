@@ -860,16 +860,16 @@ impl<R: Run> Env for Session<'_, R> {
                 _ => *still = None,
             }
         }
+        // What came in front may not be worked: the steps left are not taken.
+        if let Err(Problem::Refused(why)) = self.policy.may_act(&after.window) {
+            let why = match self.steps - self.done {
+                0 => why,
+                _ => format!("after {} of {} steps ran: {why}", self.done, self.steps),
+            };
+            return Verdict::Stop(Reason::Guard, why);
+        }
         match &self.mode {
             Mode::Act(expect) => {
-                // What the action brought in front may not be worked: the steps left are not taken.
-                if let Err(Problem::Refused(why)) = self.policy.may_act(&after.window) {
-                    let why = match self.steps - self.done {
-                        0 => why,
-                        _ => format!("after {} of {} steps ran: {why}", self.done, self.steps),
-                    };
-                    return Verdict::Stop(Reason::Guard, why);
-                }
                 if after.window.shade() && !before.window.shade() {
                     return Verdict::Stop(
                         Reason::Changed,
@@ -1097,13 +1097,6 @@ impl<R: Run> Phone<R> {
         {
             return Reply::refused(why);
         }
-        // Chrome about to open: its new tab is recorded from its start.
-        if command == "launch"
-            && args.text("package") == Some(page::CHROME)
-            && let Some(net) = &self.net
-        {
-            net.expect();
-        }
         let mut woken = Trace::new();
         let woke = if self.wake {
             match self.wake_up(&mut woken) {
@@ -1116,6 +1109,13 @@ impl<R: Run> Phone<R> {
         };
         if self.dark {
             self.keep_dark(woke, &mut woken);
+        }
+        // Chrome about to open: its new tab is recorded from its start.
+        if command == "launch"
+            && args.text("package") == Some(page::CHROME)
+            && let Some(net) = &self.net
+        {
+            net.expect();
         }
         let mut reply = self.run_command(command, &policy, args);
         if woke {
@@ -1236,7 +1236,7 @@ impl<R: Run> Phone<R> {
     /// Tells the recorder what was last seen: Chrome in front and readable keeps it on.
     fn saw(&self) {
         if let (Some(net), Some(window)) = (&self.net, &self.window) {
-            net.saw(page::readable(window));
+            net.saw(page::readable(window) && self.policy.may_act(window).is_ok());
         }
     }
 
@@ -1583,9 +1583,12 @@ impl<R: Run> Phone<R> {
             _ => outcome.detail,
         };
         let mut refused = reason == Reason::Refused && ran == 0;
-        if reason == Reason::Refused && ran > 0 {
-            reason = Reason::Guard;
+        if ran > 0 && matches!(reason, Reason::Refused | Reason::Error) {
+            // What was done is said here too: a caller may see no more of an error.
             detail = format!("after {ran} of {total} steps ran: {detail}");
+            if reason == Reason::Refused {
+                reason = Reason::Guard;
+            }
         }
         if reason == Reason::Error && !reads {
             self.elements = Known::Unknown;
@@ -1660,6 +1663,13 @@ impl<R: Run> Phone<R> {
         reply.view(view).facts(&facts).trace(trace)
     }
 
+    /// The title of the window in focus, when it is not an app's activity and the policy lets it be read.
+    fn titled(&self) -> Option<&str> {
+        let window = self.window.as_ref()?;
+        let title = window.focus.as_deref().filter(|t| !t.contains('/'))?;
+        self.policy.may_act(window).is_ok().then_some(title)
+    }
+
     fn facts<'a>(&'a self, changed: bool, look_failed: Option<&'a str>) -> Facts<'a> {
         let window = self.window.as_ref();
         let elements = match &self.elements {
@@ -1675,9 +1685,7 @@ impl<R: Run> Phone<R> {
         };
         Facts {
             foreground: &self.foreground,
-            window: window
-                .and_then(|w| w.focus.as_deref())
-                .filter(|focus| !focus.contains('/')),
+            window: self.titled(),
             locked: window.is_some_and(|w| w.locked),
             screen: window.map(|w| Units::new(w.size).size()),
             changed,
@@ -1693,7 +1701,7 @@ impl<R: Run> Phone<R> {
         let mut view = String::new();
         if let Some(window) = &self.window {
             view.push_str(foreground(window).as_deref().unwrap_or("nothing in front"));
-            if let Some(focus) = window.focus.as_deref().filter(|f| !f.contains('/')) {
+            if let Some(focus) = self.titled() {
                 let _ = write!(view, ", window {focus}");
             }
             if window.locked {
@@ -2026,10 +2034,19 @@ impl<R: Run> Phone<R> {
             (!met).then_some(Step::Idle)
         });
         if reply.reason() == Reason::Bound {
+            // Why the view cannot say that a text is not there, if it cannot.
+            let unseen = match self.elements.value() {
+                _ if reply.facts.contains_key("look_failed") => Some("the elements could not be"),
+                None => Some("the elements could not be"),
+                Some(table) if table.left_out > 0 => {
+                    Some("the listing is incomplete, some elements left out")
+                }
+                Some(table) => table.incomplete,
+            };
             reply.stopped.detail = match (args.text("text"), args.text("gone")) {
                 (Some(t), _) if reply.stopped.detail == PAGE_STILL_SAYS => {
                     format!(
-                        "{t:?} is not on the screen, and {PAGE_STILL_SAYS}: scroll, or look for it elsewhere"
+                        "{t:?} was not seen, and {PAGE_STILL_SAYS}: scroll, or look for it elsewhere"
                     )
                 }
                 (Some(t), _) => format!("{t:?} did not show in {ms} ms"),
@@ -2037,11 +2054,7 @@ impl<R: Run> Phone<R> {
                     format!("{g:?} was still on the screen at the last observation")
                 }
                 (_, Some(g)) => {
-                    let why = self
-                        .elements
-                        .value()
-                        .and_then(|table| table.incomplete)
-                        .unwrap_or("the view was incomplete or still loading");
+                    let why = unseen.unwrap_or("the page was still loading");
                     format!("Could not confirm {g:?} disappeared. {why}.")
                 }
                 // The fast reader heard the screen the whole time, but what is in front and the elements stayed the same.
@@ -2058,6 +2071,12 @@ impl<R: Run> Phone<R> {
                 }
                 _ => format!("nothing changed in {ms} ms"),
             };
+            if let (Some(_), Some(why)) = (args.text("text"), unseen) {
+                let _ = write!(
+                    reply.stopped.detail,
+                    " (not all of the screen was read: {why})"
+                );
+            }
         }
         reply
     }
@@ -2192,7 +2211,7 @@ fn screen_commands() -> Vec<Spec> {
         .field(Field::int("timeout_ms", "Longest to wait (default 5000).", 1, WAIT_MAX_MS)),
         Spec::new(
             "net",
-            "Chrome's network traffic, raw: every request and response of the tab in front, recorded while Chrome is in front, with their headers, cookies, post data and bodies. Without id: the latest requests, oldest first, one a line, as `n17 GET 200 fetch 42 B 3 s ago <address>`. With id: that request and its response in full. A tab is recorded from when it comes in front, and a tab opened by a launch from its first request, the page's own answer and body included.",
+            "Chrome's network traffic, raw: every request and response of the tab in front, recorded while Chrome is in front, with their headers, cookies, post data and bodies. Without id: the latest requests, oldest first, one a line, as `n17 GET 200 fetch 42 B 3 s ago <address>`. With id: that request and its response in full. A tab is recorded from when it comes in front. Frames of other sites, and workers, are not.",
         )
         .field(Field::int("id", "A request to show in full: 17 for n17.", 1, 1 << 53))
         .field(Field::line("url_has", "List only requests whose address contains this (case ignored).", 1, FIND_MAX))

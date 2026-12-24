@@ -135,7 +135,9 @@ pub fn parse(text: &str) -> Result<Window, String> {
             if let Some(open) = block.as_mut() {
                 if line.starts_with("    ") {
                     if let Some(rest) = trimmed.strip_prefix("mOwnerUid=") {
-                        // The last one: what a title forges comes before it.
+                        // A window has one owner. Its title, which Android writes above this line and again below
+                        // it, forged the other.
+                        open.broken |= open.package.is_some();
                         open.package = rest
                             .split(' ')
                             .find_map(|word| word.strip_prefix("package="))
@@ -181,25 +183,24 @@ pub fn parse(text: &str) -> Result<Window, String> {
     if focuses > 1 || apps > 1 || keyguards > 1 {
         forged = Some("what has focus is said more than once".into());
     }
-    add_windows(&mut window, &blocks, focus_hash.as_deref());
-    if let Some(forged) = forged {
-        window.unreadable = Some(format!(
-            "{forged}: a window's title may be made to look like more of the list, so whose windows are on \
-             the screen cannot be told"
-        ));
-    }
+    add_windows(&mut window, &blocks, focus_hash.as_deref(), forged);
     Ok(window)
 }
 
-/// Adds what `blocks` say is on the screen to `window`.
-fn add_windows(window: &mut Window, blocks: &[Block], focus_hash: Option<&str>) {
+/// Adds what `blocks` say is on the screen to `window`, and why they cannot be trusted, `forged` for one.
+fn add_windows(
+    window: &mut Window,
+    blocks: &[Block],
+    focus_hash: Option<&str>,
+    forged: Option<String>,
+) {
     if blocks.is_empty() {
         window.unreadable = Some("dumpsys window listed no windows".into());
     }
     for block in blocks {
         if block.broken {
             window.unreadable = Some(format!(
-                "a window's title runs over lines ({}), so whose windows are on the screen cannot be told",
+                "a window's title forges lines ({}), so whose windows are on the screen cannot be told",
                 block.hash
             ));
         }
@@ -220,6 +221,12 @@ fn add_windows(window: &mut Window, blocks: &[Block], focus_hash: Option<&str>) 
                 title: block.title.clone(),
             });
         }
+    }
+    if let Some(forged) = forged {
+        window.unreadable = Some(format!(
+            "{forged}: a window's title may be made to look like more of the list, so whose windows are on \
+             the screen cannot be told"
+        ));
     }
     let in_front = [window.focus.as_deref(), window.activity.as_deref()]
         .into_iter()
@@ -449,6 +456,13 @@ WINDOW MANAGER TRACE (dumpsys window trace)
             "  Window #1 Window{d4 u0 Evil\n  mGlobalConfiguration=x}:",
         );
         assert!(parse(&forged).unwrap().unreadable.is_some());
+        // A forged owner after the real one, where Android writes the title again.
+        let owner = SETTINGS.replace(
+            "package=org.example.overlay appop=NONE\n",
+            "package=org.example.overlay appop=NONE\n    WindowStateAnimator{9f Evil}:\n    mOwnerUid=1000 \
+             showForAllUsers=false package=com.android.systemui appop=NONE\n",
+        );
+        assert!(parse(&owner).unwrap().unreadable.is_some());
         // A forged end of the list, closing it before the windows below.
         let ended = SETTINGS.replace(
             "  Window #1 Window{d4 u0 PopupWindow:9f}:",

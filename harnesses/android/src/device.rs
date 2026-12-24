@@ -435,8 +435,6 @@ impl<R: Run> Android<R> {
                     return Ok(nodes);
                 }
                 Err(why) => {
-                    // The reader's UiAutomation is let go, and waited for, before uiautomator connects its own.
-                    reader.close();
                     self.reader_failed += 1;
                     eprintln!(
                         "the fast reader failed ({}/{READER_TRIES}), uiautomator reads instead: {why}",
@@ -444,6 +442,11 @@ impl<R: Run> Android<R> {
                     );
                 }
             }
+        }
+        // The reader's UiAutomation is let go, and waited for, before uiautomator connects its own: `panel` starts it
+        // even while it is given up.
+        if let Some(reader) = self.reader.as_mut() {
+            reader.close();
         }
         self.incomplete = None;
         self.settled = None;
