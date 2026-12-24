@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bounded;
+pub mod caller;
 pub mod cli;
 pub mod conformance;
 pub mod curl;

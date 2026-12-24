@@ -7,7 +7,9 @@ use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::time::Duration;
 
-use harness_kit::{Args, Field, Harness, Known, Reason, Reply, Sessions, Spec, Trace};
+use harness_kit::{
+    ACTION_MAX_MS, Args, Field, Harness, Known, Reason, Reply, Sessions, Spec, Trace, caller,
+};
 use serde::Serialize;
 
 struct Echo {
@@ -51,6 +53,8 @@ impl Harness for Echo {
                 .field(Field::line("text", "What to say.", 1, 200).required())
                 .field(Field::int("times", "How many times, 1 to 5.", 1, 5))
                 .operand("text"),
+            Spec::new("wait", "Say nothing for `ms`.")
+                .field(Field::int("ms", "How long, in ms.", 0, ACTION_MAX_MS).required()),
         ];
         // For the kit's tests only: a command that never returns, so `stop` has a wedged daemon to kill, after it has
         // run the variable's value as a script.
@@ -104,6 +108,18 @@ impl Harness for Echo {
                 loop {
                     std::thread::sleep(Duration::from_hours(1));
                 }
+            }
+            "wait" => {
+                let most = Duration::from_millis(args.int("ms").unwrap_or_default());
+                // Nobody waits any more, or a `stop` does: the session is not held for the rest of it.
+                if caller::wait(most) {
+                    return self.reply(
+                        Reason::Changed,
+                        "a stop waits, or the caller has gone",
+                        trace,
+                    );
+                }
+                self.reply(Reason::Done, "", trace)
             }
             "say" => {
                 let text = args.text("text").unwrap_or_default().to_owned();

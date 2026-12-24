@@ -1,6 +1,7 @@
-//! The daemon: one thread blocked in `accept` on `<dir>/sock`, answering one JSON request line with one JSON reply
-//! line per connection, in order. It holds the harness and all its memory, has no timers, and writes only its log,
-//! which is standard error, on errors. Another thread blocks until the session directory is removed, and ends it.
+//! The daemon: one thread that answers one JSON request line with one JSON reply line per connection, in order. It
+//! holds the harness and all its memory, has no timers, and writes only its log, which is standard error, on errors.
+//! Another thread blocks in `accept` on `<dir>/sock` and queues the requests, so that a `stop` is known of during an
+//! action (see `caller`), and a third until the session directory is removed, and ends the daemon.
 
 use std::cell::Cell;
 use std::fs::{File, OpenOptions, Permissions};
@@ -11,6 +12,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use rustix::fs::inotify;
@@ -18,12 +20,15 @@ use serde_json::{Map, Value};
 
 use crate::session::{Record, STOP_TIMEOUT_MS};
 use crate::spec::Spec;
-use crate::{Args, Harness, Reply, policy, specs};
+use crate::{Args, Harness, Reply, caller, policy, specs};
 
 /// Longest request line accepted, in bytes.
 pub const REQUEST_MAX: usize = 65536;
 /// Longest the daemon waits on one client to send its whole request, and again to take its whole reply.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Most requests read ahead of their turn. A `stop` behind more is not known of during an action.
+const QUEUE: usize = 64;
 
 /// The paths of the socket, its lock, the start lock, the daemon's record and the log in a session directory.
 pub struct Paths {
@@ -84,6 +89,7 @@ pub fn serve<H: Harness>(dir: &Path, policy: Value, ready: &mut dyn Write) -> st
     let rules = Rules::new::<H>(policy).map_err(std::io::Error::other)?;
     let paths = Paths::new(dir);
     let listener = bind(&paths)?;
+    caller::open()?;
     let record = Record::mine()?;
     record.write(&paths).map_err(|e| {
         std::io::Error::new(
@@ -99,16 +105,17 @@ pub fn serve<H: Harness>(dir: &Path, policy: Value, ready: &mut dyn Write) -> st
             dir.display()
         ));
     }
+    let (queue, asked) = sync_channel(QUEUE);
+    std::thread::Builder::new().spawn(move || accept(&listener, &rules, &queue))?;
     let mut out = Vec::with_capacity(64 * 1024);
     loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if answer(&stream, &mut harness, &rules, &mut out) {
+        match asked.recv().map_err(std::io::Error::other) {
+            Ok(Ok(asked)) => {
+                if answer(asked, &mut harness, &mut out) {
                     return Ok(());
                 }
             }
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => {
+            Ok(Err(e)) | Err(e) => {
                 let _ = guarded(|| harness.stop());
                 return Err(e);
             }
@@ -154,6 +161,7 @@ fn end_with_directory(
             }
         }
         let _ = listener.shutdown(Shutdown::Both);
+        caller::stopping(&listener);
         std::thread::sleep(Duration::from_millis(STOP_TIMEOUT_MS));
         if let Err(why) = record.kill() {
             log(format_args!("{why}"));
@@ -162,26 +170,58 @@ fn end_with_directory(
     Ok(())
 }
 
-/// Answers the one request on `stream`; true when the daemon is to exit.
-fn answer<H: Harness>(
-    stream: &UnixStream,
-    harness: &mut H,
-    rules: &Rules,
-    out: &mut Vec<u8>,
-) -> bool {
-    let mut stopped = false;
-    let reply = match read_line(stream) {
-        // A connection that sends nothing, such as a liveness probe, gets no reply.
-        Ok(line) if line.is_empty() => return false,
-        Ok(line) => match parse(&line, rules) {
-            Ok((name, _)) if name == "stop" => {
-                stopped = true;
-                guarded(|| harness.stop())
+/// A client's request, checked, or why it is refused.
+struct Asked {
+    stream: UnixStream,
+    request: Result<(String, Args), String>,
+}
+
+/// Takes each client's request and queues it, until the socket fails or is shut.
+fn accept(listener: &UnixListener, rules: &Rules, queue: &SyncSender<std::io::Result<Asked>>) {
+    loop {
+        let asked = match listener.accept() {
+            Ok((stream, _)) => {
+                let request = match read_line(&stream) {
+                    // A connection that sends nothing, such as a liveness probe, gets no reply.
+                    Ok(line) if line.is_empty() => continue,
+                    Ok(line) => parse(&line, rules),
+                    Err(e) => Err(format!("cannot read the request: {e}")),
+                };
+                if request.as_ref().is_ok_and(|(name, _)| name == "stop") {
+                    caller::stopping(&stream);
+                }
+                Ok(Asked { stream, request })
             }
-            Ok((name, args)) => guarded(|| harness.handle(&name, &args)),
-            Err(why) => Reply::refused(why),
-        },
-        Err(e) => Reply::refused(format!("cannot read the request: {e}")),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => Err(e),
+        };
+        let failed = asked.is_err();
+        if queue.send(asked).is_err() || failed {
+            return;
+        }
+    }
+}
+
+/// Answers one request; true when the daemon is to exit.
+fn answer<H: Harness>(asked: Asked, harness: &mut H, out: &mut Vec<u8>) -> bool {
+    let Asked { stream, request } = asked;
+    let mut stopped = false;
+    let reply = match request {
+        Ok((name, _)) if name == "stop" => {
+            stopped = true;
+            guarded(|| harness.stop())
+        }
+        Ok((name, args)) => {
+            caller::watch(&stream);
+            let reply = if caller::gone() {
+                Reply::refused("nothing was done: the session is being stopped")
+            } else {
+                guarded(|| harness.handle(&name, &args))
+            };
+            caller::unwatch(&stream);
+            reply
+        }
+        Err(why) => Reply::refused(why),
     };
     out.clear();
     if let Err(e) = serde_json::to_writer(&mut *out, &reply) {
@@ -189,7 +229,7 @@ fn answer<H: Harness>(
         return stopped;
     }
     out.push(b'\n');
-    if let Err(e) = write_all(stream, out) {
+    if let Err(e) = write_all(&stream, out) {
         log(format_args!("cannot write a reply: {e}"));
     }
     stopped

@@ -129,7 +129,8 @@ code. A session directory belongs to one caller, and stopping it ends whatever d
   reason in `detail`. When the last daemon and its keeper were both killed, `no daemon is running` goes on to say that
   what it started may still run. A client waiting on the killed daemon gets an error (1).
 
-  The daemon serves one request at a time, so a `stop` during an action waits for it, and past the deadline kills: the harness then does not end its environment itself.
+  The daemon serves one request at a time, so a `stop` during an action waits for it, unless the action asks whether
+  one waits (see Daemon), and past the deadline kills: the harness then does not end its environment itself.
 - **Directory removed.** A daemon whose session directory is removed ends itself, since no `stop` can find it: it takes
   no more requests and ends the session as on `stop`, and is killed the same way when an action holds it for 5 s more.
 - **Signals without `unsafe`.** `setsid`, `prctl`, `wait` and `kill` come from `rustix` (see Engineering), not from a
@@ -138,7 +139,7 @@ code. A session directory belongs to one caller, and stopping it ends whatever d
 ## Daemon
 
 One daemon per session directory. It owns the environment and all memory, and serves one request line and one reply
-line per connection, in order. The request loop has no timers. An action may take 600 s at most, and a client that leaves before the reply does not stop it. A shared resource
+line per connection, in order. The request loop has no timers. An action may take 600 s at most. A shared resource
 lease may have a one-shot expiry to release the resource when its holder goes idle. A harness may also serve a
 read-only side socket its policy names, on threads of its own, so that its environment can be watched while a request
 runs. A side socket never changes the environment or the daemon's memory, takes no policy or command, and serves
@@ -146,6 +147,17 @@ nothing a command could not read; it sends the daemon's secrets only to the envi
 0600 and ends with the daemon. Only errors go to the log. A panic in a command becomes an `error` reply; the daemon
 serves on. The client starts it detached, in its own session and process group (see Lifecycle), and waits for its
 `ready` line; when that does not come, it exits 1 with what the daemon logged.
+
+### A caller that has gone
+
+A caller has gone once it has closed its connection; one that only writes no more has not. A request whose caller has
+gone before its turn, or that a `stop` overtakes, is not begun. One under way is not stopped: only the harness knows
+what may be cut short. `caller::gone` tells it that its caller has gone or that a `stop` waits, `caller::wait` sleeps
+until then, and `caller::fd` is a descriptor to poll beside others.
+
+- An action that only waits ends then. One that changes something ends where it leaves no half of it.
+- A reply nobody takes is lost, as the kit keeps none. So an action that hands something out once, such as an answer
+  that the next request will not repeat, asks last whether its caller has gone, and if so keeps it for the next.
 
 ## Request
 
@@ -200,7 +212,7 @@ The client exits 6 when it cannot print a reply, and 1 when it cannot reach a da
   `#![forbid(unsafe_code)]`, but for tty-harness's one reviewed exception. No `unwrap` or `expect`
   outside tests.
 - Dependencies: std, serde and serde_json, and in the kit `rustix`, without `unsafe`: `process` and `thread`, for the
-  keeper and `stop`, and `fs`, for the inotify that tells a daemon its
+  keeper and `stop`, `event`, to tell that a caller has gone, and `fs`, for the inotify that tells a daemon its
   directory is gone. A harness that needs another crate lists it in its README with the reason (`tty-harness`:
   `rustix`, for the pseudo-terminal, and `libc`, for its one `unsafe`: resetting the signals a program inherits).
 - No async runtime or periodic idle wakeups. Wait on file descriptors with a deadline.

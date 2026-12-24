@@ -17,8 +17,9 @@ path = "src/bin/conformance.rs"
 
 [dependencies]
 # Without unsafe or a `kill` binary, whose options differ between toybox, busybox and util-linux: `process` and `thread`
-# for the daemon's keeper and `stop`, and `fs` for inotify, which tells the daemon its directory is gone.
-rustix = { workspace = true, features = ["std", "process", "thread", "fs"] }
+# for the daemon's keeper and `stop`, `event` to tell that a caller has gone, and `fs` for inotify, which tells the daemon
+# its directory is gone.
+rustix = { workspace = true, features = ["std", "process", "thread", "event", "fs"] }
 serde.workspace = true
 serde_json.workspace = true
 

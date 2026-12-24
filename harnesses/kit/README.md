@@ -9,6 +9,7 @@ A harness implements `Harness` (`commands`, optionally `policy_spec`, `open(dir,
 
 | Module | |
 | --- | --- |
+| `caller` | Whether the caller of a long action has gone, or a `stop` waits |
 | `cli`, `daemon`, `keeper` | `<harness> [--dir D] [--json] [--policy JSON\|@FILE] COMMAND ...`, `request`, `schema`, `stop`, `serve`; a per-session daemon behind a 0600 socket, and its parent, which ends all it started |
 | `policy` | The startup policy: given when the daemon starts and kept for its life |
 | `spec` | Each command's fields and bounds, described once: the request check and the JSON Schema both come from it |
@@ -31,5 +32,5 @@ cargo test -p harness-kit     # the kit alone
 ```
 
 The toolchain is pinned in the root's `rust-toolchain.toml`. Dependencies are std, serde, serde_json and rustix (the
-daemon's keeper and `stop`, and inotify for a removed session directory, without
+daemon's keeper and `stop`, `epoll` for a caller that has gone, and inotify for a removed session directory, without
 `unsafe`).

@@ -269,6 +269,40 @@ fn what_a_daemon_started_ends_with_it_though_it_is_killed() {
 }
 
 #[test]
+fn a_wait_ends_when_its_caller_goes_or_a_stop_comes() {
+    let dir = std::path::Path::new("/tmp").join(format!("harness-kit-gone-{}", std::process::id()));
+    let run = |args: &[&str]| {
+        let mut command = Command::new(echo());
+        command.arg("--dir").arg(&dir).args(args);
+        command
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    assert!(run(&["look"]).wait().unwrap().success());
+    let began = std::time::Instant::now();
+    let mut gone = run(&["wait", "--ms", "60000"]);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    // One that gives up before its turn: it is not begun.
+    let mut queued = run(&["say", "too late"]);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    for client in [&mut queued, &mut gone] {
+        client.kill().unwrap();
+        client.wait().unwrap();
+    }
+    let looked = run(&["--json", "look"]).wait_with_output().unwrap();
+    let reply: Value = serde_json::from_slice(&looked.stdout).unwrap();
+    assert_eq!(reply["facts"]["count"], 0, "{reply}");
+    let waiting = run(&["wait", "--ms", "60000"]);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let stopped = run(&["stop", "--timeout", "30000"]).wait_with_output();
+    assert_eq!(stopped.unwrap().stdout, b"[done: stopped]\n");
+    assert_eq!(waiting.wait_with_output().unwrap().status.code(), Some(2));
+    assert!(began.elapsed() < std::time::Duration::from_secs(20));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn another_process_of_the_user_reads_neither_the_environment_nor_the_policy() {
     let dir = std::path::Path::new("/tmp").join(format!("harness-kit-key-{}", std::process::id()));
     let word = format!("hunter{}", std::process::id());
