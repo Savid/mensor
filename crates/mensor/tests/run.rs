@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use common::{Running, spawn};
+use mensor_mind::{Item, MindRecord, MindSettings, Store};
+use mensor_protocol::Name;
+use mensor_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
 
@@ -126,6 +129,83 @@ async fn mensor_run_ends_though_nobody_is_left_to_read_its_log() {
     .await;
     drop(read);
     assert!(running.terminate().success());
+}
+
+/// A delete whose rows are committed has deleted them, though the disk then
+/// takes no write to the file they were in: the host says so, and logs that
+/// the text may be left in the store's log. So it does when it starts again.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_delete_the_store_committed_is_done_though_its_file_takes_no_write() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("mensor.sqlite");
+    let store = SqliteStore::open(&path).unwrap();
+    let prompt = |text: String| Item::Prompt {
+        key: None,
+        text,
+        from: None,
+    };
+    // The rows of `m` are the last in the file, past what the host may write.
+    let first = MindRecord::root(Name::new("first").unwrap());
+    let filler = prompt("x".repeat(2 << 20));
+    store.create(&first, &[filler]).unwrap();
+    let m = MindRecord {
+        settings: std::sync::Arc::new(MindSettings {
+            system: Some("a private role".into()),
+            ..MindSettings::default()
+        }),
+        ..MindRecord::root(Name::new("m").unwrap())
+    };
+    let private = prompt("a private word ".repeat(3000));
+    store.create(&m, &[private, Item::Ended]).unwrap();
+    drop(store);
+
+    let listen = listen();
+    let log = root.path().join("log");
+    // No file grows past 512 KiB or 1 MiB, as the shell counts: the store's
+    // log holds the commit, and the file it is then written to fails.
+    let limited = "trap '' XFSZ; ulimit -f 1024; exec \"$0\" \"$@\"";
+    let serve = || {
+        common::spawn_logging(
+            "sh",
+            &[
+                "-c",
+                limited,
+                env!("CARGO_BIN_EXE_mensor"),
+                "serve",
+                "--listen",
+                &listen,
+                "--store",
+                path.to_str().unwrap(),
+            ],
+            &[("ANTHROPIC_API_KEY", "not-a-key")],
+            std::fs::File::create(&log).unwrap(),
+        )
+    };
+    let (client, m) = (client(), format!("http://{listen}/v1/minds/m"));
+    let serves = async || get(&client, &m, None).await.is_some();
+    let mut host = serve();
+    until("the host serves", serves).await;
+    let deleted = client.delete(&m).send().await.unwrap();
+    assert_eq!(deleted.status(), 200);
+    let left = get(&client, &m, None).await.unwrap();
+    assert_eq!(
+        (&left["state"], &left["length"], &left["system"]),
+        (&json!("ended"), &json!(1), &Value::Null)
+    );
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("the deleted text may stay"), "{logged}");
+    assert!(!logged.contains("private"), "{logged}");
+
+    host.terminate();
+    let _host = serve();
+    until("the host serves again", serves).await;
+    assert_eq!(get(&client, &m, None).await.unwrap(), left);
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains("text deleted earlier may still be in it"),
+        "{logged}"
+    );
 }
 
 /// A Messages API whose model asks for `command` once, then ends its turn.

@@ -26,6 +26,8 @@ target/release/mensor serve
   `?options=-c%20search_path%3Dmensor` to the URL.
 - Items are JSON, so SQL reads them:
   `SELECT item ->> 'text' FROM items WHERE kind = 'prompt'`.
+- A deleted mind's text stays in the files until they are vacuumed:
+  [security.md](security.md#deleted-text).
 
 ## TLS
 

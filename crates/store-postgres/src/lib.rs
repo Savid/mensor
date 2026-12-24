@@ -165,6 +165,18 @@ const INSERT_SETTINGS: &str =
     "INSERT INTO settings (digest, settings) VALUES ($1, $2::text::json) ON CONFLICT DO NOTHING";
 const INSERT_MIND: &str = "INSERT INTO minds (name, parent, inherited, record, settings) \
      VALUES ($1, $2, $3, $4::text::json, $5)";
+/// One of the minds `$1`, and a mind not among them that shares its items.
+const SHARING: &str = "SELECT parent, name FROM minds \
+     WHERE parent = ANY($1) AND name <> ALL($1) ORDER BY made LIMIT 1";
+const DELETE_ITEMS: &str = "DELETE FROM items WHERE mind = ANY($1)";
+/// Leaves of each mind `$1` its name, as a root with the record `$2` and the
+/// settings `$3`, and gives those it found.
+const BARE_MINDS: &str = "UPDATE minds \
+     SET parent = NULL, inherited = 0, record = bare.record::json, settings = $3 \
+     FROM unnest($1::text[], $2::text[]) AS bare (name, record) \
+     WHERE minds.name = bare.name RETURNING minds.name";
+const DELETE_SETTINGS: &str = "DELETE FROM settings WHERE NOT EXISTS \
+     (SELECT 1 FROM minds WHERE minds.settings = settings.digest)";
 const INSERT_ITEMS: &str = "INSERT INTO items (mind, at, kind, key, item) \
      SELECT mind, at, kind, key, item::json \
      FROM unnest($1::text[], $2::bigint[], $3::text[], $4::bytea[], $5::text[]) \
@@ -388,6 +400,57 @@ fn create(session: &mut Session, mind: &MindRecord, own: &[Row]) -> Result<(), S
     })?
 }
 
+/// Deletes minds, in one transaction. Run again after it was committed, it
+/// leaves them as they are: so it may be.
+fn delete(session: &mut Session, names: &[Name]) -> Result<(), StoreError> {
+    let sharing = session.statement(SHARING)?;
+    let insert_settings = session.statement(INSERT_SETTINGS)?;
+    let bare_minds = session.statement(BARE_MINDS)?;
+    let delete_items = session.statement(DELETE_ITEMS)?;
+    let insert = session.statement(INSERT_ITEMS)?;
+    let delete_settings = session.statement(DELETE_SETTINGS)?;
+    let ended = rows(&[Item::Ended])?;
+    let settings = MindSettings::default();
+    let digest = settings.digest();
+    let settings = serde_json::to_string(&settings).map_err(backend)?;
+    let written = |name: &Name| serde_json::to_string(&MindRecord::root(name.clone()));
+    let records: Vec<String> = names
+        .iter()
+        .map(written)
+        .collect::<Result<_, _>>()
+        .map_err(backend)?;
+    let minds: Vec<&str> = names.iter().map(Name::as_str).collect();
+    session.with(|client| {
+        let mut transaction = client.transaction()?;
+        if let Some(shared) = transaction.query_opt(&sharing, &[&minds])? {
+            let name = |at: usize| Name::new(shared.get::<_, &str>(at)).map_err(backend);
+            return Ok(name(0).and_then(|mind| {
+                let by = name(1)?;
+                Err(StoreError::Shared { mind, by })
+            }));
+        }
+        transaction.execute(&insert_settings, &[&digest, &settings])?;
+        let left = transaction.query(&bare_minds, &[&minds, &records, &digest])?;
+        let is_left = |name: &Name| {
+            left.iter()
+                .any(|row| name.as_str() == row.get::<_, &str>(0))
+        };
+        if let Some(missing) = names.iter().find(|name| !is_left(name)) {
+            return Ok(Err(StoreError::Missing(missing.clone())));
+        }
+        transaction.execute(&delete_items, &[&minds])?;
+        let mut rows = Rows::default();
+        for mind in &minds {
+            rows.push(mind, 0, &ended[0]);
+        }
+        rows.insert(&mut transaction, &insert)?;
+        // A system prompt goes with the last mind made with it.
+        transaction.execute(&delete_settings, &[])?;
+        transaction.commit()?;
+        Ok(Ok(()))
+    })?
+}
+
 /// The lineage of a mind, youngest first: the minds whose rows hold its
 /// history, and the indices that are each one's own, as `$1` to `$3` of the
 /// queries that read through it.
@@ -501,6 +564,11 @@ impl Store for PostgresStore {
         self.writer.append(name, rows(items)?)
     }
 
+    fn delete(&self, names: &[Name]) -> Result<(), StoreError> {
+        let names = names.to_vec();
+        self.writer.run(move |session| delete(session, &names))
+    }
+
     fn read(&self, name: &Name, from: u64, limit: usize) -> Result<Vec<Item>, StoreError> {
         let name = name.clone();
         self.reader
@@ -526,7 +594,7 @@ impl Store for PostgresStore {
 
     fn tail_at(&self, name: &Name, at: u64) -> Result<(u64, Vec<Item>), StoreError> {
         let name = name.clone();
-        self.reader.run(move |session| {
+        self.reader.snapshot(move |session| {
             let lineage = Lineage::of(session, &name)?.before(at);
             let from = lineage.summary_from(session)?;
             // Read without images, then again whole from where the window
@@ -547,7 +615,7 @@ impl Store for PostgresStore {
 
     fn recent(&self, name: &Name) -> Result<Latest, StoreError> {
         let name = name.clone();
-        self.reader.run(move |session| {
+        self.reader.snapshot(move |session| {
             let lineage = Lineage::of(session, &name)?;
             let from = match lineage.last(session, LAST, &[&"step"])? {
                 Some(Item::Step { seen, .. }) => seen,
@@ -585,9 +653,8 @@ impl Store for PostgresStore {
     }
 
     fn minds(&self) -> Result<Vec<MindRecord>, StoreError> {
-        self.reader.run(|session| {
-            // The minds first: their settings were stored with them, so
-            // all are there when read after.
+        // Read where a delete, which removes settings, cannot come between.
+        self.writer.run(|session| {
             let statement = session.statement(MINDS)?;
             let minds = session.with(|client| client.query(&statement, &[]))?;
             // Each settings once, shared by every mind made with them.

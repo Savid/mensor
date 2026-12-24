@@ -100,6 +100,25 @@ pub fn orphans(minds: &[MindRecord], live: &[Name]) -> Vec<Name> {
         .collect()
 }
 
+/// `name`, every mind it forked or spawned, and theirs, each after its
+/// parent: what is deleted with it. `minds` is every mind, as a store lists
+/// them; a mind made from another's history is no kin of it.
+pub fn descent(minds: &[MindRecord], name: &Name) -> Vec<Name> {
+    let mut children: BTreeMap<&Name, Vec<&Name>> = BTreeMap::new();
+    for mind in minds {
+        if let Origin::Fork { parent, .. } = &mind.origin {
+            children.entry(parent).or_default().push(&mind.name);
+        }
+    }
+    let mut descent = vec![name];
+    let mut at = 0;
+    while let Some(mind) = descent.get(at) {
+        descent.extend(children.remove(mind).unwrap_or_default());
+        at += 1;
+    }
+    descent.into_iter().cloned().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,7 +155,7 @@ mod tests {
     }
 
     #[test]
-    fn a_host_ends_each_live_child_of_a_mind_that_ended_and_no_other() {
+    fn a_mind_is_ended_and_deleted_with_each_child_it_made_and_theirs_and_no_other() {
         let fork = |child: &str, parent: &str| MindRecord {
             origin: Origin::Fork {
                 parent: name(parent),
@@ -174,6 +193,16 @@ mod tests {
         let after_child = live(&["m.bbbbbbbb", "r", "k", "k.aaaaaaaa"]);
         assert_eq!(orphans(&minds, &after_child), [name("m.bbbbbbbb")]);
         assert!(orphans(&minds, &live(&["r", "k", "k.aaaaaaaa"])).is_empty());
+
+        // Those deleted with m are every one it made, and theirs.
+        assert_eq!(
+            descent(&minds, &name("m")),
+            live(&["m", "m.aaaaaaaa", "m.cccccccc", "m.bbbbbbbb"])
+        );
+        assert_eq!(
+            descent(&minds, &name("m.aaaaaaaa")),
+            live(&["m.aaaaaaaa", "m.bbbbbbbb"])
+        );
     }
 
     #[test]

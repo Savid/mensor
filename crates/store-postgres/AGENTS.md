@@ -16,7 +16,11 @@ The Postgres `Store` (`crates/mind/src/store.rs`), behind `mensor`'s
   server as fast (`src/connect.rs`).
 - Appends commit in groups, and one returns only once its commit has. Work
   that found its connection lost runs again only if it may run twice: a
-  read, a `create`, or a batch that had not asked to commit.
+  read, a `create`, a `delete`, or a batch that had not asked to commit.
+- `tail_at` and `recent` are several statements, read in one snapshot
+  (`Reader::snapshot`), on one connection or not at all.
+- `minds` reads through the writer: a `delete` removes settings, and must
+  not come between its two reads.
 - An item is stored as the JSON serde wrote, in a `json` column, and a key
   as its UTF-8, in `bytea`: `jsonb` and `text` refuse a NUL. A database not
   in UTF8 is refused.

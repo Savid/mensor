@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use mensor_protocol::Name;
@@ -185,6 +185,14 @@ pub enum StoreError {
         /// The items asked for.
         inherited: u64,
     },
+    /// A mind that is not being deleted starts with items of one that is.
+    #[error("{by} shares the history of {mind}: delete {by} first")]
+    Shared {
+        /// The mind asked to be deleted.
+        mind: Name,
+        /// The mind that shares its items.
+        by: Name,
+    },
     /// The storage behind the store failed.
     #[error("the store failed: {0}")]
     Backend(String),
@@ -192,8 +200,9 @@ pub enum StoreError {
 
 /// Where histories are kept.
 ///
-/// A history only grows, and a fork shares its parent's items without copying
-/// them, so a store never changes or removes an item another mind may read.
+/// A history only grows, until its mind is [deleted](Store::delete), and a
+/// fork shares its parent's items without copying them, so a store never
+/// changes or removes an item another mind may read.
 /// An append is durable when it returns: a mind's host relies on that before
 /// it sends anything the appended items describe.
 ///
@@ -207,6 +216,17 @@ pub trait Store: Send + Sync {
 
     /// Adds items to the end of a mind's history.
     fn append(&self, name: &Name, items: &[Item]) -> Result<(), StoreError>;
+
+    /// Deletes the minds `names`, all in one write or none, whatever stops
+    /// it: their items, their settings, and whose items they shared. What is
+    /// left of each is its name, as a [root](MindRecord::root) whose one item
+    /// is [`Item::Ended`], so that a hand that comes back to it is let go,
+    /// and nothing else takes the name. Deleting one again leaves it so.
+    ///
+    /// Refused with [`StoreError::Shared`] while a mind not among `names`
+    /// shares the items of one that is. The caller sees to it that each has
+    /// ended: nothing is appended to it from then on.
+    fn delete(&self, names: &[Name]) -> Result<(), StoreError>;
 
     /// A mind's history from index `from`, shared items included, `limit`
     /// items of it at the most.
@@ -241,24 +261,10 @@ pub trait Store: Send + Sync {
     /// [`Settings::max_image_bytes`](crate::Settings::max_image_bytes)
     /// bounds: those of the rest, which a mind would let go of once
     /// loaded, are never read whole.
-    fn tail_at(&self, name: &Name, at: u64) -> Result<(u64, Vec<Item>), StoreError> {
-        let from = match self.last(name, "summary", at)? {
-            Some(Item::Summary { from, .. }) => from,
-            _ => 0,
-        };
-        let limit = usize::try_from(at.saturating_sub(from)).unwrap_or(usize::MAX);
-        let mut items = self.listed(name, from, limit)?;
-        let shown_from = crate::images_shown_from(from, &items);
-        for (at, item) in (from..).zip(items.iter_mut()) {
-            if at >= shown_from
-                && item.has_images()
-                && let Some(whole) = self.read(name, at, 1)?.pop()
-            {
-                *item = whole;
-            }
-        }
-        Ok((from, items))
-    }
+    ///
+    /// It is all read as of one moment: a mind [deleted](Store::delete) in
+    /// the middle would else be loaded with no [`Item::Ended`], and carry on.
+    fn tail_at(&self, name: &Name, at: u64) -> Result<(u64, Vec<Item>), StoreError>;
 
     /// The latest of a mind's history, which is what [`Mind::status`] is
     /// told from: the items from the index its last step had seen, or all
@@ -269,19 +275,9 @@ pub trait Store: Send + Sync {
     /// none of.
     ///
     /// [`Mind::status`]: crate::Mind::status
-    fn recent(&self, name: &Name) -> Result<Latest, StoreError> {
-        let from = match self.last(name, "step", u64::MAX)? {
-            Some(Item::Step { seen, .. }) => seen,
-            _ => 0,
-        };
-        let known = self.known(name)?;
-        let known = known.into_iter().filter(|(at, _)| *at < from).collect();
-        Ok(Latest {
-            known,
-            from,
-            items: self.listed(name, from, usize::MAX)?,
-        })
-    }
+    ///
+    /// It is all read as of one moment, as [`tail_at`](Store::tail_at) is.
+    fn recent(&self, name: &Name) -> Result<Latest, StoreError>;
 
     /// The items that say what a mind knows of its hands and its kin, and
     /// which calls it runs in the background, each with its index: its last
@@ -397,6 +393,29 @@ impl Minds {
         Ok(items.take(limit).map(copy).collect())
     }
 
+    /// The last item of `kind` among the first `before` items of a mind's
+    /// history.
+    fn last(&self, name: &Name, kind: &str, before: u64) -> Result<Option<Item>, StoreError> {
+        let runs = self.lineage(name, before)?;
+        let mut items = runs.iter().rev().flat_map(|(_, run)| run.iter().rev());
+        Ok(items.find(|item| item.kind() == kind).cloned())
+    }
+
+    fn tail_at(&self, name: &Name, at: u64) -> Result<(u64, Vec<Item>), StoreError> {
+        let from = match self.last(name, "summary", at)? {
+            Some(Item::Summary { from, .. }) => from,
+            _ => 0,
+        };
+        let limit = usize::try_from(at.saturating_sub(from)).unwrap_or(usize::MAX);
+        let mut items = self.read(name, from, limit, Item::without_image_data)?;
+        let shown_from = crate::images_shown_from(from, &items);
+        let bare = usize::try_from(shown_from.saturating_sub(from)).unwrap_or(usize::MAX);
+        let shown = items.len().saturating_sub(bare);
+        items.truncate(bare);
+        items.extend(self.read(name, shown_from, shown, Item::clone)?);
+        Ok((from, items))
+    }
+
     /// How many items a mind's history holds.
     fn len(&self, name: &Name) -> Result<u64, StoreError> {
         let runs = self.lineage(name, u64::MAX)?;
@@ -445,6 +464,31 @@ impl Store for MemoryStore {
         Ok(())
     }
 
+    fn delete(&self, names: &[Name]) -> Result<(), StoreError> {
+        let mut minds = self.lock();
+        let names: BTreeSet<&Name> = names.iter().collect();
+        if let Some(missing) = names.iter().find(|name| !minds.by_name.contains_key(name)) {
+            return Err(StoreError::Missing((*missing).clone()));
+        }
+        for (by, entry) in &minds.by_name {
+            if let Some((mind, _)) = entry.record.origin.shares()
+                && names.contains(mind)
+                && !names.contains(by)
+            {
+                let (mind, by) = (mind.clone(), by.clone());
+                return Err(StoreError::Shared { mind, by });
+            }
+        }
+        for name in names {
+            let left = Entry {
+                record: MindRecord::root(name.clone()),
+                own: vec![Item::Ended],
+            };
+            minds.by_name.insert(name.clone(), left);
+        }
+        Ok(())
+    }
+
     fn read(&self, name: &Name, from: u64, limit: usize) -> Result<Vec<Item>, StoreError> {
         self.lock().read(name, from, limit, Item::clone)
     }
@@ -455,10 +499,28 @@ impl Store for MemoryStore {
     }
 
     fn last(&self, name: &Name, kind: &str, before: u64) -> Result<Option<Item>, StoreError> {
+        self.lock().last(name, kind, before)
+    }
+
+    fn tail_at(&self, name: &Name, at: u64) -> Result<(u64, Vec<Item>), StoreError> {
+        self.lock().tail_at(name, at)
+    }
+
+    fn recent(&self, name: &Name) -> Result<Latest, StoreError> {
         let minds = self.lock();
-        let runs = minds.lineage(name, before)?;
-        let mut items = runs.iter().rev().flat_map(|(_, run)| run.iter().rev());
-        Ok(items.find(|item| item.kind() == kind).cloned())
+        let from = match minds.last(name, "step", u64::MAX)? {
+            Some(Item::Step { seen, .. }) => seen,
+            _ => 0,
+        };
+        let (start, tail) = minds.tail_at(name, u64::MAX)?;
+        let known = (start..from).zip(tail);
+        Ok(Latest {
+            known: known
+                .filter(|(_, item)| KNOWING.contains(&item.kind()))
+                .collect(),
+            from,
+            items: minds.read(name, from, usize::MAX, Item::without_image_data)?,
+        })
     }
 
     fn prompt(&self, name: &Name, key: &str) -> Result<Option<String>, StoreError> {

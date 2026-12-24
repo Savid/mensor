@@ -8,7 +8,8 @@ use std::time::Duration;
 use mensor_api::{Made, MindStatus, PAGE, Prompted, Token};
 use mensor_mind::{
     Conflict, Item, MadeFrom, Mind, MindRecord, MindSettings, NoHand, NotOffered, Offered, Origin,
-    Report, Settings, State, Store, StoreError, Switch, Unbranched, in_force, offers, orphans,
+    Report, Settings, State, Store, StoreError, Switch, Unbranched, descent, in_force, offers,
+    orphans,
 };
 use mensor_protocol::{FromHand, Hello, InvalidName, Name, Refusal};
 use tokio::net::TcpListener;
@@ -118,6 +119,21 @@ pub(crate) struct Slot {
     pub(crate) awake: Option<mpsc::UnboundedSender<Command>>,
 }
 
+impl Slot {
+    /// Whether the mind was deleted: all that is left of it is its name, as
+    /// [`Store::delete`] leaves it. Asked with the host's minds locked, so
+    /// that no delete is part-way.
+    pub(crate) async fn is_deleted(&self, store: &Arc<dyn Store>) -> Result<bool, StoreError> {
+        let name = self.record.name.clone();
+        if self.record != MindRecord::root(name.clone()) {
+            return Ok(false);
+        }
+        let store = Arc::clone(store);
+        let first = blocking(move || store.read(&name, 0, 1)).await?;
+        Ok(first == [Item::Ended])
+    }
+}
+
 /// Why the host could not do what was asked.
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
@@ -128,6 +144,9 @@ pub enum HostError {
     /// ended.
     #[error(transparent)]
     Conflict(#[from] Conflict),
+    /// Only a mind that has ended is deleted.
+    #[error("the mind {0} has not ended: end it first")]
+    Live(Name),
     /// A mind of this name was made otherwise.
     #[error("a mind named {0} was made otherwise: with another origin or other settings")]
     Exists(Name),
@@ -840,6 +859,11 @@ impl Host {
             },
         };
         if let Some(made) = minds.get(name) {
+            // A mind that was deleted left its name, used up.
+            let deleted = made.is_deleted(&self.inner.store).await;
+            if deleted.map_err(HostError::Store)? {
+                return Err(Conflict::Ended(name.clone()).into());
+            }
             return if made.record == record {
                 Ok(Made::Existing)
             } else {
@@ -922,6 +946,74 @@ impl Host {
             .map_err(|_| stopped())?;
         drop(commands);
         Ok(answer.await.map_err(|_| stopped())??)
+    }
+
+    /// Deletes a mind that has ended, with every mind it forked or spawned,
+    /// and theirs: all of them or, if this fails, none. The host's lock on
+    /// its minds is held meanwhile, so nothing is made from one or joins it.
+    ///
+    /// What is left of each is its name, ended: see [`Store::delete`]. A hand
+    /// that was away when its mind ended is still told so when it dials, and
+    /// lets its clone's copy go. Whoever follows one hears no more.
+    pub async fn delete(&self, name: &Name) -> Result<MindStatus, HostError> {
+        // On a task of its own: a caller that gives up waiting stops none
+        // of it part-way, with the store and the host's minds apart.
+        let (host, of) = (self.clone(), name.clone());
+        let deleted = tokio::spawn(async move { host.delete_tree(&of).await }).await;
+        deleted.unwrap_or_else(|error| {
+            let died = StoreError::Backend(format!("the delete died: {error}"));
+            Err(HostError::Store(died))
+        })?;
+        self.mind(name).await
+    }
+
+    async fn delete_tree(&self, name: &Name) -> Result<(), HostError> {
+        loop {
+            let mut minds = self.inner.minds.lock().await;
+            if !minds.contains_key(name) {
+                return Err(HostError::Missing(name.clone()));
+            }
+            let records: Vec<MindRecord> = minds.values().map(|slot| slot.record.clone()).collect();
+            let tree = descent(&records, name);
+            let (store, doomed) = (Arc::clone(&self.inner.store), tree.clone());
+            // Those it made end on tasks of their own, after it: one that
+            // has not yet is ended here, and looked at again.
+            let live = blocking(move || {
+                let live: BTreeSet<Name> = store.live()?.into_iter().collect();
+                let live: Vec<Name> = doomed
+                    .iter()
+                    .filter(|m| live.contains(m))
+                    .cloned()
+                    .collect();
+                if live.is_empty() {
+                    store.delete(&doomed)?;
+                }
+                Ok(live)
+            });
+            let live = live.await.map_err(HostError::Store)?;
+            if live.contains(name) {
+                return Err(HostError::Live(name.clone()));
+            }
+            if live.is_empty() {
+                tracing::info!(mind = %name, minds = tree.len(), "a mind was deleted");
+                for name in tree {
+                    let record = MindRecord::root(name.clone());
+                    let slot = Slot {
+                        record,
+                        awake: None,
+                    };
+                    minds.insert(name, slot);
+                }
+                return Ok(());
+            }
+            drop(minds);
+            for name in live {
+                match self.end_once(&name).await {
+                    Ok(()) | Err(HostError::Conflict(Conflict::Ended(_))) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
     }
 
     /// Ends every live mind with a fork ancestor that has ended

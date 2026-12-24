@@ -34,6 +34,8 @@ pub(crate) struct Session {
     taken: Option<i64>,
     /// Whether another host held the schema in between.
     fenced: bool,
+    /// Whether what is read now must be read on one connection.
+    pinned: bool,
 }
 
 /// What the writer's session is set to before it takes the schema:
@@ -53,6 +55,9 @@ const WRITER: &str = "
 const HOLD: &str =
     "SELECT pg_try_advisory_lock(hashtextextended('mensor ' || coalesce(current_schema(), ''), 0))";
 
+/// Starts a transaction whose every statement sees what its first did.
+const SNAPSHOT: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
+
 impl Session {
     pub(crate) fn new(target: Arc<Target>, holds: bool) -> Self {
         Self {
@@ -62,6 +67,7 @@ impl Session {
             statements: HashMap::new(),
             taken: None,
             fenced: false,
+            pinned: false,
         }
     }
 
@@ -72,6 +78,7 @@ impl Session {
         }
         let client = match self.client.take() {
             Some(client) if !client.is_closed() => client,
+            _ if self.pinned => return Err(backend("the connection was lost during a read")),
             _ => {
                 self.statements.clear();
                 let mut client = self.target.connect().map_err(|error| failed(&error))?;
@@ -145,6 +152,23 @@ impl Session {
         self.lost(done)
     }
 
+    /// Runs `read`, however many statements it is, on the database as of one
+    /// moment. One whose connection is lost fails: it never goes on over a
+    /// new one, which would show another moment.
+    fn snapshot<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.with(|client| client.batch_execute(SNAPSHOT))?;
+        self.pinned = true;
+        let read = read(self);
+        self.pinned = false;
+        if self.connected() {
+            self.with(|client| client.batch_execute("COMMIT"))?;
+        }
+        read
+    }
+
     /// Whether the session has a connection: none after one was lost.
     pub(crate) fn connected(&self) -> bool {
         self.client.is_some()
@@ -214,6 +238,14 @@ impl Reader {
             Some(Ok(())) => answered.recv().map_err(|_| stopped())?,
             _ => Err(stopped()),
         }
+    }
+
+    /// As [`run`](Self::run), with all `work` reads as of one moment.
+    pub(crate) fn snapshot<T: Send + 'static>(
+        &self,
+        work: impl Fn(&mut Session) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        self.run(move |session| session.snapshot(&work))
     }
 }
 

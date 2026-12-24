@@ -16,7 +16,7 @@ use mensor_hand_host::{
     Backoff, BoxFuture, Dial, DialError, Ended, Error, Handle, Link, WebSocket, boot, start,
 };
 use mensor_mind::{
-    Block, Content, Item, MemoryStore, MindRecord, MindSettings, MindTool, ModelReply,
+    Block, Content, Item, Latest, MemoryStore, MindRecord, MindSettings, MindTool, ModelReply,
     ModelRequest, Origin, Outcome, Role, Settings, State, Stop, Store, StoreError, Trim, Usage,
 };
 use mensor_mind_host::{
@@ -1901,12 +1901,20 @@ async fn clones_start_again_with_their_hands_and_are_let_go_with_their_copies() 
     assert!(dir.exists(), "the original's directory is never removed");
 }
 
-/// A store that fails the first append after it first makes a fork's
-/// child, as a host would that stopped between the two.
+/// A store that, once it first makes a child, fails every append to `m`
+/// until it is mended, as for a host that stopped between the two.
+#[derive(Default)]
 struct StopsAfterFork {
     inner: MemoryStore,
-    armed: std::sync::atomic::AtomicBool,
+    broken: std::sync::atomic::AtomicBool,
     fired: std::sync::atomic::AtomicBool,
+}
+
+impl StopsAfterFork {
+    fn mend(&self) {
+        self.broken
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Store for StopsAfterFork {
@@ -1915,20 +1923,32 @@ impl Store for StopsAfterFork {
         if matches!(mind.origin, Origin::Fork { .. })
             && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst)
         {
-            self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.broken.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         Ok(())
     }
 
     fn append(&self, name: &Name, items: &[Item]) -> Result<(), StoreError> {
-        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        if name.is_root() && self.broken.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(StoreError::Backend("the disk went away".into()));
         }
         self.inner.append(name, items)
     }
 
+    fn delete(&self, names: &[Name]) -> Result<(), StoreError> {
+        self.inner.delete(names)
+    }
+
     fn read(&self, name: &Name, from: u64, limit: usize) -> Result<Vec<Item>, StoreError> {
         self.inner.read(name, from, limit)
+    }
+
+    fn tail_at(&self, name: &Name, at: u64) -> Result<(u64, Vec<Item>), StoreError> {
+        self.inner.tail_at(name, at)
+    }
+
+    fn recent(&self, name: &Name) -> Result<Latest, StoreError> {
+        self.inner.recent(name)
     }
 
     fn last(&self, name: &Name, kind: &str, before: u64) -> Result<Option<Item>, StoreError> {
@@ -1950,12 +1970,8 @@ impl Store for StopsAfterFork {
 
 #[tokio::test]
 async fn a_fork_its_host_stopped_in_is_made_once() {
-    let store = Arc::new(StopsAfterFork {
-        inner: MemoryStore::new(),
-        armed: std::sync::atomic::AtomicBool::new(false),
-        fired: std::sync::atomic::AtomicBool::new(false),
-    });
-    let server = Server::over(store, Config::default(), loopback()).await;
+    let store = Arc::new(StopsAfterFork::default());
+    let server = Server::over(store.clone(), Config::default(), loopback()).await;
     for _ in 0..3 {
         server.model.then_with(|request| {
             let told = told(request);
@@ -1977,6 +1993,11 @@ async fn a_fork_its_host_stopped_in_is_made_once() {
     // The fork is stored only when the hand, dialling again, gives its
     // result once more.
     server.prompt("m", "fork").await;
+    eventually("the child is made", || async {
+        server.host.minds().await.unwrap().len() == 2
+    })
+    .await;
+    store.mend();
     eventually("both minds are done", || async {
         let minds = server.host.minds().await.unwrap();
         minds.len() == 2 && minds.iter().all(|status| status.state == State::Idle)
@@ -2003,6 +2024,62 @@ async fn a_fork_its_host_stopped_in_is_made_once() {
             .count(),
         1
     );
+}
+
+/// A child deleted before its parent stored that it made it, by a fork or a
+/// spawn: the parent does so once it can, finds the child ended, and goes on.
+#[tokio::test]
+async fn a_parent_records_a_child_that_was_deleted_before_it_could() {
+    for tool in ["fork", "spawn"] {
+        let store = Arc::new(StopsAfterFork::default());
+        let server = Server::over(store.clone(), Config::default(), loopback()).await;
+        for _ in 0..6 {
+            server.model.then_with(move |request| {
+                let told = told(request);
+                reply(if told.contains("\"you\"") || told.contains("(m spawned") {
+                    vec![text("Child.")]
+                } else if told.contains("\"ended\"}") {
+                    vec![text("It ended.")]
+                } else if told.contains("\"children\"") {
+                    vec![own("tu_w", "wait", json!({}))]
+                } else {
+                    vec![own("tu_c", tool, json!({"prompts": ["go"]}))]
+                })
+            });
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
+        std::fs::create_dir(&dir).unwrap();
+        let _hands = server.cloning_hand("m", "a1", &dir, &clones);
+        server.settled("m").await;
+        server.prompt("m", "make a child").await;
+        eventually("the child is made", || async {
+            store.minds().unwrap().len() == 2
+        })
+        .await;
+        let child = store.minds().unwrap()[1].name.clone();
+        eventually("the host knows the child", || async {
+            server.status(child.as_str()).await.is_some()
+        })
+        .await;
+        let copy = only_in(&clones.join(child.as_str()));
+        assert_eq!(end(&server, child.as_str()).await.0, 200);
+        assert_eq!(delete(&server, child.as_str()).await.0, 200);
+
+        // The hand that made the clone gives its result again until then.
+        store.mend();
+        eventually(&format!("the parent goes on after its {tool}"), || async {
+            said(&server.history("m")) == ["It ended."]
+        })
+        .await;
+        let parent = server.history("m");
+        let forks = parent.iter().filter(
+            |item| matches!(item, Item::Forked { children, .. } if *children == [child.clone()]),
+        );
+        assert_eq!(forks.count(), 1);
+        assert_eq!(server.history(child.as_str()), [Item::Ended]);
+        eventually("the clone's copy goes", || async { !copy.exists() }).await;
+    }
 }
 
 /// Answers a mind whose model writes a note, spawns a reviewer and waits
@@ -2333,6 +2410,14 @@ async fn make(server: &Server, mind: &str, body: Value) -> (u16, Value) {
 async fn end(server: &Server, mind: &str) -> (u16, Value) {
     let path = format!("/minds/{mind}/end");
     let answer = client().post(server.api(&path)).send().await.unwrap();
+    let status = answer.status().as_u16();
+    (status, answer.json().await.unwrap_or_default())
+}
+
+/// Asks the host to delete `mind`: the answer's status, and what it said.
+async fn delete(server: &Server, mind: &str) -> (u16, Value) {
+    let path = format!("/minds/{mind}");
+    let answer = client().delete(server.api(&path)).send().await.unwrap();
     let status = answer.status().as_u16();
     (status, answer.json().await.unwrap_or_default())
 }
@@ -2822,7 +2907,7 @@ async fn a_body_the_api_cannot_read_is_a_problem() {
 }
 
 #[tokio::test]
-async fn a_minds_token_makes_and_ends_only_minds_it_reaches() {
+async fn a_minds_token_makes_and_ends_only_minds_it_reaches_and_deletes_none() {
     let host_token = "fake-host-token";
     let token = Token::new(host_token).unwrap();
     let config = Config {
@@ -2849,6 +2934,14 @@ async fn a_minds_token_makes_and_ends_only_minds_it_reaches() {
     let from_n = json!({"from": {"mind": "n", "at": 0, "hand": "a1"}});
     let made = as_m(http.put(server.api("/minds/m")).json(&from_n)).await;
     assert_eq!(made.unwrap().status(), 403);
+
+    // It ends its own mind, but only the host's token deletes one.
+    let ended = as_m(http.post(server.api("/minds/m/end"))).await;
+    assert_eq!(ended.unwrap().status(), 200);
+    let deleted = as_m(http.delete(server.api("/minds/m"))).await;
+    assert_eq!(deleted.unwrap().status(), 403);
+    let deleted = http.delete(server.api("/minds/m")).bearer_auth(host_token);
+    assert_eq!(deleted.send().await.unwrap().status(), 200);
 }
 
 #[tokio::test]
@@ -3128,6 +3221,99 @@ async fn a_root_that_ends_ends_its_children_and_theirs_and_their_copies_go() {
         .unwrap();
     assert!(copies.iter().all(|copy| !copy.exists()), "{copies:?}");
     assert!(dir.exists(), "the root's directory is never removed");
+}
+
+/// A mind and its fork, deleted while their hands are away, with a mind made
+/// from its history in the way at first. After a restart its name is still
+/// used up, and the hands that come back are let go, the clone's copy gone.
+async fn deleted_while_its_hands_are_away(open: impl Fn() -> Arc<dyn Store>, root: &Path) {
+    let server = Server::over(open(), Config::default(), loopback()).await;
+    for _ in 0..6 {
+        server.model.then_with(forking);
+    }
+    let (dir, clones) = (root.join("work"), root.join("clones"));
+    std::fs::create_dir(&dir).unwrap();
+    let hands = server.cloning_hand("m", "a1", &dir, &clones);
+    server.settled("m").await;
+    server.prompt("m", "write a note, then fork").await;
+    eventually("the child is done", || async {
+        let minds = server.host.minds().await.unwrap();
+        minds.len() == 2 && minds.iter().all(|status| status.state == State::Idle)
+    })
+    .await;
+    let child = server.host.minds().await.unwrap()[1].mind.name.clone();
+    let copy = only_in(&clones.join(child.as_str()));
+    let from = json!({"from": {"mind": "m", "at": 1, "hand": "a1"}});
+    assert_eq!(make(&server, "r", from).await.0, 201);
+    let events = client().get(server.api("/minds/m/events"));
+    let events = events.send().await.unwrap();
+    hands.stop();
+    hands.ended().await.unwrap();
+    drop(hands);
+
+    assert_eq!(delete(&server, "nobody").await.0, 404);
+    let (status, refused) = delete(&server, "m").await;
+    assert_eq!(status, 409);
+    assert!(refused["detail"].as_str().unwrap().contains("end it first"));
+    let whole = server.history("m").len();
+    assert_eq!(end(&server, "m").await.0, 200);
+    let (status, refused) = delete(&server, "m").await;
+    assert_eq!(status, 409);
+    assert!(
+        refused["detail"]
+            .as_str()
+            .unwrap()
+            .contains("delete r first"),
+        "{refused}"
+    );
+    assert!(server.history("m").len() > whole, "nothing was deleted");
+
+    assert_eq!(end(&server, "r").await.0, 200);
+    for mind in ["r", "m", "m"] {
+        let (status, left) = delete(&server, mind).await;
+        assert_eq!((status, &left["state"]), (200, &json!("ended")), "{mind}");
+        assert_eq!(
+            (&left["origin"], &left["length"]),
+            (&json!("root"), &json!(1))
+        );
+    }
+    timeout(Duration::from_secs(5), events.bytes())
+        .await
+        .expect("whoever follows a deleted mind hears that it is over")
+        .unwrap();
+    server.stop().await;
+
+    let server = Server::over(open(), Config::default(), loopback()).await;
+    for mind in ["m", child.as_str()] {
+        assert_eq!(server.history(mind), [Item::Ended], "{mind}");
+    }
+    assert_eq!(make(&server, "m", json!({})).await.0, 409);
+    assert!(copy.exists());
+    let hands = server.cloning_hand("m", "a1", &dir, &clones);
+    timeout(Duration::from_secs(10), hands.ended())
+        .await
+        .expect("the hands did not end")
+        .unwrap();
+    drop(hands);
+    assert!(!copy.exists());
+    assert_eq!(server.history("m"), [Item::Ended]);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_deleted_mind_leaves_its_name_to_tell_the_hands_that_were_away() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("mensor.sqlite");
+    let open = || -> Arc<dyn Store> { Arc::new(SqliteStore::open(&path).unwrap()) };
+    deleted_while_its_hands_are_away(open, root.path()).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "needs Postgres: make test-postgres"]
+async fn a_mind_deleted_over_postgres_leaves_its_name_to_tell_the_hands_that_were_away() {
+    let root = tempfile::tempdir().unwrap();
+    deleted_while_its_hands_are_away(|| postgres("e2e_delete"), root.path()).await;
 }
 
 /// A one-pixel PNG, as a hand would send it.
