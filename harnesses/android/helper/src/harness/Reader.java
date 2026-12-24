@@ -654,13 +654,13 @@ public final class Reader {
         }
         xml.append("<node");
         attr(xml, "index", Integer.toString(index));
-        // Keep the field identifiable without fetching its value or any labels inside it.
+        // Keep the field identifiable by its hint, without fetching its value or any labels inside it.
         boolean password = insidePassword || password(n);
         if (!password) {
             attr(xml, "text", n.getText());
             attr(xml, "content-desc", n.getContentDescription());
-            attr(xml, "hint", n.getHintText());
         }
+        attr(xml, "hint", n.getHintText());
         attr(xml, "resource-id", n.getViewIdResourceName());
         attr(xml, "class", n.getClassName());
         attr(xml, "package", n.getPackageName());

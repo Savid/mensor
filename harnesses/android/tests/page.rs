@@ -77,3 +77,32 @@ fn exhausted_text_or_element_budgets_are_reported() {
         assert_eq!(result["truncated"], true);
     }
 }
+
+#[test]
+fn a_form_s_fields_carry_their_labels_and_states_and_never_a_password() {
+    let result = read_page(
+        r#"<label>Name <input value="Sam" autofocus></label>
+        <label for="p">Password</label><input id="p" type="password" value="hunter2">
+        <label for="c">Country</label><select id="c"><option>Japan</select>
+        <label><input type="checkbox" checked> Remember me</label>
+        <button disabled>Send</button><p>One<br>two</p>
+        <script>document.querySelector('input').focus()</script>"#,
+    );
+    let items: Vec<_> = result["i"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| serde_json::json!([i[0], i[1], i[3], i[4]]))
+        .collect();
+    for item in [
+        serde_json::json!(["edit", "Sam", "Name", ["focused"]]),
+        serde_json::json!(["edit", "", "Password", ["password"]]),
+        serde_json::json!(["button", "Japan", "Country", []]),
+        serde_json::json!(["check", "Remember me", "", ["checked"]]),
+        serde_json::json!(["button", "Send", "", ["disabled"]]),
+        serde_json::json!(["text", "One two", "", []]),
+    ] {
+        assert!(items.contains(&item), "{item} is not in {items:?}");
+    }
+    assert_eq!(items.len(), 6, "a label is listed once: {items:?}");
+}

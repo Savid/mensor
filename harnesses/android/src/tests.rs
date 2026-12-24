@@ -1651,7 +1651,7 @@ fn chrome_with_a_page() -> Phone<fake::Phone> {
         let mut state = fake_chrome.0.borrow_mut();
         state.tabs = vec![("T1".into(), "https://example.org/wiki".into())];
         state.page = json!({"v": "visible", "w": 480, "h": 839.67, "i": json!([
-            ["text", "Rust is a language", [16, 100, 440, 60], "", false],
+            ["text", "Rust is a language", [16, 100, 440, 60], "", []],
         ])});
     }
     let with = |node: &str| {
@@ -1751,8 +1751,8 @@ fn a_look_in_chrome_lists_the_page_and_a_tap_by_text_finds_it() {
         let mut state = fake_chrome.0.borrow_mut();
         state.tabs = vec![("T1".into(), "https://example.org/wiki".into())];
         state.page = json!({"v": "visible", "w": 480, "h": 839.67, "i": json!([
-            ["text", long, [16, 100, 440, 60], "", false],
-            ["link", "Rust (fungus)", [100, 200, 80, 20], "", false],
+            ["text", long, [16, 100, 440, 60], "", []],
+            ["link", "Rust (fungus)", [100, 200, 80, 20], "", []],
         ])});
     }
     let mut phone = Phone::with(fake::Phone::new(
@@ -2187,7 +2187,7 @@ fn a_partial_chrome_page_can_confirm_presence_but_not_absence() {
     {
         let mut state = chrome.0.borrow_mut();
         state.tabs = vec![("T1".into(), "https://example.org/".into())];
-        state.page = page::fake::page(json!([["text", "Visible", [10, 100, 50, 20], "", false]]));
+        state.page = page::fake::page(json!([["text", "Visible", [10, 100, 50, 20], "", []]]));
         state.page["truncated"] = json!(true);
     }
     phone.device.pages = Some(page::Pages::new(Box::new(chrome)));

@@ -37,9 +37,8 @@ const FIT_PX: f64 = 12.0;
 /// How far, in pixels, from the top and bottom of Chrome's view an item is kept: what is nearer is cut off, so a tap
 /// on it never lands on the status bar or a bar of Chrome's, where it would be lost or do something else.
 const EDGE_PX: u32 = 16;
-/// The most items of a page taken, and the longest text of one.
+/// The most items of a page taken. [`SCRIPT`] bounds their text.
 const ITEMS_MAX: usize = 150;
-const TEXT_MAX: usize = 300;
 
 /// A connection to the socket, its waits bounded.
 pub trait Stream: Read + Write {
@@ -111,7 +110,8 @@ pub struct Item {
     hint: String,
     /// Its box in CSS pixels from the visual viewport's top left: x, y, width, height.
     rect: [f64; 4],
-    checked: bool,
+    /// Its state, as the words a look shows: `checked`, `focused`, `disabled`, `password`, `invalid`.
+    states: Vec<String>,
 }
 
 /// What a page shows.
@@ -426,10 +426,8 @@ fn parse(value: &Value) -> Result<Page, String> {
         .take(ITEMS_MAX)
         .filter_map(|item| {
             let field = |i: usize| item.get(i);
-            let text = |i: usize| {
-                let s = field(i).and_then(Value::as_str).unwrap_or_default();
-                s.chars().take(TEXT_MAX).collect::<String>()
-            };
+            let word = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+            let text = |i: usize| field(i).map(word).unwrap_or_default();
             let rect = field(2)?.as_array()?;
             let n = |i: usize| rect.get(i).and_then(Value::as_f64);
             Some(Item {
@@ -437,7 +435,7 @@ fn parse(value: &Value) -> Result<Page, String> {
                 text: text(1),
                 hint: text(3),
                 rect: [n(0)?, n(1)?, n(2)?, n(3)?],
-                checked: field(4).and_then(Value::as_bool).unwrap_or(false),
+                states: field(4)?.as_array()?.iter().map(word).collect(),
             })
         })
         .collect();
@@ -526,39 +524,24 @@ fn place(page: &Page, web: Rect) -> Result<Vec<Node>, String> {
             reason = "each is clamped to the view and at least 0, and `as` saturates"
         )]
         let bounds = Rect::of(x1 as u32, y1 as u32, (x2 - x1) as u32, (y2 - y1) as u32);
-        let (class, flags) = match item.kind.as_str() {
-            "text" => ("android.widget.TextView", Flags::default()),
-            "link" => (
-                "link",
-                Flags {
-                    clickable: true,
-                    ..Flags::default()
-                },
-            ),
-            "button" => (
-                "android.widget.Button",
-                Flags {
-                    clickable: true,
-                    ..Flags::default()
-                },
-            ),
-            "edit" => (
-                "android.widget.EditText",
-                Flags {
-                    clickable: true,
-                    ..Flags::default()
-                },
-            ),
-            "check" => (
-                "android.widget.CheckBox",
-                Flags {
-                    clickable: true,
-                    checkable: true,
-                    checked: item.checked,
-                    ..Flags::default()
-                },
-            ),
+        let class = match item.kind.as_str() {
+            "text" => "android.widget.TextView",
+            "link" => "link",
+            "button" => "android.widget.Button",
+            "edit" => "android.widget.EditText",
+            "check" => "android.widget.CheckBox",
             _ => return None,
+        };
+        let is = |state: &str| item.states.iter().any(|s| s == state);
+        let flags = Flags {
+            clickable: item.kind != "text",
+            checkable: item.kind == "check",
+            checked: is("checked"),
+            disabled: is("disabled"),
+            focused: is("focused"),
+            password: is("password"),
+            invalid: is("invalid"),
+            ..Flags::default()
         };
         Some(Node {
             class: class.into(),
@@ -906,16 +889,16 @@ mod tests {
     #[test]
     fn a_page_is_read_from_the_first_tab_and_placed_in_chrome_s_view() {
         let items = json!([
-            ["text", "Rust is a language", [16, 100, 440, 60], "", false],
-            ["link", "Rust (fungus)", [100, 200, 80, 20], "", false],
-            ["edit", "", [0, 0, 480, 40], "Search", false],
-            ["text", "below the view", [0, 900, 100, 20], "", false],
+            ["text", "Rust is a language", [16, 100, 440, 60], "", []],
+            ["link", "Rust (fungus)", [100, 200, 80, 20], "", []],
+            ["edit", "", [0, 0, 480, 40], "Search", []],
+            ["text", "below the view", [0, 900, 100, 20], "", []],
             [
                 "sprite",
                 "unknown kinds are left out",
                 [0, 0, 10, 10],
                 "",
-                false
+                []
             ],
         ]);
         let (chrome, mut pages) = with_tabs(
@@ -957,15 +940,9 @@ mod tests {
         // Scrolled with the toolbar away, the view starts right under the status bar: a link cut to a sliver there,
         // tapped at its middle, would land on the status bar.
         let items = json!([
-            ["link", "a sliver at the top", [100, 0, 80, 2], "", false],
-            ["link", "half shown at the top", [200, 0, 80, 20], "", false],
-            [
-                "link",
-                "a sliver at the bottom",
-                [100, 837, 80, 3],
-                "",
-                false
-            ],
+            ["link", "a sliver at the top", [100, 0, 80, 2], "", []],
+            ["link", "half shown at the top", [200, 0, 80, 20], "", []],
+            ["link", "a sliver at the bottom", [100, 837, 80, 3], "", []],
         ]);
         let page = parse(&fake::page(items)).unwrap();
         let web = Rect::of(0, 113, 1440, 2520);

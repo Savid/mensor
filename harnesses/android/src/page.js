@@ -1,9 +1,9 @@
 // What a page shows in its visual viewport: the controls one can tap or type into, and the text runs, each with its
 // box in CSS pixels from the viewport's top left. Run by android-harness in an isolated world of its own, so the
-// page's scripts never see it; it reads and changes nothing. Bounded: at most MAX items of at most TEXT characters,
-// with separate bounds for text and markup so nested layout leaves room for visible text.
+// page's scripts never see it; it reads and changes nothing. Bounded: at most MAX items of at most TEXT characters
+// each and TOTAL in all, with separate bounds for text and markup so nested layout leaves room for visible text.
 (() => {
-  const MAX = 150, TEXT = 300, TEXT_NODES = 6000, ELEMENTS = 24000;
+  const MAX = 150, TEXT = 4000, TOTAL = 16000, TEXT_NODES = 6000, ELEMENTS = 24000;
   const vv = window.visualViewport;
   const left = vv ? vv.offsetLeft : 0, top = vv ? vv.offsetTop : 0;
   const width = vv ? vv.width : innerWidth, height = vv ? vv.height : innerHeight;
@@ -22,8 +22,9 @@
   };
   const clean = (s) => {
     const value = String(s || '').replace(/\s+/g, ' ').trim();
-    if (value.length > TEXT) out.truncated = true;
-    return value.slice(0, TEXT);
+    if (value.length <= TEXT) return value;
+    out.truncated = true;
+    return value.slice(0, TEXT) + '…';
   };
   // Whether a tap at the middle of `box` reaches `e`: not something drawn over it, such as a sticky header, nor a
   // drawer kept out of sight under the page.
@@ -31,39 +32,42 @@
     const at = document.elementFromPoint(left + box[0] + box[2] / 2, top + box[1] + box[3] / 2);
     return !!at && (at === e || e.contains(at));
   };
-  const items = [];
+  const items = [], listed = new Set();
   for (const e of document.querySelectorAll(CONTROL)) {
     if (items.length >= MAX * 2) { out.truncated = true; break; }
     const box = clip(e.getBoundingClientRect());
-    if (!box || e.disabled || !shown(e) || !reached(e, box)) continue;
+    if (!box || !shown(e) || !reached(e, box)) continue;
     const tag = e.tagName, role = e.getAttribute('role'), type = (e.getAttribute('type') || '').toLowerCase();
-    // Keep a password field's geometry, without reading its value or labels.
-    if (tag === 'INPUT' && (type === 'password' ||
-        /(?:^|\s)(?:current|new)-password(?:\s|$)/i.test(e.getAttribute('autocomplete') || ''))) {
-      items.push(['edit', '', box, '', false]);
-      continue;
-    }
-    const aria = e.getAttribute('aria-label');
-    let kind = tag === 'A' || role === 'link' ? 'link' : 'button', text = '', hint = '', checked = false;
-    if (tag === 'INPUT' && type === 'hidden') continue;
+    const aria = e.getAttribute('aria-label'), label = clean(aria || (e.labels && e.labels[0] && e.labels[0].innerText));
+    let kind = tag === 'A' || role === 'link' ? 'link' : 'button', text = '', hint = '';
+    const states = [];
+    if (e.disabled) states.push('disabled');
+    if (e === document.activeElement) states.push('focused');
+    if (e.getAttribute('aria-invalid') === 'true' || e.matches(':user-invalid')) states.push('invalid');
     if ((tag === 'INPUT' && (type === 'checkbox' || type === 'radio')) || role === 'checkbox' || role === 'switch') {
       kind = 'check';
-      checked = e.checked === true || e.getAttribute('aria-checked') === 'true';
-      text = clean(aria || (e.labels && e.labels[0] && e.labels[0].innerText) || e.title);
+      if (e.checked === true || e.getAttribute('aria-checked') === 'true') states.push('checked');
+      text = label || clean(e.innerText || e.title);
     } else if (tag === 'INPUT' && ['submit', 'button', 'reset', 'image'].includes(type)) {
       text = clean(e.value || e.alt || aria || e.title);
     } else if (tag === 'INPUT' || tag === 'TEXTAREA' || e.isContentEditable ||
       ['searchbox', 'textbox', 'combobox'].includes(role)) {
       kind = 'edit';
-      text = clean(typeof e.value === 'string' ? e.value : e.innerText);
-      hint = clean(e.placeholder || aria || e.title);
+      hint = label || clean(e.placeholder || e.title);
+      // A password's value is never read.
+      if (type === 'password' ||
+          /(?:^|\s)(?:current|new)-password(?:\s|$)/i.test(e.getAttribute('autocomplete') || '')) states.push('password');
+      else text = clean(typeof e.value === 'string' ? e.value : e.innerText);
     } else if (tag === 'SELECT') {
-      text = clean(e.selectedOptions && e.selectedOptions[0] ? e.selectedOptions[0].text : aria);
+      text = clean(e.selectedOptions[0] && e.selectedOptions[0].text);
+      hint = label;
     } else {
       const img = e.querySelector('img[alt]');
       text = clean(e.innerText || aria || e.title || (img && img.alt));
     }
-    if (text || hint || kind === 'edit') items.push([kind, text, box, hint, checked]);
+    if (!text && !hint && kind !== 'edit') continue;
+    items.push([kind, text, box, hint, states]);
+    listed.add(e);
   }
   // Text runs: the text of one block, links' text included, listed when some of it is outside any control.
   const blocks = new Map(), runs = new Map();
@@ -85,10 +89,11 @@
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
   if (document.body.shadowRoot) out.truncated = true;
   const range = document.createRange();
-  let texts = 0, elements = 0, n;
+  let texts = 0, elements = 0, gap = '', n;
   while ((n = walker.nextNode())) {
     if (n.nodeType === Node.ELEMENT_NODE) {
       if (++elements > ELEMENTS) { out.truncated = true; break; }
+      if (n.localName === 'br') gap = ' ';
       if (!out.truncated && (n.shadowRoot || n.localName === 'iframe' || n.localName === 'frame' ||
           n.localName === 'embed' || n.localName === 'object')) {
         const rect = n.getBoundingClientRect();
@@ -107,6 +112,9 @@
     if (++texts > TEXT_NODES) { out.truncated = true; break; }
     const p = n.parentElement;
     if (!p || !n.data.trim()) continue;
+    // A listed control already carries its label's text.
+    const labelled = p.closest('label');
+    if (labelled && listed.has(labelled.control)) continue;
     range.selectNodeContents(n);
     const box = clip(range.getBoundingClientRect());
     if (!box || !shown(p)) continue;
@@ -123,16 +131,21 @@
       r[2] = x2 - r[0];
       r[3] = y2 - r[1];
     }
-    if (run.t.length < TEXT) run.t += n.data;
+    if (run.t.length < TEXT) run.t += gap + n.data;
     else out.truncated = true;
+    gap = '';
     if (!p.closest(CONTROL)) run.own = true;
   }
   for (const [block, run] of runs) {
     const text = clean(run.t);
-    if (run.own && text && reached(block, run.box)) items.push(['text', text, run.box, '', false]);
+    if (run.own && text && reached(block, run.box)) items.push(['text', text, run.box, '', []]);
   }
   items.sort((a, b) => a[2][1] - b[2][1] || a[2][0] - b[2][0]);
-  if (items.length > MAX) out.truncated = true;
-  out.i = items.slice(0, MAX).map(([k, t, b, h, c]) => [k, t, b.map(Math.round), h, c]);
+  let room = TOTAL;
+  for (const [kind, text, box, hint, states] of items) {
+    room -= text.length + hint.length;
+    if (out.i.length >= MAX || room < 0) { out.truncated = true; break; }
+    out.i.push([kind, text, box.map(Math.round), hint, states]);
+  }
   return out;
 })()
