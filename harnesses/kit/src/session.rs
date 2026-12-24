@@ -11,11 +11,13 @@
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, getsid, kill_process, kill_process_group, test_kill_process};
 use serde::{Deserialize, Serialize};
 
+use crate::Harness;
 use crate::daemon::{Paths, serving};
 
 /// How long `stop` waits for the daemon to end before killing it, in milliseconds, when not told.
@@ -279,9 +281,16 @@ pub fn kill(paths: &Paths, record: Option<&Record>, waited_ms: u64) -> Result<()
     ))
 }
 
-/// Removes what a gone daemon left: the socket, its lock and the record. Done under the start lock, so it cannot
+/// Removes the harness's scratch folders from the session directory `dir`.
+pub(crate) fn clear<H: Harness>(dir: &Path) {
+    for folder in H::SCRATCH {
+        let _ = std::fs::remove_dir_all(dir.join(folder));
+    }
+}
+
+/// Removes what a gone daemon left: the socket, its lock, the record and the scratch folders. Done under the start lock, so it cannot
 /// remove the files of a daemon another client is starting; skipped if that lock stays taken.
-pub fn clean(paths: &Paths) {
+pub(crate) fn clean<H: Harness>(paths: &Paths, dir: &Path) {
     let Ok(start) = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -298,6 +307,7 @@ pub fn clean(paths: &Paths) {
         std::thread::sleep(Duration::from_millis(20));
     }
     if !serving(paths) {
+        clear::<H>(dir);
         for path in [&paths.socket, &paths.record, &paths.socket_lock] {
             let _ = std::fs::remove_file(path);
         }

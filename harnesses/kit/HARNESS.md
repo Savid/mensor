@@ -49,6 +49,8 @@ The harness names no caller, and depends on nothing that calls it.
 | `stop [--timeout MS]` | End the session and its daemon; see Lifecycle. Exit 0 once no daemon remains, including when none was running (`no daemon is running`); 1 when it cannot make sure. |
 | `serve` | Run the daemon in the foreground, as `daemon`, a child of this process. The client starts it on demand; see Lifecycle. |
 
+No harness command is named `request`, `schema`, `stop`, `serve` or `daemon`.
+
 - `--dir D` is the session directory (default `.<harness>`). It is created mode 0700, and holds `sock` (0600),
   `sock.lock`, `lock`, `daemon.json` (0600) and `log`: a harness that keeps files there names them otherwise.
 - `--json` prints the reply object. Without it, the client prints `view`, then `[reason: detail]` when there is a
@@ -85,7 +87,8 @@ is given (or `{}`):
 | `shared` | The daemon drives something that exists once, such as a screen, a device or a persistent profile. Two sessions at once act on the same thing. |
 
 A harness that finds that no session can run under the policy, such as one naming a program that is not there, says so
-instead: `schema` then exits 64 with the reason.
+instead: `schema` then exits 64 with the reason. Only
+`schema` asks it, so a harness refuses such a policy as it opens too, where it can tell.
 
 It describes the mechanism, not a caller. A caller does not run two `shared` sessions at once unless it means to. A
 harness that does not say is `shared`.
@@ -152,12 +155,13 @@ serves on. The client starts it detached, in its own session and process group (
 
 A caller has gone once it has closed its connection; one that only writes no more has not. A request whose caller has
 gone before its turn, or that a `stop` overtakes, is not begun. One under way is not stopped: only the harness knows
-what may be cut short. `caller::gone` tells it that its caller has gone or that a `stop` waits, `caller::wait` sleeps
-until then, and `caller::fd` is a descriptor to poll beside others.
+what may be cut short. `caller::wait` sleeps until its caller has gone or a `stop` waits, and `caller::fd` is a
+descriptor to poll beside others for the same.
 
 - An action that only waits ends then. One that changes something ends where it leaves no half of it.
 - A reply nobody takes is lost, as the kit keeps none. So an action that hands something out once, such as an answer
-  that the next request will not repeat, asks last whether its caller has gone, and if so keeps it for the next.
+  that the next request will not repeat, asks `caller::gone` last, and if its caller has gone keeps it for the next. A
+  caller that a `stop` overtakes is still there, and gets it. It hands out no more than a reply holds.
 
 ## Request
 

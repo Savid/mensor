@@ -11,7 +11,7 @@
 //! `ready` line. `serve` is the daemon's keeper (see `keeper`), which runs `daemon`. `stop` ends the daemon, killing it
 //! if it must (see `session`).
 
-use std::fs::{DirBuilder, OpenOptions};
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::DirBuilderExt;
@@ -165,7 +165,7 @@ pub fn main<H: Harness>() -> i32 {
         match arg.into_string() {
             Ok(arg) => args.push(arg),
             Err(_) => {
-                return usage::<H>(&args, "arguments must be UTF-8; write other bytes as \\xHH");
+                return usage::<H>(&args, "arguments must be UTF-8");
             }
         }
     }
@@ -234,11 +234,12 @@ pub fn run<H: Harness>(args: &Args) -> i32 {
             // such as a shell's job, cannot, and stays the leader it is.
             let _ = setsid();
             if let Err(e) = private_dir(&args.dir) {
-                return unstarted::<H>(&format!("cannot make {}: {e}", args.dir.display()));
+                let why = format!("cannot make {}: {e}", args.dir.display());
+                return unstarted::<H>(&mut std::io::stdout(), &why);
             }
             match keeper::keep::<H>(args) {
                 Ok(code) => code,
-                Err(e) => unstarted::<H>(&e.to_string()),
+                Err(e) => unstarted::<H>(&mut std::io::stdout(), &e.to_string()),
             }
         }
         What::Daemon => {
@@ -248,9 +249,13 @@ pub fn run<H: Harness>(args: &Args) -> i32 {
             let _ = setsid();
             let _ = set_parent_process_death_signal(Some(Signal::KILL));
             let policy = args.policy.clone().unwrap_or_else(policy::none);
-            match serve::<H>(&args.dir, policy, &mut std::io::stdout()) {
+            let mut client = match client_only() {
+                Ok(client) => client,
+                Err(e) => return unstarted::<H>(&mut std::io::stdout(), &e.to_string()),
+            };
+            match serve::<H>(&args.dir, policy, &mut client) {
                 Ok(()) => 0,
-                Err(e) => unstarted::<H>(&e.to_string()),
+                Err(e) => unstarted::<H>(&mut client, &e.to_string()),
             }
         }
         What::Request(request) => client::<H>(args, request),
@@ -262,10 +267,17 @@ fn fail<H: Harness>(message: std::fmt::Arguments) -> i32 {
     UNREACHED
 }
 
-/// Fails a daemon or its keeper: in the log, and on standard output, where a client waits for `ready`, since a full disk
-/// takes no log.
-fn unstarted<H: Harness>(why: &str) -> i32 {
-    let _ = writeln!(std::io::stdout(), "{}: {}", H::NAME, one_line(why));
+/// Standard output, where a client waits for `ready`, for the daemon alone: what the harness and its programs print
+/// there goes to the log from now on.
+fn client_only() -> std::io::Result<File> {
+    let client = rustix::io::fcntl_dupfd_cloexec(std::io::stdout(), 3)?;
+    rustix::stdio::dup2_stdout(std::io::stderr())?;
+    Ok(File::from(client))
+}
+
+/// Fails a daemon or its keeper: in the log, and to the client that waits for `ready`, since a full disk takes no log.
+fn unstarted<H: Harness>(client: &mut dyn Write, why: &str) -> i32 {
+    let _ = writeln!(client, "{}: {}", H::NAME, one_line(why));
     fail::<H>(format_args!("{why}"))
 }
 
@@ -435,7 +447,7 @@ fn stop<H: Harness>(args: &Args, request: &Value) -> i32 {
     };
     let ended = ended.and_then(|ended| {
         if running && record.as_ref().is_some_and(|r| r.kept(&paths)) {
-            session::clean(&paths);
+            session::clean::<H>(&paths, &args.dir);
             let log = log_tail(&paths.log, before);
             return Err(format!(
                 "the daemon ended, but not all it started; its log since: {log}"
@@ -453,7 +465,7 @@ fn stop<H: Harness>(args: &Args, request: &Value) -> i32 {
             return code;
         }
     };
-    session::clean(&paths);
+    session::clean::<H>(&paths, &args.dir);
     let said: Option<Reply> = said.and_then(|line| serde_json::from_str(line.trim_end()).ok());
     let reply = match (&ended, said) {
         (session::Ended::None, _) if killed => Reply::new(

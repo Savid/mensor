@@ -45,8 +45,8 @@ pub trait Harness: Sized {
     /// Whether what the session started, such as an application opened for a person, runs on after a `stop` the daemon
     /// answered. Otherwise everything ends with the daemon; when the daemon is killed, everything does in any case.
     const LEAVES: bool = false;
-    /// Folders in the session directory that end with the session, such as a browser's temporary profile: removed once
-    /// all it started has ended, though the daemon was killed.
+    /// Folders in the session directory that end with the session, such as a browser's temporary profile. The harness
+    /// makes them; the kit removes them once all it started has ended, though the daemon was killed, and before a start.
     const SCRATCH: &'static [&'static str] = &[];
 
     /// The harness's commands. The kit adds `stop`.
@@ -71,7 +71,8 @@ pub trait Harness: Sized {
     /// Whether two sessions under `policy` can run at once without touching each other: `Independent` when each
     /// daemon makes its own environment, `Shared` when it drives something that exists once. `Shared` by default,
     /// the safe claim for a harness that does not say. The error says why no session can run under `policy`, such as a
-    /// program it names that is not there: `schema` then refuses it, so a caller hears of it before it starts one.
+    /// program it names that is not there: `schema` then refuses it, so a caller hears of it before it starts one. Nothing else
+    /// asks this, so `open` refuses such a policy too, where it can tell.
     fn sessions(policy: &Args) -> Result<Sessions, String> {
         let _ = policy;
         Ok(Sessions::Shared)

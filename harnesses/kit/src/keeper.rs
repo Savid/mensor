@@ -15,7 +15,7 @@ use rustix::process::{Pid, WaitOptions, getpid, set_child_subreaper, wait};
 use crate::Harness;
 use crate::cli::{Args, spawn};
 use crate::daemon::{Paths, hold, log};
-use crate::session::{Process, Record, kill_all, processes};
+use crate::session::{Process, Record, clear, kill_all, processes};
 
 /// How long what the daemon left is killed for, before the keeper gives up on what does not die, such as another
 /// user's process: less than `stop` waits.
@@ -29,6 +29,8 @@ pub(crate) fn keep<H: Harness>(args: &Args) -> std::io::Result<i32> {
     let paths = Paths::new(&args.dir);
     let _held = hold(&paths)?;
     set_child_subreaper(Some(getpid()))?;
+    // Left by a session whose keeper was killed.
+    clear::<H>(&args.dir);
     let daemon = spawn(args, "daemon", Stdio::inherit(), Stdio::inherit())?;
     let pid = Pid::from_child(&daemon);
     let status = loop {
@@ -47,9 +49,7 @@ pub(crate) fn keep<H: Harness>(args: &Args) -> std::io::Result<i32> {
     // The session's directory may have been removed since, and another made in its place, with a daemon of its own.
     let record = Record::read(&paths).filter(|r| r.pid == daemon.id());
     if record.is_some() {
-        for folder in H::SCRATCH {
-            let _ = std::fs::remove_dir_all(args.dir.join(folder));
-        }
+        clear::<H>(&args.dir);
     }
     if !left.is_empty() {
         // The record stays, so that `stop` tells of it.

@@ -83,6 +83,8 @@ impl Harness for Echo {
         if std::env::var_os("ECHO_HARNESS_FAIL_OPEN").is_some() {
             return Err("told not to open".to_owned());
         }
+        // In the log: standard output is not the client's.
+        println!("open");
         Ok(Echo {
             said: Known::Unknown,
             count: 0,
@@ -113,11 +115,12 @@ impl Harness for Echo {
                 let most = Duration::from_millis(args.int("ms").unwrap_or_default());
                 // Nobody waits any more, or a `stop` does: the session is not held for the rest of it.
                 if caller::wait(most) {
-                    return self.reply(
-                        Reason::Changed,
-                        "a stop waits, or the caller has gone",
-                        trace,
-                    );
+                    let why = if caller::gone() {
+                        "the caller has gone"
+                    } else {
+                        "a stop waits"
+                    };
+                    return self.reply(Reason::Changed, why, trace);
                 }
                 self.reply(Reason::Done, "", trace)
             }

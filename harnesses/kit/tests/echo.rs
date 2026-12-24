@@ -266,6 +266,19 @@ fn what_a_daemon_started_ends_with_it_though_it_is_killed() {
     let (code, out, _) = wedged.stop("200");
     assert_eq!(code, Some(0), "{out}");
     assert!(out.contains("\"no daemon is running\""), "{out}");
+
+    // A keeper that was killed leaves the scratch folder, to the next stop or start.
+    let old = wedged.dir.join("scratch/old");
+    for next in ["stop", "look"] {
+        std::fs::create_dir_all(&old).unwrap();
+        let ran = Command::new(echo())
+            .arg("--dir")
+            .arg(&wedged.dir)
+            .arg(next)
+            .status();
+        assert!(ran.unwrap().success() && !old.exists(), "{next}");
+    }
+    assert_eq!(wedged.stop("5000").0, Some(0));
 }
 
 #[test]
@@ -297,7 +310,9 @@ fn a_wait_ends_when_its_caller_goes_or_a_stop_comes() {
     std::thread::sleep(std::time::Duration::from_millis(300));
     let stopped = run(&["stop", "--timeout", "30000"]).wait_with_output();
     assert_eq!(stopped.unwrap().stdout, b"[done: stopped]\n");
-    assert_eq!(waiting.wait_with_output().unwrap().status.code(), Some(2));
+    // The caller a stop overtakes is told from one that has gone: it still takes its reply.
+    let overtaken = waiting.wait_with_output().unwrap();
+    assert_eq!(overtaken.stdout, b"[changed: a stop waits]\n");
     assert!(began.elapsed() < std::time::Duration::from_secs(20));
     let _ = std::fs::remove_dir_all(&dir);
 }

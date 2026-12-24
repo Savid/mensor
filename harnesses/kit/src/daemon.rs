@@ -213,7 +213,7 @@ fn answer<H: Harness>(asked: Asked, harness: &mut H, out: &mut Vec<u8>) -> bool 
         }
         Ok((name, args)) => {
             caller::watch(&stream);
-            let reply = if caller::gone() {
+            let reply = if caller::wait(Duration::ZERO) {
                 Reply::refused("nothing was done: the session is being stopped")
             } else {
                 guarded(|| harness.handle(&name, &args))
