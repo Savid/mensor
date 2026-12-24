@@ -31,8 +31,8 @@ pub struct Config {
     /// these. The host fills in its `models` itself.
     pub mind: Settings,
     /// The models a mind may be made with, or give a child, beside the host's
-    /// own, which it always may, by name, each with the [`Model`] that asks it. One
-    /// made with none asks the host's.
+    /// own, which it always may, by name, each with the [`Model`] that asks
+    /// it. One made with none asks the host's.
     pub models: BTreeMap<String, Arc<dyn Model>>,
     /// How long a new connection has to say hello.
     pub hello_timeout: Duration,

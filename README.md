@@ -185,10 +185,11 @@ model's `cancel` of a call in the background, cancels what runs.
   keeps its parent's and its effort; one given a model works at the
   effort given with it, or else the host's for that model, and
   `switched` in its status says which. A model or effort not offered, or an
-  effort without a model, is refused before anything is cloned. A forked
-  child on another model rereads the whole history at full price, without
-  its parent's reasoning; a spawned one starts empty. With one model, the
-  tools say nothing of models.
+  effort without a model, is refused before anything is cloned, and so is a
+  key `fork` and `spawn` do not take, such as a `model` beside `prompts`. A
+  forked child on another model rereads the whole history at full price,
+  without its parent's reasoning; a spawned one starts empty. With one
+  model, the tools say nothing of models.
 - A call in the background is for one that waits for something to happen,
   such as a harness's `wait` for text on a screen: the mind spends nothing
   until it returns. Its hand runs nothing else until then. A mind with one

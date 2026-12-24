@@ -49,8 +49,9 @@ client.
   or one of `Config::models`) and an effort that model's `Model` does not
   take (`mensor_mind::offers`, over the `Settings::models` that `Host::open`
   fills in, which a mind checks its children's with), checked on the
-  settings a mind made from another ends up with. It decides a mind made from another's history with `Mind::branch`, over the
-  store's `tail_at` and the other's last call, under the lock on the host's
-  minds, so that nothing else makes or joins it meanwhile.
+  settings a mind made from another ends up with. It decides a mind made
+  from another's history with `Mind::branch`, over the store's `tail_at` and
+  the other's last call, under the lock on the host's minds, so that nothing
+  else makes or joins it meanwhile.
 - A JSON body is read through `Body`, which refuses what it cannot read as
   a 400 problem, never axum's own rejection.

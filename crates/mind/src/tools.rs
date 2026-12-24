@@ -322,6 +322,7 @@ impl FromStr for MindTool {
 
 /// A child a `fork` or a `spawn` asks for.
 #[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Child {
     /// What it is to do.
     pub(crate) prompt: String,
@@ -359,8 +360,9 @@ pub(crate) fn children(input: &Value) -> Result<Vec<Child>, String> {
         .filter(|children| (1..=MAX_CHILDREN).contains(&children.len()))
         .ok_or_else(|| {
             format!(
-                "prompts are 1 to {MAX_CHILDREN}, one per child, each a string or an object with \
-                 its prompt"
+                "prompts are 1 to {MAX_CHILDREN}, one per child, each a string or an object: its \
+                 prompt, and its model and effort if you choose them, go inside that object, and \
+                 no other key does"
             )
         })
 }

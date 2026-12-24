@@ -5,7 +5,7 @@ use mensor_protocol::{
     Call, CallId, CallResult, CapabilityDecl, FromMind, Hello, Name, Refusal, Reply, Settled,
     settle, too_deep,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::fork::{Fork, child_name, fnv1a, shares};
 use crate::tools::{CLONE, Child, Does, HAND, MindTool, Table, children, split, wait_time};
@@ -2286,8 +2286,8 @@ impl Mind {
 
     /// What a fork's child that shares the first `shared` items it holds
     /// learns from them, and a spawn's is told: the model this mind asks
-    /// then, unless it was `given` one of its own, and the hand it is forked onto, which it waits for until its
-    /// clone says hello.
+    /// then, unless it was `given` one of its own, and the hand it is forked
+    /// onto, which it waits for until its clone says hello.
     fn learned(&self, shared: usize, hand: &Name, given: Option<Item>) -> Vec<Item> {
         let asks = in_force(&self.items[..shared]);
         let switched = given.or_else(|| asks.cloned().map(Item::Switched));
@@ -2635,6 +2635,16 @@ impl Mind {
             return skip(why);
         }
         let into = if tool.makes_minds() {
+            // Ignored, a model put here would leave every child on its
+            // parent's, and look as if it had been taken.
+            let mut keys = rest.as_object().into_iter().flat_map(Map::keys);
+            if let Some(key) = keys.find(|key| *key != "prompts") {
+                return skip(format!(
+                    "{} takes no {key} beside prompts: a child's model and effort go inside its \
+                     own object in prompts, as {{\"prompt\", \"model\", \"effort\"}}",
+                    tool.name()
+                ));
+            }
             let children = match children(&rest) {
                 Ok(children) => children,
                 Err(why) => return skip(why),

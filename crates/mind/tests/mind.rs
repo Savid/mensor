@@ -4556,31 +4556,39 @@ fn a_child_given_what_its_host_does_not_offer_is_refused_before_any_is_cloned() 
     let mut host = Host::with(offering());
     host.attach(&cloning("a1", "boot-a"));
     host.prompt("compare");
-    for (at, (child, why)) in [
+    let good = json!({"prompt": "y", "model": "claude-haiku-5-5"});
+    let beside = |child: Value| json!({"prompts": [good, child]});
+    for (at, (input, why)) in [
         (
-            json!({"prompt": "x", "model": "gpt-9"}),
+            beside(json!({"prompt": "x", "model": "gpt-9"})),
             "it offers responses:gpt-6.1-terra, claude-haiku-5-5",
         ),
         (
-            json!({"prompt": "x", "model": "claude-haiku-5-5", "effort": "max"}),
+            beside(json!({"prompt": "x", "model": "claude-haiku-5-5", "effort": "max"})),
             "it takes low, high",
         ),
         (
-            json!({"prompt": "x", "effort": "low"}),
+            beside(json!({"prompt": "x", "effort": "low"})),
             "say which model works at the effort low",
         ),
-        (json!({"model": "claude-haiku-5-5"}), "with its prompt"),
+        (
+            beside(json!({"model": "claude-haiku-5-5"})),
+            "go inside that object",
+        ),
+        (
+            beside(json!({"prompt": "x", "modle": "claude-haiku-5-5"})),
+            "go inside that object",
+        ),
+        (
+            json!({"prompts": ["x", "y"], "model": "claude-haiku-5-5"}),
+            "spawn takes no model beside prompts",
+        ),
     ]
     .into_iter()
     .enumerate()
     {
         let tool_use = format!("tu_{at}");
-        let good = json!({"prompt": "y", "model": "claude-haiku-5-5"});
-        host.reply(vec![own(
-            &tool_use,
-            "spawn",
-            json!({"prompts": [good, child]}),
-        )]);
+        host.reply(vec![own(&tool_use, "spawn", input)]);
         assert!(
             matches!(outcome(&host.stored, &tool_use), Outcome::NotRun(said) if said.contains(why)),
             "{:?}",
