@@ -55,6 +55,7 @@ const START_QUIET: Duration = Duration::from_millis(300);
 /// How long output rests before the program is first looked at, to see whether it waits for input. It is looked at
 /// again after twice as long each time, as nothing tells when a program starts to wait.
 const REST: Duration = Duration::from_millis(200);
+const REST_MAX: Duration = Duration::from_secs(2);
 /// After output arrives, how much longer the same observation gathers more.
 const BURST: Duration = Duration::from_millis(15);
 /// Longest the last output of a program that has ended is read for.
@@ -247,13 +248,13 @@ struct Obs {
     /// The program has ended, with this status.
     ended: Option<i32>,
     marks: Vec<Mark>,
-    /// The line the cursor is on, where a program waits for an answer.
-    prompt: String,
-    /// It holds a guard's text, and output rests there.
-    guarded: bool,
+    /// The line the cursor is on, when it holds a guard's text and output rests there.
+    open: Option<String>,
     screen: String,
     /// What the program was seen to wait for, when the action heeds that.
     waiting: Option<Input>,
+    /// With a guard given, whether the program is seen to wait for the next line.
+    asks: bool,
     /// An integrated shell is at its prompt, with nothing on the screen its caller has not seen.
     resting: bool,
 }
@@ -387,7 +388,6 @@ impl Session<'_> {
                 Mark::CommandEnd => {
                     self.p.at_prompt = false;
                     self.p.prompting = true;
-                    tell_scrolled(&mut self.p.vt, trace);
                 }
                 Mark::Cwd(dir) => {
                     self.p.cwd = Known::Seen {
@@ -457,7 +457,7 @@ impl Session<'_> {
                     if obs.waiting.is_some() || obs.quiet {
                         return Ok(());
                     }
-                    rest *= 2;
+                    rest = (2 * rest).min(REST_MAX);
                 }
                 Got::Nothing => {
                     obs.quiet = quiet.is_some() && Instant::now() < until;
@@ -489,15 +489,18 @@ impl Env for Session<'_> {
             self.drain(BURST, Duration::ZERO)?;
             self.absorb(&mut obs, trace);
         }
-        obs.guarded = self.guarded(&mut obs, trace, until)?;
+        let guarded = self.guarded(&mut obs, trace, until)?;
         obs.ended = self.p.pty.status();
         if obs.ended.is_some() {
             // Its last output may still be on the way.
             self.drain(LAST_OUTPUT, 2 * BURST)?;
             self.absorb(&mut obs, trace);
         }
-        obs.prompt = self.p.prompt();
+        obs.open = guarded.then(|| self.p.prompt());
         obs.screen = self.p.vt.grid().text();
+        obs.asks = !self.guards.is_empty()
+            && obs.quiet
+            && (self.p.prompted() || self.p.pty.waiting().is_some());
         obs.resting = self.p.at_prompt && obs.screen == self.shown;
         Ok(obs)
     }
@@ -573,10 +576,10 @@ impl Env for Session<'_> {
                 Verdict::Stop(Reason::Changed, format!("the command ended: {detail}"))
             };
         }
-        if after.guarded
-            && let Some(guard) = self.guards.find(&after.prompt)
+        if let Some(prompt) = &after.open
+            && let Some(guard) = self.guards.find(prompt)
         {
-            trace.push("prompt", &after.prompt);
+            trace.push("prompt", prompt);
             return Verdict::Stop(
                 Reason::Guard,
                 format!("stopped at a prompt that contains {guard:?}; it is left open"),
@@ -666,6 +669,11 @@ struct Facts<'a> {
 struct NoProgram {
     running: bool,
     program: [&'static str; 0],
+}
+
+/// Whether `text` holds a character that a terminal takes as a key, not as text.
+fn holds_keys(text: &str) -> bool {
+    text.contains(|c: char| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
 }
 
 /// `text` as a terminal pastes it: its line ends as Enter.
@@ -921,8 +929,8 @@ impl Tty {
         if keys.is_empty() && paste.is_empty() {
             return Reply::refused("send needs keys, or text to paste");
         }
-        if paste.contains('\x1b') {
-            return Reply::refused("text to paste holds no Escape; send it as a key");
+        if holds_keys(paste) {
+            return Reply::refused("the text to paste holds a control character; send it as a key");
         }
         let quiet = Duration::from_millis(args.int("quiet_ms").unwrap_or(SEND_QUIET_MS));
         let timeout = args.int("timeout_ms").unwrap_or(SEND_TIMEOUT_MS);
@@ -930,10 +938,10 @@ impl Tty {
         let guard_texts = args.texts("guard");
         // A prompt a guard names that is already open is not typed into.
         let open = self.catch_up(Guards::new(guard_texts.clone()));
-        if let Some(obs) = open.filter(|obs| obs.guarded)
-            && let Some(guard) = Guards::new(guard_texts.clone()).find(&obs.prompt)
+        if let Some(prompt) = open.and_then(|obs| obs.open)
+            && let Some(guard) = Guards::new(guard_texts.clone()).find(&prompt)
         {
-            self.trace.push("prompt", &obs.prompt);
+            self.trace.push("prompt", &prompt);
             return self.reply(
                 Reason::Guard,
                 format!("a prompt that contains {guard:?} is open; nothing was sent"),
@@ -965,6 +973,7 @@ impl Tty {
             )
             .collect();
         let all = lines.len();
+        let guarded = !guard_texts.is_empty();
         lines.reverse();
         let mut left = all;
         let mut reply = self.act(
@@ -973,6 +982,8 @@ impl Tty {
             deadline,
             &sent,
             |obs| match lines.last() {
+                // The prompt a guard names may be slow to come: the next line waits until something asks for it.
+                Some(_) if guarded && lines.len() < all && !obs.asks => Some(Step::Idle),
                 // Out of time: what is left is not sent.
                 Some(_) if Instant::now() >= deadline => Some(Step::Idle),
                 Some(_) => {
@@ -1006,7 +1017,7 @@ impl Tty {
             return reply;
         }
         let line = args.text("line").unwrap_or_default();
-        if line.contains(|c: char| c.is_control() && !matches!(c, '\n' | '\t')) {
+        if holds_keys(line) {
             return Reply::refused("the line holds a control character, which is a key; use send");
         }
         self.catch_up(Guards::default());
@@ -1136,7 +1147,7 @@ included. The next command begins with no program.";
             Spec::new("look", "Show the screen and what is known of the program, taking what it wrote since the last action; waits for nothing."),
             Spec::new(
                 "send",
-                "Type keys, a line at a time: after each Enter, wait until output is quiet, and stop at a guarded prompt before typing more. Quiet is not finished: facts.waiting says whether the program waits for more, and wait with ready waits until it does. Escapes: \\e Escape, \\r Enter, \\n, \\t, \\\\ and \\xHH (\\x03 is Ctrl-C).",
+                "Type keys, a line at a time: after each Enter, wait until output is quiet, and stop at a guarded prompt before typing more. With a guard, each line but the first waits until the program is seen to ask for it. Quiet is not finished: facts.waiting says whether the program waits for more, and wait with ready waits until it does. Escapes: \\e Escape, \\r Enter, \\n, \\t, \\\\ and \\xHH (\\x03 is Ctrl-C).",
             )
             .field(Field::text("paste", "Text to paste before the keys, as it is, without escapes: code of several lines, which typed line by line an editor or a REPL would indent again. Follow it with the keys \\r to enter it.", 1, KEYS_MAX))
             .field(Field::text("keys", "The keys, in escape syntax.", 1, KEYS_MAX))
@@ -1190,7 +1201,9 @@ included. The next command begins with no program.";
         if self.trace.events().is_empty() {
             self.trace = Trace::new();
         }
+        let blank = args.texts("guard").iter().any(|g| g.trim().is_empty());
         let reply = match command {
+            _ if blank => Reply::refused("a guard needs text: blanks are at every prompt"),
             "start" => self.start(args),
             "look" => self.look(),
             "send" => self.send(args),

@@ -15,6 +15,11 @@ impl<'a> Guards<'a> {
         }
     }
 
+    /// Whether there is none.
+    pub fn is_empty(&self) -> bool {
+        self.texts.is_empty()
+    }
+
     /// The first guard text found in `text`.
     pub fn find(&self, text: &str) -> Option<&'a str> {
         self.texts

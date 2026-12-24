@@ -126,7 +126,9 @@ pub struct Vt {
     /// The last character drawn, which a program may ask to repeat.
     last: Option<char>,
     saved: Pos,
-    dec: bool,
+    /// Whether each of the two character sets draws lines, and which of them is in use.
+    line_sets: [bool; 2],
+    set: usize,
     escaping: bool,
     esc: [u8; ESCAPE_MAX],
     esc_len: usize,
@@ -168,7 +170,8 @@ impl Vt {
             application_keys: false,
             last: None,
             saved: Pos::new(0, 0),
-            dec: false,
+            line_sets: [false; 2],
+            set: 0,
             escaping: false,
             esc: [0; ESCAPE_MAX],
             esc_len: 0,
@@ -417,7 +420,11 @@ impl Vt {
     }
 
     fn put(&mut self, ch: char) {
-        let ch = if self.dec { dec_graphics(ch) } else { ch };
+        let ch = if self.line_sets[self.set] {
+            dec_graphics(ch)
+        } else {
+            ch
+        };
         // A control of the C1 set, which takes no column and combines with nothing, is not drawn.
         let Some(width) = ch.width() else { return };
         let cols = usize::from(self.grid.cols());
@@ -466,8 +473,8 @@ impl Vt {
                 self.wrap = false;
             }
             '\t' => self.cursor.x = ((self.cursor.x / 8 + 1) * 8).min(self.last_col()),
-            '\x0e' => self.dec = true,
-            '\x0f' => self.dec = false,
+            '\x0e' => self.set = 1,
+            '\x0f' => self.set = 0,
             _ => {}
         }
     }
@@ -615,13 +622,14 @@ impl Vt {
                 }
             }
             [b'c'] => self.reset(),
-            [b'(', set] => self.dec = set == b'0',
+            [b'(', set] => self.line_sets[0] = set == b'0',
+            [b')', set] => self.line_sets[1] = set == b'0',
             [b'[', .., last @ b'@'..=b'~'] => {
                 let params = Params::parse(&self.esc[1..self.esc_len - 1]);
                 self.csi(&params, last);
             }
             // These start longer sequences, and a control sequence continues to its final byte.
-            [b'(' | b')' | b'#' | b'%'] | [b'[', ..] => return,
+            [b' ' | b'(' | b')' | b'*' | b'+' | b'#' | b'%'] | [b'[', ..] => return,
             _ => {}
         }
         self.end_escape();
@@ -696,11 +704,11 @@ impl Vt {
             // The last character, `n` times more, as `xterm` in terminfo offers (`rep`).
             (b'b', None) => {
                 if let Some(ch) = self.last {
-                    let dec = std::mem::take(&mut self.dec);
+                    let sets = std::mem::take(&mut self.line_sets);
                     for _ in 0..n.min(usize::from(rows) * usize::from(self.grid.cols())) {
                         self.put(ch);
                     }
-                    self.dec = dec;
+                    self.line_sets = sets;
                 }
             }
             (b'Z', None) => self.move_to(y, (x.div_ceil(8)).saturating_sub(n) * 8),
@@ -890,8 +898,8 @@ mod tests {
     #[test]
     fn line_drawing_set() {
         let mut vt = vt();
-        vt.feed(b"\x1b[2J\x1b(0lqk\x1b(Bq\x0ex\x0fx");
-        assert!(line(&vt, 0).starts_with("┌─┐q│x"));
+        vt.feed(b"\x1b[2J\x1b(0lqk\x1b(Bq\x0ex\x1b)0x\x0fx");
+        assert!(line(&vt, 0).starts_with("┌─┐qx│x"));
         assert_eq!(dec_graphics('~'), '·');
         assert_eq!(dec_graphics('A'), 'A');
     }

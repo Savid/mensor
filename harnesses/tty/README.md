@@ -51,9 +51,9 @@ a read of the terminal, or, when it takes keys, in a `poll` (`/proc/PID/task/*/s
 
 - Another user's program, such as one under `sudo`, cannot be looked at, nor can any where the kernel forbids it. Only a
   password prompt is seen then.
-- A program may take keys, or read lines, while it works: `ssh`, `docker -it` and tmux pass keys on, and Node's REPL takes
+- A program may take keys, or read lines, while it works: `ssh`, `docker -it`, `script`, tmux and, for root, `sudo` pass keys on, and Node's REPL takes
   them during an `await`. `run` and `wait --ready` stop there; `wait` for a text or for quiet does not.
-- One that polls before it reads a line, as `read -t` does, is not seen to wait.
+- One that polls before it reads a line, as `read -t` and Node's `process.stdin` do, is not seen to wait.
 
 A program runs on between requests: a thread reads what it writes, and answers what it asks its terminal.
 
@@ -69,7 +69,9 @@ prompt end, command start, command end with its status) and the working director
 for this start, so another shell's marks, or a file that holds some, are not taken for this one's. bash gets
 `--rcfile <session>/bashrc`; zsh gets `ZDOTDIR=<session>/zsh`. `run` needs them: it waits for the command's end mark,
 not for a guess at quiet. The line, or several, goes to the shell as one paste, so the user's key bindings do not rewrite
-it, though zsh's `bracketed-paste-magic` may still quote a URL. A prompt the user's own hook writes anew each time, as starship's and powerlevel10k's do, is marked each time.
+it, though zsh's `bracketed-paste-magic` may still quote a URL. A prompt the user's own hook writes anew each time, as starship's and powerlevel10k's do, is marked each time. Startup
+files that are read again and set all of bash's `PROMPT_COMMAND`, as `PROMPT_COMMAND=(a b)` does, take the marks away, and
+`run` is refused from then on.
 `--plain`, or arguments that choose other startup files (`--norc`, `--rcfile`, zsh's `-f`, bash's `-l` and `--posix`) or
 a script, leave the shell as it is; `send` and `wait` still work.
 

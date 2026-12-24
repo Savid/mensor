@@ -174,6 +174,7 @@ const BASH_CLEAN: &str = "unset HISTFILE PS0 PROMPT_COMMAND\nPS1='$ '\n";
 /// an older one, which has none of the functions, does not inherit the hooks.
 const BASH_MARKS: &str = r#"__tty_harness_prompt() {
   printf '\033]133;D;KEY\007\033]7;file://%s%s\007' "${HOSTNAME:-}" "${PWD//%/%25}"
+  [[ $PS0 == *KEY* ]] || PS0='\033]133;C;KEY\007'"$PS0"
   [[ $PS1 == *KEY* ]] || PS1='\[\033]133;A;$$;$?;KEY\007\]'"$PS1"'\[\033]133;B;$$;KEY\007\]'
 }
 if ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 501)); then
@@ -182,7 +183,6 @@ else
   PROMPT_COMMAND="${PROMPT_COMMAND:-}"$'\n'__tty_harness_prompt
   export -n PROMPT_COMMAND
 fi
-PS0="\033]133;C;KEY\007${PS0:-}"
 "#;
 
 /// The variable that hands the shell the `ZDOTDIR` the session's takes the place of.
@@ -204,12 +204,11 @@ const ZSH_CLEAN: &str = "unset HISTFILE ZDOTDIR\nPS1='$ '\n";
 /// The prompt's end is marked as the line editor starts, once every hook has written the prompt it wants. It starts for
 /// the rest of an unfinished command too, which is not marked. Startup files that are read again may take the line
 /// editor's hook away, so each prompt sets it.
-const ZSH_MARKS: &str = r#"__tty_harness_precmd() { print -n "\e]133;D;KEY\a\e]133;A;$$;$?;KEY\a\e]7;file://${HOST}${PWD//\%/%25}\a"; add-zle-hook-widget line-init __tty_harness_line; }
+const ZSH_MARKS: &str = r#"__tty_harness_precmd() { print -n "\e]133;D;KEY\a\e]133;A;$$;$?;KEY\a\e]7;file://${HOST}${PWD//\%/%25}\a"; preexec_functions=(${preexec_functions:#__tty_harness_preexec} __tty_harness_preexec); add-zle-hook-widget line-init __tty_harness_line; }
 __tty_harness_preexec() { print -n "\e]133;C;KEY\a"; }
 __tty_harness_line() { if [[ $CONTEXT == start ]]; then print -n "\e]133;B;$$;KEY\a"; fi; }
 typeset -ga precmd_functions preexec_functions
 precmd_functions=(__tty_harness_precmd ${precmd_functions:#__tty_harness_precmd})
-preexec_functions+=(__tty_harness_preexec)
 zmodload zsh/zle && autoload -Uz add-zle-hook-widget
 "#;
 
