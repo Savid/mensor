@@ -1,6 +1,7 @@
 //! Guards: texts the caller names so an action stops before what they mark, such as a prompt it will answer itself.
 
-/// The guard texts of one request. A text matches anywhere in what it is checked against, ignoring ASCII case.
+/// The guard texts of one request. A text matches anywhere in what it is checked against, ignoring ASCII case, and
+/// without the blanks at its end: a row of the screen has none, though a prompt it was copied from may.
 #[derive(Clone, Debug, Default)]
 pub struct Guards<'a> {
     texts: Vec<&'a str>,
@@ -9,7 +10,9 @@ pub struct Guards<'a> {
 impl<'a> Guards<'a> {
     /// Guards for these texts.
     pub fn new(texts: Vec<&'a str>) -> Guards<'a> {
-        Guards { texts }
+        Guards {
+            texts: texts.into_iter().map(str::trim_end).collect(),
+        }
     }
 
     /// The first guard text found in `text`.
@@ -32,9 +35,9 @@ mod tests {
 
     #[test]
     fn a_guard_matches_anywhere_ignoring_case() {
-        let g = Guards::new(vec!["[y/n]", "Password"]);
+        let g = Guards::new(vec!["[y/n]", "Password: "]);
         assert_eq!(g.find("Continue? [Y/n] "), Some("[y/n]"));
-        assert_eq!(g.find("[sudo] password for me:"), Some("Password"));
+        assert_eq!(g.find("[sudo] password:"), Some("Password:"));
         assert_eq!(g.find("ok"), None);
         assert!(Guards::default().find("anything").is_none());
     }

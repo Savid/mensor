@@ -17,8 +17,8 @@ const ESCAPE_MAX: usize = 64;
 pub const OSC_MAX: usize = 4096;
 /// Most OSC payloads held until taken; the oldest is dropped past it.
 pub const OSCS_MAX: usize = 64;
-/// Most scrolled-off rows held until taken; the oldest is dropped past it.
-pub const SCROLLED_MAX: usize = 2000;
+/// Most bytes of scrolled-off rows held until taken; the oldest rows are dropped past it.
+pub const SCROLLED_MAX: usize = 16 * 1024;
 /// Most answer bytes held until taken.
 const ANSWERS_MAX: usize = 256;
 
@@ -109,6 +109,7 @@ pub struct Vt {
     insert: bool,
     /// The program tells what is pasted from what is typed, by the marks around it.
     bracketed: bool,
+    application_keys: bool,
     /// The last character drawn, which a program may ask to repeat.
     last: Option<char>,
     saved: Pos,
@@ -127,7 +128,10 @@ pub struct Vt {
     oscs: VecDeque<(String, Pos)>,
     /// The rows whose text goes on in the next, having reached the last column.
     wraps: Vec<bool>,
+    /// The rows written since the screen was last shown to anyone.
+    unseen: Vec<bool>,
     scrolled: VecDeque<String>,
+    scrolled_bytes: usize,
     scrolled_dropped: u64,
     answers: Vec<u8>,
 }
@@ -139,6 +143,7 @@ impl Vt {
         Vt {
             bottom: grid.rows() - 1,
             wraps: vec![false; usize::from(grid.rows())],
+            unseen: vec![false; usize::from(grid.rows())],
             grid,
             main: None,
             cursor: Pos::new(0, 0),
@@ -147,6 +152,7 @@ impl Vt {
             autowrap: true,
             insert: false,
             bracketed: false,
+            application_keys: false,
             last: None,
             saved: Pos::new(0, 0),
             dec: false,
@@ -161,6 +167,7 @@ impl Vt {
             osc_over: false,
             oscs: VecDeque::with_capacity(OSCS_MAX),
             scrolled: VecDeque::new(),
+            scrolled_bytes: 0,
             scrolled_dropped: 0,
             answers: Vec::with_capacity(ANSWERS_MAX),
         }
@@ -173,6 +180,7 @@ impl Vt {
         std::mem::swap(&mut fresh.oscs, &mut self.oscs);
         std::mem::swap(&mut fresh.scrolled, &mut self.scrolled);
         std::mem::swap(&mut fresh.answers, &mut self.answers);
+        fresh.scrolled_bytes = self.scrolled_bytes;
         fresh.scrolled_dropped = self.scrolled_dropped;
         *self = fresh;
     }
@@ -189,6 +197,39 @@ impl Vt {
         &self.grid
     }
 
+    /// The screen's lines, each with the rows it wrapped into joined, and the one the cursor is on.
+    pub fn lines(&self) -> (String, String) {
+        let (mut all, mut line, mut at) = (String::new(), String::new(), String::new());
+        let mut row = String::new();
+        let mut here = false;
+        for y in 0..self.grid.rows() {
+            self.grid.row_text(y, &mut row);
+            line.push_str(&row);
+            here |= y == self.cursor.y;
+            if self.wraps.get(usize::from(y)) == Some(&true) {
+                continue;
+            }
+            all.push_str(line.trim_end());
+            all.push('\n');
+            if here {
+                line.trim_end().clone_into(&mut at);
+                here = false;
+            }
+            line.clear();
+        }
+        (all, at)
+    }
+
+    /// Notes that the screen was shown: a row on it now is not told again when it scrolls off, unless it changes.
+    pub fn seen(&mut self) {
+        self.unseen.fill(false);
+    }
+
+    /// Whether the program asked for arrow, Home and End keys in their application form.
+    pub fn application_keys(&self) -> bool {
+        self.application_keys
+    }
+
     /// Whether the program asked for what is pasted to be marked as such.
     pub fn bracketed(&self) -> bool {
         self.bracketed
@@ -199,21 +240,17 @@ impl Vt {
         self.cursor
     }
 
-    /// Whether row `y` reached the last column and its text goes on in the next.
-    pub fn wrapped(&self, y: u16) -> bool {
-        self.wraps.get(usize::from(y)).copied().unwrap_or(false)
-    }
-
     /// Takes the OSC payloads received since the last take, oldest first: `0;title`, `7;file://host/path`,
     /// `133;D;0` and so on, each with where the cursor was.
     pub fn take_oscs(&mut self) -> impl Iterator<Item = (String, Pos)> + '_ {
         self.oscs.drain(..)
     }
 
-    /// Takes the rows that scrolled off the top since the last take, oldest first, without trailing blanks, and how
-    /// many more were dropped for want of room.
+    /// Takes the rows that scrolled off the top since the last take and that no one was shown, oldest first, without
+    /// trailing blanks, and how many more were dropped for want of room.
     pub fn take_scrolled(&mut self) -> (Vec<String>, u64) {
         let dropped = std::mem::take(&mut self.scrolled_dropped);
+        self.scrolled_bytes = 0;
         (self.scrolled.drain(..).collect(), dropped)
     }
 
@@ -388,6 +425,7 @@ impl Vt {
             cells[0] = Cell::of(Some(ch));
         }
         self.last = Some(ch);
+        self.set_unseen(y);
         if x + width == cols {
             self.set_wrapped(y, false);
             self.wrap = true;
@@ -417,10 +455,18 @@ impl Vt {
 
     fn linefeed(&mut self) {
         self.wrap = false;
+        // A blank line is output too.
+        self.set_unseen(self.cursor.y);
         if self.cursor.y == self.bottom {
             self.scroll(self.top, 1, true);
         } else if self.cursor.y < self.last_row() {
             self.cursor.y += 1;
+        }
+    }
+
+    fn set_unseen(&mut self, y: u16) {
+        if let Some(unseen) = self.unseen.get_mut(usize::from(y)) {
+            *unseen = true;
         }
     }
 
@@ -475,6 +521,7 @@ impl Vt {
     /// Sets or clears one of the private modes (`CSI ? … h` and `l`).
     fn private_mode(&mut self, mode: u32, on: bool) {
         match mode {
+            1 => self.application_keys = on,
             7 => self.autowrap = on,
             2004 => self.bracketed = on,
             47 | 1047 | 1049 => self.show_alternate(on),
@@ -500,19 +547,28 @@ impl Vt {
         if up && top == 0 && self.main.is_none() {
             let mut row = String::new();
             for y in (0..=bottom).take(n) {
+                if self.unseen.get(usize::from(y)) != Some(&true) {
+                    continue;
+                }
                 self.grid.row_text(y, &mut row);
-                if self.scrolled.len() == SCROLLED_MAX {
-                    self.scrolled.pop_front();
+                let row = row.trim_end();
+                self.scrolled_bytes += row.len() + 1;
+                self.scrolled.push_back(row.to_owned());
+                while self.scrolled_bytes > SCROLLED_MAX
+                    && let Some(oldest) = self.scrolled.pop_front()
+                {
+                    self.scrolled_bytes -= oldest.len() + 1;
                     self.scrolled_dropped += 1;
                 }
-                self.scrolled.push_back(row.trim_end().to_owned());
             }
         }
         let cols = usize::from(self.grid.cols());
         let rows = self.grid.rows_mut(top, bottom);
         shift(rows, n * cols, up, &Cell::BLANK);
-        if let Some(wraps) = self.wraps.get_mut(usize::from(top)..=usize::from(bottom)) {
-            shift(wraps, n, up, &false);
+        for flags in [&mut self.wraps, &mut self.unseen] {
+            if let Some(flags) = flags.get_mut(usize::from(top)..=usize::from(bottom)) {
+                shift(flags, n, up, &false);
+            }
         }
     }
 

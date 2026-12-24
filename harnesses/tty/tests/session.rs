@@ -266,7 +266,7 @@ fn a_paste_goes_whole_to_a_program_that_tells_it_from_typing() {
 fn wait_for_text_and_for_quiet() {
     let s = Session::new("wait");
     s.start_bash();
-    s.call(&["send", "sleep 0.4; echo READY\\r"]);
+    s.call(&["send", "sleep 0.4; echo REA''DY\\r"]);
     let (code, r) = s.call(&["wait", "--text", "READY", "--timeout_ms", "5000"]);
     assert_eq!(
         (code, detail(&r)),
@@ -288,6 +288,13 @@ fn wait_for_text_and_for_quiet() {
     let (_, r) = s.call(&["wait"]);
     assert_eq!(reason(&r), "changed", "{r}");
     assert!(view(&r).contains("\nLATE\n"), "{r}");
+    // The command that was to write the text ends without it. A text the last reply showed is said to be an old one.
+    s.call(&["send", "echo OLD; sleep 0.4; (exit 4)\\r"]);
+    let (_, r) = s.call(&["wait", "--text", "NEVER"]);
+    let ended = "the command ended: exit 4".to_owned();
+    assert_eq!((reason(&r), detail(&r)), ("changed", ended), "{r}");
+    let (_, r) = s.call(&["wait", "--text", "OLD "]);
+    assert!(detail(&r).contains("already"), "{r}");
     // A program that has ended still shows its text.
     s.call(&["send", "echo BYE; exit\\r"]);
     let (_, r) = s.call(&["wait", "--text", "BYE"]);
@@ -322,7 +329,7 @@ fn output_that_never_stops_holds_up_nothing_else() {
     let (code, r) = s.call(&["wait", "--text", "noise", "--quiet_ms", "5000"]);
     assert_eq!(
         (code, detail(&r)),
-        (0, "\"noise\" is on the screen".to_owned())
+        (0, "\"noise\" is already on the screen".to_owned())
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(3));
 }
@@ -403,18 +410,20 @@ fn output_that_scrolls_away_is_in_the_trace() {
     let s = Session::new("scroll");
     s.start_bash();
     let (_, r) = s.call(&["run", "seq", "1", "12"]);
-    let scrolled: Vec<&str> = r["trace"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| e["event"] == "output")
-        .filter_map(|e| e["text"].as_str())
-        .collect();
-    assert!(
-        scrolled.contains(&"$ seq 1 12") && scrolled.contains(&"5"),
-        "{scrolled:?}"
-    );
+    let scrolled = |r: &Value| -> Vec<String> {
+        r["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["event"] == "output")
+            .filter_map(|e| e["text"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(scrolled(&r), ["$ seq 1 12\n1\n2\n3\n4\n5"], "{r}");
     harness_kit::golden::check(&goldens(), "scroll.view", view(&r)).unwrap();
+    // Rows the last reply showed are not told again.
+    let (_, r) = s.call(&["run", "seq", "21", "24"]);
+    assert_eq!(scrolled(&r), [""; 0], "{r}");
 }
 
 #[test]
