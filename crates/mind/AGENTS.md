@@ -102,11 +102,19 @@ forks, and the `Store` trait (`src/store.rs`).
   It starts with `Parted`, whose `last_call` is the clone call's id so that
   its calls are numbered as a fork's child's are, and whose `child` is its
   name, then what it would have learned from that history as it was at the
-  clone call (the switch in force, and the `Attached` of the hand it is
-  made on), then its prompt. The directory a hand says it copied itself
-  to is told to whoever gets the copy (`copied_to`). The window writes its
-  `Parted` with both names, never "you" or "your parent". It keeps everything else a fork
-  gives: the clone, the settings, its share and its kin.
+  clone call (the switch in force, unless it was given a model, and the
+  `Attached` of the hand it is made on), then its prompt. The directory a
+  hand says it copied itself to is told to whoever gets the copy
+  (`copied_to`). The window writes its `Parted` with both names, never "you"
+  or "your parent". It keeps everything else a fork gives: the clone, the
+  settings, its share and its kin.
+- A `fork` or `spawn` may give each child a model of `Settings::models`, and
+  an effort: a `Switched` after the child's `Parted`. The models are
+  checked (`offers`, which a host checks with too) before the clone call,
+  against what the host offers then. Once it is called, the choice is read
+  from the tool use alone, so a host that restarts offering others makes
+  the child as asked. The tools say nothing of models when fewer than two
+  are offered.
 - Which of the mind's own tools are offered is `Settings::tools`; when each
   applies is `Table::new`. A fork leaves a mind's tools as they were, and
   its children start with the same.

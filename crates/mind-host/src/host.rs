@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use mensor_api::{Made, MindStatus, PAGE, Prompted, Token};
 use mensor_mind::{
-    Conflict, Item, MadeFrom, Mind, MindRecord, MindSettings, NoHand, Origin, Report, Settings,
-    State, Store, StoreError, Switch, Unbranched, in_force, orphans,
+    Conflict, Item, MadeFrom, Mind, MindRecord, MindSettings, NoHand, NotOffered, Offered, Origin,
+    Report, Settings, State, Store, StoreError, Switch, Unbranched, in_force, offers, orphans,
 };
 use mensor_protocol::{FromHand, Hello, InvalidName, Name, Refusal};
 use tokio::net::TcpListener;
@@ -28,11 +28,11 @@ pub struct Config {
     pub token: Option<Token>,
     /// What every mind is told when it is made: its hands and forks
     /// included. A mind made with settings of its own takes those over
-    /// these.
+    /// these. The host fills in its `models` itself.
     pub mind: Settings,
-    /// The models a mind may be made with beside the host's own, which it
-    /// may always be, by name, each with the [`Model`] that asks it. One
-    /// made with none asks the host's.
+    /// The models a mind may be made with, or give a child, beside the host's
+    /// own, which it always may, by name, each with the [`Model`] that asks
+    /// it. One made with none asks the host's.
     pub models: BTreeMap<String, Arc<dyn Model>>,
     /// How long a new connection has to say hello.
     pub hello_timeout: Duration,
@@ -136,22 +136,9 @@ pub enum HostError {
         "{0} is no root's name: a mind is made with one that holds no '.', of 55 bytes at most"
     )]
     NotRoot(Name),
-    /// The host does not offer the model asked for.
-    #[error("this host does not offer the model {asked}: it offers {}", .offered.join(", "))]
-    Model {
-        /// The model asked for.
-        asked: String,
-        /// Those it offers.
-        offered: Vec<String>,
-    },
-    /// The host's model's API does not take the effort asked for.
-    #[error("{}", effort_refused(.asked, .taken.as_deref()))]
-    Effort {
-        /// The effort asked for.
-        asked: String,
-        /// Those the API takes, or none when it takes any that is not empty.
-        taken: Option<String>,
-    },
+    /// The host does not offer the model, or the effort, asked for.
+    #[error(transparent)]
+    NotOffered(#[from] NotOffered),
     /// A mind cannot be made from those items of the history named.
     #[error(transparent)]
     Unbranched(#[from] Unbranched),
@@ -167,17 +154,6 @@ pub enum HostError {
     /// The name asked for is not one a mind can have.
     #[error(transparent)]
     Name(#[from] InvalidName),
-}
-
-/// Why an effort is refused, for a person.
-fn effort_refused(asked: &str, taken: Option<&str>) -> String {
-    match (asked, taken) {
-        ("", _) => "an effort is not empty".into(),
-        (asked, Some(taken)) => {
-            format!("this host's model does not take the effort {asked}: it takes {taken}")
-        }
-        (asked, None) => format!("this host's model does not take the effort {asked}"),
-    }
 }
 
 /// Why a hand was not connected.
@@ -257,6 +233,18 @@ impl Host {
         if config.mind.own.model.is_none() {
             config.mind.own.model = Some(model.name().to_owned());
         }
+        config.mind.models = std::iter::once((model.name(), &model))
+            .chain(
+                config
+                    .models
+                    .iter()
+                    .map(|(name, model)| (name.as_str(), model)),
+            )
+            .map(|(name, model)| Offered {
+                name: name.to_owned(),
+                efforts: model.efforts(),
+            })
+            .collect();
         let listed = Arc::clone(&store);
         let minds: BTreeMap<Name, Slot> = blocking(move || listed.minds())
             .await?
@@ -901,29 +889,12 @@ impl Host {
     /// Refuses settings the host cannot ask with: a model it does not
     /// offer, or an effort the API of the model asked does not take.
     fn offers(&self, settings: &MindSettings) -> Result<(), HostError> {
-        let (own, models) = (&self.inner.model, &self.inner.config.models);
-        if let Some(asked) = settings.model.as_deref()
-            && asked != own.name()
-            && !models.contains_key(asked)
-        {
-            return Err(HostError::Model {
-                asked: asked.to_owned(),
-                offered: std::iter::once(own.name().to_owned())
-                    .chain(models.keys().cloned())
-                    .collect(),
-            });
-        }
-        let model = self.inner.asking(settings.model.as_deref());
-        if let Some(effort) = &settings.effort {
-            let taken = model.efforts();
-            let known = taken.is_none_or(|taken| taken.contains(&effort.as_str()));
-            if effort.is_empty() || !known {
-                return Err(HostError::Effort {
-                    asked: effort.clone(),
-                    taken: taken.map(|taken| taken.join(", ")),
-                });
-            }
-        }
+        let model = settings.model.as_deref();
+        offers(
+            &self.inner.config.mind.models,
+            model.unwrap_or(self.inner.model.name()),
+            settings.effort.as_deref(),
+        )?;
         Ok(())
     }
 
@@ -1121,7 +1092,10 @@ mod tests {
         }
         let refused = host.make(&name("c"), with(Some("gpt-9"), None), None).await;
         assert!(
-            matches!(refused, Err(HostError::Model { .. })),
+            matches!(
+                refused,
+                Err(HostError::NotOffered(NotOffered::Model { .. }))
+            ),
             "{refused:?}"
         );
         // An API that takes any effort still takes no empty one.
@@ -1134,7 +1108,10 @@ mod tests {
             let asked = with(Some(model), Some(effort));
             let refused = host.make(&name("d"), asked, None).await;
             assert!(
-                matches!(refused, Err(HostError::Effort { .. })),
+                matches!(
+                    refused,
+                    Err(HostError::NotOffered(NotOffered::Effort { .. }))
+                ),
                 "{refused:?}"
             );
         }
@@ -1205,13 +1182,93 @@ mod tests {
         // mind made before is made, the same way.
         let refused = host.make(&name("r4"), with(None, None), from("old")).await;
         assert!(
-            matches!(refused, Err(HostError::Model { .. })),
+            matches!(
+                refused,
+                Err(HostError::NotOffered(NotOffered::Model { .. }))
+            ),
             "{refused:?}"
         );
         let again = host
             .make(&name("old"), with(Some("gone"), None), None)
             .await;
         assert!(matches!(again, Ok(Made::Existing)), "{again:?}");
+    }
+
+    #[tokio::test]
+    async fn a_mind_whose_model_is_gone_asks_the_hosts_own_until_it_is_offered_again() {
+        // One mind made with `small`, and one switched to it. Each has let
+        // its hand go, and so asks without one.
+        let store = Arc::new(mensor_mind::MemoryStore::new());
+        let small = Switch {
+            model: "small".into(),
+            effort: Some("low".into()),
+        };
+        for (mind, settings, switched) in [
+            ("made", with(Some("small"), Some("low")), None),
+            ("switched", with(None, None), Some(Item::Switched(small))),
+        ] {
+            let record = MindRecord {
+                settings: Arc::new(settings),
+                ..MindRecord::root(name(mind))
+            };
+            let joined = Item::Attached {
+                hand: name("vm"),
+                boot: "b".into(),
+                capabilities: Vec::new(),
+            };
+            let released = Item::Released {
+                hand: name("vm"),
+                reason: "done".into(),
+            };
+            let items: Vec<Item> = [joined, released].into_iter().chain(switched).collect();
+            store.create(&record, &items).unwrap();
+        }
+
+        let (sent, mut bodies) = mpsc::unbounded_channel();
+        let answer = move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+            sent.send(body).unwrap();
+            axum::Json(serde_json::json!({"choices": [{
+                "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop",
+            }]}))
+        };
+        let router = axum::Router::new().route("/chat/completions", axum::routing::post(answer));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let model: Arc<dyn Model> = Arc::new(
+            crate::Provider::new(mensor_model::Config {
+                base_url,
+                effort: Some("high".into()),
+                ..mensor_model::Config::chat("key", "big")
+            })
+            .unwrap(),
+        );
+
+        for (offered, asked) in [
+            (None, ["big", "high"]),
+            (
+                Some(("small".to_owned(), Arc::clone(&model))),
+                ["small", "low"],
+            ),
+        ] {
+            let config = Config {
+                models: offered.into_iter().collect(),
+                ..Config::default()
+            };
+            let host = Host::open(store.clone(), Arc::clone(&model), config);
+            let host = host.await.unwrap();
+            for mind in ["made", "switched"] {
+                host.prompt(&name(mind), None, "hello".into())
+                    .await
+                    .unwrap();
+                let body = bodies.recv().await.unwrap();
+                assert_eq!([&body["model"], &body["reasoning_effort"]], asked, "{mind}");
+                while host.mind(&name(mind)).await.unwrap().state != State::Idle {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            host.stop();
+        }
     }
 
     /// A model that never answers its first request, and answers each

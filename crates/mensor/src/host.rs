@@ -67,9 +67,9 @@ pub struct Hosting {
     /// Completions with `OPENAI_API_KEY`.
     #[arg(long, default_value = "claude-opus-5-5")]
     model: String,
-    /// A comma list of more models a mind may be made with, beside
-    /// `--model`, each named as `--model` is. A mind made from another's
-    /// history may ask a model behind another API.
+    /// A comma list of more models a mind may be made with, or give a child
+    /// it forks or spawns, beside `--model`, each named as `--model` is. A
+    /// mind made from another's history may ask a model behind another API.
     #[arg(long, value_delimiter = ',', value_parser = model_name)]
     models: Vec<String>,
     /// The most tokens one reply through the Messages API may hold, at

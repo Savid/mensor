@@ -20,9 +20,10 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use mensor_protocol::{CapabilityDecl, Name, OperationDecl};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::Tool;
+use crate::{Item, Offered, Switch, Tool};
 
 /// The capability a hand declares when it can clone itself. The model never
 /// sees it as a tool: the mind's own tools use it.
@@ -127,11 +128,11 @@ impl MindTool {
         }
     }
 
-    fn tool(self) -> Tool {
+    fn tool(self, models: &[Offered]) -> Tool {
         Tool {
             name: self.name().into(),
             description: self.description().into(),
-            input: self.input(),
+            input: self.input(models),
         }
     }
 
@@ -198,15 +199,15 @@ impl MindTool {
         }
     }
 
-    /// The input it takes, as a JSON Schema.
-    fn input(self) -> Value {
+    /// The input it takes, as a JSON Schema, on a host that offers `models`.
+    fn input(self, models: &[Offered]) -> Value {
         match self {
             Self::Fork | Self::Spawn => json!({
                 "type": "object",
                 "properties": {
                     "hand": {"type": "string", "description":
                         "The hand to clone for each child. You may leave it out when only one of your hands can be cloned."},
-                    "prompts": {"type": "array", "items": {"type": "string"},
+                    "prompts": {"type": "array", "items": self.child(models),
                         "minItems": 1, "maxItems": MAX_CHILDREN,
                         "description": "One prompt per child: what that child is to do."},
                 },
@@ -270,6 +271,39 @@ impl MindTool {
             }),
         }
     }
+
+    /// What `prompts` takes for each child: its prompt alone, or with the
+    /// model it asks where `models` leave a choice.
+    fn child(self, models: &[Offered]) -> Value {
+        let [first, _, ..] = models else {
+            return json!({"type": "string"});
+        };
+        let names: Vec<&str> = models.iter().map(|model| model.name.as_str()).collect();
+        let model = if self == Self::Fork {
+            "The model this child asks. Leave it out to keep yours: any other rereads this whole \
+             conversation at full price."
+        } else {
+            "The model this child asks: yours when you leave it out. It starts empty, so any \
+             other rereads nothing."
+        };
+        let mut effort = json!({"type": "string", "description":
+            "How hard it works, such as low or high. Say its model too. That model's default \
+             when you leave it out."});
+        if let Some(taken) = first.efforts
+            && models.iter().all(|model| model.efforts == Some(taken))
+        {
+            effort["enum"] = json!(taken);
+        }
+        json!({
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string"},
+                "model": {"type": "string", "enum": names, "description": model},
+                "effort": effort,
+            },
+            "required": ["prompt"],
+        })
+    }
 }
 
 impl FromStr for MindTool {
@@ -286,16 +320,56 @@ impl FromStr for MindTool {
     }
 }
 
-/// How many children a `fork` given `input` makes.
-pub(crate) fn children(input: &Value) -> Result<usize, String> {
-    let prompts = input["prompts"].as_array();
-    let prompts = prompts.filter(|prompts| prompts.iter().all(Value::is_string));
-    let count = prompts
-        .map(Vec::len)
-        .filter(|count| (1..=MAX_CHILDREN).contains(count));
-    let count =
-        count.ok_or_else(|| format!("prompts are 1 to {MAX_CHILDREN} strings, one per child"))?;
-    Ok(count)
+/// A child a `fork` or a `spawn` asks for.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Child {
+    /// What it is to do.
+    pub(crate) prompt: String,
+    /// The model it asks, when it is not to keep its parent's.
+    pub(crate) model: Option<String>,
+    /// How hard that model works.
+    pub(crate) effort: Option<String>,
+}
+
+impl Child {
+    /// What has it ask the model it was given, if it was given one.
+    pub(crate) fn switched(&self) -> Option<Item> {
+        let (model, effort) = (self.model.clone()?, self.effort.clone());
+        Some(Item::Switched(Switch { model, effort }))
+    }
+}
+
+/// The children a `fork` or a `spawn` given `input` asks for, each by its
+/// prompt alone or as an object, if that is what it holds. It reads the
+/// input alone, so that a use means the same whenever it is read again.
+pub(crate) fn children(input: &Value) -> Option<Vec<Child>> {
+    let given = input["prompts"].as_array().map_or(&[][..], Vec::as_slice);
+    let children: Option<Vec<Child>> = given
+        .iter()
+        .map(|given| match given {
+            Value::String(prompt) => Some(Child {
+                prompt: prompt.clone(),
+                ..Child::default()
+            }),
+            Value::Object(_) => Child::deserialize(given).ok(),
+            // Serde would read a struct from an array too.
+            _ => None,
+        })
+        .collect();
+    children.filter(|children| (1..=MAX_CHILDREN).contains(&children.len()))
+}
+
+/// What `prompts` are, for a model that gave something else, in the one
+/// shape it is shown on a host that offers `models`.
+pub(crate) fn prompts_are(models: &[Offered]) -> String {
+    if models.len() < 2 {
+        return format!("prompts are 1 to {MAX_CHILDREN} strings, one per child");
+    }
+    format!(
+        "prompts are 1 to {MAX_CHILDREN} objects, one per child: its prompt, and its model and \
+         effort if you choose them, go inside its object, and no other key does"
+    )
 }
 
 /// How long a `wait` given `input` lasts.
@@ -334,7 +408,8 @@ impl Table {
     /// The tools of `hands`, the mind's hands that are not released, in the
     /// order of their names, then those of the mind's own that are
     /// `offered`. An operation two hands declare is one tool, defined as the
-    /// first of them declares it.
+    /// first of them declares it. `fork` and `spawn` take a model for each
+    /// child when the host's `models` are more than one.
     ///
     /// `tell` and `wait` are shown while a hand can be cloned or the mind
     /// has a `parent` or `children`, `end` while a hand can be cloned or it
@@ -347,6 +422,7 @@ impl Table {
         parent: bool,
         children: bool,
         offered: &[MindTool],
+        models: &[Offered],
     ) -> Self {
         let mut operations: Vec<(&str, &OperationDecl, Vec<Name>)> = Vec::new();
         let mut cloners = Vec::new();
@@ -412,7 +488,7 @@ impl Table {
                     cloners.clone()
                 }
             };
-            entries.push((tool.tool(), Does::Mind(tool), holders));
+            entries.push((tool.tool(models), Does::Mind(tool), holders));
         }
         Self { entries }
     }
@@ -659,7 +735,7 @@ mod tests {
             capability("commands", &["bash"]),
             capability("files", &["read"]),
         ];
-        let table = Table::new([(&name("a1"), a1.as_slice())], false, false, &[]);
+        let table = Table::new([(&name("a1"), a1.as_slice())], false, false, &[], &[]);
         assert_eq!(names(&table), ["bash", "read"]);
         let read = &table.tools()[1];
         assert!(read.input["properties"]["x"].is_object());
@@ -681,7 +757,7 @@ mod tests {
             capability("files", &["read", "write"]),
             capability("notes", &["read"]),
         ];
-        let table = Table::new([(&name("a1"), a1.as_slice())], false, false, &[]);
+        let table = Table::new([(&name("a1"), a1.as_slice())], false, false, &[], &[]);
         assert_eq!(names(&table), ["files_read", "write", "notes_read"]);
     }
 
@@ -697,6 +773,7 @@ mod tests {
             false,
             false,
             &[],
+            &[],
         );
         assert_eq!(names(&table), ["bash", "fetch"]);
         assert_eq!(table.find("bash").unwrap().1, [name("a1"), name("b2")]);
@@ -708,15 +785,15 @@ mod tests {
         let plain = vec![capability("commands", &["bash"])];
         let hands = [(&name("a1"), plain.as_slice())];
         assert_eq!(
-            names(&Table::new(hands, false, false, &MindTool::ALL)),
+            names(&Table::new(hands, false, false, &MindTool::ALL, &[])),
             ["bash", "background", "cancel"]
         );
         assert_eq!(
-            names(&Table::new(hands, true, false, &MindTool::ALL)),
+            names(&Table::new(hands, true, false, &MindTool::ALL, &[])),
             ["bash", "tell", "wait", "background", "cancel"]
         );
         assert_eq!(
-            names(&Table::new(hands, false, true, &MindTool::ALL)),
+            names(&Table::new(hands, false, true, &MindTool::ALL, &[])),
             ["bash", "tell", "wait", "end", "background", "cancel"]
         );
 
@@ -734,6 +811,7 @@ mod tests {
             false,
             false,
             &MindTool::ALL,
+            &[],
         );
         assert_eq!(
             names(&table),
@@ -763,19 +841,19 @@ mod tests {
     fn a_host_offers_only_the_minds_own_tools_it_chooses() {
         let cloning = vec![capability(CLONE, &["clone"])];
         let hands = [(&name("a1"), cloning.as_slice())];
-        let table = Table::new(hands, false, false, &[MindTool::Fork, MindTool::Wait]);
+        let table = Table::new(hands, false, false, &[MindTool::Fork, MindTool::Wait], &[]);
         assert_eq!(names(&table), ["fork", "wait"]);
         assert!(table.find("clone_hand").is_none());
         assert!(table.find("release_hand").is_none());
         assert_eq!(table.find("fork").unwrap().1, [name("a1")]);
-        assert!(Table::new(hands, false, false, &[]).tools().is_empty());
+        assert!(Table::new(hands, false, false, &[], &[]).tools().is_empty());
     }
 
     #[test]
     fn cancel_comes_with_background_and_is_never_offered_alone() {
         let plain = vec![capability("commands", &["bash"])];
         let hands = [(&name("a1"), plain.as_slice())];
-        let offered = |tools: &[MindTool]| names(&Table::new(hands, false, false, tools));
+        let offered = |tools: &[MindTool]| names(&Table::new(hands, false, false, tools, &[]));
         assert_eq!(
             offered(&[MindTool::Background]),
             ["bash", "background", "cancel"]
@@ -875,6 +953,7 @@ mod tests {
                 true,
                 true,
                 &MindTool::ALL,
+                &[],
             );
             let shown = names(&table);
             let unique: BTreeSet<&String> = shown.iter().collect();

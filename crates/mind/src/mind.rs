@@ -5,16 +5,18 @@ use mensor_protocol::{
     Call, CallId, CallResult, CapabilityDecl, FromMind, Hello, Name, Refusal, Reply, Settled,
     settle, too_deep,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::fork::{Fork, child_name, fnv1a, shares};
-use crate::tools::{CLONE, Does, HAND, MindTool, Table, children, split, wait_time};
+use crate::tools::{
+    CLONE, Child, Does, HAND, MindTool, Table, children, prompts_are, split, wait_time,
+};
 use crate::window::{
     after_images, image_bytes, image_trim, images_trimmed, sent, to_summarise, trimmed, window,
 };
 use crate::{
     Background, Block, Content, HandRecord, Image, Item, Latest, MadeFrom, Message, MindSettings,
-    ModelError, ModelReply, ModelRequest, Outcome, Quiet, Stop, Switch,
+    ModelError, ModelReply, ModelRequest, Offered, Outcome, Quiet, Stop, Switch, offers,
 };
 
 /// Something the host of a mind must do. A host performs a mind's outputs in
@@ -393,6 +395,11 @@ pub struct Settings {
     /// Which of the mind's own tools its model is offered, each while it
     /// applies.
     pub tools: Vec<MindTool>,
+    /// The models its host offers, its own first: those a `fork` or a `spawn`
+    /// may have a child ask. Its model is told of a choice only when there
+    /// are two or more. A mind whose model is not among them asks the first,
+    /// at the host's effort; with none here, it asks the one it names.
+    pub models: Vec<Offered>,
     /// How many returns from the background may wake the mind after the owner
     /// last wrote. Later ones are stored and told at the next prompt.
     pub max_wakes: usize,
@@ -446,6 +453,7 @@ impl Default for Settings {
             max_clones: 4,
             max_forks: Some(64),
             tools: MindTool::DEFAULT.to_vec(),
+            models: Vec::new(),
             max_wakes: 5,
             max_retries: 10,
             first_retry: Duration::from_secs(30),
@@ -2161,7 +2169,8 @@ impl Mind {
     /// A fork's child shares the history up to the clone call, then starts
     /// with what of it is not its own. A spawn's shares none of it, and
     /// starts with what it would have learned from it, then its prompt: it
-    /// numbers its calls above the clone call, as a fork's child does.
+    /// numbers its calls above the clone call, as a fork's child does. A
+    /// child given a model of its own is switched to it before its prompt.
     fn forked(
         &mut self,
         id: CallId,
@@ -2183,13 +2192,9 @@ impl Mind {
                 } if of == tool_use => Some((name, input)),
                 _ => None,
             });
-        let prompts: Vec<String> = used
-            .and_then(|(_, input)| input["prompts"].as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
+        let asked = used
+            .and_then(|(_, input)| crate::tools::children(input))
+            .unwrap_or_default();
         // A mind tool is found by its exact name alone.
         let spawned = used.is_some_and(|(name, _)| name == MindTool::Spawn.name());
         let at = self
@@ -2214,7 +2219,7 @@ impl Mind {
             .filter(|name| *name != hand && self.had(name, inherited))
             .cloned()
             .collect();
-        for (child, prompt) in children.iter().zip(prompts) {
+        for (child, asked) in children.iter().zip(asked) {
             let dir = dirs.get(child);
             let mut items = Vec::new();
             // What it shares refers to the fork, and to hands and calls
@@ -2249,12 +2254,15 @@ impl Mind {
                 child: spawned.then(|| child.clone()),
                 dir: dir.filter(|_| spawned).cloned(),
             });
+            let given = asked.switched();
             if spawned {
-                items.extend(self.learned(shared, hand));
+                items.extend(self.learned(shared, hand, given));
+            } else {
+                items.extend(given);
             }
             items.push(Item::Prompt {
                 key: None,
-                text: prompt,
+                text: asked.prompt,
                 from: Some(self.name.clone()),
             });
             outputs.push(Output::Fork(Fork {
@@ -2281,10 +2289,11 @@ impl Mind {
 
     /// What a fork's child that shares the first `shared` items it holds
     /// learns from them, and a spawn's is told: the model this mind asks
-    /// then, and the hand it is forked onto, which it waits for until its
-    /// clone says hello.
-    fn learned(&self, shared: usize, hand: &Name) -> Vec<Item> {
-        let switched = in_force(&self.items[..shared]).cloned().map(Item::Switched);
+    /// then, unless it was `given` one of its own, and the hand it is forked
+    /// onto, which it waits for until its clone says hello.
+    fn learned(&self, shared: usize, hand: &Name, given: Option<Item>) -> Vec<Item> {
+        let asks = in_force(&self.items[..shared]);
+        let switched = given.or_else(|| asks.cloned().map(Item::Switched));
         let attached = self.hands.get(hand).map(|known| Item::Attached {
             hand: hand.clone(),
             boot: known.record.boot.clone(),
@@ -2629,10 +2638,23 @@ impl Mind {
             return skip(why);
         }
         let into = if tool.makes_minds() {
-            let count = match children(&rest) {
-                Ok(count) => count,
-                Err(why) => return skip(why),
+            // Ignored, a model put here would leave every child on its
+            // parent's, and look as if it had been taken.
+            let mut keys = rest.as_object().into_iter().flat_map(Map::keys);
+            if let Some(key) = keys.find(|key| *key != "prompts") {
+                return skip(format!(
+                    "{} takes no {key} beside prompts: a child's model and effort go inside its \
+                     own object in prompts, as {{\"prompt\", \"model\", \"effort\"}}",
+                    tool.name()
+                ));
+            }
+            let Some(children) = children(&rest) else {
+                return skip(prompts_are(&self.settings.models));
             };
+            if let Some(why) = children.iter().find_map(|child| self.refused_model(child)) {
+                return skip(why);
+            }
+            let count = children.len();
             if let Some(left) = self.kin.forks_left
                 && index(count) > left
             {
@@ -2676,6 +2698,24 @@ impl Mind {
             tool_use: id.to_owned(),
             hand,
             into,
+        }
+    }
+
+    /// Why `child` may not be made to ask the model it was given: the host
+    /// does not offer it. An effort is in its model's words, so it is refused
+    /// without one.
+    fn refused_model(&self, child: &Child) -> Option<String> {
+        let effort = child.effort.as_deref();
+        match &child.model {
+            Some(model) => offers(&self.settings.models, model, effort)
+                .err()
+                .map(|refused| refused.to_string()),
+            None => effort.map(|effort| {
+                format!(
+                    "say which model works at the effort {effort}. Yours is {}.",
+                    self.asks().0.unwrap_or("the host's own")
+                )
+            }),
         }
     }
 
@@ -3097,6 +3137,7 @@ impl Mind {
             self.kin.parent.is_some(),
             !self.kin.children.is_empty(),
             &self.settings.tools,
+            &self.settings.models,
         )
     }
 
@@ -3247,13 +3288,27 @@ impl Mind {
         (request, under, finishing)
     }
 
+    /// The model the mind asks now, and how hard it works: its last switch's,
+    /// or what it was made with. A model its host no longer offers gives way
+    /// to the host's own, at the host's effort, and not in the history: a
+    /// host that offers it again has the mind ask it again.
+    fn asks(&self) -> (Option<&str>, Option<&str>) {
+        let (own, models) = (&self.settings.own, &self.settings.models);
+        let gone = |model: &str| models.iter().all(|offered| offered.name != model);
+        match (own.model.as_deref(), models.first()) {
+            (Some(model), Some(hosts)) if gone(model) => (Some(&hosts.name), None),
+            (model, _) => (model, own.effort.as_deref()),
+        }
+    }
+
     /// The next request with no messages yet: what its fingerprint is
     /// taken from.
     fn unsaid(&self) -> ModelRequest {
+        let (model, effort) = self.asks();
         ModelRequest {
             seen: self.length(),
-            model: self.settings.own.model.clone(),
-            effort: self.settings.own.effort.clone(),
+            model: model.map(str::to_owned),
+            effort: effort.map(str::to_owned),
             system: self.settings.own.system.clone(),
             messages: Vec::new(),
             tools: self.table().tools(),
@@ -3266,11 +3321,7 @@ impl Mind {
     /// reasoning, and none when it is sent the newest's alone, which a trim
     /// does not weigh.
     fn reasoned_under(&self) -> String {
-        if self
-            .settings
-            .all_thinking
-            .sends(self.settings.own.model.as_deref())
-        {
+        if self.settings.all_thinking.sends(self.asks().0) {
             self.unsaid().fingerprint()
         } else {
             String::new()

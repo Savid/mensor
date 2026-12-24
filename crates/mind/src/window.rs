@@ -614,6 +614,7 @@ fn table(hands: &BTreeMap<&Name, &[CapabilityDecl]>) -> Table {
         false,
         false,
         &[],
+        &[],
     )
 }
 

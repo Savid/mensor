@@ -70,9 +70,7 @@ impl IntoResponse for HostError {
     fn into_response(self) -> Response {
         let status = match &self {
             Self::Missing(_) | Self::Name(_) | Self::NoHand(_) => StatusCode::NOT_FOUND,
-            Self::NotRoot(_) | Self::Model { .. } | Self::Effort { .. } | Self::Unbranched(_) => {
-                StatusCode::BAD_REQUEST
-            }
+            Self::NotRoot(_) | Self::NotOffered(_) | Self::Unbranched(_) => StatusCode::BAD_REQUEST,
             Self::Conflict(_) | Self::Exists(_) => StatusCode::CONFLICT,
             Self::Stopped(_) | Self::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
