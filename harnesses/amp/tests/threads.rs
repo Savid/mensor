@@ -1469,3 +1469,104 @@ fn a_halt_can_end_a_silent_outside_turn() {
     assert_eq!(thread["settled"], true);
     assert_eq!(thread["external_prompt"], true);
 }
+
+// A queued send older than a minute that Amp has not shown in the transcript.
+fn missing_follow_up(dir: &Dir, fake: &Fake) -> (Amp, String, Value) {
+    let limited = || json!({"max_concurrent": 1});
+    let mut amp = open(&dir.0, fake, limited());
+    let root = started(&mut amp, "a");
+    let queue = json!({"thread": root, "queue": true, "text": "removed"});
+    assert_eq!(reason(&run(&mut amp, "thread_send", queue)), "done");
+    let removed = fake.state().threads[0].messages.pop().unwrap();
+    let ledger = dir.0.join("ledger.json");
+    let mut kept: Value = serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+    kept["threads"][0]["sent"] = json!(1);
+    std::fs::write(&ledger, kept.to_string()).unwrap();
+    (open(&dir.0, fake, limited()), root, removed)
+}
+
+#[test]
+fn a_follow_up_missing_for_a_minute_frees_its_thread() {
+    let fake = Fake::start();
+    let dir = Dir::new("lost-follow-up");
+    let (mut amp, root, _) = missing_follow_up(&dir, &fake);
+    fake.answer_at(&root, "first answer", "2026-01-01T00:00:01Z");
+    // Sent long ago, it waited for a turn that has only just ended: it may still come.
+    fake.report(&root, "idle", &fake::now());
+    let wait = |amp: &mut Amp| run(amp, "thread_wait", json!({"timeout_ms": 1000}));
+    let reply = wait(&mut amp);
+    assert_eq!(reply["facts"]["threads"][0]["settled"], false, "{reply}");
+    assert_eq!(reason(&start(&mut amp, "b")), "refused");
+
+    // A minute on, it will not.
+    fake.report(&root, "idle", "2026-01-01T00:00:01Z");
+    let reply = wait(&mut amp);
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert_eq!(reply["facts"]["threads"][0]["settled"], true, "{reply}");
+    assert!(view(&reply).ends_with("first answer"), "{reply}");
+    // The next follow-up is not held up by it, and the thread's slot is free.
+    send(&mut amp, &root, "next");
+    fake.answer(&root, "next answer");
+    let reply = wait(&mut amp);
+    assert_eq!(reason(&reply), "done", "{reply}");
+    assert!(view(&reply).ends_with("next answer"), "{reply}");
+    assert_eq!(reason(&start(&mut amp, "b")), "done");
+}
+
+#[test]
+fn an_expired_follow_up_survives_a_restart_until_a_late_delivery() {
+    let fake = Fake::start();
+    let dir = Dir::new("expired-restart");
+    let (mut amp, root, removed) = missing_follow_up(&dir, &fake);
+    fake.answer_at(&root, "old answer", "2026-01-01T00:00:01Z");
+    let wait = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(wait["facts"]["threads"][0]["state"]["value"], "undelivered");
+
+    let mut amp = open(&dir.0, &fake, json!({"max_concurrent":1}));
+    let read = run(&mut amp, "thread_read", json!({"thread":root}));
+    assert_eq!(reason(&read), "changed", "{read}");
+    assert_eq!(read["facts"]["state"]["value"], "undelivered");
+    assert!(view(&read).ends_with("old answer"));
+
+    fake.state().threads[0].messages.push(removed);
+    fake.answer(&root, "late answer");
+    let read = run(&mut amp, "thread_read", json!({"thread":root}));
+    assert_eq!(reason(&read), "done", "{read}");
+    assert_eq!(read["facts"]["external_prompt"], true);
+    assert!(view(&read).ends_with("late answer"));
+}
+
+#[test]
+fn reading_a_silent_turn_after_expiry_does_not_reclaim_its_slot() {
+    let fake = Fake::start();
+    let dir = Dir::new("expired-silent");
+    let (mut amp, root, _) = missing_follow_up(&dir, &fake);
+    fake.report(&root, "idle", "2026-01-01T00:00:01Z");
+    for _ in 0..2 {
+        let reply = run(&mut amp, "thread_read", json!({"thread":root}));
+        assert_eq!(reply["facts"]["settled"], true, "{reply}");
+    }
+    assert_eq!(reason(&start(&mut amp, "b")), "done");
+}
+
+#[test]
+fn a_follow_up_expires_after_failure_but_never_during_approval() {
+    let fake = Fake::start();
+    let dir = Dir::new("expired-error");
+    let (mut amp, root, _) = missing_follow_up(&dir, &fake);
+    let wait = |amp: &mut Amp| run(amp, "thread_wait", json!({"timeout_ms":1000}));
+    fake.report(&root, "awaiting_approval", "2026-01-01T00:00:01Z");
+    assert_eq!(wait(&mut amp)["facts"]["threads"][0]["settled"], false);
+    fake.report(&root, "error", "2026-01-01T00:00:02Z");
+    let reply = wait(&mut amp);
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert_eq!(reply["facts"]["threads"][0]["state"]["value"], "error");
+    assert_eq!(reply["facts"]["threads"][0]["settled"], true);
+    assert_eq!(
+        reply["stopped"]["detail"],
+        "a thread failed, and a follow-up never arrived"
+    );
+    let read = run(&mut amp, "thread_read", json!({"thread":root}));
+    assert_eq!(read["facts"]["state"]["value"], "error");
+    assert_eq!(read["facts"]["settled"], true);
+}

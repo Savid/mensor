@@ -32,6 +32,9 @@ const CALL: Duration = Duration::from_mins(1);
 /// The agent reports its state up to about ten seconds late; a report earlier than this before a message was sent is
 /// taken as older than the message.
 const SKEW_MS: u64 = 2000;
+/// How long a thread stays stopped before a follow-up it does not show is taken to have been removed. An idle agent
+/// takes a queued message at once.
+const LOST_MS: u64 = 60_000;
 /// How much of an answer a reply holds unless told.
 const REPLY_CHARS: u64 = 4000;
 /// How many pages of the key owner's threads are searched for a key's label.
@@ -79,6 +82,8 @@ struct Look {
     reported: u64,
     /// Its turn on the last message sent is over.
     settled: bool,
+    /// A follow-up was still missing when this turn settled.
+    lost: bool,
     /// The turn stopped for something other than a completed answer.
     changed: bool,
     /// A newer user message came from outside the session.
@@ -647,7 +652,7 @@ impl Amp {
             ..Look::default()
         };
         if matches!(state.as_str(), "idle" | "error" | "awaiting_approval") {
-            let tail = match messages::tail(&self.api, entry, reported, until) {
+            let mut tail = match messages::tail(&self.api, entry, reported, until) {
                 Err(Failure::HistoryLimit) => {
                     self.dirty |= entry.settled;
                     entry.settled = false;
@@ -662,15 +667,23 @@ impl Amp {
                     |latest| at >= latest,
                 )
             });
+            // Expiry drops the missing IDs. Keep its outcome on a reread of the same report.
+            // A new send clears settled, even if Amp still shows the previous report.
+            let expired = entry.settled && entry.state == "undelivered" && reported == entry.told;
             if !fresh {
                 "pending".clone_into(&mut state);
-            } else if !tail.missing.is_empty() || state == "awaiting_approval" {
-                // An unseen prompt may still arrive. Show the latest visible turn once per report.
+            } else if expired || !tail.missing.is_empty() || state == "awaiting_approval" {
+                look.settled = state != "awaiting_approval"
+                    && (expired || time::now() >= reported.max(entry.sent).saturating_add(LOST_MS));
+                look.lost = look.settled;
                 if state == "idle" {
                     "undelivered".clone_into(&mut state);
                 }
+                if look.settled {
+                    tail.missing.clear();
+                }
                 look.news = reported > entry.told;
-                look.changed = look.news;
+                look.changed = look.news || look.settled;
             } else if state == "error" {
                 look.settled = true;
                 look.changed = true;
@@ -869,13 +882,14 @@ impl Amp {
         }
         let (reason, detail) = if stops.is_empty() {
             (Reason::Bound, "no thread settled in time")
-        } else if let Some((at, _)) = stops.iter().find(|(_, look)| look.changed) {
+        } else if let Some((at, look)) = stops.iter().find(|(_, look)| look.changed) {
             let detail = match self.ledger.threads[*at].state.as_str() {
-                "undelivered" => "a follow-up is still missing, showing the last visible turn",
+                "undelivered" => undelivered(&self.ledger.threads[*at]),
                 "interrupted" => "the turn was interrupted",
                 "incomplete" => "the turn ended with a partial answer",
                 "awaiting_approval" => "a thread waits for approval",
                 GONE => "a thread is gone",
+                _ if look.lost => "a thread failed, and a follow-up never arrived",
                 _ => "a thread failed",
             };
             (Reason::Changed, detail)
@@ -927,10 +941,7 @@ impl Amp {
             view.push_str("\nno answer yet");
         }
         let reply = if entry.state == "undelivered" {
-            Reply::new(
-                Reason::Changed,
-                "a follow-up is still missing, showing the last visible turn",
-            )
+            Reply::new(Reason::Changed, undelivered(entry))
         } else if matches!(entry.state.as_str(), "interrupted" | "incomplete") {
             Reply::new(Reason::Changed, "the turn ended without a complete answer")
         } else {
@@ -963,6 +974,15 @@ impl Amp {
         Reply::new(Reason::Done, "")
             .view(view)
             .facts(&json!({"threads": seen}))
+    }
+}
+
+/// Why a thread is `undelivered`.
+fn undelivered(entry: &Entry) -> &'static str {
+    if entry.settled {
+        "a follow-up never arrived, showing the last visible turn"
+    } else {
+        "a follow-up is still missing, showing the last visible turn"
     }
 }
 

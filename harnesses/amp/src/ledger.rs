@@ -53,7 +53,7 @@ pub struct Entry {
     pub seen: u64,
     /// Whether its turn on the last message sent is over: the thread is waiting for the caller.
     pub settled: bool,
-    /// When what a wait last told of an unsettled turn was reported: an approval it asked for, or a failure.
+    /// Timestamp of the last report that settled the turn or was shown by a wait.
     pub told: u64,
     /// State timestamp before interrupting a delivered turn. A newer idle can end even a silent turn.
     pub halted: Option<u64>,
