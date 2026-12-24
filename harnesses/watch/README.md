@@ -11,9 +11,11 @@ watch-harness add --name health --every_ms 1000 curl -fsS localhost:8080/health
 watch-harness wait --match api=listening                           # [done: api matched "listening" at 1.32s]
 watch-harness wait --match '*=(?i)error|panic' --steady_ms 30000   # healthy for 30 s, or what went wrong
 watch-harness wait --match '*=(?i)error|panic' --new --steady_ms 30000   # or anything these have not printed before
+watch-harness wait --ignore '*=exited 0'                           # until every source has ended, or one fails
 watch-harness wait --timeout_ms 0                                  # what happened since the last wait
 watch-harness read --source api --match req-81f3                   # look back
 watch-harness add --name api sh -c 'cd app && exec python3 -u api.py'   # start it again after a fix
+watch-harness wait --steady_ms 1 --from_now                        # until its probe succeeds again
 watch-harness stop                                                 # ends every source
 ```
 
@@ -27,16 +29,19 @@ A mind uses it through a hand that runs it, and spends nothing while a `wait` is
 ```sh
 mensor hand --mind main --hand watch --dir app --capabilities '' \
   --harness watch=/usr/local/bin/watch-harness --harness-env watch=KUBECONFIG \
-  --harness-policy watch='{"allow": ["kubectl get *", "kubectl logs *"]}'
+  --harness-policy watch='{"allow": ["kubectl logs -f deploy/web", "kubectl get pods"]}'
 ```
+
+A hand that ends stops its sources. One that is killed cannot: they run on, probes included, until its session is stopped
+with `watch-harness --dir <clones>/.state/<ID>/watch stop`.
 
 ## Commands
 
 | Command | Input | Stops with |
 |---|---|---|
-| `add` | `name`, `argv` (operand), `restart`, `every_ms` (100–600000) | done, at once: the command runs; error when it could not be started |
+| `add` | `name`, `argv` (operand), `restart`, `every_ms` (100–600000) | done, at once: the command runs; error, with nothing ended or started, when there is no such program |
 | `wait` | `match` and `ignore` (`NAME=REGEX`, up to 16 each), `new`, `steady_ms`, `timeout_ms` (60000, and `steady_ms` more), `from_now`; no time is over 590000 | done at a match, or with `steady_ms` once all has been well for that long; changed when a source ends, when a probe begins to fail or to succeed, at a new kind of line, and at a match with `steady_ms`; ended when no source it looks at runs any more; bound at `timeout_ms` |
-| `read` | `source`, `match`, `ignore`, `from`, `limit` (40, at most 500) | done: the newest lines, or the first from a number on |
+| `read` | `source` (one or more), `match`, `ignore`, `from`, `limit` (40, at most 500) | done: the newest lines, or the first from a number on, up to 16 KiB |
 | `sources` | | done: each source's command and state |
 | `drop` | `names` (operand) | done: they are ended and their lines forgotten |
 | `stop` | | done: every source is ended |
@@ -53,9 +58,10 @@ first command. Its output and errors are read as one stream. There are at most 1
   wait. The reply says that it restarted, since what happened between two runs is not in the timeline. A follower that
   begins again at its start gives its lines twice: use its option to begin at the end, such as `--tail 0`.
 - With `every_ms` it is a probe, started again that long after its last start, or once it has ended if that is later.
-  Only what differs from the run before is kept: a new line, and `-- no longer: …` for one that is gone. It fails when it
-  exits with another status than 0, or runs for more than 10 s and than `every_ms`, when it is ended. A run's first 1000
-  lines and 256 KiB are compared, and a reply says when there were more.
+  Only what differs from the run before is kept: a new line, and `no longer: …` for one that is gone. It fails when it
+  exits with another status than 0, cannot be started, or runs for more than 10 s and than `every_ms`, when it is
+  ended. A run's first 1000 lines and 256 KiB are compared, and a reply says when there were more. What it prints is told
+  once it has ended. A run costs a look at every process of the machine, for what it left running.
 
 Adding a name again ends the command that runs under it and starts the new one in its place. The old lines can still
 be read, but no wait goes back to them, and the kinds of line it has printed are still known.
@@ -65,7 +71,7 @@ to a pipe: a source that is silent for no reason may need `python3 -u`, `stdbuf 
 is only as good as its command: `kubectl logs -f -l app=web` never looks at the pods that come later.
 
 A source is ended with a SIGTERM to its process group, and a SIGKILL 2 s later to every process left in its session.
-What a command leaves running when it exits by itself is ended the same way. Only a process that made a session of its
+What a command leaves running when it exits by itself is ended the same way; the source has ended when its command has. Only a process that made a session of its
 own (`setsid`, a daemon) outlives its source.
 
 ## Waiting
@@ -75,53 +81,64 @@ yet, in order, so what was printed between two calls is not missed, and stops at
 the lines of the sources its patterns name, or of all for `*`, with `new`, or with no pattern. The rest stay unread:
 `api=ready` and then `db=ready` works in whichever order they came.
 
-That a source ended, or that a probe turned from one to the other, stops one wait, whichever sources it looks at; or it is
-told in the reply of a wait that stopped at something else. A probe that turned several times is told once, as it is now.
+That a source failed, or that a probe began to, stops one wait, whichever sources it looks at. That one ended well, or a
+probe came to succeed, stops only a wait that looks at it. Either way it is told once: a wait that stops at something else
+tells it too. A probe that turned several times is told once, as it is now.
+
+A pattern that names a probe looks at what the probe says now: the lines and the status of the next run, changed or not.
+`queue=^0$` stops though the queue was empty before, and `health=exited 0` waits for a run that succeeds.
 
 `steady_ms` succeeds only when all has been well for that long, among the sources the wait looks at: no match, no end,
-nothing new with `new`, every probe succeeding, no source restarting, and every line looked at. The time begins once
-every probe succeeds, so `--steady_ms 1` waits until they do. A source that has failed and is not run again ends the
-wait at once: drop it, add it again, or ignore it. A source that ended with status 0 is no trouble. One that is silent may be
-idle or stuck, which a wait cannot tell: the reply names those that printed nothing for half of the time or more.
+nothing new with `new`, every probe succeeding and printing nothing that matches, no source restarting, and every line
+looked at. The time begins once every probe is well, so `--steady_ms 1` waits until they are; ignoring how a probe ended
+keeps its failure from stopping the wait, and does not make it well. A source that has failed and is not run again ends
+the wait at once: drop it, add it again, or ignore it. A source that ended with status 0 is no trouble. One that is silent
+may be idle or stuck, which a wait cannot tell: the reply names those that printed nothing for half of the time or more.
 
 A pattern is a regular expression in [regex-lite](https://docs.rs/regex-lite)'s syntax: `(?i)` ignores case, and there
 is no look-around, for which `ignore` stands in. It is matched against each line as printed, without its colours, and
-against how a run ended: `build=exited 0`, `api=was killed`. What `ignore` matches, a line or an end, stops nothing.
+against how a run ended: `build=exited 0`, `api=was killed`. What `ignore` matches, a line or an end, stops nothing, so
+`--ignore '*=exited 0'` alone waits until every source has ended, or one fails.
 
 `new` stops at a line of a kind its source has not printed before, for trouble that cannot be named beforehand. It looks
-at every source, whatever `match` names. Lines of one source that differ only in numbers, ids, dates and addresses are of
-one kind. A number from 100 to 599, 000 or 0 that stands alone may be a status, so a 500 is not of a kind with a 200,
+at every source, whatever `match` names. Lines of one source that differ only in numbers, ids, times and IPv4 addresses are
+of one kind. A number from 100 to 599, 000 or 0 that stands alone may be a status, so a 500 is not of a kind with a 200,
 unless that place in the line has held other numbers too, as a duration's has. `new` has limits:
 
 - Trouble that a source has printed before is not new when it comes back. Match what you know.
 - A number that grows is not seen: `errors: 3` is of a kind with `errors: 7`. Match `errors: [1-9]`.
-- A log whose words vary with every line, such as names, prints a new kind each time. Past 1000 kinds a source's lines are
-  not told apart any more, the reply says so, and no stretch with `new` is steady.
+- A log whose words vary with every line, such as names or weekdays, prints a new kind each time. The last 1000 kinds of a
+  source are remembered, so one it has not printed for long may be new again.
 - It needs the usual lines first: let the source print some, as `tail -n 1000 -F` does.
 
 `from_now` passes over the unread lines, and says how many there were, how many matched and which kinds are among them,
 which are known from then on. Use it before the change you wait for: after it, what it did may be among them.
 
 What comes within 400 ms after a match is told with it, until its source is quiet for 100 ms, so a stack trace comes with
-its first line. It is not passed: another pattern still finds it, and the same one finds what was not shown.
+its first line. It is not passed: another pattern still finds it, and the same one finds what was not shown whole.
+
+After you edit a file that a watcher rebuilds, `from_now` leaves out the result from before the edit. What the new run has
+printed by then is told as passed over.
 
 ## What a reply tells
 
 ```
 $ watch-harness wait --new --match '*="status": 5' --steady_ms 45000
-  2614 lines of 6 known kinds
+  2612 lines of 4 known kinds
+  #3204 18.10s db: {"level": "info", "msg": "checkpoint complete", "ms": 546}
 > #3607 22.48s web-1: {"ts": "16:40:23.567", "level": "info", "msg": "price feed behind, answering from cache", …}
 sources at 22.58s, 16:40:23 UTC:
-  web-1: running, 794 new, last 0.01 s ago
-  web-2: running, 816 new, last 0.02 s ago
-  client: running, 1238 new, last 0.01 s ago
-  health: succeeds for 22.30 s, last 0.41 s ago: {"ok":true,"queue":3}
+  web-1: running, 794 new, last 0.01s ago
+  web-2: running, 816 new, last 0.02s ago
+  client: running, 1238 new, last 0.01s ago
+  health: succeeds for 22.30s, last 0.41s ago: {"ok":true,"queue":3}
 [changed: web-1 printed a new kind of line at 22.48s]
 ```
 
-A kind of line is told once, with its newest line and, for several, their count and range, and from then on only counted:
-what is new stands out. Of more than 16 new kinds each source's rarest are told, and the reply says how many more there
-are and where, to `read`. Those are still new to a later wait, but for one of 10 lines or more, which is a usual one.
+Up to 24 lines are told as they are. More are told by kind: up to 16 kinds, each by its first line, how many there were and
+where. What is new goes first, of each source in turn, and then what is known, but for usual lines, of which there were 10
+or more: those are told once, and from then on only counted. The reply says how many new kinds it does not tell and
+where, to `read`; they are still new to a later wait, unless they are usual.
 
 The detail begins with what stopped the wait. Then it says what else became of a source, and what the wait did not see:
 lines a source printed faster than they were read, and the time it restarted. "Nothing matched" is only said once every line
@@ -130,8 +147,10 @@ nothing says where the last match was, if an earlier wait passed it.
 
 Lines are in the order they were read. Of two sources that print at the same moment, either may be first, by some 10 ms.
 
-Each source keeps its newest 4 MiB of lines, so one that floods pushes out only its own. A line of more than 8 KiB is
-taken in pieces, and one that does not end, as a prompt does not, is taken once its source is quiet for 0.5 s. Blank lines,
+A line after a name and a colon is what the source printed; without the colon it is what became of it: `api exited 1`.
+
+Each source keeps its newest 4 MiB of lines, so one that floods pushes out only its own. A line of more than 64 KiB, or that
+has not ended after 0.5 s, as a prompt does not, is taken in pieces, and no pattern matches across two. Blank lines,
 escape sequences and control characters are left out, and a carriage return ends a line.
 
 `facts` holds, for a `wait`, `now`, the `line`, `source` and `pattern` it stopped at, the `exit` status if that was how a
@@ -143,15 +162,17 @@ and `exit`. `trace` is empty: what happened on the way is the view.
 
 | Field | |
 |---|---|
-| `allow` | The only commands that may be sources, each as its words: `tail -F /var/log/app.log`. A last word `*` allows any further arguments: `kubectl logs *`. Any command, if not given. |
+| `allow` | The only commands that may be sources, each as its words: `tail -F /var/log/app.log`. A last word `*` allows any further arguments. Any command, if not given. |
 
-An allowed command runs as the harness's user with its environment, and `*` lets through every option the command has:
-allow only what can do no more than you mean. `sh *` allows everything.
+An allowed command runs as the harness's user with its environment, and `*` lets through every option the command has.
+With `kubectl get *` a mind can send the kubeconfig's token to a server of its choice, and `sh *` allows everything. Give
+commands whole where you can. The words are split at spaces, so an argument that holds one cannot be allowed: put such a
+command in a script that nobody else can write, and allow that.
 
 ## Sessions
 
-`schema` reports `"sessions": "independent"`: each daemon runs commands of its own. A session serves one call at a time:
-to look at the logs during a long wait, use a second session.
+`schema` reports `"sessions": "independent"`: each daemon runs commands of its own. A session serves one call at a time,
+so what is followed cannot be read during a wait: wait in shorter stretches, or follow it in a second session too.
 
 Three limits are harness-kit's:
 

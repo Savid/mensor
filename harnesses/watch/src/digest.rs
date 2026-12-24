@@ -6,9 +6,9 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, RandomState};
 
-/// Most kinds told apart of one source; the lines of any others are only counted.
+/// Most kinds of one source that are remembered: past them, the one not seen for longest is forgotten.
 pub(crate) const KINDS_MAX: usize = 1000;
-/// How many lines of a kind that is not told make it a usual one.
+/// How many lines of a kind since kinds were last told make it a usual one, which is told only once.
 const USUAL: u64 = 10;
 /// Most bytes shown of a kind's example: its beginning and its end.
 const HEAD: usize = 240;
@@ -21,7 +21,7 @@ pub(crate) struct Kind {
     /// The first and the newest line: each one's place in the timeline, and when it came.
     pub(crate) first: (u64, u64),
     pub(crate) last: (u64, u64),
-    /// The newest line's text, cut.
+    /// The first line's text, cut.
     pub(crate) text: String,
     /// What tells it from others, once it is told.
     pub(crate) id: Id,
@@ -40,15 +40,6 @@ struct Shape {
 
 /// What tells a kind of one source from another: its shape's hash, and what may be statuses.
 pub(crate) type Id = (u64, Vec<u8>);
-
-/// What a line is to its source.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Newness {
-    New,
-    Known,
-    /// The source has printed more kinds than are told apart, and this may be another.
-    Unjudged,
-}
 
 /// Lines that are only counted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -79,38 +70,31 @@ pub(crate) struct Digest {
     shapes: HashMap<u64, Shape>,
     hasher: RandomState,
     kinds: usize,
-    /// The lines since kinds were last told that are of none kept.
-    others: Rest,
+    /// The lines since kinds were last told that are of kinds forgotten.
+    forgotten: Rest,
 }
 
-/// What digests tell: the kinds not told before that were asked for, and how much else there was.
+/// What digests tell: the kinds that were asked for, and how much else there was.
 #[derive(Default)]
 pub(crate) struct Told {
-    pub(crate) new: Vec<(String, Kind)>,
-    /// The lines of kinds told before, and how many kinds.
+    pub(crate) kinds: Vec<(String, Kind)>,
+    /// The lines of kinds told before that are only counted, and how many kinds.
     pub(crate) known: (u64, usize),
     /// By source, the lines of new kinds that are not told.
     pub(crate) more: Vec<(String, Rest)>,
 }
 
 impl Digest {
-    /// Counts a line, and says what it is.
-    pub(crate) fn add(&mut self, n: u64, at: u64, text: &str) -> Newness {
-        self.count(n, at, text).map_or(Newness::Unjudged, |kind| {
-            if kind.known {
-                Newness::Known
-            } else {
-                Newness::New
-            }
-        })
+    /// Counts a line: whether it is of a kind that is news.
+    pub(crate) fn add(&mut self, n: u64, at: u64, text: &str) -> bool {
+        !self.count(n, at, text).known
     }
 
     /// Takes a line as told, without counting it.
     pub(crate) fn show(&mut self, n: u64, at: u64, text: &str) {
-        if let Some(kind) = self.count(n, at, text) {
-            kind.count -= 1;
-            (kind.told, kind.known) = (true, true);
-        }
+        let kind = self.count(n, at, text);
+        kind.count -= 1;
+        (kind.told, kind.known) = (true, true);
     }
 
     /// Makes every kind so far no news.
@@ -138,19 +122,9 @@ impl Digest {
         ((key, digits), known)
     }
 
-    /// Whether it tells no more kinds apart.
-    pub(crate) fn full(&self) -> bool {
-        self.kinds >= KINDS_MAX
-    }
-
-    fn count(&mut self, n: u64, at: u64, text: &str) -> Option<&mut Kind> {
+    fn count(&mut self, n: u64, at: u64, text: &str) -> &mut Kind {
         let (shape, mut digits) = shape(text);
         let key = self.hasher.hash_one(&shape);
-        let full = self.full();
-        if full && !self.shapes.contains_key(&key) {
-            self.others.add(1, n, n);
-            return None;
-        }
         let shape = self.shapes.entry(key).or_default();
         shape.plain.resize(digits.len(), false);
         let mut wider = false;
@@ -173,98 +147,112 @@ impl Digest {
             self.kinds += shape.kinds.len();
         }
         if !shape.kinds.contains_key(&digits) {
-            if full {
-                self.others.add(1, n, n);
-                return None;
-            }
             self.kinds += 1;
+            if self.kinds > KINDS_MAX {
+                self.forget();
+            }
         }
+        let shape = self.shapes.entry(key).or_default();
         let kind = shape.kinds.entry(digits).or_default();
         if kind.count == 0 {
             kind.first = (n, at);
+            kind.text.clear();
+            cut(&mut kind.text, text);
         }
         kind.count += 1;
         kind.last = (n, at);
-        kind.text.clear();
-        cut(&mut kind.text, text);
-        Some(kind)
+        kind
+    }
+
+    /// Forgets the kind not seen for longest, but for its lines since kinds were last told.
+    fn forget(&mut self) {
+        let of = |(key, s): (&u64, &Shape)| {
+            let oldest = s.kinds.iter().min_by_key(|(_, k)| k.last)?;
+            Some((oldest.1.last, *key, oldest.0.clone()))
+        };
+        let Some((_, key, digits)) = self.shapes.iter().filter_map(of).min() else {
+            return;
+        };
+        let Some(shape) = self.shapes.get_mut(&key) else {
+            return;
+        };
+        if let Some(kind) = shape.kinds.remove(&digits) {
+            self.kinds -= 1;
+            if kind.count > 0 {
+                self.forgotten.add(kind.count, kind.first.0, kind.last.0);
+                self.forgotten.kinds += 1;
+            }
+        }
+        if shape.kinds.is_empty() {
+            self.shapes.remove(&key);
+        }
     }
 }
 
-/// Tells the kinds not told before, `most` in all, of each source in turn those of the fewest lines, so that none
-/// crowds out another; and begins to count again.
+/// Tells `most` kinds in all, of each source in turn, so that none crowds out another: those not told before first,
+/// and those of the fewest lines. Usual lines are told only once. Then it begins to count again.
 pub(crate) fn tell<'a>(
     digests: impl Iterator<Item = (&'a str, &'a mut Digest)>,
     most: usize,
 ) -> Told {
     let mut told = Told::default();
-    let mut new = Vec::new();
+    let mut all = Vec::new();
     for (source, digest) in digests {
-        let rest = std::mem::take(&mut digest.others);
-        let mut kinds = Vec::new();
+        let rest = std::mem::take(&mut digest.forgotten);
         let shapes = digest.shapes.iter_mut();
-        let all = shapes.flat_map(|(key, s)| s.kinds.iter_mut().map(|(d, k)| (*key, d, k)));
-        for (key, digits, kind) in all {
-            match kind.count {
-                0 => {}
-                _ if kind.told => {
-                    told.known.0 += std::mem::take(&mut kind.count);
-                    told.known.1 += 1;
-                }
-                _ => {
+        let kinds = shapes.flat_map(|(key, s)| s.kinds.iter_mut().map(|(d, k)| (*key, d, k)));
+        let mut kinds: Vec<_> = kinds.filter(|(.., k)| k.count > 0).collect();
+        kinds.sort_unstable_by_key(|(.., k)| (k.told, k.count, Reverse(k.last)));
+        all.push((source, rest, kinds.into_iter().peekable()));
+    }
+    // What is new comes first, of every source, and then what is known.
+    for known in [false, true] {
+        loop {
+            let before = told.kinds.len();
+            for (source, _, kinds) in &mut all {
+                if told.kinds.len() < most
+                    && let Some((key, digits, kind)) =
+                        kinds.next_if(|(.., k)| k.told == known && !(known && k.count >= USUAL))
+                {
                     kind.id = (key, digits.clone());
-                    kinds.push(kind);
+                    told.kinds.push(((*source).to_owned(), kind.clone()));
+                    (kind.count, kind.told, kind.known) = (0, true, true);
                 }
             }
-        }
-        kinds.sort_unstable_by_key(|k| (k.count, Reverse(k.last.0)));
-        new.push((source, rest, kinds.into_iter()));
-    }
-    let mut left = most;
-    while left > 0 {
-        let before = left;
-        for (source, _, kinds) in &mut new {
-            if left > 0
-                && let Some(kind) = kinds.next()
-            {
-                left -= 1;
-                told.new.push(((*source).to_owned(), kind.clone()));
-                (kind.count, kind.told, kind.known) = (0, true, true);
+            if told.kinds.len() == before {
+                break;
             }
         }
-        if left == before {
-            break;
-        }
     }
-    for (source, mut rest, kinds) in new {
-        for kind in kinds {
-            rest.add(kind.count, kind.first.0, kind.last.0);
-            rest.kinds += 1;
-            // What is not told is still new when it comes again, unless it is what the source prints all the time.
-            kind.known |= kind.count >= USUAL;
+    for (source, mut rest, kinds) in all {
+        for (.., kind) in kinds {
+            if kind.told {
+                told.known.0 += kind.count;
+                told.known.1 += 1;
+            } else {
+                rest.add(kind.count, kind.first.0, kind.last.0);
+                rest.kinds += 1;
+                // It is still new when it comes again, unless it is what the source prints all the time.
+                kind.known |= kind.count >= USUAL;
+            }
             kind.count = 0;
         }
         if rest.lines > 0 {
             told.more.push((source.to_owned(), rest));
         }
     }
-    told.new.sort_unstable_by_key(|(_, k)| k.first.0);
+    told.kinds.sort_unstable_by_key(|(_, k)| k.first.0);
     told
 }
 
 impl Kind {
     fn merge(&mut self, other: Kind) {
-        let first = match (self.count, other.count) {
-            (0, _) => other.first,
-            (_, 0) => self.first,
-            _ => self.first.min(other.first),
-        };
-        let (count, told) = (self.count + other.count, self.told || other.told);
-        let known = self.known || other.known;
-        if other.last > self.last {
+        let (told, known) = (self.told || other.told, self.known || other.known);
+        let (count, last) = (self.count + other.count, self.last.max(other.last));
+        if self.count == 0 || other.count > 0 && other.first < self.first {
             *self = other;
         }
-        (self.count, self.first, self.told, self.known) = (count, first, told, known);
+        (self.count, self.last, self.told, self.known) = (count, last, told, known);
     }
 }
 
@@ -294,12 +282,12 @@ fn shape(text: &str) -> (String, Vec<u8>) {
     let mut digits = Vec::new();
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
-        if !c.is_ascii_alphanumeric() {
+        if !c.is_alphanumeric() {
             out.push(c);
             rest = rest.get(c.len_utf8()..).unwrap_or_default();
             continue;
         }
-        let end = rest.find(|c: char| !c.is_ascii_alphanumeric());
+        let end = rest.find(|c: char| !c.is_alphanumeric());
         let (word, after) = rest.split_at(end.unwrap_or(rest.len()));
         rest = after;
         // What follows a number and a joint is of the same value, as a date's parts are: they are one `#`.
@@ -346,38 +334,47 @@ mod tests {
         tell(std::iter::once(("a", digest)), 2)
     }
 
-    /// The kinds told as new, each with its count and example.
-    fn new(told: &Told) -> Vec<(u64, &str)> {
-        let new = told.new.iter();
-        new.map(|(_, k)| (k.count, k.text.as_str())).collect()
+    /// The kinds told, each with its count and example.
+    fn kinds(told: &Told) -> Vec<(u64, &str)> {
+        let kinds = told.kinds.iter();
+        kinds.map(|(_, k)| (k.count, k.text.as_str())).collect()
     }
 
     #[test]
-    fn lines_that_differ_in_numbers_and_ids_are_one_kind_told_once() {
+    fn lines_that_differ_in_numbers_and_ids_are_one_kind() {
         let mut digest = Digest::default();
         let lines = [
             "2026-12-24T15:45:05.123Z req 0b9d1c2e-cdda-4f1e-9bad-aabbccddeeff 10.0.0.123:80 up in 1.5ms",
-            "2026-12-25T01:02:03,456Z req deadbeef-1c2e-4f1e-abcd-0b9d1c2e3f4a 172.16.1.9:8443 up in 35ms",
+            "2026-12-25T01:02:03,456Z req deadbeef-1c2e-4f1e-abcd-0b9d1c2e3f4a 172.16.1.9:8443 up in 850µs",
             "pool exhausted",
         ];
         let first = told(&mut digest, &lines);
-        assert_eq!(new(&first), [(2, lines[1]), (1, lines[2])]);
-        assert_eq!(first.known, (0, 0));
-        let second = told(&mut digest, &[lines[0], lines[1], "a", "b", "c", "c"]);
-        assert_eq!(new(&second), [(1, "a"), (1, "b")]);
-        assert_eq!(second.known, (2, 1));
+        assert_eq!(kinds(&first), [(2, lines[0]), (1, lines[2])]);
+        // What is new goes before what is known, and what is not told is still new.
+        let second = told(&mut digest, &[lines[0], "a", "b", "c", "c"]);
+        assert_eq!(kinds(&second), [(1, "a"), (1, "b")]);
+        assert_eq!(second.known, (1, 1));
         let rest = Rest {
             lines: 2,
             kinds: 1,
-            first: 5,
-            last: 6,
+            first: 4,
+            last: 5,
         };
         assert_eq!(second.more, [("a".to_owned(), rest)]);
-        // What was only counted is still new when it comes again, unless it is a usual line.
-        assert_eq!(digest.add(9, 0, "c"), Newness::New);
-        let many = ["a", "b", "x", "y"].into_iter().chain(["usual"; 10]);
-        told(&mut digest, &many.collect::<Vec<_>>());
-        assert_eq!(digest.add(9, 0, "usual"), Newness::Known);
+        assert!(digest.add(9, 0, "c"));
+    }
+
+    #[test]
+    fn a_known_kind_is_told_again_unless_it_is_usual() {
+        let mut digest = Digest::default();
+        let usual = ["GET 200"; 10];
+        told(&mut digest, &[&usual[..], &["FAIL test 7"]].concat());
+        let again = told(&mut digest, &[&usual[..], &["FAIL test 9"]].concat());
+        assert_eq!(kinds(&again), [(1, "FAIL test 9")]);
+        assert_eq!(again.known, (10, 1));
+        // One that was never told, being too many, is no news either once it is usual.
+        told(&mut digest, &[&["x", "y"], &["z"; 10][..]].concat());
+        assert!(!digest.add(9, 0, "z"));
     }
 
     #[test]
@@ -386,11 +383,11 @@ mod tests {
         let line = |status: &str, ms: u32| format!("{{\"status\":{status},\"ms\":{ms}}}");
         let few = [line("200", 120), line("200", 340), line("200", 7)];
         let first = told(&mut digest, &few.each_ref().map(String::as_str));
-        assert_eq!(new(&first), [(3, few[2].as_str())]);
-        assert_eq!(digest.add(9, 0, &line("204", 480)), Newness::Known);
+        assert_eq!(kinds(&first), [(3, few[0].as_str())]);
+        assert!(!digest.add(9, 0, &line("204", 480)));
         // A request that timed out has the status 000, and a 503 is still told from a 200.
         for status in ["000", "503"] {
-            assert_eq!(digest.add(9, 0, &line(status, 120)), Newness::New);
+            assert!(digest.add(9, 0, &line(status, 120)));
         }
     }
 
@@ -398,20 +395,24 @@ mod tests {
     fn a_kind_is_told_by_the_whole_line_and_its_level() {
         let mut digest = Digest::default();
         let long = "x ".repeat(2000);
-        for (line, newness) in [
-            (format!("{long}served"), Newness::New),
-            (format!("{long}lost"), Newness::New),
-            ("I1224 sync.go:12] reconcile".to_owned(), Newness::New),
-            ("F1225 sync.go:12] reconcile".to_owned(), Newness::New),
+        for line in [
+            &format!("{long}served"),
+            &format!("{long}lost"),
+            "I1224 sync.go:12] reconcile",
+            "F1225 sync.go:12] reconcile",
         ] {
-            assert_eq!(digest.add(1, 0, &line), newness, "{line}");
+            assert!(digest.add(1, 0, line), "{line}");
         }
-        let told = told(&mut digest, &[]);
-        assert!(told.new.iter().all(|(_, k)| k.text.len() < 500));
+        assert!(
+            told(&mut digest, &[])
+                .kinds
+                .iter()
+                .all(|(_, k)| k.text.len() < 500)
+        );
     }
 
     #[test]
-    fn past_the_most_kinds_a_line_is_not_judged_and_is_counted() {
+    fn past_the_most_kinds_the_one_not_seen_for_longest_is_forgotten_and_its_lines_are_counted() {
         let mut digest = Digest::default();
         let word = |i: usize| -> String {
             let letter = |d: usize| char::from(b'g' + u8::try_from(d % 16).unwrap());
@@ -419,13 +420,19 @@ mod tests {
                 .iter()
                 .collect()
         };
-        for i in 0..KINDS_MAX {
-            assert_eq!(digest.add(i as u64, 0, &word(i)), Newness::New);
+        for i in 0..=KINDS_MAX {
+            digest.add(i as u64, 0, &word(i));
+            digest.add(i as u64, 0, "usual");
         }
-        assert_eq!(digest.add(5000, 0, &word(KINDS_MAX)), Newness::Unjudged);
-        assert_eq!(digest.add(5001, 0, &word(0)), Newness::New);
+        assert_eq!(digest.kinds, KINDS_MAX);
         let told = told(&mut digest, &[]);
-        assert_eq!(told.more[0].1.lines, KINDS_MAX as u64);
+        let more: u64 = told.more.iter().map(|(_, rest)| rest.lines).sum();
+        let shown: u64 = told.kinds.iter().map(|(_, k)| k.count).sum();
+        assert_eq!(told.known.0 + more + shown, 2 * (KINDS_MAX as u64 + 1));
+        digest.learn();
+        assert!(!digest.add(5000, 0, "usual"));
+        assert!(!digest.add(5001, 0, &word(KINDS_MAX)));
+        assert!(digest.add(5002, 0, &word(0)));
     }
 
     #[test]
@@ -438,7 +445,7 @@ mod tests {
             quiet.add(n, 0, "upstream timed out");
         }
         let told = tell([("loud", &mut loud), ("quiet", &mut quiet)].into_iter(), 2);
-        let sources: Vec<&str> = told.new.iter().map(|(s, _)| s.as_str()).collect();
+        let sources: Vec<&str> = told.kinds.iter().map(|(s, _)| s.as_str()).collect();
         assert_eq!(sources, ["loud", "quiet"]);
     }
 }

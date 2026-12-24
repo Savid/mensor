@@ -15,14 +15,15 @@ mod wait;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use harness_kit::reply::clip;
 use harness_kit::{Args, Field, Harness, Reason, Reply, Sessions, Spec};
 use regex_lite::{Regex, RegexBuilder};
 use serde::Serialize;
 
-use crate::timeline::{Entry, Mode, Run, Source, Timeline};
+use crate::process::Exit;
+use crate::timeline::{Entry, Mode, News, Run, Source, Timeline, clock};
 
 /// Most sources at once, the longest name, and the most arguments of a command and the longest.
 const SOURCES_MAX: usize = 16;
@@ -43,6 +44,10 @@ const EVERY_MAX_MS: u64 = 600_000;
 const READ_MAX: u64 = 500;
 const READ_DEFAULT: u64 = 40;
 const READ_LINE: usize = 1000;
+/// How long a read may match lines.
+const READ_TIME: Duration = Duration::from_secs(2);
+/// Most bytes shown of what a probe said last.
+const ANSWER_MAX: usize = 160;
 /// The highest line number JSON holds exactly.
 const LINE_LAST: u64 = 1 << 53;
 const READ_VIEW: usize = 16 * 1024;
@@ -87,12 +92,7 @@ fn pattern(text: &str) -> Result<Regex, String> {
         .map_err(|e| format!("{text:?} is not a pattern: {e}"))
 }
 
-/// `ms` as seconds.
-fn seconds(ms: u64) -> String {
-    format!("{}.{:02} s", ms / 1000, ms % 1000 / 10)
-}
-
-/// A time of the timeline: seconds since the session began.
+/// `ms`, a time of the timeline or how long something took, in seconds.
 fn when(ms: u64) -> String {
     format!("{}.{:02}s", ms / 1000, ms % 1000 / 10)
 }
@@ -110,39 +110,49 @@ fn allows(rule: &str, argv: &[String]) -> bool {
 
 /// Where a source is, and what it printed since the last wait told.
 fn status(source: &Source, now: u64) -> String {
-    let ago = |at: u64| seconds(now.saturating_sub(at));
+    let ago = |at: u64| when(now.saturating_sub(at));
     let mut text = match (source.run, source.exit) {
-        (_, Some((exit, at))) if source.probed() => {
-            let since = ago(source.since);
-            let mut text = if exit.ok() {
-                format!("succeeds for {since}, last {} ago", ago(at))
-            } else {
-                format!("fails for {since}: {exit} {} ago", ago(at))
-            };
-            if !source.answer.is_empty() {
-                let _ = write!(text, ": {}", source.answer);
-            }
-            return text;
-        }
         (Run::On(_, since), None) if source.probed() => {
             return format!("in its first run for {}", ago(since));
         }
-        (Run::On(..), _) => "running".to_owned(),
+        (_, Some((exit, at))) if source.probed() => return probe(source, exit, at, now),
+        (Run::Over | Run::Left(_), Some((exit, at))) => return format!("{exit} at {}", when(at)),
         (Run::Between, Some((exit, at))) => format!("{exit} {} ago, to start again", ago(at)),
-        (Run::Between, None) => "ending".to_owned(),
-        (Run::Over, Some((exit, at))) => return format!("{exit} at {}", when(at)),
-        (Run::Over, None) => return "ended".to_owned(),
+        _ => "running".to_owned(),
     };
     if source.restarts() > 0 {
         let _ = write!(text, ", restarted {} times", source.restarts());
     }
-    let _ = match (source.lines - source.told.lines, source.last) {
+    let _ = match (source.fresh(), source.last) {
         (0, None) => write!(text, ", has printed nothing"),
         (0, Some(at)) => write!(text, ", nothing new for {}", ago(at)),
         (n, at) => write!(text, ", {n} new, last {} ago", ago(at.unwrap_or(now))),
     };
     if source.lost > 0 {
         let _ = write!(text, ", {} of them lost", source.lost);
+    }
+    text
+}
+
+/// How a probe does, whose last run ended so at `at`, and what it said.
+fn probe(source: &Source, exit: Exit, at: u64, now: u64) -> String {
+    let ago = |at: u64| when(now.saturating_sub(at));
+    let since = ago(source.since);
+    let mut text = if exit.ok() {
+        format!("succeeds for {since}, last {} ago", ago(at))
+    } else {
+        format!("fails for {since}: {exit} {} ago", ago(at))
+    };
+    if let (Run::On(_, since), Mode::Probe(every)) = (source.run, source.mode)
+        && u128::from(now.saturating_sub(since)) > every.as_millis()
+    {
+        let _ = write!(text, ", and runs again for {}", ago(since));
+    }
+    let said = source.answer.lines.join(" | ");
+    let kept = clip(&said, ANSWER_MAX);
+    if !kept.is_empty() {
+        let more = if kept.len() < said.len() { "…" } else { "" };
+        let _ = write!(text, ": {kept}{more}");
     }
     text
 }
@@ -179,6 +189,9 @@ impl Watch {
                 allow.join(", ")
             ));
         }
+        if let Some(why) = argv.first().and_then(|program| process::unknown(program)) {
+            return Reply::error(format!("{why}; nothing was started or ended"));
+        }
         let (known, count) = {
             let mut state = self.timeline.lock();
             (
@@ -189,24 +202,36 @@ impl Watch {
         if known.is_none() && count >= SOURCES_MAX {
             return Reply::refused(format!("there are {SOURCES_MAX} sources already; drop one"));
         }
-        if known == Some(true) && !self.timeline.end(&[name.to_owned()]).is_empty() {
-            return Reply::error(format!(
-                "the {name} that runs did not end when killed; nothing was started"
-            ));
-        }
-        let (pid, unread) = match self.timeline.add(name, &argv, mode) {
-            Ok((pid, unread)) => (pid.as_raw_nonzero().get(), unread),
-            Err(why) => return Reply::error(why),
-        };
         let mut before = String::new();
         if known == Some(true) {
+            if !self.timeline.end(&[name.to_owned()]).is_empty() {
+                return Reply::error(format!(
+                    "the {name} that runs did not end when killed; nothing was started"
+                ));
+            }
             before.push_str("; the one that ran was ended");
         }
-        if unread > 0 {
-            let _ = write!(
-                before,
-                "; {unread} lines of the one before are unread, and only read shows them"
-            );
+        let (pid, old) = match self.timeline.add(name, &argv, mode) {
+            Ok((pid, old)) => (pid.as_raw_nonzero().get(), old),
+            Err(why) => return Reply::error(why + &before),
+        };
+        if let Some((old, unread)) = old {
+            if known == Some(false)
+                && let Some(News { last, .. }) = &old.news
+            {
+                let _ = write!(
+                    before,
+                    "; the one before {} at {}",
+                    last.text,
+                    when(last.at)
+                );
+            }
+            if unread > 0 {
+                let _ = write!(
+                    before,
+                    "; {unread} lines of the one before are unread, and only read shows them"
+                );
+            }
         }
         let dir =
             std::env::current_dir().map_or_else(|_| "?".to_owned(), |d| d.display().to_string());
@@ -219,8 +244,9 @@ impl Watch {
 
     fn read(&self, args: &Args) -> Reply {
         let state = self.timeline.lock();
-        let source = args.text("source");
-        if let Some(name) = source.filter(|name| state.sources.iter().all(|s| s.name != *name)) {
+        let names = args.texts("source");
+        let unknown = |name: &&&str| state.sources.iter().all(|s| s.name != **name);
+        if let Some(name) = names.iter().find(unknown) {
             return Reply::refused(format!("there is no source {name:?}"));
         }
         let compiled = |field: &str| args.text(field).map(pattern).transpose();
@@ -229,34 +255,40 @@ impl Watch {
             (Err(why), _) | (_, Err(why)) => return Reply::refused(why),
         };
         let from = args.int("from");
-        let limit =
-            usize::try_from(args.int("limit").unwrap_or(READ_DEFAULT)).unwrap_or(usize::MAX);
-        let sources =
-            || (state.sources.iter()).filter(|s| source.is_none_or(|name| s.name == name));
-        let mut found: Vec<(&str, &Entry, String)> = sources()
-            .flat_map(|s| {
-                s.after(from.unwrap_or(0).saturating_sub(1))
-                    .map(|e| (s.name.as_str(), e))
-            })
-            .map(|(name, e)| (name, e, wait::display(e)))
-            .filter(|(.., text)| regex.as_ref().is_none_or(|r| r.is_match(text)))
-            .filter(|(.., text)| !ignore.as_ref().is_some_and(|r| r.is_match(text)))
+        let limit = args.int("limit").unwrap_or(READ_DEFAULT);
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let sources = || {
+            let all = state.sources.iter();
+            all.filter(|s| names.is_empty() || names.contains(&s.name.as_str()))
+        };
+        let mut found: Vec<(&str, &Entry)> = sources()
+            .flat_map(|s| s.after(from.unwrap_or(1) - 1).map(|e| (s.name.as_str(), e)))
             .collect();
-        found.sort_unstable_by_key(|(_, e, _)| e.n);
-        let all = found.len();
+        found.sort_unstable_by_key(|(_, e)| e.n);
         // From a number on, the first; otherwise the newest.
         if from.is_none() {
             found.reverse();
         }
+        let until = Instant::now() + READ_TIME;
+        let mut stopped = None;
+        found.retain(|(_, e)| {
+            if stopped.is_some() || Instant::now() >= until {
+                stopped.get_or_insert(e.n);
+                return false;
+            }
+            regex.as_ref().is_none_or(|r| r.is_match(&e.text))
+                && !ignore.as_ref().is_some_and(|r| r.is_match(&e.text))
+        });
+        let all = found.len();
         let most = if limit == 1 { usize::MAX } else { READ_LINE };
         let mut rows: Vec<String> = Vec::new();
         let mut room = READ_VIEW;
-        for (name, e, text) in found.iter().take(limit) {
+        for (name, e) in found.iter().take(limit) {
             let mut row = String::new();
-            let kept = clip(text, most);
-            wait::put(&mut row, "", e.n, e.at, name, kept);
-            if kept.len() < text.len() {
-                let more = text.len() - kept.len();
+            let kept = clip(&e.text, most);
+            wait::put(&mut row, "", name, e, kept);
+            if kept.len() < e.text.len() {
+                let more = e.text.len() - kept.len();
                 let _ = writeln!(
                     row,
                     "  … {more} more bytes: read it from {} with limit 1",
@@ -271,13 +303,16 @@ impl Watch {
         }
         let count = rows.len();
         let next = (from.is_some())
-            .then(|| found.get(count).map(|(_, e, _)| e.n))
+            .then(|| found.get(count).map(|(_, e)| e.n))
             .flatten();
         let mut detail = match (from, next) {
             (None, _) if count < all => format!("the newest {count} of {all}"),
             (_, Some(n)) => format!("{count} of {all}; the next is #{n}"),
             _ => format!("all {all}"),
         };
+        if let Some(n) = stopped {
+            let _ = write!(detail, "; it took too long, and stopped at #{n}");
+        }
         let gone: u64 = sources().map(|s| s.gone).sum();
         if gone > 0 {
             let _ = write!(detail, "; {gone} older lines are no longer kept");
@@ -308,7 +343,7 @@ impl Watch {
     fn sources(&self) -> Reply {
         let now = self.timeline.now();
         let state = self.timeline.lock();
-        let mut view = format!("at {}, {}:", when(now), self.timeline.clock(now));
+        let mut view = format!("at {}, {}:", when(now), clock());
         for s in &state.sources {
             let _ = write!(
                 view,
@@ -366,25 +401,25 @@ in one timeline, and waits for the first line that matters.";
                 "Start a command as a source and return at once: a service, a log follower, a build, or with every_ms a probe. Its output and errors go into the timeline from then on, between calls too. Give each log a source of its own, so that its lines carry its name: tail -F of several files does not say which. Adding a name again ends the one that runs and starts this in its place. It runs without a shell or a terminal, where the session's first command was run: give sh -c 'cd app && exec …' for more, and python -u or stdbuf -oL to a program that holds its output back when it writes to a pipe.",
             )
             .field(Field::line("name", "What to call the source: ASCII letters, digits, '.', '_' and '-'.", 1, NAME_MAX).required())
-            .field(Field::texts("argv", "The command and its arguments.", ARGV_MAX, (1, ARG_MAX)).required())
+            .field(Field::texts("argv", "The command and its arguments.", ARGV_MAX, (0, ARG_MAX)).required())
             .field(Field::flag("restart", "Start it again 1 s after it exits, as a log follower that loses its connection needs. Its exit then stops no wait; the gap is told. If it begins again at its start, lines come twice: give it the option that begins at the end."))
-            .field(Field::int("every_ms", "Make it a probe: a short command run again this often, such as curl -fsS URL. Only what a run prints that the run before did not is kept. It fails when it does not exit 0, or runs longer than 10 s and than this; a wait stops when it begins to fail, or to succeed.", EVERY_MIN_MS, EVERY_MAX_MS))
+            .field(Field::int("every_ms", "Make it a probe: a short command run again this often, such as curl -fsS URL. Only what a run prints that the run before did not is kept. It fails when it does not exit 0, or runs longer than 10 s and than this, or cannot start; a wait stops when it begins to fail, or to succeed.", EVERY_MIN_MS, EVERY_MAX_MS))
             .operand("argv"),
             Spec::new(
                 "wait",
-                "Wait until a line matches, a source ends, or a probe begins to fail or to succeed, whichever is first; with steady_ms, until all has been well for that long. It looks first at every line no wait has passed yet, so nothing printed between calls is missed. The reply shows the line that ended it and what followed, and of the lines before it each kind not told yet, once; later lines of a kind are only counted. It says what became of every source, and what it did not see. With only timeout_ms 0 it takes all that is unread and stops at nothing: what happened of late.",
+                "Wait until a line matches, a source ends, or a probe begins to fail or to succeed, whichever is first; with steady_ms, until all has been well for that long. It looks first at every line no wait has passed yet, so nothing printed between calls is missed. The reply shows the lines it passed, or of more than 24 each kind once with a count, the one that ended it and what followed; what became of every source, and what it did not see. With only timeout_ms 0 it takes all that is unread and stops at nothing: what happened of late.",
             )
-            .field(Field::texts("match", "NAME=REGEX: a line of the source NAME, or of any if NAME is *, that REGEX matches, such as api=listening or *=(?i)error|panic. The first line any of them matches ends the wait. How a run ended matches too, such as build=exited 0. There is no look-around: give ignore too. The lines of a source none of them names stay unread, though its end still ends the wait.", PATTERNS_MAX, (3, PATTERN_MAX)))
-            .field(Field::texts("ignore", "NAME=REGEX, as in match: what one of these matches is not what the wait looks for, whatever else it is: a line, or an end, such as migrate=exited 0.", PATTERNS_MAX, (3, PATTERN_MAX)))
+            .field(Field::texts("match", "NAME=REGEX: a line of the source NAME, or of any if NAME is *, that REGEX matches, such as api=listening or *=(?i)error|panic. The first line any of them matches ends the wait. How a run ended matches too, such as build=exited 0. A probe that is named matches by what its next run says, changed or not: queue=^0$. There is no look-around: give ignore too. The lines of a source none of them names stay unread, and it ends the wait only by failing.", PATTERNS_MAX, (3, PATTERN_MAX)))
+            .field(Field::texts("ignore", "NAME=REGEX, as in match: what one of these matches does not end the wait, whatever else it is: a line, or an end. With only *=exited 0 the wait lasts until every source has ended, or one fails.", PATTERNS_MAX, (3, PATTERN_MAX)))
             .field(Field::flag("new", "Stop at a line unlike any before it, too: of a kind, numbers and ids aside, that its source has not printed yet. It looks at every source, whatever match names. For trouble you cannot name; trouble that has been told is not new again, so match it. Let the source print its usual lines first, as tail -n 1000 -F does, and pass over them with from_now."))
-            .field(time_field("steady_ms", "Succeed once all has been well for this long: no match, no end, every probe succeeding and nothing restarting. The time begins again when a source restarts, and only once every probe succeeds, so 1 waits until they do. A source that has failed ends the wait at once.", 1))
+            .field(time_field("steady_ms", "Succeed once all has been well for this long: no match, no end, every probe succeeding and printing nothing that matches, nothing restarting. The time begins again when a source restarts, and only once every probe succeeds: after you restart a service, 1 with from_now waits until its probe succeeds. A source that has failed ends the wait at once.", 1))
             .field(time_field("timeout_ms", "Give up after this long (default 60000, and steady_ms more).", 0))
-            .field(Field::flag("from_now", "Begin with what is printed from now on, passing over the unread lines before, which are only counted and told by kind. For a wait on what you are about to do: after you have done it, what you wait for may be among them. A source that ended still ends the wait.")),
+            .field(Field::flag("from_now", "Begin with what is printed from now on, passing over the unread lines before, which are only told. Before a change you wait for the effect of, or after it to leave out what was before; what the change did already is then among what is told. A source that ended still ends the wait.")),
             Spec::new(
                 "read",
-                "Look back at the lines themselves: the newest, or the first ones from a number on, 1 being the first of all. At most 16 KB are shown. For what happened of late, a wait with only timeout_ms 0 is shorter, as it tells each kind of line once. A read changes nothing: a wait still looks at every line no wait has passed.",
+                "Look back at the lines themselves: the newest, or the first ones from a number on, 1 being the first of all. At most 16 KB are shown. To see what surrounds line 2164, read from 2150. For what happened of late, a wait with only timeout_ms 0 is shorter. A read changes nothing: a wait still looks at every line no wait has passed.",
             )
-            .field(Field::line("source", "Only this source's.", 1, NAME_MAX))
+            .field(Field::texts("source", "Only these sources'.", SOURCES_MAX, (1, NAME_MAX)))
             .field(Field::line("match", "Only lines this regular expression matches.", 1, PATTERN_MAX))
             .field(Field::line("ignore", "Leave out the lines this one matches.", 1, PATTERN_MAX))
             .field(Field::int("from", "Begin at this line number and go forward.", 1, LINE_LAST))
@@ -399,7 +434,7 @@ in one timeline, and waits for the first line that matters.";
     fn policy_spec() -> Spec {
         Spec::new("policy", "Which commands may be sources.").field(Field::texts(
             "allow",
-            "The only commands that may be sources, each as its words, such as \"tail -F /var/log/app.log\". A last word * allows any further arguments: \"kubectl logs *\". Any command, if not given.",
+            "The only commands that may be sources, each as its words, such as \"tail -F /var/log/app.log\". A last word * allows any further arguments, options among them. Any command, if not given.",
             ALLOW_MAX,
             (1, ARG_MAX),
         ))
@@ -411,11 +446,22 @@ in one timeline, and waits for the first line that matters.";
     }
 
     fn open(_: &Path, policy: &Args) -> Result<Watch, String> {
-        let allow = policy
+        let allow: Vec<String> = policy
             .texts("allow")
             .into_iter()
             .map(str::to_owned)
             .collect();
+        let last = |rule: &String| {
+            rule.split_whitespace()
+                .rev()
+                .skip(1)
+                .all(|word| word != "*")
+        };
+        if let Some(rule) = allow.iter().find(|rule| !last(rule)) {
+            return Err(format!(
+                "the policy's {rule:?} has a * that is not its last word"
+            ));
+        }
         Ok(Watch {
             timeline: Arc::new(Timeline::new()),
             allow: policy.has("allow").then_some(allow),

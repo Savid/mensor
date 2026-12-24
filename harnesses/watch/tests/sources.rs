@@ -76,6 +76,11 @@ fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// A time to sleep that no other test, of this run or another, sleeps for.
+fn nap(id: u32) -> String {
+    format!("50.{}{id:03}", std::process::id())
+}
+
 /// Whether a process runs with `word` as one of its arguments.
 fn runs(word: &str) -> bool {
     let all = std::fs::read_dir("/proc").unwrap().flatten();
@@ -111,12 +116,13 @@ fn a_line_printed_between_calls_is_found_once() {
 #[test]
 fn sources_ready_in_another_order_are_each_waited_for() {
     let mut s = open(json!({}));
-    // It ends too, and that a wait for another told so keeps nobody from its lines.
+    // It ended well: that stops no wait for another, which tells it, and keeps nobody from its lines.
     s.add("db", "echo db ready");
     s.add("api", "sleep 0.2; echo api ready; exec sleep 50");
     let ready = |name: &str| json!({"match": [format!("{name}=ready")], "timeout_ms": 5000});
-    assert!(s.wait(ready("api")).1.starts_with("db exited 0"));
-    assert_eq!(s.wait(ready("api")).0, "done");
+    let (reason, detail, _) = s.wait(ready("api"));
+    assert_eq!(reason, "done", "{detail}");
+    assert!(detail.contains("; db exited 0 at"), "{detail}");
     assert_eq!(s.wait(ready("db")).0, "done");
 }
 
@@ -164,18 +170,29 @@ fn nothing_is_steady_while_a_source_is_down() {
     s.until("exited 0");
     let told = s.wait(json!({"timeout_ms": 0}));
     assert_eq!(told.0, "changed", "{told:?}");
-    s.wait(json!({"timeout_ms": 300, "match": ["*=never"]}));
+    s.add("web", "exec sleep 50");
     let steady = |ignore: &str| json!({"steady_ms": 200, "timeout_ms": 1500, "ignore": [ignore]});
     let (reason, detail, _) = s.wait(steady("job=none"));
     assert_eq!(reason, "changed", "{detail}");
     assert!(detail.starts_with("not steady: api exited 3"), "{detail}");
-    s.add("web", "exec sleep 50");
     assert_eq!(s.wait(steady("api=exited 3")).0, "done");
     // One that restarts all the while never is steady.
     s.add_with("log", "echo connected; exit 1", json!({"restart": true}));
     let (reason, detail, _) = s.wait(steady("api=exited 3"));
     assert_eq!(reason, "bound", "{detail}");
-    assert!(detail.contains("log exited 1 at"), "{detail}");
+    assert!(
+        detail.contains("log exited 1 at") || detail.contains("only since"),
+        "{detail}"
+    );
+}
+
+#[test]
+fn a_source_has_ended_once_its_command_has_whatever_it_left_running() {
+    let mut s = open(json!({}));
+    s.add("api", "trap '' TERM; sleep 100 & sleep 0.3; exit 1");
+    let (reason, detail, _) = s.wait(json!({"steady_ms": 1000}));
+    assert_eq!(reason, "changed", "{detail}");
+    assert!(detail.starts_with("api exited 1 at 0.3"), "{detail}");
 }
 
 #[test]
@@ -185,9 +202,13 @@ fn a_steady_wait_waits_until_a_probe_succeeds() {
     let mut s = open(json!({}));
     let test = format!("test -e {}", up.display());
     s.add_with("up", &test, json!({"every_ms": 100}));
-    let (reason, detail, _) = s.wait(json!({"steady_ms": 200, "timeout_ms": 600}));
-    assert_eq!(reason, "bound", "{detail}");
-    assert!(detail.contains("up has failed since"), "{detail}");
+    // That its failure is ignored makes it no success.
+    for ignore in ["up=nothing", "up=exited"] {
+        let wait = json!({"steady_ms": 200, "timeout_ms": 500, "ignore": [ignore]});
+        let (reason, detail, _) = s.wait(wait);
+        assert_eq!(reason, "bound", "{detail}");
+        assert!(detail.contains("up has failed since"), "{detail}");
+    }
     s.add(
         "later",
         &format!("sleep 0.3; touch {}; exec sleep 50", up.display()),
@@ -198,6 +219,78 @@ fn a_steady_wait_waits_until_a_probe_succeeds() {
 }
 
 #[test]
+fn a_probe_that_hangs_ends_no_steady_stretch() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = dir.path().join("up");
+    std::fs::write(&up, "").unwrap();
+    let mut s = open(json!({}));
+    let script = format!("test -e {} || exec sleep 60", up.display());
+    s.add_with("health", &script, json!({"every_ms": 100}));
+    s.add(
+        "later",
+        &format!("sleep 0.4; rm {}; exec sleep 50", up.display()),
+    );
+    let (reason, detail, _) = s.wait(json!({"steady_ms": 1000, "timeout_ms": 1500}));
+    assert_eq!(reason, "bound", "{detail}");
+    assert!(detail.contains("health has run since"), "{detail}");
+}
+
+#[test]
+fn a_probe_is_matched_by_what_it_says_now_changed_or_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::write(&state, "degraded\n").unwrap();
+    let mut s = open(json!({}));
+    s.add_with(
+        "health",
+        &format!("cat {}", state.display()),
+        json!({"every_ms": 100}),
+    );
+    let degraded = |steady: u64| match steady {
+        0 => json!({"match": ["health=degraded"], "timeout_ms": 5000}),
+        ms => json!({"match": ["*=degraded"], "steady_ms": ms, "timeout_ms": 600}),
+    };
+    for _ in 0..3 {
+        assert_eq!(s.wait(degraded(0)).0, "done");
+    }
+    let (reason, detail, _) = s.wait(degraded(200));
+    assert_eq!(reason, "bound", "{detail}");
+    assert!(
+        detail.contains("health still prints \"degraded\""),
+        "{detail}"
+    );
+    std::fs::write(&state, "fine\n").unwrap();
+    assert_eq!(s.wait(degraded(200)).0, "done");
+    assert_eq!(
+        s.wait(json!({"match": ["health=exited 0"], "timeout_ms": 5000}))
+            .0,
+        "done"
+    );
+}
+
+#[test]
+fn a_run_that_cannot_start_fails_and_the_next_is_tried() {
+    let dir = tempfile::tempdir().unwrap();
+    let (program, away) = (dir.path().join("p"), dir.path().join("away"));
+    std::fs::copy("/bin/true", &program).unwrap();
+    let mut s = open(json!({}));
+    let add = json!({"name": "p", "argv": [program], "every_ms": 100});
+    assert_eq!(s.run("add", add).code, 0);
+    assert_eq!(
+        s.wait(json!({"steady_ms": 1, "timeout_ms": 5000})).0,
+        "done"
+    );
+    std::fs::rename(&program, &away).unwrap();
+    let (_, detail, _) = s.wait(json!({"timeout_ms": 5000}));
+    assert!(detail.starts_with("p could not be started at"), "{detail}");
+    std::fs::rename(&away, &program).unwrap();
+    assert_eq!(
+        s.wait(json!({"steady_ms": 1, "timeout_ms": 5000})).0,
+        "done"
+    );
+}
+
+#[test]
 fn a_probe_that_turned_often_is_told_once_as_it_is_now() {
     let dir = tempfile::tempdir().unwrap();
     let count = dir.path().join("n");
@@ -205,7 +298,7 @@ fn a_probe_that_turned_often_is_told_once_as_it_is_now() {
     let mut s = open(json!({}));
     // Fails on every other run, for 41 runs, and then for good.
     let script = format!(
-        "echo >> {0}; n=$(wc -l < {0}); [ $n -lt 41 ] && exit $((n % 2)); exit 1",
+        "echo >> {0}; n=$(wc -l < {0}); [ $n -lt 41 ] && exit $((n % 2 * 7)); exit 1",
         count.display()
     );
     s.add_with("flap", &script, json!({"every_ms": 100}));
@@ -227,7 +320,7 @@ fn a_probe_that_hangs_fails_and_what_it_printed_is_compared() {
     let mut s = open(json!({}));
     s.add_with(
         "hung",
-        "echo ERROR; exec sleep 50.555",
+        "echo ERROR; exec sleep 50",
         json!({"every_ms": 100}),
     );
     let (reason, detail, _) =
@@ -306,13 +399,57 @@ fn a_wait_for_a_source_that_has_ended_does_not_run_to_its_timeout() {
 #[test]
 fn how_a_run_ended_is_matched_and_ignored_like_a_line() {
     let mut s = open(json!({}));
-    s.add("migrate", "exit 0");
+    s.add("migrate", "exit 5");
     s.add("build", "sleep 0.3; echo built; exit 0");
     let built =
-        json!({"match": ["build=exited 0"], "ignore": ["migrate=exited 0"], "timeout_ms": 5000});
+        json!({"match": ["build=exited 0"], "ignore": ["migrate=exited 5"], "timeout_ms": 5000});
     let (reason, detail, _) = s.wait(built);
     assert_eq!(reason, "done", "{detail}");
     assert!(detail.starts_with("build matched"), "{detail}");
+    // The status told is that of the run that matched, not of a later one.
+    let dir = tempfile::tempdir().unwrap();
+    let script = "test -e $0 && exit 0; touch $0; exit 9"
+        .replace("$0", &dir.path().join("f").display().to_string());
+    s.add_with("log", &script, json!({"restart": true}));
+    eventually("two runs", || {
+        s.run("read", json!({"source": ["log"], "match": "exited 0"}))
+            .facts["matching"]
+            == 1
+    });
+    let reply = s.run(
+        "wait",
+        json!({"match": ["log=exited 9"], "ignore": ["migrate=exited"], "timeout_ms": 5000}),
+    );
+    assert_eq!(reply.facts["exit"], 9, "{reply:?}");
+}
+
+#[test]
+fn many_are_waited_for_by_ignoring_that_each_ends_well() {
+    let mut s = open(json!({}));
+    let all = json!({"ignore": ["*=exited 0"], "timeout_ms": 5000});
+    s.add("a", "sleep 0.1");
+    s.add("b", "sleep 0.3");
+    assert_eq!(s.wait(all.clone()).0, "ended");
+    s.add("a", "exec sleep 50");
+    s.add("b", "sleep 0.1; exit 1");
+    assert!(s.wait(all).1.starts_with("b exited 1"));
+}
+
+#[test]
+fn what_went_wrong_in_a_later_run_is_told_and_not_what_did_before() {
+    let mut s = open(json!({}));
+    for line in [2, 4, 6] {
+        s.add(
+            "tsc",
+            &format!("echo 'a.ts({line},14): error TS2322'; exit 1"),
+        );
+        let (_, _, view) = s.wait(json!({"timeout_ms": 5000}));
+        assert_eq!(view.matches("error").count(), 1, "{view}");
+        assert!(view.contains(&format!("a.ts({line},14)")), "{view}");
+    }
+    s.add("tsc", "exit 0");
+    let (_, _, view) = s.wait(json!({"timeout_ms": 5000}));
+    assert!(!view.contains("error"), "{view}");
 }
 
 #[test]
@@ -401,25 +538,26 @@ fn a_wait_for_what_is_new_stops_at_a_line_unlike_those_before() {
 }
 
 #[test]
-fn a_source_of_too_many_kinds_blinds_only_the_wait_for_its_own() {
+fn a_source_of_many_kinds_blinds_no_wait_for_what_is_new() {
     let mut s = open(json!({}));
-    s.add("loud", "seq 1500 | tr 0-9 g-p; exec sleep 50");
+    s.add(
+        "loud",
+        "seq 1500 | tr 0-9 g-p; sleep 4; echo PANIC; exec sleep 50",
+    );
     s.add(
         "db",
-        "echo up; sleep 0.8; echo FATAL disk gone; exec sleep 50",
+        "echo up; sleep 2; echo FATAL disk gone; exec sleep 50",
     );
     eventually("the kinds", || {
-        s.run("read", json!({"source": "loud"})).facts["matching"] == 1500
+        s.run("read", json!({"source": ["loud"]})).facts["matching"] == 1500
     });
-    let new = json!({"new": true, "from_now": true, "steady_ms": 5000});
-    let (_, detail, _) = s.wait(new.clone());
+    let (_, detail, _) = s.wait(json!({"new": true, "from_now": true, "steady_ms": 5000}));
     assert!(
         detail.starts_with("db printed a new kind of line"),
         "{detail}"
     );
-    let (reason, detail, _) = s.wait(json!({"new": true, "steady_ms": 100}));
-    assert_eq!(reason, "bound", "{detail}");
-    assert!(detail.contains("what is new from loud"), "{detail}");
+    let (_, _, view) = s.wait(json!({"new": true, "steady_ms": 5000}));
+    assert!(view.contains("loud: PANIC"), "{view}");
 }
 
 #[test]
@@ -486,18 +624,42 @@ fn a_source_that_floods_loses_only_its_own_lines() {
     );
     assert!(!detail.contains("quiet"), "{detail}");
     assert!(
-        s.run("read", json!({"source": "quiet"}))
-            .view
-            .contains("keep me")
+        s.run(
+            "read",
+            json!({"source": ["quiet", "loud"], "match": "keep"})
+        )
+        .view
+        .contains("keep me")
     );
 }
 
 #[test]
-fn a_prompt_is_a_line_though_it_does_not_end() {
+fn a_line_that_does_not_end_is_looked_at_though_more_of_it_comes() {
     let mut s = open(json!({}));
     s.add("install", "printf 'Continue? '; exec sleep 50");
-    let (reason, detail, _) = s.wait(json!({"match": ["install=Continue"], "timeout_ms": 5000}));
-    assert_eq!(reason, "done", "{detail}");
+    s.add(
+        "api",
+        "printf 'ERROR disk gone '; while :; do printf .; sleep 0.1; done",
+    );
+    for pattern in ["install=Continue", "api=ERROR"] {
+        let (reason, detail, _) = s.wait(json!({"match": [pattern], "timeout_ms": 5000}));
+        assert_eq!(reason, "done", "{detail}");
+    }
+}
+
+#[test]
+fn a_long_line_is_cut_around_what_matched() {
+    let mut s = open(json!({}));
+    s.add(
+        "api",
+        "echo $(printf '%09000d' 0) ERROR here $(printf '%09000d' 0); exec sleep 50",
+    );
+    let (_, _, view) = s.wait(json!({"match": ["api=ERROR"], "timeout_ms": 5000}));
+    assert!(
+        view.contains(" bytes)… 0") && view.contains("0 ERROR here 0") && view.contains("0 …("),
+        "{view}"
+    );
+    assert!(view.len() < 3000, "{} bytes", view.len());
 }
 
 #[test]
@@ -544,7 +706,7 @@ fn a_restart_stops_no_wait_and_its_gap_is_told() {
         "{detail}"
     );
     assert!(
-        view.contains("-- exited 3") && view.contains("connected"),
+        view.contains(" log exited 3\n") && view.contains("connected"),
         "{view}"
     );
 }
@@ -552,8 +714,18 @@ fn a_restart_stops_no_wait_and_its_gap_is_told() {
 #[test]
 fn adding_a_name_again_replaces_its_command_and_no_wait_goes_back() {
     let mut s = open(json!({}));
-    s.add("api", "echo ERROR old; exec sleep 50.111");
+    let old = nap(3);
+    s.add("api", &format!("echo ERROR old; exec sleep {old}"));
     s.until("old");
+    // A mistake ends nothing.
+    let typo = s.run("add", json!({"name": "api", "argv": ["no-such-program"]}));
+    assert!(
+        typo.stopped
+            .detail
+            .ends_with("nothing was started or ended"),
+        "{typo:?}"
+    );
+    assert!(runs(&old));
     let again =
         json!({"name": "api", "argv": ["sh", "-c", "sleep 0.1; echo ready; exec sleep 50"]});
     let reply = s.run("add", again);
@@ -564,7 +736,7 @@ fn adding_a_name_again_replaces_its_command_and_no_wait_goes_back() {
             .contains("; 1 lines of the one before are unread"),
         "{reply:?}"
     );
-    assert!(!runs("50.111"));
+    assert!(!runs(&old));
     let (_, detail, view) = s.wait(json!({"match": ["api=ERROR|ready"], "timeout_ms": 5000}));
     assert!(view.contains("> #4 "), "{view}");
     assert!(detail.contains("api matched"), "{detail}");
@@ -601,16 +773,15 @@ fn from_now_passes_over_lines_but_not_an_end() {
 #[test]
 fn a_dropped_source_leaves_nothing_running() {
     let mut s = open(json!({}));
+    let (left, own) = (nap(1), nap(2));
     // Neither the command nor what it left in the background minds a SIGTERM.
-    s.add(
-        "stubborn",
-        "trap '' TERM; sleep 50.222 & echo up; while :; do sleep 50.333; done",
-    );
+    let script = format!("trap '' TERM; sleep {left} & echo up; while :; do sleep {own}; done");
+    s.add("stubborn", &script);
     s.wait(json!({"match": ["*=up"], "timeout_ms": 5000}));
-    assert!(runs("50.222"));
+    assert!(runs(&left));
     let reply = s.run("drop", json!({"names": ["stubborn"]}));
     assert_eq!(reply.code, 0, "{reply:?}");
-    assert!(!runs("50.222") && !runs("50.333"));
+    assert!(!runs(&left) && !runs(&own));
     assert_eq!(s.run("sources", json!({})).stopped.detail, "0 sources");
 }
 
@@ -639,24 +810,24 @@ fn binary(dir: &Path, args: &[&str]) -> Command {
 #[test]
 fn a_stop_during_a_wait_leaves_nothing_running() {
     let dir = tempfile::tempdir().unwrap();
-    let add = binary(dir.path(), &["add", "--name", "a", "sleep", "50.444"]).output();
+    let add = binary(dir.path(), &["add", "--name", "a", "sleep", &nap(4)]).output();
     assert!(add.unwrap().status.success());
     let mut waiting = binary(dir.path(), &["wait"]).spawn().unwrap();
-    eventually("the source", || runs("50.444"));
+    eventually("the source", || runs(&nap(4)));
     let stop = binary(dir.path(), &["stop", "--timeout", "200"])
         .output()
         .unwrap();
     assert!(stop.status.success(), "{stop:?}");
-    assert!(!runs("50.444"));
+    assert!(!runs(&nap(4)));
     let _ = waiting.wait();
 }
 
 #[test]
 fn a_source_dies_with_its_daemon() {
     let dir = tempfile::tempdir().unwrap();
-    let add = binary(dir.path(), &["add", "--name", "a", "sleep", "50.666"]).output();
+    let add = binary(dir.path(), &["add", "--name", "a", "sleep", &nap(5)]).output();
     assert!(add.unwrap().status.success());
-    eventually("the source", || runs("50.666"));
+    eventually("the source", || runs(&nap(5)));
     let record = std::fs::read_to_string(dir.path().join("s/daemon.json")).unwrap();
     let record: Value = serde_json::from_str(&record).unwrap();
     let kill = Command::new("kill")
@@ -664,7 +835,7 @@ fn a_source_dies_with_its_daemon() {
         .arg(record["pid"].to_string())
         .status();
     assert!(kill.unwrap().success());
-    eventually("its end", || !runs("50.666"));
+    eventually("its end", || !runs(&nap(5)));
 }
 
 #[test]
@@ -680,6 +851,23 @@ fn the_policy_names_the_commands_that_may_be_sources() {
 }
 
 #[test]
+fn what_could_not_be_as_meant_is_refused() {
+    let policy = json!({"allow": ["kubectl logs * -n prod"]});
+    let policy = Watch::policy_spec()
+        .check(policy.as_object().unwrap().clone())
+        .unwrap();
+    assert!(Watch::open(Path::new("/"), &policy).is_err());
+    let mut s = open(json!({}));
+    s.add("api", "exec sleep 50");
+    for wait in [
+        json!({"match": ["apl=ERROR"]}),
+        json!({"steady_ms": 2000, "timeout_ms": 1000}),
+    ] {
+        assert_eq!(s.wait(wait).0, "refused");
+    }
+}
+
+#[test]
 fn a_read_goes_forward_from_a_number_and_says_where_the_rest_is() {
     let mut s = open(json!({}));
     s.add("a", "seq 1 100");
@@ -687,7 +875,7 @@ fn a_read_goes_forward_from_a_number_and_says_where_the_rest_is() {
     let newest = s.run("read", json!({"match": "0$", "limit": 2}));
     assert_eq!(newest.stopped.detail, "the newest 2 of 11");
     assert!(
-        newest.view.contains("a: 100\n") && newest.view.ends_with("-- exited 0\n"),
+        newest.view.contains("a: 100\n") && newest.view.ends_with(" a exited 0\n"),
         "{newest:?}"
     );
     let forward = s.run("read", json!({"from": 10, "limit": 3}));

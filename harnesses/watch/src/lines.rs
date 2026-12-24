@@ -1,25 +1,32 @@
 //! A command's output as lines: split however its writes fall, without the escapes and controls a terminal would take,
 //! and none longer than a bound.
 
+use std::time::Instant;
+
 /// Most bytes of output taken as one line. A longer one is taken in pieces, so that all of it is looked at.
-pub(crate) const LINE_MAX: usize = 8 * 1024;
+pub(crate) const LINE_MAX: usize = 64 * 1024;
 
 /// Splits output into lines at `\n` and `\r`.
 #[derive(Default)]
 pub(crate) struct Splitter {
-    /// The line begun and not ended.
+    /// The line begun and not ended, and since when.
     begun: Vec<u8>,
+    pub(crate) since: Option<Instant>,
 }
 
 impl Splitter {
     /// Adds what `bytes` ends to `lines`, but for blank lines.
     pub(crate) fn feed(&mut self, bytes: &[u8], lines: &mut Vec<String>) {
+        let mut since = self.since;
         let mut parts = bytes.split(|b| matches!(b, b'\n' | b'\r'));
         self.begin(parts.next().unwrap_or_default(), lines);
         for part in parts {
             self.end(lines);
             self.begin(part, lines);
+            since = None;
         }
+        let begun = !self.begun.is_empty();
+        self.since = begun.then(|| since.unwrap_or_else(Instant::now));
     }
 
     fn begin(&mut self, mut part: &[u8], lines: &mut Vec<String>) {
@@ -40,6 +47,7 @@ impl Splitter {
     pub(crate) fn end(&mut self, lines: &mut Vec<String>) {
         let line = clean(&self.begun);
         self.begun.clear();
+        self.since = None;
         if !line.is_empty() {
             lines.push(line);
         }

@@ -8,19 +8,23 @@ use std::fmt::Write as _;
 use std::sync::MutexGuard;
 use std::time::{Duration, Instant};
 
-use harness_kit::{Args, Reason, Reply, reply::clip};
+use harness_kit::{Args, Reason, Reply};
 use regex_lite::Regex;
 use serde::Serialize;
 
-use crate::digest::{self, Id, KINDS_MAX, Newness, Told};
-use crate::timeline::{Entry, Mode, News, Run, Shown, Source, State, Timeline, What};
+use crate::digest::{self, Id, Told};
+use crate::process::Exit;
+use crate::timeline::{Entry, Mode, News, Run, SHOWN_MAX, Source, State, Timeline, What, clock};
 use crate::{TIMEOUT_MS, WAIT_MAX_MS, pattern, status, when};
 
-/// Most new kinds of line told of what came before a match, and most lines shown of what came after it.
+/// Up to this many entries that a wait passed are told as they are. Of more, this many kinds are, at most.
+const VERBATIM: usize = 24;
 const KINDS: usize = 16;
+/// Most lines shown of what came after a match, and of one kind from its own source.
 const AFTER: usize = 12;
+const ALIKE: usize = 3;
 /// How many of a source's last lines are told with its end.
-const LEADING: usize = 5;
+const LEADING: usize = 8;
 /// What comes this long after a match is told with it: a trace, say. It is waited for until the source is quiet.
 const FOLLOWING_MS: u64 = 400;
 const QUIET_MS: u64 = 100;
@@ -30,10 +34,12 @@ const FOLLOWING_MAX: usize = 2000;
 const MATCHED: usize = 2000;
 /// How long entries are passed before the sources' threads get their turn.
 const TURN: Duration = Duration::from_millis(5);
-/// How long past its time a wait may go on with what was printed within it, and how long it may look at what it
-/// passes over, and for where an earlier match was.
+/// How long past its time a wait may go on with what was printed within it, and how long it may match what it passes
+/// over, what follows a match, and what came before.
 const CATCH_UP_MS: u64 = 3000;
 const LOOK_BACK: Duration = Duration::from_millis(300);
+/// How long a source must have printed nothing at the least for that to be told.
+const SILENT_MS: u64 = 200;
 
 /// What a wait looks for: a line of `source`, or of any, that `regex` matches.
 struct Pattern {
@@ -97,15 +103,22 @@ impl Wanted {
         };
         let (patterns, ignore) = (patterns("match")?, patterns("ignore")?);
         let (steady, new) = (args.int("steady_ms"), args.flag("new"));
-        let time = (args.int("timeout_ms")).unwrap_or(TIMEOUT_MS + steady.unwrap_or(0));
+        let time = args.int("timeout_ms");
+        if let (Some(steady), Some(time)) = (steady, time)
+            && steady > time
+        {
+            return Err("steady_ms is more than timeout_ms, so it could not succeed".to_owned());
+        }
+        let time = time.unwrap_or(TIMEOUT_MS + steady.unwrap_or(0));
         Ok(Wanted {
-            catching_up: time == 0 && patterns.is_empty() && !new && steady.is_none(),
+            catching_up: time == 0 && patterns.is_empty() && !new,
             patterns,
             ignore,
             new,
             steady,
             began,
-            until: began + time.min(WAIT_MAX_MS),
+            // Each time is rounded down to a millisecond, so a stretch as long as the wait ends one later.
+            until: began + time.min(WAIT_MAX_MS) + u64::from(steady.is_some()),
         })
     }
 
@@ -118,97 +131,136 @@ impl Wanted {
         self.ignore.iter().any(|p| p.matches(source, entry))
     }
 
-    /// The first of the patterns that match, but for the one given as `but`.
-    fn matched(&self, source: &str, entry: &Entry, but: Option<&str>) -> Option<usize> {
+    /// The first of the patterns that match, but for those `but` leaves out.
+    fn matched(&self, source: &str, entry: &Entry, but: impl Fn(&str) -> bool) -> Option<usize> {
         let mut patterns = self.patterns.iter();
         patterns
-            .position(|p| but != Some(p.given.as_str()) && p.matches(source, entry))
+            .position(|p| p.matches(source, entry) && !but(&p.given))
             .filter(|_| !self.ignores(source, entry))
+    }
+
+    fn matches(&self, source: &str, entry: &Entry) -> bool {
+        self.matched(source, entry, |_| false).is_some()
+    }
+
+    /// Whether `news` is ignored: that it failed, if it did.
+    fn passes(&self, source: &Source, news: &News) -> bool {
+        self.ignores(&source.name, news.failed.as_ref().unwrap_or(&news.last))
+    }
+
+    /// Whether the wait stops at `news`: that a source failed, or what else became of one it looks at. That a probe came
+    /// to succeed ends no steady stretch.
+    fn minds(&self, source: &Source, news: &News) -> bool {
+        let good = self.reads(&source.name) && (self.steady.is_none() || !source.probed());
+        !self.catching_up && (news.failed.is_some() || good) && !self.passes(source, news)
     }
 
     /// Whether how the source's last run ended is ignored.
     fn excuses(&self, source: &Source) -> bool {
-        source.exit.is_some_and(|(exit, at)| {
-            let entry = Entry {
-                n: 0,
-                at,
-                what: What::Exit,
-                text: exit.to_string(),
-            };
-            self.ignores(&source.name, &entry)
-        })
-    }
-
-    /// Whether the wait stops at `news`: not where a probe came to succeed, if it waits for a steady stretch.
-    fn minds(&self, source: &Source, news: &News) -> bool {
-        !self.catching_up
-            && (news.failed || self.steady.is_none() || !source.probed())
-            && !self.ignores(&source.name, &news.last)
-    }
-
-    /// The sources it looks at whose state is not ignored.
-    fn watched<'a>(&'a self, state: &'a State) -> impl Iterator<Item = &'a Source> {
-        let sources = state.sources.iter();
-        sources.filter(|s| self.reads(&s.name) && !self.excuses(s))
-    }
-
-    /// When the steady stretch is long enough, as things are: none, if a source it looks at is not up. It begins once
-    /// every probe succeeds, and again when a source starts again. A millisecond is added, as each is rounded down.
-    fn due(&self, state: &State) -> Option<u64> {
-        let steady = self.steady?;
-        let mut start = self.began;
-        for source in self.watched(state) {
-            let since = match (source.mode, source.run, source.exit) {
-                (Mode::Restart, Run::On(_, since), _) if source.runs > 1 => since,
-                (Mode::Once, ..) | (Mode::Restart, Run::On(..), _) => continue,
-                (Mode::Probe(_), _, Some((exit, _))) if exit.ok() => source.since,
-                _ => return None,
-            };
-            start = start.max(since);
-        }
-        // A probe must have succeeded within the stretch too, not only before it.
-        let probed = |s: &Source| !s.probed() || s.exit.is_some_and(|(_, at)| at >= start);
-        self.watched(state)
-            .all(probed)
-            .then_some(start + steady + 1)
+        let exit = |(exit, at): (Exit, u64)| said(0, at, What::Exit(None), exit.to_string());
+        source
+            .exit
+            .is_some_and(|e| self.ignores(&source.name, &exit(e)))
     }
 
     /// The source it looks at that has failed and is not run again, so that no stretch is steady.
-    fn down<'a>(&'a self, state: &'a State) -> Option<&'a Source> {
-        let failed = |s: &&Source| s.run == Run::Over && s.exit.is_none_or(|(exit, _)| !exit.ok());
-        self.steady.and_then(|_| self.watched(state).find(failed))
+    fn down<'a>(&self, state: &'a State) -> Option<&'a Source> {
+        self.steady?;
+        let failed = |s: &Source| s.mode == Mode::Once && s.exit.is_some_and(|(e, _)| !e.ok());
+        (state.sources.iter()).find(|s| self.reads(&s.name) && failed(s) && !self.excuses(s))
     }
 
-    /// Why the stretch was not steady, once time is up.
-    fn unsteady(&self, state: &State, now: u64) -> String {
-        let mut why = Vec::new();
-        for source in self.watched(state) {
+    /// When a stretch of `steady` ms is long enough, as things are, or why there is none. It begins once every probe
+    /// succeeds and prints nothing that matches, and again when a source starts again.
+    fn due(&self, state: &State, steady: u64, now: u64) -> Result<u64, String> {
+        let mut start = self.began;
+        for source in state.sources.iter().filter(|s| self.reads(&s.name)) {
             let name = &source.name;
-            match (source.mode, source.exit) {
-                (Mode::Probe(_), None) => why.push(format!("{name} has not ended its first run")),
-                (Mode::Probe(_), Some((exit, _))) if !exit.ok() => {
-                    why.push(format!(
+            match (source.mode, source.run, source.exit) {
+                (Mode::Restart, Run::On(_, since), _)
+                    if source.runs > 1 && !self.excuses(source) =>
+                {
+                    start = start.max(since);
+                }
+                (Mode::Restart, Run::Left(_) | Run::Between, Some((exit, at)))
+                    if !self.excuses(source) =>
+                {
+                    let at = when(at);
+                    return Err(format!("{name} {exit} at {at} and starts again"));
+                }
+                (Mode::Once | Mode::Restart, ..) => {}
+                (Mode::Probe(_), _, None) => {
+                    return Err(format!("{name} has not ended its first run"));
+                }
+                (Mode::Probe(_), _, Some((exit, _))) if !exit.ok() => {
+                    return Err(format!(
                         "{name} has failed since {}: it {exit}",
                         when(source.since)
                     ));
                 }
-                (Mode::Restart, Some((exit, at)))
-                    if source.restarts() > 0 || source.run == Run::Between =>
-                {
-                    why.push(format!(
-                        "{name} {exit} at {} and was started again",
-                        when(at)
-                    ));
+                (Mode::Probe(_), _, Some((_, at))) => {
+                    let mut lines = source.answer.lines.iter();
+                    let line =
+                        |l: &&String| self.matches(name, &said(0, at, What::Line, (*l).clone()));
+                    if let Some(line) = lines.find(line) {
+                        let mut text = String::new();
+                        digest::cut(&mut text, line);
+                        return Err(format!("{name} still prints {text:?}"));
+                    }
+                    start = start.max(source.since);
                 }
-                _ => {}
             }
         }
-        if why.is_empty() {
-            why.push("the stretch began too late".to_owned());
+        for source in state.sources.iter().filter(|s| self.reads(&s.name)) {
+            let (name, Mode::Probe(every)) = (&source.name, source.mode) else {
+                continue;
+            };
+            // It must have succeeded within the stretch, and not hang at its end.
+            if source.exit.is_some_and(|(_, at)| at < start) {
+                return Err(format!("{name} has not run again since {}", when(start)));
+            }
+            if let Run::On(_, since) = source.run
+                && u128::from(now.saturating_sub(since)) > every.as_millis()
+            {
+                return Err(format!(
+                    "{name} has run since {}, and has not ended",
+                    when(since)
+                ));
+            }
         }
-        let time = now.saturating_sub(self.began);
-        format!("not steady after {time} ms: {}", why.join("; "))
+        Ok(start + steady + 1)
     }
+
+    /// What the wait stops at, of what the probes its patterns name say now: what they print and how they end, changed
+    /// or not, in a run that began since the wait did.
+    fn answered(&self, state: &State) -> Option<Hit> {
+        if self.steady.is_some() {
+            return None;
+        }
+        for (i, pattern) in self.patterns.iter().enumerate() {
+            let named = |s: &&Source| s.probed() && pattern.source.as_ref() == Some(&s.name);
+            let Some(source) = state.sources.iter().find(named) else {
+                continue;
+            };
+            let Some((exit, at)) = source.exit.filter(|_| source.answer.began >= self.began) else {
+                continue;
+            };
+            let lines = source.answer.lines.iter().map(|l| (What::Line, l.clone()));
+            let says = lines.chain([(What::Exit(exit.status()), exit.to_string())]);
+            let mut says = says.map(|(what, text)| said(source.newest(), at, what, text));
+            let name = &source.name;
+            if let Some(entry) = says.find(|e| pattern.matches(name, e) && !self.ignores(name, e)) {
+                let source = name.clone();
+                let why = Why::Pattern(i);
+                return Some(Hit { source, entry, why });
+            }
+        }
+        None
+    }
+}
+
+fn said(n: u64, at: u64, what: What, text: String) -> Entry {
+    Entry { n, at, what, text }
 }
 
 /// What a wait stopped at.
@@ -253,9 +305,12 @@ fn pass(state: &mut State, wanted: &Wanted, upto: u64) -> (Option<Hit>, bool) {
         let mut first: Option<(u64, bool, usize)> = None;
         for (i, (source, (read, at))) in sources.iter().zip(&next).enumerate() {
             let line = (source.entries.get(*at).filter(|_| *read)).map(|e| (e.n, false, i));
-            let news =
-                (source.news.as_ref().filter(|n| wanted.minds(source, n))).map(|n| (n.n, true, i));
-            first = first.into_iter().chain(line).chain(news).min();
+            let news = source.news.as_ref().filter(|n| wanted.minds(source, n));
+            first = first
+                .into_iter()
+                .chain(line)
+                .chain(news.map(|n| (n.n, true, i)))
+                .min();
         }
         let Some((n, is_news, i)) = first.filter(|(n, ..)| *n <= upto) else {
             return (None, true);
@@ -278,22 +333,18 @@ fn pass(state: &mut State, wanted: &Wanted, upto: u64) -> (Option<Hit>, bool) {
         };
         *at += 1;
         source.seen = n;
-        // Shown already by the last wait that stopped: counted then, and no news to its pattern.
-        let told = shown.lines.contains(&n);
-        let but = told.then_some(shown.given.as_str());
-        if let Some(pattern) = wanted.matched(&source.name, &entry, but) {
+        // Shown already by a wait that stopped before it: counted then, and no news to the pattern of that wait.
+        let told: Vec<&str> = (shown.iter().filter(|(shown, _)| *shown == n))
+            .map(|(_, given)| given.as_str())
+            .collect();
+        if let Some(pattern) = wanted.matched(&source.name, &entry, |given| told.contains(&given)) {
             if source.news.as_ref().is_some_and(|news| news.last.n == n) {
                 source.news = None;
             }
             return hit(source, entry, Why::Pattern(pattern));
         }
-        let newness = if told {
-            Newness::Known
-        } else {
-            source.kinds.add(n, entry.at, &display(&entry))
-        };
-        let new = wanted.new && newness == Newness::New && entry.what == What::Line;
-        if new && !wanted.ignores(&source.name, &entry) {
+        let new = told.is_empty() && source.kinds.add(n, entry.at, &kind(&entry));
+        if new && wanted.new && entry.what == What::Line && !wanted.ignores(&source.name, &entry) {
             return hit(source, entry, Why::New);
         }
         if Instant::now() >= turn {
@@ -302,34 +353,28 @@ fn pass(state: &mut State, wanted: &Wanted, upto: u64) -> (Option<Hit>, bool) {
     }
 }
 
-/// Passes over the lines no wait has passed, saying how many there were. Their kinds are no news from then on, and
-/// neither is how a probe came to be as it is. The end of a source is not passed over.
+/// Passes over the lines no wait has passed, saying how many there were, and how a probe turned meanwhile. Their kinds
+/// are no news from then on. The end of a source is not passed over.
 fn pass_over(state: &mut State, wanted: &Wanted) -> String {
     let until = Instant::now() + LOOK_BACK;
     let (mut lines, mut matching, mut lost, mut all) = (0, 0, 0, true);
+    let mut turns = String::new();
     let sources = state.sources.iter_mut();
     for source in sources.filter(|s| wanted.reads(&s.name)) {
         let at = source.entries.partition_point(|e| e.n <= source.seen);
-        let Source {
-            entries,
-            kinds,
-            name,
-            ..
-        } = source;
-        for e in entries.range(at..) {
+        for e in source.entries.range(at..) {
             lines += u64::from(e.what == What::Line);
-            if Instant::now() < until {
-                matching += u64::from(wanted.matched(name, e, None).is_some());
-                kinds.add(e.n, e.at, &display(e));
-            } else {
-                all = false;
-            }
+            source.kinds.add(e.n, e.at, &kind(e));
+            all = all && Instant::now() < until;
+            matching += u64::from(all && wanted.matches(&source.name, e));
         }
-        kinds.learn();
+        source.kinds.learn();
         source.seen = source.newest();
         lost += std::mem::take(&mut source.lost);
-        if source.probed() {
-            source.news = None;
+        if source.probed()
+            && let Some(news) = source.news.take()
+        {
+            let _ = writeln!(turns, "  {}, before this wait", became(&source.name, &news));
         }
     }
     let mut text = String::new();
@@ -344,43 +389,45 @@ fn pass_over(state: &mut State, wanted: &Wanted) -> String {
         }
         text.push('\n');
     }
-    text
+    text + &turns
 }
 
 /// Why nothing can come any more, if so: every source it looks at has ended.
-fn over(state: &State, wanted: &Wanted) -> Option<String> {
+fn over(state: &mut State, wanted: &Wanted) -> Option<String> {
+    let mut sources = state.sources.iter_mut().filter(|s| wanted.reads(&s.name));
     let mut ends = Vec::new();
-    for source in state.sources.iter().filter(|s| wanted.reads(&s.name)) {
-        if source.run != Run::Over {
-            return None;
-        }
+    if sources.any(|s| s.run != Run::Over) {
+        return None;
+    }
+    for source in state.sources.iter_mut().filter(|s| wanted.reads(&s.name)) {
         ends.push(format!("{} {}", source.name, ended(source)));
+        source.news = None;
     }
     Some(format!("nothing left to wait for: {}", ends.join(", ")))
 }
 
 fn ended(source: &Source) -> String {
-    source.exit.map_or_else(
-        || "ended".to_owned(),
-        |(exit, at)| format!("{exit} at {}", when(at)),
-    )
+    let exit = source
+        .exit
+        .map(|(exit, at)| format!("{exit} at {}", when(at)));
+    exit.unwrap_or_default()
 }
 
-/// Where a line that a wait looked for in vain was before it, if an earlier one passed it.
+/// Where a line that a wait looked for in vain was before it, if one has been passed since its source was added.
 fn earlier(state: &State, wanted: &Wanted) -> String {
     let until = Instant::now() + LOOK_BACK;
     let mut newest: Option<(&str, &Entry)> = None;
     for source in state.sources.iter().filter(|s| wanted.reads(&s.name)) {
-        let mut back = source.entries.iter().rev();
+        let since = newest.map_or(0, |(_, e)| e.n).max(source.before);
+        let back = source.entries.iter().rev();
         let found = back
-            .by_ref()
-            .take_while(|e| newest.is_none_or(|(_, n)| e.n > n.n) && Instant::now() < until)
-            .find(|e| wanted.matched(&source.name, e, None).is_some());
+            .take_while(|e| e.n > since && Instant::now() < until)
+            .find(|e| wanted.matches(&source.name, e));
         newest = found.map(|e| (source.name.as_str(), e)).or(newest);
     }
     newest.map_or_else(String::new, |(source, e)| {
         format!(
-            "; the last match was {source}'s #{} at {}, which an earlier wait passed",
+            "; the last match was {source}'s #{} at {}, passed before",
             e.n,
             when(e.at)
         )
@@ -409,7 +456,10 @@ fn look<'a>(
     // it did not look at.
     let mut last = None;
     loop {
-        let (hit, all) = pass(&mut state, wanted, last.unwrap_or(u64::MAX));
+        let (mut hit, all) = pass(&mut state, wanted, last.unwrap_or(u64::MAX));
+        if all && hit.is_none() {
+            hit = wanted.answered(&state);
+        }
         if let Some(hit) = hit {
             let (reason, detail) = stopped_at(&hit, wanted);
             let hit = Some(hit);
@@ -432,19 +482,22 @@ fn look<'a>(
             continue;
         }
         if let Some(source) = wanted.down(&state) {
-            let detail = format!(
-                "not steady: {} {}; add it again, drop it, or ignore it",
-                source.name,
-                ended(source)
-            );
+            let (name, ended) = (&source.name, ended(source));
+            let detail = format!("not steady: {name} {ended}; add it again, drop it, or ignore it");
             return (stop(Reason::Changed, detail), state);
         }
-        if let Some(why) = over(&state, wanted).filter(|_| !wanted.catching_up) {
+        if !wanted.catching_up
+            && let Some(why) = over(&mut state, wanted)
+        {
             return (stop(Reason::Ended, why), state);
         }
-        let due = wanted.due(&state);
+        let due = wanted
+            .steady
+            .map(|steady| (steady, wanted.due(&state, steady, now)));
         if last.is_some() {
-            if let Some(steady) = wanted.steady.filter(|_| due.is_some_and(|due| now >= due)) {
+            if let Some((steady, Ok(due))) = &due
+                && now >= *due
+            {
                 let detail = format!("{} for {steady} ms", nothing(wanted));
                 return (stop(Reason::Done, detail), state);
             }
@@ -453,17 +506,23 @@ fn look<'a>(
                 return (stop(Reason::Done, detail), state);
             }
             if now >= wanted.until {
-                let detail = if wanted.steady.is_some() {
-                    wanted.unsteady(&state, now)
-                } else {
-                    let time = wanted.until - wanted.began;
-                    format!("{} for {time} ms", nothing(wanted))
+                let time = now.saturating_sub(wanted.began);
+                let detail = match due {
+                    None => format!("{} for {time} ms", nothing(wanted)),
+                    Some((_, Err(why))) => format!("not steady after {time} ms: {why}"),
+                    Some((steady, Ok(due))) => {
+                        let since = when(due.saturating_sub(steady + 1));
+                        format!("not steady after {time} ms: all has been well only since {since}")
+                    }
                 };
                 return (stop(Reason::Bound, detail), state);
             }
             last = None;
         }
-        let until = due.map_or(wanted.until, |due| due.min(wanted.until));
+        let until = match due {
+            Some((_, Ok(due))) => due.min(wanted.until),
+            _ => wanted.until,
+        };
         if now >= until {
             state = timeline.settle(state, wanted.until + CATCH_UP_MS);
             last = Some(state.newest);
@@ -501,19 +560,24 @@ fn stopped_at(hit: &Hit, wanted: &Wanted) -> (Reason, String) {
             hit.source,
             when(at)
         ),
-        Why::News(news) => format!("{}{early}", told(&hit.source, news)),
+        Why::News(news) => format!("{}{early}", became(&hit.source, news)),
     };
     let found = matches!(hit.why, Why::Pattern(_)) && wanted.steady.is_none();
     (if found { Reason::Done } else { Reason::Changed }, detail)
 }
 
 /// What became of `source`, in words.
-fn told(source: &str, news: &News) -> String {
-    let (exit, at) = (&news.last.text, when(news.last.at));
-    match news.count {
-        1 => format!("{source} {exit} at {at}"),
-        n => format!("{source} turned {n} times and last {exit} at {at}"),
+fn became(source: &str, news: &News) -> String {
+    let mut text = source.to_owned();
+    if news.count > 1 {
+        let _ = write!(text, " turned {} times", news.count);
+        if let Some(failed) = news.failed.as_ref().filter(|f| f.n != news.last.n) {
+            let _ = write!(text, ", {} at {}", failed.text, when(failed.at));
+        }
+        text.push_str(" and last");
     }
+    let _ = write!(text, " {} at {}", news.last.text, when(news.last.at));
+    text
 }
 
 pub(crate) fn wait(timeline: &Timeline, args: &Args) -> Reply {
@@ -525,6 +589,7 @@ pub(crate) fn wait(timeline: &Timeline, args: &Args) -> Reply {
         Ok(wanted) => wanted,
         Err(why) => return Reply::refused(why),
     };
+    let from: Vec<u64> = state.sources.iter().map(|s| s.seen).collect();
     let mut view = View::default();
     if args.flag("from_now") {
         view.text = pass_over(&mut state, &wanted);
@@ -539,24 +604,22 @@ pub(crate) fn wait(timeline: &Timeline, args: &Args) -> Reply {
     if let Some(hit) = hit.as_ref().filter(|h| !matches!(h.why, Why::News(_))) {
         state = follows(timeline, state, hit);
     }
-    let sources = state.sources.iter_mut();
-    let passed = digest::tell(sources.map(|s| (s.name.as_str(), &mut s.kinds)), KINDS);
-    view.passed(&passed, hit.as_ref().map(|h| h.entry.n));
+    view.passed(&mut state, &from, hit.as_ref().map(|h| h.entry.n));
     if let Some(hit) = &hit {
         view.hit(&mut state, &wanted, hit);
     }
     // What else became of any source is told now, and stops no other wait.
     let mut news = Vec::new();
     for source in &mut state.sources {
-        if let Some(last) = source
+        if source
             .news
-            .take_if(|n| !wanted.ignores(&source.name, &n.last))
+            .as_ref()
+            .is_some_and(|n| !wanted.passes(source, n))
+            && let Some(last) = source.news.take()
         {
-            news.push((source.name.clone(), told(&source.name, &last)));
+            let _ = write!(detail, "; {}", became(&source.name, &last));
+            news.push(source.name.clone());
         }
-    }
-    for (_, news) in &news {
-        let _ = write!(detail, "; {news}");
     }
     if wanted.catching_up && !news.is_empty() {
         reason = Reason::Changed;
@@ -577,36 +640,24 @@ pub(crate) fn wait(timeline: &Timeline, args: &Args) -> Reply {
     if hit.is_none() && !wanted.patterns.is_empty() {
         detail.push_str(&earlier(&state, &wanted));
     }
-    let _ = write!(
-        view.text,
-        "sources at {}, {}:",
-        when(now),
-        timeline.clock(now)
-    );
+    let _ = write!(view.text, "sources at {}, {}:", when(now), clock());
     let mut others = 0;
     for source in &mut state.sources {
         let read = wanted.reads(&source.name);
-        let fine = matches!(source.run, Run::On(..)) || source.exit.is_some_and(|(e, _)| e.ok());
-        if read || !fine || news.iter().any(|(name, _)| *name == source.name) {
+        let failed = !source.probed() && matches!(source.run, Run::On(..));
+        let fine = failed || source.exit.is_none_or(|(e, _)| e.ok());
+        if read || !fine || news.contains(&source.name) {
             let _ = write!(view.text, "\n  {}: {}", source.name, status(source, now));
         } else {
             others += 1;
         }
         if read {
-            source.tell();
+            source.mark();
         }
     }
     if others > 0 {
         let _ = write!(view.text, "\n  {others} not looked at, and none has failed");
     }
-    let exit = |hit: &Hit| {
-        let source = state.sources.iter().find(|s| s.name == hit.source)?;
-        source
-            .exit
-            .filter(|_| hit.entry.what == What::Exit)?
-            .0
-            .status()
-    };
     let facts = Facts {
         now,
         line: hit.as_ref().map(|h| h.entry.n),
@@ -615,7 +666,10 @@ pub(crate) fn wait(timeline: &Timeline, args: &Args) -> Reply {
             Why::Pattern(i) => wanted.patterns.get(i).map(|p| p.given.as_str()),
             _ => None,
         }),
-        exit: hit.as_ref().and_then(exit),
+        exit: hit.as_ref().and_then(|h| match h.entry.what {
+            What::Exit(status) => status,
+            _ => None,
+        }),
         unread: state.sources.iter().map(|s| s.after(s.seen).count()).sum(),
     };
     Reply::new(reason, detail).view(view.text).facts(&facts)
@@ -638,66 +692,139 @@ fn follows<'a>(
     state
 }
 
-/// An entry's text, as a view shows it: what the harness says of a source is set apart from what it printed.
-pub(crate) fn display(entry: &Entry) -> String {
+/// What tells an entry's kind: what the harness says of a source is of no kind with what it printed.
+fn kind(entry: &Entry) -> String {
     match entry.what {
         What::Line => entry.text.clone(),
-        What::Exit | What::Note => format!("-- {}", entry.text),
+        What::Exit(_) | What::Note => format!("-- {}", entry.text),
     }
 }
 
-/// Writes one entry as a line of the view, `mark`ed.
-pub(crate) fn put(view: &mut String, mark: &str, n: u64, at: u64, source: &str, text: &str) {
-    let _ = writeln!(view, "{mark}#{n} {} {source}: {text}", when(at));
+/// Writes one entry as a line of the view: `text` after the source's name and a colon, or without one if the harness
+/// says it of the source, as no name holds a space.
+pub(crate) fn put(view: &mut String, mark: &str, source: &str, entry: &Entry, text: &str) {
+    let colon = if entry.what == What::Line { ":" } else { "" };
+    let _ = writeln!(
+        view,
+        "{mark}#{} {} {source}{colon} {text}",
+        entry.n,
+        when(entry.at)
+    );
 }
 
-/// The view of a reply, and what kinds of line it shows of each source.
+/// An entry's text, cut, and whether it was.
+fn brief(entry: &Entry) -> (String, bool) {
+    let mut text = String::new();
+    digest::cut(&mut text, &entry.text);
+    let whole = text == entry.text;
+    (text, !whole)
+}
+
+/// The text of an entry that matched, cut around what matched if it is long.
+fn around(entry: &Entry, pattern: Option<&Pattern>) -> String {
+    let text = entry.text.as_str();
+    if text.len() <= MATCHED {
+        return text.to_owned();
+    }
+    let found = pattern
+        .and_then(|p| p.regex.find(text))
+        .map_or(0, |m| m.start());
+    let whole = |mut at: usize| {
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    };
+    let from = whole(found.saturating_sub(MATCHED / 4).min(text.len() - MATCHED));
+    let to = whole((from + MATCHED).min(text.len()));
+    let mut cut = String::new();
+    if from > 0 {
+        let _ = write!(cut, "({from} bytes)… ");
+    }
+    cut.push_str(text.get(from..to).unwrap_or_default());
+    if to < text.len() {
+        let _ = write!(cut, " …({} bytes)", text.len() - to);
+    }
+    cut
+}
+
+/// The view of a reply, and what it shows: the entries, and the kinds of line of each source.
 #[derive(Default)]
 struct View {
     text: String,
-    shows: Vec<(String, Id)>,
+    entries: Vec<u64>,
+    kinds: Vec<(String, Id)>,
 }
 
 impl View {
-    /// Whether a line is unlike any of its source the view shows, which it is to show then.
-    fn fresh(&mut self, source: &Source, entry: &Entry) -> bool {
-        let kind = (source.name.clone(), source.kinds.kind(&display(entry)).0);
-        let fresh = !self.shows.contains(&kind);
-        if fresh {
-            self.shows.push(kind);
-        }
-        fresh
+    /// Shows an entry, and says whether whole.
+    fn show(&mut self, source: &Source, entry: &Entry) -> bool {
+        let (text, cut) = brief(entry);
+        put(&mut self.text, "  ", &source.name, entry, &text);
+        self.entries.push(entry.n);
+        self.kinds
+            .push((source.name.clone(), source.kinds.kind(&kind(entry)).0));
+        !cut
     }
 
-    /// Tells the kinds of line that were passed, but for the one of entry `hit`, which is shown itself.
-    fn passed(&mut self, passed: &Told, hit: Option<u64>) {
-        let (lines, known) = passed.known;
+    /// How many lines of the kind of `entry` it shows.
+    fn alike(&self, source: &Source, entry: &Entry) -> usize {
+        let kind = source.kinds.kind(&kind(entry)).0;
+        let same = |(name, id): &&(String, Id)| *name == source.name && *id == kind;
+        self.kinds.iter().filter(same).count()
+    }
+
+    /// Tells what was passed since each source was at `from`, but for entry `hit`, which is shown itself: a few entries
+    /// as they are, and many by kind.
+    fn passed(&mut self, state: &mut State, from: &[u64], hit: Option<u64>) {
+        let mut entries: Vec<(u64, usize)> = Vec::new();
+        for (i, (source, from)) in state.sources.iter().zip(from).enumerate() {
+            let passed = source.after(*from).take_while(|e| e.n <= source.seen);
+            let told = |e: &&Entry| Some(e.n) != hit && state.shown.iter().all(|(n, _)| *n != e.n);
+            entries.extend(passed.filter(told).take(VERBATIM + 1).map(|e| (e.n, i)));
+        }
+        let few = entries.len() <= VERBATIM;
+        let sources = state.sources.iter_mut();
+        let digests = sources.map(|s| (s.name.as_str(), &mut s.kinds));
+        let told = digest::tell(digests, if few { usize::MAX } else { KINDS });
+        if !few {
+            return self.told(&told, hit);
+        }
+        entries.sort_unstable();
+        for (n, i) in entries {
+            if let Some(source) = state.sources.get(i)
+                && let Some(entry) = source.after(n - 1).next()
+            {
+                self.show(source, entry);
+            }
+        }
+    }
+
+    fn told(&mut self, told: &Told, hit: Option<u64>) {
+        let (lines, known) = told.known;
         if lines > 0 {
             let _ = writeln!(self.text, "  {lines} lines of {known} known kinds");
         }
-        for (source, k) in passed.new.iter().filter(|(_, k)| Some(k.first.0) != hit) {
-            self.shows.push((source.clone(), k.id.clone()));
+        for (source, k) in told.kinds.iter().filter(|(_, k)| Some(k.first.0) != hit) {
+            self.kinds.push((source.clone(), k.id.clone()));
             let ((first, began), (last, at)) = (k.first, k.last);
-            if k.count == 1 {
-                put(&mut self.text, "  ", last, at, source, &k.text);
-            } else {
-                let (count, began, at) = (k.count, when(began), when(at));
-                let text = &k.text;
-                let _ = writeln!(
-                    self.text,
-                    "  {count}x #{first}-#{last} {began}-{at} {source}: {text}"
-                );
-            }
-        }
-        for (source, rest) in &passed.more {
-            let kinds = match rest.kinds {
-                0 => format!("past the {KINDS_MAX} kinds told apart"),
-                n => format!("of {n} more new kinds"),
+            let (text, note) = match k.text.strip_prefix("-- ") {
+                Some(note) => (note, ""),
+                None => (k.text.as_str(), ":"),
             };
-            let (lines, first, last) = (rest.lines, rest.first, rest.last);
+            let place = if k.count == 1 {
+                self.entries.push(first);
+                format!("#{first} {}", when(began))
+            } else {
+                format!("{}x #{first}-#{last} {}-{}", k.count, when(began), when(at))
+            };
+            let _ = writeln!(self.text, "  {place} {source}{note} {text}");
+        }
+        for (source, rest) in &told.more {
+            let (lines, kinds, first, last) = (rest.lines, rest.kinds, rest.first, rest.last);
             let _ = writeln!(
                 self.text,
-                "  {lines} lines {kinds} not shown, of {source}, #{first}-#{last}"
+                "  {lines} lines of {kinds} more new kinds not shown, of {source}, #{first}-#{last}"
             );
         }
     }
@@ -705,61 +832,54 @@ impl View {
     /// Shows the hit, with what led to a source's end, and what came after a line.
     fn hit(&mut self, state: &mut State, wanted: &Wanted, hit: &Hit) {
         let e = &hit.entry;
-        if e.what == What::Exit
+        if matches!(e.what, What::Exit(_))
             && let Some(source) = state.find(&hit.source)
         {
             let end = source.entries.partition_point(|led| led.n < e.n);
-            let led = source.entries.range(end.saturating_sub(LEADING)..end);
-            for led in led.filter(|led| led.what == What::Line) {
-                if self.fresh(source, led) {
-                    put(
-                        &mut self.text,
-                        "  ",
-                        led.n,
-                        led.at,
-                        &hit.source,
-                        &brief(led),
-                    );
+            // Of the run that ended, not of one before it.
+            let led = source
+                .entries
+                .range(..end)
+                .rev()
+                .take_while(|led| led.what == What::Line);
+            let led: Vec<&Entry> = led.take(LEADING).collect();
+            for led in led.into_iter().rev() {
+                if !self.entries.contains(&led.n) {
+                    self.show(source, led);
                 }
             }
         }
-        let text = display(e);
-        put(
-            &mut self.text,
-            "> ",
-            e.n,
-            e.at,
-            &hit.source,
-            clip(&text, MATCHED),
-        );
-        if let Some(source) = state.find(&hit.source) {
-            source.kinds.show(e.n, e.at, &text);
-            self.fresh(source, e);
-        }
-        if !matches!(hit.why, Why::News(_)) {
-            self.after(state, wanted, hit);
-        }
-    }
-
-    /// Shows what came soon after the hit, one line of each kind the view does not show yet, and says how much of the rest matches
-    /// too. It is not passed, so that another wait still finds it.
-    fn after(&mut self, state: &mut State, wanted: &Wanted, hit: &Hit) {
-        let given = match hit.why {
+        let pattern = match hit.why {
             Why::Pattern(i) => wanted.patterns.get(i),
             Why::New | Why::News(_) => None,
         };
+        put(&mut self.text, "> ", &hit.source, e, &around(e, pattern));
+        if let Some(source) = state.find(&hit.source) {
+            source.kinds.show(e.n, e.at, &kind(e));
+            self.kinds
+                .push((source.name.clone(), source.kinds.kind(&kind(e)).0));
+        }
+        if !matches!(hit.why, Why::News(_)) {
+            self.after(state, wanted, hit, pattern);
+        }
+    }
+
+    /// Shows what came soon after the hit: a few lines of each kind from its own source, as of a trace, and what is new
+    /// from others. It says how much of the rest matches too. Nothing of it is passed, so that another wait finds it.
+    fn after(&mut self, state: &mut State, wanted: &Wanted, hit: &Hit, given: Option<&Pattern>) {
         let until = hit.entry.at + FOLLOWING_MS;
         let mut after: Vec<(u64, usize)> = Vec::new();
         for (i, source) in state.sources.iter().enumerate() {
             if wanted.reads(&source.name) {
-                let near = source
-                    .after(source.seen.max(hit.entry.n))
-                    .take(FOLLOWING_MAX);
-                after.extend(near.take_while(|e| e.at <= until).map(|e| (e.n, i)));
+                let near = source.after(source.seen.max(hit.entry.n));
+                let near = near.take_while(|e| e.at <= until).take(FOLLOWING_MAX);
+                after.extend(near.map(|e| (e.n, i)));
             }
         }
         after.sort_unstable();
-        let (mut lines, mut more) = (Vec::new(), 0);
+        let mut all = after.len() < FOLLOWING_MAX;
+        let budget = Instant::now() + LOOK_BACK;
+        let (mut shown, mut more) = (0, 0);
         for (n, i) in after {
             let Some(source) = state.sources.get_mut(i) else {
                 continue;
@@ -767,33 +887,36 @@ impl View {
             let Some(e) = source.after(n - 1).next().cloned() else {
                 continue;
             };
-            // Of its own source also what is known, as a trace may be, and of another only what is not.
-            let told = source.name == hit.source || !source.kinds.kind(&display(&e)).1;
-            if lines.len() < AFTER && told && self.fresh(source, &e) {
-                put(&mut self.text, "  ", n, e.at, &source.name, &brief(&e));
-                source.kinds.show(n, e.at, &display(&e));
-                lines.push(n);
-            } else if given.is_some_and(|p| p.matches(&source.name, &e))
-                && !wanted.ignores(&source.name, &e)
-            {
-                more += 1;
+            let alike = self.alike(source, &e);
+            let tell = if source.name == hit.source {
+                alike <= ALIKE
+            } else {
+                alike == 0 && !source.kinds.kind(&kind(&e)).1
+            };
+            if shown < AFTER && tell {
+                shown += 1;
+                let whole = self.show(source, &e);
+                source.kinds.show(n, e.at, &kind(&e));
+                // One that is cut may have been cut where it matches.
+                if whole {
+                    let given = given.map(|p| p.given.clone()).unwrap_or_default();
+                    state.shown.push_back((n, given));
+                }
+                continue;
             }
+            all = all && Instant::now() < budget;
+            let matches =
+                |p: &Pattern| p.matches(&source.name, &e) && !wanted.ignores(&source.name, &e);
+            more += usize::from(all && given.is_some_and(matches));
+        }
+        while state.shown.len() > SHOWN_MAX {
+            state.shown.pop_front();
         }
         if more > 0 {
-            let _ = writeln!(self.text, "  {more} unread lines after it match too");
+            let least = if all { "" } else { "at least " };
+            let _ = writeln!(self.text, "  {least}{more} unread lines after it match too");
         }
-        state.shown = Shown {
-            given: given.map(|p| p.given.clone()).unwrap_or_default(),
-            lines,
-        };
     }
-}
-
-/// An entry's text, cut.
-fn brief(entry: &Entry) -> String {
-    let mut text = String::new();
-    digest::cut(&mut text, &display(entry));
-    text
 }
 
 /// What the wait did not see: the gaps of a source that restarted; and lines that went before it came to them, or could
@@ -801,28 +924,19 @@ fn brief(entry: &Entry) -> String {
 fn unseen(state: &State, wanted: &Wanted) -> (Vec<String>, Vec<String>) {
     let (mut gaps, mut unseen) = (Vec::new(), Vec::new());
     for source in state.sources.iter().filter(|s| wanted.reads(&s.name)) {
-        let name = &source.name;
-        if source.lost > 0 {
+        let (name, lost, times) = (&source.name, source.lost, source.restarts());
+        if lost > 0 {
             unseen.push(format!(
-                "{} lines of {name}, printed faster than they were read",
-                source.lost
+                "{lost} lines of {name}, printed faster than they were read"
             ));
         }
-        if source.restarts() > 0 {
-            gaps.push(format!(
-                "what {name} did while it restarted, {} times",
-                source.restarts()
-            ));
+        if times > 0 {
+            gaps.push(format!("what {name} did while it restarted, {times} times"));
         }
         if source.uncompared > 0 {
+            let lines = source.uncompared;
             unseen.push(format!(
-                "{} lines of each run of {name}, which prints too many to compare",
-                source.uncompared
-            ));
-        }
-        if wanted.new && source.kinds.full() {
-            unseen.push(format!(
-                "what is new from {name}, which has printed over {KINDS_MAX} kinds of line"
+                "{lines} lines of {name}, whose runs print too many to compare"
             ));
         }
     }
@@ -831,14 +945,14 @@ fn unseen(state: &State, wanted: &Wanted) -> (Vec<String>, Vec<String>) {
 
 /// The sources that printed nothing for at least half of a steady stretch that ends `now`, and for how long.
 fn silent(state: &State, wanted: &Wanted, now: u64) -> String {
-    let half = wanted.steady.unwrap_or(0) / 2;
+    let half = (wanted.steady.unwrap_or(0) / 2).max(SILENT_MS);
     let since = |s: &Source| match s.run {
         Run::On(_, since) => now.saturating_sub(s.last.unwrap_or(0).max(since)),
         _ => 0,
     };
     let quiet: Vec<String> = (state.sources.iter())
-        .filter(|s| wanted.reads(&s.name) && !s.probed() && since(s) >= half.max(1))
-        .map(|s| format!("{} for {}", s.name, crate::seconds(since(s))))
+        .filter(|s| wanted.reads(&s.name) && !s.probed() && since(s) >= half)
+        .map(|s| format!("{} for {}", s.name, when(since(s))))
         .collect();
     if quiet.is_empty() {
         String::new()
