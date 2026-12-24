@@ -178,8 +178,10 @@ pub(crate) struct CallFunctionOn<'a> {
 method!("Runtime.callFunctionOn", CallFunctionOn<'_> => Evaluated);
 
 #[derive(Serialize)]
-pub(crate) struct CallArgument<'a> {
-    pub(crate) value: &'a str,
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CallArgument<'a> {
+    Value(&'a str),
+    ObjectId(&'a str),
 }
 
 #[derive(Deserialize)]
@@ -308,9 +310,14 @@ pub(crate) struct Frame {
 
 // Accessibility
 
+/// The tree of the document in `frame_id`, a frame of the session's own process, or else of the session's.
 #[derive(Serialize)]
-pub(crate) struct GetFullAxTree {}
-method!("Accessibility.getFullAXTree", GetFullAxTree => AxTree);
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GetFullAxTree<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) frame_id: Option<&'a str>,
+}
+method!("Accessibility.getFullAXTree", GetFullAxTree<'_> => AxTree);
 
 #[derive(Deserialize)]
 pub(crate) struct AxTree {
@@ -333,10 +340,73 @@ pub(crate) struct Resolved {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ScrollIntoViewIfNeeded {
+pub(crate) struct DescribeNode {
     pub(crate) backend_node_id: i64,
 }
+method!("DOM.describeNode", DescribeNode => Described);
+
+#[derive(Deserialize)]
+pub(crate) struct Described {
+    pub(crate) node: DescribedNode,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DescribedNode {
+    /// The frame a frame element shows, if any.
+    pub(crate) frame_id: Option<String>,
+}
+
+/// What is at a place in a session's document. A place out of view has nothing.
+#[derive(Serialize)]
+pub(crate) struct GetNodeForLocation {
+    pub(crate) x: i64,
+    pub(crate) y: i64,
+}
+method!("DOM.getNodeForLocation", GetNodeForLocation => Located);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Located {
+    pub(crate) backend_node_id: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GetBoxModel {
+    pub(crate) backend_node_id: i64,
+}
+method!("DOM.getBoxModel", GetBoxModel => Boxed);
+
+#[derive(Deserialize)]
+pub(crate) struct Boxed {
+    pub(crate) model: BoxModel,
+}
+
+/// Four corners each, clockwise from the top left of the element.
+#[derive(Deserialize)]
+pub(crate) struct BoxModel {
+    pub(crate) content: [f64; 8],
+    pub(crate) border: [f64; 8],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScrollIntoViewIfNeeded {
+    pub(crate) backend_node_id: i64,
+    /// The part of it to show, from its top left corner: all of it unless given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) rect: Option<Area>,
+}
 method!("DOM.scrollIntoViewIfNeeded", ScrollIntoViewIfNeeded => Empty);
+
+#[derive(Clone, Copy, Serialize)]
+pub(crate) struct Area {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -347,7 +417,7 @@ method!("DOM.getContentQuads", GetContentQuads => Quads);
 
 #[derive(Deserialize)]
 pub(crate) struct Quads {
-    pub(crate) quads: Vec<Vec<f64>>,
+    pub(crate) quads: Vec<[f64; 8]>,
 }
 
 #[derive(Serialize)]

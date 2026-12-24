@@ -92,14 +92,19 @@ fn shown(event: &Event, tab: &Tab) -> Option<String> {
     (navigated.frame.id == tab.target).then_some(navigated.frame.loader_id)
 }
 
-/// Waits until the main frame of `tab` shows a new document, or a new place in its document, or `until`.
+/// Whether `event` says the main frame of `tab` shows a new document, or a new place in its document.
+pub(crate) fn main_shows(event: &Event, tab: &Tab) -> bool {
+    event.method == "Page.navigatedWithinDocument" && main_frame(event, tab)
+        || shown(event, tab).is_some()
+}
+
+/// Waits until [`main_shows`], or `until`.
 pub(crate) fn navigated(watch: &mut Watch, tab: &Tab, until: Instant) -> Settled {
     while let Some(event) = watch.next_event(until) {
         if dialog_opened(&event, tab) {
             return Settled::Dialog;
         }
-        let within = event.method == "Page.navigatedWithinDocument" && main_frame(&event, tab);
-        if within || shown(&event, tab).is_some() {
+        if main_shows(&event, tab) {
             return Settled::Done;
         }
     }

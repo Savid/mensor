@@ -18,14 +18,14 @@ use crate::launch::{self, Owned};
 use crate::methods::{
     ActivateTarget, BrowserClose, CallArgument, CallFunctionOn, CaptureScreenshot, Clip,
     CloseTarget, CreateTarget, DispatchKeyEvent, DispatchMouseEvent, Evaluate, Focus,
-    GetLayoutMetrics, GetNavigationHistory, GetTargetInfo, HandleJavaScriptDialog, InsertText,
-    Navigate, NavigateToHistoryEntry, ResolveNode, SetAutoAttach, SetDownloadBehavior,
-    TerminateExecution,
+    GetLayoutMetrics, GetNavigationHistory, GetNodeForLocation, GetTargetInfo,
+    HandleJavaScriptDialog, InsertText, Navigate, NavigateToHistoryEntry, ResolveNode,
+    SetAutoAttach, SetDownloadBehavior, TerminateExecution,
 };
 use crate::outcome::{Fail, Outcome, Scroll, TabFact, refused};
-use crate::page::{evaluate, node};
-use crate::settle::{Asked, Settled, Watch, loaded, navigated, settle};
-use crate::snapshot::Limits;
+use crate::page::{Place, evaluate, named};
+use crate::settle::{Asked, Settled, Watch, dialog_opened, loaded, main_shows, navigated, settle};
+use crate::snapshot::{Limits, Ref};
 use crate::watch::{self, Shared, Tab};
 use crate::{MAX_FIELD, field};
 
@@ -82,25 +82,38 @@ const FILL: &str = "function (text) {
     return 'filled';
 }";
 
-/// What a click at `at`, x and y in the view, lands on when not on the element it is run on, on a part of it or on its
-/// label: "" when it does, and `outside` when on nothing.
-const HIT: &str = "function (at) {
-    const [x, y] = at.split(',').map(Number);
-    let hit = this.ownerDocument.elementFromPoint(x, y);
-    while (hit?.shadowRoot) {
-        const inner = hit.shadowRoot.elementFromPoint(x, y);
-        if (!inner || inner === hit) break;
-        hit = inner;
+/// Run on what a click lands on: "" when that is a part of `target` or of its label, and else what it is. `target` is
+/// "" when it is in another document.
+const HIT: &str = "function (target) {
+    const hit = this instanceof Node ? this : this.element; // the element whose ::before or ::after it is
+    if (target) {
+        if (hit.closest?.('label')?.control === target) return '';
+        // Of a shadow root the browser made, only the host is told.
+        for (let root = target.getRootNode(); root.host; root = root.host.getRootNode()) if (root.host === hit) return '';
+        for (let up = hit; up; up = up.assignedSlot || up.parentNode || up.host) if (up === target) return '';
     }
-    if (!hit) return 'outside';
-    if (hit.closest('label')?.control === this) return '';
-    // Of a closed shadow root, or one the browser made, only the host is told.
-    for (let root = this.getRootNode(); root.host; root = root.host.getRootNode()) if (root.host === hit) return '';
-    for (let up = hit; up; up = up.assignedSlot || up.parentNode || up.host) if (up === this) return '';
-    const text = (hit.contains(this) ? '' : hit.innerText || '').trim().split('\\n')[0].slice(0, 60);
-    return `<${hit.localName}${hit.id && ` id=\"${hit.id}\"`}${hit.classList.length ? ` class=\"${hit.classList}\"` : ''}>`
+    const text = (target && hit.contains(target) ? '' : hit.innerText || '').trim().split('\\n')[0].slice(0, 60);
+    return `<${hit.localName}${hit.id && ` id=\"${hit.id}\"`}${hit.classList?.length ? ` class=\"${hit.classList}\"` : ''}>`
         + (text && ` \"${text}\"`);
 }";
+
+/// Has the element it is run on note the next move of the pointer over it. `:hover` would not do: it may be left from an
+/// earlier move.
+const EXPECT: &str = "function () {
+    const [on, moved] = [this instanceof Node ? this : this.element, Symbol.for('browser-harness')];
+    on[moved] = '';
+    on.addEventListener('pointermove', () => { on[moved] = 'over'; }, {capture: true, once: true});
+}";
+
+/// Whether the pointer has moved over the element since [`EXPECT`]: "over" when it has.
+const OVER: &str = "function () { return (this instanceof Node ? this : this.element)[Symbol.for('browser-harness')]; }";
+
+/// Done once the page has drawn twice, and so shows what was done before it.
+pub(crate) const DRAWN: &str =
+    "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))";
+
+/// How long an element in a frame is waited for, to be drawn or to have the pointer come to it, before it is refused.
+pub(crate) const REACH: Duration = Duration::from_secs(2);
 
 /// How the browser is started: the startup policy, read.
 #[derive(Clone, Debug)]
@@ -312,9 +325,16 @@ impl Session {
 
     /// Asks the page in `tab`, in the time this command has left.
     pub(crate) fn send<M: Method>(&self, tab: &Tab, params: &M) -> Result<M::Response, Fail> {
-        let answer = self
-            .client
-            .send_within(Some(&tab.session), params, self.left());
+        self.send_to(&tab.session, params)
+    }
+
+    /// [`Session::send`], to the session of a tab or of a frame.
+    pub(crate) fn send_to<M: Method>(
+        &self,
+        session: &str,
+        params: &M,
+    ) -> Result<M::Response, Fail> {
+        let answer = self.client.send_within(Some(session), params, self.left());
         self.answered(answer)
     }
 
@@ -343,9 +363,21 @@ impl Session {
         params: &M,
         until: Instant,
     ) -> Result<Asked<M::Response>, String> {
+        self.ask_in(watch, tab, &tab.session, params, until)
+    }
+
+    /// [`Session::ask`], of `session`, which is of a frame in `tab`: the tab is told of a dialog that frame opens.
+    fn ask_in<M: Method>(
+        &self,
+        watch: &mut Watch,
+        tab: &Tab,
+        session: &str,
+        params: &M,
+        until: Instant,
+    ) -> Result<Asked<M::Response>, String> {
         let id = self
             .client
-            .send_into(Some(&tab.session), params, &watch.events)?;
+            .send_into(Some(session), params, &watch.events)?;
         loop {
             match watch.events.next(until) {
                 Some(Got::Answer(got, answer)) if got == id => {
@@ -378,7 +410,18 @@ impl Session {
         tab: &Tab,
         params: &M,
     ) -> Result<Option<M::Response>, Fail> {
-        match self.ask(watch, tab, params, self.until)? {
+        self.input_in(watch, tab, &tab.session, params)
+    }
+
+    /// [`Session::input`] to `session`, of a frame in `tab`.
+    fn input_in<M: Method>(
+        &self,
+        watch: &mut Watch,
+        tab: &Tab,
+        session: &str,
+        params: &M,
+    ) -> Result<Option<M::Response>, Fail> {
+        match self.ask_in(watch, tab, session, params, self.until)? {
             Asked::Answer(answer) => Ok(Some(answer)),
             Asked::Dialog => Ok(None),
             Asked::Late => {
@@ -391,33 +434,147 @@ impl Session {
         }
     }
 
-    /// Runs `function` on `node`, given `text`: what it returns, or none when a dialog it opened holds up the page.
+    /// Runs `function` on `target`, given `argument`: what it returns, or none when a dialog it opened holds up the page.
     fn on_node(
         &self,
         watch: &mut Watch,
         tab: &Tab,
-        node: i64,
+        target: Ref,
         function: &str,
-        text: &str,
+        argument: CallArgument,
     ) -> Result<Option<String>, Fail> {
-        let resolved = self.send(
-            tab,
-            &ResolveNode {
-                backend_node_id: node,
-            },
-        )?;
+        let session = self.session_of(tab, target)?;
+        let object = self.object(&session, target)?;
+        // A document that came meanwhile may have another element of that number.
+        self.session_of(tab, target)?;
         let call = CallFunctionOn {
             function_declaration: function,
-            object_id: resolved.object.object_id.as_deref().unwrap_or_default(),
-            arguments: [CallArgument { value: text }],
+            object_id: &object,
+            arguments: [argument],
             return_by_value: true,
             user_gesture: true,
         };
-        let done = self.input(watch, tab, &call)?;
+        let done = self.input_in(watch, tab, &session, &call)?;
         Ok(done.map(|done| match done.result.value {
             Some(Value::String(said)) => said,
             _ => String::new(),
         }))
+    }
+
+    /// `target` as a script of `session` is given it.
+    fn object(&self, session: &str, target: Ref) -> Result<String, Fail> {
+        let node = ResolveNode {
+            backend_node_id: target.node,
+        };
+        let resolved = self.send_to(session, &node)?;
+        Ok(resolved.object.object_id.unwrap_or_default())
+    }
+
+    /// What is under the pointer in the middle of the element at `places`, and what that is if it is no part of the
+    /// element: its frames are looked through from the page in, as something may lie over any of them. Fails if no
+    /// click reaches it.
+    fn covered(
+        &self,
+        watch: &mut Watch,
+        tab: &Tab,
+        target: Ref,
+        places: &[Place],
+    ) -> Result<(Ref, Option<String>), Fail> {
+        let mut under = target;
+        for place in places.iter().rev() {
+            let (x, y) = place.middle();
+            let view = self.send_to(&place.session, &GetLayoutMetrics {})?;
+            let view = view.css_visual_viewport;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "a page is far fewer pixels long than an i64 holds"
+            )]
+            let at = GetNodeForLocation {
+                x: (x + view.page_x).floor() as i64,
+                y: (y + view.page_y).floor() as i64,
+            };
+            let hit = match self.send_to(&place.session, &at) {
+                Ok(located) => Ref {
+                    node: located.backend_node_id,
+                    ..place.target
+                },
+                Err(Fail(Reason::Error, _)) if self.gone().is_none() => {
+                    return Err(refused(format!(
+                        "{target} is outside what the page can show, where no click reaches it"
+                    )));
+                }
+                Err(fail) => return Err(fail),
+            };
+            under = hit;
+            if hit == place.target {
+                continue;
+            }
+            let meant = self.object(&place.session, place.target)?;
+            let said = match self.on_node(watch, tab, hit, HIT, CallArgument::ObjectId(&meant)) {
+                // A script is given nothing of another document's.
+                Err(Fail(Reason::Error, _)) => {
+                    self.on_node(watch, tab, hit, HIT, CallArgument::Value(""))
+                }
+                said => said,
+            }?;
+            if let Some(said) = said.filter(|said| !said.is_empty()) {
+                return Ok((hit, Some(said)));
+            }
+        }
+        Ok((under, None))
+    }
+
+    /// Moves the pointer to `x` and `y`, where `under` is, for an action on `target`. Of a frame in a process of its own,
+    /// the browser knows where it is only once it has drawn it there, and until then gives what is done there to the
+    /// page, or to another place in the frame: so the pointer is moved until `under` says it is there. False if a dialog
+    /// holds it up.
+    fn point(
+        &self,
+        watch: &mut Watch,
+        tab: &Tab,
+        target: Ref,
+        under: Ref,
+        (x, y): (f64, f64),
+    ) -> Result<bool, Fail> {
+        let until = self.until.min(Instant::now() + REACH);
+        if under.frame != 0
+            && self
+                .on_node(watch, tab, under, EXPECT, CallArgument::Value(""))?
+                .is_none()
+        {
+            return Ok(false);
+        }
+        loop {
+            let moved = DispatchMouseEvent {
+                kind: "mouseMoved",
+                x,
+                y,
+                button: None,
+                click_count: None,
+                delta_x: None,
+                delta_y: None,
+            };
+            if self.input(watch, tab, &moved)?.is_none() {
+                return Ok(false);
+            }
+            if under.frame == 0 {
+                return Ok(true);
+            }
+            let over = self.on_node(watch, tab, under, OVER, CallArgument::Value(""))?;
+            match over.as_deref() {
+                None => return Ok(false),
+                Some("over") => return Ok(true),
+                Some(_) if Instant::now() >= until => {
+                    return Err(refused(format!(
+                        "the pointer does not reach {target} in its frame: nothing was done"
+                    )));
+                }
+                Some(_) => {}
+            }
+            if self.input(watch, tab, &evaluate(DRAWN, true))?.is_none() {
+                return Ok(false);
+            }
+        }
     }
 
     // Commands.
@@ -490,16 +647,16 @@ impl Session {
 
     pub(crate) fn click(&mut self, target: &str, trace: &mut Trace) -> Result<Outcome, Fail> {
         let tab = self.page()?;
-        let node = node(&tab, target)?;
+        let target = named(&tab, target)?;
         let before = self.page_tabs();
         let mut watch = self.watch();
         // The options of a select are drawn by the browser, not in the page, where a pointer could reach them.
-        let chosen = self.on_node(&mut watch, &tab, node, CHOOSE, "")?;
+        let chosen = self.on_node(&mut watch, &tab, target, CHOOSE, CallArgument::Value(""))?;
         match chosen.as_deref() {
             Some("") => {}
-            Some("disabled") => return Err(refused(format!("r{node} is disabled"))),
+            Some("disabled") => return Err(refused(format!("{target} is disabled"))),
             chosen => {
-                trace.push("select", &format!("r{node}"));
+                trace.push("select", &target.to_string());
                 let settled = match chosen {
                     Some(_) => settle(&mut watch, &tab, self.until),
                     None => Settled::Dialog,
@@ -508,38 +665,37 @@ impl Session {
                 return Ok(self.finish(Outcome::default(), &tab, settled, &opened, trace));
             }
         }
-        let (x, y) = self.point(&tab, node)?;
-        // What takes the click is told, not judged: it may be a part of the control drawn over it.
-        let hit = self.on_node(&mut watch, &tab, node, HIT, &format!("{x},{y}"))?;
+        let places = self.place(&tab, target)?;
+        let (x, y) = places.last().map(Place::middle).unwrap_or_default();
         let mut out = Outcome::default();
-        match hit.as_deref() {
-            Some("outside") => {
-                return Err(refused(format!(
-                    "r{node} is outside what the page can show, where no click reaches it"
-                )));
-            }
-            Some("") | None => {}
-            Some(other) => out.unless_stopped(
+        // What takes the click is told, not judged: it may be a part of the control drawn over it.
+        let (under, other) = self.covered(&mut watch, &tab, target, &places)?;
+        if let Some(other) = &other {
+            out.unless_stopped(
                 Reason::Done,
-                format!("the click landed on {}, not on r{node}", field(other, 200)),
-            ),
+                format!("the click landed on {}, not on {target}", field(other, 200)),
+            );
         }
-        trace.push("click", &format!("r{node} at {x:.0},{y:.0}"));
+        trace.push("click", &format!("{target} at {x:.0},{y:.0}"));
         let mut settled = Settled::Done;
-        for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
-            let pressing = kind != "mouseMoved";
+        if !self.point(&mut watch, &tab, target, under, (x, y))? {
+            settled = Settled::Dialog;
+        }
+        for kind in ["mousePressed", "mouseReleased"] {
+            if settled == Settled::Dialog {
+                break;
+            }
             let event = DispatchMouseEvent {
                 kind,
                 x,
                 y,
-                button: pressing.then_some("left"),
-                click_count: pressing.then_some(1),
+                button: Some("left"),
+                click_count: Some(1),
                 delta_x: None,
                 delta_y: None,
             };
             if self.input(&mut watch, &tab, &event)?.is_none() {
                 settled = Settled::Dialog;
-                break;
             }
         }
         if settled == Settled::Done {
@@ -604,39 +760,41 @@ impl Session {
         trace: &mut Trace,
     ) -> Result<Outcome, Fail> {
         let tab = self.page()?;
-        let node = node(&tab, target)?;
+        let target = named(&tab, target)?;
         let mut watch = self.watch();
         let before = self.page_tabs();
-        let filled = self.on_node(&mut watch, &tab, node, FILL, text)?;
+        let filled = self.on_node(&mut watch, &tab, target, FILL, CallArgument::Value(text))?;
         match filled.as_deref() {
             Some("select") => {
                 return Err(refused(format!(
-                    "r{node} is a select: click one of its options instead"
+                    "{target} is a select: click one of its options instead"
                 )));
             }
-            Some("fixed") => return Err(refused(format!("r{node} cannot be changed"))),
+            Some("fixed") => return Err(refused(format!("{target} cannot be changed"))),
             Some("untyped") => {
-                return Err(refused(format!("r{node} takes no text: click it instead")));
+                return Err(refused(format!("{target} takes no text: click it instead")));
             }
             Some("file") => {
                 return Err(refused(format!(
-                    "r{node} takes a file, which this cannot give it"
+                    "{target} takes a file, which this cannot give it"
                 )));
             }
             Some(form) if form.starts_with("form ") => {
                 return Err(refused(format!(
-                    "{:?} is not a value r{node} takes: write it as {}",
+                    "{:?} is not a value {target} takes: write it as {}",
                     field(text, 40),
                     &form["form ".len()..]
                 )));
             }
             _ => {}
         }
-        self.reveal(&tab, node);
+        let _ = self.place(&tab, target);
         let focus = Focus {
-            backend_node_id: node,
+            backend_node_id: target.node,
         };
-        let mut held = filled.is_none() || self.input(&mut watch, &tab, &focus)?.is_none();
+        let session = self.session_of(&tab, target)?;
+        let mut held =
+            filled.is_none() || self.input_in(&mut watch, &tab, &session, &focus)?.is_none();
         let named = |name: &str| keys::key(name).ok_or_else(|| format!("{name} is not a key"));
         let by_keys = filled.as_deref() == Some("");
         if !held && by_keys && !append {
@@ -648,7 +806,7 @@ impl Session {
                 .input(&mut watch, &tab, &InsertText { text })?
                 .is_none();
         }
-        trace.push("type", &format!("r{node}: {}", field(text, MAX_FIELD)));
+        trace.push("type", &format!("{target}: {}", field(text, MAX_FIELD)));
         if !held && submit {
             trace.push("key", "Enter");
             held = !self.press(&mut watch, &tab, &named("Enter")?, 0, &[])?;
@@ -695,14 +853,23 @@ impl Session {
         trace: &mut Trace,
     ) -> Result<Outcome, Fail> {
         let tab = self.page()?;
+        let mut watch = self.watch();
+        let mut settled = Settled::Done;
         let (x, y) = if let Some(target) = target {
-            let node = node(&tab, target)?;
-            self.point(&tab, node)?
+            let target = named(&tab, target)?;
+            let places = self.place(&tab, target)?;
+            let at = places.last().map(Place::middle).unwrap_or_default();
+            if target.frame != 0 {
+                let (under, _) = self.covered(&mut watch, &tab, target, &places)?;
+                if !self.point(&mut watch, &tab, target, under, at)? {
+                    settled = Settled::Dialog;
+                }
+            }
+            at
         } else {
             let view = self.send(&tab, &GetLayoutMetrics {})?.css_visual_viewport;
             (view.client_width / 2.0, view.client_height / 2.0)
         };
-        let mut watch = self.watch();
         trace.push("scroll", &format!("{dy:.0}px at {x:.0},{y:.0}"));
         let wheel = DispatchMouseEvent {
             kind: "mouseWheel",
@@ -713,19 +880,13 @@ impl Session {
             delta_x: Some(0.0),
             delta_y: Some(dy),
         };
-        let mut settled = if self.input(&mut watch, &tab, &wheel)?.is_some() {
-            Settled::Done
-        } else {
-            Settled::Dialog
-        };
-        if settled == Settled::Done {
-            // The scroll shows once the page has drawn twice.
-            let frames = "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))";
-            if let Asked::Dialog =
-                self.ask(&mut watch, &tab, &evaluate(frames, true), self.until)?
-            {
-                settled = Settled::Dialog;
-            }
+        if settled == Settled::Done && self.input(&mut watch, &tab, &wheel)?.is_none() {
+            settled = Settled::Dialog;
+        }
+        if settled == Settled::Done
+            && let Asked::Dialog = self.ask(&mut watch, &tab, &evaluate(DRAWN, true), self.until)?
+        {
+            settled = Settled::Dialog;
         }
         let mut out = self.finish(Outcome::default(), &tab, settled, &[], trace);
         if out.facts.dialog.is_none()
@@ -943,10 +1104,8 @@ impl Session {
         let tab = self.page()?;
         let history = self.send(&tab, &GetNavigationHistory {})?;
         let index = i64::try_from(history.current_index).unwrap_or(i64::MAX) + step;
-        let Some(entry) = usize::try_from(index)
-            .ok()
-            .and_then(|index| history.entries.get(index))
-        else {
+        let index = usize::try_from(index).unwrap_or(usize::MAX);
+        let Some(entry) = history.entries.get(index) else {
             return Err(refused(if step < 0 {
                 "there is no page to go back to"
             } else {
@@ -967,7 +1126,7 @@ impl Session {
             Asked::Answer(_) => {
                 // A page restored from the back-forward cache fires no load event: wait for the tab to show it,
                 // then for it to be complete.
-                match navigated(&mut watch, &tab, self.until) {
+                match self.went(&mut watch, &tab, index)? {
                     Settled::Done => self.complete(&mut watch, &tab, self.until)?,
                     held => held,
                 }
@@ -976,6 +1135,25 @@ impl Session {
             Asked::Late => Settled::Loading,
         };
         Ok(self.finish(Outcome::default(), &tab, settled, &[], trace))
+    }
+
+    /// Waits until `tab` is at `index` of its history: in its own document, or in that of one of its frames alone.
+    fn went(&self, watch: &mut Watch, tab: &Tab, index: usize) -> Result<Settled, Fail> {
+        while let Some(event) = watch.next_event(self.until) {
+            if dialog_opened(&event, tab) {
+                return Ok(Settled::Dialog);
+            }
+            if main_shows(&event, tab) {
+                return Ok(Settled::Done);
+            }
+            let shows = ["Page.frameNavigated", "Page.navigatedWithinDocument"];
+            if shows.contains(&event.method.as_str())
+                && self.send(tab, &GetNavigationHistory {})?.current_index == index
+            {
+                return Ok(settle(watch, tab, self.until));
+            }
+        }
+        Ok(Settled::Loading)
     }
 
     /// Waits until the document in `tab` is complete, or `until`.
@@ -1048,16 +1226,17 @@ impl Session {
             }
             // The snapshot reads shadow roots and names, the page's own text every line as it is laid out.
             let laid = if text.or(gone).is_some() {
-                self.laid_out(&tab)
+                self.laid_out(&tab, &said.documents)
             } else {
                 None
             };
-            let has = |t: &str| said.contains(t) || laid.as_ref().is_some_and(|l| l.contains(t));
+            let has =
+                |t: &str| said.text.contains(t) || laid.as_ref().is_some_and(|l| l.contains(t));
             let met: Option<Vec<String>> = [
                 text.map(|t| (has(t), format!("{t:?} is on the page"))),
                 // Text is not gone from a page that could not be read.
                 gone.map(|g| {
-                    let gone = laid.is_some() && !has(g);
+                    let gone = said.whole && laid.is_some() && !has(g);
                     (gone, format!("{g:?} is not on the page"))
                 }),
             ]

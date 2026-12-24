@@ -66,7 +66,13 @@ took it. An element no click can reach, such as one placed off the page, is refu
 The snapshot is of the whole page, a long text on several lines and a name cut at 200 characters; past 24 KiB or 400
 refs it is cut, and `from` shows the rest. An action on the same document shows it from the line `snapshot` last did.
 `wait` looks in all of it, uncut, as a person reads it: `Total: 42 items` is found though the 42 is bold, and a role is
-no text. What is in a frame (`iframe`) is not read: open the frame's own URL for it.
+no text.
+
+What a frame (`iframe`) shows is under its `Iframe` line, frames in it too, and every command acts on its elements as
+on the page's; `eval` runs in the page itself. A frame of another site has refs such as `f2r15`. One that does not
+answer within 1 s, or 2 s for all of them, is shown as `(this frame could not be read)`, and `wait` calls no text gone
+until it can be. One the browser keeps from assistive tools is not read at all, as under `aria-hidden` or behind a modal
+`<dialog>`. An action waits for a page it loads, not for a frame: `wait` for what the frame is to show.
 
 ## Policy
 
@@ -100,6 +106,11 @@ browser, and they would share cookies and logins.
   target, which needs answers, runs in a short thread of its own.
 - **Targets.** `Target.setAutoAttach` with `waitForDebuggerOnStart` and `flatten`, on the browser and on every page,
   iframe and worker it attaches, so every tab is seen before it runs.
+- **Frames.** A frame of the page's own site is read through the page's session. One of another site is a process, so
+  a target and a session, of its own: its node ids mean nothing in the page's, which is why its refs carry a number,
+  another for each document it shows. Where an element is in it is carried out through each frame's own box, transforms
+  included. Clicks and keys go to the page, and the browser passes them on: to where it last drew the frame, so nothing
+  is pressed until the element says the pointer is over it.
 - **Downloads** are saved under their id in `<downloads>/.partial`, then moved into the directory under their own
   name (`name (2)` if it is taken); the next view notes `downloaded: name`.
 - **`eval`** awaits a promise; a script still running at its bound is stopped (`Runtime.terminateExecution`), so the

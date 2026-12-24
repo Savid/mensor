@@ -169,6 +169,35 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
             "Framed",
             &format!("<h1>Framed</h1><iframe src=\"http://localhost:{port}/elsewhere\"></iframe>"),
         )),
+        // Two frames, one of the page's own site and one of another, whose nodes have the same numbers as the page's.
+        "/checkout" => ok(page(
+            "Checkout",
+            &format!(
+                "<h1>Checkout</h1><button>Pay</button><div style=\"height: 1500px\"></div>\
+                 <iframe title=\"Address\" src=\"/card\" width=\"300\" height=\"150\"></iframe>\
+                 <iframe title=\"Card\" src=\"http://localhost:{port}/nest\" width=\"600\" height=\"400\" \
+                 style=\"border: 9px solid; padding: 30px; transform: scale(0.5)\"></iframe>\
+                 <iframe title=\"Hidden\" src=\"/card\" style=\"display: none\"></iframe>"
+            ),
+        )),
+        // The frame of the card is the page's own site again, in a frame of another.
+        "/nest" => ok(page(
+            "Nest",
+            &format!(
+                "<p>Secured by Nest</p><div style=\"height: 900px\"></div>\
+                 <iframe title=\"Inner\" src=\"http://127.0.0.1:{port}/card\"></iframe>"
+            ),
+        )),
+        // It has no doctype, as many an old widget.
+        "/card" => ok(
+            "<title>Card</title><div style=\"height: 700px\"></div><input aria-label=\"Number\">\
+             <button onclick=\"n = (window.n || 0) + 1; \
+             this.textContent = 'Paid $' + document.querySelector('input').value + '.00, ' + n\">Pay</button>\
+             <button onclick=\"if (confirm('Leave?')) location = '/elsewhere'\">Leave</button>\
+             <div style=\"position: relative\"><button>Under</button>\
+             <i style=\"position: absolute; inset: 0\" onclick=\"this.textContent = 'Took it'\">Lid</i></div>"
+                .to_owned(),
+        ),
         "/confirm" => ok(page(
             "Confirm",
             "<h1 id=\"h\">Not yet</h1><button onclick=\"document.getElementById('h').textContent = \
@@ -244,7 +273,8 @@ fn ref_of(snapshot: &str, text: &str) -> String {
         .lines()
         .find(|line| line.contains(text))
         .unwrap_or_else(|| panic!("no line holds {text}:\n{snapshot}"));
-    let start = line.find("[r").expect("the line has a ref") + 1;
+    let start = line.find("[r").or_else(|| line.find("[f"));
+    let start = start.expect("the line has a ref") + 1;
     let end = start + line[start..].find(']').unwrap();
     line[start..end].to_owned()
 }
@@ -637,6 +667,87 @@ fn a_click_says_what_took_it_and_wait_reads_a_line_as_a_person_does() {
         "wait",
         json!({"text": "button", "timeout_ms": 300}),
     );
+}
+
+/// The lines under the frame titled `title`.
+fn framed<'a>(view: &'a str, title: &str) -> &'a str {
+    let start = view
+        .find(&format!("Iframe \"{title}\""))
+        .unwrap_or_else(|| panic!("no frame {title}:\n{view}"));
+    let end = view[start + 1..].find("Iframe").map(|end| start + 1 + end);
+    &view[start..end.unwrap_or(view.len())]
+}
+
+#[test]
+fn what_a_frame_shows_is_read_and_acted_on_whatever_site_it_is_of() {
+    needs_chromium();
+    let (mut h, port) = start("frames", json!({}));
+    let site = format!("http://127.0.0.1:{port}");
+    let page = h.ok("open", json!({"url": format!("{site}/checkout")}));
+    assert!(framed(&page, "Card").contains("text: Secured by Nest"));
+    assert!(!page.contains("Hidden"), "{page}");
+
+    let outer = ref_of(&page, "button \"Pay\"");
+    for (title, number) in [("Address", "42"), ("Inner", "43")] {
+        // Each is scrolled out of its frame's view, and its frame out of the page's.
+        h.ok("scroll", json!({"px": 5000, "up": true}));
+        let field = ref_of(framed(&page, title), "textbox \"Number\"");
+        let pay = ref_of(framed(&page, title), "button \"Pay\"");
+        let typed = h.ok("type", json!({"ref": field, "text": number}));
+        let value = format!("value=\"{number}\"");
+        assert!(framed(&typed, title).contains(&value), "{typed}");
+        for times in 1..=3 {
+            let paid = h.expect(Reason::Done, "click", json!({"ref": pay}));
+            assert_eq!(paid.stopped.detail, "");
+            let button = format!("button \"Paid ${number}.00, {times}\"");
+            assert!(framed(&paid.view, title).contains(&button), "{}", paid.view);
+            h.ok("scroll", json!({"px": 5000, "up": true}));
+        }
+        h.ok("wait", json!({"text": format!("Paid ${number}.00")}));
+        let under = ref_of(framed(&page, title), "button \"Under\"");
+        let took = h.expect(Reason::Done, "click", json!({"ref": under}));
+        assert!(took.stopped.detail.contains("landed on <i> \"Lid\""));
+        assert!(framed(&took.view, title).contains("Took it"));
+        let shot = h.expect(Reason::Done, "screenshot", json!({"ref": pay}));
+        assert!(shot.media[0].width < 150 && shot.media[0].height < 60);
+    }
+    // No frame's button was the page's.
+    let view = h.ok("snapshot", json!({}));
+    assert_eq!(ref_of(&view, "button \"Pay\""), outer);
+
+    // What lies over a frame takes the click meant for what is in it.
+    let number = ref_of(framed(&view, "Inner"), "textbox");
+    h.ok(
+        "eval",
+        json!({"js": "document.body.insertAdjacentHTML('beforeend', \
+            '<div id=over style=\"position: fixed; inset: 0\">Cookies?</div>')"}),
+    );
+    let clicked = h.expect(Reason::Done, "click", json!({"ref": number}));
+    assert!(
+        clicked
+            .stopped
+            .detail
+            .contains("<div id=\"over\"> \"Cookies?\""),
+        "{:?}",
+        clicked.stopped
+    );
+    h.ok(
+        "eval",
+        json!({"js": "document.getElementById('over').remove()"}),
+    );
+
+    // A dialog of a frame holds up the page, and a new document in it has none of the last one's elements.
+    let leave = ref_of(framed(&view, "Inner"), "button \"Leave\"");
+    h.expect(Reason::Changed, "click", json!({"ref": leave}));
+    h.ok("dialog", json!({"accept": true}));
+    let left = h.ok("wait", json!({"text": "Elsewhere"}));
+    assert!(framed(&left, "Inner").contains("heading \"Elsewhere\""));
+    h.expect(Reason::Refused, "click", json!({"ref": leave}));
+
+    // Back is of the frame, whose page is the one that moved.
+    h.ok("back", json!({}));
+    let back = h.ok("wait", json!({"text": "Leave"}));
+    assert!(back.starts_with("tab t1: \"Checkout\""), "{back}");
 }
 
 #[test]
