@@ -200,6 +200,26 @@ class BrowserTest(unittest.TestCase):
             self.reader.activate(control["element"], playback=control)
         play.do_action.assert_not_called()
 
+    def test_gtk3_check_boxes_and_selected_tabs_show_their_state(self):
+        # GTK 3 reports CHECKED without ever reporting CHECKABLE.
+        self.tree = self.node("frame", "", self.node("check-box", "On", states=[self.state.CHECKED]),
+                              self.node("check-box", "Off"), self.node("page-tab", "Two", states=[self.state.SELECTED]))
+        on, off, tab = self.reader.look()["elements"]
+        self.assertEqual((on["checked"], off["checked"], tab["selected"]), (True, False, True))
+
+    def test_what_an_editor_holds_is_not_read_as_controls(self):
+        editor = self.node("section", "", self.node("heading", "secret"), states=[self.state.EDITABLE])
+        self.tree = self.node("frame", "", editor)
+        self.assertNotIn("secret", json.dumps(self.reader.look()))
+
+    def test_a_child_that_does_not_answer_makes_the_scan_incomplete(self):
+        lost = self.node("dialog", "Really delete?")
+        lost.get_state_set.return_value.get_states.return_value = [self.state.DEFUNCT]
+        self.tree = self.node("frame", "", self.node("link", "Delete"), lost)
+        view = self.reader.look()
+        self.assertTrue(view["truncated"])
+        self.assertFalse(view["elements"][0]["activate"])
+
     def test_embedded_dialog_supersedes_the_page_but_look_can_act_on_the_dialog(self):
         send = self.visible("button", "Send")
         links = [self.node("link", str(i)) for i in range(128)]
@@ -472,7 +492,7 @@ class BrowserTest(unittest.TestCase):
         with self.assertRaises(self.reader.Transition):
             self.reader.active()
 
-    def test_same_process_requires_unique_title_and_active_state(self):
+    def test_the_title_and_then_the_active_state_choose_a_window_of_one_process(self):
         rows = self.foreground((42, "Other", True), (42, "Docs", False))
         with self.assertRaises(self.reader.Transition):
             self.reader.active()
@@ -481,6 +501,13 @@ class BrowserTest(unittest.TestCase):
         rows[0][0]["title"] = "Docs"
         with self.assertRaises(self.reader.Transition):
             self.reader.active()
+        rows[0][0]["active"] = False
+        self.assertIs(self.reader._current()[1], rows[1][1])
+
+    def test_an_untitled_dialog_is_read_under_the_name_its_toolkit_gives_it(self):
+        rows = self.foreground((42, "Docs", False), (42, "Question", True))
+        self.owner["title"] = ""
+        self.assertIs(self.reader._current()[1], rows[1][1])
 
     def test_changed_address_invalidates_an_observed_action(self):
         self.foreground((42, "Docs", True))

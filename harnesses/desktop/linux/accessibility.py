@@ -17,13 +17,15 @@ _STATE = Atspi.StateType
 _DEAD = {_STATE.DEFUNCT, _STATE.STALE, _STATE.ICONIFIED}
 _DIALOGS = {"dialog", "alert", "file-chooser", "color-chooser"}
 _WINDOWS = {"frame", "window"} | _DIALOGS
-_ACTIVATE = {"click", "press", "activate", "toggle", "invoke", "jump", "open"}
+_ACTIVATE = {"click", "press", "activate", "toggle", "invoke", "jump", "open",
+             "check", "uncheck", "select"}
 _BROWSERS = {"google chrome", "google-chrome", "chrome", "chromium", "chromium-browser",
              "brave", "brave browser", "brave-browser", "firefox", "firefox-esr", "mozilla firefox"}
 _DOCUMENTS = {"document-web", "document-frame"}
 _CONTROLS = {"link", "button", "push-button-menu", "toggle-button", "check-box",
              "radio-button", "combo-box", "entry", "text", "spin-button"}
 _PROSE = {"heading", "paragraph", "block-quote", "list-item"}
+_CHECKS = {"check-box", "radio-button", "check-menu-item", "radio-menu-item"}
 _CONTROL_LIMIT = 128
 
 
@@ -276,10 +278,9 @@ class Accessibility:
             windows = [(row, node) for row, node in windows
                        if address and pid and pid > 0 and node.get_process_id() == pid]
             if len(windows) > 1:
+                # An untitled dialog has a name of its toolkit's, such as "Question".
                 title = _clean(current.get("title"))
-                windows = [(row, node) for row, node in windows if title and row["title"] == title]
-                if len(windows) != 1:
-                    raise self.Transition("ambiguous foreground window, check state")
+                windows = [(row, node) for row, node in windows if not title or row["title"] == title]
         active = [(row, node) for row, node in windows if row["active"]]
         if len(active) == 1:
             row, node = active[0]
@@ -365,14 +366,16 @@ class Accessibility:
         editable = (not password and role != "terminal" and _STATE.EDITABLE in states
                     and _STATE.READ_ONLY not in states and child.is_editable_text())
         action = None if password or _STATE.SENSITIVE not in states else _action(child)
-        checked = _STATE.CHECKED in states if _STATE.CHECKABLE in states else None
+        # GTK 3 never says a check box is checkable, only that it is checked.
+        checked = _STATE.CHECKED in states if _STATE.CHECKABLE in states or role in _CHECKS else None
         ident = self._ref("e", child, window, role, name, action, editable, checked)
         element = dict(id=ident, role=role, name=_clean(name), editable=editable,
                        activate=action is not None, focused=_STATE.FOCUSED in states,
-                       disabled=_STATE.SENSITIVE not in states)
+                       selected=_STATE.SELECTED in states, disabled=_STATE.SENSITIVE not in states)
         if checked is not None:
             element["checked"] = checked
-        if not (element["name"] or editable or action or _STATE.FOCUSABLE in states or role == "terminal"):
+        if not (element["name"] or editable or element["focused"] or role == "terminal"
+                or action and role not in ("table-cell", "list-item")):
             # Unnamed structural node. Traverse its children without emitting it.
             return {}, None
         return element, action
@@ -401,7 +404,7 @@ class Accessibility:
         def visit(parent, depth, parent_name, page=None, player=None, viewport=None, dialog=False):
             nonlocal remaining, truncated, document, text_left, blocked
             for index in range(parent.get_child_count()):
-                if remaining <= 0 or depth > 24 or time.monotonic() >= deadline:
+                if remaining <= 0 or depth > 64 or time.monotonic() >= deadline:
                     truncated = True
                     return
                 remaining -= 1
@@ -409,6 +412,10 @@ class Accessibility:
                 if not child:
                     continue
                 states = _states(child)
+                if states == {_STATE.DEFUNCT}:
+                    # What libatspi also says of a child that did not answer in time.
+                    truncated = True
+                    continue
                 if _DEAD & states or _STATE.SHOWING not in states:
                     continue
                 role = child.get_role().value_nick
@@ -475,8 +482,9 @@ class Accessibility:
                         tabs[element["id"]] = dict(id=element["id"], title=element["name"],
                                                    selected=_STATE.SELECTED in states,
                                                    activate=element["activate"])
-                    if role == "password-text" or (self._browser and (
-                            role in ("page-tab", "entry", "text") or _STATE.EDITABLE in states)):
+                    # What an editor holds is its value, however it is marked up.
+                    if (role == "password-text" or _STATE.EDITABLE in states
+                            or self._browser and role in ("page-tab", "entry", "text")):
                         continue
                 visit(child, depth + 1, element.get("name", ""), scope, player, viewport, in_dialog)
 
