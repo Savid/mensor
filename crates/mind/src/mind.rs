@@ -1,3 +1,4 @@
+// A proof run.
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
