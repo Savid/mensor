@@ -2112,7 +2112,8 @@ fn unit(name: &'static str, about: &'static str) -> Field {
     Field::int(name, about, 0, u64::from(MAX_EDGE))
 }
 
-const SETTLE: &str = "A fixed wait after acting before looking, in ms. Without it the screen is waited for: until it answers the act and goes quiet, at most 1.5 s (3 s for launch).";
+const SETTLE: &str =
+    "A fixed wait before looking, in ms, in place of waiting for the screen to answer.";
 
 /// The commands a step may be: all but `steps`, which runs them.
 fn screen_commands() -> Vec<Spec> {
@@ -2183,7 +2184,7 @@ fn screen_commands() -> Vec<Spec> {
             .field(Field::flag("fresh", "Open it at its start screen: its task is cleared first, so it does not reopen on the page it was left on. Its data stays."))
             .field(Field::line("url", "Instead: open this http or https address in the app, as a link from another app would (a browser opens it in a tab).", 8, URL_MAX))
             .operand("package"),
-            "A fixed wait after launching before looking, in ms. Without it the app is waited for: until it is in front and its screen goes quiet, at most 3 s.",
+            SETTLE,
         ),
         Spec::new(
             "wait",

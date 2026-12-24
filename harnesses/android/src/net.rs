@@ -632,6 +632,10 @@ impl Tab {
         let text = |map: &Map<String, Value>, key: &str| {
             map.get(key).and_then(Value::as_str).map(str::to_owned)
         };
+        // One known only by its end says nothing, and a data: address was never sent.
+        let url = text(&p.request, "url")
+            .or_else(|| text(&p.response, "url"))
+            .filter(|url| !url.starts_with("data:"))?;
         let (body, base64) = p.body.unwrap_or_default();
         let body_size = if base64 {
             body.len() / 4 * 3 - body.bytes().rev().take_while(|b| *b == b'=').count()
@@ -666,14 +670,7 @@ impl Tab {
                 text(&p.request, "method").unwrap_or_else(|| "?".into())
             )),
         );
-        put(
-            "url",
-            Some(json!(
-                text(&p.request, "url")
-                    .or_else(|| text(&p.response, "url"))
-                    .unwrap_or_default()
-            )),
-        );
+        put("url", Some(json!(url)));
         put("kind", Some(json!(p.kind)));
         put(
             "request_headers",
@@ -1200,7 +1197,10 @@ fn bytes(n: u64) -> String {
 
 /// One request as a line of the list.
 pub fn line(s: &Summary, now: u64) -> String {
-    let url: String = s.url.chars().take(URL_LISTED).collect();
+    let url = match s.url.char_indices().nth(URL_LISTED) {
+        Some((cut, _)) => format!("{}…", &s.url[..cut]),
+        None => s.url.clone(),
+    };
     let status = s.status.map_or("-".to_owned(), |n| n.to_string());
     let kind = if s.kind.is_empty() { "?" } else { &s.kind };
     let mut line = format!(
@@ -1332,6 +1332,11 @@ mod tests {
             s.tabs = vec![("7".into(), "https://example.org/".into())];
             s.targets.insert("7".into(), ("H7".into(), "D".into()));
             s.events.insert("H8".into(), vec![
+                // Neither is kept: the end of a request made before the tab was reached, and an address never sent.
+                event("Network.loadingFailed", json!({"requestId": "8", "errorText": "net::ERR_FAILED"})),
+                event("Network.requestWillBeSent", json!({"requestId": "9", "type": "Image",
+                    "request": {"method": "GET", "url": "data:image/png;base64,AAAA", "headers": {}}})),
+                event("Network.loadingFailed", json!({"requestId": "9", "errorText": "net::ERR_FAILED"})),
                 event("Network.requestWillBeSent", json!({"requestId": "1", "type": "Fetch", "wallTime": 1000.0,
                     "request": {"method": "POST", "url": "https://example.org/api", "headers": {"Accept": "*/*"}, "hasPostData": true}})),
                 event("Network.requestWillBeSentExtraInfo", json!({"requestId": "1", "headers": {"Accept": "*/*", "Cookie": "session=s3cret"}})),
