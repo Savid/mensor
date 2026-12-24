@@ -106,7 +106,7 @@ turn on **Allow Remote Interaction**, which is off to begin with.
 | `key` with Shift | yes | not to GTK applications, which ignore `wtype`'s | yes | yes | yes |
 | `focus` | yes | yes | if the application takes it | as portal | yes |
 | `close` | yes | native tiled windows | no | no | yes |
-| A click's target is checked | yes | yes | yes | yes | yes |
+| Checked before input | window, field | window, field | the pixels only | window, field | window, field |
 | `drag` | yes | yes | yes | yes | no |
 
 `insert` types keys. Where it takes only ASCII, give other text to `type`, on a
@@ -119,15 +119,17 @@ under another.
 
 - **Look.** `look` reads the window in front, `browser_state` the page in a
   Chrome, Chromium, Brave or Firefox, `state` the windows. Each line has an ID
-  for `activate`, `type`, `focus` or `close`. IDs last until the next input. An
-  ID stands for a control's own name, state and window, not for the row it is in.
+  for `activate`, `type`, `focus` or `close`. IDs last until the next input or
+  `wait`. An ID stands for a control's own name, state and window, not for the row it is in.
 - **See.** `screenshot` returns an image and a `frame`, which every pointer and
   keyboard command needs. Coordinates are pixels of the returned image. A frame
-  is good for one input, and every action returns the next.
+  is good for one input, which returns the next.
 - **Act.** Just before input the harness checks that the same window is in
-  front, that the same field has the keyboard, and that the target looks as it
-  did: 16 pixels around a click, the whole path of a drag, a terminal or an
-  unknown field but for its caret. If not, it sends nothing and answers
+  front and under the pointer, that the same field has the keyboard, and that
+  the target looks as it did: 16 pixels around a click, the rectangle a drag
+  spans, a terminal or an unknown field but for its caret. A change anywhere
+  else goes unnoticed, such as another question above the same button. If the
+  target changed, it sends nothing and answers
   `changed` with `input_sent: false` and a new frame. It cannot make the check
   and the input one step, so a person at the same desktop can still get between.
 - **Check.** An action reports that it was sent, not that it worked.
@@ -135,12 +137,18 @@ under another.
   something *may* have been sent means look first: nothing is ever sent twice.
 
 A tree that could not be read to its end is marked incomplete and its controls
-are read-only, since a dialog may be in the part not seen. Values of fields and
-password controls are never read. Text from the screen is shown after a `|`.
+are read-only, since a dialog may be in the part not seen. The values of fields
+and password controls are not read, but a browser can put a field's value into
+the name of the label around it. Text from the screen is shown after a `|`.
+
+On GTK 3, a dialog that `activate` opened needs the session that opened it, until
+[a fix in at-spi2-core](https://github.com/GNOME/at-spi2-core/commit/1049c27bdc01b0992d4c18d7cda3f5e564b2a004)
+is released. Answer it before `release` or `stop`: without the session the
+application can freeze.
 
 `wait` ends when a title, label or terminal shows the text, or, without a text,
-when anything changes. It also ends when another window or a dialog comes to
-the front. `navigate` opens a URL once and answers `url_matched` when the
+when anything changes. It also ends at another window or a dialog the caller has
+not been told of, and an application that answers slowly can add seconds. `navigate` opens a URL once and answers `url_matched` when the
 browser reports it, which does not say that the page loaded. `close` asks
 windows to close, one by one, and stops at the first that does not.
 

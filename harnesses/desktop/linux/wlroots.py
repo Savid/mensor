@@ -1,5 +1,5 @@
 """One Hyprland or Sway output, with native compositor and virtual input protocols."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from itertools import islice
 import errno
@@ -54,7 +54,8 @@ def window(row):
 
 
 class _Direct:
-    def __init__(self):
+    def __init__(self, read_only=False):
+        self.read_only = read_only
         self.connection = None
         self.pointer = None
         self.seen = {}
@@ -92,26 +93,46 @@ class _Direct:
         for program in ("grim", "wtype"):
             if not shutil.which(program):
                 raise FileNotFoundError(errno.ENOENT, "missing", program)
+        importlib.import_module("PIL.Image")
         importlib.import_module("mensor_pointer.wlr_virtual_pointer_unstable_v1")
         return dict(capture=True, input=True)
 
     def capture(self):
         # Every output, as the layout has them, at the resolution of the sharpest one.
-        image = run("grim", "-t", "ppm", "-")
         # The virtual pointer spans the same layout, in whatever units it is given.
-        self.extent = tuple(int(n) for n in image[:64].split(maxsplit=3)[1:3])
+        for scale in ((), ("-s", "1")):
+            image = run("grim", *scale, "-t", "ppm", "-")
+            self.extent = tuple(int(n) for n in image[:64].split(maxsplit=3)[1:3])
+            if self.extent[0] * self.extent[1] <= 32_000_000:
+                break
+        if not self.read_only:
+            # A seat without a mouse gets one here, so that applications know of it by the first click.
+            with suppress(ImportError):
+                self._connect()
         return image
+
+    def layers(self):
+        return [(row["id"], row["at"], row["size"]) for row in self._clients() if row.get("visible") is not False]
+
+    @staticmethod
+    def same_layers(before, now, _points):
+        return before == now
 
     def chord(self, keys):
         modifiers = {"Control_L": "ctrl", "Shift_L": "shift", "Alt_L": "alt", "Super_L": "logo"}
-        press = [arg for mod in keys[:-1] for arg in ("-M", modifiers[mod])]
-        # Sway keeps the modifiers of a keyboard that goes away while holding them.
-        release = [arg for mod in keys[:-1] for arg in ("-m", modifiers[mod])]
+        if len(keys) == 2 and keys[0] == "Shift_L" and len(keys[1]) == 1:
+            # wtype's keymap has no second level to shift to. As text it types the capital.
+            args = [keys[1].upper()]
+        else:
+            args = [arg for mod in keys[:-1] for arg in ("-M", modifiers[mod])] + ["-k", keys[-1]]
+            # Sway keeps the modifiers of a keyboard that goes away while holding them.
+            args += [arg for mod in keys[:-1] for arg in ("-m", modifiers[mod])]
+            # GTK 3 does not find the last key of a keymap, so end this one with another.
+            args += ["-p", "Shift_L"]
         # A transient virtual keyboard can disappear before the client sees
         # its focus and key events. Keep it around on both sides of the chord.
         try:
-            # GTK 3 does not find the last key of a keymap, so end this one with another.
-            run("wtype", "-s", "12", *press, "-k", keys[-1], *release, "-p", "Shift_L", "-s", "12")
+            run("wtype", "-s", "12", *args, "-s", "12")
         except RuntimeError as e:
             raise RuntimeError(f"{e}. The chord may be sent, inspect the screen before trying again") from None
 
@@ -171,7 +192,7 @@ class _Direct:
                 except Exception:
                     raise RuntimeError("text sent, Return unconfirmed. Inspect the screen before continuing") from None
 
-    def send(self, method, *args):
+    def _connect(self):
         if self.pointer is None:
             from pywayland.client import Display
             from mensor_pointer.wlr_virtual_pointer_unstable_v1 import ZwlrVirtualPointerManagerV1 as Manager
@@ -189,6 +210,9 @@ class _Direct:
             self.connection.roundtrip()
             if self.pointer is None:
                 raise RuntimeError("virtual pointer unavailable")
+
+    def send(self, method, *args):
+        self._connect()
         getattr(self.pointer, method)(int(time.monotonic() * 1000) & 0xffffffff, *args)
         self.pointer.frame()
         self.connection.roundtrip()

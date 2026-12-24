@@ -1,8 +1,10 @@
 """One monitor via the XDG portals, or the private headless Mutter fixture."""
 
 import contextlib
+import errno
 import os
 import secrets
+import shutil
 import struct
 import subprocess
 import time
@@ -242,6 +244,11 @@ def _frame(session):
             os.close(fd)
 
 
+def _need_gstreamer():
+    if not shutil.which("gst-launch-1.0"):
+        raise FileNotFoundError(errno.ENOENT, "missing", "gst-launch-1.0")
+
+
 def _private_display():
     if (os.path.exists("/.dockerenv") and os.environ.get("WAYLAND_DISPLAY") == "wayland-test"
             and os.environ.get("XDG_RUNTIME_DIR") == "/tmp/xdg"):
@@ -268,6 +275,7 @@ class Wayland:
         self.pixels = None
 
     def status(self):
+        _need_gstreamer()
         info = dict(backend="mutter-test" if self.private else "wayland")
         if self.pixels:
             info.update(width=self.pixels[0], height=self.pixels[1])
@@ -301,6 +309,7 @@ class Wayland:
         if self.session is None:
             if not connect:
                 raise RuntimeError("take a screenshot before input")
+            _need_gstreamer()
             try:
                 self.session = (_Mutter if self.private else _Portal)(self.read_only)
             except (GLib.Error, KeyError, TypeError):

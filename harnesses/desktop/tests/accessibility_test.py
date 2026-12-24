@@ -204,6 +204,12 @@ class BrowserTest(unittest.TestCase):
         on, off, tab = self.reader.look()["elements"]
         self.assertEqual((on["checked"], off["checked"], tab["selected"]), (True, False, True))
 
+    def test_a_session_without_images_gets_a_pages_controls_but_not_its_text(self):
+        self.reader.page_text = False
+        doc = self.node("document-web", "", self.node("heading", "Secret"), self.node("link", "Next"))
+        self.tree = self.node("frame", "", self.node("label", "Toolbar"), doc)
+        self.assertEqual([e["name"] for e in self.reader.look()["elements"]], ["Toolbar", "Next"])
+
     def test_what_an_editor_holds_is_not_read_as_controls(self):
         editor = self.node("section", "", self.node("heading", "secret"), states=[self.state.EDITABLE])
         self.tree = self.node("frame", "", editor)

@@ -60,7 +60,7 @@ Use a disposable guest and `read_only` for observation-only access.
 Two things stop an unattended Mac. Replacing an ad hoc signed helper loses its
 Screen Recording permission, so sign with a stable identity. And macOS 15 and
 later ask again, about monthly, whether the program may bypass the private
-window picker: until someone answers, every request is a `guard`. A managed Mac
+window picker: until someone answers, every look and action is a `guard`. A managed Mac
 can set [`forceBypassScreenCaptureAlert`](https://developer.apple.com/documentation/macos-release-notes/macos-15_1-release-notes).
 
 ## What differs from Linux

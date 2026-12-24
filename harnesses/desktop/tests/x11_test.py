@@ -164,19 +164,25 @@ class X11Test(unittest.TestCase):
             self.backend.chord(["Return"], target=target)
         self.assertFalse(self.events())
 
-    def test_connecting_releases_what_a_dead_session_left_pressed(self):
-        from Xlib.ext import xtest
-
-        dead = display.Display()
-        xtest.fake_input(dead, X.ButtonPress, 1)
-        xtest.fake_input(dead, X.KeyPress, dead.keysym_to_keycode(XK.XK_Control_L))
-        dead.sync()
-        dead.close()
+    def test_a_session_releases_what_a_dead_one_was_pressing(self):
+        dead = type(self.backend)()
+        dead.capture()
+        dead.button("left", True)
+        dead._press("Control_L", dead._resolve_keys(["Control_L"])["Control_L"])
+        dead.d.close()
         self.assertTrue(self.root.query_pointer().mask & X.Button1Mask)
-        again = type(self.backend)()
-        self.addCleanup(again.close)
-        again._check_input()
+        self.backend._check_input()
         self.assertFalse(self.root.query_pointer().mask & (X.ControlMask | X.Button1Mask))
+
+    def test_a_window_raised_under_the_pointer_changes_the_layers(self):
+        other = self.new_window("Other", 100)
+        before = self.backend.layers()
+        self.window.raise_window()
+        self.d.sync()
+        now = self.backend.layers()
+        self.assertTrue(self.backend.same_layers(before, now, [(20, 20), (250, 20)]))
+        self.assertFalse(self.backend.same_layers(before, now, [(20, 20), (150, 20)]))
+        other.destroy()
 
     def test_keys_wait_for_the_layout_they_were_looked_up_in(self):
         with patch.object(type(self.backend.root), "query_pointer", return_value=Mock(mask=1 << 13)):

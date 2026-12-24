@@ -51,6 +51,9 @@ class CompositorTest(unittest.TestCase):
         self.assertEqual([args[i + 1] for i, arg in enumerate(args) if arg == "-m"], ["ctrl", "shift"])
         # GTK 3 cannot find the last key of a keymap, which wtype makes of the keys it is given.
         self.assertGreater(args.index("-p"), args.index("-k"))
+        # wtype cannot shift a letter it presses as a key.
+        self.dev.chord(["Shift_L", "g"])
+        self.assertEqual(self.proc.call_args.args[0], ("wtype", "-s", "12", "G", "-s", "12"))
         self.proc.return_value = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"Unknown key 'Bogus'\n")
         with self.assertRaisesRegex(ValueError, "Bogus"):
             self.dev.chord(["Bogus"])

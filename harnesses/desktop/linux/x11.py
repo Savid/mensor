@@ -7,7 +7,7 @@ import time
 
 
 class X11:
-    def __init__(self, read_only=False):
+    def __init__(self):
         if not os.getenv("DISPLAY"):
             raise RuntimeError("X11 requires DISPLAY")
         try:
@@ -27,20 +27,22 @@ class X11:
         self.seen = {}
         self.atoms = {}
         self.captured_size = None
-        if self.xtest and not read_only:
-            self._release_leftovers()
+    def _claim(self, *keys):
+        """Leave word on the server of what this session holds or is about to press."""
+        from Xlib import Xatom
+        # Keycodes stop at 255. Buttons are counted from there.
+        codes = {*keys, *self.held.values(), *(256 + self._buttons[name] for name in self.buttons)}
+        self.root.change_property(self._atom("_MENSOR_PRESSED"), Xatom.CARDINAL, 32, sorted(codes))
 
     def _release_leftovers(self):
-        # The server keeps an XTEST key or button down after its client has died. Only
-        # the XTEST devices are released: what a person holds is on a device of its own.
-        from Xlib import X
-        for index, byte in enumerate(self.d.query_keymap()):
-            for bit in range(8):
-                if byte >> bit & 1:
-                    self._send(X.KeyRelease, index * 8 + bit)
-        for button in range(1, 6):
-            if self.root.query_pointer().mask >> 7 + button & 1:
-                self._send(X.ButtonRelease, button)
+        # The server keeps an XTEST key or button down after its client has died. Release what
+        # a dead session said it was pressing and nothing else: a person may hold the rest.
+        from Xlib import X, Xatom
+        left = self._property(self.root, "_MENSOR_PRESSED", Xatom.CARDINAL, 256)
+        for code in left:
+            self._send(X.KeyRelease if code < 256 else X.ButtonRelease, code % 256)
+        if left:
+            self._claim()
 
     def _size(self):
         geom = self.root.get_geometry()
@@ -76,6 +78,8 @@ class X11:
         return out.getvalue()
 
     def _check_input(self):
+        if not self.held and not self.buttons:
+            self._release_leftovers()
         # Do not combine our events with someone else's held keys/buttons.
         keys = self.d.query_keymap()
         for code in self.held.values():
@@ -117,11 +121,13 @@ class X11:
             self._check_input()
             if name in self.buttons:
                 raise RuntimeError("button already pressed")
-            self._send(X.ButtonPress, code)
             self.buttons.add(name)
+            self._claim()
+            self._send(X.ButtonPress, code)
         elif name in self.buttons:
             self._send(X.ButtonRelease, code)
             self.buttons.remove(name)
+            self._claim()
 
     def scroll(self, dx, dy):
         from Xlib import X
@@ -174,6 +180,7 @@ class X11:
     def _press(self, name, code):
         from Xlib import X
         self.held[name] = code
+        self._claim()
         self._send(X.KeyPress, code)
 
     def key(self, name, pressed):
@@ -185,6 +192,7 @@ class X11:
             # Always release the original keycode, even after a layout change.
             self._send(X.KeyRelease, self.held[name])
             del self.held[name]
+            self._claim()
 
     def _atom(self, name):
         if name not in self.atoms:
@@ -262,7 +270,7 @@ class X11:
     def _text(raw):
         if not isinstance(raw, bytes):
             return ""
-        return "".join(c if c.isprintable() else " " for c in raw.decode("utf-8", "replace"))[:200]
+        return "".join(c if c.isprintable() else " " for c in raw.decode("utf-8", "replace"))[:256]
 
     def _describe(self, window, active):
         from Xlib import X, Xatom
@@ -314,6 +322,25 @@ class X11:
             except error.BadWindow:
                 pass
         return dict(id="", app="", title="", pid=None)
+
+    def layers(self):
+        """Every window on the screen, top first, with its bounds. A menu is one too."""
+        from Xlib import X, error
+        result = []
+        for window in reversed(self.root.query_tree().children[-512:]):
+            try:
+                if window.get_attributes().map_state == X.IsViewable:
+                    g = window.get_geometry()
+                    result.append((window.id, g.x, g.y, g.x + g.width, g.y + g.height))
+            except (error.BadWindow, error.BadDrawable):
+                continue
+        return result
+
+    @staticmethod
+    def same_layers(before, now, points):
+        def top(layers, x, y):
+            return next((w for w, left, up, right, down in layers if left <= x < right and up <= y < down), None)
+        return all(top(before, x, y) == top(now, x, y) for x, y in points)
 
     def client_bounds(self, foreground):
         """Return the client rectangle in root coordinates if entirely on screen."""
@@ -396,6 +423,7 @@ class X11:
             for start in range(0, len(text), 32):
                 if start:
                     check(continuing=True)
+                self._claim(shift, *(codes[ord(char)][0] for char in text[start:start + 32]))
                 for char in text[start:start + 32]:
                     code, shifted = codes[ord(char)]
                     if shifted:
@@ -404,6 +432,7 @@ class X11:
                     xtest.fake_input(self.d, X.KeyRelease, code)
                     if shifted:
                         xtest.fake_input(self.d, X.KeyRelease, shift)
+                self._claim()
                 self.d.sync()
             if submit:
                 time.sleep(.04)

@@ -62,9 +62,9 @@ def display():
     global visual
     if visual is None:
         if direct:
-            visual = load("wlroots")[backend.title()]()
+            visual = load("wlroots")[backend.title()](read_only=readonly)
         elif backend == "x11":
-            visual = load("x11")["X11"](read_only=readonly)
+            visual = load("x11")["X11"]()
         else:
             visual = load("wayland")["Wayland"](private=private, read_only=readonly)
     return visual
@@ -73,9 +73,10 @@ def display():
 def accessibility():
     global tree
     if tree is None:
-        foreground = display().active if managed else None
+        foreground = (lambda: display().active()) if managed else None
         headless = private and os.environ.get("WAYLAND_DISPLAY") == "wayland-test"
-        tree = load("accessibility")["Accessibility"](headless=headless, foreground=foreground)
+        tree = load("accessibility")["Accessibility"](headless=headless, foreground=foreground,
+                                                      page_text=images)
     return tree
 
 
@@ -223,6 +224,8 @@ class Frame(NamedTuple):
     foreground: dict | None
     pixels: object
     field: InputTarget | None
+    screen: str | None
+    layers: list | None
 
 
 def input_target(foreground, *, continuing=False):
@@ -250,6 +253,9 @@ def snapshot(args):
     frame = None
     before = active() if local_capture else None
     field = input_target(before)
+    # Read before the image, so that a change in between makes the frame stale, not wrong.
+    screen = accessibility().terminal_screen() if field and field.role == "terminal" else None
+    layers = display().layers() if managed else None
     im = pixels()
     native = im.size
     pixels_seen = im.copy()
@@ -276,7 +282,7 @@ def snapshot(args):
     if output.tell() > 3 * 1024**2:
         raise RuntimeError("image too large, request a smaller size")
     token = f"f{next(frame_ids)}{secrets.randbelow(100_000_000):08d}"
-    frame = Frame(token, im.size, native, foreground, pixels_seen, field)
+    frame = Frame(token, im.size, native, foreground, pixels_seen, field, screen, layers)
     facts = dict(frame=token, width=im.width, height=im.height,
                  native_width=native[0], native_height=native[1])
     if field and field.role == "terminal":
@@ -326,8 +332,16 @@ def unchanged(now, expected, field):
         return False
     if field and field.role == "terminal" and field.bounds:
         now, expected = now.crop(field.bounds), expected.crop(field.bounds)
-    box = ImageChops.difference(now, expected).getbbox()
-    return box is None or (box[2] - box[0] <= 16 and box[3] - box[1] <= 32)
+    delta = ImageChops.difference(now, expected)
+    box = delta.getbbox()
+    if box is None:
+        return True
+    if box[2] - box[0] > 16 or box[3] - box[1] > 32:
+        return False
+    # A caret fills its bounds. Another letter, or a marker that moved, does not.
+    red, green, blue = delta.crop(box).split()
+    changed = ImageChops.lighter(red, ImageChops.lighter(green, blue)).histogram()
+    return sum(changed[1:]) >= .85 * sum(changed)
 
 
 class TargetChanged(ValueError):
@@ -345,7 +359,7 @@ def raw(cmd, args, insert_deadline):
     if frame is None or args.get("frame") != frame.token:
         raise TargetChanged(("frame expired while the screen was idle" if lapsed else
                              "frame already used or replaced") + ", take a screenshot")
-    _, (w, h), (nw, nh), foreground, observed, field = frame
+    _, (w, h), (nw, nh), foreground, observed, field, screen, layers = frame
 
     def point(prefix=""):
         x, y = args[prefix + "x"], args[prefix + "y"]
@@ -385,12 +399,15 @@ def raw(cmd, args, insert_deadline):
     if private or points or not field or field.role == "terminal" or (cmd == "key" and len(keys) > 1):
         now = pixels()
         if points:
-            if not targets["same_region"](observed, now, points):
+            if (not targets["same_region"](observed, now, points)
+                    or managed and not dev.same_layers(layers, dev.layers(), points)):
                 raise TargetChanged("pointer target changed, take a new screenshot")
         elif not unchanged(now, observed, field):
             raise TargetChanged("screen changed, take a new screenshot")
     if local_capture and not points:
         check_field(TargetChanged)
+        if screen is not None and accessibility().terminal_screen() != screen:
+            raise TargetChanged("terminal output changed, take a new screenshot")
     if active() != foreground:
         raise TargetChanged("active window changed, take a new screenshot")
     if cmd == "insert":

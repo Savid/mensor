@@ -61,6 +61,13 @@ const TOLD: [&str; 15] = [
     "native_height",
 ];
 
+/// A name in quotes. Neither a line break nor a mark that reorders text gets out of them.
+fn quoted(name: &Value) -> String {
+    let hidden =
+        |c: char| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    name.to_string().replace(hidden, " ")
+}
+
 /// One window, tab, application or control: its ID, what it is, its name and state.
 fn row(item: &Value) -> String {
     let text = |key: &str| item[key].as_str().unwrap_or_default();
@@ -71,13 +78,13 @@ fn row(item: &Value) -> String {
         if word.chars().all(plain) {
             words.extend((!word.is_empty()).then(|| word.to_owned()));
         } else {
-            words.push(json!(word).to_string());
+            words.push(quoted(&json!(word)));
         }
     }
     let name = [&item["title"], &item["name"]]
         .into_iter()
         .find(|name| name.is_string());
-    words.push(name.unwrap_or(&json!("")).to_string());
+    words.push(quoted(name.unwrap_or(&json!(""))));
     if !matches!(text("kind"), "" | "normal") {
         words.push(text("kind").to_owned());
     }
@@ -111,7 +118,7 @@ fn view(facts: &mut serde_json::Map<String, Value>, detail: &str) -> String {
     let elements = facts.remove("elements");
     if elements.is_some() {
         if let (Some(app), Some(title)) = (facts.get("app"), facts.get("title")) {
-            lines.push(format!("{app} — {title}"));
+            lines.push(format!("{} — {}", quoted(app), quoted(title)));
         } else if !detail.is_empty() {
             // A dialog can obscure the document and leave no window metadata.
             lines.push(detail.to_owned());
@@ -222,7 +229,8 @@ impl Harness for Desktop {
     const ABOUT: &'static str =
         "A shared desktop. Look for accessible elements or take a screenshot before input.";
     const STOPS: &'static str = "End this session with the desktop. Its windows are left as they are, but an \
-app it opened may close if an action is still under way.";
+app it opened may close if an action is still under way, and a GTK 3 app may freeze if a dialog \
+that activate opened is still open: answer it first.";
 
     fn commands() -> Vec<Spec> {
         spec::commands()

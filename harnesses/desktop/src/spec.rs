@@ -97,7 +97,7 @@ pub(super) fn commands() -> Vec<Spec> {
         navigate(),
         Spec::new(
             "look",
-            "Read the active window's controls, with an ID each, and a focused terminal's text. IDs last until the next input.",
+            "Read the active window's controls, with an ID each, and a focused terminal's text. IDs last until the next input or wait.",
         ),
         close(),
         Spec::new("focus", "Bring a window from state to the front.")
@@ -131,13 +131,13 @@ pub(super) fn commands() -> Vec<Spec> {
         .operand("text")
         .field(Field::int(
             "timeout",
-            "Maximum milliseconds, default 3000. The session may cap this.",
+            "Maximum milliseconds, default 3000. The session may cap this. A slow application can add seconds.",
             1,
             15000,
         )),
         Spec::new(
             "screenshot",
-            "See the screen. The frame it returns is what click, key, insert and the others need. Actions return a new one themselves.",
+            "See the screen. The frame it returns is what click, key, insert and the others need. They return a new one themselves.",
         )
         .field(Field::int(
             "size",
@@ -170,7 +170,7 @@ pub(super) fn commands() -> Vec<Spec> {
             "Press Return after inserting one line in the same window.",
         ))
         .operand("text"),
-        Spec::new("release", "Drop the connection and screen lock."),
+        Spec::new("release", "Give up the screen and end the connection to it. Close a dialog that activate opened first: a GTK 3 app can freeze without it."),
     ]
 }
 

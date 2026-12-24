@@ -34,6 +34,9 @@ class Hyprland:
     def active(self):
         return dict(id="0x1", pid=123, app="example", title="Example")
     def workspace(self): return "1"
+    def layers(self): return []
+    @staticmethod
+    def same_layers(before, now, points): return before == now
     def windows(self): return [self.active()]
     def focus(self, ident): pass
     def chord(self, keys): pass
@@ -59,6 +62,7 @@ class Input(unittest.TestCase):
     def active(self): return None
     def look(self, terminal_text=False): raise RuntimeError("no tree")
     def enabled(self): return True
+    def terminal_screen(self): return None
     def focused_input(self, pid):
         self.calls += 1
         return """ + field + "\n" + extra
@@ -352,6 +356,26 @@ Atspi.init()
     def test_short_prompt_under_the_global_motion_limit_blocks_typing(self):
         self.terminal("(10, 10, 310, 210)", DISPLAY.replace("285, 200", "150, 100"))
         self.call("insert", "changed", frame=self.shot(), text="hello")
+
+    def test_a_letter_or_a_marker_the_size_of_a_caret_blocks_typing(self):
+        # Two strokes of a glyph, with nothing between them.
+        glyph = DISPLAY.replace('im.paste("white", (120, 90, 285, 200))',
+                                'im.paste("white", (120, 90, 122, 100)); im.paste("white", (126, 90, 128, 100))')
+        self.terminal("(10, 10, 310, 210)", glyph)
+        self.call("key", "changed", frame=self.shot(), key="Return")
+
+    def test_another_line_in_the_terminal_blocks_input_however_small_it_looks(self):
+        self.begin(backend="x11", field='("terminal", "term")', display=DISPLAY.replace("if self.calls % 2:", "if False:")
+                   + "    def client_bounds(self, foreground): return None\n", extra="""
+    screens = iter(["Erase sda?", "Erase sdb?"])
+    def terminal_screen(self): return next(self.screens, "Erase sdb?")
+""")
+        self.call("key", "changed", frame=self.shot(), key="Return")
+
+    def test_another_window_under_the_pointer_blocks_a_click(self):
+        self.begin(display=DISPLAY.replace("if self.calls % 2:", "if False:").replace(
+            "def layers(self): return []", "def layers(self): return self.calls"))
+        self.call("click", "changed", frame=self.shot(), x=5, y=5)
 
     def test_unknown_field_rejects_a_short_prompt_before_submit(self):
         self.begin(field="None", display=DISPLAY.replace("285, 200", "150, 100"))
