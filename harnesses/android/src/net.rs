@@ -47,7 +47,7 @@ const FRONT: Duration = Duration::from_millis(500);
 /// How long a launch of Chrome waits for the recorder to be ready, and a stop for it to let go.
 const READY: Duration = Duration::from_millis(1500);
 const STOP: Duration = Duration::from_secs(1);
-/// How long a request answered may go without its end before it is kept as it is.
+/// How long a request answered may go with no more of it told before it is kept as it is.
 const STALE: Duration = Duration::from_secs(10);
 /// The most characters of an address in a listed line.
 const URL_LISTED: usize = 200;
@@ -358,7 +358,7 @@ fn frame(buf: &[u8]) -> Result<Option<Frame>, String> {
 #[derive(Default)]
 struct Pending {
     order: u64,
-    /// When it was first heard of.
+    /// When it was last heard of.
     since: Option<Instant>,
     at: Option<u64>,
     kind: String,
@@ -366,8 +366,9 @@ struct Pending {
     /// The headers as sent, cookies and all; the request's own lack some.
     sent: Option<Value>,
     response: Map<String, Value>,
-    /// The headers as received, `set-cookie` and all.
+    /// The headers as received, `set-cookie` and all; and whether Chrome says they come, which may be after the end.
     received: Option<Value>,
+    extra: bool,
     post: Option<String>,
     body: Option<(String, bool)>,
     /// Bytes on the wire, once it finished.
@@ -375,6 +376,13 @@ struct Pending {
     error: Option<String>,
     /// Calls for its body and post data still unanswered.
     waiting: u32,
+}
+
+impl Pending {
+    /// Whether it ended, and nothing more of it is to come.
+    fn whole(&self) -> bool {
+        self.finished.is_some() && self.waiting == 0 && !(self.extra && self.received.is_none())
+    }
 }
 
 /// What a call to the tab was for.
@@ -454,15 +462,24 @@ impl Tab {
             })
     }
 
-    /// Requests answered whose end was never told by [`STALE`] after they were first heard of, as a page's own
-    /// when its tab was reached as it loaded: kept as they are.
+    /// What the headers told under `id` are of: the redirect before it, while that waits for its own.
+    fn told_of(&self, id: &str) -> String {
+        let hop = hop_of(id);
+        if self.pending.contains_key(&hop) {
+            hop
+        } else {
+            id.to_owned()
+        }
+    }
+
+    /// Requests answered whose end was never told by [`STALE`] after they were last heard of, as a page's own when
+    /// its tab was reached as it loaded: kept as they are.
     fn stale(&mut self, now: Instant) -> Vec<Value> {
         let old: Vec<String> = self
             .pending
             .iter()
             .filter(|(_, p)| {
                 !p.response.is_empty()
-                    && p.finished.is_none()
                     && p.waiting == 0
                     && p.since
                         .is_some_and(|since| now.saturating_duration_since(since) >= STALE)
@@ -520,7 +537,7 @@ impl Tab {
                         .map(str::to_owned);
                 }
             }
-            if p.waiting == 0 && p.finished.is_some() {
+            if p.whole() {
                 done.extend(self.finish(&request));
             }
             return Ok(done);
@@ -547,7 +564,13 @@ impl Tab {
                     let hop = self.entry(id);
                     hop.response = redirect;
                     hop.finished = Some(0);
-                    done.extend(self.finish(id));
+                    hop.extra = params.get("redirectHasExtraInfo") == Some(&Value::Bool(true));
+                    if hop.whole() {
+                        done.extend(self.finish(id));
+                    } else if let Some(hop) = self.pending.remove(id) {
+                        done.extend(self.finish(&hop_of(id)));
+                        self.pending.insert(hop_of(id), hop);
+                    }
                 }
                 let p = self.entry(id);
                 p.request = object("request").unwrap_or_default();
@@ -562,11 +585,14 @@ impl Tab {
                     .map(|s| whole(s * 1000.0));
             }
             "Network.requestWillBeSentExtraInfo" => {
-                self.entry(id).sent = params.get("headers").cloned();
+                let key = self.told_of(id);
+                self.entry(&key).sent = params.get("headers").cloned();
             }
             "Network.responseReceived" => {
                 let p = self.entry(id);
+                p.since = Some(Instant::now());
                 p.response = object("response").unwrap_or_default();
+                p.extra = params.get("hasExtraInfo") == Some(&Value::Bool(true));
                 if p.kind.is_empty() {
                     p.kind = params
                         .get("type")
@@ -576,7 +602,17 @@ impl Tab {
                 }
             }
             "Network.responseReceivedExtraInfo" => {
-                self.entry(id).received = params.get("headers").cloned();
+                let key = self.told_of(id);
+                let p = self.entry(&key);
+                p.received = params.get("headers").cloned();
+                if p.whole() {
+                    done.extend(self.finish(&key));
+                }
+            }
+            "Network.dataReceived" => {
+                if let Some(p) = self.pending.get_mut(id) {
+                    p.since = Some(Instant::now());
+                }
             }
             "Network.loadingFinished" => {
                 let length = params
@@ -617,7 +653,7 @@ impl Tab {
                     why.to_owned()
                 });
                 p.finished = Some(0);
-                if p.waiting == 0 {
+                if p.whole() {
                     done.extend(self.finish(id));
                 }
             }
@@ -705,6 +741,11 @@ impl Tab {
         put("error", p.error.map(Value::from));
         Some(Value::Object(record))
     }
+}
+
+/// What a redirect that waits for its headers is known by, while its request goes on under `id`.
+fn hop_of(id: &str) -> String {
+    format!("{id} redirected")
 }
 
 /// The largest index at most `at` that starts a character of `s`.
@@ -811,7 +852,9 @@ impl Recorder {
         if !open {
             if self.browser.is_some() {
                 self.let_go("Chrome left the front before its end");
-                self.state("off: Chrome is not in front");
+                self.state(
+                    "off: Chrome was not in front when last seen, or that was over 2 minutes ago",
+                );
             }
             return Some(OFF);
         }
@@ -1055,6 +1098,9 @@ impl Store {
         if self.loaded {
             return Ok(());
         }
+        // A load that failed part-way is begun again.
+        self.segments.clear();
+        self.index.clear();
         fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let mut numbers: Vec<u64> = fs::read_dir(&self.dir)
             .map_err(|e| e.to_string())?
@@ -1125,8 +1171,12 @@ impl Store {
             .append(true)
             .open(self.path(segment))
             .map_err(|e| e.to_string())?;
-        file.write_all(&line).map_err(|e| e.to_string())?;
         let offset = self.segments.back().map_or(0, |&(_, size)| size);
+        if let Err(e) = file.write_all(&line) {
+            // As on a full disk: the part written would shift every record after it.
+            let _ = file.set_len(offset);
+            return Err(e.to_string());
+        }
         if let Some(last) = self.segments.back_mut() {
             last.1 += len;
         }
@@ -1347,9 +1397,11 @@ mod tests {
                 // A redirect: its hop is kept apart, then the page it led to.
                 event("Network.requestWillBeSent", json!({"requestId": "2", "type": "Document", "wallTime": 1001.0,
                     "request": {"method": "GET", "url": "http://example.org/", "headers": {}}})),
-                event("Network.requestWillBeSent", json!({"requestId": "2", "type": "Document", "wallTime": 1001.5,
+                event("Network.requestWillBeSent", json!({"requestId": "2", "type": "Document", "wallTime": 1001.5, "redirectHasExtraInfo": true,
                     "redirectResponse": {"url": "http://example.org/", "status": 301, "statusText": "Moved", "headers": {"Location": "https://example.org/"}},
                     "request": {"method": "GET", "url": "https://example.org/", "headers": {}}})),
+                // The hop's own headers, told after the redirect.
+                event("Network.responseReceivedExtraInfo", json!({"requestId": "2", "headers": {"Set-Cookie": "hop=1"}})),
                 event("Network.loadingFailed", json!({"requestId": "2", "errorText": "net::ERR_ABORTED", "canceled": true})),
                 // The page's own answer, its end never told, as when the tab was reached as it loaded.
                 event("Network.responseReceived", json!({"requestId": "3", "type": "Document",
@@ -1397,6 +1449,8 @@ mod tests {
                 (3, "https://example.org/api".to_owned(), Some(200)),
             ]
         );
+        let hop = store.get(1).unwrap();
+        assert_eq!(hop["response_headers"]["Set-Cookie"], "hop=1");
         let api = store.get(3).unwrap();
         assert_eq!(api["request_headers"]["Cookie"], "session=s3cret");
         assert_eq!(api["post_data"], "name=tester");
