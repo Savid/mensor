@@ -196,9 +196,12 @@ impl Session<'_> {
         let vt = &self.p.vt;
         let y = vt.cursor().y;
         let first = (0..y).rev().take_while(|y| vt.wrapped(*y)).last();
-        let line: String = (first.unwrap_or(y)..=y)
-            .flat_map(|y| vt.grid().row(y))
-            .collect();
+        let mut line = String::new();
+        let mut row = String::new();
+        for y in first.unwrap_or(y)..=y {
+            vt.grid().row_text(y, &mut row);
+            line.push_str(&row);
+        }
         line.trim_end().to_owned()
     }
 

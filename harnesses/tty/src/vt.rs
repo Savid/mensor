@@ -7,7 +7,9 @@
 
 use std::collections::VecDeque;
 
-use crate::grid::{BLANK, Grid, Pos};
+use unicode_width::UnicodeWidthChar;
+
+use crate::grid::{Cell, Grid, Pos};
 
 /// Longest escape sequence kept; a longer one is dropped. It also bounds the parameters one sequence carries.
 const ESCAPE_MAX: usize = 64;
@@ -81,18 +83,32 @@ enum Text {
     Ignored,
 }
 
+/// The main screen, kept while a full-screen program shows the alternate one.
+struct Main {
+    grid: Grid,
+    wraps: Vec<bool>,
+    cursor: Pos,
+}
+
 /// The emulator: a grid, a cursor and the parser state between `feed` calls.
-#[derive(Clone)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "each is a terminal mode or parser state that changes on its own"
 )]
 pub struct Vt {
     grid: Grid,
+    /// The main screen, while the alternate one shows.
+    main: Option<Main>,
     cursor: Pos,
     top: u16,
     bottom: u16,
+    /// The last column is filled, so the next character goes on in the next row, unless `autowrap` is off.
     wrap: bool,
+    autowrap: bool,
+    /// Characters push the rest of the row along rather than overwrite it.
+    insert: bool,
+    /// The last character drawn, which a program may ask to repeat.
+    last: Option<char>,
     saved: Pos,
     dec: bool,
     escaping: bool,
@@ -122,9 +138,13 @@ impl Vt {
             bottom: grid.rows() - 1,
             wraps: vec![false; usize::from(grid.rows())],
             grid,
+            main: None,
             cursor: Pos::new(0, 0),
             top: 0,
             wrap: false,
+            autowrap: true,
+            insert: false,
+            last: None,
             saved: Pos::new(0, 0),
             dec: false,
             escaping: false,
@@ -164,6 +184,11 @@ impl Vt {
     /// The screen's cells.
     pub fn grid(&self) -> &Grid {
         &self.grid
+    }
+
+    /// Whether the alternate screen shows, as it does while a full-screen program runs.
+    pub fn alternate(&self) -> bool {
+        self.main.is_some()
     }
 
     /// Where the cursor is.
@@ -314,22 +339,58 @@ impl Vt {
         self.cursor = Pos::new(y, x);
     }
 
+    /// The row `n` above the cursor, stopping at the top of the scroll region when it is not above it already.
+    fn above(&self, n: usize) -> usize {
+        let y = self.cursor.y;
+        let stop = if y < self.top { 0 } else { self.top };
+        usize::from(y).saturating_sub(n).max(usize::from(stop))
+    }
+
+    /// The row `n` below, likewise.
+    fn below(&self, n: usize) -> usize {
+        let y = self.cursor.y;
+        let stop = if y > self.bottom {
+            self.last_row()
+        } else {
+            self.bottom
+        };
+        usize::from(y).saturating_add(n).min(usize::from(stop))
+    }
+
     fn put(&mut self, ch: char) {
         let ch = if self.dec { dec_graphics(ch) } else { ch };
-        if self.wrap {
+        // A control of the C1 set, which takes no column and combines with nothing, is not drawn.
+        let Some(width) = ch.width() else { return };
+        let cols = usize::from(self.grid.cols());
+        if width == 0 {
+            // A pending wrap means the character before is in the cursor's own column.
+            let x = self.cursor.x + u16::from(self.wrap);
+            self.grid.mark(self.cursor.y, x, ch);
+            return;
+        }
+        if self.autowrap && (self.wrap || usize::from(self.cursor.x) + width > cols) {
             self.set_wrapped(self.cursor.y, true);
             self.cursor.x = 0;
             self.linefeed();
         }
-        let (y, x) = (self.cursor.y, self.cursor.x);
-        if let Some(cell) = self.grid.row_mut(y).get_mut(usize::from(x)) {
-            *cell = ch;
+        let y = self.cursor.y;
+        let x = usize::from(self.cursor.x).min(cols - width);
+        if self.insert {
+            self.shift_row(y, x, width, false);
         }
-        if x == self.last_col() {
+        self.grid.part(y, x);
+        self.grid.part(y, x + width);
+        if let Some(cells) = self.grid.row_mut(y).get_mut(x..x + width) {
+            cells.fill(Cell::TAIL);
+            cells[0] = Cell::of(Some(ch));
+        }
+        self.last = Some(ch);
+        if x + width == cols {
             self.set_wrapped(y, false);
             self.wrap = true;
+            self.cursor.x = self.last_col();
         } else {
-            self.cursor.x += 1;
+            self.move_to(usize::from(y), x + width);
         }
     }
 
@@ -371,10 +432,49 @@ impl Vt {
         if x1 >= usize::from(self.grid.cols()) {
             self.set_wrapped(y, false);
         }
+        self.grid.part(y, x0);
+        self.grid.part(y, x1);
         let row = self.grid.row_mut(y);
         let x1 = x1.min(row.len());
         if let Some(cells) = row.get_mut(x0.min(x1)..x1) {
-            cells.fill(BLANK);
+            cells.fill(Cell::BLANK);
+        }
+    }
+
+    /// Moves what row `y` holds from column `x` on by `n` columns, to the left or the right; what passes the end is lost.
+    fn shift_row(&mut self, y: u16, x: usize, n: usize, left: bool) {
+        let cols = usize::from(self.grid.cols());
+        let n = n.min(cols - x);
+        self.grid.part(y, x);
+        self.grid.part(y, if left { x + n } else { cols - n });
+        if let Some(rest) = self.grid.row_mut(y).get_mut(x..) {
+            shift(rest, n, left, &Cell::BLANK);
+        }
+    }
+
+    /// Shows the alternate screen, blank, or the main one again as it was left.
+    fn show_alternate(&mut self, alternate: bool) {
+        if alternate && self.main.is_none() {
+            let grid = Grid::new(self.grid.rows(), self.grid.cols());
+            let wraps = vec![false; self.wraps.len()];
+            self.main = Some(Main {
+                grid: std::mem::replace(&mut self.grid, grid),
+                wraps: std::mem::replace(&mut self.wraps, wraps),
+                cursor: self.cursor,
+            });
+        } else if !alternate && let Some(main) = self.main.take() {
+            self.grid = main.grid;
+            self.wraps = main.wraps;
+            self.cursor = main.cursor;
+        }
+    }
+
+    /// Sets or clears one of the private modes (`CSI ? … h` and `l`).
+    fn private_mode(&mut self, mode: u32, on: bool) {
+        match mode {
+            7 => self.autowrap = on,
+            47 | 1047 | 1049 => self.show_alternate(on),
+            _ => {}
         }
     }
 
@@ -385,14 +485,15 @@ impl Vt {
     }
 
     /// Scrolls the rows from `top` to the bottom of the scroll region up by `n`, or down when not `up`, blanking
-    /// the rows uncovered. Rows scrolled off the top of the whole screen are kept for `take_scrolled`.
+    /// the rows uncovered. Rows scrolled off the top of the main screen are kept for `take_scrolled`; a full-screen
+    /// program's are its own to show again.
     fn scroll(&mut self, top: u16, n: usize, up: bool) {
         let bottom = self.bottom;
         if top > bottom {
             return;
         }
         let n = n.min(usize::from(bottom - top) + 1);
-        if up && top == 0 {
+        if up && top == 0 && self.main.is_none() {
             let mut row = String::new();
             for y in (0..=bottom).take(n) {
                 self.grid.row_text(y, &mut row);
@@ -405,9 +506,9 @@ impl Vt {
         }
         let cols = usize::from(self.grid.cols());
         let rows = self.grid.rows_mut(top, bottom);
-        shift(rows, n * cols, up, BLANK);
+        shift(rows, n * cols, up, &Cell::BLANK);
         if let Some(wraps) = self.wraps.get_mut(usize::from(top)..=usize::from(bottom)) {
-            shift(wraps, n, up, false);
+            shift(wraps, n, up, &false);
         }
     }
 
@@ -467,12 +568,12 @@ impl Vt {
         let n = p.get(0).max(1) as usize;
         match (final_byte, p.private) {
             (b'H' | b'f', None) => self.move_to(n - 1, p.get(1).max(1) as usize - 1),
-            (b'A', None) => self.move_to(y.saturating_sub(n), x),
-            (b'B', None) => self.move_to(y.saturating_add(n), x),
+            (b'A', None) => self.move_to(self.above(n), x),
+            (b'B', None) => self.move_to(self.below(n), x),
             (b'C', None) => self.move_to(y, x.saturating_add(n)),
             (b'D', None) => self.move_to(y, x.saturating_sub(n)),
-            (b'E', None) => self.move_to(y.saturating_add(n), 0),
-            (b'F', None) => self.move_to(y.saturating_sub(n), 0),
+            (b'E', None) => self.move_to(self.below(n), 0),
+            (b'F', None) => self.move_to(self.above(n), 0),
             (b'G' | b'`', None) => self.move_to(y, n - 1),
             (b'd', None) => self.move_to(n - 1, x),
             // Erasing below from home clears the whole screen.
@@ -485,6 +586,8 @@ impl Vt {
                     self.blank_rows(0, cy);
                     self.blank(cy, 0, x + 1);
                 }
+                // 3 clears what has scrolled off, not the screen.
+                3 => {}
                 _ => self.blank_rows(0, rows),
             },
             (b'K', None) => match p.get(0) {
@@ -512,20 +615,26 @@ impl Vt {
                 self.cursor.x = 0;
             }
             (b'S' | b'T', None) => self.scroll(self.top, n, final_byte == b'S'),
-            (b'P' | b'@', None) => {
-                let row = self.grid.row_mut(cy);
-                if let Some(rest) = row.get_mut(x..) {
-                    shift(rest, n, final_byte == b'P', BLANK);
+            (b'P' | b'@', None) => self.shift_row(cy, x, n, final_byte == b'P'),
+            // The last character, `n` times more, as `xterm` in terminfo offers (`rep`).
+            (b'b', None) => {
+                if let Some(ch) = self.last {
+                    let dec = std::mem::take(&mut self.dec);
+                    for _ in 0..n.min(usize::from(rows) * usize::from(self.grid.cols())) {
+                        self.put(ch);
+                    }
+                    self.dec = dec;
                 }
             }
+            (b'Z', None) => self.move_to(y, (x.div_ceil(8)).saturating_sub(n) * 8),
+            (b's', None) => self.saved = self.cursor,
+            (b'u', None) => self.cursor = self.saved,
+            (b'h' | b'l', None) if p.nums[..p.len].contains(&4) => self.insert = final_byte == b'h',
             (b'X', None) => self.blank(cy, x, x.saturating_add(n)),
-            // Entering or leaving the alternate screen shows a blank one.
-            (b'h' | b'l', Some(b'?'))
-                if p.nums[..p.len]
-                    .iter()
-                    .any(|m| matches!(m, 47 | 1047 | 1049)) =>
-            {
-                self.blank_rows(0, rows);
+            (b'h' | b'l', Some(b'?')) => {
+                for &mode in &p.nums[..p.len] {
+                    self.private_mode(mode, final_byte == b'h');
+                }
             }
             // Device status: 5 asks whether the terminal is well, 6 where the cursor is.
             (b'n', None) => match p.get(0) {
@@ -545,15 +654,15 @@ impl Vt {
 
 /// Moves `items` `n` places toward the start when `to_start`, else toward the end, filling the places left with
 /// `blank`.
-fn shift<T: Copy>(items: &mut [T], n: usize, to_start: bool, blank: T) {
+fn shift<T: Clone>(items: &mut [T], n: usize, to_start: bool, blank: &T) {
     let len = items.len();
     let n = n.min(len);
     if to_start {
         items.rotate_left(n);
-        items[len - n..].fill(blank);
+        items[len - n..].fill(blank.clone());
     } else {
         items.rotate_right(n);
-        items[..n].fill(blank);
+        items[..n].fill(blank.clone());
     }
 }
 
@@ -572,7 +681,7 @@ mod tests {
     }
 
     fn cell(vt: &Vt, y: u16, x: u16) -> char {
-        vt.grid().row(y)[usize::from(x)]
+        line(vt, y).chars().nth(usize::from(x)).unwrap()
     }
 
     #[test]
@@ -744,12 +853,41 @@ mod tests {
     }
 
     #[test]
-    fn alternate_screen_clears() {
-        let mut vt = vt();
-        vt.feed(b"\x1b[2Jabc\x1b[?1049h");
-        assert!(line(&vt, 0).trim().is_empty());
-        vt.feed(b"\x1b[?25l\x1b[1;1Hq\x1b[?1049l");
-        assert!(line(&vt, 0).trim().is_empty());
+    fn a_full_screen_program_leaves_the_main_screen_as_it_was() {
+        let mut vt = Vt::new(3, 20);
+        vt.feed(b"$ vim\r\n\x1b[?1049h");
+        assert!(vt.alternate());
+        assert_eq!(vt.grid().text(), "");
+        vt.feed(b"\x1b[Hone\r\ntwo\r\nthree\r\nfour\x1b[?1049l");
+        assert!(!vt.alternate());
+        assert_eq!(vt.grid().text(), "$ vim\n");
+        assert_eq!(vt.cursor(), Pos::new(1, 0));
+        // What scrolled off its screen is not the shell's output.
+        assert!(vt.take_scrolled().0.is_empty());
+    }
+
+    #[test]
+    fn wide_and_combining_characters_take_the_columns_they_do_in_a_terminal() {
+        let mut vt = Vt::new(3, 10);
+        vt.feed("日本e\u{301}x\x1b[1;6H!".as_bytes());
+        assert_eq!(vt.grid().text(), "日本e\u{301}!\n");
+        // One that does not fit in the last column goes on in the next row.
+        vt.feed("\x1b[1;10H語".as_bytes());
+        assert_eq!(vt.cursor(), Pos::new(1, 2));
+        // Half of one cannot stay when the other half is written over.
+        vt.feed(b"\x1b[1;2Ha\x1b[1;3Hb");
+        assert_eq!(vt.grid().text(), " ab e\u{301}!\n語\n");
+    }
+
+    #[test]
+    fn what_terminfo_offers_for_xterm_is_drawn() {
+        let mut vt = Vt::new(3, 20);
+        // rep, cbt, smir and rmir, rmam and smam.
+        vt.feed(b"-\x1b[4b\x1b[2;1H\t\tx\x1b[2Zy\x1b[1;1H\x1b[4hab\x1b[4lc");
+        assert_eq!(vt.grid().text(), "abc----\n        y       x\n");
+        vt.feed(b"\x1b[3;18H\x1b[?7labcdef\x1b[?7h");
+        assert_eq!(line(&vt, 2).trim(), "abf");
+        assert_eq!(vt.cursor(), Pos::new(2, 19));
     }
 
     #[test]

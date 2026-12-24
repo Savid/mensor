@@ -66,6 +66,10 @@ between fork and exec, which safe Rust cannot do: the harness runs the program t
 on Android has it too). Without `setsid` the program runs in its own process group with no controlling terminal, and
 `facts.ctty` is false: Ctrl-C typed as `\x03` then reaches nothing.
 
+The screen is kept as `xterm` keeps it, the `TERM` a program is given. `unicode-width` says how many columns a character
+takes. A program on the alternate screen, as a full-screen one is, leaves the main screen as it was, and what scrolls off
+its own is not in the trace.
+
 The program's exit is waited for on a pidfd (Linux 5.3 and later), with a short bounded retry on older kernels.
 `stop` sends SIGHUP to the program's process group, then SIGKILL to what is left, so background jobs end with it.
 
