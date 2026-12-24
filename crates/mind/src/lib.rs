@@ -51,7 +51,7 @@ pub mod suite;
 mod tools;
 mod window;
 
-pub use fork::{Fork, orphans};
+pub use fork::{Fork, descent, orphans};
 pub use item::{Background, Block, HandRecord, Image, Item, Outcome, Quiet, Stop, Switch, Usage};
 pub use mensor_protocol::Media;
 pub use mind::{

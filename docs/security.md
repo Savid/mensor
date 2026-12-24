@@ -104,14 +104,44 @@ A token is as strong as a shell on every hand of the minds it reaches: it
 can prompt them. A token for `m`:
 
 - reaches `m` and all its children: it can prompt and interrupt them,
-  release their hands, read their histories, and connect as any of their
-  hands, replacing it;
+  release their hands, read their histories, end them, and connect as any
+  of their hands, replacing it;
+- deletes none of them: only the host's own does, so that a command that
+  finds a hand's token cannot remove the record of what it did;
 - gets 403 for any other mind, and a hand that uses it for one is closed
   with 4005. `GET /v1/minds` lists only `m`'s, and `PUT` may make a mind `from` only one it reaches;
 - is stored nowhere: a new `MENSOR_TOKEN` ends them all;
 - separates only hands run as another user or machine: a hand of the
   host's user can read its store;
 - belongs outside a hand's directory, where the model reads.
+
+## Deleted text
+
+`DELETE /v1/minds/{m}` removes a mind's text from the store, so no request
+reads it again. What is left on the disk depends on the store:
+
+- **SQLite.** The deleted rows are overwritten with zeros and the log
+  (`-wal`) emptied before the request is answered, or as the host next
+  starts if it was killed first. **Scraps can still be read from the
+  file**, a whole short prompt or a few hundred bytes of a longer one:
+  SQLite leaves copies of some rows it once moved in the unused part of
+  pages that hold other minds' rows too. Something else reading the file
+  during the delete can also keep the log from being emptied, until the
+  next delete or start. The file does not shrink: what is stored later
+  reuses the space.
+- **Postgres. The text stays in the database's files** until a vacuum, and
+  what is stored after it, have written over it, and in its write-ahead log
+  and archives for as long as those are kept.
+
+To remove the rest and shrink the files, rewrite them after the delete. For
+SQLite, stop the host and run `sqlite3 FILE VACUUM`. For Postgres, run
+`VACUUM FULL items, minds, settings`, which stops the host's reads and
+writes until it is done.
+
+Neither reaches backups, snapshots, replicas, or what a disk keeps of blocks
+it has freed. Nor does a delete reach what a hand's commands wrote where
+they ran, what the model's API keeps, or other minds' histories: a parent's
+holds what it said to a child, and heard from it.
 
 ## Without a token
 

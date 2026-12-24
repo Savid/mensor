@@ -37,6 +37,8 @@ macro_rules! store_suite {
             an_outcome_with_images_reads_back_whole,
             images_are_listed_and_loaded_without_the_data_no_window_shows,
             a_status_knows_the_calls_in_the_background_made_before_the_last_step,
+            deleted_minds_leave_their_names_ended_and_touch_no_other,
+            a_delete_that_is_refused_deletes_nothing,
         );
     };
     (@each $attributes:tt $make:expr; $($test:ident),* $(,)?) => {
@@ -781,6 +783,102 @@ pub fn a_lineage_tens_of_generations_deep_reads_whole(store: &dyn Store) {
         store.prompt(&last, "first").unwrap().as_deref(),
         Some("g0 0")
     );
+}
+
+/// Minds deleted, a tree of a root, its fork, that one's spawn, leave their
+/// names: each an ended root with no settings. Any other keeps its items and
+/// the settings it shared with them. Deleting them again leaves them so.
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "a test: panicking is how it fails"
+)]
+pub fn deleted_minds_leave_their_names_ended_and_touch_no_other(store: &dyn Store) {
+    let playing = |mind: &str, origin| MindRecord {
+        settings: Arc::new(MindSettings {
+            system: Some("Play on.".into()),
+            ..MindSettings::default()
+        }),
+        ..record(mind, origin)
+    };
+    let child = |parent: &str, inherited| Origin::Fork {
+        parent: name(parent),
+        inherited,
+    };
+    let keyed = Item::Prompt {
+        key: Some("k".into()),
+        text: "0".into(),
+        from: None,
+    };
+    let kept = playing("kept", Origin::Root);
+    let minds = [
+        (playing("m", Origin::Root), vec![keyed, prompt("1")]),
+        (kept.clone(), vec![prompt("mine")]),
+        (playing("m.a", child("m", 1)), vec![prompt("a")]),
+        (playing("m.b", child("m.a", 0)), vec![prompt("b")]),
+    ];
+    for (mind, items) in minds {
+        store.create(&mind, &items).unwrap();
+    }
+    let tree = [name("m"), name("m.a"), name("m.b")];
+    for _ in 0..2 {
+        store.delete(&tree).unwrap();
+        for mind in &tree {
+            assert_eq!(read(store, mind.as_str(), 0), [Item::Ended], "{mind}");
+        }
+        assert_eq!(store.prompt(&name("m"), "k").unwrap(), None);
+        let left = [
+            record("m", Origin::Root),
+            kept.clone(),
+            record("m.a", Origin::Root),
+            record("m.b", Origin::Root),
+        ];
+        assert_eq!(store.minds().unwrap(), left);
+        assert_eq!(store.live().unwrap(), [name("kept")]);
+        assert_eq!(texts(&read(store, "kept", 0)), ["mine"]);
+    }
+}
+
+/// A mind another shares the items of is not deleted without it, nor is any
+/// mind asked to be deleted with it, nor with one the store does not hold.
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "a test: panicking is how it fails"
+)]
+pub fn a_delete_that_is_refused_deletes_nothing(store: &dyn Store) {
+    root(store, "m", &["0"]);
+    fork(store, "m.a", "m", 1);
+    store.append(&name("m.a"), &[prompt("a")]).unwrap();
+    let from = Origin::From {
+        from: MadeFrom {
+            mind: name("m.a"),
+            at: 2,
+            hand: name("vm"),
+        },
+    };
+    store.create(&record("r", from), &[prompt("r")]).unwrap();
+    let whole = || {
+        assert_eq!(texts(&read(store, "m", 0)), ["0"]);
+        assert_eq!(texts(&read(store, "m.a", 0)), ["0", "a"]);
+        assert_eq!(texts(&read(store, "r", 0)), ["0", "a", "r"]);
+    };
+
+    let shared = store.delete(&[name("m"), name("m.a")]);
+    let by_r = |mind: &Name, by: &Name| (mind.as_str(), by.as_str()) == ("m.a", "r");
+    assert!(
+        matches!(&shared, Err(StoreError::Shared { mind, by }) if by_r(mind, by)),
+        "{shared:?}"
+    );
+    whole();
+    let missing = store.delete(&[name("r"), name("x")]);
+    assert!(
+        matches!(&missing, Err(StoreError::Missing(x)) if *x == name("x")),
+        "{missing:?}"
+    );
+    whole();
+
+    store.delete(&[name("r")]).unwrap();
+    store.delete(&[name("m"), name("m.a")]).unwrap();
+    assert!(store.live().unwrap().is_empty());
 }
 
 fn owned(said: &[&str]) -> Vec<String> {

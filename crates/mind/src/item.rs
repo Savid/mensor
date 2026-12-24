@@ -178,7 +178,8 @@ pub enum Item {
     },
     /// The mind ended: it let every hand go, asks its model no more, and
     /// takes no prompt, and every child it forked or spawned ends with it.
-    /// Its history stays, for the minds made from it.
+    /// Its history stays, for the minds made from it, until it is deleted:
+    /// this is then all of it.
     Ended,
     /// The mind stopped without asking its model, and waits for a prompt.
     Paused {

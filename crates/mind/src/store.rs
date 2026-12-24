@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use mensor_protocol::Name;
@@ -185,6 +185,14 @@ pub enum StoreError {
         /// The items asked for.
         inherited: u64,
     },
+    /// A mind that is not being deleted starts with items of one that is.
+    #[error("{by} shares the history of {mind}: delete {by} first")]
+    Shared {
+        /// The mind asked to be deleted.
+        mind: Name,
+        /// The mind that shares its items.
+        by: Name,
+    },
     /// The storage behind the store failed.
     #[error("the store failed: {0}")]
     Backend(String),
@@ -192,8 +200,9 @@ pub enum StoreError {
 
 /// Where histories are kept.
 ///
-/// A history only grows, and a fork shares its parent's items without copying
-/// them, so a store never changes or removes an item another mind may read.
+/// A history only grows, until its mind is [deleted](Store::delete), and a
+/// fork shares its parent's items without copying them, so a store never
+/// changes or removes an item another mind may read.
 /// An append is durable when it returns: a mind's host relies on that before
 /// it sends anything the appended items describe.
 ///
@@ -207,6 +216,17 @@ pub trait Store: Send + Sync {
 
     /// Adds items to the end of a mind's history.
     fn append(&self, name: &Name, items: &[Item]) -> Result<(), StoreError>;
+
+    /// Deletes the minds `names`, all in one write or none, whatever stops
+    /// it: their items, their settings, and whose items they shared. What is
+    /// left of each is its name, as a [root](MindRecord::root) whose one item
+    /// is [`Item::Ended`], so that a hand that comes back to it is let go,
+    /// and nothing else takes the name. Deleting one again leaves it so.
+    ///
+    /// Refused with [`StoreError::Shared`] while a mind not among `names`
+    /// shares the items of one that is. The caller sees to it that each has
+    /// ended: nothing is appended to it from then on.
+    fn delete(&self, names: &[Name]) -> Result<(), StoreError>;
 
     /// A mind's history from index `from`, shared items included, `limit`
     /// items of it at the most.
@@ -442,6 +462,31 @@ impl Store for MemoryStore {
             .get_mut(name)
             .ok_or_else(|| StoreError::Missing(name.clone()))?;
         entry.own.extend_from_slice(items);
+        Ok(())
+    }
+
+    fn delete(&self, names: &[Name]) -> Result<(), StoreError> {
+        let mut minds = self.lock();
+        let names: BTreeSet<&Name> = names.iter().collect();
+        if let Some(missing) = names.iter().find(|name| !minds.by_name.contains_key(name)) {
+            return Err(StoreError::Missing((*missing).clone()));
+        }
+        for (by, entry) in &minds.by_name {
+            if let Some((mind, _)) = entry.record.origin.shares()
+                && names.contains(mind)
+                && !names.contains(by)
+            {
+                let (mind, by) = (mind.clone(), by.clone());
+                return Err(StoreError::Shared { mind, by });
+            }
+        }
+        for name in names {
+            let left = Entry {
+                record: MindRecord::root(name.clone()),
+                own: vec![Item::Ended],
+            };
+            minds.by_name.insert(name.clone(), left);
+        }
         Ok(())
     }
 

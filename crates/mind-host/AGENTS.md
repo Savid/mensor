@@ -55,5 +55,9 @@ client.
   from another's history with `Mind::branch`, over the store's `tail_at` and
   the other's last call, under the lock on the host's minds, so that nothing
   else makes or joins it meanwhile.
+- `Host::delete` ends what is left of the mind's descent, then deletes it
+  under the lock on the host's minds, so that nothing is made from one
+  meanwhile. It runs on a task of its own, which a caller that hangs up
+  does not stop.
 - A JSON body is read through `Body`, which refuses what it cannot read as
   a 400 problem, never axum's own rejection.

@@ -105,6 +105,13 @@ impl Access {
             Self::Root(root) => name.root() == root.as_str(),
         }
     }
+
+    /// Whether the request may delete a mind. Only who holds the host's own
+    /// token may: a mind's token is given to its hands, and a command that
+    /// read it there could leave no trace of what it did.
+    pub fn may_delete(&self) -> bool {
+        matches!(self, Self::Host)
+    }
 }
 
 /// Why a token could not be made.

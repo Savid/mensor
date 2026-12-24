@@ -92,6 +92,10 @@ forks, and the `Store` trait (`src/store.rs`).
 - A mind that has ended (`Item::Ended`) does nothing more: `next` is idle,
   it asks no model, takes no prompt and refuses every hand. Whatever reads
   hands, kin or the turn checks `ended` first.
+- A mind is deleted with its `descent`, every mind it forked or spawned and
+  theirs. `Store::delete` leaves each its name, as an ended root of one
+  item, which is what lets go of a hand that was away and keeps the name
+  from being used again: never forget the name.
 - A mind made from another's history starts with what `Mind::branch` gives,
   as a fork's child starts with `Parted`: an unknown outcome for each clone
   in flight and each call on a hand it left, `Released` for those hands,

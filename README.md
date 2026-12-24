@@ -330,7 +330,8 @@ as `--trim-keep 8`.
 | `POST /v1/minds/{m}/release` | `{"hand"}`: releases that hand. |
 | `PUT /v1/minds/{m}/model` | `{"model", "effort"?}`: from its next request on, `m` asks another model the host offers, at that effort or the host's. Its history, hands and turn carry on; a `switched` item records it, so a restart keeps it and the children it forks or spawns after it ask it too, but for those given another. While a host no longer offers a mind's model, that mind asks the host's own, at the host's effort. `GET` says it as `switched`. 400 a model or effort not offered, 409 if `m` ended. |
 | `POST /v1/minds/{m}/trim` | `{"keep"?}`: from now on, shows every result but the newest `keep` (its own `trim`'s, or none) as a one-line note. One the model has not seen stays whole, but every image is a note. |
-| `POST /v1/minds/{m}/end` | Stops the turn, releases every hand and takes no new prompt, and ends every child `m` forked or spawned, and theirs. Ending a child deletes its copy of the directory. A mind made `from` `m`'s history is no kin, and carries on. A host that stopped before they ended ends them as it starts, before any of them runs. The history stays. |
+| `POST /v1/minds/{m}/end` | Stops the turn, releases every hand and takes no new prompt, and ends every child `m` forked or spawned, and theirs. Ending a child deletes its copy of the directory. A mind made `from` `m`'s history is no kin, and carries on. A host that stopped before they ended ends them as it starts, before any of them runs. The history stays, until it is deleted. |
+| `DELETE /v1/minds/{m}` | Deletes `m`, which must have ended, and every mind it forked or spawned, and theirs: [below](#deleting-a-mind). |
 | `GET /v1/minds/{m}/history?after=` | Up to 512 items from index `after`, and the next cursor. |
 | `GET /v1/minds/{m}/events?after=` | The same as server-sent events, live, plus `writing` events that stream each reply. A reply's text comes before the step that holds it, and no text comes after the items that ended its request. Resume with `after` as the last id plus one. |
 | `GET /v1/minds/{m}/media/{at}/{i}` | The bytes of image `i` of the outcome at index `at`. Its `ETag` is its `sha256`: a private cache may keep it, and asks with `If-None-Match` each time, which a 304 answers. A history and its events describe each image (`mediaType`, `width`, `height`, `bytes`, `sha256`) and never carry it. |
@@ -365,6 +366,30 @@ another model. It answers
 201 made, 200 made the same way before, 409 made otherwise, 404 no such
 `from`, 403 a `from` the token does not reach, and 400 a bad name (a `.`,
 or over 55 bytes), model, effort or `from`.
+
+### Deleting a mind
+
+`DELETE /v1/minds/{m}` removes the histories and settings of `m` and every
+mind it forked or spawned, and theirs, for good: all of them or, if the
+host stops midway, none. Asking again is safe.
+
+- 409 if `m` has not ended: `end` it first. 409 too, naming it, while a
+  mind made `from` one of them is left, ended or not, since it reads their
+  items: delete that one first.
+- Only the host's own token deletes: a mind's gets 403.
+- What is left of each is its name, which `GET` shows as an ended root of
+  one item. The name is used up: `PUT` and a prompt get 409, and a hand is
+  closed with 4003, so no hand, token or clone of the old mind ever reaches
+  a new one.
+- A delete does not wait for a hand that is away. When that hand is back it
+  is let go as if the mind had only ended, and deletes its clones' copies
+  then. One that never comes back leaves them where they are, and a hand's
+  own directory is never deleted.
+- An event stream of a deleted mind ends.
+- Every mind on the host waits while it runs: for SQLite about a second for
+  each 100 MB deleted, which its log takes as much free disk for meanwhile.
+- What may still be read of the text, and how to give its space back to the
+  disk, is in [docs/security.md](docs/security.md#deleted-text).
 
 ## Install
 

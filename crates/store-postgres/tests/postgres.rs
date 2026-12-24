@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use mensor_mind::{Item, MindRecord, Origin, Store, StoreError};
+use mensor_mind::{Item, MindRecord, MindSettings, Origin, Store, StoreError};
 use mensor_protocol::Name;
 use mensor_store_postgres::PostgresStore;
 use postgres::{Client, NoTls};
@@ -122,6 +122,35 @@ fn a_fork_stores_only_its_own_rows() {
         .get(0);
     assert_eq!(own, 1);
     assert_eq!(store.read(&name("b7"), 0, usize::MAX).unwrap().len(), 3);
+}
+
+#[test]
+#[ignore = "needs Postgres: make test-postgres"]
+fn a_system_prompt_goes_with_the_last_mind_made_with_it() {
+    let database = database();
+    let store = PostgresStore::open(&plain(&database)).unwrap();
+    for mind in ["m", "n"] {
+        let settings = MindSettings {
+            system: Some("a private role".into()),
+            ..MindSettings::default()
+        };
+        let made = MindRecord {
+            settings: Arc::new(settings),
+            ..MindRecord::root(name(mind))
+        };
+        store.create(&made, &[]).unwrap();
+    }
+    let held = || {
+        let private = "SELECT count(*) FROM settings WHERE settings::text LIKE '%private%'";
+        connect(&database)
+            .query_one(private, &[])
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    store.delete(&[name("m")]).unwrap();
+    assert_eq!(held(), 1);
+    store.delete(&[name("n")]).unwrap();
+    assert_eq!(held(), 0);
 }
 
 #[test]

@@ -10,6 +10,12 @@
 //! next: the minds of a busy host pay for one wait on the disk between
 //! them, not one each.
 //!
+//! A mind that is deleted leaves its name. Its rows are written over with
+//! zeros (`secure_delete`), and the log that holds them is emptied. Copies
+//! of a row `SQLite` left as it moved it may stay in a page other minds'
+//! rows share, until a `VACUUM`. Later rows reuse the pages freed: the file
+//! itself does not shrink.
+//!
 //! A file is opened twice: once to write, and once more only to read. A
 //! read then sees everything committed, and waits for no commit.
 //!
@@ -21,7 +27,7 @@
 //! walks up by, and the digest of its settings: those are a row of their
 //! own, kept once however many minds share them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, TryLockError};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -31,11 +37,15 @@ use mensor_mind::{Item, MindRecord, MindSettings, Store, StoreError};
 use mensor_protocol::Name;
 use rusqlite::{Connection, OptionalExtension, params};
 
+/// What the connection that writes is set to. The log is emptied last: a
+/// host stopped just after a delete committed left the text there.
 const SETTINGS: &str = "
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = FULL;
     PRAGMA foreign_keys = ON;
     PRAGMA busy_timeout = 5000;
+    PRAGMA secure_delete = ON;
+    PRAGMA wal_checkpoint(TRUNCATE);
 ";
 
 const SCHEMA: &str = "
@@ -240,32 +250,62 @@ impl SqliteStore {
         let now = now()?;
         let mut connection = self.lock();
         let transaction = connection.transaction().map_err(backend)?;
-        {
-            let mut insert = transaction
-                .prepare_cached(
-                    "INSERT INTO items (mind, at, time, kind, key, item) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                )
-                .map_err(backend)?;
-            for waiting in batch {
-                let length = match length(&transaction, &waiting.name) {
-                    Ok(length) => length,
-                    Err(missing @ StoreError::Missing(_)) => {
-                        ended.push((waiting.ticket, Err(missing)));
-                        continue;
-                    }
-                    Err(failed) => return Err(failed),
-                };
-                for (at, row) in (length..).zip(&waiting.rows) {
-                    let name = waiting.name.as_str();
-                    let written = params![name, signed(at)?, now, row.kind, row.key, row.item];
-                    insert.execute(written).map_err(backend)?;
+        for waiting in batch {
+            let length = match length(&transaction, &waiting.name) {
+                Ok(length) => length,
+                Err(missing @ StoreError::Missing(_)) => {
+                    ended.push((waiting.ticket, Err(missing)));
+                    continue;
                 }
-                ended.push((waiting.ticket, Ok(())));
-            }
+                Err(failed) => return Err(failed),
+            };
+            insert_items(&transaction, &waiting.name, length, &waiting.rows, now)?;
+            ended.push((waiting.ticket, Ok(())));
         }
         transaction.commit().map_err(backend)
     }
+}
+
+/// Stores `rows` as the items of `mind` from index `from`, at the time `now`.
+fn insert_items(
+    connection: &Connection,
+    mind: &Name,
+    from: u64,
+    rows: &[Row],
+    now: i64,
+) -> Result<(), StoreError> {
+    let mut insert = connection
+        .prepare_cached(
+            "INSERT INTO items (mind, at, time, kind, key, item) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .map_err(backend)?;
+    for (at, row) in (from..).zip(rows) {
+        let written = params![mind.as_str(), signed(at)?, now, row.kind, row.key, row.item];
+        insert.execute(written).map_err(backend)?;
+    }
+    Ok(())
+}
+
+/// Stores the settings of `mind`, unless they are there, and gives what its
+/// row holds: its record without them, and their digest.
+fn insert_settings(
+    connection: &Connection,
+    mind: &MindRecord,
+) -> Result<(String, String), StoreError> {
+    let digest = mind.settings.digest();
+    let settings = serde_json::to_string(&mind.settings).map_err(backend)?;
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO settings (digest, settings) VALUES (?1, ?2)",
+            params![digest, settings],
+        )
+        .map_err(backend)?;
+    let bare = MindRecord {
+        settings: Arc::default(),
+        ..mind.clone()
+    };
+    let record = serde_json::to_string(&bare).map_err(backend)?;
+    Ok((record, digest))
 }
 
 /// The rows `items` are stored as.
@@ -306,6 +346,23 @@ fn shares(connection: &Connection, name: &Name) -> Result<Option<(Name, u64)>, S
         Some((None, _)) => Ok(None),
         Some((Some(parent), inherited)) => Ok(Some((stored_name(parent)?, unsigned(inherited)?))),
     }
+}
+
+/// One of `minds`, and a mind not among them that shares its items.
+fn sharing(connection: &Connection, minds: &[Name]) -> Result<Option<(Name, Name)>, StoreError> {
+    let minds: HashSet<&str> = minds.iter().map(Name::as_str).collect();
+    let mut select = connection
+        .prepare("SELECT parent, name FROM minds WHERE parent IS NOT NULL ORDER BY made")
+        .map_err(backend)?;
+    let mut rows = select.query([]).map_err(backend)?;
+    while let Some(row) = rows.next().map_err(backend)? {
+        let (mind, by): (String, String) =
+            (row.get(0).map_err(backend)?, row.get(1).map_err(backend)?);
+        if minds.contains(mind.as_str()) && !minds.contains(by.as_str()) {
+            return Ok(Some((stored_name(mind)?, stored_name(by)?)));
+        }
+    }
+    Ok(None)
 }
 
 /// A mind's record, if the store holds the mind.
@@ -506,19 +563,7 @@ impl Store for SqliteStore {
                 (Some(parent.as_str()), inherited)
             }
         };
-        let digest = mind.settings.digest();
-        let settings = serde_json::to_string(&mind.settings).map_err(backend)?;
-        transaction
-            .execute(
-                "INSERT OR IGNORE INTO settings (digest, settings) VALUES (?1, ?2)",
-                params![digest, settings],
-            )
-            .map_err(backend)?;
-        let bare = MindRecord {
-            settings: Arc::default(),
-            ..mind.clone()
-        };
-        let written = serde_json::to_string(&bare).map_err(backend)?;
+        let (record, digest) = insert_settings(&transaction, mind)?;
         transaction
             .execute(
                 "INSERT INTO minds (name, parent, inherited, record, settings) \
@@ -527,31 +572,54 @@ impl Store for SqliteStore {
                     mind.name.as_str(),
                     parent,
                     signed(inherited)?,
-                    written,
+                    record,
                     digest
                 ],
             )
             .map_err(backend)?;
-        {
-            let mut insert = transaction
-                .prepare_cached(
-                    "INSERT INTO items (mind, at, time, kind, key, item) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        insert_items(&transaction, &mind.name, inherited, &rows, now)?;
+        transaction.commit().map_err(backend)
+    }
+
+    fn delete(&self, names: &[Name]) -> Result<(), StoreError> {
+        let ended = rows(&[Item::Ended])?;
+        let now = now()?;
+        let mut connection = self.lock();
+        let transaction = connection.transaction().map_err(backend)?;
+        if let Some((mind, by)) = sharing(&transaction, names)? {
+            return Err(StoreError::Shared { mind, by });
+        }
+        for name in names {
+            let (record, digest) = insert_settings(&transaction, &MindRecord::root(name.clone()))?;
+            let left = transaction
+                .execute(
+                    "UPDATE minds SET parent = NULL, inherited = 0, record = ?2, settings = ?3 \
+                     WHERE name = ?1",
+                    params![name.as_str(), record, digest],
                 )
                 .map_err(backend)?;
-            for (at, row) in (inherited..).zip(&rows) {
-                let written = params![
-                    mind.name.as_str(),
-                    signed(at)?,
-                    now,
-                    row.kind,
-                    row.key,
-                    row.item
-                ];
-                insert.execute(written).map_err(backend)?;
+            if left == 0 {
+                return Err(StoreError::Missing(name.clone()));
             }
+            transaction
+                .execute("DELETE FROM items WHERE mind = ?1", params![name.as_str()])
+                .map_err(backend)?;
+            insert_items(&transaction, name, 0, &ended, now)?;
         }
-        transaction.commit().map_err(backend)
+        // A system prompt goes with the last mind made with it.
+        transaction
+            .execute(
+                "DELETE FROM settings WHERE digest NOT IN (SELECT settings FROM minds)",
+                [],
+            )
+            .map_err(backend)?;
+        transaction.commit().map_err(backend)?;
+        // The log still holds the pages as they were. It can be emptied only
+        // while nothing reads it.
+        let _reading = self.reader.as_ref().map(|reader| reader.lock());
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(backend)
     }
 
     fn append(&self, name: &Name, items: &[Item]) -> Result<(), StoreError> {
@@ -659,9 +727,8 @@ impl Store for SqliteStore {
     }
 
     fn minds(&self) -> Result<Vec<MindRecord>, StoreError> {
-        let connection = self.reading();
-        // The minds first: their settings were stored with them, so all
-        // are there when read after.
+        // Read where a delete, which removes settings, cannot come between.
+        let connection = self.lock();
         let mut select = connection
             .prepare_cached("SELECT record, settings FROM minds ORDER BY made")
             .map_err(backend)?;
@@ -873,6 +940,32 @@ mod tests {
             texts(&store.read(&name("b7"), 0, usize::MAX).unwrap()),
             ["0", "1", "b2"]
         );
+    }
+
+    #[test]
+    fn what_a_deleted_mind_was_told_is_in_neither_the_file_nor_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mensor.sqlite");
+        let store = SqliteStore::open(&path).unwrap();
+        let mut m = record("m", Origin::Root);
+        m.settings = Arc::new(MindSettings {
+            system: Some("a private role".into()),
+            ..MindSettings::default()
+        });
+        store.create(&m, &[]).unwrap();
+        root(&store, "kept", &["mine"]);
+        let private = ["a private word", &"a private page".repeat(1000)].map(prompt);
+        store.append(&name("m"), &private).unwrap();
+        let held = |text: &str| {
+            ["mensor.sqlite", "mensor.sqlite-wal"].iter().any(|file| {
+                let bytes = std::fs::read(dir.path().join(file)).unwrap();
+                bytes.windows(text.len()).any(|at| at == text.as_bytes())
+            })
+        };
+        assert!(held("a private"));
+        store.delete(&[name("m")]).unwrap();
+        assert!(!held("a private"));
+        assert!(held("mine"));
     }
 
     #[test]

@@ -33,7 +33,7 @@ impl Host {
         Router::new()
             .route("/v1/attach", get(attach))
             .route("/v1/minds", get(minds))
-            .route("/v1/minds/{name}", get(mind).put(make))
+            .route("/v1/minds/{name}", get(mind).put(make).delete(delete))
             .route("/v1/minds/{name}/prompt", post(prompt))
             .route("/v1/minds/{name}/interrupt", post(interrupt))
             .route("/v1/minds/{name}/release", post(release))
@@ -71,7 +71,10 @@ impl IntoResponse for HostError {
         let status = match &self {
             Self::Missing(_) | Self::Name(_) | Self::NoHand(_) => StatusCode::NOT_FOUND,
             Self::NotRoot(_) | Self::NotOffered(_) | Self::Unbranched(_) => StatusCode::BAD_REQUEST,
-            Self::Conflict(_) | Self::Exists(_) => StatusCode::CONFLICT,
+            Self::Conflict(_)
+            | Self::Exists(_)
+            | Self::Live(_)
+            | Self::Store(StoreError::Shared { .. }) => StatusCode::CONFLICT,
             Self::Stopped(_) | Self::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         if status.is_server_error() {
@@ -189,6 +192,18 @@ async fn end(
     Reached(name): Reached,
 ) -> Result<Json<MindStatus>, HostError> {
     Ok(Json(host.end(&name).await?))
+}
+
+async fn delete(
+    State(host): State<Host>,
+    Extension(access): Extension<Access>,
+    Reached(name): Reached,
+) -> Result<Response, HostError> {
+    if !access.may_delete() {
+        let detail = "only the host's own token deletes a mind";
+        return Ok(problem(StatusCode::FORBIDDEN, detail));
+    }
+    Ok(Json(host.delete(&name).await?).into_response())
 }
 
 async fn prompt(

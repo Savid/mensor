@@ -4,7 +4,10 @@ The SQLite `Store` (`crates/mind/src/store.rs`).
 
 - Appends commit in groups, and one returns only once its commit has.
 - Reads go through a second, read-only connection (`reading()`), writes
-  through `lock()`.
+  through `lock()`. So does `minds`, which reads settings a delete removes.
+- `delete` is the one thing that removes rows. `secure_delete` writes zeros
+  over them, and the log is emptied after it commits, and as a file is
+  opened. `docs/security.md` says what can be read from the file still.
 - `create` writes a mind and its first items in one transaction, and a mind
   that exists with the same record counts as made.
 - A mind's row holds its record as JSON, and beside it the mind whose items
