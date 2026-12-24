@@ -309,12 +309,12 @@ impl Harness for Browser {
 
     /// Each session's browser has its own temporary profile, unless the policy names one: two browsers on one
     /// persistent profile collide.
-    fn sessions(policy: &Args) -> Sessions {
-        if policy.has("profile") {
+    fn sessions(policy: &Args) -> Result<Sessions, String> {
+        Ok(if policy.has("profile") {
             Sessions::Shared
         } else {
             Sessions::Independent
-        }
+        })
     }
 
     fn open(dir: &Path, policy: &Args) -> Result<Browser, String> {

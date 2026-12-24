@@ -47,6 +47,27 @@ fn the_binary_keeps_the_contract_and_its_sessions_are_independent() {
 }
 
 #[test]
+fn a_policy_whose_harness_cannot_run_has_no_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = |path: &str, policy: &str| {
+        let inner = json!({"name": "inner", "path": path, "policy": policy});
+        let policy = json!({"hands": [{"name": "h", "harnesses": [inner]}]});
+        harness(dir.path(), &policy, &["schema"])
+    };
+    assert_eq!(schema(BIN, "{}").0, 0);
+    let (code, _, why) = schema("/no/such-harness", "{}");
+    assert!(
+        code == 64 && why.contains("/no/such-harness"),
+        "{code} {why}"
+    );
+    let (code, _, why) = schema(BIN, r#"{"max_mind": 3}"#);
+    assert!(
+        code == 64 && why.contains("\"max_mind\" is not one"),
+        "{code} {why}"
+    );
+}
+
+#[test]
 fn a_request_outside_the_policy_is_refused_with_nothing_started() {
     let dir = tempfile::tempdir().unwrap();
     // A mensor that says it ran, and fails as a host that cannot start does.

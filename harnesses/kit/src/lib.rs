@@ -62,10 +62,11 @@ pub trait Harness: Sized {
 
     /// Whether two sessions under `policy` can run at once without touching each other: `Independent` when each
     /// daemon makes its own environment, `Shared` when it drives something that exists once. `Shared` by default,
-    /// the safe claim for a harness that does not say.
-    fn sessions(policy: &Args) -> Sessions {
+    /// the safe claim for a harness that does not say. The error says why no session can run under `policy`, such as a
+    /// program it names that is not there: `schema` then refuses it, so a caller hears of it before it starts one.
+    fn sessions(policy: &Args) -> Result<Sessions, String> {
         let _ = policy;
-        Sessions::Shared
+        Ok(Sessions::Shared)
     }
 }
 
@@ -107,21 +108,16 @@ pub fn specs<H: Harness>() -> Vec<Spec> {
     all
 }
 
-/// What `schema` prints with no `--policy`.
-pub fn schema<H: Harness>() -> Value {
-    schema_for::<H>(&Args::default())
-}
-
 /// What `schema` prints under `policy`: the commands' inputs, the request and reply shapes, the exit codes and what
-/// sessions share.
-pub fn schema_for<H: Harness>(policy: &Args) -> Value {
+/// sessions share. The error says why no session can run under it.
+pub fn schema<H: Harness>(policy: &Args) -> Result<Value, String> {
     let commands: Vec<Value> = specs::<H>().iter().map(Spec::schema).collect();
     let reasons: Vec<&str> = Reason::ALL.iter().map(|r| r.name()).collect();
     let mut schema = json!({
         "harness": H::NAME,
         "version": H::VERSION,
         "about": H::ABOUT,
-        "sessions": H::sessions(policy).name(),
+        "sessions": H::sessions(policy)?.name(),
         "request": "One JSON object on one line: {\"cmd\": NAME, ...that command's input}, and \"policy\" when --policy is given.",
         "commands": commands,
         "reply": {
@@ -166,5 +162,5 @@ pub fn schema_for<H: Harness>(policy: &Args) -> Value {
         ));
         schema["policy"] = p;
     }
-    schema
+    Ok(schema)
 }

@@ -197,8 +197,8 @@ and the threads it started run on unless `recursive`.",
     }
 
     // Every session acts on the same Amp account, its credits and its threads.
-    fn sessions(_: &Args) -> Sessions {
-        Sessions::Shared
+    fn sessions(_: &Args) -> Result<Sessions, String> {
+        Ok(Sessions::Shared)
     }
 
     fn open(dir: &Path, policy: &Args) -> Result<Amp, String> {

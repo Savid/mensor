@@ -74,8 +74,9 @@ The daemon does not start where it runs, `dir` or `watch` is not a UTF-8 path, s
   a store or a hand's directory. A stopped deployment is not opened again. `schema` says `"sessions": "independent"`,
   unless a template's harness acts on something that exists once: one with `share`, or whose own `schema`, under its
   policy, does not say `independent`, as android-harness's does not, or has not said within 5 s, every harness
-  asked once per policy and all by one deadline. Then it says `shared`. A `watch` folder changes nothing, since each
-  session serves a socket of its own there.
+  asked once per policy and all by one deadline. Then it says `shared`. A harness that is not there, or refuses its
+  policy, makes `schema` exit 64 with why, so a hand given this harness does not start. A `watch` folder changes
+  nothing, since each session serves a socket of its own there.
 - **The port** is one the system chooses for `mensor serve` (`--listen 127.0.0.1:0`), read from its log. No other
   process can take it first and be sent the token. The watch socket forwards to it only while the host runs: once it
   has exited, its port could be anyone's.

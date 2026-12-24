@@ -123,10 +123,8 @@ templates and models `mind_make` may use, and this session's watch socket if the
     // Each daemon starts a host of its own, in a folder of its own, and serves a watch socket of its own; but two
     // sessions' hands act on the same thing when a template's harness does. Each harness is asked once for each policy
     // it runs under, all by one deadline.
-    fn sessions(policy: &Args) -> Sessions {
-        let Ok(policy) = Policy::read(policy, Path::new(".")) else {
-            return Sessions::Shared;
-        };
+    fn sessions(policy: &Args) -> Result<Sessions, String> {
+        let policy = Policy::read(policy, Path::new("."))?;
         let until = Instant::now() + deployment::SCHEMA;
         let mut asked = Vec::new();
         for harness in policy.hands.iter().flat_map(|h| &h.harnesses) {
@@ -134,12 +132,12 @@ templates and models `mind_make` may use, and this session's watch socket if the
             if asked.contains(&probe) && !harness.share {
                 continue;
             }
-            if deployment::shared(harness, until) {
-                return Sessions::Shared;
+            if deployment::shared(harness, until)? {
+                return Ok(Sessions::Shared);
             }
             asked.push(probe);
         }
-        Sessions::Independent
+        Ok(Sessions::Independent)
     }
 
     fn open(dir: &Path, policy: &Args) -> Result<Mensor, String> {

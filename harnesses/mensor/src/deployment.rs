@@ -651,21 +651,28 @@ fn end(children: &mut [&mut Child], grace: Duration) {
 }
 
 /// Whether `harness`'s sessions act on something that exists once: it may be cloned though they do, or its own
-/// `schema`, under its policy, does not say they are `independent`, or cannot be read by `until`.
-pub(crate) fn shared(harness: &HarnessUse, until: Instant) -> bool {
+/// `schema`, under its policy, does not say they are `independent`, or is not read by `until`. The error says why it
+/// gave none.
+pub(crate) fn shared(harness: &HarnessUse, until: Instant) -> Result<bool, String> {
     if harness.share {
-        return true;
+        return Ok(true);
     }
     let mut schema = Command::new(&harness.path);
     if let Some(policy) = &harness.policy {
         schema.args(["--policy", policy]);
     }
     schema.arg("schema");
-    let Ok(out) = bounded(cleared(&mut schema), until) else {
-        return true;
+    let failed = |why: &str| format!("the harness {} ({}): {why}", harness.name, harness.path);
+    let out = match bounded(cleared(&mut schema), until) {
+        Ok(out) => out,
+        Err(None) => return Ok(true),
+        Err(Some(why)) => return Err(failed(&why)),
     };
+    if !out.status.success() {
+        return Err(failed(&line_of(&String::from_utf8_lossy(&out.stderr), 600)));
+    }
     let said: Option<serde_json::Value> = serde_json::from_slice(&out.stdout).ok();
-    !(out.status.success() && said.is_some_and(|s| s["sessions"] == "independent"))
+    Ok(said.is_none_or(|s| s["sessions"] != "independent"))
 }
 
 /// What `command` printed, the first `OUTPUT_MAX` bytes of each stream, and how it ended, once it ends by `until`:

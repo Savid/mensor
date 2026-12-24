@@ -25,7 +25,7 @@ use crate::daemon::{Paths, REQUEST_MAX, request, request_object, serve, serving}
 use crate::reply::{REPLY_MAX, Reason, Reply, UNPRINTED, UNREACHED};
 use crate::session::{self, Record};
 use crate::spec::from_command_line;
-use crate::{ACTION_MAX_MS, Harness, policy, schema_for, specs};
+use crate::{ACTION_MAX_MS, Harness, policy, schema, specs};
 
 /// Longest a client waits for a daemon it started, or for a busy one to accept it.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -203,7 +203,17 @@ pub fn run<H: Harness>(args: &Args) -> i32 {
                 .as_ref()
                 .and_then(|p| policy::check(&H::policy_spec(), p).ok())
                 .unwrap_or_default();
-            let text = format!("{:#}\n", schema_for::<H>(&policy));
+            let schema = match schema::<H>(&policy) {
+                Ok(schema) => schema,
+                Err(why) => {
+                    if args.json {
+                        print_reply(&Reply::refused(&*why));
+                    }
+                    fail::<H>(format_args!("{why}"));
+                    return Reason::Refused.code();
+                }
+            };
+            let text = format!("{schema:#}\n");
             match write_out(&mut std::io::stdout().lock(), text.as_bytes()) {
                 Ok(()) => 0,
                 Err(_) => UNPRINTED,
@@ -602,12 +612,12 @@ mod tests {
         }
 
         // Independent only under a policy that sets `most`, to show the policy decides.
-        fn sessions(policy: &crate::Args) -> crate::Sessions {
-            if policy.int("most").is_some() {
+        fn sessions(policy: &crate::Args) -> Result<crate::Sessions, String> {
+            Ok(if policy.int("most").is_some() {
                 crate::Sessions::Independent
             } else {
                 crate::Sessions::Shared
-            }
+            })
         }
     }
 
@@ -651,12 +661,12 @@ mod tests {
 
     #[test]
     fn schema_says_what_sessions_share_under_the_policy() {
-        assert_eq!(crate::schema::<Fake>()["sessions"], "shared");
-        let policy = policy::check(&Fake::policy_spec(), &json!({"most": 3})).unwrap();
-        assert_eq!(
-            crate::schema_for::<Fake>(&policy)["sessions"],
-            "independent"
-        );
+        let sessions = |policy: Value| {
+            let policy = policy::check(&Fake::policy_spec(), &policy).unwrap();
+            schema::<Fake>(&policy).unwrap()["sessions"].clone()
+        };
+        assert_eq!(sessions(json!({})), "shared");
+        assert_eq!(sessions(json!({"most": 3})), "independent");
     }
 
     fn parse(a: &[&str]) -> Result<Args, String> {

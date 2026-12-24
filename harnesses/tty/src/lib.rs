@@ -856,8 +856,8 @@ included. The next command begins with no program.";
     }
 
     // Each daemon starts its own shell on its own pseudo-terminal: two sessions never touch each other.
-    fn sessions(_: &Args) -> Sessions {
-        Sessions::Independent
+    fn sessions(_: &Args) -> Result<Sessions, String> {
+        Ok(Sessions::Independent)
     }
 
     fn open(dir: &Path, _: &Args) -> Result<Tty, String> {

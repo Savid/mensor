@@ -83,6 +83,9 @@ is given (or `{}`):
 | `independent` | Each daemon makes its own environment, such as a terminal or a browser with a fresh profile. Two sessions cannot interfere. |
 | `shared` | The daemon drives something that exists once, such as a screen, a device or a persistent profile. Two sessions at once act on the same thing. |
 
+A harness that finds that no session can run under the policy, such as one naming a program that is not there, says so
+instead: `schema` then exits 64 with the reason.
+
 It describes the mechanism, not a caller. A caller does not run two `shared` sessions at once unless it means to. A
 harness that does not say is `shared`.
 

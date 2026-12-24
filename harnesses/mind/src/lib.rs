@@ -60,8 +60,8 @@ one and wait for its answer, read its history and interrupt it.";
     }
 
     // Every session acts on the same host and its minds.
-    fn sessions(_: &Args) -> Sessions {
-        Sessions::Shared
+    fn sessions(_: &Args) -> Result<Sessions, String> {
+        Ok(Sessions::Shared)
     }
 
     fn open(_: &Path, policy: &Args) -> Result<Minds, String> {
