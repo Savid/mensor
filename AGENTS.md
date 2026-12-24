@@ -13,7 +13,7 @@ what they say to each other.
 ```bash
 make check    # fmt-check, lint, test, deny and boundary, over mensor and the harnesses: a change is done when this exits 0
 make check-mensor       # fmt-check, deny and boundary, with lint and test (test-tty, test-mind and test-mensor-harness too) over mensor's crates only
-make check-harnesses    # fmt-check, deny and boundary, with lint and test over the harnesses only, test-tty, test-mind and test-mensor-harness too
+make check-harnesses    # fmt-check, deny and boundary, with lint and test over the harnesses only, test-mind and test-mensor-harness too
 make fmt      # rustfmt
 make lint     # clippy on every target and feature (the pure crates for wasm too), pedantic, the docs, and shellcheck on every script: warnings refused
 make test     # every native test, the end-to-end ones, the real tty-harness, and mind-harness and mensor-harness against a real mensor, included
@@ -80,9 +80,9 @@ CI runs each of them for a change that needs it.
   package's side is its folder, `crates/` or `harnesses/`, never its name.
 - The two sides share one lock, toolchain and `deny.toml`, so a harness
   that adds a second version of a crate mensor uses fails `make deny`.
-- `test-tty`, in both `check-mensor` and `check-harnesses`, builds
+- `test-tty`, in `check-mensor` but not `check-harnesses`, builds
   tty-harness to run the hand against: the one use of a harness by mensor,
-  at test time only. `test-mind` and `test-mensor-harness`, in both too,
+  at test time only. `test-mind` and `test-mensor-harness`, in both,
   build mensor to run mind-harness against a real host, and mensor-harness
   running a deployment of its own: the uses of mensor by a harness. Only
   mensor-harness runs it outside its tests, as a program.

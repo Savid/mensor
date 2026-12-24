@@ -16,7 +16,7 @@ check: fmt-check lint test deny boundary ## Everything a change must pass: menso
 check-mensor: fmt-check lint-mensor test-mensor test-tty test-mind test-mensor-harness deny boundary ## What a change to mensor must pass
 
 .PHONY: check-harnesses
-check-harnesses: fmt-check lint-harnesses test-harnesses test-tty test-mind test-mensor-harness deny boundary ## What a change to a harness must pass (browser and Android page tests need CHROMIUM_BIN, Android also needs timeout, tty needs zsh, lint needs shellcheck)
+check-harnesses: fmt-check lint-harnesses test-harnesses test-mind test-mensor-harness deny boundary ## What a change to a harness must pass (browser and Android page tests need CHROMIUM_BIN, Android also needs timeout, tty needs zsh, lint needs shellcheck)
 
 .PHONY: fmt
 fmt: ## Format every crate

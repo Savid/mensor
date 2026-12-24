@@ -90,10 +90,16 @@ jobs:
             | sudo tee /etc/apparmor.d/chrome-for-testing >/dev/null
           sudo apparmor_parser -r /etc/apparmor.d/chrome-for-testing
           echo "CHROMIUM_BIN=$chrome" >> "$GITHUB_ENV"
-      # The image's package lists have zsh. The runner leaves its function
-      # dirs group-writable, and compinit stops to ask.
-      - run: |
-          sudo apt-get install -y --no-install-recommends zsh
+      # Ubuntu's own packages, without apt, which took from 20 seconds to 5
+      # minutes. The runner leaves zsh's function dirs group-writable, and
+      # compinit stops to ask.
+      - name: zsh
+        run: |
+          .github/fetch.sh 56d160585b417af0cc04d7372f74a3b734609d7cc43ef8ea6e92bfdfc27f77c3 \
+            https://archive.ubuntu.com/ubuntu/pool/main/z/zsh/zsh-common_5.9-6ubuntu2_all.deb
+          .github/fetch.sh bd5cc8dd3a01a6db38c0a815d75202c356a9c7f378674ba7bed9bc86dcba8af0 \
+            https://archive.ubuntu.com/ubuntu/pool/main/z/zsh/zsh_5.9-6ubuntu2_amd64.deb
+          sudo cp -r "$RUNNER_TEMP"/tools/{bin,usr/*} /usr/
           { zsh -fc 'autoload -U compaudit; compaudit' || true; } | xargs -r sudo chmod go-w
       # These tests mostly wait, so they run more at once than there are cores.
       - run: make check-harnesses
