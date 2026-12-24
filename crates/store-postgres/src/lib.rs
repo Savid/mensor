@@ -141,7 +141,7 @@ const LAST_SUMMARY: &str = lineage_last!("items.kind = 'summary'");
 /// mind's end it would read every item, as a new key matches none.
 const KEYED: &str = lineage_rows!(
     "items.item::text",
-    "items.key = $4 ORDER BY items.at DESC LIMIT 1"
+    "items.key <> $4 ORDER BY items.at DESC LIMIT 1"
 );
 const KNOWN: &str = lineage_rows!(
     "items.at, items.item::text",
