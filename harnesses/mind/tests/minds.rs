@@ -118,7 +118,7 @@ fn a_turn_ends_where_its_prompt_is_answered_with_the_words_of_the_steps_that_saw
     assert_eq!(reason(&done), "done", "{done}");
     assert_eq!(
         view(&done),
-        "main is idle\nits history goes on after this answer: `mind_read` from #8\n\nmain:\nlooking\n\nSummed up."
+        "main is idle\nits history goes on after this: `mind_read` from #8\n\nmain:\nlooking\n\nSummed up."
     );
     assert_eq!(done["facts"]["prompt"], 2);
 }
@@ -696,7 +696,17 @@ fn a_prompt_the_mind_may_have_is_given_again_under_its_own_key() {
                 json!({})
             };
             let done = run(&mut minds, command, input);
-            assert_eq!(view(&done), "main is idle\n\nmain:\ndone it", "{done}");
+            assert!(
+                view(&done).ends_with("main is idle\n\nmain:\ndone it"),
+                "{done}"
+            );
+            assert_eq!(
+                view(&done).starts_with(
+                    "main has the prompt; it is the one you gave before, given once: ask again to give it anew\n"
+                ),
+                command == "mind_ask",
+                "{done}"
+            );
             let given = fake.prompts("main");
             assert_eq!(given.iter().filter(|p| p["text"] == text).count(), 1);
         }
@@ -704,25 +714,16 @@ fn a_prompt_the_mind_may_have_is_given_again_under_its_own_key() {
 }
 
 #[test]
-fn a_prompt_is_looked_for_from_the_start_of_a_history_the_host_lost_some_of() {
+fn a_history_the_host_lost_some_of_does_not_leave_the_wait_to_run_out() {
     let fake = Fake::start(&["main"]);
-    for n in 0..3 {
-        fake.say("main", &format!("{n}"));
-    }
     let mut minds = open(&fake, Some("main"));
-    ask(&mut minds, "go");
-    fake.with("main", |m| drop(m.history.drain(..3)));
-    fake.say("main", "still here");
-    let found = run(&mut minds, "mind_wait", json!({"timeout_ms": 10_000}));
-    assert_eq!(view(&found), "main is idle\n\nmain:\nstill here", "{found}");
-
     ask(&mut minds, "go on");
     fake.with("main", |m| m.history.clear());
     let gone = run(&mut minds, "mind_wait", json!({"timeout_ms": 10_000}));
     assert_eq!(reason(&gone), "changed", "{gone}");
     assert_eq!(
         detail(&gone),
-        "main was given the prompt, and its host has lost it since"
+        "main's host lost some of its history: `mind_read` tells whether it still has your prompt"
     );
 }
 
@@ -915,6 +916,11 @@ fn waits_for_the_background(woke: bool) {
         "{then}"
     );
     assert!(view(&then).ends_with("\n\nmain:\nThree failed."), "{then}");
+    fake.with("main", |m| m.held = 1);
+    assert!(
+        view(&wait(&mut minds))
+            .contains("\n1 return(s) from its background are held until its next prompt\n")
+    );
     // With nothing left in the background, the last answer is given again at once.
     assert!(view(&wait(&mut minds)).ends_with("\n\nmain:\nThree failed."));
 }
@@ -941,8 +947,12 @@ fn a_mind_that_has_no_hand_since_its_host_started_again_is_waited_on() {
     let done = meanwhile(
         &fake,
         || {
+            // The look that follows fails too, each time it is tried.
+            for _ in 0..3 {
+                fake.fail("GET /main", Trouble::Status(503, "starting".into()));
+            }
             fake.waits("main", "h");
-            std::thread::sleep(Duration::from_millis(1500));
+            std::thread::sleep(Duration::from_secs(5));
             fake.with("main", |m| m.waiting.clear());
             fake.say("main", "went");
         },
@@ -1046,7 +1056,7 @@ fn a_failure_that_saw_only_the_first_of_two_prompts_does_not_end_the_turn() {
 #[test]
 fn an_interrupt_whose_answer_is_lost_is_not_sent_again() {
     let fake = Fake::start(&["main"]);
-    fake.fail("POST /interrupt", Trouble::Status(503, "busy".into()));
+    fake.fail("POST /interrupt", Trouble::Lost);
     let lost = run(&mut open(&fake, Some("main")), "mind_interrupt", json!({}));
     assert_eq!(reason(&lost), "error", "{lost}");
     assert_eq!(fake.state().requests.len(), 1);
@@ -1081,7 +1091,7 @@ fn what_a_child_has_the_mind_say_after_its_answer_is_waited_for_and_pointed_at()
     let first = wait(&mut minds);
     assert_eq!(
         view(&first),
-        "main is idle\nits history goes on after this answer: `mind_read` from #2\n\nmain:\n\
+        "main is idle\nits history goes on after this: `mind_read` from #2\n\nmain:\n\
 A child has it."
     );
     assert!(view(&wait(&mut minds)).ends_with("\n\nmain:\nIt found 3 bugs."));
@@ -1101,7 +1111,7 @@ A child has it."
 }
 
 #[test]
-fn a_wait_does_not_sit_out_background_work_whose_hand_is_gone() {
+fn a_wait_for_the_background_says_when_its_hand_is_away_and_waits_for_it() {
     let fake = Fake::start(&["main"]);
     let mut minds = open(&fake, Some("main"));
     ask(&mut minds, "test it");
@@ -1109,11 +1119,11 @@ fn a_wait_does_not_sit_out_background_work_whose_hand_is_gone() {
     fake.with("main", |m| m.background = 1);
     wait(&mut minds);
     fake.with("main", |m| m.hands.clear());
-    let gone = wait(&mut minds);
-    assert_eq!(reason(&gone), "done", "{gone}");
+    let away = wait(&mut minds);
+    assert_eq!(reason(&away), "bound", "{away}");
     assert!(
-        view(&gone).contains("\n1 call(s) run in its background, on a hand that is gone\n"),
-        "{gone}"
+        view(&away).contains("\n1 call(s) run in its background, on a hand that is away\n"),
+        "{away}"
     );
 }
 
@@ -1131,22 +1141,158 @@ fn a_wait_that_runs_out_as_it_looks_at_the_mind_does_not_blame_the_host() {
 }
 
 #[test]
-fn an_interrupt_that_never_reached_the_host_is_sent_again() {
+fn a_prompt_no_try_could_send_is_told_as_not_given() {
     let fake = Fake::start(&["main"]);
     let dir = tempfile::tempdir().unwrap();
     let curl = dir.path().join("curl");
-    // The first try finds nobody at the port, as while a host starts again.
-    std::fs::write(
-        &curl,
-        "#!/bin/sh\n[ -e \"$0.ran\" ] || { touch \"$0.ran\"; cat >/dev/null; exit 7; }\nexec curl \"$@\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&curl, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    fake.fail("POST /interrupt", Trouble::Status(403, "no".into()));
-    let mut minds = open(&fake, Some("main")).with_curl(curl.to_str().unwrap());
-    assert_eq!(
-        reason(&run(&mut minds, "mind_interrupt", json!({}))),
-        "refused"
+    // Nobody at the port, or a certificate that is not trusted.
+    for code in [7, 60] {
+        std::fs::write(
+            &curl,
+            format!("#!/bin/sh\ncase \"$*\" in *POST*) cat >/dev/null; exit {code} ;; esac\nexec curl \"$@\"\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&curl, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let mut minds = open(&fake, Some("main")).with_curl(curl.to_str().unwrap());
+        let unsent = ask(&mut minds, "go");
+        assert_eq!(reason(&unsent), "error", "{unsent}");
+        assert!(
+            detail(&unsent).ends_with("; main was not given the prompt"),
+            "{unsent}"
+        );
+    }
+}
+
+#[test]
+fn a_mind_that_ended_with_a_prompt_unsure_tells_by_its_history_whether_it_had_it() {
+    for stored in [true, false] {
+        let fake = Fake::start(&["main"]);
+        let mut minds = open(&fake, Some("main"));
+        for _ in 0..3 {
+            fake.fail(
+                "POST /prompt",
+                if stored {
+                    Trouble::Lost
+                } else {
+                    Trouble::Status(504, "late".into())
+                },
+            );
+        }
+        ask(&mut minds, "last one");
+        if stored {
+            fake.say("main", "answered");
+        }
+        fake.push("main", json!({"type": "ended"}), "ended");
+        let told = wait(&mut minds);
+        if stored {
+            assert_eq!(view(&told), "main is ended\n\nmain:\nanswered");
+        } else {
+            assert_eq!(
+                detail(&told),
+                "main has ended, and your prompt is not in its history"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_wait_that_runs_out_during_a_look_keeps_what_it_read() {
+    let fake = Fake::start(&["main"]);
+    let mut minds = open(&fake, Some("main"));
+    ask(&mut minds, "go");
+    // An item 1 s in, 2 s of quiet, and too little left for the look that follows.
+    let bound = meanwhile(
+        &fake,
+        || {
+            std::thread::sleep(Duration::from_secs(1));
+            fake.use_tool("main");
+        },
+        || run(&mut minds, "mind_wait", json!({"timeout_ms": 3100})),
     );
-    assert_eq!(fake.state().requests.len(), 1);
+    assert_eq!(
+        detail(&bound),
+        "main's turn is not over; it goes on: `mind_wait` again for its answer"
+    );
+    assert!(view(&bound).ends_with("\n\nmain:\nlooking"), "{bound}");
+}
+
+#[test]
+fn a_prompt_the_mind_may_have_is_made_sure_of_before_another_is_given() {
+    let fake = Fake::start(&["main"]);
+    let mut minds = open(&fake, Some("main"));
+    let texts = || -> Vec<Value> {
+        fake.prompts("main")
+            .iter()
+            .map(|p| p["text"].clone())
+            .collect()
+    };
+    let lose = |tries| {
+        for _ in 0..tries {
+            fake.fail("POST /prompt", Trouble::Status(504, "late".into()));
+        }
+    };
+    lose(3);
+    ask(&mut minds, "one");
+    // Neither is given while the host takes none.
+    fake.fail("POST /prompt", Trouble::Status(401, "who".into()));
+    let held = ask(&mut minds, "two");
+    assert_eq!(reason(&held), "error", "{held}");
+    assert!(
+        detail(&held).contains("; that is your prompt before this one, and this one was not given"),
+        "{held}"
+    );
+    assert!(texts().is_empty());
+    ask(&mut minds, "two");
+    assert_eq!(texts(), ["one", "two"]);
+}
+
+#[test]
+fn a_404_that_is_not_the_hosts_does_not_say_that_the_mind_is_gone() {
+    let fake = Fake::start(&["main"]);
+    let mut minds = open(&fake, Some("main"));
+    ask(&mut minds, "go");
+    fake.say("main", "went");
+    fake.fail("GET /main", Trouble::Page);
+    fake.fail("GET /events", Trouble::Page);
+    let done = run(&mut minds, "mind_wait", json!({"timeout_ms": 10_000}));
+    assert_eq!(view(&done), "main is idle\n\nmain:\nwent", "{done}");
+}
+
+#[test]
+fn a_mind_held_by_a_failure_is_woken_by_a_childs_message_and_by_no_return() {
+    let fake = Fake::start(&["main"]);
+    let mut minds = open(&fake, Some("main"));
+    ask(&mut minds, "go");
+    fake.push(
+        "main",
+        json!({"type": "failed", "error": "no credit", "seen": 1}),
+        "idle",
+    );
+    let failed = wait(&mut minds);
+    assert_eq!(reason(&failed), "changed", "{failed}");
+    fake.push(
+        "main",
+        json!({"type": "returned", "call": 1, "hand": "h", "outcome": {"output": "built"}}),
+        "idle",
+    );
+    let again = wait(&mut minds);
+    assert_eq!(detail(&again), "main could not ask its model: no credit");
+    assert!(
+        view(&again)
+            .starts_with("main is idle\nyou were told this before, and nothing new since\n"),
+        "{again}"
+    );
+    fake.push(
+        "main",
+        json!({"type": "prompt", "text": "found it", "from": "main.kid", "key": "k"}),
+        "thinking",
+    );
+    fake.say("main", "A child found it.");
+    let news = wait(&mut minds);
+    assert_eq!(reason(&news), "done", "{news}");
+    assert!(
+        view(&news).ends_with("\n\nmain:\nA child found it."),
+        "{news}"
+    );
 }

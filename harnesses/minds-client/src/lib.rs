@@ -69,7 +69,7 @@ short keeps this session busy until its `timeout_ms`.",
             "Wait for a mind's turn to end, and give what it said: the turn of the last prompt this session gave \
 it, or else of the last prompt in its history. It ends when the mind rests, pauses, fails, needs a hand or ends, or \
 at `timeout_ms`. Once the answer to this session's prompt was given and calls run in the mind's background, it waits for \
-what one that returns has the mind say. A call cut short keeps this session busy until its `timeout_ms`.",
+what one that returns has the mind say. A prompt that the mind may not have had is given again first. A call cut short keeps this session busy until its `timeout_ms`.",
         )
         .field(mind())
         .field(timeout("How long to wait, in ms; 90000 if not given.", LEAST_WAIT_MS))
@@ -214,6 +214,23 @@ impl Client {
         let began = Instant::now();
         let given_by = began + CALL;
         let text = args.text("text").unwrap_or_default();
+        // One the mind may have or not is made sure of first: asked again, it is given once, and another goes after it.
+        if let Some(unsure) = self.asked.get(mind).and_then(|a| a.unsure.clone()) {
+            let again = unsure == text;
+            if let Some(mut reply) = self.settle(mind, given_by) {
+                if self.asked.contains_key(mind) {
+                    if !again {
+                        reply.stopped.detail.push_str(
+                            "; that is your prompt before this one, and this one was not given",
+                        );
+                    }
+                    return reply;
+                }
+            } else if again {
+                let note = "; it is the one you gave before, given once: ask again to give it anew";
+                return self.answered(mind, args, began, None, note);
+            }
+        }
         // A host that makes a mind on its first prompt knows none before it: its history starts at 0.
         let before = match self.api.mind(mind, given_by) {
             Ok(status) => Some(status),
@@ -225,37 +242,25 @@ impl Client {
                 .view(format!("{mind} has ended: it takes no prompt"))
                 .facts(&json!({"mind": self.fact(status)}));
         }
-        // One the mind may have, asked again: under its own key it is stored once.
-        let again = self
-            .asked
-            .get(mind)
-            .filter(|a| a.unsure.as_deref() == Some(text));
-        let mut asked = match (again.cloned(), random()) {
-            (Some(asked), _) => asked,
-            (None, Ok(hex)) => Asked {
+        let mut asked = match random() {
+            Ok(hex) => Asked {
                 key: format!("mh-{hex}"),
                 from: before.as_ref().map_or(0, |s| s.length),
                 told: None,
                 unsure: None,
             },
-            (None, Err(why)) => return Reply::error(why),
+            Err(why) => return Reply::error(why),
         };
         match self.api.prompt(mind, text, &asked.key, given_by) {
-            Ok(()) => asked.unsure = None,
-            Err((failure, false)) if asked.unsure.is_none() => {
-                return Self::not_given(mind, &failure);
-            }
-            Err((failure, _)) => {
+            Ok(()) => {}
+            Err((failure, false)) => return Self::not_given(mind, &failure),
+            Err((failure, true)) => {
                 asked.unsure = Some(text.to_owned());
                 self.asked.insert(mind.to_owned(), asked);
                 return Self::may_have(mind, &failure);
             }
         }
-        let key = asked.key.clone();
-        let earlier = self
-            .asked
-            .insert(mind.to_owned(), asked)
-            .filter(|earlier| earlier.key != key);
+        let earlier = self.asked.insert(mind.to_owned(), asked);
         let mut note = String::new();
         if let Some(status) = &before {
             match status.state.as_str() {
@@ -277,6 +282,19 @@ impl Client {
                 }
             }
         }
+        self.answered(mind, args, began, before.as_ref(), &note)
+    }
+
+    /// The reply to an ask that began at `began`, once the mind has the prompt: its answer, if the caller waits for it.
+    /// `before` is the mind as it was before, when known, and `note` what else to say of the prompt.
+    fn answered(
+        &mut self,
+        mind: &str,
+        args: &Args,
+        began: Instant,
+        before: Option<&Status>,
+        note: &str,
+    ) -> Reply {
         if args.int("timeout_ms") == Some(0) {
             return Reply::new(Reason::Done, "").view(format!(
                 "{mind} has the prompt{note}; `mind_wait` for its answer"
@@ -287,26 +305,29 @@ impl Client {
             (began + wait_of(args)).max(Instant::now() + Duration::from_millis(LEAST_WAIT_MS));
         let was_waiting = before.map(|s| s.state == "waiting");
         let mut reply = self.follow(mind, was_waiting, until, chars(args));
+        let known = self.asked.contains_key(mind);
         match reply.reason() {
             // The prompt was stored: never a refusal, which says that nothing was done.
-            Reason::Error | Reason::Refused if !self.asked.contains_key(mind) => {
-                return Reply::error(format!(
-                    "{}: it was given the prompt, and is gone with it",
-                    reply.stopped.detail
-                ));
-            }
-            Reason::Error | Reason::Refused => {
-                return Reply::error(format!(
+            Reason::Error | Reason::Refused => Reply::error(if known {
+                format!(
                     "{}; {mind} has the prompt: `mind_wait` for its answer, and do not ask again",
                     reply.stopped.detail
-                ));
+                )
+            } else {
+                format!(
+                    "{}: it was given the prompt, and is gone with it",
+                    reply.stopped.detail
+                )
+            }),
+            Reason::Ended => reply,
+            Reason::Done if note.is_empty() => reply,
+            // Its history turned out not to hold it.
+            _ if !known => reply,
+            _ => {
+                reply.view = format!("{mind} has the prompt{note}\n{}", reply.view);
+                reply
             }
-            // Unless its history turned out not to hold it.
-            Reason::Bound | Reason::Changed if !self.asked.contains_key(mind) => {}
-            Reason::Done | Reason::Ended if note.is_empty() => {}
-            _ => reply.view = format!("{mind} has the prompt{note}\n{}", reply.view),
         }
-        reply
     }
 
     /// The reply when the mind may have the prompt or not.
@@ -410,39 +431,29 @@ impl Client {
                     (heard, lost) = (now.read, false);
                     status = now;
                 }
-                // One that had little time to answer in is not told as away.
-                Err(Failure::Late) => lost |= time >= QUIET,
+                // The time is up. A host that had little of it to answer in is not told as away.
+                Err(Failure::Late) => {
+                    lost |= time >= 2 * RETRY_DELAY;
+                    break Reason::Bound;
+                }
                 Err(failure) if failure.retriable() => {
                     lost = true;
                     waiting = true;
                 }
                 Err(failure) => return self.broken(mind, &failure),
             }
-            if lost || status.state == "ended" {
-                continue;
-            }
             let unfound = quiet
                 && turn.key.is_some()
                 && turn.prompt.is_none()
                 && status.length <= turn.cursor;
-            if unfound || status.length < turn.cursor {
-                // The host lost some of its history, and maybe the prompt: it is looked for from the start.
-                match self.asked.get_mut(mind) {
-                    Some(asked) if unfound && asked.from == 0 => {
-                        self.asked.remove(mind);
-                        return Reply::new(
-                            Reason::Changed,
-                            format!("{mind} was given the prompt, and its host has lost it since"),
-                        )
-                        .view(format!("{mind} is {}", doing(&status)))
-                        .facts(&json!({"mind": self.fact(&status)}));
-                    }
-                    Some(asked) => (asked.from, asked.told) = (0, None),
-                    None => {}
-                }
-                turn = Turn::new(self.asked.get(mind));
-                turn.begin(status.length);
-                events = None;
+            if !lost && status.state != "ended" && (unfound || status.length < turn.cursor) {
+                self.asked.remove(mind);
+                return Reply::new(
+                    Reason::Changed,
+                    format!("{mind}'s host lost some of its history: `mind_read` tells whether it still has your prompt"),
+                )
+                .view(format!("{mind} is {}", doing(&status)))
+                .facts(&json!({"mind": self.fact(&status)}));
             }
         };
         if let (Some(asked), Some((at, _))) = (self.asked.get_mut(mind), &turn.end) {
@@ -509,7 +520,7 @@ impl Client {
             }
             Reason::Bound if turn.end.is_some() => format!("{mind} said nothing more in time"),
             Reason::Bound if status.length > turn.cursor => format!(
-                "the host did not send all of {mind}'s history in time: it may have answered, and `mind_wait` reads on"
+                "the host did not send all of {mind}'s history in time, and it may have answered: give `mind_wait` longer, as it reads on from the prompt each time"
             ),
             Reason::Bound if status.state == "waiting" => {
                 format!("{mind}'s turn is not over: {}", needs(mind, status))
@@ -635,12 +646,20 @@ impl Client {
                 Reply::new(Reason::Ended, format!("{mind} has ended"))
                     .facts(&json!({"mind": self.fact(&status)}))
             }
-            Ok(status) => Reply::new(Reason::Done, "")
-                .view(match status.state.as_str() {
+            Ok(status) => {
+                let mut view = match status.state.as_str() {
                     "idle" => format!("{mind} is idle after the interrupt"),
                     _ => format!("{mind} is interrupted, and still {}", doing(&status)),
-                })
-                .facts(&json!({"mind": self.fact(&status)})),
+                };
+                if self.asked.get(mind).is_some_and(|a| a.unsure.is_some()) {
+                    view.push_str(
+                        "\nit may not have had your last prompt: `mind_wait` would give it now",
+                    );
+                }
+                Reply::new(Reason::Done, "")
+                    .view(view)
+                    .facts(&json!({"mind": self.fact(&status)}))
+            }
             Err((failure, unsure)) => {
                 let mut reply = Self::failed(&failure);
                 if unsure {
@@ -708,6 +727,8 @@ struct Turn {
     joined: Option<u64>,
     /// While none of the caller's turns is under way, another caller's prompt that is not answered yet.
     ahead: Option<u64>,
+    /// Whether a pause or a failure holds the mind until its next prompt: no return wakes it.
+    held: bool,
     /// Where it ended, and how.
     end: Option<(u64, End)>,
 }
@@ -736,6 +757,7 @@ impl Turn {
             last: String::new(),
             joined: None,
             ahead: None,
+            held: false,
             end: None,
         }
     }
@@ -769,6 +791,17 @@ impl Turn {
         self.cursor = entry.index.saturating_add(1);
         self.went_on |= entry.index >= self.before
             && matches!(entry.item, Item::Step { .. } | Item::Call { .. });
+        self.held = match &entry.item {
+            Item::Prompt { .. } | Item::Step { .. } => false,
+            Item::Paused { .. } => true,
+            // One that a prompt came after is made again.
+            Item::Failed {
+                seen,
+                retry_ms: None,
+                ..
+            } => self.ahead.is_none_or(|a| a < *seen),
+            _ => self.held,
+        };
         // A return that woke the mind from rest starts a turn, as a prompt does.
         let woke = matches!(entry.item, Item::Returned { woke: true, .. });
         if self.key.is_none() {
@@ -795,10 +828,11 @@ impl Turn {
         }
         if let Some((at, _)) = self.end {
             // What the background or the mind's kin have it say, after an answer the caller was given, is news.
-            let news = matches!(
-                entry.item,
-                Item::Returned { quiet: None, .. } | Item::Prompt { from: Some(_), .. }
-            );
+            let news = match entry.item {
+                Item::Returned { quiet: None, .. } => !self.held,
+                Item::Prompt { from: Some(_), .. } => true,
+                _ => false,
+            };
             if matches!(entry.item, Item::Ended {}) {
                 self.end = Some((entry.index, End::Ended));
             } else if news && self.told.is_some_and(|told| at <= told) {
@@ -859,9 +893,11 @@ impl Turn {
             return Some(Reason::Ended);
         }
         match &self.end {
-            // Told before: there is more to come while calls run in the background, or items are left to read.
-            Some((at, End::Rest))
-                if self.told.is_some_and(|told| *at <= told) && (!read || status.may_wake()) =>
+            // Told before: there is more to come while items are left to read, or calls that wake it at rest run in the
+            // background.
+            Some((at, end))
+                if self.told.is_some_and(|told| *at <= told)
+                    && (!read || matches!(end, End::Rest) && !status.background.is_empty()) =>
             {
                 return None;
             }
@@ -886,10 +922,10 @@ impl Turn {
                 view,
                 "\n{} call(s) run in its background, {}",
                 status.background.len(),
-                if status.may_wake() {
+                if (status.background.iter()).any(|b| status.hands.contains(&b.hand)) {
                     "and may wake it when they return"
                 } else {
-                    "on a hand that is gone"
+                    "on a hand that is away"
                 }
             );
         }
@@ -906,13 +942,14 @@ impl Turn {
                 "\nthis is what it said since its answer at #{earlier}"
             );
         }
-        if let (Reason::Done, Some((at, _))) = (reason, &self.end) {
+        if let (Reason::Done | Reason::Changed, Some((at, _))) = (reason, &self.end) {
             if self.told.is_some_and(|told| *at <= told) {
-                view.push_str("\nit has said nothing new to you since it gave this answer before");
-            } else if status.state != "ended" && status.length > at + 1 {
+                view.push_str("\nyou were told this before, and nothing new since");
+            }
+            if status.state != "ended" && status.length > at + 1 {
                 let _ = write!(
                     view,
-                    "\nits history goes on after this answer: `mind_read` from #{}",
+                    "\nits history goes on after this: `mind_read` from #{}",
                     at + 1
                 );
             }

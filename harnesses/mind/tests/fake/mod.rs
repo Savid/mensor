@@ -22,6 +22,8 @@ pub(crate) struct Mind {
     pub waiting: Vec<String>,
     /// How many calls it runs in the background.
     pub background: usize,
+    /// How many returns are held until its next prompt.
+    pub held: usize,
     pub history: Vec<Value>,
     /// What the mind says as soon as a prompt is stored, its turn then over, if anything.
     pub says: Option<String>,
@@ -39,6 +41,8 @@ pub(crate) enum Trouble {
     Garbled,
     /// A 200 whose body stops inside a history item, the connection then closed.
     Cut,
+    /// A 404 page, as a proxy gives for a host that is away.
+    Page,
     /// No answer, the connection left open.
     Silent,
 }
@@ -70,6 +74,7 @@ impl Fake {
                 hands: vec!["h".into()],
                 waiting: Vec::new(),
                 background: 0,
+                held: 0,
                 history: Vec::new(),
                 says: None,
             })
@@ -216,6 +221,15 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
             );
             return;
         }
+        Some(Trouble::Page) => {
+            drop(s);
+            let mut stream = stream;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 404 X\r\nConnection: close\r\n\r\n404 page not found"
+            );
+            return;
+        }
         Some(Trouble::Silent) => {
             drop(s);
             std::thread::sleep(std::time::Duration::from_secs(30));
@@ -281,7 +295,7 @@ fn events(mut stream: TcpStream, state: &Mutex<State>, path: &str, query: &str) 
 
 fn status(m: &Mind) -> Value {
     json!({"name": m.name, "origin": "root", "state": m.state, "hands": m.hands,
-        "waiting": m.waiting, "watching": [], "background": vec![json!({"call": 1, "hand": "h"}); m.background], "length": m.history.len()})
+        "waiting": m.waiting, "watching": [], "background": vec![json!({"call": 1, "hand": "h"}); m.background], "held": m.held, "length": m.history.len()})
 }
 
 fn route(s: &mut State, method: &str, path: &str, body: &Value) -> (u16, Value) {

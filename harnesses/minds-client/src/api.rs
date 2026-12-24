@@ -81,10 +81,8 @@ pub struct Status {
     /// The hands its turn waits for.
     pub waiting: Vec<String>,
     /// Its calls running in the background, which may wake it.
-    #[serde(default)]
     pub background: Vec<Background>,
     /// How many returns are held until its next prompt, past what may wake it.
-    #[serde(default)]
     pub held: u64,
     /// How many items its history holds.
     pub length: u64,
@@ -116,13 +114,6 @@ pub struct Retrying {
     /// How long after the last failure its model is asked again.
     #[serde(rename = "waitMs")]
     pub wait_ms: u64,
-}
-
-impl Status {
-    /// Whether a call in its background may return: one on a hand that is connected.
-    pub fn may_wake(&self) -> bool {
-        self.background.iter().any(|b| self.hands.contains(&b.hand))
-    }
 }
 
 /// What a host that took a prompt answers.
@@ -203,26 +194,15 @@ impl Api {
         }
     }
 
-    /// `POST /v1/minds/{m}/interrupt`: the mind as it is after. Sent again only while no try can have reached the host,
-    /// as a second could stop a turn that began since. A failure comes with whether the mind may be interrupted all the
-    /// same.
+    /// `POST /v1/minds/{m}/interrupt`: the mind as it is after. Sent once: a second could stop a turn that began since. A
+    /// failure comes with whether the mind may be interrupted all the same.
     pub fn interrupt(&self, mind: &str, until: Instant) -> Result<Status, (Failure, bool)> {
         let path = format!("/v1/minds/{mind}/interrupt");
-        let mut tries = 0;
-        loop {
-            let (answer, unsure) = self.curl.ask("POST", &path, None, until, 0, RETRY_DELAY);
-            match answer.map_err(Failure::from) {
-                Err(failure) if !unsure && failure.retriable() && tries < RETRIES => {
-                    tries += 1;
-                    std::thread::sleep(RETRY_DELAY);
-                }
-                answer => {
-                    return answer
-                        .and_then(|(code, body)| self.read(code, &body))
-                        .map_err(|failure| (failure, unsure));
-                }
-            }
-        }
+        let (answer, unsure) = self.curl.ask("POST", &path, None, until, 0, RETRY_DELAY);
+        answer
+            .map_err(Failure::from)
+            .and_then(|(code, body)| self.read(code, &body))
+            .map_err(|failure| (failure, unsure))
     }
 
     /// `PUT /v1/minds/{m}` with `settings`, such as its model and system prompt: the mind as it is after. Made the same
@@ -415,7 +395,14 @@ fn problem(code: u16, body: &[u8], tokened: bool) -> Failure {
     if code == 401 && !tokened {
         return Failure::NoToken;
     }
-    let why = serde_json::from_slice::<Problem>(body)
-        .map_or_else(|_| String::from_utf8_lossy(body).into_owned(), |p| p.detail);
-    Failure::Status(code, crate::history::line_of(&why, 300))
+    let line = |why: &str| crate::history::line_of(why, 300);
+    match serde_json::from_slice::<Problem>(body) {
+        Ok(problem) => Failure::Status(code, line(&problem.detail)),
+        // Only the host itself knows that a mind is not there: a proxy says so of a host that starts again.
+        Err(_) if code == 404 => Failure::Unreached(format!(
+            "something else answered 404: {}",
+            line(&String::from_utf8_lossy(body))
+        )),
+        Err(_) => Failure::Status(code, line(&String::from_utf8_lossy(body))),
+    }
 }
