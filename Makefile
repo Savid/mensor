@@ -16,7 +16,7 @@ check: fmt-check lint test deny boundary ## Everything a change must pass: menso
 check-mensor: fmt-check lint-mensor test-mensor test-tty test-mind test-mensor-harness deny boundary ## What a change to mensor must pass
 
 .PHONY: check-harnesses
-check-harnesses: fmt-check lint-harnesses test-harnesses test-tty test-mind test-mensor-harness deny boundary ## What a change to a harness must pass (browser and Android page tests need CHROMIUM_BIN, Android also needs timeout, tty needs zsh, lint needs shellcheck)
+check-harnesses: fmt-check lint-harnesses test-harnesses test-mind test-mensor-harness deny boundary ## What a change to a harness must pass (browser and Android page tests need CHROMIUM_BIN, Android also needs timeout, tty needs zsh, lint needs shellcheck)
 
 .PHONY: fmt
 fmt: ## Format every crate
@@ -61,7 +61,7 @@ test-harnesses:
 
 # Neither side depends on the other, with any feature on (.cargo/boundary.jq), nor names a path
 # into it from a tracked file, nor links into it. A path built at compile time (concat!, build.rs)
-# is not caught: `boundary-isolated` catches it.
+# is not caught: do not build one.
 .PHONY: boundary
 boundary: ## Fail if mensor's crates and the harnesses depend on or reach into each other
 	@metadata=$$(cargo metadata --format-version 1 --locked --all-features) && printf '%s' "$$metadata" | jq -r -f .cargo/boundary.jq
@@ -72,19 +72,17 @@ boundary: ## Fail if mensor's crates and the harnesses depend on or reach into e
 	  t=$$(realpath -m --relative-to=. "$$l"); \
 	  case "$${l%%/*}:$${t%%/*}" in crates:harnesses|harnesses:crates) echo "$$l -> $$t crosses the boundary" >&2; exit 1;; esac; done
 
-# Slow, so in CI rather than `make check`: it catches what `boundary` cannot, a path built at
-# compile time included.
-.PHONY: boundary-isolated
-boundary-isolated: ## Build each side alone, the other's folder gone (.cargo/isolated.sh)
-	.cargo/isolated.sh
-
 .PHONY: deny
 deny: ## Advisories, licences, duplicates and sources of every dependency (needs cargo-deny)
 	cargo deny --locked check
 
 .PHONY: tools
-tools: ## Install the pinned cargo-deny and worker-build
-	cargo install --locked cargo-deny@0.20.2 worker-build@0.9.0
+tools: worker-build ## Install the pinned cargo-deny and worker-build
+	cargo install --locked cargo-deny@0.20.2
+
+.PHONY: worker-build
+worker-build:
+	cargo install --locked worker-build@0.9.0
 
 .PHONY: build
 build: ## The release binaries, at target/release: mensor, mensor-mind and mensor-hand

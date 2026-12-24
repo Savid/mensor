@@ -24,7 +24,9 @@ mensor-X.Y.Z-binaries.sigstore.json`, or `-image`) and a root from
 
 1. Set `version` under `[workspace.package]` in `Cargo.toml` (`X.Y.Z`, or
    `X.Y.Z-rc.N` for a pre-release), and run `cargo update --workspace`.
-2. Commit to master, and wait for CI to pass.
+2. Commit to master, and wait for CI to pass on that commit: **verify**
+   refuses a tag on any other. The version bump makes CI run every Linux
+   test and build the binaries.
 3. Tag it with a message, which becomes the release's notes, and push.
    Push one tag at a time: releases queue one deep, so a third tag pushed
    while one runs cancels the one waiting.
@@ -34,7 +36,7 @@ git tag -a v0.2.1 -m "What changed."
 git push origin v0.2.1
 ```
 
-![A release, from a pushed tag. verify checks the tag, ci runs every CI job and builds the static binaries and the image, image pushes ghcr.io/savid/mensor as X.Y.Z, X.Y and latest, attested, and release makes the GitHub Release with the tarballs, SHA256SUMS and attestation bundles. A failure before the push publishes nothing; after it, the version is out.](images/release.svg)
+![A release, from a pushed tag. verify checks the tag and that CI passed on its commit, binaries builds the static binaries, image pushes ghcr.io/savid/mensor as X.Y.Z, X.Y and latest, attested, and release makes the GitHub Release with the tarballs, SHA256SUMS and attestation bundles. A failure before the push publishes nothing; after it, the version is out.](images/release.svg)
 
 A tarball holds `mensor`, `mensor-mind`, `mensor-hand`, the license and the
 README. `X.Y` and `latest` move only forward; a pre-release is tagged with its
@@ -42,6 +44,8 @@ version alone.
 
 ## When it fails
 
+- When **verify** says CI has not passed, wait until it has and use "Re-run
+  failed jobs".
 - Before **image** pushes, nothing is out: delete the tag
   (`git push --delete origin vX.Y.Z` and `git tag -d vX.Y.Z`), fix master,
   and tag again.

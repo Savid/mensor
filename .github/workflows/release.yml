@@ -1,9 +1,8 @@
 name: Release
 
-# A tag vX.Y.Z, or vX.Y.Z-pre, on master: once every CI job passes on it,
-# the image built from CI's static binaries, then a GitHub Release holding
-# the binaries. Builds nothing of its own. The job's token is its only
-# secret.
+# A tag vX.Y.Z, or vX.Y.Z-pre, on a commit CI passed on master: static
+# binaries, the image built from them, then a GitHub Release holding them.
+# The job's token is its only secret.
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+", "v[0-9]+.[0-9]+.[0-9]+-*"]
@@ -24,12 +23,16 @@ env:
   IMAGE: ghcr.io/savid/mensor
 
 jobs:
-  # The tag names the workspace's version, on master, and is not released
-  # yet: a version is published once. Whether it is the newest stable
-  # release decides latest, and the newest of its X.Y decides X.Y.
+  # The tag names the workspace's version, on a commit CI passed on master,
+  # and is not released yet: a version is published once. Whether it is the
+  # newest stable release decides latest, and the newest of its X.Y decides
+  # X.Y.
   verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # see CI's run of the commit
     outputs:
       version: ${{ steps.verify.outputs.version }}
       latest: ${{ steps.verify.outputs.latest }}
@@ -49,6 +52,9 @@ jobs:
           [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || fail "$TAG is not vX.Y.Z or vX.Y.Z-pre"
           [[ $TAG == "v$version" ]] || fail "$TAG does not name the workspace's version, $version"
           git merge-base --is-ancestor "$GITHUB_SHA" origin/master || fail "$TAG is not on master"
+          passed=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" \
+            --branch master --event push --status success --json databaseId -q length) || fail "could not read CI's runs"
+          [[ $passed -gt 0 ]] || fail "CI has not passed on $GITHUB_SHA on master: once it has, re-run this"
           kind=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" -q .object.type) || fail "could not read $TAG"
           [[ $kind == tag ]] || fail "$TAG has no message for the release's notes: tag with git tag -a"
           if found=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName 2>&1); then
@@ -66,17 +72,15 @@ jobs:
             echo "minor-latest=$minor_latest"
           } >> "$GITHUB_OUTPUT"
 
-  # Every CI job on the tagged commit, the static binaries and a dry run of
-  # the image among them.
-  ci:
+  binaries:
     needs: verify
-    uses: ./.github/workflows/ci.yml
+    uses: ./.github/workflows/binaries.yml
 
-  # The image from the binaries CI uploaded in this run: X.Y.Z; X.Y while it
-  # is the newest of X.Y; latest while it is the newest stable release. A
-  # pre-release is tagged with its version alone.
+  # The image from those binaries: X.Y.Z; X.Y while it is the newest of X.Y;
+  # latest while it is the newest stable release. A pre-release is tagged
+  # with its version alone.
   image:
-    needs: [verify, ci]
+    needs: [verify, binaries]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -134,7 +138,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The GitHub Release, once the image is out: CI's tarballs, their
+  # The GitHub Release, once the image is out: the tarballs, their
   # checksums, and the attestation bundles. Its notes are the tag's message.
   release:
     needs: [verify, image]
