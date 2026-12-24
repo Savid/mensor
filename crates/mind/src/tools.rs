@@ -341,9 +341,9 @@ impl Child {
 }
 
 /// The children a `fork` or a `spawn` given `input` asks for, each by its
-/// prompt alone or as an object. It reads the input alone, so that a use
-/// means the same whenever it is read again.
-pub(crate) fn children(input: &Value) -> Result<Vec<Child>, String> {
+/// prompt alone or as an object, if that is what it holds. It reads the
+/// input alone, so that a use means the same whenever it is read again.
+pub(crate) fn children(input: &Value) -> Option<Vec<Child>> {
     let given = input["prompts"].as_array().map_or(&[][..], Vec::as_slice);
     let children: Option<Vec<Child>> = given
         .iter()
@@ -357,15 +357,19 @@ pub(crate) fn children(input: &Value) -> Result<Vec<Child>, String> {
             _ => None,
         })
         .collect();
-    children
-        .filter(|children| (1..=MAX_CHILDREN).contains(&children.len()))
-        .ok_or_else(|| {
-            format!(
-                "prompts are 1 to {MAX_CHILDREN}, one per child, each a string or an object: its \
-                 prompt, and its model and effort if you choose them, go inside that object, and \
-                 no other key does"
-            )
-        })
+    children.filter(|children| (1..=MAX_CHILDREN).contains(&children.len()))
+}
+
+/// What `prompts` are, for a model that gave something else, in the one
+/// shape it is shown on a host that offers `models`.
+pub(crate) fn prompts_are(models: &[Offered]) -> String {
+    if models.len() < 2 {
+        return format!("prompts are 1 to {MAX_CHILDREN} strings, one per child");
+    }
+    format!(
+        "prompts are 1 to {MAX_CHILDREN} objects, one per child: its prompt, and its model and \
+         effort if you choose them, go inside its object, and no other key does"
+    )
 }
 
 /// How long a `wait` given `input` lasts.

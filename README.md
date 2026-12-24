@@ -180,8 +180,8 @@ model's `cancel` of a call in the background, cancels what runs.
   or the mind has children, and `background` and `cancel` while a hand has
   a tool.
 - On a host that offers several models (`--models`), `fork` and `spawn`
-  show them, and each prompt may be `{"prompt", "model"?, "effort"?}`: easy
-  work for a cheap model, or one task on several. A child given no model
+  show them, and take each of `prompts` as `{"prompt", "model"?, "effort"?}`:
+  easy work for a cheap model, or one task on several. A child given no model
   keeps its parent's and its effort; one given a model works at the
   effort given with it, or else the host's for that model, and
   `switched` in its status says which. A model or effort not offered, or an

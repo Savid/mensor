@@ -4573,15 +4573,15 @@ fn a_child_given_what_its_host_does_not_offer_is_refused_before_any_is_cloned() 
         ),
         (
             beside(json!({"model": "claude-haiku-5-5"})),
-            "go inside that object",
+            "go inside its object",
         ),
         (
             beside(json!({"prompt": "x", "modle": "claude-haiku-5-5"})),
-            "go inside that object",
+            "go inside its object",
         ),
         (
             beside(json!(["x", "claude-haiku-5-5", "low"])),
-            "go inside that object",
+            "go inside its object",
         ),
         (
             json!({"prompts": ["x", "y"], "model": "claude-haiku-5-5"}),

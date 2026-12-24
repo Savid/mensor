@@ -8,7 +8,9 @@ use mensor_protocol::{
 use serde_json::{Map, Value, json};
 
 use crate::fork::{Fork, child_name, fnv1a, shares};
-use crate::tools::{CLONE, Child, Does, HAND, MindTool, Table, children, split, wait_time};
+use crate::tools::{
+    CLONE, Child, Does, HAND, MindTool, Table, children, prompts_are, split, wait_time,
+};
 use crate::window::{
     after_images, image_bytes, image_trim, images_trimmed, sent, to_summarise, trimmed, window,
 };
@@ -2191,7 +2193,7 @@ impl Mind {
                 _ => None,
             });
         let asked = used
-            .and_then(|(_, input)| crate::tools::children(input).ok())
+            .and_then(|(_, input)| crate::tools::children(input))
             .unwrap_or_default();
         // A mind tool is found by its exact name alone.
         let spawned = used.is_some_and(|(name, _)| name == MindTool::Spawn.name());
@@ -2646,9 +2648,8 @@ impl Mind {
                     tool.name()
                 ));
             }
-            let children = match children(&rest) {
-                Ok(children) => children,
-                Err(why) => return skip(why),
+            let Some(children) = children(&rest) else {
+                return skip(prompts_are(&self.settings.models));
             };
             if let Some(why) = children.iter().find_map(|child| self.refused_model(child)) {
                 return skip(why);
