@@ -119,6 +119,21 @@ pub(crate) struct Slot {
     pub(crate) awake: Option<mpsc::UnboundedSender<Command>>,
 }
 
+impl Slot {
+    /// Whether the mind was deleted: all that is left of it is its name, as
+    /// [`Store::delete`] leaves it. Asked with the host's minds locked, so
+    /// that no delete is part-way.
+    pub(crate) async fn is_deleted(&self, store: &Arc<dyn Store>) -> Result<bool, StoreError> {
+        let name = self.record.name.clone();
+        if self.record != MindRecord::root(name.clone()) {
+            return Ok(false);
+        }
+        let store = Arc::clone(store);
+        let first = blocking(move || store.read(&name, 0, 1)).await?;
+        Ok(first == [Item::Ended])
+    }
+}
+
 /// Why the host could not do what was asked.
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
@@ -845,12 +860,9 @@ impl Host {
         };
         if let Some(made) = minds.get(name) {
             // A mind that was deleted left its name, used up.
-            if made.record == MindRecord::root(name.clone()) {
-                let (store, of) = (Arc::clone(&self.inner.store), name.clone());
-                let first = blocking(move || store.read(&of, 0, 1)).await;
-                if first.map_err(HostError::Store)? == [Item::Ended] {
-                    return Err(Conflict::Ended(name.clone()).into());
-                }
+            let deleted = made.is_deleted(&self.inner.store).await;
+            if deleted.map_err(HostError::Store)? {
+                return Err(Conflict::Ended(name.clone()).into());
             }
             return if made.record == record {
                 Ok(Made::Existing)

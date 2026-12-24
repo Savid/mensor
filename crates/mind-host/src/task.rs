@@ -640,7 +640,8 @@ impl Task {
 
     /// Makes a child mind, in one write with its first items, and adds it
     /// to the host's minds, resting. A child the store already has with
-    /// this record was made before a stop, and is the one made.
+    /// this record was made before a stop, and is the one made. So is one
+    /// deleted since: the mind finds it ended.
     async fn fork(&mut self, fork: Fork) -> Result<(), StoreError> {
         let Fork {
             name,
@@ -654,7 +655,12 @@ impl Task {
             settings: self.made.clone(),
         };
         let (store, made) = (Arc::clone(&self.store), record.clone());
-        blocking(move || store.create(&made, &items)).await?;
+        if let Err(error) = blocking(move || store.create(&made, &items)).await {
+            if matches!(error, StoreError::Exists(_)) && self.was_deleted(&name).await? {
+                return Ok(());
+            }
+            return Err(error);
+        }
         tracing::info!(mind = %self.name, child = %name, inherited, "a child mind was made");
         if let Some(host) = self.host.upgrade() {
             let mut minds = host.minds.lock().await;
@@ -664,6 +670,18 @@ impl Task {
             });
         }
         Ok(())
+    }
+
+    /// Whether `child` was made, and then deleted.
+    async fn was_deleted(&self, child: &Name) -> Result<bool, StoreError> {
+        let Some(host) = self.host.upgrade() else {
+            return Ok(false);
+        };
+        let minds = host.minds.lock().await;
+        match minds.get(child) {
+            Some(slot) => slot.is_deleted(&self.store).await,
+            None => Ok(false),
+        }
     }
 
     /// Appends `items` to the history, and returns once they are stored.

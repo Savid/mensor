@@ -58,6 +58,7 @@ client.
 - `Host::delete` ends what is left of the mind's descent, then deletes it
   under the lock on the host's minds, so that nothing is made from one
   meanwhile. It runs on a task of its own, which a caller that hangs up
-  does not stop.
+  does not stop. A child deleted before its parent stored the fork counts as
+  made (`Slot::is_deleted`).
 - A JSON body is read through `Body`, which refuses what it cannot read as
   a 400 problem, never axum's own rejection.

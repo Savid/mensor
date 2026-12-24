@@ -1901,12 +1901,20 @@ async fn clones_start_again_with_their_hands_and_are_let_go_with_their_copies() 
     assert!(dir.exists(), "the original's directory is never removed");
 }
 
-/// A store that fails the first append after it first makes a fork's
-/// child, as a host would that stopped between the two.
+/// A store that, once it first makes a child, fails every append to `m`
+/// until it is mended, as for a host that stopped between the two.
+#[derive(Default)]
 struct StopsAfterFork {
     inner: MemoryStore,
-    armed: std::sync::atomic::AtomicBool,
+    broken: std::sync::atomic::AtomicBool,
     fired: std::sync::atomic::AtomicBool,
+}
+
+impl StopsAfterFork {
+    fn mend(&self) {
+        self.broken
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Store for StopsAfterFork {
@@ -1915,13 +1923,13 @@ impl Store for StopsAfterFork {
         if matches!(mind.origin, Origin::Fork { .. })
             && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst)
         {
-            self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.broken.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         Ok(())
     }
 
     fn append(&self, name: &Name, items: &[Item]) -> Result<(), StoreError> {
-        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        if name.is_root() && self.broken.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(StoreError::Backend("the disk went away".into()));
         }
         self.inner.append(name, items)
@@ -1962,12 +1970,8 @@ impl Store for StopsAfterFork {
 
 #[tokio::test]
 async fn a_fork_its_host_stopped_in_is_made_once() {
-    let store = Arc::new(StopsAfterFork {
-        inner: MemoryStore::new(),
-        armed: std::sync::atomic::AtomicBool::new(false),
-        fired: std::sync::atomic::AtomicBool::new(false),
-    });
-    let server = Server::over(store, Config::default(), loopback()).await;
+    let store = Arc::new(StopsAfterFork::default());
+    let server = Server::over(store.clone(), Config::default(), loopback()).await;
     for _ in 0..3 {
         server.model.then_with(|request| {
             let told = told(request);
@@ -1989,6 +1993,11 @@ async fn a_fork_its_host_stopped_in_is_made_once() {
     // The fork is stored only when the hand, dialling again, gives its
     // result once more.
     server.prompt("m", "fork").await;
+    eventually("the child is made", || async {
+        server.host.minds().await.unwrap().len() == 2
+    })
+    .await;
+    store.mend();
     eventually("both minds are done", || async {
         let minds = server.host.minds().await.unwrap();
         minds.len() == 2 && minds.iter().all(|status| status.state == State::Idle)
@@ -2015,6 +2024,62 @@ async fn a_fork_its_host_stopped_in_is_made_once() {
             .count(),
         1
     );
+}
+
+/// A child deleted before its parent stored that it made it, by a fork or a
+/// spawn: the parent does so once it can, finds the child ended, and goes on.
+#[tokio::test]
+async fn a_parent_records_a_child_that_was_deleted_before_it_could() {
+    for tool in ["fork", "spawn"] {
+        let store = Arc::new(StopsAfterFork::default());
+        let server = Server::over(store.clone(), Config::default(), loopback()).await;
+        for _ in 0..6 {
+            server.model.then_with(move |request| {
+                let told = told(request);
+                reply(if told.contains("\"you\"") || told.contains("(m spawned") {
+                    vec![text("Child.")]
+                } else if told.contains("\"ended\"}") {
+                    vec![text("It ended.")]
+                } else if told.contains("\"children\"") {
+                    vec![own("tu_w", "wait", json!({}))]
+                } else {
+                    vec![own("tu_c", tool, json!({"prompts": ["go"]}))]
+                })
+            });
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
+        std::fs::create_dir(&dir).unwrap();
+        let _hands = server.cloning_hand("m", "a1", &dir, &clones);
+        server.settled("m").await;
+        server.prompt("m", "make a child").await;
+        eventually("the child is made", || async {
+            store.minds().unwrap().len() == 2
+        })
+        .await;
+        let child = store.minds().unwrap()[1].name.clone();
+        eventually("the host knows the child", || async {
+            server.status(child.as_str()).await.is_some()
+        })
+        .await;
+        let copy = only_in(&clones.join(child.as_str()));
+        assert_eq!(end(&server, child.as_str()).await.0, 200);
+        assert_eq!(delete(&server, child.as_str()).await.0, 200);
+
+        // The hand that made the clone gives its result again until then.
+        store.mend();
+        eventually(&format!("the parent goes on after its {tool}"), || async {
+            said(&server.history("m")) == ["It ended."]
+        })
+        .await;
+        let parent = server.history("m");
+        let forks = parent.iter().filter(
+            |item| matches!(item, Item::Forked { children, .. } if *children == [child.clone()]),
+        );
+        assert_eq!(forks.count(), 1);
+        assert_eq!(server.history(child.as_str()), [Item::Ended]);
+        eventually("the clone's copy goes", || async { !copy.exists() }).await;
+    }
 }
 
 /// Answers a mind whose model writes a note, spawns a reviewer and waits
