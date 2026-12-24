@@ -21,8 +21,7 @@ use rustix::process::umask;
 
 /// The longest path a Unix socket takes, as the hands' sockets are held to.
 const PATH_MAX: usize = 100;
-/// How many watchers are served at once: a stream for each of the 64 minds a policy may allow, their children's, and
-/// what a dashboard asks beside them.
+/// How many watchers are served at once: a stream for each of the 64 minds `max_minds` may allow, and as many again.
 const WATCHERS: usize = 128;
 /// The most bytes of a watcher's request head, and the buffer each watcher is served through.
 const HEAD_MAX: usize = 8 * 1024;
@@ -68,7 +67,6 @@ impl Watch {
         }
         std::fs::create_dir_all(folder)
             .map_err(|e| format!("cannot make {}: {e}", folder.display()))?;
-        sweep(folder);
         // Made 0600 from the start: the daemon runs no other thread yet, so the mask changes nothing else. It takes its
         // name once it listens, so that no other session's `sweep` finds it refusing.
         let new = folder.join(id);
@@ -86,6 +84,9 @@ impl Watch {
         std::thread::Builder::new()
             .spawn(move || accept(&listener, &served))
             .map_err(|e| format!("cannot serve {}: {e}", watch.path.display()))?;
+        // Apart, since a socket whose daemon hangs may take a connection only once it goes on.
+        let folder = folder.to_owned();
+        let _ = std::thread::Builder::new().spawn(move || sweep(&folder));
         Ok(watch)
     }
 
@@ -305,8 +306,13 @@ fn asked(stream: &mut UnixStream, buffer: &mut [u8]) -> Result<String, (u16, &'s
 
 /// Whether process `pid` runs and has not exited, by its state in `/proc/<pid>/stat`.
 pub(crate) fn alive(pid: u32) -> bool {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
+    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        // Only these say it is gone: a daemon out of descriptors cannot tell.
+        Err(e) => {
+            return e.kind() != ErrorKind::NotFound
+                && e.raw_os_error() != Some(Errno::SRCH.raw_os_error());
+        }
     };
     let state = stat
         .rfind(')')
