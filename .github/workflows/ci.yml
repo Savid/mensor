@@ -40,14 +40,14 @@ jobs:
           jobs=
           needs() { if grep -qP "^($2)" <<<"$files"; then jobs+=" $1"; fi; }
           all='Cargo\.|Makefile|rust-toolchain|\.cargo/|\.github/'
-          # A file nobody listed is mensor's.
-          needs mensor '(?!harnesses/|docs/|[^/]+\.md$|LICENSE|Dockerfile|\.dockerignore)'
+          # A file nobody listed is mensor's, and test-tty drives a real tty.
+          needs mensor 'harnesses/(tty|kit)/|(?!harnesses/|docs/|[^/]+\.md$|LICENSE|Dockerfile|\.dockerignore)'
           needs harnesses "$all|deny\.toml|rustfmt\.toml|harnesses/"
           needs desktop "$all|harnesses/(desktop|kit)/"
           needs macos 'harnesses/desktop/macos/.*\.(swift|sh)'
           needs android "$all|harnesses/(android|kit)/"
           needs cloudflare "$all|\.node-version|crates/(protocol|mind|hand|model|api|object|cloudflare)/"
-          needs postgres "$all|crates/(protocol|mind|store-postgres|mensor)/"
+          needs postgres "$all|crates/(protocol|mind|mind-host|store-postgres|mensor)/"
           needs binaries "$all|crates/.*Cargo\.toml|Dockerfile|\.dockerignore"
           needs image '\.github/|Dockerfile|\.dockerignore'
           needs workflows '\.github/'

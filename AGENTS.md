@@ -82,10 +82,12 @@ CI runs each of them for a change that needs it.
   that adds a second version of a crate mensor uses fails `make deny`.
 - `test-tty`, in `check-mensor` but not `check-harnesses`, builds
   tty-harness to run the hand against: the one use of a harness by mensor,
-  at test time only. `test-mind` and `test-mensor-harness`, in both,
-  build mensor to run mind-harness against a real host, and mensor-harness
-  running a deployment of its own: the uses of mensor by a harness. Only
-  mensor-harness runs it outside its tests, as a program.
+  at test time only. CI runs `check-mensor` for a change to `harnesses/tty`
+  or `harnesses/kit` too: run `make test-tty` after one. `test-mind` and
+  `test-mensor-harness`, in both, build mensor to run mind-harness against a
+  real host, and mensor-harness running a deployment of its own: the uses of
+  mensor by a harness. Only mensor-harness runs it outside its tests, as a
+  program.
 - The browser and Android page tests need `CHROMIUM_BIN`. The Android page
   tests also use `timeout`. The tty tests need zsh and `make lint` needs
   shellcheck. CI provides these.
