@@ -17,6 +17,8 @@ The Postgres `Store` (`crates/mind/src/store.rs`), behind `mensor`'s
 - Appends commit in groups, and one returns only once its commit has. Work
   that found its connection lost runs again only if it may run twice: a
   read, a `create`, a `delete`, or a batch that had not asked to commit.
+- `tail_at` and `recent` are several statements, read in one snapshot
+  (`Reader::snapshot`), on one connection or not at all.
 - `minds` reads through the writer: a `delete` removes settings, and must
   not come between its two reads.
 - An item is stored as the JSON serde wrote, in a `json` column, and a key

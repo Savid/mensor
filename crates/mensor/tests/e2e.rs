@@ -16,7 +16,7 @@ use mensor_hand_host::{
     Backoff, BoxFuture, Dial, DialError, Ended, Error, Handle, Link, WebSocket, boot, start,
 };
 use mensor_mind::{
-    Block, Content, Item, MemoryStore, MindRecord, MindSettings, MindTool, ModelReply,
+    Block, Content, Item, Latest, MemoryStore, MindRecord, MindSettings, MindTool, ModelReply,
     ModelRequest, Origin, Outcome, Role, Settings, State, Stop, Store, StoreError, Trim, Usage,
 };
 use mensor_mind_host::{
@@ -1933,6 +1933,14 @@ impl Store for StopsAfterFork {
 
     fn read(&self, name: &Name, from: u64, limit: usize) -> Result<Vec<Item>, StoreError> {
         self.inner.read(name, from, limit)
+    }
+
+    fn tail_at(&self, name: &Name, at: u64) -> Result<(u64, Vec<Item>), StoreError> {
+        self.inner.tail_at(name, at)
+    }
+
+    fn recent(&self, name: &Name) -> Result<Latest, StoreError> {
+        self.inner.recent(name)
     }
 
     fn last(&self, name: &Name, kind: &str, before: u64) -> Result<Option<Item>, StoreError> {

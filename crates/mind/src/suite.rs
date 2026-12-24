@@ -39,6 +39,7 @@ macro_rules! store_suite {
             a_status_knows_the_calls_in_the_background_made_before_the_last_step,
             deleted_minds_leave_their_names_ended_and_touch_no_other,
             a_delete_that_is_refused_deletes_nothing,
+            a_mind_read_as_it_is_deleted_is_always_an_ended_one,
         );
     };
     (@each $attributes:tt $make:expr; $($test:ident),* $(,)?) => {
@@ -879,6 +880,55 @@ pub fn a_delete_that_is_refused_deletes_nothing(store: &dyn Store) {
     store.delete(&[name("r")]).unwrap();
     store.delete(&[name("m"), name("m.a")]).unwrap();
     assert!(store.live().unwrap().is_empty());
+}
+
+/// What a mind is loaded with, and its status told from, is that of one that
+/// has ended, whenever its delete commits: a host gives one that is not a
+/// prompt, and it would write into what is left. So for a mind loaded from a
+/// summary, and for one that shares another's items.
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "a test: panicking is how it fails"
+)]
+pub fn a_mind_read_as_it_is_deleted_is_always_an_ended_one(store: &dyn Store) {
+    let step = Item::Step {
+        seen: 1,
+        content: Vec::new(),
+        stop: Stop::EndTurn,
+        usage: Usage::default(),
+        model: None,
+        under: String::new(),
+    };
+    root(store, "p", &["0", "1"]);
+    for turn in 0..60 {
+        let mind = format!("m{turn}");
+        if turn % 2 == 0 {
+            root(store, &mind, &["0"]);
+            let items = [step.clone(), summary(1), Item::Ended];
+            store.append(&name(&mind), &items).unwrap();
+        } else {
+            fork(store, &mind, "p", 2);
+            store.append(&name(&mind), &[Item::Ended]).unwrap();
+        }
+        let mind = name(&mind);
+        let (reading, read) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                loop {
+                    let (from, tail) = store.tail(&mind).unwrap();
+                    assert_eq!(tail.last(), Some(&Item::Ended), "{mind} from {from}");
+                    let status = crate::Mind::status(mind.clone(), store.recent(&mind).unwrap());
+                    assert_eq!(status.state, crate::State::Ended, "{mind}");
+                    let _ = reading.send(());
+                    if status.length == 1 {
+                        return;
+                    }
+                }
+            });
+            read.recv().unwrap();
+            store.delete(std::slice::from_ref(&mind)).unwrap();
+        });
+    }
 }
 
 fn owned(said: &[&str]) -> Vec<String> {

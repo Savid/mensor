@@ -33,7 +33,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mensor_mind::{Item, MindRecord, MindSettings, Store, StoreError};
+use mensor_mind::{Item, Latest, MindRecord, MindSettings, Store, StoreError, images_shown_from};
 use mensor_protocol::Name;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -217,7 +217,8 @@ impl SqliteStore {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The connection to read through.
+    /// The connection to read through. A delete commits only while it holds
+    /// this too, so what is read under one lock is never of a mind half gone.
     fn reading(&self) -> MutexGuard<'_, Connection> {
         match &self.reader {
             Some(reader) => reader.lock().unwrap_or_else(PoisonError::into_inner),
@@ -464,6 +465,15 @@ fn last(
     Ok(None)
 }
 
+/// The index the last summary in a lineage names, or 0.
+fn summary_from(connection: &Connection, lineage: &[(Name, u64, u64)]) -> Result<u64, StoreError> {
+    let indexed = ("items INDEXED BY summaries", "kind = 'summary'");
+    Ok(match last(connection, lineage, indexed, None)? {
+        Some(Item::Summary { from, .. }) => from,
+        _ => 0,
+    })
+}
+
 /// The items of a lineage from index `from` that say what its mind knows of
 /// its hands and kin, each with its index.
 fn known(
@@ -613,10 +623,11 @@ impl Store for SqliteStore {
                 [],
             )
             .map_err(backend)?;
-        transaction.commit().map_err(backend)?;
-        // The log still holds the pages as they were. It can be emptied only
-        // while nothing reads it.
+        // From here nothing reads: no read finds a mind deleted part-way
+        // through it, and the log, which still holds the pages as they were,
+        // can be emptied.
         let _reading = self.reader.as_ref().map(|reader| reader.lock());
+        transaction.commit().map_err(backend)?;
         connection
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .map_err(backend)
@@ -687,15 +698,45 @@ impl Store for SqliteStore {
         last(&connection, &lineage, ("items", "kind = ?4"), Some(kind))
     }
 
+    fn tail_at(&self, name: &Name, at: u64) -> Result<(u64, Vec<Item>), StoreError> {
+        let connection = self.reading();
+        let lineage = before(lineage(&connection, name)?, at);
+        let from = summary_from(&connection, &lineage)?;
+        let mut tail = items(&connection, &lineage, (from, usize::MAX), Reading::Listed)?;
+        // Read again whole, one at a time, from where the window may show an
+        // image.
+        let shown_from = images_shown_from(from, &tail);
+        for (at, item) in (from..).zip(&mut tail) {
+            if at >= shown_from
+                && item.has_images()
+                && let Some(whole) = items(&connection, &lineage, (at, 1), Reading::Whole)?.pop()
+            {
+                *item = whole;
+            }
+        }
+        Ok((from, tail))
+    }
+
+    fn recent(&self, name: &Name) -> Result<Latest, StoreError> {
+        let connection = self.reading();
+        let lineage = lineage(&connection, name)?;
+        let step = ("items", "kind = 'step'");
+        let from = match last(&connection, &lineage, step, None)? {
+            Some(Item::Step { seen, .. }) => seen,
+            _ => 0,
+        };
+        let known = known(&connection, &lineage, summary_from(&connection, &lineage)?)?;
+        Ok(Latest {
+            known: known.into_iter().filter(|(at, _)| *at < from).collect(),
+            from,
+            items: items(&connection, &lineage, (from, usize::MAX), Reading::Listed)?,
+        })
+    }
+
     fn known(&self, name: &Name) -> Result<Vec<(u64, Item)>, StoreError> {
         let connection = self.reading();
         let lineage = lineage(&connection, name)?;
-        let indexed = ("items INDEXED BY summaries", "kind = 'summary'");
-        let from = match last(&connection, &lineage, indexed, None)? {
-            Some(Item::Summary { from, .. }) => from,
-            _ => 0,
-        };
-        known(&connection, &lineage, from)
+        known(&connection, &lineage, summary_from(&connection, &lineage)?)
     }
 
     fn prompt(&self, name: &Name, key: &str) -> Result<Option<String>, StoreError> {
@@ -828,6 +869,13 @@ mod tests {
     }
 
     mensor_mind::store_suite!(SqliteStore::in_memory().unwrap());
+
+    #[test]
+    fn a_mind_in_a_file_is_read_whole_as_it_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path().join("mensor.sqlite")).unwrap();
+        mensor_mind::suite::a_mind_read_as_it_is_deleted_is_always_an_ended_one(&store);
+    }
 
     fn fork(store: &SqliteStore, mind: &str, parent: &str, inherited: u64) {
         let origin = Origin::Fork {
