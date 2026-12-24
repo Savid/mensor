@@ -309,7 +309,7 @@ impl Conn {
         let last = up.exchange.and_then(|id| state.exchange(id));
         let changing = last.is_some_and(|x| x.upgrade && x.status.is_none());
         if raw.is_none() && !changing {
-            up.whole = self.relay.server.tls.is_some() || state.armed();
+            up.whole = self.relay.server.tls.is_some() || state.armed(self.relay.port);
             return;
         }
         up.raw = true;
@@ -345,7 +345,7 @@ impl Conn {
         let shown = hidden.head(&head.raw);
         let mut state = self.shared.state();
         let rule = if up.whole {
-            state.pick(&line, true)
+            state.pick(self.relay.port, &line, true)
         } else {
             None
         };
@@ -393,7 +393,7 @@ impl Conn {
         let line = format!(":{} {what}", self.relay.port);
         let mut state = self.shared.state();
         let rule = if whole {
-            state.pick(&line, false)
+            state.pick(self.relay.port, &line, false)
         } else {
             None
         };
@@ -686,7 +686,7 @@ impl Conn {
                 self.close();
                 return Ok(());
             }
-            Kind::Reset | Kind::Lose | Kind::Status => {
+            Kind::Reset | Kind::Lose | Kind::Status | Kind::Pass => {
                 let how = match act.kind {
                     Kind::Lose => format!("reset by rule {rule}, the answer kept from the client"),
                     _ => format!("reset by rule {rule} {place}"),

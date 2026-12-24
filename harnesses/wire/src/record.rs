@@ -30,6 +30,8 @@ pub(crate) enum Kind {
     Status,
     /// Lets nothing pass, either way.
     Hold,
+    /// Leaves it be, so that no rule after this one takes it.
+    Pass,
 }
 
 /// What a rule does, and when.
@@ -49,15 +51,12 @@ pub(crate) struct Act {
 #[derive(Clone, Debug)]
 pub(crate) struct Rule {
     pub(crate) id: u64,
+    /// The port of the relay it was set on.
+    pub(crate) port: u16,
     pub(crate) act: Act,
     /// What an exchange's line holds.
     pub(crate) matches: Option<String>,
-    /// The open exchange it was made for, in place of those to come.
-    pub(crate) exchange: Option<u64>,
-    /// How many matching exchanges pass before the first it takes, and how many have.
-    pub(crate) skip: u64,
-    pub(crate) skipped: u64,
-    /// How many it takes, and how many it has.
+    /// How many exchanges it takes, and how many it has.
     pub(crate) times: u64,
     pub(crate) taken: u64,
 }
@@ -148,7 +147,7 @@ pub(crate) fn close(message: &Message) -> String {
 pub(crate) struct Exchange {
     pub(crate) id: u64,
     pub(crate) link: u64,
-    /// What a rule's or a wait's `match` is looked for in: `:PORT METHOD TARGET`, its credentials hidden.
+    /// What a rule's `match` is looked for in: `:PORT METHOD TARGET`, its credentials hidden.
     pub(crate) line: String,
     pub(crate) method: String,
     pub(crate) at: SystemTime,
@@ -169,8 +168,10 @@ pub(crate) struct Exchange {
     pub(crate) held: bool,
     /// How long it took, and how it ended.
     pub(crate) ended: Option<(Duration, String)>,
-    /// Whether no `wait` has returned it since it ended or was held.
+    /// Whether it has ended or been held since it was last shown.
     pub(crate) news: bool,
+    /// How many of its messages have been shown; none if it never was itself.
+    pub(crate) seen: Option<u64>,
     pub(crate) hidden: Hidden,
 }
 
@@ -306,34 +307,30 @@ impl State {
             held: false,
             ended: None,
             news: false,
+            seen: None,
             hidden,
         });
         let last = self.exchanges.len() - 1;
         &mut self.exchanges[last]
     }
 
-    /// The rule that takes an exchange whose line is `line`: the first set that has uses left. One that answers in the
-    /// server's place, or loses an answer, takes only HTTP/1.1, which `http` says it is.
-    pub(crate) fn pick(&mut self, line: &str, http: bool) -> Option<(u64, Act)> {
-        for rule in &mut self.rules {
+    /// The rule that takes an exchange on the relay at `port` whose line is `line`: the first set there that has uses
+    /// left. One that answers in the server's place, or loses an answer, takes only HTTP/1.1, which `http` says it is.
+    pub(crate) fn pick(&mut self, port: u16, line: &str, http: bool) -> Option<(u64, Act)> {
+        let rule = self.rules.iter_mut().find(|rule| {
             let fits = http || !matches!(rule.act.kind, Kind::Status | Kind::Lose);
             let matches = rule.matches.as_ref().is_none_or(|text| line.contains(text));
-            if !(fits && matches && rule.live()) {
-                continue;
-            }
-            if rule.skipped < rule.skip {
-                rule.skipped += 1;
-                continue;
-            }
-            rule.taken += 1;
-            return Some((rule.id, rule.act.clone()));
-        }
-        None
+            rule.port == port && fits && matches && rule.live()
+        })?;
+        rule.taken += 1;
+        (rule.act.kind != Kind::Pass).then(|| (rule.id, rule.act.clone()))
     }
 
-    /// Whether a rule may yet take an exchange.
-    pub(crate) fn armed(&self) -> bool {
-        self.rules.iter().any(Rule::live)
+    /// Whether a rule may yet take an exchange on the relay at `port`.
+    pub(crate) fn armed(&self, port: u16) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.port == port && rule.live())
     }
 
     pub(crate) fn add_rule(&mut self, mut rule: Rule) -> u64 {
@@ -343,26 +340,23 @@ impl State {
         self.rule_ids
     }
 
-    /// Removes the rule `id`, or every rule, and lets go what they hold or were yet to break. How many rules and
-    /// exchanges that was.
-    pub(crate) fn clear(&mut self, id: Option<u64>) -> (usize, usize) {
-        let gone = |rule: u64| id.is_none_or(|id| id == rule);
-        let before = self.rules.len();
-        self.rules.retain(|rule| !gone(rule.id));
+    /// Removes the rules of the relay at `port`, and calls off what they were yet to break. What they hold is held until
+    /// the latches given are released, so that a new rule may take a hold over with nothing passing between.
+    pub(crate) fn drop_rules(&mut self, port: u16) -> Vec<Arc<Latch>> {
+        let of = self.rules.iter().filter(|rule| rule.port == port);
+        let gone: Vec<u64> = of.map(|rule| rule.id).collect();
+        self.rules.retain(|rule| rule.port != port);
         for x in &mut self.exchanges {
-            if x.rule.as_ref().is_some_and(|(rule, _)| gone(*rule)) {
+            if x.rule.as_ref().is_some_and(|(rule, _)| gone.contains(rule)) {
                 x.due = None;
                 x.held = false;
             }
         }
-        let mut released = 0;
-        for link in self.links.values() {
-            if let Some(hold) = link.hold.as_ref().filter(|hold| gone(hold.rule)) {
-                hold.latch.release();
-                released += 1;
-            }
-        }
-        (before - self.rules.len(), released)
+        let holds = self.links.values().filter_map(|link| link.hold.as_ref());
+        holds
+            .filter(|hold| gone.contains(&hold.rule))
+            .map(|hold| Arc::clone(&hold.latch))
+            .collect()
     }
 
     /// Records how the exchange `id` ended, unless it has.

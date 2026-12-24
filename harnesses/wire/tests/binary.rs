@@ -116,10 +116,9 @@ fn an_https_server_gets_its_own_host_and_no_reply_or_file_a_credential() {
 
     let mut said = String::new();
     for args in [
-        &["list"][..],
+        &["show"][..],
         &["show", "1"],
         &["show", "1", "--part", "response"],
-        &["wait"],
         &["stop"],
     ] {
         said.push_str(&harness(dir.path(), args).to_string());

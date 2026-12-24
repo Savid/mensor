@@ -7,15 +7,19 @@ use harness_kit::reply::clip;
 
 use crate::frames::Message;
 use crate::inflate;
-use crate::record::{BODY_MAX, Exchange, Kind, Rule, Talk, close};
+use crate::record::{BODY_MAX, Exchange, Kind, Rule, Side, Talk, close};
 
 /// The most bytes of a target in a line.
 const LINE_MAX: usize = 300;
 /// The most bytes of each body shown with the rest of its exchange, and alone.
-const PART: usize = 2000;
+pub(crate) const PART: usize = 1000;
+/// The most bytes shown of a head's line.
+const HEAD_LINE: usize = 2000;
 /// The most bytes shown of what is not text.
 const HEX: usize = 64;
-const PART_ALONE: usize = 16_000;
+pub(crate) const PART_ALONE: usize = 16_000;
+/// An exchange's sides, each with the mark its lines begin with.
+const SIDES: [(char, &str); 2] = [('>', "request"), ('<', "response")];
 
 /// An exchange in one line.
 pub(crate) fn line(x: &Exchange) -> String {
@@ -54,6 +58,9 @@ pub(crate) fn line(x: &Exchange) -> String {
         }
         (None, _) => write!(out, ", open, {} ms so far", x.began.elapsed().as_millis()),
     };
+    if let (Some(due), Some(rule)) = (x.due, rule) {
+        let _ = write!(out, "; rule {rule} acts once {due} B have come");
+    }
     // A rule that only delayed it shows nowhere else.
     if let Some((rule, act)) = &x.rule
         && let (Kind::Hold, Some(ms)) = (act.kind, act.ms)
@@ -66,90 +73,112 @@ pub(crate) fn line(x: &Exchange) -> String {
 /// A rule in one line.
 pub(crate) fn rule(rule: &Rule) -> String {
     let act = &rule.act;
-    let does = match act.kind {
-        Kind::Reset => "reset".to_owned(),
-        Kind::Close => "close".to_owned(),
-        Kind::Lose => "lose the response of".to_owned(),
-        Kind::Status => format!("answer {} to", act.status.unwrap_or_default()),
-        Kind::Hold => "hold".to_owned(),
+    let mut out = format!("rule {}: ", rule.id);
+    let _ = match act.kind {
+        Kind::Reset => write!(out, "reset"),
+        Kind::Close => write!(out, "close"),
+        Kind::Lose => write!(out, "lose the response"),
+        Kind::Status => write!(out, "answer {}", act.status.unwrap_or_default()),
+        Kind::Hold => write!(out, "hold"),
+        Kind::Pass => write!(out, "pass"),
     };
-    let place = match act.after {
-        Some(after) if rule.exchange.is_none() => {
-            format!(", once {after} B of the response's body have passed")
-        }
-        Some(after) => format!(", once {after} B in all have passed"),
-        None if matches!(act.kind, Kind::Lose | Kind::Status) || rule.exchange.is_some() => {
-            String::new()
-        }
-        None => ", before the server gets it".to_owned(),
-    };
-    let place = match act.ms {
-        Some(ms) => format!(" for {ms} ms{place}"),
-        None => place,
-    };
-    if let Some(id) = rule.exchange {
-        return format!("rule {}: {does} exchange #{id}{place}", rule.id);
+    if let Some(ms) = act.ms {
+        let _ = write!(out, " for {ms} ms");
     }
-    let which = match &rule.matches {
-        Some(text) => format!("exchanges with {text:?}"),
-        None => "exchanges".to_owned(),
-    };
-    let skips = match rule.skip {
-        0 => String::new(),
-        skip => format!(", after {skip} let by ({} so far)", rule.skipped),
-    };
-    format!(
-        "rule {}: {does} {which}{place}{skips}; {} of {} used",
-        rule.id, rule.taken, rule.times
-    )
+    if let Some(after) = act.after {
+        let _ = write!(out, " after {after} B of the response's body");
+    } else if matches!(act.kind, Kind::Reset | Kind::Close | Kind::Hold) {
+        out.push_str(" before the server gets it");
+    }
+    let _ = write!(out, ", the next {}", rule.times - rule.taken);
+    if let Some(text) = &rule.matches {
+        let _ = write!(out, " with {text:?}");
+    }
+    out
 }
 
-/// An exchange's heads, and the start of its bodies or the last of its messages: of one side, if `only` names it. Beside
-/// `before`, the exchange shown before it, only what differs.
-pub(crate) fn whole(x: &Exchange, only: Option<&str>, before: Option<&Exchange>) -> String {
+/// An exchange's heads, and the start of its bodies, `most` bytes of each, or the last of its messages. A request like one
+/// in `shown`, those shown with it, or a response of the same status as one's, is what differs from the latest such.
+pub(crate) fn whole(x: &Exchange, shown: &[&Exchange], most: usize) -> String {
     let mut out = line(x);
-    for (mark, name) in [('>', "request"), ('<', "response")] {
-        if only.is_some_and(|only| only != name) {
-            continue;
-        }
+    for (mark, name) in SIDES {
         let now = x.side(name);
-        let (had, id) = before.map_or(("", 0), |b| (b.side(name).head.as_str(), b.id));
-        let differ = |head: &str, other: &str| -> Vec<String> {
-            let lines = head
-                .lines()
-                .filter(|line| !other.lines().any(|o| o == *line));
-            lines.map(|line| clipped(line, PART)).collect()
-        };
-        if !had.is_empty() && !now.head.is_empty() {
-            let _ = write!(out, "\n{mark} the head of #{id}, but for:");
-        }
-        for text in differ(&now.head, had) {
-            let _ = write!(out, "\n{mark} {text}");
-        }
-        if !now.head.is_empty() {
-            for text in differ(had, &now.head) {
-                let _ = write!(out, "\n{mark} without {text}");
+        let mut like = shown.iter().rev().filter(|b| {
+            let headed = !b.side(name).head.is_empty() && !now.head.is_empty();
+            headed && (name == "request" || b.status == x.status)
+        });
+        let before = like.clone().find(|b| b.line == x.line).or(like.next());
+        let body = x.talk.is_none() && now.size > 0;
+        let mut same = false;
+        if let Some(b) = before {
+            let had = b.side(name);
+            same = had.size == now.size && had.body == now.body && had.coding == now.coding;
+            let differs = differs(now, had);
+            let but = if differs.is_empty() { "" } else { ", but:" };
+            let _ = write!(out, "\n{mark} {name} as #{}'s{but}{differs}", b.id);
+            if had.size > 0 && now.size == 0 {
+                out.push_str(if differs.is_empty() {
+                    ", with no body"
+                } else {
+                    "\n  no body"
+                });
+            }
+        } else {
+            for text in now.head.lines() {
+                let _ = write!(out, "\n{mark} {}", clipped(text, HEAD_LINE));
             }
         }
-        if x.talk.is_some() || now.size == 0 {
-            continue;
+        if body && !same {
+            let _ = write!(out, "\n{mark} body, {}", part(x, name, 0, most));
         }
-        let same = before.is_some_and(|b| {
-            let had = b.side(name);
-            had.size == now.size && had.body == now.body && had.coding == now.coding
-        });
-        let body = if same {
-            format!("that of #{id}")
-        } else {
-            part(x, name, 0, PART)
-        };
-        let _ = write!(out, "\n{mark} body, {body}");
     }
-    if let Some(talk) = &x.talk
-        && only.is_none()
-    {
+    if let Some(talk) = &x.talk {
         out.push('\n');
         out.push_str(&messages(x, talk, None));
+    }
+    out
+}
+
+/// The lines of the head of `now` that `had` has not, and the names of those it has besides. A date, or a length that is
+/// the body's, says nothing its exchange's line does not.
+fn differs(now: &Side, had: &Side) -> String {
+    let name = |line: &str| {
+        line.split(':')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    let told = |side: &Side, line: &str| match name(line).as_str() {
+        "date" => true,
+        "content-length" => line.ends_with(&format!(": {}", side.size)),
+        _ => false,
+    };
+    let mut out = String::new();
+    for line in now.head.lines() {
+        if !told(now, line) && !had.head.lines().any(|other| other == line) {
+            let _ = write!(out, "\n  {}", clipped(line, HEAD_LINE));
+        }
+    }
+    for line in had.head.lines().skip(1) {
+        if !told(had, line) && !now.head.lines().any(|other| name(other) == name(line)) {
+            let _ = write!(out, "\n  no {}", name(line));
+        }
+    }
+    out
+}
+
+/// An exchange that was shown before, `seen` of its messages with it: its line, and what has come since.
+pub(crate) fn since(x: &Exchange, seen: u64) -> String {
+    let mut out = line(x);
+    match &x.talk {
+        Some(talk) if talk.sent + talk.got > seen => {
+            out.push('\n');
+            out.push_str(&messages(x, talk, Some(seen + 1)));
+        }
+        None if x.ended.is_some() && x.answer.size > 0 => {
+            let _ = write!(out, "\n< body, {}", part(x, "response", 0, PART));
+        }
+        _ => {}
     }
     out
 }
@@ -159,7 +188,7 @@ pub(crate) fn alone(x: &Exchange, name: &str, from: usize) -> String {
     let mut out = String::new();
     if from == 0 {
         for text in x.side(name).head.lines() {
-            let _ = writeln!(out, "{}", clipped(text, PART));
+            let _ = writeln!(out, "{}", clipped(text, HEAD_LINE));
         }
     }
     let _ = write!(out, "body, {}", part(x, name, from, PART_ALONE));
@@ -202,6 +231,12 @@ fn part(x: &Exchange, name: &str, from: usize, most: usize) -> String {
     while !text.is_char_boundary(start) {
         start -= 1;
     }
+    // A little more is shown rather than asked for.
+    let most = if text.len() - start <= most + most / 2 {
+        text.len()
+    } else {
+        most
+    };
     let shown = clip(&text[start..], most);
     let _ = write!(
         out,
@@ -237,7 +272,7 @@ pub(crate) fn messages(x: &Exchange, talk: &Talk, from: Option<u64>) -> String {
             (number, text)
         })
         .collect();
-    let mut room = if from.is_some() { PART_ALONE } else { 2 * PART };
+    let mut room = if from.is_some() { PART_ALONE } else { 4 * PART };
     let mut fits = |text: &str| {
         let fits = text.len() < room;
         room = room.saturating_sub(text.len());

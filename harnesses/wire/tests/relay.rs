@@ -40,6 +40,25 @@ fn view(wire: &mut Wire, command: &str, input: &Value) -> String {
 /// A harness, its relay's port, and each connection the server behind it takes.
 type Relayed = (Wire, u16, Receiver<TcpStream>);
 
+/// Gives the session's one relay these rules, in place of those it had: what is new.
+fn rules(wire: &mut Wire, rules: &Value) -> String {
+    let to = view(wire, "show", &json!({}));
+    let to = to
+        .lines()
+        .next()
+        .unwrap()
+        .split(" to ")
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    view(wire, "relay", &json!({"to": to, "rules": rules}))
+}
+
+/// What `show` says once `count` more have ended or are held.
+fn wait(wire: &mut Wire, count: u64) -> String {
+    view(wire, "show", &json!({"wait": count}))
+}
+
 /// A server that hands over each connection it takes, and a relay in front of it.
 fn relayed(scheme: &str) -> Relayed {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -201,10 +220,11 @@ proptest! {
             LazyLock::new(|| Mutex::new([relayed("http"), relayed("tcp")]));
         let mut relays = RELAYS.lock().unwrap_or_else(PoisonError::into_inner);
         let (wire, port, connections) = &mut relays[usize::from(raw)];
-        view(wire, "clear", &json!({}));
-        if armed {
-            view(wire, "rule", &json!({"do": "reset", "match": "no such line", "times": 9}));
+        let mut set = json!([{"do": "reset", "match": "no such line", "times": 9}]);
+        if !armed {
+            set = json!([]);
         }
+        rules(wire, &set);
         let client = connect(*port);
         let server = connections.recv().unwrap();
         server.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -256,10 +276,9 @@ fn a_reset_comes_after_exactly_the_bytes_the_rule_says() {
     }
     let (mut wire, port) = served("http", stream);
     for after in [0, 300, 15_000_000] {
-        view(
+        rules(
             &mut wire,
-            "rule",
-            &json!({"do": "reset", "match": "GET /s", "after": after}),
+            &json!([{"do": "reset", "match": "GET /s", "after": after}]),
         );
         let client = connect(port);
         (&client).write_all(b"GET /s HTTP/1.1\r\n\r\n").unwrap();
@@ -268,7 +287,7 @@ fn a_reset_comes_after_exactly_the_bytes_the_rule_says() {
         let (got, reset) = rest(&client);
         assert!(reset);
         assert_eq!(String::from_utf8(got).unwrap().matches('x').count(), after);
-        let line = view(&mut wire, "wait", &json!({}));
+        let line = wait(&mut wire, 1);
         assert!(line.contains(&format!("got {after} B")), "{line}");
         assert!(line.contains(&format!("after {after} B")), "{line}");
     }
@@ -280,9 +299,11 @@ fn rules_take_exchanges_in_turn_and_the_connection_carries_on() {
         assert!(!request.contains("taken"), "the server got {request}");
         hello(request)
     });
-    let status = json!({"do": "status", "match": "POST /x", "skip": 1, "times": 2, "status": 529,
-        "header": ["retry-after: 1"], "body": "busy"});
-    view(&mut wire, "rule", &status);
+    let script = json!([
+        {"do": "pass", "match": "POST /x"},
+        {"do": "status", "match": "POST /x", "times": 2, "status": 529, "headers": ["retry-after: 1"], "body": "busy"},
+    ]);
+    rules(&mut wire, &script);
     let client = connect(port);
     let send = |body: &str| {
         let request = format!(
@@ -305,22 +326,25 @@ fn rules_take_exchanges_in_turn_and_the_connection_carries_on() {
         assert!(answer.ends_with("\r\n\r\nbusy"), "{answer}");
     }
     assert!(send("last").ends_with("hello"));
-    let lines = view(&mut wire, "wait", &json!({"count": 5}));
+    let lines = wait(&mut wire, 5);
     assert_eq!(lines.matches("complete").count(), 3, "{lines}");
     assert_eq!(
         lines.matches("529, sent 5 B, got 4 B").count(),
         2,
         "{lines}"
     );
-    // A run is shown as what each request has that the one before did not.
-    let run_of = json!({"exchange": 1, "to": 2, "part": "request"});
-    let shown = view(&mut wire, "show", &run_of);
-    let second = shown.split("\n#2 ").nth(1).unwrap();
-    assert!(second.contains("\n> GET /x HTTP/1.1\n"), "{shown}");
-    assert!(second.contains("\n> without content-length: 5"), "{shown}");
-    // What one wait returned, the next does not.
-    let reply = run(&mut wire, "wait", &json!({"timeout_ms": 0}));
-    assert_eq!((reply.code, reply.view.as_str()), (2, ""));
+    // Each is shown as what it has that the one before did not.
+    let second = lines.split("\n#2 ").nth(1).unwrap();
+    assert!(
+        second.contains("\n> request as #1's, but:\n  GET /x HTTP/1.1"),
+        "{lines}"
+    );
+    assert!(second.contains("\n  no body\n"), "{lines}");
+    // What was shown is not new, and is still there to ask for.
+    let reply = run(&mut wire, "show", &json!({"wait": 1, "timeout_ms": 0}));
+    assert_eq!(reply.code, 2, "{reply:?}");
+    assert!(reply.view.contains("nothing new"), "{reply:?}");
+    assert!(view(&mut wire, "show", &json!({"exchange": 3})).contains("\n> body, 5 B:\ntaken\n"));
 }
 
 #[test]
@@ -331,17 +355,16 @@ fn a_server_that_does_not_change_protocol_is_followed_on_the_same_connection() {
         let request = "GET /up HTTP/1.1\r\nconnection: upgrade\r\nupgrade: h2c\r\n\r\n";
         assert!(ask(&client, request).unwrap().ends_with("hello"));
     }
-    let lines = view(&mut wire, "wait", &json!({"count": 2}));
+    let lines = wait(&mut wire, 2);
     assert_eq!(lines.matches("GET /up 200, got 5 B").count(), 2, "{lines}");
 }
 
 #[test]
 fn a_rule_answers_even_as_the_server_closes() {
     let (mut wire, port, connections) = relayed("http");
-    view(
+    rules(
         &mut wire,
-        "rule",
-        &json!({"do": "status", "status": 503, "body": "no"}),
+        &json!([{"do": "status", "status": 503, "body": "no"}]),
     );
     let mut client = connect(port);
     client
@@ -365,7 +388,7 @@ fn a_rule_answers_even_as_the_server_closes() {
 fn a_reset_before_the_server_and_one_after_it_differ_in_what_the_server_got() {
     let (mut wire, port, connections) = relayed("http");
     for (does, reaches) in [("reset", false), ("lose", true), ("close", false)] {
-        view(&mut wire, "rule", &json!({"do": does}));
+        rules(&mut wire, &json!([{"do": does}]));
         let mut client = connect(port);
         client
             .write_all(b"POST /pay HTTP/1.1\r\ncontent-length: 2\r\n\r\nhi")
@@ -377,9 +400,9 @@ fn a_reset_before_the_server_and_one_after_it_differ_in_what_the_server_got() {
             (&server).write_all(&hello("")).unwrap();
         }
         assert_eq!(rest(&client), (Vec::new(), does != "close"), "{does}");
+        let line = wait(&mut wire, 1);
+        assert_eq!(line.contains(" 200, sent 2 B, got 5 B"), reaches, "{line}");
     }
-    let lines = view(&mut wire, "wait", &json!({"count": 3}));
-    assert!(lines.contains("200, sent 2 B, got 5 B"), "{lines}");
 }
 
 #[test]
@@ -387,10 +410,10 @@ fn a_hold_ends_when_cleared_or_timed_out_or_the_client_leaves() {
     let (mut wire, port) = served("http", hello);
     let get = b"GET /h HTTP/1.1\r\n\r\n";
 
-    view(&mut wire, "rule", &json!({"do": "hold", "after": 2}));
+    rules(&mut wire, &json!([{"do": "hold", "after": 2}]));
     let mut client = connect(port);
     client.write_all(get).unwrap();
-    let held = view(&mut wire, "wait", &json!({}));
+    let held = wait(&mut wire, 1);
     assert!(
         held.contains("got 2 B") && held.contains("held by rule 1"),
         "{held}"
@@ -401,7 +424,12 @@ fn a_hold_ends_when_cleared_or_timed_out_or_the_client_leaves() {
     let mut got = Vec::new();
     assert!(client.read_to_end(&mut got).is_err());
     assert!(got.ends_with(b"\r\n\r\nhe"), "{got:?}");
-    view(&mut wire, "clear", &json!({"rule": 1}));
+    // Held anew by the rules that follow, nothing passes between.
+    let anew = rules(&mut wire, &json!([{"do": "hold", "exchange": 1}]));
+    assert!(anew.contains("held by rule 2"), "{anew}");
+    assert!(client.read_to_end(&mut got).is_err());
+    assert!(got.ends_with(b"\r\n\r\nhe"), "{got:?}");
+    rules(&mut wire, &json!([]));
     client
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -409,10 +437,10 @@ fn a_hold_ends_when_cleared_or_timed_out_or_the_client_leaves() {
     client.read_exact(&mut left).unwrap();
     assert_eq!(&left, b"llo");
     // It is news again once it ends.
-    let ended = view(&mut wire, "wait", &json!({}));
+    let ended = wait(&mut wire, 1);
     assert!(ended.contains("complete"), "{ended}");
 
-    view(&mut wire, "rule", &json!({"do": "hold", "ms": 300}));
+    rules(&mut wire, &json!([{"do": "hold", "ms": 300}]));
     let began = Instant::now();
     assert!(
         ask(&connect(port), "GET /h HTTP/1.1\r\n\r\n")
@@ -420,16 +448,16 @@ fn a_hold_ends_when_cleared_or_timed_out_or_the_client_leaves() {
             .ends_with("hello")
     );
     assert!(began.elapsed() >= Duration::from_millis(300));
-    view(&mut wire, "wait", &json!({}));
+    wait(&mut wire, 1);
 
-    view(&mut wire, "rule", &json!({"do": "hold"}));
+    rules(&mut wire, &json!([{"do": "hold"}]));
     let mut client = connect(port);
     client.write_all(get).unwrap();
-    view(&mut wire, "wait", &json!({}));
+    wait(&mut wire, 1);
     drop(client);
-    let left = view(&mut wire, "wait", &json!({}));
+    let left = wait(&mut wire, 1);
     assert!(
-        left.contains("the client left, held ") && left.contains(" ms by rule 3"),
+        left.contains("the client left, held ") && left.contains(" ms by rule 4"),
         "{left}"
     );
 }
@@ -462,7 +490,7 @@ fn an_open_websocket_is_read_and_cut_where_it_stands() {
         shown.contains("text 5 B: hello") && shown.contains("text 5 B: Hello"),
         "{shown}"
     );
-    let cut = view(&mut wire, "rule", &json!({"do": "reset", "exchange": 1}));
+    let cut = rules(&mut wire, &json!([{"do": "reset", "exchange": 1}]));
     assert!(cut.contains("reset by rule 1"), "{cut}");
     assert_eq!(rest(&client), (Vec::new(), true));
     assert_eq!(rest(&server), (Vec::new(), true));
@@ -482,7 +510,7 @@ fn an_open_websocket_is_read_and_cut_where_it_stands() {
     drop(client);
     let mut ended = String::new();
     while !ended.contains("#2") {
-        ended = view(&mut wire, "wait", &json!({}));
+        ended = wait(&mut wire, 1);
     }
     assert!(
         ended.contains("closed by the server: 4000 \"bye\""),
@@ -509,7 +537,7 @@ fn a_reset_by_one_side_reaches_the_other_as_a_reset() {
     reset(server);
     let (got, was_reset) = rest(&client);
     assert!(got.ends_with(b"part") && was_reset);
-    let line = view(&mut wire, "wait", &json!({}));
+    let line = wait(&mut wire, 1);
     assert!(
         line.contains("the server reset the connection after 4 B"),
         "{line}"

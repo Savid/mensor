@@ -6,65 +6,100 @@ a service really sent, and proves what its client does when the network fails.
 
 ```sh
 wire-harness relay --listen 8098 http://127.0.0.1:8099        # stand in front of 8099; point the client at 8098
-wire-harness rule --do reset --match /v1/chat --after 300     # cut the next answer after 300 bytes of its body
-wire-harness rule --do status --match /v1/chat --status 529 --times 2 --header 'retry-after: 1'
-wire-harness wait --count 4                                   # until four exchanges have ended
-wire-harness show 1                                           # one in full: heads, bodies, WebSocket messages
-wire-harness show --exchange 1 --to 4                         # and the next three, each as what differs from the last
-wire-harness list                                             # the relays, the rules left, the latest exchanges
+wire-harness relay --to http://127.0.0.1:8099 --rules '[
+  {"do": "reset", "after": 300}, {"do": "status", "status": 529, "times": 2, "headers": ["retry-after: 1"]}]'
+wire-harness show --wait 4                                    # once four have ended: what each was, and how it ended
+wire-harness show 1                                           # one again, with more of its bodies or messages
+wire-harness relay --to http://127.0.0.1:8099 --rules '[]'    # break nothing more
 wire-harness stop                                             # ends the relays
 wire-harness schema                                           # every command and its bounded input, as JSON Schema
 ```
 
-What `wait` said of mensor behind that relay, whose client cut off once and turned away twice got through the fourth
-time:
+One `relay` may do it all: `--listen`, the server and the rules. What `show` said of mensor behind such a relay, whose
+client cut off once and turned away twice got through the fourth time:
 
 ```
-#1 16:06:27.053 :8098 POST /v1/chat/completions 200, sent 144 B, got 300 B, first byte 0 ms, 37 ms, reset by rule 1 after 300 B
-#2 16:06:28.094 :8098 POST /v1/chat/completions 529, sent 144 B, got 0 B, first byte 0 ms, 0 ms, answered by rule 2: the server never got it
-#3 16:06:29.096 :8098 POST /v1/chat/completions 529, sent 144 B, got 0 B, first byte 0 ms, 0 ms, answered by rule 2: the server never got it
-#4 16:06:30.099 :8098 POST /v1/chat/completions 200, sent 144 B, got 1550 B, first byte 0 ms, 273 ms, complete
+relay http://127.0.0.1:8192 to http://127.0.0.1:8191
+#1 17:04:40.260 :8192 POST /v1/chat/completions 200, sent 144 B, got 300 B, first byte 0 ms, 34 ms, reset by rule 1 after 300 B
+> POST /v1/chat/completions HTTP/1.1
+> content-type: application/json
+> authorization: Bearer [hidden, 18 B]
+> accept: */*
+> host: 127.0.0.1:8192
+> content-length: 144
+> body, 144 B:
+{"model":"fake","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"(Hand h joined. It can: .)\n\nhi"}]}
+< HTTP/1.1 200 OK
+< Server: BaseHTTP/0.6 Python/3.13.5
+< Date: Thu, 24 Dec 2026 17:04:40 GMT
+< content-type: text/event-stream
+< connection: close
+< body, 300 B:
+data: {"id": "x", "object": "chat.completion.chunk", "model": "fake", "choices": [{"index": 0, "delta": {"role": "ass…
+
+data: {"id": "x", "object": "chat.completion.chunk", "model": "fake", "choices": [{"index": 0, "delta": {"role": "assistant",
+#2 17:04:41.298 :8192 POST /v1/chat/completions 529, sent 144 B, got 0 B, first byte 0 ms, 0 ms, answered by rule 2: the server never got it
+> request as #1's
+< HTTP/1.1 529 Injected
+< retry-after: 1
+< content-length: 0
+#3 17:04:42.300 :8192 POST /v1/chat/completions 529, sent 144 B, got 0 B, first byte 0 ms, 0 ms, answered by rule 2: the server never got it
+> request as #2's
+< response as #2's
+#4 17:04:43.302 :8192 POST /v1/chat/completions 200, sent 144 B, got 1550 B, first byte 0 ms, 274 ms, complete
+> request as #3's
+< response as #1's
+< body, 1550 B:
+data: {"id": "x", "object": "chat.completion.chunk", "model": "fake", "choices": [{"index": 0, "delta": {"role": "ass…
+
+data: {"id": "x", "object": "chat.completion.chunk", "model": "fake", "choices": [{"index": 0, "delta": {"role": "ass…
+
+data: {"id": "x", "object": "chat.completion.chunk", "model": "fake", "choices": [{"index": 0, "delta": {"role": "ass…
+
+data: {"id": "x", "object": "chat.completion.chunk", "model": "fake", "choices": [{"index": 0, "delt
+[925 B more: show --exchange 4 --part response --from 625]
 ```
 
-A line has the exchange's number, when it began (UTC), the relay's port, the request, the status, the bytes of each
+Each exchange has a line: its number, when it began (UTC), the relay's port, the request, the status, the bytes of each
 body, how long until the first byte of the answer and until the end, and how it ended: `complete`, or who left, closed
-or reset, or which rule.
+or reset, or which rule. Under it are its heads and the start of its bodies, and for one like the exchange before it,
+only what differs. A date, and a length that is the body's, are not told as a difference.
 
 | Command | Input | Stops with |
 |---|---|---|
-| `relay` | `to` (operand): `http://HOST:PORT`, `https://HOST` or `tcp://HOST:PORT`; `listen`, a port, a free one if not given | done, with the address for the client; refused by the policy; error when it cannot listen |
-| `rule` | `do`, `match`, `times` (1), `skip`, and what goes with `do`, below; or `exchange`, one that is open | done |
-| `clear` | `rule` (operand), every one if not given | done: the rule is gone, and what it held goes on |
-| `wait` | `match`, `count` (1), `timeout_ms` (30000) | done once that many have ended or are held; bound, with those that came and those still open |
-| `list` | `match`, `last` (30) | done |
-| `show` | `exchange` (operand), `to`, the last of a run; `part` (`request` or `response`), `from` | done |
+| `relay` | `to` (operand): `http://HOST:PORT`, `https://HOST` or `tcp://HOST:PORT`; `listen`, a port, a free one if not given; `rules`, in place of the relay's own, `[]` for none. For a server that has a relay, it changes that one. | done, with the address for the client and what is new; refused by the policy, or for a rule that cannot be; error when it cannot listen |
+| `show` | `wait`, how many more must end or be held first, and `timeout_ms` (30000); or `exchange` (operand), with `part` (`request` or `response`) and `from` | done; bound when fewer came, with what did |
 | `stop` | | done: the relays, their connections and the record are gone |
 
 Exit codes: 0 done, 2 bound, 64 refused, 1 error.
 
-`match` is plain text, not a pattern, looked for in `:PORT METHOD PATH?QUERY`, so `:8098` is one relay's exchanges and
-`POST /v1` some of them. Each exchange is returned by one `wait` only, whether it ended before the call or during it, and
-once more if it was held and then ends.
+`show` and `relay` give each exchange once, whether it ended before the call or during it, and once more when one shown
+open or held has ended. Of an open WebSocket they give the messages since. `show N` gives any that is kept, at any time.
 
 ## Rules
+
+A relay's rules are a list. Each new exchange is taken by the first rule that matches it and has times left, so the list
+is a script: reset one, pass one, answer two with 529.
 
 | `do` | What happens | With |
 |---|---|---|
 | `reset` | The connection is reset (RST) on both sides: before the server gets the request, or once `after` bytes of the answer's body have passed, exactly | `after` |
 | `close` | The same with an orderly close (FIN): a body of no stated length then looks whole | `after` |
+| `hold` | Nothing passes either way and neither side is told, as when a network goes silent: for `ms`, a delay, or until the rules change or the client leaves | `after`, `ms` |
 | `lose` | The server gets the request and answers; the client gets none of it, and a reset. So a client that tries again asks twice for what was done once | |
-| `status` | The client is answered in the server's place, which never gets the request | `status`, `header` (repeat it), `body` |
-| `hold` | Nothing passes either way: for `ms`, a delay, or until `clear` or the client leaves | `after`, `ms` |
+| `status` | The client is answered in the server's place, which never gets the request | `status`, `headers`, `body` |
+| `pass` | Nothing: the exchange is left alone, and no later rule takes it | |
 
-`after` counts the body without the sizes of its chunks, and as it is on the wire if it is compressed; 0 is right after
-the head. For what is not HTTP, it counts all the server sent.
+`match` is plain text, not a pattern, looked for in `METHOD PATH?QUERY`. `times` is how many exchanges the rule takes,
+1 if not given. `after` counts the body without the sizes of its chunks, and as it is on the wire if it is compressed; 0
+is right after the head. For what is not HTTP, it counts all the server sent. A rule whose bytes never came says so on
+the exchange's line.
 
-A rule takes exchanges that begin after it is set. The first set that matches and has uses left takes an exchange, so
-rules that follow each other script a run of failures. `skip` lets that many matching ones by first. A rule whose
-bytes never came says so on the exchange's line.
+`exchange` breaks one that is open, such as a WebSocket or a long stream, with `reset`, `close` or `hold`: now, or once
+`after` more bytes have come.
 
-`--exchange N` breaks one that is open, such as a WebSocket or a long stream, with `reset`, `close` or `hold`: now, or
-once `after` more bytes have come. A hold there is a network gone silent: neither side is told.
+New rules take the place of the old at once. What an old one held goes on as if it had only been slow, unless a new one
+holds the same exchange: then nothing passes between.
 
 ## What passes unchanged
 
@@ -101,9 +136,9 @@ was sent. Nothing that passed is written to a file or a log. It is in the daemon
 ## What is kept
 
 The latest 1000 exchanges; 256 KiB of each body, from its start; 256 KiB of a WebSocket's messages, the latest, 4 KiB
-of each; and 64 MiB in all, past which the oldest lose their bodies. `show` gives the start of each body, unpacked if
-it is gzip or deflate, and says how to ask for more: `show --exchange 3 --part response --from 2000`. For a WebSocket, `--from` is
-a message's number.
+of each; and 64 MiB in all, past which the oldest lose their bodies. `show` gives the start of each body, unpacked if it
+is gzip or deflate, and says how to ask for more: `show --exchange 3 --part response --from 1000`. For a WebSocket,
+`--from` is a message's number. One call shows at most 50 exchanges, and past about 12 KB each is its line alone.
 
 ## Policy
 

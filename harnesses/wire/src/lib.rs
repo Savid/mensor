@@ -19,32 +19,32 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use harness_kit::spec::Kind;
 use harness_kit::{ACTION_MAX_MS, Args, Field, Harness, Reason, Reply, Sessions, Spec};
 use rustls::ClientConfig;
 use serde_json::json;
 
-use crate::record::{Act, Exchange, Kind, Rule, Shared, State};
+use crate::record::{Act, Exchange, Kind as Does, Rule, Shared, State};
 use crate::relay::{Relay, Server};
 
 /// Where relays listen unless the policy says.
 const LISTEN: &str = "127.0.0.1";
-/// The most relays and rules.
+/// The most relays, and rules on each.
 const RELAYS_MAX: usize = 16;
-const RULES_MAX: usize = 64;
-/// How long `wait` waits unless told, in ms.
+const RULES_MAX: usize = 32;
+/// How long `show` waits unless told, in ms.
 const WAIT_MS: u64 = 30_000;
-/// How many exchanges `list` and `wait` show unless told, and at most.
-const LAST: u64 = 30;
-const LAST_MAX: u64 = 200;
-/// About the most bytes a run of exchanges is shown in.
-const RUN_MAX: usize = 16_000;
+/// The most exchanges shown at once, and those shown when nothing is new.
+const SHOWN_MAX: usize = 50;
+const LATEST: usize = 5;
+/// About the most bytes shown at once: past it an exchange is its line alone.
+const VIEW_MAX: usize = 12_000;
+/// About the most bytes of bodies shown at once, of each direction.
+const BODIES: usize = 2500;
 /// The most of a rule's counts, bytes and ids.
 const MANY: u64 = 1_000_000_000;
 /// How long what has passed is given to arrive before a reset made at once.
 const ARRIVE: Duration = Duration::from_secs(1);
-
-const MATCH: &str = "Plain text, not a pattern, that an exchange's line holds, such as \"POST /v1/chat\"; every one if \
-not given. The line is \":PORT METHOD PATH?QUERY\".";
 
 /// The harness: its relays, and what they share.
 pub struct Wire {
@@ -66,93 +66,41 @@ client does when the network fails.";
         "End every relay and the connections through them. The record is gone.";
 
     fn commands() -> Vec<Spec> {
-        let matches = || Field::line("match", MATCH, 1, 500);
         vec![
             Spec::new(
                 "relay",
-                "Stand in front of a server: listen on a port, pass every connection on, and record what goes each way. \
-                 Then point the client at the relay.",
+                "Stand in front of a server, pass on and record what goes each way, and break what the rules say. Point the \
+                 client at the relay. Call it again to change its rules. Shows what is new, as show does.",
             )
             .field(
-                Field::line(
-                    "to",
-                    "The server: http://HOST:PORT, https://HOST, or tcp://HOST:PORT for what is not HTTP.",
-                    1,
-                    300,
-                )
-                .required(),
+                Field::line("to", "http://HOST:PORT, https://HOST, or tcp://HOST:PORT if not HTTP.", 1, 300)
+                    .required(),
             )
-            .field(Field::int("listen", "The port to listen on; a free one if not given.", 1, 65_535))
+            .field(Field::int("listen", "Port to listen on; a free one if not given.", 1, 65_535))
+            .field(Field {
+                name: "rules",
+                about: "In place of the relay's rules; what those held goes on. Each new exchange (a request and its \
+                        response) is taken by the first rule that matches and has times left, so a list is a script: \
+                        reset one, pass one, answer two with 529.",
+                kind: Kind::Objects { min: 0, max: RULES_MAX, fields: rule_spec().fields },
+                required: false,
+            })
             .operand("to"),
             Spec::new(
-                "rule",
-                "Break the next exchanges that match, or one that is open. reset: a connection reset. close: an orderly \
-                 close in its place. Both come before the server gets the request, or once `after` bytes of the \
-                 response's body have passed. lose: the server gets the request and answers, and the client gets a reset \
-                 and none of it. status: answer in the server's place, which never gets the request. hold: nothing passes, \
-                 for `ms` (a delay), or until `clear` or the client leaves. The first rule set that matches takes an \
-                 exchange.",
-            )
-            .field(
-                Field::choice("do", "What to do.", &["reset", "close", "lose", "status", "hold"]).required(),
-            )
-            .field(matches())
-            .field(Field::int("times", "How many exchanges to take; 1 if not given.", 1, MANY))
-            .field(Field::int("skip", "How many matching exchanges to let by first.", 1, MANY))
-            .field(Field::int(
-                "after",
-                "For reset, close and hold: act once this many bytes of the response's body have passed, exactly.",
-                0,
-                MANY,
-            ))
-            .field(Field::int("ms", "For hold: how long.", 1, ACTION_MAX_MS))
-            .field(Field::int("status", "For status: the status, such as 529.", 200, 599))
-            .field(Field::texts(
-                "header",
-                "For status: a header, such as \"retry-after: 1\".",
-                16,
-                (3, 1000),
-            ))
-            .field(Field::text("body", "For status: the body.", 1, 16_384))
-            .field(Field::int(
-                "exchange",
-                "Break this open exchange, such as a WebSocket, now, or once `after` more bytes have passed; for reset, \
-                 close and hold.",
-                1,
-                MANY,
-            )),
-            Spec::new(
-                "clear",
-                "Remove a rule, or every rule. What it holds goes on as if it had only been slow.",
-            )
-            .field(Field::int("rule", "The rule's number.", 1, MANY))
-            .operand("rule"),
-            Spec::new(
-                "wait",
-                "Wait until `count` matching exchanges have ended, or are held by a rule, and show them. Each is \
-                 returned by one wait only, those that ended before it was called too.",
-            )
-            .field(matches())
-            .field(Field::int("count", "How many; 1 if not given.", 1, LAST_MAX))
-            .field(Field::int("timeout_ms", "How long to wait, in ms; 30000 if not given.", 0, ACTION_MAX_MS)),
-            Spec::new("list", "Show the relays, the rules not yet used up and the latest exchanges, one a line.")
-                .field(matches())
-                .field(Field::int("last", "How many exchanges; 30 if not given.", 1, LAST_MAX)),
-            Spec::new(
                 "show",
-                "Show an exchange: its heads, credentials hidden, and the start of its bodies, unpacked, or a \
-                 WebSocket's latest messages. With `to`, those after it too, each as what differs from the one before, \
-                 as a client's tries do.",
+                "Show each exchange not shown yet, with heads (credentials hidden), bodies and times, and what is new in \
+                 those still open.",
             )
-            .field(Field::int("exchange", "The exchange's number.", 1, MANY).required())
-            .field(Field::int("to", "The last of several.", 1, MANY))
-            .field(Field::choice("part", "Only this side; of one exchange, more of its body.", &["request", "response"]))
             .field(Field::int(
-                "from",
-                "The byte of the part, or the number of the WebSocket message, to start at.",
-                0,
-                MANY,
+                "wait",
+                "Wait first until this many more have ended or are held.",
+                1,
+                200,
             ))
+            .field(Field::int("timeout_ms", "Longest wait; 30000 if not given.", 0, ACTION_MAX_MS))
+            .field(Field::int("exchange", "Only this one, shown before or not.", 1, MANY))
+            .field(Field::choice("part", "More of this body of it.", &["request", "response"]))
+            .field(Field::int("from", "Byte of the part, or WebSocket message, to start at.", 0, MANY))
             .operand("exchange"),
         ]
     }
@@ -197,10 +145,6 @@ client does when the network fails.";
     fn handle(&mut self, command: &str, args: &Args) -> Reply {
         let done = match command {
             "relay" => self.relay(args),
-            "rule" => self.rule(args),
-            "clear" => self.clear(args),
-            "wait" => Ok(self.wait(args)),
-            "list" => Ok(self.list(args)),
             "show" => self.show(args),
             other => Err(format!("no command {other:?}")),
         };
@@ -217,6 +161,13 @@ impl Wire {
     fn relay(&mut self, args: &Args) -> Result<Reply, String> {
         let to = args.text("to").unwrap_or_default();
         let (mut server, tls) = server(to)?;
+        let rules = rules(args)?;
+        let listen = args.int("listen").and_then(|port| u16::try_from(port).ok());
+        let stands = |relay: &&Arc<Relay>| listen.is_none_or(|port| port == relay.port);
+        let mut same = self.relays.iter().filter(|r| r.server.url == server.url);
+        if let Some(relay) = same.find(stands).cloned() {
+            return self.set(&relay, rules);
+        }
         let (host, port) = (server.host.as_str(), server.port);
         let named = format!("{host}:{port}");
         if !self.to.is_empty() && !self.to.iter().any(|to| to == host || *to == named) {
@@ -227,11 +178,7 @@ impl Wire {
         }
         let address: IpAddr = (self.listen.parse())
             .map_err(|_| format!("the policy's listen, {:?}, is no IP address", self.listen))?;
-        let listen = args.int("listen").and_then(|port| u16::try_from(port).ok());
         if let Some(relay) = self.relays.iter().find(|relay| Some(relay.port) == listen) {
-            if relay.server.url == server.url {
-                return Ok(self.stands(relay, "already "));
-            }
             return Err(format!(
                 "port {} already relays to {}",
                 relay.port, relay.server.url
@@ -252,11 +199,12 @@ impl Wire {
             }
             server.tls.clone_from(&self.tls);
         }
+        // Checked before anything listens, so that a refusal does nothing.
+        self.breakable(rules.as_deref())?;
         match relay::listen(address, listen.unwrap_or(0), server, &self.shared) {
             Ok(relay) => {
-                let reply = self.stands(&relay, "");
-                self.relays.push(relay);
-                Ok(reply)
+                self.relays.push(Arc::clone(&relay));
+                self.set(&relay, rules)
             }
             Err(error) => Ok(Reply::error(format!(
                 "cannot listen on {address} port {}: {error}",
@@ -265,228 +213,93 @@ impl Wire {
         }
     }
 
-    /// Says where `relay` stands.
-    fn stands(&self, relay: &Relay, already: &str) -> Reply {
-        let host = if self.listen.contains(':') {
-            format!("[{}]", self.listen)
-        } else {
-            self.listen.clone()
-        };
-        let scheme = if relay.server.http { "http://" } else { "" };
-        let at = format!("{scheme}{host}:{}", relay.port);
-        Reply::new(Reason::Done, "")
-            .view(format!(
-                "{already}relaying {at} to {}: point the client at {at}",
-                relay.server.url
-            ))
-            .facts(&json!({"port": relay.port, "url": at}))
-    }
-
-    fn rule(&self, args: &Args) -> Result<Reply, String> {
-        let act = act(args)?;
+    /// Whether each open exchange `rules` name is there to break.
+    fn breakable(&self, rules: Option<&[Asked]>) -> Result<(), String> {
         let mut state = self.shared.state();
-        // Those used up have had their say, in the exchanges they took.
-        if state.rules.len() >= RULES_MAX {
-            state.rules.retain(Rule::live);
-        }
-        if state.rules.len() >= RULES_MAX {
-            return Err(format!("{RULES_MAX} rules are waiting already: clear some"));
-        }
-        let mut rule = Rule {
-            id: 0,
-            act,
-            matches: args.text("match").map(str::to_owned),
-            exchange: args.int("exchange"),
-            skip: args.int("skip").unwrap_or(0),
-            skipped: 0,
-            times: args.int("times").unwrap_or(1),
-            taken: 0,
-        };
-        let Some(id) = rule.exchange else {
-            rule.id = state.add_rule(rule.clone());
-            let view = view::rule(&rule);
-            return Ok(Reply::new(Reason::Done, "")
-                .view(view)
-                .facts(&json!({"rule": rule.id})));
-        };
-        if ["match", "times", "skip"]
-            .iter()
-            .any(|field| args.has(field))
-        {
-            return Err("a rule for one open exchange takes no match, times or skip".to_owned());
-        }
-        if matches!(rule.act.kind, Kind::Lose | Kind::Status) {
-            return Err(
-                "an open exchange can be reset, closed or held; lose and status take ones to come"
-                    .to_owned(),
-            );
-        }
-        let x = known(&mut state, id)?;
-        if x.ended.is_some() {
-            return Err(format!("exchange {id} has ended: {}", view::line(x)));
-        }
-        let link = x.link;
-        let more = rule.act.after.unwrap_or(0);
-        let due = x.answer.size + more;
-        rule.act.after = (more > 0).then_some(due);
-        rule.taken = 1;
-        rule.id = state.add_rule(rule.clone());
-        rule.act.after = Some(due);
-        let conn = state.links.get(&link).and_then(|link| link.conn.upgrade());
-        if let Some(x) = state.exchange(id) {
-            x.rule = Some((rule.id, rule.act.clone()));
-            x.due = (more > 0).then_some(due);
-        }
-        drop(state);
-        if more == 0
-            && let Some(conn) = conn
-        {
-            // Severed, the connection ends its threads by itself.
-            let _ = conn.act(id, ARRIVE);
-        }
-        let mut state = self.shared.state();
-        let mut text = if more > 0 {
-            view::rule(&rule)
-        } else {
-            format!("rule {}", rule.id)
-        };
-        if let Some(x) = state.exchange(id) {
-            // Shown here, so that a wait returns its end and not this.
-            x.news = false;
-            text = format!("{text}: {}", view::line(x));
-        }
-        Ok(Reply::new(Reason::Done, "")
-            .view(text)
-            .facts(&json!({"rule": rule.id})))
-    }
-
-    fn clear(&self, args: &Args) -> Result<Reply, String> {
-        let id = args.int("rule");
-        let mut state = self.shared.state();
-        if let Some(id) = id
-            && !state.rules.iter().any(|rule| rule.id == id)
-        {
-            return Err(format!("there is no rule {id}"));
-        }
-        let (rules, released) = state.clear(id);
-        drop(state);
-        self.shared.tell();
-        let released = if released > 0 {
-            format!(", {released} held let go")
-        } else {
-            String::new()
-        };
-        Ok(Reply::new(Reason::Done, "").view(format!("rules removed: {rules}{released}")))
-    }
-
-    fn wait(&self, args: &Args) -> Reply {
-        let count = usize::try_from(args.int("count").unwrap_or(1)).unwrap_or(usize::MAX);
-        let ms = args.int("timeout_ms").unwrap_or(WAIT_MS);
-        let deadline = Instant::now() + Duration::from_millis(ms);
-        let matches = args.text("match");
-        let news = |x: &Exchange| x.news && fits(x, matches);
-        let came = self.shared.until(Some(deadline), |state| {
-            let came = state.exchanges.iter().filter(|x| news(x)).count();
-            (came >= count).then_some(came)
-        });
-        let mut state = self.shared.state();
-        if came.is_some() {
-            let mut lines = Vec::new();
-            let mut ids = Vec::new();
-            for x in state
-                .exchanges
-                .iter_mut()
-                .filter(|x| news(x))
-                .take(count.max(200))
-            {
-                x.news = false;
-                ids.push(x.id);
-                lines.push(view::line(x));
+        for id in rules.into_iter().flatten().filter_map(|rule| rule.exchange) {
+            let x = known(&mut state, id)?;
+            if x.ended.is_some() {
+                return Err(format!("exchange {id} has ended: {}", view::line(x)));
             }
-            return Reply::new(Reason::Done, "")
-                .view(lines.join("\n"))
-                .facts(&json!({"exchanges": ids}));
         }
-        let shown = |x: &&Exchange| fits(x, matches) && (x.news || x.ended.is_none());
-        let lines: Vec<_> = state
-            .exchanges
-            .iter()
-            .filter(shown)
-            .map(view::line)
-            .collect();
-        let came = state.exchanges.iter().filter(|x| news(x)).count();
-        Reply::new(
-            Reason::Bound,
-            format!("{came} of {count} came within {ms} ms"),
-        )
-        .view(lines[lines.len().saturating_sub(200)..].join("\n"))
+        Ok(())
     }
 
-    fn list(&self, args: &Args) -> Reply {
-        let last = usize::try_from(args.int("last").unwrap_or(LAST)).unwrap_or(usize::MAX);
-        let matches = args.text("match");
-        let state = self.shared.state();
-        let mut lines = Vec::new();
-        for relay in &self.relays {
-            lines.push(format!("relay :{} to {}", relay.port, relay.server.url));
+    /// Gives `relay` the rules asked for, if any were, in place of those it had, and shows what is new.
+    fn set(&self, relay: &Relay, rules: Option<Vec<Asked>>) -> Result<Reply, String> {
+        self.breakable(rules.as_deref())?;
+        if let Some(rules) = rules {
+            let mut state = self.shared.state();
+            let held = state.drop_rules(relay.port);
+            let mut now = Vec::new();
+            for asked in rules {
+                let mut rule = Rule {
+                    id: 0,
+                    port: relay.port,
+                    act: asked.act,
+                    matches: asked.matches,
+                    times: asked.times,
+                    // One for an open exchange has taken it.
+                    taken: if asked.exchange.is_some() {
+                        asked.times
+                    } else {
+                        0
+                    },
+                };
+                rule.id = state.add_rule(rule.clone());
+                let Some(x) = asked.exchange.and_then(|id| state.exchange(id)) else {
+                    continue;
+                };
+                let more = rule.act.after.unwrap_or(0);
+                let due = x.answer.size + more;
+                rule.act.after = Some(due);
+                x.rule = Some((rule.id, rule.act));
+                x.due = (more > 0).then_some(due);
+                let (id, link) = (x.id, x.link);
+                if more == 0 {
+                    let conn = state.links.get(&link).and_then(|link| link.conn.upgrade());
+                    now.extend(conn.map(|conn| (conn, id)));
+                }
+            }
+            drop(state);
+            for (conn, id) in now {
+                // Severed, the connection ends its threads by itself.
+                let _ = conn.act(id, ARRIVE);
+            }
+            for latch in held {
+                latch.release();
+            }
+            self.shared.tell();
         }
-        if self.relays.is_empty() {
-            lines.push("no relay: start one with `relay`".to_owned());
+        let at = self.address(relay);
+        let facts = json!({"port": relay.port, "url": at});
+        let view = self.news(&mut self.shared.state());
+        Ok(Reply::new(Reason::Done, "").view(view).facts(&facts))
+    }
+
+    /// Where a client finds `relay`.
+    fn address(&self, relay: &Relay) -> String {
+        let scheme = if relay.server.http { "http://" } else { "" };
+        if self.listen.contains(':') {
+            format!("{scheme}[{}]:{}", self.listen, relay.port)
+        } else {
+            format!("{scheme}{}:{}", self.listen, relay.port)
         }
-        if state.links.len() >= relay::CONNECTIONS_MAX {
-            lines.push(format!(
-                "{} connections are open, the most there may be: more wait",
-                state.links.len()
-            ));
-        }
-        // What a spent one did is on the lines of the exchanges it took.
-        lines.extend(state.rules.iter().filter(|r| r.live()).map(view::rule));
-        let found: Vec<_> = state
-            .exchanges
-            .iter()
-            .filter(|x| fits(x, matches))
-            .collect();
-        let from = found.len().saturating_sub(last);
-        if from > 0 {
-            lines.push(format!("[{from} earlier exchanges]"));
-        }
-        lines.extend(found[from..].iter().map(|x| view::line(x)));
-        if found.is_empty() {
-            lines.push("no exchange yet".to_owned());
-        }
-        Reply::new(Reason::Done, "").view(lines.join("\n"))
     }
 
     fn show(&self, args: &Args) -> Result<Reply, String> {
         let (part, from) = (args.text("part"), args.int("from"));
-        let first = args.int("exchange").unwrap_or_default();
-        let mut state = self.shared.state();
-        known(&mut state, first)?;
-        let to = args.int("to").unwrap_or(first);
-        if to != first {
-            if from.is_some() || to < first {
-                return Err(
-                    "to is the last of a run of exchanges, and goes without from".to_owned(),
-                );
+        let Some(id) = args.int("exchange") else {
+            if part.is_some() || from.is_some() {
+                return Err("part and from go with exchange".to_owned());
             }
-            let mut out = String::new();
-            let mut before = None;
-            for x in state
-                .exchanges
-                .iter()
-                .filter(|x| (first..=to).contains(&x.id))
-            {
-                if out.len() > RUN_MAX {
-                    let _ = write!(out, "[the rest: show --exchange {} --to {to}]", x.id);
-                    break;
-                }
-                out.push_str(&view::whole(x, part, before));
-                out.push('\n');
-                before = Some(x);
-            }
-            return Ok(Reply::new(Reason::Done, "").view(out.trim_end()));
+            return Ok(self.wait(args));
+        };
+        if args.has("wait") {
+            return Err("wait goes without exchange".to_owned());
         }
-        let x = known(&mut state, first)?;
+        let mut state = self.shared.state();
+        let x = known(&mut state, id)?;
         let start = usize::try_from(from.unwrap_or(0)).unwrap_or(usize::MAX);
         let view = match (part, &x.talk, from) {
             (None, Some(talk), Some(from)) => view::messages(x, talk, Some(from)),
@@ -494,15 +307,161 @@ impl Wire {
                 return Err("from goes with part: whether request or response".to_owned());
             }
             (Some(part), _, _) => view::alone(x, part, start),
-            (None, _, None) => view::whole(x, None, None),
+            (None, _, None) => view::whole(x, &[], view::PART_ALONE / 2),
         };
         Ok(Reply::new(Reason::Done, "").view(view))
     }
+
+    /// Waits for as many exchanges as asked, and shows what is new.
+    fn wait(&self, args: &Args) -> Reply {
+        let count = usize::try_from(args.int("wait").unwrap_or(0)).unwrap_or(usize::MAX);
+        let ms = args.int("timeout_ms").unwrap_or(WAIT_MS);
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        let news = |state: &State| state.exchanges.iter().filter(|x| x.news).count();
+        let came =
+            (self.shared).until(Some(deadline), |state| (news(state) >= count).then_some(()));
+        let mut state = self.shared.state();
+        let reply = if came.is_some() {
+            Reply::new(Reason::Done, "")
+        } else {
+            let detail = format!("{} of {count} ended or held within {ms} ms", news(&state));
+            Reply::new(Reason::Bound, detail)
+        };
+        reply.view(self.news(&mut state))
+    }
+
+    /// The relays, their rules with uses left, and every exchange that is open or has news, which is news no more.
+    fn news(&self, state: &mut State) -> String {
+        let mut out = String::new();
+        for relay in &self.relays {
+            let _ = writeln!(out, "relay {} to {}", self.address(relay), relay.server.url);
+            // What a spent one did is on the lines of the exchanges it took.
+            for rule in state
+                .rules
+                .iter()
+                .filter(|r| r.port == relay.port && r.live())
+            {
+                let _ = writeln!(out, "{}", view::rule(rule));
+            }
+        }
+        if self.relays.is_empty() {
+            out.push_str("no relay: start one with relay\n");
+        }
+        if state.links.len() >= relay::CONNECTIONS_MAX {
+            let open = state.links.len();
+            let _ = writeln!(
+                out,
+                "{open} connections are open, the most there may be: more wait"
+            );
+        }
+        let fresh = |x: &&Exchange| x.news || x.seen.is_none() || x.ended.is_none();
+        let found: Vec<&Exchange> = state.exchanges.iter().filter(fresh).collect();
+        if found.is_empty() {
+            let all = &state.exchanges;
+            out.push_str(if all.is_empty() {
+                "no exchange yet\n"
+            } else {
+                "nothing new; the latest:\n"
+            });
+            for x in all.iter().skip(all.len().saturating_sub(LATEST)) {
+                let _ = writeln!(out, "{}", view::line(x));
+            }
+        }
+        let cut = found.len().saturating_sub(SHOWN_MAX);
+        if cut > 0 {
+            let _ = writeln!(
+                out,
+                "[#{} and {} more are left out: show --exchange N]",
+                found[0].id,
+                cut - 1
+            );
+        }
+        let mut whole: Vec<&Exchange> = Vec::new();
+        // The more there are, the less of each body.
+        let most = (BODIES / found.len().max(1)).clamp(view::PART / 5, view::PART);
+        for x in &found[cut..] {
+            let text = match x.seen {
+                _ if out.len() > VIEW_MAX => view::line(x),
+                Some(seen) => view::since(x, seen),
+                None => {
+                    let text = view::whole(x, &whole, most);
+                    whole.push(x);
+                    text
+                }
+            };
+            let _ = writeln!(out, "{text}");
+        }
+        for x in &mut state.exchanges {
+            x.news = false;
+            x.seen = Some(x.talk.as_ref().map_or(0, |talk| talk.sent + talk.got));
+        }
+        out
+    }
 }
 
-/// Whether the line of `x` holds what is looked for.
-fn fits(x: &Exchange, matches: Option<&str>) -> bool {
-    matches.is_none_or(|text| x.line.contains(text))
+/// A rule as a request asks for it.
+struct Asked {
+    act: Act,
+    matches: Option<String>,
+    times: u64,
+    exchange: Option<u64>,
+}
+
+/// A rule's fields.
+fn rule_spec() -> Spec {
+    Spec::new("rule", "A rule.")
+        .field(
+            Field::choice(
+                "do",
+                "reset or close (orderly) the connection, or hold it silent: before the server gets the request, or after \
+                 `after` bytes. lose: the server gets the request, its response is dropped, the client gets a reset. status: \
+                 answer in the server's place. pass: leave alone.",
+                &["reset", "close", "hold", "lose", "status", "pass"],
+            )
+            .required(),
+        )
+        .field(Field::line("match", "Plain text that \"METHOD PATH?QUERY\" holds; any if not given.", 1, 500))
+        .field(Field::int("times", "How many exchanges it takes; 1 if not given.", 1, MANY))
+        .field(Field::int("after", "Bytes of the response's body let through first.", 0, MANY))
+        .field(Field::int("ms", "How long to hold; until the rules change if not given.", 1, ACTION_MAX_MS))
+        .field(Field::int("status", "Such as 529.", 200, 599))
+        .field(Field::texts("headers", "For status, each \"name: value\".", 16, (3, 1000)))
+        .field(Field::text("body", "For status.", 1, 16_384))
+        .field(Field::int("exchange", "Break this open one, now or after `after` more bytes.", 1, MANY))
+}
+
+/// The rules a request gives, if it gives any.
+fn rules(args: &Args) -> Result<Option<Vec<Asked>>, String> {
+    if !args.has("rules") {
+        return Ok(None);
+    }
+    let asked = args
+        .objects("rules")
+        .into_iter()
+        .enumerate()
+        .map(|(i, rule)| {
+            let asked = rule_spec().check(rule).and_then(|args| asked(&args));
+            asked.map_err(|why| format!("rules[{i}]: {why}"))
+        });
+    asked.collect::<Result<_, _>>().map(Some)
+}
+
+fn asked(args: &Args) -> Result<Asked, String> {
+    let act = act(args)?;
+    if args.has("exchange") {
+        if args.has("match") || args.has("times") {
+            return Err("a rule for one open exchange takes no match or times".to_owned());
+        }
+        if matches!(act.kind, Does::Lose | Does::Status | Does::Pass) {
+            return Err("an open exchange can be reset, closed or held".to_owned());
+        }
+    }
+    Ok(Asked {
+        act,
+        matches: args.text("match").map(str::to_owned),
+        times: args.int("times").unwrap_or(1),
+        exchange: args.int("exchange"),
+    })
 }
 
 /// The exchange `id`, or why there is none.
@@ -519,22 +478,23 @@ fn known(state: &mut State, id: u64) -> Result<&mut Exchange, String> {
 /// What the rule a request asks for does.
 fn act(args: &Args) -> Result<Act, String> {
     let kind = match args.text("do") {
-        Some("reset") => Kind::Reset,
-        Some("close") => Kind::Close,
-        Some("lose") => Kind::Lose,
-        Some("status") => Kind::Status,
-        _ => Kind::Hold,
+        Some("reset") => Does::Reset,
+        Some("close") => Does::Close,
+        Some("lose") => Does::Lose,
+        Some("status") => Does::Status,
+        Some("pass") => Does::Pass,
+        _ => Does::Hold,
     };
-    let answers = kind == Kind::Status;
+    let answers = kind == Does::Status;
     for (field, fits, with) in [
         (
             "after",
-            matches!(kind, Kind::Reset | Kind::Close | Kind::Hold),
+            matches!(kind, Does::Reset | Does::Close | Does::Hold),
             "reset, close or hold",
         ),
-        ("ms", kind == Kind::Hold, "hold"),
+        ("ms", kind == Does::Hold, "hold"),
         ("status", answers, "status"),
-        ("header", answers, "status"),
+        ("headers", answers, "status"),
         ("body", answers, "status"),
     ] {
         if args.has(field) && !fits {
@@ -549,11 +509,11 @@ fn act(args: &Args) -> Result<Act, String> {
     if answers {
         let status = status.ok_or("do status needs status, such as 503")?;
         head = format!("HTTP/1.1 {status} Injected\r\n");
-        for header in args.texts("header") {
+        for header in args.texts("headers") {
             let name = header.split(':').next().unwrap_or_default();
             let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
             if name.len() == header.len() || name.is_empty() || !name.bytes().all(token) {
-                return Err(format!("header takes \"name: value\", not {header:?}"));
+                return Err(format!("headers takes \"name: value\", not {header:?}"));
             }
             if ["content-length", "transfer-encoding", "connection"]
                 .contains(&name.to_ascii_lowercase().as_str())
