@@ -8,9 +8,8 @@
 //   dump ALL QUIET_MS MAX_MS               waits at most MAX_MS for the screen to go QUIET_MS without an
 //                                          accessibility event, then reads the active window. ALL 1 includes
 //                                          the elements that only lay out others.
-//   -> ok SETTLED AGE_MS BYTES \n XML      SETTLED 1 when it went quiet; AGE_MS since the last event.
+//   -> ok SETTLED BYTES \n XML             SETTLED 1 when it went quiet.
 //   -> err WHY
-//   ping -> ok
 //   tap X Y                                taps, injected as a touch screen would (pixels).
 //   swipe X1 Y1 X2 Y2 MS                   presses at X1,Y1, moves to X2,Y2 over MS ms, and lets go.
 //   key NAME                               presses and lets go of a key: KEYCODE_BACK, say.
@@ -22,8 +21,8 @@
 //                                          event comes within FIRST ms of it, it did not; when one does, until
 //                                          QUIET ms pass without another. With PACKAGE, until the active window
 //                                          is that package's too. MAX ms after the act it stops either way.
-//   -> settled SETTLED AGE_MS              SETTLED 1 when all of that held.
-//   dump-service NAME ARG...               what `dumpsys NAME ARG...` writes, from the service's own dump.
+//   -> settled SETTLED                     SETTLED 1 when all of that held.
+//   dump-service NAME ARG...               what `dumpsys NAME ARG...` writes for window or trust, from its own dump.
 //   -> text BYTES \n TEXT
 //   shot WIDTH HEIGHT QUALITY [X Y W H]    the screen, or the region X,Y WxH of it in pixels, scaled to
 //                                          WIDTH x HEIGHT, as a JPEG of that quality.
@@ -157,9 +156,7 @@ public final class Reader {
                 lastRequest = SystemClock.uptimeMillis();
                 String[] words = line.trim().split(" ");
                 try {
-                    if (words[0].equals("ping")) {
-                        write(out, "ok\n");
-                    } else if (words[0].equals("dump") && words.length == 4) {
+                    if (words[0].equals("dump") && words.length == 4) {
                         dump(out, words[1].equals("1"), Long.parseLong(words[2]), Long.parseLong(words[3]));
                     } else if (words[0].equals("dump-service") && words.length >= 2) {
                         String[] args = new String[words.length - 2];
@@ -300,8 +297,8 @@ public final class Reader {
 
     private static void flags(UiAutomation on, boolean all) {
         AccessibilityServiceInfo info = on.getServiceInfo();
-        // Not FLAG_RETRIEVE_INTERACTIVE_WINDOWS: it makes the window manager keep an accessibility observer, whose
-        // section in `dumpsys window -a` breaks the list of windows the harness's guard reads.
+        // Not FLAG_RETRIEVE_INTERACTIVE_WINDOWS: only the active window is read, and it makes the window manager
+        // compute and send every window's changes.
         int flags = (info.flags | AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS)
                 & ~AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
         if (all) {
@@ -455,7 +452,7 @@ public final class Reader {
                 LOCK.wait(step);
             }
         }
-        write(out, "settled " + (settled ? 1 : 0) + " " + (SystemClock.uptimeMillis() - lastEvent) + "\n");
+        write(out, "settled " + (settled ? 1 : 0) + "\n");
     }
 
     /** The package of the active window, or null. */
@@ -473,7 +470,7 @@ public final class Reader {
     private static final int MAX_DUMP = 16 * 1024 * 1024;
 
     private static void dumpService(OutputStream out, String name, String[] args) throws Exception {
-        if (!name.equals("window") && !name.equals("activity")) {
+        if (!name.equals("window") && !name.equals("trust")) {
             write(out, "err no dump of " + name + "\n");
             return;
         }
@@ -595,7 +592,6 @@ public final class Reader {
                 LOCK.wait(Math.max(1, Math.min(quiet - age, deadline - now)));
             }
         }
-        long age = SystemClock.uptimeMillis() - lastEvent;
         AccessibilityNodeInfo root = automation.getRootInActiveWindow();
         if (root == null) {
             write(out, "err no window is active\n");
@@ -614,7 +610,7 @@ public final class Reader {
         }
         xml.append("</hierarchy>");
         byte[] bytes = xml.toString().getBytes(StandardCharsets.UTF_8);
-        String head = "ok " + (settled ? 1 : 0) + " " + age + " " + bytes.length + "\n";
+        String head = "ok " + (settled ? 1 : 0) + " " + bytes.length + "\n";
         synchronized (out) {
             out.write(head.getBytes(StandardCharsets.UTF_8));
             out.write(bytes);

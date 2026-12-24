@@ -991,7 +991,14 @@ fn without_wake_a_sleeping_screen_is_left_alone() {
 #[test]
 fn the_keyguard_is_read_from_dumpsys_window_policy() {
     let text = "    KeyguardServiceDelegate\n      showing=true\n      secure=false\n      screenState=SCREEN_STATE_OFF\n      interactiveState=INTERACTIVE_STATE_SLEEP\n      KeyguardStateMonitor\n        mIsShowing=true\n        mSimSecure=true\n    Looper state:\n";
-    let lock = device::Lock::parse(text).unwrap();
+    let trust = |locked: u8| {
+        move || {
+            Ok(format!(
+                "Trust manager state:\n User \"Work\" (id=10, flags=0x1030) (profile with unified challenge): deviceLocked=1\n User \"Owner\" (id=0, flags=0x4c13) (current): trustState=UNTRUSTED, trustManaged=0, deviceLocked={locked}, strongAuthRequired=0x0\n"
+            ))
+        }
+    };
+    let lock = device::Lock::parse(text, || panic!("told by the keyguard")).unwrap();
     assert_eq!(
         lock,
         device::Lock {
@@ -1001,7 +1008,14 @@ fn the_keyguard_is_read_from_dumpsys_window_policy() {
         },
         "a SIM PIN makes it secure"
     );
-    assert!(device::Lock::parse("nothing here").is_err());
+    assert!(device::Lock::parse("nothing here", trust(0)).is_err());
+    // Android 17's says nothing of secure: the current user's lock tells.
+    let text = "    KeyguardServiceDelegate\n      showing=true\n      occluded=false\n      trusted=false\n      simSecure=false\n      interactiveState=INTERACTIVE_STATE_AWAKE\n    Looper state:\n";
+    for locked in [0, 1] {
+        let lock = device::Lock::parse(text, trust(locked)).unwrap();
+        assert_eq!(lock.secure, locked == 1);
+    }
+    assert!(device::Lock::parse(text, || Ok(String::new())).is_err());
 }
 
 #[test]

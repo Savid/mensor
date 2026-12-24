@@ -230,9 +230,9 @@ impl Run for Phone {
             self.buf = self.capture.clone();
             return Ok(&self.buf);
         }
-        if line.starts_with("cmd package resolve-activity") {
+        if line.starts_with("cmd package query-activities") {
             let package = line.rsplit(' ').next().unwrap_or_default().to_owned();
-            return Ok(self.out(&format!("priority=0\n{package}/.Main\n")));
+            return Ok(self.out(&format!("{package}/.Main\n")));
         }
         if let Some((_, _, to)) = self.moves.iter().find(|(prefix, from, _)| {
             line.starts_with(prefix) && (*from == "*" || *from == self.now)

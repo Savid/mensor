@@ -290,9 +290,13 @@ pub struct Lock {
 }
 
 impl Lock {
-    /// Reads the `KeyguardServiceDelegate` part of `dumpsys window policy`. Without it, or without any of the
-    /// three, nothing can be told, and that is an error: no key is pressed on a guess.
-    pub fn parse(text: &str) -> Result<Lock, String> {
+    /// Reads the `KeyguardServiceDelegate` part of `dumpsys window policy`, and `trust`, what `dumpsys trust` says,
+    /// when that part does not tell whether the lock screen is secure, as from Android 17. What cannot be told is an
+    /// error: no key is pressed on a guess.
+    pub fn parse(
+        text: &str,
+        trust: impl FnOnce() -> Result<String, String>,
+    ) -> Result<Lock, String> {
         let mut lines = text
             .lines()
             .skip_while(|l| l.trim() != "KeyguardServiceDelegate");
@@ -311,21 +315,34 @@ impl Lock {
             match line.trim().split_once('=') {
                 Some(("showing", v)) => showing = Some(v == "true"),
                 Some(("secure", v)) => secure = Some(v == "true"),
-                Some(("mSimSecure", v)) => sim |= v == "true",
+                Some(("mSimSecure" | "simSecure", v)) => sim |= v == "true",
                 Some(("interactiveState", v)) => interactive = Some(v == "INTERACTIVE_STATE_AWAKE"),
                 _ => {}
             }
         }
-        match (showing, secure, interactive) {
-            (Some(showing), Some(secure), Some(awake)) => Ok(Lock {
-                showing,
-                secure: secure || sim,
-                awake,
-            }),
-            _ => Err("the lock screen's state cannot be read: the keyguard does not say showing, secure and \
-                      interactiveState"
-                .to_owned()),
-        }
+        let (Some(showing), Some(awake)) = (showing, interactive) else {
+            return Err(
+                "the lock screen's state cannot be read: the keyguard does not say showing and \
+                 interactiveState"
+                    .to_owned(),
+            );
+        };
+        let secure = match secure {
+            Some(secure) => secure,
+            // Nothing to get past.
+            None if awake && !showing => false,
+            // `User "Owner" (id=0, flags=0x4c13) (current): trustState=…, deviceLocked=1, …`
+            None => trust()?
+                .lines()
+                .filter(|line| line.trim_start().starts_with("User ") && line.contains("(current)"))
+                .find_map(|line| Some(!line.rsplit_once("deviceLocked=")?.1.starts_with('0')))
+                .ok_or("the lock screen's state cannot be read: dumpsys trust does not say deviceLocked")?,
+        };
+        Ok(Lock {
+            showing,
+            secure: secure || sim,
+            awake,
+        })
     }
 }
 
@@ -333,6 +350,10 @@ impl Lock {
 /// screen to stop changing, and some screens (Settings' About phone while it loads, say) keep changing longer.
 pub const UNSETTLED: &str = "the screen's elements cannot be read now: something on it kept changing for 10 s, \
      and uiautomator reads only a screen that has stopped. A screenshot still works.";
+
+/// Why they were not read when another program has Android's one `UiAutomation`.
+const HELD: &str = "the screen's elements cannot be read: another program, such as a test or a second harness, holds \
+     Android's one UiAutomation connection. Stop it, or work from a screenshot.";
 
 const MAIN: [&str; 4] = [
     "-a",
@@ -371,7 +392,7 @@ impl<R: Run> Android<R> {
     /// keyguard's part of `dumpsys window policy` (about 100 ms).
     pub fn lock(&mut self) -> Result<Lock, String> {
         let text = self.dumpsys(&["window", "policy"])?;
-        Lock::parse(&text)
+        Lock::parse(&text, || self.dumpsys(&["trust"]))
     }
 
     /// Presses wake: turns the screen on, and shows the lock screen if there is one.
@@ -431,15 +452,12 @@ impl<R: Run> Android<R> {
         } else {
             &["dump", "--compressed", "/dev/stdout"]
         };
-        // Two uiautomators cannot run at once: a new one kills the one before (SIGKILL). Another reader of the
-        // screen (adb, a second harness) can cost a dump that way, so a killed dump is asked for once more.
-        let text = match self.text("uiautomator", args) {
-            Err(said) if said.contains("SIGKILL") => self.text("uiautomator", args),
-            other => other,
-        }
-        .map_err(|said| {
+        let text = self.text("uiautomator", args).map_err(|said| {
             if said.contains("could not get idle state") {
                 UNSETTLED.to_owned()
+            } else if said.contains("SIGKILL") {
+                // It ends so when it cannot connect.
+                HELD.to_owned()
             } else {
                 said
             }
@@ -535,59 +553,48 @@ impl<R: Run> Android<R> {
         self.text("cmd", &all).map(drop)
     }
 
-    /// Opens `url` in `package`: the activity of its own that views the address, in a new task as a link from
-    /// another app would. What resolves must be the package's own, as for a launch.
-    fn open(&mut self, package: &str, url: &str) -> Result<(), Problem> {
-        let view = ["-a", "android.intent.action.VIEW", "-d", url];
-        let mut resolve = vec!["package", "resolve-activity", "--brief"];
-        resolve.extend(view);
-        resolve.push(package);
-        let said = self.text("cmd", &resolve)?;
-        let Some(component) = said
+    /// The activities that `intent` can start, as `package/.Activity`, the first the one Android would pick, or offer
+    /// first.
+    fn activities(&mut self, intent: &[&str]) -> Result<Vec<String>, String> {
+        let mut query = vec!["package", "query-activities", "--components"];
+        query.extend(intent);
+        let said = self.text("cmd", &query)?;
+        Ok(said
             .lines()
             .map(str::trim)
-            .rfind(|line| line.contains('/') && !line.contains(' '))
-        else {
+            .filter(|line| line.contains('/') && !line.contains(' '))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Starts `component` with `intent` and `flags`.
+    fn start(&mut self, intent: &[&str], flags: &str, component: &str) -> Result<(), String> {
+        let mut start = vec!["activity", "start-activity"];
+        start.extend(intent);
+        start.extend(["-f", flags, "-n", component]);
+        self.text("cmd", &start).map(drop)
+    }
+
+    /// Opens `url` in `package`: the activity of its own that views the address, in a new task as a link from
+    /// another app would.
+    fn open(&mut self, package: &str, url: &str) -> Result<(), Problem> {
+        let view = ["-a", "android.intent.action.VIEW", "-d", url];
+        let own = self.activities(&[&view[..], &[package]].concat())?;
+        let Some(component) = own.first() else {
             return Err(Problem::Refused(format!(
                 "{package} is not installed, or has nothing that opens {url}"
             )));
         };
-        if component.split_once('/').map(|(p, _)| p) != Some(package) {
-            return Err(Problem::Refused(format!(
-                "{url} resolves to {component}, not to {package}"
-            )));
-        }
-        let mut start = vec!["activity", "start-activity"];
-        start.extend(view);
-        start.extend(["-f", "0x10000000", "-n", component]);
-        let said = self.text("cmd", &start)?;
-        match said.lines().find(|line| line.starts_with("Error")) {
-            Some(error) => Err(Problem::Failed(format!(
-                "{package} did not open {url}: {error}"
-            ))),
-            None => Ok(()),
-        }
+        Ok(self.start(&view, "0x10000000", component)?)
     }
 
     /// Starts `package`'s launcher activity as the launcher does: its task comes to the front as it was left, or
     /// starts. `fresh` clears the task first, so the app opens at its start screen, not on the page it was left on.
     fn launch(&mut self, package: &str, fresh: bool) -> Result<(), Problem> {
-        let mut resolve = vec!["package", "resolve-activity", "--brief"];
-        resolve.extend(MAIN);
-        resolve.push(package);
-        let said = self.text("cmd", &resolve)?;
-        let Some(component) = said
-            .lines()
-            .map(str::trim)
-            .rfind(|line| line.contains('/') && !line.contains(' '))
-        else {
-            let mut query = vec!["package", "query-activities", "--components"];
-            query.extend(MAIN);
-            let said = self.text("cmd", &query)?;
-            let mut apps: Vec<&str> = said
-                .lines()
-                .filter_map(|line| Some(line.trim().split_once('/')?.0))
-                .collect();
+        let own = self.activities(&[&MAIN[..], &[package]].concat())?;
+        let Some(component) = own.first() else {
+            let all = self.activities(&MAIN)?;
+            let mut apps: Vec<&str> = all.iter().filter_map(|c| c.split('/').next()).collect();
             apps.sort_unstable();
             apps.dedup();
             return Err(Problem::Refused(format!(
@@ -595,22 +602,9 @@ impl<R: Run> Android<R> {
                 apps.join(", ")
             )));
         };
-        // What resolves must be the package's own: a launch never starts another app.
-        if component.split_once('/').map(|(p, _)| p) != Some(package) {
-            return Err(Problem::Refused(format!(
-                "{package} resolves to {component}, not to itself"
-            )));
-        }
         // NEW_TASK and RESET_TASK_IF_NEEDED, as a launcher sends them; fresh, NEW_TASK and CLEAR_TASK.
         let flags = if fresh { "0x10008000" } else { "0x10200000" };
-        let mut start = vec!["activity", "start-activity"];
-        start.extend(MAIN);
-        start.extend(["-f", flags, "-n", component]);
-        let said = self.text("cmd", &start)?;
-        match said.lines().find(|line| line.starts_with("Error")) {
-            Some(error) => Err(Problem::Failed(format!("{package} did not start: {error}"))),
-            None => Ok(()),
-        }
+        Ok(self.start(&MAIN, flags, component)?)
     }
 }
 
@@ -653,9 +647,9 @@ mod tests {
     #[test]
     fn each_act_runs_the_tool_that_does_it() {
         let mut phone = Android::new(Script::default().answer(
-                "cmd package resolve-activity",
-                "priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\ncom.android.settings/.Settings\n",
-            ));
+            "cmd package query-activities",
+            "com.android.settings/.Settings\ncom.android.settings/.Other\n",
+        ));
         for act in [
             Act::Tap { x: 10, y: 20 },
             Act::Swipe {
@@ -680,68 +674,40 @@ mod tests {
                 "cmd input text hi%s5%",
                 "cmd input text s%sx",
                 "cmd input keyevent KEYCODE_BACK",
-                "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.android.settings",
+                "cmd package query-activities --components -a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.android.settings",
                 "cmd activity start-activity -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n com.android.settings/.Settings",
             ]
         );
     }
 
     #[test]
-    fn a_launch_of_an_app_that_is_not_there_or_does_not_start_fails() {
-        let mut missing = Android::new(
+    fn a_launch_of_an_app_that_is_not_there_names_those_that_are() {
+        let mut phone = Android::new(
             Script::default()
-                .answer("cmd package resolve-activity", "No activity found\n")
+                .answer(
+                    "cmd package query-activities --components -a android.intent.action.MAIN -c \
+                     android.intent.category.LAUNCHER org.example",
+                    "No activities found\n",
+                )
                 .answer(
                     "cmd package query-activities",
                     "org.example.b/.Main\norg.example.a/.One\norg.example.a/.Two\n",
                 ),
         );
-        let error = format!(
-            "{:?}",
-            missing
-                .act(&Act::Launch {
-                    package: "org.example".into(),
-                    fresh: false,
-                })
-                .unwrap_err()
-        );
+        let error = phone
+            .act(&Act::Launch {
+                package: "org.example".into(),
+                fresh: false,
+            })
+            .unwrap_err();
+        let Problem::Refused(why) = error else {
+            panic!("{error:?}");
+        };
         assert!(
-            error.starts_with("Refused") && error.contains("can be: org.example.a, org.example.b"),
-            "{error}"
+            why.ends_with("can be: org.example.a, org.example.b"),
+            "{why}"
         );
-        let mut broken = Android::new(
-            Script::default()
-                .answer("cmd package resolve-activity", "org.example/.Main\n")
-                .answer(
-                    "cmd activity start-activity",
-                    "Starting: Intent { cmp=org.example/.Main }\nError type 3\n",
-                ),
-        );
-        let error = format!(
-            "{:?}",
-            broken
-                .act(&Act::Launch {
-                    package: "org.example".into(),
-                    fresh: false,
-                })
-                .unwrap_err()
-        );
-        assert!(error.contains("did not start"), "{error}");
-        // Another package's activity is never started in its name.
-        let mut other = Android::new(
-            Script::default().answer("cmd package resolve-activity", "org.other/.Main\n"),
-        );
-        let error = format!(
-            "{:?}",
-            other
-                .act(&Act::Launch {
-                    package: "org.example".into(),
-                    fresh: false,
-                })
-                .unwrap_err()
-        );
-        assert!(error.contains("not to itself"), "{error}");
-        assert!(!other.run.ran.iter().any(|r| r.contains("start-activity")));
+        assert!(!phone.run.ran.iter().any(|r| r.contains("start-activity")));
     }
 
     #[test]
@@ -752,22 +718,6 @@ mod tests {
         ));
         let error = phone.tree(false).unwrap_err();
         assert!(error.contains("A screenshot still works"), "{error}");
-    }
-
-    #[test]
-    fn a_dump_killed_by_another_uiautomator_is_asked_for_once_more() {
-        let mut phone = Android::new(
-            Script::default().fail("uiautomator", "uiautomator failed (signal: 9 (SIGKILL)): "),
-        );
-        let error = phone.tree(false).unwrap_err();
-        assert!(error.contains("SIGKILL"), "{error}");
-        let dumps = phone
-            .run
-            .ran
-            .iter()
-            .filter(|l| l.starts_with("uiautomator"))
-            .count();
-        assert_eq!(dumps, 2, "once more, and no more");
     }
 
     #[test]

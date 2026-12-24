@@ -34,22 +34,18 @@ pub fn decode(raw: &[u8], frame: &mut Frame) -> Result<(), String> {
             raw.len()
         ));
     };
-    let bytes_per_pixel = match format {
-        1 | 2 => 4, // RGBA_8888, RGBX_8888
-        3 => 3,     // RGB_888
-        4 => 2,     // RGB_565
-        other => {
-            return Err(format!(
-                "screen captures in pixel format {other} are not read"
-            ));
-        }
-    };
+    // RGBA_8888, what `screencap` asks for, and RGBX_8888.
+    if !matches!(format, 1 | 2) {
+        return Err(format!(
+            "screen captures in pixel format {format} are not read"
+        ));
+    }
     let pixels = usize::try_from(u64::from(width) * u64::from(height))
         .map_err(|_| "a screen capture is too large".to_owned())?;
     if pixels == 0 {
         return Err("a screen capture has no pixels".into());
     }
-    let body = pixels * bytes_per_pixel;
+    let body = pixels * 4;
     if raw.len().checked_sub(body) != Some(HEADER) {
         return Err(format!(
             "a {width}x{height} screen capture should be {body} bytes and a header, not {}",
@@ -60,22 +56,8 @@ pub fn decode(raw: &[u8], frame: &mut Frame) -> Result<(), String> {
     let rgb = &mut frame.rgb;
     rgb.clear();
     rgb.reserve(pixels * 3);
-    match bytes_per_pixel {
-        4 => body
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .for_each(|p| rgb.extend_from_slice(&p[..3])),
-        3 => rgb.extend_from_slice(body),
-        _ => body.as_chunks::<2>().0.iter().for_each(|p| {
-            let v = u16::from_le_bytes([p[0], p[1]]);
-            let (r, g, b) = ((v >> 11) & 0x1f, (v >> 5) & 0x3f, v & 0x1f);
-            // Each channel widened to eight bits, its top bits repeated below.
-            for (value, bits) in [(r, 5), (g, 6), (b, 5)] {
-                let wide = (value << (8 - bits)) | (value >> (2 * bits - 8));
-                rgb.push(u8::try_from(wide).unwrap_or(u8::MAX));
-            }
-        }),
+    for pixel in body.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&pixel[..3]);
     }
     frame.width = width;
     frame.height = height;
@@ -254,18 +236,11 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_is_read_in_any_common_format() {
+    fn a_capture_is_read() {
         let frame = read(&raw(3, 2, 1, &[10, 20, 30, 255])).unwrap();
         assert_eq!((frame.width, frame.height), (3, 2));
         assert_eq!(&frame.rgb[..3], &[10, 20, 30]);
         assert_eq!(frame.rgb.len(), 18);
-        let rgb888 = read(&raw(1, 1, 3, &[1, 2, 3])).unwrap();
-        assert_eq!(rgb888.rgb, vec![1, 2, 3]);
-        // Pure red, green and blue in 5-6-5 widen to 255 in their channel.
-        let red = read(&raw(1, 1, 4, &0xf800u16.to_le_bytes())).unwrap();
-        assert_eq!(red.rgb, vec![255, 0, 0]);
-        let green = read(&raw(1, 1, 4, &0x07e0u16.to_le_bytes())).unwrap();
-        assert_eq!(green.rgb, vec![0, 255, 0]);
     }
 
     #[test]

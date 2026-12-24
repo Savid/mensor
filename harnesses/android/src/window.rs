@@ -83,6 +83,8 @@ pub fn parse(text: &str) -> Result<Window, String> {
     let mut window = Window::default();
     let mut size = None;
     let mut in_windows = false;
+    // Focus, app and size are said once for each display; the phone's own is display 0.
+    let mut main = true;
     let mut block: Option<Block> = None;
     let mut blocks: Vec<Block> = Vec::new();
     // The list of windows ended: no window may follow.
@@ -122,7 +124,8 @@ pub fn parse(text: &str) -> Result<Window, String> {
                 listed = true;
                 continue;
             }
-            if !line.starts_with(' ') && !line.is_empty() {
+            // Past the list, Android writes the state of accessibility services there.
+            if !listed && !line.starts_with(' ') && !line.is_empty() {
                 forged = Some("a line in the list of windows is at the margin".into());
                 if let Some(open) = block.as_mut() {
                     open.broken = true;
@@ -150,7 +153,13 @@ pub fn parse(text: &str) -> Result<Window, String> {
             }
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("mCurrentFocus=") {
+        if let Some(display) = trimmed.strip_prefix("Display: mDisplayId=") {
+            main = display.split(' ').next() == Some("0");
+        } else if let Some(showing) = trimmed.strip_prefix("isKeyguardShowing=") {
+            keyguards += 1;
+            window.locked |= showing == "true";
+        } else if !main {
+        } else if let Some(rest) = trimmed.strip_prefix("mCurrentFocus=") {
             focuses += 1;
             window.focus = record_title(rest);
             focus_hash = record_hash(rest);
@@ -160,9 +169,6 @@ pub fn parse(text: &str) -> Result<Window, String> {
             let mut words = title.as_deref().unwrap_or_default().split(' ');
             window.activity = words.next().filter(|w| !w.is_empty()).map(str::to_owned);
             window.task = words.find_map(|word| word.strip_prefix('t')?.parse().ok());
-        } else if let Some(showing) = trimmed.strip_prefix("isKeyguardShowing=") {
-            keyguards += 1;
-            window.locked |= showing == "true";
         } else if size.is_none() && trimmed.starts_with("init=") {
             size = trimmed
                 .split(' ')
@@ -401,6 +407,22 @@ WINDOW MANAGER TRACE (dumpsys window trace)
         // No windows at all.
         let empty = SETTINGS.replace("  Window #", "  Gone #");
         assert!(parse(&empty).unwrap().unreadable.is_some());
+    }
+
+    #[test]
+    fn a_second_display_and_an_accessibility_service_change_nothing() {
+        // A cast or scrcpy's display is told first; what accessibility services use, at the margin after the list.
+        let more = SETTINGS
+            .replace(
+                "  Display: mDisplayId=0 (organized)\n",
+                "  Display: mDisplayId=7 (organized)\n    init=1080x608 320dpi cur=1080x608 app=1080x608\n  \
+                 mCurrentFocus=null\n  mFocusedApp=null\n  Display: mDisplayId=0 (organized)\n",
+            )
+            .replace(
+                "[en_US]}\n",
+                "[en_US]}\nAccessibilityController:\n  mWindowsForAccessibilityObserver={}\n",
+            );
+        assert_eq!(parse(&more), parse(SETTINGS));
     }
 
     #[test]
