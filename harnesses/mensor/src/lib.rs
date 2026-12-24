@@ -373,7 +373,7 @@ another mind"
         };
         let (died, left) = stopped.unwrap_or_default();
         if died {
-            view.push_str("; its hand had died: a command it ran may still run, until `stop`");
+            view.push_str("; its hand died, or had to be killed: a command it ran may still run, until `stop`");
         } else if stopped_here {
             view.push_str("; its hand has stopped");
         }

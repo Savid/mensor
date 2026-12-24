@@ -216,15 +216,8 @@ impl Deployment {
                 .env(variable(&model.api), &model.url);
         }
         // The address is read from the first line that gives one: a host that failed before left its own.
-        match std::fs::remove_file(&log) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(Problem::error(format!(
-                    "cannot remove {}: {e}",
-                    log.display()
-                )));
-            }
-            _ => {}
-        }
+        File::create(&log)
+            .map_err(|e| Problem::error(format!("cannot make {}: {e}", log.display())))?;
         let mut host = spawn(&mut serve, &log, &policy.mensor)?;
         let port = match listening(&mut host, &log, until) {
             Ok(port) => port,
@@ -476,7 +469,7 @@ impl Deployment {
         Problem(reason, format!("{why}; {ended}"))
     }
 
-    /// Stops `mind`'s hand, if it has one here, and what it left if it had died: whether it had, and each of its harness
+    /// Stops `mind`'s hand, if it has one here, and what it left if it died or was killed: whether it was, and each of its harness
     /// sessions that may still run.
     pub(crate) fn end_hand(&mut self, mind: &str) -> Option<(bool, Vec<String>)> {
         let mut hand = self.hands.remove(mind)?;
@@ -486,9 +479,9 @@ impl Deployment {
         {
             hands.remove(mind);
         }
-        // One whose mind let it go has ended by itself, and what it ran with it.
-        let died = matches!(hand.child.try_wait(), Ok(Some(status)) if !status.success());
         end(&mut [&mut hand.child], HAND_GRACE);
+        // One that ended when asked, or whose mind let it go, ended what it ran: not one that had died, or was killed.
+        let died = !matches!(hand.child.try_wait(), Ok(Some(status)) if status.success());
         Some((died, end_sessions(&hand.sessions(), SESSIONS)))
     }
 
