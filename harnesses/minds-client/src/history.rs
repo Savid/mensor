@@ -31,6 +31,8 @@ pub enum Item {
     Step {
         seen: u64,
         content: Vec<Block>,
+        #[serde(default)]
+        stop: String,
     },
     Call {
         hand: String,
@@ -91,19 +93,26 @@ impl Entry {
         Entry { index, kind, item }
     }
 
-    /// What a step says, its text blocks joined; nothing for any other item.
+    /// What a step says, its text blocks joined, and what cut it short, in the words the host tells it; nothing for any
+    /// other item.
     pub fn said(&self) -> String {
-        let Item::Step { content, .. } = &self.item else {
+        let Item::Step { content, stop, .. } = &self.item else {
             return String::new();
         };
-        content
+        let cut = match stop.as_str() {
+            "max_tokens" => Some("(Its reply was cut off here: it was too long.)"),
+            "refusal" => Some("(Its model declined to go on.)"),
+            _ => None,
+        };
+        let said: Vec<&str> = content
             .iter()
             .filter_map(|b| match b {
                 Block::Text { text } => Some(text.as_str()),
                 _ => None,
             })
-            .collect::<Vec<_>>()
-            .join("\n")
+            .chain(cut)
+            .collect();
+        plain(&said.join("\n"))
     }
 
     /// The tools a step asks for.
@@ -208,7 +217,7 @@ impl Entry {
             },
             Item::Ended {} => self.kind.clone(),
         };
-        format!("#{} {}", self.index, body.replace('\n', "\n  "))
+        format!("#{} {}", self.index, plain(&body).replace('\n', "\n  "))
     }
 }
 
@@ -231,6 +240,19 @@ fn outcome_of(outcome: &Value) -> String {
         (how, Value::String(why)) => format!("{}: {why}", how.replace('_', " ")),
         (how, v) => format!("{}: {v}", how.replace('_', " ")),
     }
+}
+
+/// `text` with every line break a `\n` and no other control character but a tab, so that none of it can pass for a line
+/// of the harness's own.
+fn plain(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .chars()
+        .filter_map(|c| match c {
+            '\n' | '\t' => Some(c),
+            '\r' | '\x0b' | '\x0c' | '\u{85}' | '\u{2028}' | '\u{2029}' => Some('\n'),
+            c => (!c.is_control()).then_some(c),
+        })
+        .collect()
 }
 
 /// `text` as one printable line of at most `max` characters: control characters and line breaks become spaces.
