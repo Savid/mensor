@@ -32,6 +32,9 @@ const CALL: Duration = Duration::from_mins(1);
 /// The agent reports its state up to about ten seconds late; a report earlier than this before a message was sent is
 /// taken as older than the message.
 const SKEW_MS: u64 = 2000;
+/// How long a thread stays stopped before a follow-up it does not show is taken to have been removed. An idle agent
+/// takes a queued message at once.
+const LOST_MS: u64 = 60_000;
 /// How much of an answer a reply holds unless told.
 const REPLY_CHARS: u64 = 4000;
 /// How many pages of the key owner's threads are searched for a key's label.
@@ -647,7 +650,7 @@ impl Amp {
             ..Look::default()
         };
         if matches!(state.as_str(), "idle" | "error" | "awaiting_approval") {
-            let tail = match messages::tail(&self.api, entry, reported, until) {
+            let mut tail = match messages::tail(&self.api, entry, reported, until) {
                 Err(Failure::HistoryLimit) => {
                     self.dirty |= entry.settled;
                     entry.settled = false;
@@ -669,8 +672,13 @@ impl Amp {
                 if state == "idle" {
                     "undelivered".clone_into(&mut state);
                 }
+                look.settled = state != "awaiting_approval"
+                    && time::now() >= reported.max(entry.sent).saturating_add(LOST_MS);
+                if look.settled {
+                    tail.missing.clear();
+                }
                 look.news = reported > entry.told;
-                look.changed = look.news;
+                look.changed = look.news || look.settled;
             } else if state == "error" {
                 look.settled = true;
                 look.changed = true;
@@ -871,7 +879,7 @@ impl Amp {
             (Reason::Bound, "no thread settled in time")
         } else if let Some((at, _)) = stops.iter().find(|(_, look)| look.changed) {
             let detail = match self.ledger.threads[*at].state.as_str() {
-                "undelivered" => "a follow-up is still missing, showing the last visible turn",
+                "undelivered" => undelivered(&self.ledger.threads[*at]),
                 "interrupted" => "the turn was interrupted",
                 "incomplete" => "the turn ended with a partial answer",
                 "awaiting_approval" => "a thread waits for approval",
@@ -927,10 +935,7 @@ impl Amp {
             view.push_str("\nno answer yet");
         }
         let reply = if entry.state == "undelivered" {
-            Reply::new(
-                Reason::Changed,
-                "a follow-up is still missing, showing the last visible turn",
-            )
+            Reply::new(Reason::Changed, undelivered(entry))
         } else if matches!(entry.state.as_str(), "interrupted" | "incomplete") {
             Reply::new(Reason::Changed, "the turn ended without a complete answer")
         } else {
@@ -963,6 +968,15 @@ impl Amp {
         Reply::new(Reason::Done, "")
             .view(view)
             .facts(&json!({"threads": seen}))
+    }
+}
+
+/// Why a thread is `undelivered`.
+fn undelivered(entry: &Entry) -> &'static str {
+    if entry.settled {
+        "a follow-up never arrived, showing the last visible turn"
+    } else {
+        "a follow-up is still missing, showing the last visible turn"
     }
 }
 

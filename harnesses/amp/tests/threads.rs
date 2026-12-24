@@ -1469,3 +1469,41 @@ fn a_halt_can_end_a_silent_outside_turn() {
     assert_eq!(thread["settled"], true);
     assert_eq!(thread["external_prompt"], true);
 }
+
+#[test]
+fn a_follow_up_missing_for_a_minute_frees_its_thread() {
+    let fake = Fake::start();
+    let dir = Dir::new("lost-follow-up");
+    let limited = || json!({"max_concurrent": 1});
+    let mut amp = open(&dir.0, &fake, limited());
+    let root = started(&mut amp, "a");
+    let queue = json!({"thread": root, "queue": true, "text": "removed"});
+    run(&mut amp, "thread_send", queue);
+    fake.state().threads[0].messages.pop();
+    fake.answer_at(&root, "first answer", "2026-01-01T00:00:01Z");
+    // Sent long ago, it waited for a turn that has only just ended: it may still come.
+    let ledger = dir.0.join("ledger.json");
+    let mut kept: Value = serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+    kept["threads"][0]["sent"] = json!(1);
+    std::fs::write(&ledger, kept.to_string()).unwrap();
+    let mut amp = open(&dir.0, &fake, limited());
+    fake.report(&root, "idle", &fake::now());
+    let wait = |amp: &mut Amp| run(amp, "thread_wait", json!({"timeout_ms": 1000}));
+    let reply = wait(&mut amp);
+    assert_eq!(reply["facts"]["threads"][0]["settled"], false, "{reply}");
+    assert_eq!(reason(&start(&mut amp, "b")), "refused");
+
+    // A minute on, it will not.
+    fake.report(&root, "idle", "2026-01-01T00:00:01Z");
+    let reply = wait(&mut amp);
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert_eq!(reply["facts"]["threads"][0]["settled"], true, "{reply}");
+    assert!(view(&reply).ends_with("first answer"), "{reply}");
+    // The next follow-up is not held up by it, and the thread's slot is free.
+    send(&mut amp, &root, "next");
+    fake.answer(&root, "next answer");
+    let reply = wait(&mut amp);
+    assert_eq!(reason(&reply), "done", "{reply}");
+    assert!(view(&reply).ends_with("next answer"), "{reply}");
+    assert_eq!(reason(&start(&mut amp, "b")), "done");
+}
