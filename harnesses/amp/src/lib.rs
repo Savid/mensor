@@ -32,8 +32,8 @@ const CALL: Duration = Duration::from_mins(1);
 /// The agent reports its state up to about ten seconds late; a report earlier than this before a message was sent is
 /// taken as older than the message.
 const SKEW_MS: u64 = 2000;
-/// How long a thread stays stopped before a follow-up it does not show is taken to have been removed. An idle agent
-/// takes a queued message at once.
+/// How long a thread stays stopped before a follow-up it does not show is taken to have been removed, or a turn with no
+/// answer to have ended without one. An idle agent takes a queued message at once.
 const LOST_MS: u64 = 60_000;
 /// How much of an answer a reply holds unless told.
 const REPLY_CHARS: u64 = 4000;
@@ -63,12 +63,10 @@ struct Policy {
 /// The state of a thread Amp no longer has, or cannot give: it counts as settled, and against no cap.
 const GONE: &str = "gone";
 
-/// Whether `failure` says the thread itself is gone or unreadable, not that Amp is.
+/// Whether `failure` says the thread itself is gone or unreadable. A 403 is about the token or the workspace: the thread
+/// may be running.
 fn gone(failure: &Failure) -> bool {
-    matches!(
-        failure,
-        Failure::Status(403 | 404 | 410, _) | Failure::TooLong
-    )
+    matches!(failure, Failure::Status(404, _) | Failure::TooLong)
 }
 
 /// One look at a thread.
@@ -603,7 +601,7 @@ impl Amp {
                     return Reply::error(why);
                 }
             }
-            Some(Err(failure @ Failure::Status(404 | 410, _))) if !recursive => {
+            Some(Err(failure @ Failure::Status(404, _))) if !recursive => {
                 return self.failed_on(at, failure);
             }
             Some(Err(failure)) if !recursive || *failure == Failure::NoKey => {
@@ -651,7 +649,7 @@ impl Amp {
             reported,
             ..Look::default()
         };
-        if matches!(state.as_str(), "idle" | "error" | "awaiting_approval") {
+        if meta.archived || matches!(state.as_str(), "idle" | "error" | "awaiting_approval") {
             let mut tail = match messages::tail(&self.api, entry, reported, until) {
                 Err(Failure::HistoryLimit) => {
                     self.dirty |= entry.settled;
@@ -674,7 +672,9 @@ impl Amp {
                 "pending".clone_into(&mut state);
             } else if expired || !tail.missing.is_empty() || state == "awaiting_approval" {
                 look.settled = state != "awaiting_approval"
-                    && (expired || time::now() >= reported.max(entry.sent).saturating_add(LOST_MS));
+                    && (expired
+                        || meta.archived
+                        || time::now() >= reported.max(entry.sent).saturating_add(LOST_MS));
                 look.lost = look.settled;
                 if state == "idle" {
                     "undelivered".clone_into(&mut state);
@@ -691,6 +691,19 @@ impl Amp {
                 outcome.clone_into(&mut state);
                 look.settled = true;
                 look.changed = outcome != "idle";
+            } else if state == "idle"
+                && time::now() >= reported.max(entry.sent).saturating_add(LOST_MS)
+            {
+                "incomplete".clone_into(&mut state);
+                look.settled = true;
+                look.changed = true;
+            }
+            // Archiving stops the agent and its orb, and Amp may go on reporting the state it had.
+            if meta.archived && !look.settled {
+                "archived".clone_into(&mut state);
+                look.settled = true;
+                look.changed = true;
+                tail.missing.clear();
             }
             look.external = tail.external;
             look.chars = tail.reply.chars().count();
@@ -802,16 +815,14 @@ impl Amp {
                             },
                         ));
                     }
-                    Err(failure) if failure.retriable() && failures < FAILURES => {
+                    // A rate limit clears within the minute.
+                    Err(failure)
+                        if matches!(failure, Failure::Status(429, _))
+                            || failure.retriable() && failures < FAILURES =>
+                    {
                         failed = Some(failure);
                     }
-                    Err(failure) => {
-                        trace.push(
-                            "failed",
-                            &format!("{}: {}", self.ledger.threads[at].thread, failure.describe()),
-                        );
-                        fatal = Some(failure);
-                    }
+                    Err(failure) => fatal = Some((at, failure)),
                 }
             }
             self.mark_told(&stops);
@@ -824,8 +835,11 @@ impl Amp {
                 trace.push("settled", &format!("after {after} ms, {round} looks"));
                 return self.answer(&targets, &stops, &external, since, trace);
             }
-            if let Some(failure) = fatal {
-                return Amp::failed(&failure);
+            if let Some((at, failure)) = fatal {
+                let mut reply = Amp::failed(&failure);
+                let thread = &self.ledger.threads[at].thread;
+                reply.stopped.detail = format!("{thread}: {}", reply.stopped.detail);
+                return reply.trace(trace);
             }
             if let Some(id) = limited {
                 return Reply::new(
@@ -843,7 +857,7 @@ impl Amp {
             let pause = if let Some(failure) = failed {
                 failures += 1;
                 trace.push("unreached", &failure.describe());
-                Duration::from_secs(1 << failures)
+                Duration::from_secs(1 << failures.min(FAILURES))
             } else {
                 failures = 0;
                 if began.elapsed() < Duration::from_secs(20) {
@@ -883,16 +897,10 @@ impl Amp {
         let (reason, detail) = if stops.is_empty() {
             (Reason::Bound, "no thread settled in time")
         } else if let Some((at, look)) = stops.iter().find(|(_, look)| look.changed) {
-            let detail = match self.ledger.threads[*at].state.as_str() {
-                "undelivered" => undelivered(&self.ledger.threads[*at]),
-                "interrupted" => "the turn was interrupted",
-                "incomplete" => "the turn ended with a partial answer",
-                "awaiting_approval" => "a thread waits for approval",
-                GONE => "a thread is gone",
-                _ if look.lost => "a thread failed, and a follow-up never arrived",
-                _ => "a thread failed",
-            };
-            (Reason::Changed, detail)
+            (
+                Reason::Changed,
+                change(&self.ledger.threads[*at], look.lost),
+            )
         } else {
             (Reason::Done, "")
         };
@@ -940,10 +948,11 @@ impl Amp {
         if look.reply.is_empty() && look.tool.is_empty() && !look.settled {
             view.push_str("\nno answer yet");
         }
-        let reply = if entry.state == "undelivered" {
-            Reply::new(Reason::Changed, undelivered(entry))
-        } else if matches!(entry.state.as_str(), "interrupted" | "incomplete") {
-            Reply::new(Reason::Changed, "the turn ended without a complete answer")
+        let reply = if matches!(
+            entry.state.as_str(),
+            "undelivered" | "interrupted" | "incomplete" | "archived" | "error"
+        ) {
+            Reply::new(Reason::Changed, change(entry, look.lost))
         } else {
             Reply::new(Reason::Done, "")
         };
@@ -977,12 +986,20 @@ impl Amp {
     }
 }
 
-/// Why a thread is `undelivered`.
-fn undelivered(entry: &Entry) -> &'static str {
-    if entry.settled {
-        "a follow-up never arrived, showing the last visible turn"
-    } else {
-        "a follow-up is still missing, showing the last visible turn"
+/// Why a thread's reply is `changed`, from its state; `lost` if a follow-up never arrived.
+fn change(entry: &Entry, lost: bool) -> &'static str {
+    match entry.state.as_str() {
+        "undelivered" if entry.settled => {
+            "a follow-up never arrived, showing the last visible turn"
+        }
+        "undelivered" => "a follow-up is still missing, showing the last visible turn",
+        "interrupted" => "the turn was interrupted",
+        "incomplete" => "the turn ended without a complete answer",
+        "archived" => "a thread was archived before its turn ended",
+        "awaiting_approval" => "a thread waits for approval",
+        GONE => "a thread is gone, or too long to read",
+        _ if lost => "a thread failed, and a follow-up never arrived",
+        _ => "a thread failed; Amp may retry it on its own, and thread_read shows whether it did",
     }
 }
 

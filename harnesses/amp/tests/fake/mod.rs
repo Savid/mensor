@@ -24,6 +24,7 @@ pub(crate) struct Thread {
     pub messages: Vec<Value>,
     pub body: Value,
     pub created: String,
+    pub archived: bool,
 }
 
 /// What a request gets instead of its answer.
@@ -252,8 +253,8 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
 }
 
 fn meta(t: &Thread) -> Value {
-    let mut m =
-        json!({"id": t.id, "creatorUserID": "U-1", "labels": t.labels, "createdAt": t.created});
+    let mut m = json!({"id": t.id, "creatorUserID": "U-1", "labels": t.labels, "createdAt": t.created,
+            "archived": t.archived});
     if let Some(parent) = t.body.get("parentThreadID") {
         m["parentThreadID"] = parent.clone();
     }
@@ -303,6 +304,7 @@ fn route(s: &mut State, method: &str, path: &str, query: &str, body: &Value) -> 
                 ],
                 body: body.clone(),
                 created: now(),
+                archived: false,
             });
             (
                 201,
@@ -355,7 +357,13 @@ fn route(s: &mut State, method: &str, path: &str, query: &str, body: &Value) -> 
             None => (404, json!({"error": "no thread"})),
         },
         ("GET", ["user", "threads"]) => {
-            let all: Vec<Value> = s.threads.iter().rev().map(meta).collect();
+            let all: Vec<Value> = s
+                .threads
+                .iter()
+                .rev()
+                .filter(|t| !t.archived)
+                .map(meta)
+                .collect();
             let (items, next) = page(&all, query, s.page);
             (200, json!({"threads": items, "nextCursor": next}))
         }

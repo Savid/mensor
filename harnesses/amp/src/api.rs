@@ -72,6 +72,8 @@ pub struct Meta {
     pub created: Option<u64>,
     /// Its direct parent as reported by Amp, if any.
     pub parent: Option<String>,
+    /// Whether it is archived: its agent is stopped and it takes no message.
+    pub archived: bool,
     /// Its labels, as Amp keeps them.
     pub labels: Vec<String>,
 }
@@ -90,6 +92,7 @@ impl Meta {
             state_at: state["updatedAt"].as_str().and_then(crate::time::parse),
             created: value["createdAt"].as_str().and_then(crate::time::parse),
             parent,
+            archived: value["archived"] == true,
             labels: value["labels"]
                 .as_array()
                 .map(|l| {

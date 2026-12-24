@@ -296,6 +296,71 @@ fn a_gone_thread_is_reported_once_and_counts_against_no_cap() {
 }
 
 #[test]
+fn a_403_leaves_a_running_thread_and_its_slot_as_they_were() {
+    let fake = Fake::start();
+    let dir = Dir::new("forbidden");
+    let mut amp = open(&dir.0, &fake, json!({"max_concurrent": 1}));
+    let t = started(&mut amp, "a");
+    fake.report(&t, "working", &fake::now());
+    let forbid = |route| fake.fail(route, Trouble::Status(403, "missing scope".into()));
+    forbid("POST /messages");
+    assert_eq!(reason(&send(&mut amp, &t, "more")), "error");
+    forbid("GET /metadata");
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
+    assert_eq!(reason(&reply), "error", "{reply}");
+    let detail = reply["stopped"]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains(&t) && detail.contains("missing scope"),
+        "{detail}"
+    );
+    assert_eq!(reason(&start(&mut amp, "b")), "refused");
+}
+
+#[test]
+fn a_thread_archived_at_work_settles_and_frees_its_slot() {
+    let fake = Fake::start();
+    let dir = Dir::new("archived");
+    let mut amp = open(&dir.0, &fake, json!({"max_concurrent": 1}));
+    let t = started(&mut amp, "a");
+    fake.progress(&t);
+    fake.report(&t, "working", &fake::now());
+    fake.state().threads[0].archived = true;
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    let fact = &reply["facts"]["threads"][0];
+    assert_eq!(
+        (&fact["state"]["value"], &fact["settled"]),
+        (&json!("archived"), &json!(true))
+    );
+    let b = started(&mut amp, "b");
+    // Archived after its answer, it has its answer.
+    fake.answer(&b, "all done");
+    fake.state().threads[1].archived = true;
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
+    assert_eq!(reason(&reply), "done", "{reply}");
+}
+
+#[test]
+fn a_turn_idle_for_a_minute_with_no_answer_settles_incomplete() {
+    let fake = Fake::start();
+    let dir = Dir::new("silent");
+    let mut amp = open(&dir.0, &fake, policy());
+    let t = started(&mut amp, "s");
+    let ledger = dir.0.join("ledger.json");
+    let mut kept: Value = serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+    kept["threads"][0]["sent"] = json!(1);
+    std::fs::write(&ledger, kept.to_string()).unwrap();
+    let mut amp = open(&dir.0, &fake, policy());
+    let wait = |amp: &mut Amp| run(amp, "thread_wait", json!({"timeout_ms": 1000}));
+    fake.report(&t, "idle", &fake::now());
+    assert_eq!(reason(&wait(&mut amp)), "bound");
+    fake.report(&t, "idle", "2026-01-01T00:00:00Z");
+    let reply = wait(&mut amp);
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert_eq!(reply["facts"]["threads"][0]["state"]["value"], "incomplete");
+}
+
+#[test]
 fn a_thread_too_long_to_read_is_gone_not_asked_again() {
     // Amp gives the length first: `curl --max-filesize` refuses it at once, exiting 63.
     let fake = Fake::start();
@@ -571,7 +636,7 @@ fn an_idle_cancelled_tool_ends_a_wait_without_an_assistant_reply() {
     // A note of Amp's own after it ends nothing and hides nothing.
     fake.state().threads[0]
         .messages
-        .push(json!({"role": "info", "content": []}));
+        .push(json!({"role": "info", "content": [], "createdAt": "2100-01-01T00:00:00Z"}));
     let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
     assert_eq!(reason(&reply), "done");
     assert!(view(&reply).contains("resumed"));
@@ -840,6 +905,7 @@ fn child(parent: &str, id: &str) -> fake::Thread {
         state: Some(("working".into(), fake::now())),
         messages: vec![],
         created: fake::now(),
+        archived: false,
     }
 }
 

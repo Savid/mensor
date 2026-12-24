@@ -75,7 +75,11 @@ pub fn tail(api: &Api, entry: &Entry, reported: u64, until: Instant) -> Result<T
             .rfind(|m| m["role"] != "info")
             .map_or(End::Pending, |m| end(m, reported)),
         external,
-        latest: since.iter().filter_map(created_at).max(),
+        latest: since
+            .iter()
+            .filter(|m| m["role"] != "info")
+            .filter_map(created_at)
+            .max(),
         reply: agent()
             .map(text)
             .find(|t| !t.trim().is_empty())
