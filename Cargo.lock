@@ -23,7 +23,6 @@ version = "0.1.0"
 dependencies = [
  "harness-kit",
  "miniz_oxide",
- "rustix",
  "serde",
  "serde_json",
  "tempfile",
