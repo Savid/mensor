@@ -16,12 +16,15 @@ pub(crate) struct Outcome {
 }
 
 impl Outcome {
-    /// Stops for `reason` unless an earlier, weightier reason was found.
-    pub(crate) fn unless_stopped(&mut self, reason: Reason, detail: impl Into<String>) {
-        if self.reason.is_none() {
+    /// Stops for `reason`, unless it already has for another than being done. Either way `detail` is told.
+    pub(crate) fn stop(&mut self, reason: Reason, detail: impl AsRef<str>) {
+        if self.reason.is_none_or(|earlier| earlier == Reason::Done) {
             self.reason = Some(reason);
-            self.detail = detail.into();
         }
+        if !self.detail.is_empty() {
+            self.detail.push_str("; ");
+        }
+        self.detail.push_str(detail.as_ref());
     }
 }
 

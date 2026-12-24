@@ -168,7 +168,10 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
         // Controls as many a web app makes them: of plain elements, known by their pointer.
         "/app" => ok(page(
             "App",
-            "<div style=\"cursor: pointer\" onclick=\"document.title = 'Chosen'\"><i>Choice</i></div>\
+            "<span id=\"chips\"><b>Fig</b> <b>Plum</b></span>\
+             <input aria-label=\"Tags\" onkeydown=\"if (event.key == 'Backspace' && !value) \
+             document.getElementById('chips').lastElementChild.remove()\">\
+             <div style=\"cursor: pointer\" onclick=\"document.title = 'Chosen'\"><i>Choice</i></div>\
              <div style=\"cursor: pointer; visibility: hidden\">Unseen</div>",
         )),
         "/frame" => ok(page(
@@ -222,6 +225,20 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
             "Shrinks",
             "<script>class Node {} Object.defineProperty(window, 'innerHeight', {value: 30})</script>\
              <button style=\"width: 200px; height: 90px\" onclick=\"this.textContent = 'Closed'\">Close</button>",
+        )),
+        // Controls that are not what they were once the pointer or the focus comes.
+        "/shifts" => ok(page(
+            "Shifts",
+            "<div style=\"position: relative; width: 200px\">\
+             <button onmouseenter=\"document.getElementById('late').hidden = false\">Save</button>\
+             <b id=\"late\" hidden style=\"position: absolute; inset: 0\">Delete all</b></div>\
+             <div style=\"position: relative; width: 200px\"><button>Remove</button>\
+             <i style=\"position: absolute; inset: 0\" onclick=\"confirm('Remove it?')\"></i></div>\
+             <input aria-label=\"Search\" onfocus=\"document.querySelector('textarea').focus()\">\
+             <textarea aria-label=\"Notes\">long notes</textarea>\
+             <input aria-label=\"Code\" oninput=\"value = value[0]; document.getElementById('drop').focus()\">\
+             <button id=\"drop\" onclick=\"document.title = 'Dropped'\">Drop</button>\
+             <button disabled>Off</button><a href=\"/\">Away</a>",
         )),
         "/confirm" => ok(page(
             "Confirm",
@@ -702,6 +719,13 @@ fn plain_elements_that_act_as_controls_are_used_as_controls() {
         "open",
         json!({"url": format!("http://127.0.0.1:{port}/app")}),
     );
+    // An empty field that takes a Backspace as a wish to remove its last tag loses none.
+    let tags = ref_of(&page, "textbox \"Tags\"");
+    for text in ["kiwi", "", "lime"] {
+        let typed = h.ok("type", json!({"ref": tags, "text": text}));
+        assert!(typed.contains("- text: Fig Plum\n"), "{typed}");
+        assert_eq!(typed.contains("value="), !text.is_empty(), "{typed}");
+    }
     assert!(page.matches("clickable").count() == 1, "{page}");
     let chosen = h.ok("click", json!({"ref": ref_of(&page, "clickable")}));
     assert!(chosen.starts_with("tab t1: \"Chosen\""), "{chosen}");
@@ -727,6 +751,51 @@ fn a_page_that_renames_what_a_script_relies_on_misleads_no_action() {
     // The frame says it is smaller than it is, which would put the click on what is under it.
     let closed = h.ok("click", json!({"ref": ref_of(&page, "button \"Close\"")}));
     assert!(closed.contains("button \"Closed\""), "{closed}");
+}
+
+#[test]
+fn an_action_says_done_only_of_what_it_was_asked() {
+    needs_chromium();
+    let (mut h, port) = start("shifts", json!({}));
+    let page = h.ok(
+        "open",
+        json!({"url": format!("http://127.0.0.1:{port}/shifts")}),
+    );
+    let on = |name: &str| ref_of(&page, &format!("\"{name}\""));
+    let saved = h.expect(Reason::Done, "click", json!({"ref": on("Save")}));
+    let detail = &saved.stopped.detail;
+    assert!(detail.contains("landed on <b id=\"late\">"), "{detail}");
+    // Of a click that missed and one that opened a dialog, the dialog is what the caller must answer.
+    let asked = h.expect(Reason::Changed, "click", json!({"ref": on("Remove")}));
+    let detail = &asked.stopped.detail;
+    assert!(
+        detail.contains("\"Remove it?\"") && detail.contains("landed on <i>"),
+        "{detail}"
+    );
+    h.ok("dialog", json!({}));
+
+    let mut refused = |cmd: &str, input: Value| {
+        let reply = h.expect(Reason::Refused, cmd, input);
+        reply.stopped.detail
+    };
+    let moved = refused("type", json!({"ref": on("Search"), "text": "pear"}));
+    assert!(moved.contains("moved the focus") && moved.contains("<textarea>"));
+    assert!(refused("type", json!({"ref": on("Away"), "text": "x"})).contains("takes no text"));
+    assert!(refused("click", json!({"ref": on("Off")})).contains("is disabled"));
+
+    let code = json!({"ref": on("Code"), "text": "12", "submit": true});
+    let typed = h.expect(Reason::Changed, "type", code);
+    let detail = &typed.stopped.detail;
+    assert!(detail.contains("Enter not pressed") && detail.contains("id=\"drop\""));
+    let view = h.ok("snapshot", json!({}));
+    assert!(view.starts_with("tab t1: \"Shifts\""), "{view}");
+    assert!(view.contains("\"Notes\" value=\"long notes\""), "{view}");
+    let short = h.expect(
+        Reason::Done,
+        "type",
+        json!({"ref": on("Code"), "text": "12"}),
+    );
+    assert!(short.stopped.detail.contains("does not hold the text"));
 }
 
 /// The lines under the frame titled `title`.

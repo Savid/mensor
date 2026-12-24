@@ -45,10 +45,10 @@ const LOOK_AGAIN: Duration = Duration::from_millis(500);
 const MAX_EVAL: usize = 16 * 1024;
 
 /// Selects the option it is run on, or in a select of several, turns it on or off, as a person's choice does: "" for
-/// anything but an option of a select.
+/// anything but an option of a select, and "disabled" for whatever takes no click.
 const CHOOSE: &str = "function () {
     const select = this.tagName === 'OPTION' && this.closest('select');
-    if (!select) return '';
+    if (!select) return this.matches?.(':disabled') ? 'disabled' : '';
     if (select.matches(':disabled') || this.matches(':disabled')) return 'disabled';
     if (this.selected && !select.multiple) return 'chosen';
     this.selected = !this.selected;
@@ -60,11 +60,7 @@ const CHOOSE: &str = "function () {
 /// does not take changes nothing, and is answered with one it does: "" for what is typed into.
 const FILL: &str = "function (text) {
     if (this.tagName === 'SELECT') return 'select';
-    if (this.tagName === 'BUTTON') return 'untyped';
-    if (!['INPUT', 'TEXTAREA'].includes(this.tagName)) {
-        const pressed = ['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'option', 'menuitem'];
-        return !this.isContentEditable && pressed.includes(this.getAttribute('role')) ? 'untyped' : '';
-    }
+    if (!['INPUT', 'TEXTAREA'].includes(this.tagName)) return '';
     if (this.type === 'file') return 'file';
     if (['checkbox', 'radio', 'button', 'submit', 'reset', 'image'].includes(this.type)) return 'untyped';
     if (this.matches(':disabled') || this.readOnly) return 'fixed';
@@ -80,6 +76,29 @@ const FILL: &str = "function (text) {
     if (!took) { set.call(this, before); return 'form ' + form; }
     for (const kind of ['input', 'change']) this.dispatchEvent(new Event(kind, {bubbles: true}));
     return 'filled';
+}";
+
+/// Whether what is typed goes into the element it is run on: "" when it does, "untyped" when that takes no text, and else
+/// what has the focus instead. What is in a closed shadow root is not told, so an element that may have one is trusted.
+const TAKES: &str = "function () {
+    const inner = on => { while (on?.shadowRoot?.activeElement) on = on.shadowRoot.activeElement; return on; };
+    const on = this.getRootNode().activeElement;
+    if (on && this.contains(on)) {
+        const to = inner(on);
+        const takes = to.matches('input, textarea') || to.isContentEditable || to.editContext || to.localName.includes('-');
+        return takes ? '' : 'untyped';
+    }
+    const other = inner(this.ownerDocument.activeElement);
+    return other ? `<${other.localName}${other.id && ` id=\"${other.id}\"`}>` : 'nothing';
+}";
+
+/// Whether the element it is run on, or what in it has the focus, holds `text`, but for its spaces: "" when it does.
+const HOLDS: &str = "function (text) {
+    let on = this.getRootNode().activeElement;
+    if (!on || !this.contains(on)) on = this;
+    while (on.shadowRoot?.activeElement) on = on.shadowRoot.activeElement;
+    const plain = text => text.replace(/\\s+/g, '');
+    return plain(on.value ?? on.innerText ?? '').includes(plain(text)) ? '' : 'differs';
 }";
 
 /// Run on what a click lands on: "" when that is a part of `target` or of its label, and else what it is. `target` is
@@ -150,6 +169,31 @@ fn late() -> Fail {
         "the page did not answer in time: it may be busy, or have crashed; close closes its tab"
             .to_owned(),
     )
+}
+
+/// Fails with why, if what [`FILL`] says of `target` is that it does not take `text`.
+fn fillable(filled: &str, target: Ref, text: &str) -> Result<(), Fail> {
+    if let Some(form) = filled.strip_prefix("form ") {
+        let text = field(text, 40);
+        return Err(refused(format!(
+            "{text:?} is not a value {target} takes: write it as {form}"
+        )));
+    }
+    match filled {
+        "select" => Err(refused(format!(
+            "{target} is a select: click one of its options instead"
+        ))),
+        "fixed" => Err(refused(format!("{target} cannot be changed"))),
+        "file" => Err(refused(format!(
+            "{target} takes a file, which this cannot give it"
+        ))),
+        "untyped" => Err(untyped(target)),
+        _ => Ok(()),
+    }
+}
+
+fn untyped(target: Ref) -> Fail {
+    refused(format!("{target} takes no text: click it instead"))
 }
 
 impl Drop for Session {
@@ -669,13 +713,13 @@ impl Session {
         };
         if let Some(error) = navigated.error_text {
             if error == "net::ERR_ABORTED" && self.downloads(&mut watch) {
-                out.unless_stopped(
+                out.stop(
                     Reason::Done,
                     "it is a download, not a page: a note says when it is saved",
                 );
                 return Ok(self.finish(out, &tab, Settled::Done, &[], trace));
             }
-            out.unless_stopped(
+            out.stop(
                 Reason::Error,
                 format!("{} could not be opened: {error}", field(url, MAX_FIELD)),
             );
@@ -732,20 +776,17 @@ impl Session {
         }
         let places = self.place(&tab, target)?;
         let (x, y) = places.last().map(Place::middle).unwrap_or_default();
-        let mut out = Outcome::default();
-        // What takes the click is told, not judged: it may be a part of the control drawn over it.
-        let (under, other) = self.covered(&mut watch, &tab, target, &places)?;
-        if let Some(other) = &other {
-            out.unless_stopped(
-                Reason::Done,
-                format!("the click landed on {}, not on {target}", field(other, 200)),
-            );
-        }
-        trace.push("click", &format!("{target} at {x:.0},{y:.0}"));
+        let (under, _) = self.covered(&mut watch, &tab, target, &places)?;
         let mut settled = Settled::Done;
-        if !self.point(&mut watch, &tab, target, under, (x, y))? {
+        let mut other = None;
+        if self.point(&mut watch, &tab, target, under, (x, y))? {
+            // The page may have put something else there as the pointer came. What takes the click is told, not judged:
+            // it may be a part of the control drawn over it.
+            (_, other) = self.covered(&mut watch, &tab, target, &places)?;
+        } else {
             settled = Settled::Dialog;
         }
+        trace.push("click", &format!("{target} at {x:.0},{y:.0}"));
         for kind in ["mousePressed", "mouseReleased"] {
             if settled == Settled::Dialog {
                 break;
@@ -767,7 +808,15 @@ impl Session {
             settled = settle(&mut watch, &tab, self.until);
         }
         let opened = self.opened(&before);
-        Ok(self.finish(out, &tab, settled, &opened, trace))
+        let mut out = self.finish(Outcome::default(), &tab, settled, &opened, trace);
+        if let Some(other) = other {
+            let other = field(&other, 200);
+            out.stop(
+                Reason::Done,
+                format!("the click landed on {other}, not on {target}"),
+            );
+        }
+        Ok(out)
     }
 
     /// Presses `key` with `modifiers` in `tab`. False if a dialog held it up.
@@ -829,52 +878,74 @@ impl Session {
         let mut watch = self.watch();
         let before = self.page_tabs();
         let filled = self.on_node(&mut watch, &tab, target, FILL, CallArgument::Value(text))?;
-        match filled.as_deref() {
-            Some("select") => {
-                return Err(refused(format!(
-                    "{target} is a select: click one of its options instead"
-                )));
-            }
-            Some("fixed") => return Err(refused(format!("{target} cannot be changed"))),
-            Some("untyped") => {
-                return Err(refused(format!("{target} takes no text: click it instead")));
-            }
-            Some("file") => {
-                return Err(refused(format!(
-                    "{target} takes a file, which this cannot give it"
-                )));
-            }
-            Some(form) if form.starts_with("form ") => {
-                return Err(refused(format!(
-                    "{:?} is not a value {target} takes: write it as {}",
-                    field(text, 40),
-                    &form["form ".len()..]
-                )));
-            }
-            _ => {}
+        if let Some(filled) = &filled {
+            fillable(filled, target, text)?;
         }
         let _ = self.place(&tab, target);
         let focus = Focus {
             backend_node_id: target.node,
         };
         let session = self.session_of(&tab, target)?;
-        let mut held =
-            filled.is_none() || self.input_in(&mut watch, &tab, &session, &focus)?.is_none();
-        let named = |name: &str| keys::key(name).ok_or_else(|| format!("{name} is not a key"));
-        let by_keys = filled.as_deref() == Some("");
-        if !held && by_keys && !append {
-            held = !self.press(&mut watch, &tab, &named("a")?, 2, &["selectAll"])?
-                || !self.press(&mut watch, &tab, &named("Backspace")?, 0, &[])?;
-        }
-        if !held && by_keys && !text.is_empty() {
-            held = self
-                .input(&mut watch, &tab, &InsertText { text })?
+        let mut held = filled.is_none();
+        if !held {
+            let focused = self.input_in(&mut watch, &tab, &session, &focus);
+            held = focused
+                .map_err(|fail| match fail {
+                    Fail(Reason::Error, why) if why.contains("not focusable") => untyped(target),
+                    fail => fail,
+                })?
                 .is_none();
+        }
+        let named = |name: &str| keys::key(name).ok_or_else(|| format!("{name} is not a key"));
+        let mut amiss = None;
+        if filled.as_deref() == Some("") {
+            if !held && !append {
+                held = !self.press(&mut watch, &tab, &named("a")?, 2, &["selectAll"])?;
+            }
+            // Text goes to whatever has the focus, which the page may have moved.
+            if !held {
+                match self.takes(&mut watch, &tab, target)?.as_deref() {
+                    None => held = true,
+                    Some("") => {}
+                    Some("untyped") => return Err(untyped(target)),
+                    Some(other) => {
+                        return Err(refused(format!(
+                            "the page moved the focus from {target} to {}: nothing was typed",
+                            field(other, 100)
+                        )));
+                    }
+                }
+            }
+            // It takes the place of what is selected. A Backspace would too, but in an empty field of tags it takes the
+            // last.
+            if !held {
+                let insert = InsertText { text };
+                held = self.input(&mut watch, &tab, &insert)?.is_none();
+            }
+            if !held && !text.is_empty() {
+                let holds =
+                    self.on_node(&mut watch, &tab, target, HOLDS, CallArgument::Value(text))?;
+                held = holds.is_none();
+                amiss = holds.filter(|holds| !holds.is_empty()).map(|_| {
+                    let why = "does not hold the text as it was typed: key types one key at a time";
+                    (Reason::Done, format!("{target} {why}"))
+                });
+            }
         }
         trace.push("type", &format!("{target}: {}", field(text, MAX_FIELD)));
         if !held && submit {
-            trace.push("key", "Enter");
-            held = !self.press(&mut watch, &tab, &named("Enter")?, 0, &[])?;
+            match self.takes(&mut watch, &tab, target)?.as_deref() {
+                None => held = true,
+                Some("" | "untyped") => {
+                    trace.push("key", "Enter");
+                    held = !self.press(&mut watch, &tab, &named("Enter")?, 0, &[])?;
+                }
+                Some(other) => {
+                    let other = field(other, 100);
+                    let why = "the text was typed, but Enter not pressed: the focus is now on";
+                    amiss = Some((Reason::Changed, format!("{why} {other}")));
+                }
+            }
         }
         let settled = if held {
             Settled::Dialog
@@ -882,7 +953,16 @@ impl Session {
             settle(&mut watch, &tab, self.until)
         };
         let opened = self.opened(&before);
-        Ok(self.finish(Outcome::default(), &tab, settled, &opened, trace))
+        let mut out = self.finish(Outcome::default(), &tab, settled, &opened, trace);
+        if let Some((reason, why)) = amiss {
+            out.stop(reason, why);
+        }
+        Ok(out)
+    }
+
+    /// What [`TAKES`] says of `target`: none when a dialog holds up the page.
+    fn takes(&self, watch: &mut Watch, tab: &Tab, target: Ref) -> Result<Option<String>, Fail> {
+        self.on_node(watch, tab, target, TAKES, CallArgument::Value(""))
     }
 
     pub(crate) fn key(
@@ -1277,7 +1357,7 @@ impl Session {
             let tab = self.tab(&tab.target).unwrap_or_else(|| tab.clone());
             let said = self.view(&mut out, &tab, None, trace)?;
             if out.facts.dialog.is_some() {
-                out.unless_stopped(
+                out.stop(
                     Reason::Changed,
                     "a dialog holds up the page; answer it with dialog",
                 );
@@ -1311,13 +1391,13 @@ impl Session {
                         .map(|(_, whole)| whole)
                         .unwrap_or_default();
                     if first.as_ref().is_some_and(|first| *first != whole) {
-                        out.unless_stopped(Reason::Changed, "the page changed");
+                        out.stop(Reason::Changed, "the page changed");
                         return Ok(out);
                     }
                     first.get_or_insert(whole);
                 }
                 Some(met) => {
-                    out.unless_stopped(Reason::Done, met.join(", and "));
+                    out.stop(Reason::Done, met.join(", and "));
                     return Ok(out);
                 }
                 None => {}
@@ -1327,7 +1407,7 @@ impl Session {
                     "wait",
                     &format!("waited {} ms", started.elapsed().as_millis()),
                 );
-                out.unless_stopped(Reason::Bound, "the wait ended before the condition was met");
+                out.stop(Reason::Bound, "the wait ended before the condition was met");
                 return Ok(out);
             }
             noted.append(&mut out.facts.notes);
@@ -1390,7 +1470,7 @@ impl Session {
         self.header(&mut out, &tab, trace)?;
         if let Some(exception) = evaluated.exception_details {
             let thrown = field(&exception.said(), 2000);
-            out.unless_stopped(Reason::Error, format!("the script threw: {thrown}"));
+            out.stop(Reason::Error, format!("the script threw: {thrown}"));
             return Ok(out);
         }
         let result = evaluated.result;

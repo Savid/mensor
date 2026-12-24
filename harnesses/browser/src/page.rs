@@ -108,19 +108,19 @@ impl Session {
                 "the page opened a {} dialog: \"{}\"; answer it with dialog",
                 dialog.kind, dialog.message
             );
-            out.unless_stopped(Reason::Changed, detail);
+            out.stop(Reason::Changed, detail);
         } else if settled == Settled::Dialog {
-            out.unless_stopped(
+            out.stop(
                 Reason::Changed,
                 "the page opened a dialog; answer it with dialog",
             );
         }
         if !opened.is_empty() {
-            out.unless_stopped(Reason::Changed, format!("opened {}", opened.join(", ")));
+            out.stop(Reason::Changed, format!("opened {}", opened.join(", ")));
         }
         if settled == Settled::Loading {
             out.facts.loading = true;
-            out.unless_stopped(
+            out.stop(
                 Reason::Bound,
                 "the page was still loading when time ran out",
             );
