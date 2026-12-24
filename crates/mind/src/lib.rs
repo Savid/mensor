@@ -64,3 +64,5 @@ pub use store::{
     Trim, prompt_under, tail_from,
 };
 pub use tools::{CLONE, MindTool, NoMindTool};
+
+// See ../../../harnesses/kit/src/lib.rs.
