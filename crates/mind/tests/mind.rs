@@ -4514,8 +4514,8 @@ fn each_child_asks_the_model_it_was_given_or_its_parents() {
         host.reply(vec![own("tu_1", tool, json!({"prompts": prompts}))]);
         let (id, _) = clone_call(&mut host, "a1");
 
-        // The host stops with the clone on its way, and starts again
-        // offering neither model: each child is still made as it was asked for.
+        // The host stops with the clone on its way, and starts again with
+        // other settings: each child is still made as it was asked for.
         let mut host = Host::around(
             Mind::load(name("m"), 0, host.stored.clone(), Settings::default()),
             host.stored.clone(),

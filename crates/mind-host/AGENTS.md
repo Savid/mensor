@@ -44,7 +44,9 @@ client.
   `src/task.rs`), and a fork's child is made with its parent's.
 - A mind asks the `Model` its own model names in `Config::models`, or the
   host's own (`Inner::asking`), so models behind several APIs share one
-  host.
+  host. The mind puts the host's own in the request too, at the host's
+  effort, for a model no longer offered (`Mind::asks`): a request's model
+  goes to the API as it is.
 - `Host::make` refuses a model the host does not offer (its `Model`'s own,
   or one of `Config::models`) and an effort that model's `Model` does not
   take (`mensor_mind::offers`, over the `Settings::models` that `Host::open`

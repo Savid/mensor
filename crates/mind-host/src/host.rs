@@ -1194,6 +1194,83 @@ mod tests {
         assert!(matches!(again, Ok(Made::Existing)), "{again:?}");
     }
 
+    #[tokio::test]
+    async fn a_mind_whose_model_is_gone_asks_the_hosts_own_until_it_is_offered_again() {
+        // One mind made with `small`, and one switched to it. Each has let
+        // its hand go, and so asks without one.
+        let store = Arc::new(mensor_mind::MemoryStore::new());
+        let small = Switch {
+            model: "small".into(),
+            effort: Some("low".into()),
+        };
+        for (mind, settings, switched) in [
+            ("made", with(Some("small"), Some("low")), None),
+            ("switched", with(None, None), Some(Item::Switched(small))),
+        ] {
+            let record = MindRecord {
+                settings: Arc::new(settings),
+                ..MindRecord::root(name(mind))
+            };
+            let joined = Item::Attached {
+                hand: name("vm"),
+                boot: "b".into(),
+                capabilities: Vec::new(),
+            };
+            let released = Item::Released {
+                hand: name("vm"),
+                reason: "done".into(),
+            };
+            let items: Vec<Item> = [joined, released].into_iter().chain(switched).collect();
+            store.create(&record, &items).unwrap();
+        }
+
+        let (sent, mut bodies) = mpsc::unbounded_channel();
+        let answer = move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+            sent.send(body).unwrap();
+            axum::Json(serde_json::json!({"choices": [{
+                "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop",
+            }]}))
+        };
+        let router = axum::Router::new().route("/chat/completions", axum::routing::post(answer));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let model: Arc<dyn Model> = Arc::new(
+            crate::Provider::new(mensor_model::Config {
+                base_url,
+                effort: Some("high".into()),
+                ..mensor_model::Config::chat("key", "big")
+            })
+            .unwrap(),
+        );
+
+        for (offered, asked) in [
+            (None, ["big", "high"]),
+            (
+                Some(("small".to_owned(), Arc::clone(&model))),
+                ["small", "low"],
+            ),
+        ] {
+            let config = Config {
+                models: offered.into_iter().collect(),
+                ..Config::default()
+            };
+            let host = Host::open(store.clone(), Arc::clone(&model), config);
+            let host = host.await.unwrap();
+            for mind in ["made", "switched"] {
+                host.prompt(&name(mind), None, "hello".into())
+                    .await
+                    .unwrap();
+                let body = bodies.recv().await.unwrap();
+                assert_eq!([&body["model"], &body["reasoning_effort"]], asked, "{mind}");
+                while host.mind(&name(mind)).await.unwrap().state != State::Idle {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            host.stop();
+        }
+    }
+
     /// A model that never answers its first request, and answers each
     /// later one at once. It counts the requests it gave up on.
     #[derive(Debug, Default)]

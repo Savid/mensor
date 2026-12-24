@@ -395,7 +395,8 @@ pub struct Settings {
     pub tools: Vec<MindTool>,
     /// The models its host offers, its own first: those a `fork` or a `spawn`
     /// may have a child ask. Its model is told of a choice only when there
-    /// are two or more.
+    /// are two or more. A mind whose model is not among them asks the first,
+    /// at the host's effort; with none here, it asks the one it names.
     pub models: Vec<Offered>,
     /// How many returns from the background may wake the mind after the owner
     /// last wrote. Later ones are stored and told at the next prompt.
@@ -2709,10 +2710,9 @@ impl Mind {
                 .err()
                 .map(|refused| refused.to_string()),
             None => effort.map(|effort| {
-                let yours = self.settings.own.model.as_deref();
                 format!(
                     "say which model works at the effort {effort}. Yours is {}.",
-                    yours.unwrap_or("the host's own")
+                    self.asks().0.unwrap_or("the host's own")
                 )
             }),
         }
@@ -3287,13 +3287,27 @@ impl Mind {
         (request, under, finishing)
     }
 
+    /// The model the mind asks now, and how hard it works: its last switch's,
+    /// or what it was made with. A model its host no longer offers gives way
+    /// to the host's own, at the host's effort, and not in the history: a
+    /// host that offers it again has the mind ask it again.
+    fn asks(&self) -> (Option<&str>, Option<&str>) {
+        let (own, models) = (&self.settings.own, &self.settings.models);
+        let gone = |model: &str| models.iter().all(|offered| offered.name != model);
+        match (own.model.as_deref(), models.first()) {
+            (Some(model), Some(hosts)) if gone(model) => (Some(&hosts.name), None),
+            (model, _) => (model, own.effort.as_deref()),
+        }
+    }
+
     /// The next request with no messages yet: what its fingerprint is
     /// taken from.
     fn unsaid(&self) -> ModelRequest {
+        let (model, effort) = self.asks();
         ModelRequest {
             seen: self.length(),
-            model: self.settings.own.model.clone(),
-            effort: self.settings.own.effort.clone(),
+            model: model.map(str::to_owned),
+            effort: effort.map(str::to_owned),
             system: self.settings.own.system.clone(),
             messages: Vec::new(),
             tools: self.table().tools(),
@@ -3306,11 +3320,7 @@ impl Mind {
     /// reasoning, and none when it is sent the newest's alone, which a trim
     /// does not weigh.
     fn reasoned_under(&self) -> String {
-        if self
-            .settings
-            .all_thinking
-            .sends(self.settings.own.model.as_deref())
-        {
+        if self.settings.all_thinking.sends(self.asks().0) {
             self.unsaid().fingerprint()
         } else {
             String::new()
