@@ -28,6 +28,8 @@ pub(crate) struct Thread {
 
 /// What a request gets instead of its answer.
 pub(crate) enum Trouble {
+    /// A successful response with a chosen body, including a page that changes between passes.
+    Page(Value),
     /// This status and error, with nothing done.
     Status(u16, String),
     /// Done, then the connection closed with no answer.
@@ -185,9 +187,6 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
         .unwrap()
         .delay
         .filter(|(route, _)| matches(route, &method, &path));
-    if let Some((_, delay)) = delay {
-        std::thread::sleep(delay);
-    }
     let mut s = state.lock().unwrap();
     s.requests.push(Request {
         method: method.clone(),
@@ -201,6 +200,7 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
         .position(|(route, _)| matches(route, &method, &path))
         .map(|at| s.trouble.remove(at).1);
     let (status, answer) = match trouble {
+        Some(Trouble::Page(value)) => (200, value),
         Some(Trouble::Status(code, error)) => (code, json!({"error": error})),
         Some(Trouble::Lost) => {
             let _ = route(&mut s, &method, &path, query, &body);
@@ -235,6 +235,9 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
         None => route(&mut s, &method, &path, query, &body),
     };
     drop(s);
+    if let Some((_, delay)) = delay {
+        std::thread::sleep(delay);
+    }
     let text = answer.to_string();
     let mut stream = stream;
     let _ = write!(

@@ -17,7 +17,7 @@ P='{"sandbox": "isolated", "labels": ["harness"], "preamble": "Do not push or op
 amp-harness --policy "$P" thread_start --project acme/web --key flaky-test 'Find why test_x is flaky and fix it'
 amp-harness --policy "$P" thread_wait                # until a thread settles, with its answer; 120 s at most
 amp-harness --policy "$P" thread_send --thread T-… 'Now add a regression test'
-amp-harness --policy "$P" thread_send --queue --thread T-… 'Then summarize your changes'   # after its running turn
+amp-harness --policy "$P" thread_send --key summary --queue --thread T-… 'Then summarize your changes'   # after its running turn
 amp-harness --policy "$P" thread_read T-…            # its state and last answer
 amp-harness --policy "$P" thread_halt T-…            # interrupt the running turn
 amp-harness --policy "$P" thread_halt --recursive T-… # and those of the threads under it
@@ -43,9 +43,9 @@ An exchange, against the test suite's stand-in for Amp's API:
 | Command | Input | Stops with |
 |---|---|---|
 | `thread_start` | `prompt` (operand), `project`, `key`, `size`, `model`, `title` | done: the thread, `starting`; refused (the key used before in another project; the day's or the concurrent count reached; no `AMP_API_KEY`); error (Amp's: 400, 401, 402 out of credits, 403, 404, 5xx) |
-| `thread_send` | `thread`, `text` (operand), `queue` | done; refused (not a thread of this session; a settled thread while the concurrent count is reached; 409, the thread archived) |
-| `thread_wait` | `threads`, `timeout_ms` (120000, at most 600000), `chars` (4000) | done as soon as one settles idle, with its answer; changed when one is interrupted, ends incomplete, fails, waits for approval or is gone (404, 403, 410, or too long to read); bound (none in time) |
-| `thread_read` | `thread` (operand), `chars`, `timeout_ms` (60000) | done: its state and last answer, or its words so far; changed (interrupted, incomplete or gone); bound (Amp did not answer in time) |
+| `thread_send` | `thread`, `text` (operand), `queue`, `key` | done; bound (1,000 sends awaiting delivery confirmation); refused (not a thread of this session; a settled thread while the concurrent count is reached; 409, the thread archived) |
+| `thread_wait` | `threads`, `timeout_ms` (120000, at most 600000), `chars` (4000) | done as soon as one settles idle, with its answer; changed when recovery is unconfirmed or one is interrupted, ends incomplete, fails, waits for approval or is gone (404, 403, 410, or too long to read); bound (none in time) |
+| `thread_read` | `thread` (operand), `chars`, `timeout_ms` (60000) | done: its state and last answer, or its words so far; changed (interrupted, incomplete, unconfirmed or gone); bound (Amp did not answer in time) |
 | `thread_halt` | `thread` (operand), `recursive` | done: Amp took the interrupt; refused (its turn is over, unless `recursive`); changed (gone; or with `recursive`, some may still run) |
 | `threads` | | done: the ledger, with no request to Amp |
 | `stop` | | done: the daemon ends; the threads keep running |
@@ -56,8 +56,8 @@ A 429 from Amp (more than 100 creates or messages a minute) is refused: nothing 
 `facts` holds a thread's `thread`, `key`, `url`, `project`, `model` and `agentMode` (once Amp gives them), `state` (a
 `Known`: `seen` by this call, or `remembered` from an earlier one, `at` ms since the ledger began), `settled`,
 `elapsed_s` since the message it is answering, and on an answer `reply_chars`, its whole length, and `truncated`.
-`thread_wait` and `threads` give `{"threads": […]}`, a recursive halt `{"interrupted": […], "failed": {…}}`, the others
-one thread's facts.
+`thread_wait` and `threads` give `{"threads": […]}`. A recursive halt lists accepted interrupts in `interrupted`,
+interrupt errors in `failed`, and lookup errors by thread or list pass in `unresolved`. Other replies give one thread's facts.
 
 A thread with more than 40 pages of messages since the last one sent is not read to its end, and does not settle: a wait
 is `bound` on it unless another thread is ready.
@@ -67,18 +67,26 @@ long to read, is `gone`: reported once, then settled, and counted against no cap
 ## Follow-ups and interrupts
 
 `thread_send` steers: a thread that is working gets the message in its running turn, at its next chance. With `--queue`
-it comes after that turn. Either starts a turn when the thread is idle. A send whose answer was lost is safe to repeat:
-Amp takes a message once.
+it comes after that turn. Either starts a turn when the thread is idle. A steer can overtake a queued message.
+The harness waits for all accepted message IDs to appear and reads the answer to the last prompt in delivery order.
+
+Use `thread_send --key NAME` for a send that may need retrying after ledger loss. The same thread, key and text
+produce the same Amp message ID, even when the message is still queued. A new copy needs a different key.
+Without a key, an immediate retry after a failed send reuses the local counter. A later successful send advances it.
+After rediscovery the harness refuses an unkeyed repeat of the last visible numbered send when it matches the
+counter. An invisible queue cannot be reconstructed from history alone.
 
 `thread_halt` [interrupts](https://ampcode.com/api/external#threads-interrupt) the running turn. Amp takes an interrupt
 of a turn that has just ended too, and does nothing, so `thread_wait` for the thread to settle. Messages still queued
 stay queued, and may start the next turn.
 
 `--recursive` also interrupts the threads under it, those it started and theirs, even if it is idle itself. It asks Amp
-for the owner's 200 most recently active threads, interrupts the running ones among them that are under it, then looks
-once more for any that started meanwhile. `done` means Amp took every interrupt, not that every thread has stopped:
-their states are up to ten seconds old, so call it again to be sure. It is `changed` when a thread could not be
-interrupted, such as one on a runner, or could not be looked up. Those threads do not join this session's ledger.
+for up to four pages of recent threads (normally 200 threads) twice. It follows parents through idle ancestors
+and checks unlisted parents by ID within the call deadline. A missing root or a failed page still leaves verified
+children eligible for interruption. Each ID gets at most one interrupt. A newer running turn on a root already
+seen settled is reported and left alone. Failed interrupts, unreadable ancestry, cycles and failed pages return
+`changed`. A `done` reply confirms acceptance of the interrupts. The list can move between pages, and states
+can be ten seconds old. Descendants stay outside this session's ledger.
 
 ## Activity outside this session
 
@@ -118,16 +126,15 @@ Every thread is `private` and carries the label `mk-<hash of its project and key
   ledger gives that thread back without asking Amp. A key not in it is looked for among the owner's newest 200
   threads by its label first, and so is a thread whose create failed unanswered or with a 5xx, so a thread whose
   start was lost is found again, not started twice: the create endpoint has no idempotency key. A thread found again
-  is read for the follow-ups the harness sent it, which its message ids give.
-- **Follow-ups** go under a `messageID` made from the thread, the number of follow-ups it has taken and the text. A
-  follow-up whose answer was lost is sent again under the same id, and a later call with the same text, even from a
-  new daemon, sends the same id, which Amp never adds twice.
+  is read for the follow-ups visible in its messages. If an existing idle report could refer to an older answer or
+  a silent halt, the wait returns `changed` with `unconfirmed` and settles that observation. `thread_read` refreshes it.
+  Retrying with the original send key identifies that prompt explicitly.
 - **Settling.** Amp reports a thread's state up to about ten seconds late, and the old state stays until then: a
   thread idle before a follow-up still reads `idle` after it. So `idle` counts only once the thread's messages show how
-  the turn after the last prompt ended, or it is newer than the report this session interrupted; `awaiting_approval`
-  and `error` only when reported after the message was sent (with 2 s for clocks); and none that is older than the
-  thread's newest message. An approval stops a wait once, with the agent's last words or tool call and where to approve
-  it; so does a failure before the last follow-up was delivered. `thread_wait` looks every 2 s for 20 s, then every 5 s,
+  the turn after the last prompt ended, or a newer idle report follows an interrupt of a delivered turn. The
+  report must cover the newest message and the start of the POST (with 2 s for clock differences).
+  An approval stops a wait once with the last words or tool call and the approval URL.
+  A failure before delivery also stops a wait once. `thread_wait` looks every 2 s for 20 s, then every 5 s,
   and rides out three rounds in a row that Amp does not answer, backing off.
 - **Answers** are the text blocks of the agent's last message with text after the one sent. Amp keeps only a
   message's `messageID`, `messageVersion` and `createdAt` stable, so `role` and `content` are read leniently. Past

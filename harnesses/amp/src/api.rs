@@ -79,12 +79,17 @@ pub struct Meta {
 impl Meta {
     fn from(value: &Value) -> Option<Meta> {
         let state = &value["agentState"];
+        let parent = match &value["parentThreadID"] {
+            Value::Null => None,
+            Value::String(id) if !id.is_empty() => Some(id.clone()),
+            _ => return None,
+        };
         Some(Meta {
-            id: value["id"].as_str()?.to_owned(),
+            id: value["id"].as_str().filter(|s| !s.is_empty())?.to_owned(),
             state: state["state"].as_str().map(str::to_owned),
             state_at: state["updatedAt"].as_str().and_then(crate::time::parse),
             created: value["createdAt"].as_str().and_then(crate::time::parse),
-            parent: value["parentThreadID"].as_str().map(str::to_owned),
+            parent,
             labels: value["labels"]
                 .as_array()
                 .map(|l| {
@@ -226,8 +231,8 @@ impl Api {
         let answer = self.page("/user/threads", &[50, 10, 1], cursor, until)?;
         let items = answer["threads"]
             .as_array()
-            .map(|t| t.iter().filter_map(Meta::from).collect())
-            .unwrap_or_default();
+            .and_then(|threads| threads.iter().map(Meta::from).collect::<Option<Vec<_>>>())
+            .ok_or_else(|| Failure::Unreached("invalid threads page".to_owned()))?;
         Ok(Page {
             items,
             next: next(&answer)?,

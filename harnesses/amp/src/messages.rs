@@ -33,6 +33,8 @@ pub enum End {
 pub struct Tail {
     /// The end of the latest turn, only conclusive with a matching idle report.
     pub end: End,
+    /// Last delivered send in transcript order, which may differ from POST order.
+    pub after: Option<String>,
     /// A later prompt appeared outside this session.
     pub external: bool,
     /// Newest message time, to detect a state from an earlier turn.
@@ -53,8 +55,7 @@ pub fn tail(
     reported: u64,
     until: Instant,
 ) -> Result<Option<Tail>, Failure> {
-    let after = entry.after.as_deref();
-    let read = |cursor: Option<&str>| since(api, &entry.thread, after, cursor, until);
+    let read = |cursor: Option<&str>| since(api, entry, cursor, until);
     let found = match read(entry.cursor.as_deref()) {
         Ok(None) | Err(Failure::Status(400, _)) if entry.cursor.is_some() => read(None)?,
         other => other?,
@@ -63,17 +64,22 @@ pub fn tail(
         return Ok(None);
     };
     // The message sent counts toward the newest time, never toward the reply.
+    let after = if entry.pending.is_empty() {
+        entry.after.clone()
+    } else {
+        since
+            .first()
+            .and_then(|m| m["messageID"].as_str())
+            .map(str::to_owned)
+    };
     let from = usize::from(after.is_some() || since.first().is_some_and(is_user));
     let answer = &since[from.min(since.len())..];
     // Amp also uses the user role for tool results. Only a new prompt starts another answer.
     let prompt = answer
         .iter()
         .rposition(|m| is_user(m) && !text(m).is_empty());
-    // A queued prompt can appear after a more recently sent steering message.
-    let external = match prompt {
-        Some(i) => number(&entry.thread, entry.sends, &answer[i], until)?.is_none(),
-        None => false,
-    };
+    // The anchor is the last of this session's delivered sends, even when delivery was reordered.
+    let external = prompt.is_some();
     let answer = prompt.map_or(answer, |i| &answer[i + 1..]);
     let agent = || answer.iter().rev().filter(|m| m["role"] == "assistant");
     Ok(Some(Tail {
@@ -82,6 +88,7 @@ pub fn tail(
             .iter()
             .rfind(|m| m["role"] != "info")
             .map_or(End::Pending, |m| end(m, reported)),
+        after,
         external,
         latest: since.iter().filter_map(created_at).max(),
         reply: agent()
@@ -91,25 +98,6 @@ pub fn tail(
         tool: agent().find_map(tool).unwrap_or_default(),
         cursor,
     }))
-}
-
-/// Which of the first `sends` follow-ups to `thread` this message is; `None` if another's.
-fn number(
-    thread: &str,
-    sends: u32,
-    message: &Value,
-    until: Instant,
-) -> Result<Option<u32>, Failure> {
-    let Some(id) = message["messageID"].as_str().filter(|s| s.len() == 24) else {
-        return Ok(None);
-    };
-    if Instant::now() >= until {
-        return Err(Failure::Late);
-    }
-    let body = text(message);
-    Ok((sends.saturating_sub(SENDS)..sends)
-        .rev()
-        .find(|n| id == ledger::message_id(thread, *n, &body)))
 }
 
 pub(crate) fn created_at(message: &Value) -> Option<u64> {
@@ -139,11 +127,7 @@ fn end(message: &Value, reported: u64) -> End {
         return End::Interrupted;
     }
     if blocks.iter().any(|b| b["blockState"] == "streaming") {
-        return if created.is_some() {
-            End::Incomplete
-        } else {
-            End::Pending
-        };
+        return End::Incomplete;
     }
     if blocks.iter().any(|b| b["type"] == "tool_use") || text(message).trim().is_empty() {
         return End::Pending;
@@ -154,34 +138,39 @@ fn end(message: &Value, reported: u64) -> End {
 /// Messages since one sent, and the cursor of the page holding it.
 type Found = (Vec<Value>, Option<String>);
 
-/// The messages from `after` on (all of them if `None`), read from `cursor`, and the cursor of the page holding it;
-/// `None` if it is not there.
+/// Read from the last delivered send in transcript order. Keep the page cursor there only
+/// once every outstanding ID is present. An earlier queue may appear after a later steer.
 fn since(
     api: &Api,
-    thread: &str,
-    after: Option<&str>,
+    entry: &Entry,
     start: Option<&str>,
     until: Instant,
 ) -> Result<Option<Found>, Failure> {
     let mut cursor = start.map(str::to_owned);
     let mut held = None;
-    let mut found = after.is_none();
+    let mut missing = entry.pending.clone();
+    if missing.is_empty()
+        && let Some(id) = &entry.after
+    {
+        missing.insert(id.clone());
+    }
     let mut since = Vec::new();
     for _ in 0..PAGES {
-        let page = api.messages(thread, cursor.as_deref(), until)?;
+        let page = api.messages(&entry.thread, cursor.as_deref(), until)?;
         for message in page.items {
-            if after.is_some() && message["messageID"].as_str() == after {
-                found = true;
+            if let Some(id) = message["messageID"].as_str()
+                && missing.remove(id)
+                && missing.is_empty()
+            {
                 held.clone_from(&cursor);
-                since.clear();
             }
-            if found {
+            if missing.is_empty() {
                 since.push(message);
             }
         }
         match page.next {
             Some(next) => cursor = Some(next),
-            None => return Ok(found.then_some((since, held))),
+            None => return Ok(missing.is_empty().then_some((since, held))),
         }
     }
     Err(Failure::HistoryLimit)
@@ -207,13 +196,24 @@ pub fn taken(api: &Api, thread: &str, until: Instant) -> Result<Taken, Failure> 
     for _ in 0..PAGES {
         let page = api.messages(thread, cursor.as_deref(), until)?;
         for message in page.items.iter().filter(|m| is_user(m)) {
-            // Steered ahead of a queued one, a later follow-up comes first.
-            if let Some(n) = number(thread, SENDS, message, until)? {
-                taken.sends = taken.sends.max(n + 1);
-                taken.after = message["messageID"].as_str().map(str::to_owned);
-                taken.sent = created_at(message);
-                taken.cursor.clone_from(&cursor);
+            let Some(id) = message["messageID"].as_str().filter(|s| s.len() == 24) else {
+                continue;
+            };
+            if Instant::now() >= until {
+                return Err(Failure::Late);
             }
+            let body = text(message);
+            if !id.starts_with(&ledger::keyed_prefix(thread, &body)) {
+                let Some(n) = (0..SENDS).find(|n| id == ledger::message_id(thread, *n, &body))
+                else {
+                    continue;
+                };
+                // POST order sets the next number. Delivery order determines the answer.
+                taken.sends = taken.sends.max(n + 1);
+            }
+            taken.after = Some(id.to_owned());
+            taken.sent = created_at(message);
+            taken.cursor.clone_from(&cursor);
         }
         match page.next {
             Some(next) => cursor = Some(next),
