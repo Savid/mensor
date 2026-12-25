@@ -268,6 +268,12 @@ impl Pty {
             .then_some(input)
     }
 
+    /// Whether the program itself is in the foreground, and not one that it started in a group of its own.
+    pub fn foreground(&self) -> bool {
+        tcgetpgrp(&self.master)
+            .is_ok_and(|group| group.as_raw_nonzero().get().unsigned_abs() == self.pid())
+    }
+
     /// Whether the thread at `proc` sleeps until something is typed: in a read of the terminal, or, but for a line it
     /// would see typed, in a call that waits on several files. Only the `first` of a process counts there, as others wait
     /// for work in such calls. `None` when that cannot be seen.

@@ -91,15 +91,15 @@ pub struct Line {
     pub text: String,
     /// The cursor is on it.
     pub cursor: bool,
-    /// It was written since the screen was last shown.
-    pub unseen: bool,
+    /// It says something the last [`Vt::news`] did not.
+    pub new: bool,
 }
 
 /// The main screen, kept while a full-screen program shows the alternate one.
 struct Main {
     grid: Grid,
     wraps: Vec<bool>,
-    unseen: Vec<bool>,
+    told: Vec<String>,
     cursor: Pos,
 }
 
@@ -139,12 +139,14 @@ pub struct Vt {
     text_esc: bool,
     osc: Vec<u8>,
     osc_over: bool,
+    /// The row up to the last mark that a prompt ends there (OSC 133;B).
+    prompt: Option<String>,
     /// Each with where the cursor was.
     oscs: VecDeque<(String, Pos)>,
     /// The rows whose text goes on in the next, having reached the last column.
     wraps: Vec<bool>,
-    /// The rows written since the screen was last shown to anyone.
-    unseen: Vec<bool>,
+    /// What each row said when it was last told; nothing, when it was blank or is to be told again.
+    told: Vec<String>,
     scrolled: VecDeque<String>,
     scrolled_bytes: usize,
     scrolled_dropped: u64,
@@ -158,7 +160,7 @@ impl Vt {
         Vt {
             bottom: grid.rows() - 1,
             wraps: vec![false; usize::from(grid.rows())],
-            unseen: vec![false; usize::from(grid.rows())],
+            told: vec![String::new(); usize::from(grid.rows())],
             grid,
             main: None,
             cursor: Pos::new(0, 0),
@@ -181,6 +183,7 @@ impl Vt {
             text_esc: false,
             osc: Vec::with_capacity(256),
             osc_over: false,
+            prompt: None,
             oscs: VecDeque::with_capacity(OSCS_MAX),
             scrolled: VecDeque::new(),
             scrolled_bytes: 0,
@@ -206,6 +209,21 @@ impl Vt {
         for &b in bytes {
             self.byte(b);
         }
+        // A row that says something else is new, though it say the same as before by the time it is told.
+        let mut row = String::new();
+        for y in 0..self.grid.rows() {
+            self.grid.row_text(y, &mut row);
+            if self.is_new(y, row.trim_end())
+                && let Some(told) = self.told.get_mut(usize::from(y))
+            {
+                told.clear();
+            }
+        }
+    }
+
+    /// Whether there is something to tell.
+    pub fn has_news(&self) -> bool {
+        !self.scrolled.is_empty() || self.lines().iter().any(|l| l.new)
     }
 
     /// The screen's cells.
@@ -222,7 +240,7 @@ impl Vt {
             self.grid.row_text(y, &mut row);
             line.text.push_str(&row);
             line.cursor |= y == self.cursor.y;
-            line.unseen |= self.unseen.get(usize::from(y)) == Some(&true);
+            line.new |= self.is_new(y, row.trim_end());
             if self.wraps.get(usize::from(y)) != Some(&true) {
                 line.text.truncate(line.text.trim_end().len());
                 lines.push(std::mem::take(&mut line));
@@ -231,9 +249,60 @@ impl Vt {
         lines
     }
 
-    /// Notes that the screen was shown: a row on it now is not told again when it scrolls off, unless it changes.
-    pub fn seen(&mut self) {
-        self.unseen.fill(false);
+    /// Whether row `y`, which says `text`, says something that was not told. A blank one says nothing.
+    fn is_new(&self, y: u16, text: &str) -> bool {
+        let told = self.told.get(usize::from(y));
+        !text.is_empty() && told.is_some_and(|told| told != text)
+    }
+
+    /// Tells what the program wrote and was not told before: the rows that scrolled off, then those on the screen, with a
+    /// note where others are left out between them, or all of the screen when `whole` is asked for, or a full-screen program shows its own.
+    pub fn news(&mut self, whole: bool) -> String {
+        let mut news = String::new();
+        // What the main screen lost before a full-screen program came is told once that is over, with the rest of it.
+        if !self.alternate() {
+            if self.scrolled_dropped > 0 {
+                news = format!("[{} rows before these are lost]\n", self.scrolled_dropped);
+                self.scrolled_dropped = 0;
+            }
+            for row in self.scrolled.drain(..) {
+                news.push_str(&row);
+                news.push('\n');
+            }
+            self.scrolled_bytes = 0;
+        }
+        if whole && !news.is_empty() {
+            news.push_str("[the screen:]\n");
+        }
+        let whole = whole || self.alternate();
+        let mut row = String::new();
+        let (mut blank, mut same) = (0, None);
+        for y in 0..self.grid.rows() {
+            self.grid.row_text(y, &mut row);
+            let text = row.trim_end();
+            if text.is_empty() {
+                // One below the cursor is not output, but the program has yet to come to it.
+                blank += usize::from(whole || y < self.cursor.y && !news.is_empty());
+            } else if whole || self.is_new(y, text) {
+                if let Some(same @ 1..) = same.replace(0) {
+                    news.extend(["[rows as before: ", &same.to_string(), "]\n"]);
+                }
+                news.extend(std::iter::repeat_n('\n', std::mem::take(&mut blank)));
+                news.push_str(text);
+                news.push('\n');
+            } else {
+                same = same.map(|n| n + 1);
+            }
+            if let Some(told) = self.told.get_mut(usize::from(y)) {
+                text.clone_into(told);
+            }
+        }
+        news
+    }
+
+    /// Whether the alternate screen shows, as it does while a full-screen program runs.
+    pub fn alternate(&self) -> bool {
+        self.main.is_some()
     }
 
     /// Whether the program asked for arrow, Home and End keys in their application form.
@@ -241,7 +310,24 @@ impl Vt {
         self.application_keys
     }
 
-    /// Whether the program asked for what is pasted to be marked as such.
+    /// What the cursor's row says up to the cursor.
+    fn before_cursor(&self) -> String {
+        let mut text = String::new();
+        self.grid
+            .row_text_to(self.cursor.y, self.cursor.x, &mut text);
+        text
+    }
+
+    /// Whether the cursor is where the program last marked that a prompt ends, with nothing after it. A question that it
+    /// asks in the same place says something else.
+    pub fn at_marked_prompt(&self) -> bool {
+        let before = self.before_cursor();
+        let mut row = String::new();
+        self.grid.row_text(self.cursor.y, &mut row);
+        self.prompt.as_ref() == Some(&before) && row.trim_end() == before.trim_end()
+    }
+
+    /// Whether the program asks for what is pasted to be marked as such.
     pub fn bracketed(&self) -> bool {
         self.bracketed
     }
@@ -257,17 +343,9 @@ impl Vt {
         self.oscs.drain(..)
     }
 
-    /// Whether a row that scrolled off, and that is still to be taken, holds `text`.
+    /// Whether a row that scrolled off, and is still to be told, holds `text`.
     pub fn scrolled_has(&self, text: &str) -> bool {
         self.scrolled.iter().any(|row| row.contains(text))
-    }
-
-    /// Takes the rows that scrolled off the top since the last take and that no one was shown, oldest first, without
-    /// trailing blanks, and how many more were dropped for want of room.
-    pub fn take_scrolled(&mut self) -> (Vec<String>, u64) {
-        let dropped = std::mem::take(&mut self.scrolled_dropped);
-        self.scrolled_bytes = 0;
-        (self.scrolled.drain(..).collect(), dropped)
     }
 
     /// Takes the bytes the program's queries are answered with, to write back to it.
@@ -369,6 +447,9 @@ impl Vt {
                     .position(|(osc, _)| !osc.starts_with("133;"));
                 self.oscs.remove(title.unwrap_or(0));
             }
+            if self.osc == b"133;B" || self.osc.starts_with(b"133;B;") {
+                self.prompt = Some(self.before_cursor());
+            }
             self.oscs
                 .push_back((String::from_utf8_lossy(&self.osc).into_owned(), self.cursor));
         }
@@ -451,7 +532,6 @@ impl Vt {
             cells[0] = Cell::of(Some(ch));
         }
         self.last = Some(ch);
-        self.set_unseen(y);
         if x + width == cols {
             self.set_wrapped(y, false);
             self.wrap = true;
@@ -481,18 +561,10 @@ impl Vt {
 
     fn linefeed(&mut self) {
         self.wrap = false;
-        // A blank line is output too.
-        self.set_unseen(self.cursor.y);
         if self.cursor.y == self.bottom {
             self.scroll(self.top, 1, true);
         } else if self.cursor.y < self.last_row() {
             self.cursor.y += 1;
-        }
-    }
-
-    fn set_unseen(&mut self, y: u16) {
-        if let Some(unseen) = self.unseen.get_mut(usize::from(y)) {
-            *unseen = true;
         }
     }
 
@@ -509,6 +581,13 @@ impl Vt {
         }
         self.grid.part(y, x0);
         self.grid.part(y, x1);
+        // What is written where a whole row was erased is new, though it be the same again.
+        if x0 == 0
+            && x1 >= usize::from(self.grid.cols())
+            && let Some(told) = self.told.get_mut(usize::from(y))
+        {
+            told.clear();
+        }
         let row = self.grid.row_mut(y);
         let x1 = x1.min(row.len());
         if let Some(cells) = row.get_mut(x0.min(x1)..x1) {
@@ -532,16 +611,17 @@ impl Vt {
         if alternate && self.main.is_none() {
             let grid = Grid::new(self.grid.rows(), self.grid.cols());
             let wraps = vec![false; self.wraps.len()];
+            let told = vec![String::new(); self.told.len()];
             self.main = Some(Main {
                 grid: std::mem::replace(&mut self.grid, grid),
-                unseen: std::mem::replace(&mut self.unseen, wraps.clone()),
                 wraps: std::mem::replace(&mut self.wraps, wraps),
+                told: std::mem::replace(&mut self.told, told),
                 cursor: self.cursor,
             });
         } else if !alternate && let Some(main) = self.main.take() {
             self.grid = main.grid;
             self.wraps = main.wraps;
-            self.unseen = main.unseen;
+            self.told = main.told;
             self.cursor = main.cursor;
         }
     }
@@ -564,7 +644,7 @@ impl Vt {
     }
 
     /// Scrolls the rows from `top` to the bottom of the scroll region up by `n`, or down when not `up`, blanking
-    /// the rows uncovered. Rows scrolled off the top of the main screen are kept for `take_scrolled`; a full-screen
+    /// the rows uncovered. Rows scrolled off the top of the main screen are kept to be told; a full-screen
     /// program's are its own to show again.
     fn scroll(&mut self, top: u16, n: usize, up: bool) {
         let bottom = self.bottom;
@@ -575,11 +655,12 @@ impl Vt {
         if up && top == 0 && self.main.is_none() {
             let mut row = String::new();
             for y in (0..=bottom).take(n) {
-                if self.unseen.get(usize::from(y)) != Some(&true) {
-                    continue;
-                }
                 self.grid.row_text(y, &mut row);
                 let row = row.trim_end();
+                // A blank one is output only after others.
+                if !self.is_new(y, row) && (!row.is_empty() || self.scrolled.is_empty()) {
+                    continue;
+                }
                 self.scrolled_bytes += row.len() + 1;
                 self.scrolled.push_back(row.to_owned());
                 while self.scrolled_bytes > SCROLLED_MAX
@@ -591,10 +672,12 @@ impl Vt {
             }
         }
         self.grid.scroll(top, bottom, n, up);
-        for flags in [&mut self.wraps, &mut self.unseen] {
-            if let Some(flags) = flags.get_mut(usize::from(top)..=usize::from(bottom)) {
-                shift(flags, n, up, &false);
-            }
+        let region = usize::from(top)..=usize::from(bottom);
+        if let Some(wraps) = self.wraps.get_mut(region.clone()) {
+            shift(wraps, n, up, &false);
+        }
+        if let Some(told) = self.told.get_mut(region) {
+            shift(told, n, up, &String::new());
         }
     }
 
@@ -949,9 +1032,9 @@ mod tests {
         // What scrolled off its screen is not the shell's output, and what the shell wrote is still to be told, though
         // the program's screen was shown meanwhile.
         vt.feed(b"\x1b[?1049h\x1b[Hone");
-        vt.seen();
+        assert_eq!(vt.news(false), "one\n");
         vt.feed(b"\x1b[?1049la\r\nb\r\nc");
-        assert_eq!(vt.take_scrolled().0, ["$ vim"]);
+        assert_eq!(vt.news(false), "$ vim\na\nb\nc\n");
     }
 
     #[test]
@@ -1000,18 +1083,75 @@ mod tests {
     }
 
     #[test]
-    fn rows_scrolled_off_the_top_are_kept() {
+    fn news_is_what_was_not_told_before() {
         let mut vt = Vt::new(3, 20);
-        vt.feed(b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
-        let (rows, dropped) = vt.take_scrolled();
-        assert_eq!(
-            (rows, dropped),
-            (vec!["one".to_owned(), "two".to_owned()], 0)
-        );
-        assert_eq!(vt.grid().text(), "three\nfour\nfive\n");
-        // A scroll inside a region below the top keeps nothing.
-        vt.feed(b"\x1b[2;3r\x1b[3;1H\n");
-        assert!(vt.take_scrolled().0.is_empty());
+        // Rows that scrolled off are told too, blank ones between others included.
+        vt.feed(b"one\r\n\r\nthree\r\nfour\r\n> ");
+        assert_eq!(vt.news(false), "one\n\nthree\nfour\n>\n");
+        assert_eq!(vt.news(false), "");
+        assert_eq!(vt.news(true), "three\nfour\n>\n");
+        // A row that changed is told again, and one that is only drawn again is not.
+        vt.feed(b"\rfive\r\nsix\x1b[1;1Hfour");
+        assert_eq!(vt.news(false), "five\nsix\n");
+        // One that said something else meanwhile is told, and that rows were left out before it.
+        vt.feed(b"\x1b[1;1H\x1b[Kup\x1b[3;1Hseven");
+        vt.feed(b"\x1b[1;1H\x1b[Kfour\x1b[3;1Hsix\x1b[K");
+        assert_eq!(vt.news(false), "four\n[rows as before: 1]\nsix\n");
+        // A row told before it scrolls off is not told again, and neither is what an inner region scrolls away.
+        vt.feed(b"\x1b[3;4H\r\nseven\x1b[2;3r\x1b[3;1H\n");
+        assert_eq!(vt.news(false), "seven\n");
+        // What is cleared and written again is new.
+        vt.feed(b"\x1b[r\x1b[H\x1b[2Jfive");
+        assert_eq!(vt.news(false), "five\n");
+        // A full-screen program's screen is told whole.
+        vt.feed(b"\x1b[?1049h\x1b[Ha\r\nb");
+        assert_eq!(vt.news(false), "a\nb\n");
+        vt.feed(b"\rc");
+        assert_eq!(vt.news(false), "a\nc\n");
+        vt.feed(b"\x1b[?1049l$");
+        assert_eq!(vt.news(false), "five$\n");
+        // What was told stays told while another screen shows, and as rows above push it down.
+        vt.feed(b"\r\nsix\r\n");
+        assert_eq!(vt.news(false), "six\n");
+        vt.feed(b"\x1b[?1049hx\x1b[?1049l\x1b[H\x1bM^");
+        assert_eq!(vt.news(false), "^\n");
+        // Rows between the output and a status line below it are not output.
+        let mut vt = Vt::new(9, 20);
+        for n in ["1", "2"] {
+            vt.feed(format!("out{n}\r\n\x1b7\x1b[9;1Hat {n}\x1b8").as_bytes());
+            assert_eq!(vt.news(false), format!("out{n}\nat {n}\n"));
+        }
+    }
+
+    #[test]
+    fn news_is_bounded_and_says_what_it_lost() {
+        let mut vt = Vt::new(3, 20);
+        for n in 0..5000 {
+            vt.feed(format!("line {n}\r\n").as_bytes());
+        }
+        let news = vt.news(false);
+        assert!(news.len() < SCROLLED_MAX + 100, "{}", news.len());
+        assert!(news.starts_with('[') && news.contains("rows before these are lost]\nline "));
+        assert!(news.ends_with("line 4998\nline 4999\n"));
+    }
+
+    #[test]
+    fn a_prompt_is_where_the_program_marks_its_end() {
+        let mut vt = Vt::new(3, 20);
+        vt.feed(b"\x1b[3;1H>>> ");
+        assert!(!vt.at_marked_prompt());
+        vt.feed(b"\x1b]133;B\x07");
+        assert!(vt.at_marked_prompt());
+        // Keys typed at it, or behind the cursor.
+        vt.feed(b"1+1");
+        assert!(!vt.at_marked_prompt());
+        vt.feed(b"\x1b[3D");
+        assert!(!vt.at_marked_prompt());
+        // A question in the same place, and then the prompt again.
+        vt.feed(b"\r\nok? ");
+        assert!(!vt.at_marked_prompt());
+        vt.feed(b"\r\n>>> \x1b]133;B\x1b\\");
+        assert!(vt.at_marked_prompt());
     }
 
     #[test]
