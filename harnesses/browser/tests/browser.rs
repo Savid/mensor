@@ -6,7 +6,6 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,6 +13,7 @@ use browser_harness::Browser;
 use harness_kit::daemon::{Rules, parse};
 use harness_kit::{Harness, Reason, Reply};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 
 fn needs_chromium() {
     assert!(
@@ -22,27 +22,9 @@ fn needs_chromium() {
     );
 }
 
-/// A directory for one test, removed when it ends.
-struct TestDir(PathBuf);
-
-impl TestDir {
-    fn new(name: &str) -> TestDir {
-        let dir = std::path::Path::new("/tmp")
-            .join(format!("browser-harness-it-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        TestDir(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+/// A directory for one test, removed when it ends: in /tmp, not TMPDIR, so that a socket's path in it fits.
+fn test_dir() -> TempDir {
+    tempfile::tempdir_in("/tmp").unwrap()
 }
 
 /// Serves on `listener` until the test ends, each connection answered by `answer` from its first request line's
@@ -311,12 +293,12 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
 struct Harnessed {
     browser: Option<Browser>,
     rules: Rules,
-    _dir: TestDir,
+    _dir: TempDir,
 }
 
 impl Harnessed {
-    fn new(name: &str, policy: Value) -> Harnessed {
-        let dir = TestDir::new(name);
+    fn new(policy: Value) -> Harnessed {
+        let dir = test_dir();
         let rules = Rules::new::<Browser>(policy).unwrap();
         let browser = Browser::open(dir.path(), &rules.policy_args).unwrap();
         Harnessed {
@@ -390,15 +372,15 @@ fn gone_soon(needle: &str) -> bool {
 }
 
 /// A site, and a browser with `policy`.
-fn start(name: &str, policy: Value) -> (Harnessed, u16) {
+fn start(policy: Value) -> (Harnessed, u16) {
     let port = serve();
-    (Harnessed::new(name, policy), port)
+    (Harnessed::new(policy), port)
 }
 
 #[test]
 fn a_page_is_read_filled_in_and_shown() {
     needs_chromium();
-    let (mut h, port) = start("form", json!({}));
+    let (mut h, port) = start(json!({}));
     let site = format!("http://127.0.0.1:{port}");
 
     let opened = h.expect(Reason::Done, "open", json!({"url": format!("{site}/")}));
@@ -490,9 +472,9 @@ fn a_page_is_read_filled_in_and_shown() {
 #[test]
 fn tabs_keys_and_waiting_and_the_browser_goes_with_its_harness() {
     needs_chromium();
-    let profile = TestDir::new("profile-tabs");
+    let profile = test_dir();
     let needle = profile.path().display().to_string();
-    let (mut h, port) = start("tabs", json!({"profile": needle}));
+    let (mut h, port) = start(json!({"profile": needle}));
     let site = format!("http://127.0.0.1:{port}");
     h.ok("open", json!({"url": format!("{site}/")}));
 
@@ -545,9 +527,9 @@ fn tabs_keys_and_waiting_and_the_browser_goes_with_its_harness() {
 #[test]
 fn eval_runs_is_stopped_past_its_time_and_a_dead_browser_starts_again() {
     needs_chromium();
-    let profile = TestDir::new("profile-eval");
+    let profile = test_dir();
     let needle = profile.path().display().to_string();
-    let mut h = Harnessed::new("eval", json!({"profile": needle}));
+    let mut h = Harnessed::new(json!({"profile": needle}));
     // What one declares is not in the way of the next.
     for _ in 0..2 {
         let summed = h.ok("eval", json!({"js": "const a = 1; a + 2 // three"}));
@@ -607,7 +589,7 @@ fn eval_runs_is_stopped_past_its_time_and_a_dead_browser_starts_again() {
 #[test]
 fn refs_of_a_page_that_went_away_act_on_nothing() {
     needs_chromium();
-    let (mut h, port) = start("stale", json!({}));
+    let (mut h, port) = start(json!({}));
     let page = h.ok(
         "open",
         json!({"url": format!("http://127.0.0.1:{port}/later")}),
@@ -630,7 +612,7 @@ fn refs_of_a_page_that_went_away_act_on_nothing() {
 #[test]
 fn moving_within_a_page_is_quick_and_wait_reads_all_of_it() {
     needs_chromium();
-    let (mut h, port) = start("anchors", json!({}));
+    let (mut h, port) = start(json!({}));
     let site = format!("http://127.0.0.1:{port}");
     let page = h.ok("open", json!({"url": format!("{site}/anchors")}));
     let started = Instant::now();
@@ -687,7 +669,7 @@ fn moving_within_a_page_is_quick_and_wait_reads_all_of_it() {
 #[test]
 fn shift_types_a_capital() {
     needs_chromium();
-    let (mut h, port) = start("shift", json!({}));
+    let (mut h, port) = start(json!({}));
     let page = h.ok("open", json!({"url": format!("http://127.0.0.1:{port}/")}));
     let field = ref_of(&page, "textbox \"Fruit\"");
     h.ok("type", json!({"ref": field, "text": "x"}));
@@ -700,7 +682,7 @@ fn shift_types_a_capital() {
 #[test]
 fn a_select_is_chosen_from_and_a_date_is_written_whole() {
     needs_chromium();
-    let (mut h, port) = start("fields", json!({}));
+    let (mut h, port) = start(json!({}));
     let site = format!("http://127.0.0.1:{port}");
     let page = h.ok("open", json!({"url": format!("{site}/fields")}));
     let fruit = ref_of(&page, "\"Fruit\"");
@@ -734,7 +716,7 @@ fn a_select_is_chosen_from_and_a_date_is_written_whole() {
 #[test]
 fn a_click_says_what_took_it_and_wait_reads_a_line_as_a_person_does() {
     needs_chromium();
-    let (mut h, port) = start("covered", json!({}));
+    let (mut h, port) = start(json!({}));
     let site = format!("http://127.0.0.1:{port}");
     let page = h.ok("open", json!({"url": format!("{site}/covered")}));
     let buy = json!({"ref": ref_of(&page, "\"Buy\"")});
@@ -771,7 +753,7 @@ fn a_click_says_what_took_it_and_wait_reads_a_line_as_a_person_does() {
 #[test]
 fn plain_elements_that_act_as_controls_are_used_as_controls() {
     needs_chromium();
-    let (mut h, port) = start("app", json!({}));
+    let (mut h, port) = start(json!({}));
     let page = h.ok(
         "open",
         json!({"url": format!("http://127.0.0.1:{port}/app")}),
@@ -791,7 +773,7 @@ fn plain_elements_that_act_as_controls_are_used_as_controls() {
 #[test]
 fn a_page_that_renames_what_a_script_relies_on_misleads_no_action() {
     needs_chromium();
-    let (mut h, port) = start("renames", json!({}));
+    let (mut h, port) = start(json!({}));
     let page = h.ok(
         "open",
         json!({"url": format!("http://127.0.0.1:{port}/renames")}),
@@ -813,7 +795,7 @@ fn a_page_that_renames_what_a_script_relies_on_misleads_no_action() {
 #[test]
 fn an_action_says_done_only_of_what_it_was_asked() {
     needs_chromium();
-    let (mut h, port) = start("shifts", json!({}));
+    let (mut h, port) = start(json!({}));
     let page = h.ok(
         "open",
         json!({"url": format!("http://127.0.0.1:{port}/shifts")}),
@@ -880,7 +862,7 @@ fn an_action_says_done_only_of_what_it_was_asked() {
 #[test]
 fn an_action_shows_what_it_led_to_and_waits_for_nothing_endless() {
     needs_chromium();
-    let (mut h, port) = start("routes", json!({}));
+    let (mut h, port) = start(json!({}));
     let site = format!("http://127.0.0.1:{port}");
     let page = h.ok("open", json!({"url": format!("{site}/routes")}));
     let went = json!({"ref": ref_of(&page, "link \"Go\"")});
@@ -938,8 +920,8 @@ fn an_action_shows_what_it_led_to_and_waits_for_nothing_endless() {
 #[test]
 fn a_file_is_given_to_the_input_that_asks_for_it() {
     needs_chromium();
-    let (mut h, port) = start("upload", json!({}));
-    let files = TestDir::new("upload-files");
+    let (mut h, port) = start(json!({}));
+    let files = test_dir();
     let path = |name: &str| files.path().join(name).display().to_string();
     std::fs::write(path("one.txt"), "one").unwrap();
     std::fs::write(path("three.txt"), "three").unwrap();
@@ -987,7 +969,7 @@ fn a_file_is_given_to_the_input_that_asks_for_it() {
 #[test]
 fn an_action_on_a_long_page_shows_what_it_changed_wherever_that_is() {
     needs_chromium();
-    let (mut h, port) = start("shop", json!({}));
+    let (mut h, port) = start(json!({}));
     let page = h.ok(
         "open",
         json!({"url": format!("http://127.0.0.1:{port}/shop")}),
@@ -1028,7 +1010,7 @@ fn an_action_on_a_long_page_shows_what_it_changed_wherever_that_is() {
 #[test]
 fn a_frame_of_another_origin_on_the_same_site_is_acted_on() {
     needs_chromium();
-    let (mut h, port) = start("origins", json!({}));
+    let (mut h, port) = start(json!({}));
     // Another port is another origin, whose nodes a script of the page's is not given, though its process is the same.
     let other = serve();
     let framed = format!(
@@ -1058,7 +1040,7 @@ fn framed<'a>(view: &'a str, title: &str) -> &'a str {
 #[test]
 fn what_a_frame_shows_is_read_and_acted_on_whatever_site_it_is_of() {
     needs_chromium();
-    let (mut h, port) = start("frames", json!({}));
+    let (mut h, port) = start(json!({}));
     let site = format!("http://127.0.0.1:{port}");
     let page = h.ok("open", json!({"url": format!("{site}/checkout")}));
     assert!(framed(&page, "Card").contains("text: Secured by Nest"));
@@ -1130,7 +1112,7 @@ fn what_a_frame_shows_is_read_and_acted_on_whatever_site_it_is_of() {
 #[test]
 fn a_dialog_stops_the_action_and_waits_for_the_caller() {
     needs_chromium();
-    let (mut h, port) = start("dialog", json!({}));
+    let (mut h, port) = start(json!({}));
     let page = h.ok(
         "open",
         json!({"url": format!("http://127.0.0.1:{port}/confirm")}),
@@ -1173,38 +1155,26 @@ fn a_dialog_stops_the_action_and_waits_for_the_caller() {
 fn downloads_are_kept_in_the_policys_folder() {
     needs_chromium();
     let port = serve();
-    let downloads = TestDir::new("downloads");
-    let mut h = Harnessed::new(
-        "downloads-browser",
-        json!({"downloads": downloads.path().display().to_string()}),
-    );
+    let downloads = test_dir();
+    let mut h = Harnessed::new(json!({"downloads": downloads.path().display().to_string()}));
     let page = h.ok(
         "open",
         json!({"url": format!("http://127.0.0.1:{port}/download")}),
     );
     let small = h.call("click", json!({"ref": ref_of(&page, "link \"Small\"")}));
     let big = h.call("click", json!({"ref": ref_of(&page, "link \"Big\"")}));
-    std::thread::sleep(Duration::from_secs(3));
+    let arrived = || {
+        let kept = |name: &str, size| {
+            std::fs::metadata(downloads.path().join(name)).is_ok_and(|kept| kept.len() == size)
+        };
+        kept("small.bin", 512 * 1024) && kept("big.bin", 8 * 1024 * 1024)
+    };
+    let until = Instant::now() + Duration::from_secs(10);
+    while !arrived() {
+        assert!(Instant::now() < until, "a download did not come");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let after = format!("{}{}{}", small.view, big.view, h.ok("snapshot", json!({})));
-    let mut files: Vec<(String, u64)> = std::fs::read_dir(downloads.path())
-        .unwrap()
-        .flatten()
-        .filter(|e| e.file_type().unwrap().is_file())
-        .map(|e| {
-            (
-                e.file_name().to_string_lossy().into_owned(),
-                e.metadata().unwrap().len(),
-            )
-        })
-        .collect();
-    files.sort();
-    assert_eq!(
-        files,
-        [
-            ("big.bin".to_owned(), 8 * 1024 * 1024),
-            ("small.bin".to_owned(), 512 * 1024)
-        ]
-    );
     assert!(
         ["small.bin", "big.bin"].iter().all(|name| {
             let saved = downloads.path().join(name).display().to_string();

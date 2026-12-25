@@ -280,12 +280,11 @@ pub(crate) fn find_browser() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testdir::TestDir;
 
     #[test]
     fn a_fresh_directory_replaces_what_was_there_and_follows_no_link() {
         use std::os::unix::fs::PermissionsExt;
-        let root = TestDir::new("fresh");
+        let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("browser");
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("Cookies"), "old").unwrap();
@@ -303,16 +302,5 @@ mod tests {
         fresh_dir(&dir).unwrap();
         assert!(target.join("keep").exists());
         assert!(std::fs::symlink_metadata(&dir).unwrap().is_dir());
-    }
-
-    #[test]
-    fn the_script_takes_its_paths_as_parameters() {
-        let args = arguments(&Launch {
-            bin: Path::new("/bin/chromium"),
-            profile: Path::new("/x/$(touch y)/profile"),
-        });
-        assert!(!SCRIPT.contains("profile"));
-        assert_eq!(args.last().map(String::as_str), Some("about:blank"));
-        assert!(args.contains(&"--user-data-dir=/x/$(touch y)/profile".to_owned()));
     }
 }

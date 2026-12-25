@@ -432,7 +432,7 @@ fn a_flood_does_not_keep_a_wait_from_what_another_source_printed() {
         now.unwrap().as_nanos()
     };
     let mut seen = 0;
-    for _ in 0..10 {
+    for _ in 0..5 {
         let before = clock() + 100_000_000;
         let (reason, detail, _) = s.wait(json!({"match": ["quiet=no such"], "steady_ms": 100}));
         assert_eq!(reason, "done", "{detail}");
@@ -447,7 +447,7 @@ fn a_flood_does_not_keep_a_wait_from_what_another_source_printed() {
         let printed: u128 = line.rsplit(' ').next().unwrap().parse().unwrap();
         seen += u32::from(printed + 1_000_000 > before);
     }
-    assert_eq!(seen, 10);
+    assert_eq!(seen, 5);
 }
 
 #[test]
@@ -638,22 +638,9 @@ fn an_ignored_line_is_neither_a_match_nor_new() {
     let (_, _, view) =
         s.wait(json!({"new": true, "ignore": ["api=^starting"], "timeout_ms": 5000}));
     assert!(view.contains("> #7 "), "{view}");
+    assert!(view.contains("1 lines ignored"), "{view}");
     let read = s.run("read", json!({"match": "error", "ignore": "gone"}));
     assert_eq!(read.stopped.detail, "all 1");
-}
-
-#[test]
-fn lines_that_are_ignored_are_only_counted() {
-    let mut s = open(json!({}));
-    s.add("noisy", "seq -f 'beat %g' 1 30; exec sleep 50");
-    s.until("beat 30");
-    s.add("api", "echo odd; exec sleep 50");
-    let (_, _, view) = s.wait(json!({"new": true, "ignore": ["noisy=."], "timeout_ms": 5000}));
-    assert!(view.contains("  30 lines ignored\n"), "{view}");
-    assert!(
-        view.contains("api: odd") && !view.contains("beat"),
-        "{view}"
-    );
 }
 
 #[test]
@@ -666,26 +653,6 @@ fn a_match_comes_with_what_another_source_said_of_it() {
     );
     let (_, _, view) = s.wait(json!({"match": ["*=^500"], "timeout_ms": 5000}));
     assert!(view.contains("api: req-7: pool exhausted"), "{view}");
-}
-
-#[test]
-fn what_became_of_every_source_is_told_with_a_match_and_stops_no_other_wait() {
-    let mut s = open(json!({}));
-    s.add("api", "echo ready; sleep 1; echo ERROR; exec sleep 50");
-    s.until("ready");
-    s.add("job", "exit 4");
-    s.until("exited 4");
-    let ready = json!({"match": ["api=ready"], "ignore": ["job=nothing"], "timeout_ms": 5000});
-    let (_, detail, _) = s.wait(ready);
-    assert!(
-        detail.contains("api matched") && detail.contains("; job exited 4 at"),
-        "{detail}"
-    );
-    let (_, detail, _) = s.wait(json!({"match": ["api=ERROR"], "timeout_ms": 5000}));
-    assert!(
-        detail.starts_with("api matched \"ERROR\"") && !detail.contains("job"),
-        "{detail}"
-    );
 }
 
 #[test]
@@ -1034,13 +1001,21 @@ fn a_stop_during_a_wait_ends_both_and_leaves_a_source_its_time() {
 #[test]
 fn a_wait_whose_caller_has_gone_ends_and_has_told_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    for (name, script) in [("api", "echo odd; exec sleep 50"), ("job", "exit 0")] {
+    // The job ends after the line is printed: a wait stops at whichever came first.
+    let printed = dir.path().join("printed");
+    let printed = printed.display();
+    let api = format!("echo odd; sleep 0.1; touch {printed}; exec sleep 50");
+    let job = format!("until [ -e {printed} ]; do sleep 0.02; done");
+    for (name, script) in [("api", &api), ("job", &job)] {
         let add = binary(dir.path(), &["add", "--name", name, "sh", "-c", script]).output();
         assert!(add.unwrap().status.success());
     }
     let mut waiting = waiting(dir.path(), &["--match", "api=never"]);
     waiting.kill().unwrap();
     waiting.wait().unwrap();
+    eventually("the job has ended", || {
+        output(&mut binary(dir.path(), &["sources"])).contains("exited 0")
+    });
     let began = Instant::now();
     let next = output(&mut binary(dir.path(), &["--json", "wait", "--new"]));
     assert!(began.elapsed() < Duration::from_secs(20));

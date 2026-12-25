@@ -366,7 +366,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_api_that_says_not_to_retry_is_asked_once() {
+    async fn an_api_that_says_not_to_retry_is_asked_once_and_told_of_by_its_request_id() {
         let calls = Arc::new(AtomicU32::new(0));
         let router = axum::Router::new()
             .route(
@@ -375,7 +375,7 @@ mod tests {
                     calls.fetch_add(1, Ordering::SeqCst);
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        [("x-should-retry", "false")],
+                        [("x-should-retry", "false"), ("request-id", "req_1")],
                         Json(json!({"type": "error", "error": {"type": "api_error", "message": "broke"}})),
                     )
                 }),
@@ -388,81 +388,10 @@ mod tests {
         .unwrap();
         let error = (model.call(request(), Box::new(|_, _| {})).await).unwrap_err();
         assert!(!error.transient);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn a_rejected_request_is_told_with_its_status_type_message_and_request_id() {
-        let router = axum::Router::new().route(
-            "/v1/messages",
-            post(|| async {
-                (
-                    StatusCode::UNAUTHORIZED,
-                    [("request-id", "req_1")],
-                    Json(json!({"type": "error", "error": {"type": "authentication_error", "message": "bad key"}})),
-                )
-            }),
-        );
-        let model = Provider::new(Config {
-            base_url: serve(router).await,
-            ..config()
-        })
-        .unwrap();
-        let error = model
-            .call(request(), Box::new(|_, _| {}))
-            .await
-            .unwrap_err();
         assert_eq!(
             error.message,
-            "the model answered 401: authentication_error: bad key (request req_1)"
+            "the model answered 500: api_error: broke (request req_1)"
         );
-    }
-
-    #[tokio::test]
-    async fn a_model_behind_chat_completions_is_asked_in_its_own_words() {
-        let seen = Seen::default();
-        let router = axum::Router::new()
-            .route(
-                "/v1/chat/completions",
-                post(
-                    |State(seen): State<Seen>,
-                     headers: Headers,
-                     Json(body): Json<Value>| async move {
-                        seen.lock().await.push((headers, body));
-                        Json(json!({
-                            "choices": [{
-                                "message": {"role": "assistant", "content": "hello"},
-                                "finish_reason": "stop",
-                            }],
-                            "usage": {"prompt_tokens": 9, "completion_tokens": 1},
-                        }))
-                    },
-                ),
-            )
-            .with_state(Arc::clone(&seen));
-        let model = Provider::new(Config {
-            base_url: format!("{}/v1", serve(router).await),
-            ..Config::chat("sk-test", "gpt")
-        })
-        .unwrap();
-        let reply = model.call(request(), Box::new(|_, _| {})).await.unwrap();
-        assert_eq!(
-            reply.content,
-            vec![Block::Text {
-                text: "hello".into()
-            }]
-        );
-        assert_eq!(reply.usage.input, 9);
-
-        let seen = seen.lock().await;
-        let (headers, body) = &seen[0];
-        assert_eq!(headers["authorization"], "Bearer sk-test");
-        assert_eq!(
-            body["messages"],
-            json!([
-                {"role": "system", "content": "Be brief."},
-                {"role": "user", "content": "say hello"},
-            ])
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

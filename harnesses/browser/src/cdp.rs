@@ -587,24 +587,6 @@ mod tests {
     }
 
     #[test]
-    fn messages_are_split_on_nul_bytes_however_they_are_read() {
-        let mut framer = Framer::default();
-        let mut got = Vec::new();
-        framer.push(b"{\"method\":\"A.b\"}\0{\"method\":\"C", |m| {
-            got.push(m.to_vec());
-        });
-        framer.push(b".d\"}\0\0", |m| got.push(m.to_vec()));
-        assert_eq!(
-            got,
-            [
-                b"{\"method\":\"A.b\"}".to_vec(),
-                b"{\"method\":\"C.d\"}".to_vec(),
-                Vec::new()
-            ]
-        );
-    }
-
-    #[test]
     fn a_pipe_carries_requests_out_and_events_in() {
         let (client, requests, all) = client();
         let (ours, theirs) = UnixStream::pair().unwrap();

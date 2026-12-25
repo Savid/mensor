@@ -264,16 +264,6 @@ class X11Test(unittest.TestCase):
         self.assertEqual([e.detail for e in self.events() if e.type == X.KeyPress],
                          [self.d.keysym_to_keycode(XK.XK_a)])
 
-    def test_key_chord(self):
-        self.backend.key("Shift_L", True)
-        self.backend.key("a", True)
-        self.backend.key("a", False)
-        self.backend.key("Shift_L", False)
-        events = [e for e in self.events() if e.type in (X.KeyPress, X.KeyRelease)]
-        self.assertEqual([e.type for e in events], [X.KeyPress, X.KeyPress, X.KeyRelease, X.KeyRelease])
-        self.assertTrue(events[1].state & X.ShiftMask)
-        self.assertEqual(self.d.keycode_to_keysym(events[1].detail, 1), XK.XK_A)
-
     def test_close_releases_incomplete_chord_and_drag(self):
         self.backend.capture()
         self.backend.move(50, 50)

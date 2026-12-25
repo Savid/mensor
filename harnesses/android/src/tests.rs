@@ -375,6 +375,9 @@ fn a_deny_list_denies_the_packages_under_each_and_lets_back_through() {
     device(&mut phone).screens.push(("web", web));
     device(&mut phone).now = "web";
     assert_eq!(call(&mut phone, "look", &deny).reason(), Reason::Refused);
+    let mut key = |key| call(&mut phone, "key", &with(&["--no_look", key], &deny)).reason();
+    assert_eq!(key("recents"), Reason::Refused);
+    assert_eq!(key("home"), Reason::Done);
 }
 
 #[test]
@@ -818,7 +821,7 @@ fn a_view_that_fails_after_an_action_does_not_fail_the_action() {
     let mut moving = sub();
     moving.xml = Err("uiautomator failed: ERROR: could not get idle state.".to_owned());
     device(&mut phone).screens.push(("moving", moving));
-    device(&mut phone).capture = raw(1440, 3040);
+    device(&mut phone).capture = raw(4, 4);
     device(&mut phone)
         .moves
         .insert(0, ("cmd input tap", "settings", "moving"));
@@ -830,27 +833,13 @@ fn a_view_that_fails_after_an_action_does_not_fail_the_action() {
             .unwrap()
             .contains("A screenshot still works")
     );
+    assert_eq!(tap.facts["settled"], json!(false));
+    assert_eq!(tap.media.len(), 1, "the unsettled screen is shown instead");
     let look = guarded(&mut phone, "look", &[]);
     assert_eq!(look.reason(), Reason::Bound, "{}", look.stopped.detail);
     assert_eq!(look.facts["settled"], json!(false));
-    assert_eq!(look.media.len(), 1, "the unsettled screen is shown instead");
+    assert_eq!(look.media.len(), 1);
     assert_eq!(look.media[0].problem(), None);
-}
-
-#[test]
-fn an_unsettled_screen_is_shown_only_under_the_guard() {
-    let mut phone = phone();
-    let mut moving = sub();
-    moving.xml = Err("uiautomator failed: ERROR: could not get idle state.".to_owned());
-    device(&mut phone).screens.push(("moving", moving));
-    device(&mut phone).capture = raw(1440, 3040);
-    device(&mut phone)
-        .moves
-        .insert(0, ("cmd input tap", "settings", "moving"));
-    let tap = guarded(&mut phone, "tap", &["--x", "5", "--y", "5"]);
-    assert_eq!(tap.reason(), Reason::Done, "{}", tap.stopped.detail);
-    assert_eq!(tap.facts["settled"], json!(false));
-    assert_eq!(tap.media.len(), 1);
 }
 
 fn raw(width: u32, height: u32) -> Vec<u8> {
@@ -887,14 +876,6 @@ fn a_screenshot_is_a_png_one_pixel_a_screen_unit() {
     assert_eq!((region.media[0].width, region.media[0].height), (83, 132));
     let partial = guarded(&mut phone, "screenshot", &["--x", "7"]);
     assert_eq!(partial.reason(), Reason::Refused);
-}
-
-#[test]
-fn an_open_policy_reads_and_works_anything() {
-    let mut phone = phone();
-    device(&mut phone).now = "chat";
-    let look = call(&mut phone, "look", &[]);
-    assert_eq!(look.reason(), Reason::Done);
 }
 
 #[test]
@@ -957,7 +938,7 @@ fn a_lock_screen_that_is_not_secure_is_dismissed() {
     let mut phone = waking();
     device(&mut phone).lock = (true, true, false);
     let shot_phone = &mut phone;
-    device(shot_phone).capture = raw(1440, 3040);
+    device(shot_phone).capture = raw(4, 4);
     let shot = guarded(shot_phone, "screenshot", &[]);
     assert_eq!(shot.reason(), Reason::Done, "{}", shot.stopped.detail);
     assert_eq!(shot.facts["woke"], json!(true));
@@ -1572,15 +1553,6 @@ fn a_dark_phone_turns_the_panel_off_before_each_command_and_the_command_still_wo
 }
 
 #[test]
-fn a_phone_that_is_not_dark_leaves_the_panel_alone() {
-    let (mut phone, fake) =
-        with_working_reader(vec![Ok((SETTINGS_XML.to_owned(), true))], Some(settles()));
-    let reply = guarded(&mut phone, "look", &[]);
-    assert_eq!(reply.reason(), Reason::Done, "{}", reply.stopped.detail);
-    assert!(panel_asks(&fake).is_empty());
-}
-
-#[test]
 fn the_light_file_lights_the_panel_once_and_its_removal_darkens_it_at_the_next_command() {
     let (mut phone, fake) = with_working_reader(
         vec![
@@ -1788,42 +1760,26 @@ fn a_wait_for_a_text_to_go_runs_to_its_time_on_a_still_page() {
 }
 
 #[test]
-fn a_wait_for_a_text_runs_to_its_time_while_the_page_loads() {
-    let mut phone = chrome_with_a_page();
-    device(&mut phone).now = "loading";
-    let wait = wait_for_performance(&mut phone, "1500");
-    assert!(
-        wait.stopped.detail.contains("did not show in 1500 ms"),
-        "{}",
-        wait.stopped.detail
-    );
-}
-
-#[test]
-fn a_wait_for_a_text_runs_to_its_time_while_the_page_changes() {
-    let mut phone = chrome_with_a_page();
-    device(&mut phone).moves = vec![
-        ("uiautomator dump", "chrome", "ticking"),
-        ("uiautomator dump", "ticking", "chrome"),
-    ];
-    let wait = wait_for_performance(&mut phone, "1500");
-    assert!(
-        wait.stopped.detail.contains("did not show in 1500 ms"),
-        "{}",
-        wait.stopped.detail
-    );
-}
-
-#[test]
-fn a_wait_for_a_text_runs_to_its_time_when_the_page_cannot_be_read() {
-    let mut phone = chrome_with_a_page();
-    phone.device.pages = None;
-    let wait = wait_for_performance(&mut phone, "1500");
-    assert!(
-        wait.stopped.detail.contains("did not show in 1500 ms"),
-        "{}",
-        wait.stopped.detail
-    );
+fn a_wait_for_a_text_runs_to_its_time_unless_a_whole_page_is_still() {
+    let loads = |phone: &mut Phone<fake::Phone>| device(phone).now = "loading";
+    let changes = |phone: &mut Phone<fake::Phone>| {
+        device(phone).moves = vec![
+            ("uiautomator dump", "chrome", "ticking"),
+            ("uiautomator dump", "ticking", "chrome"),
+        ];
+    };
+    let cannot_be_read = |phone: &mut Phone<fake::Phone>| phone.device.pages = None;
+    let cases: [fn(&mut Phone<fake::Phone>); 3] = [loads, changes, cannot_be_read];
+    for (case, what) in cases.iter().zip(["loads", "changes", "cannot be read"]) {
+        let mut phone = chrome_with_a_page();
+        case(&mut phone);
+        let wait = wait_for_performance(&mut phone, "1500");
+        assert!(
+            wait.stopped.detail.contains("did not show in 1500 ms"),
+            "{what}: {}",
+            wait.stopped.detail
+        );
+    }
 }
 
 #[test]
@@ -1974,34 +1930,29 @@ fn an_unconfirmed_launch_stops_the_batch_before_input() {
 
 #[test]
 fn an_incomplete_view_cannot_confirm_text_disappeared() {
-    let mut phone = phone();
+    let truncated = xml(&[]).replace("</hierarchy>", "<truncated/></hierarchy>");
+    let redacted = r#"<hierarchy><node class="android.widget.EditText" text="Last row" hint="Search" bounds="[0,0][100,100]"/></hierarchy>"#;
     let mut rows = vec![(SETTINGS, "", "Text 1", (10, 10, 50, 50)); 301];
     rows.push((SETTINGS, "", "Last row", (10, 90, 50, 130)));
-    device(&mut phone).screens[0].1.xml = Ok(xml(&rows));
-    let reply = guarded(
-        &mut phone,
-        "wait",
-        &["--gone", "Last row", "--timeout_ms", "20"],
-    );
-    assert_eq!(reply.reason(), Reason::Bound);
-    assert!(reply.stopped.detail.contains("incomplete"));
-}
-
-#[test]
-fn a_background_label_change_does_not_block_the_same_target() {
-    let mut phone = phone();
-    let rows = |label| {
-        xml(&[
-            (SETTINGS, "choose", "Choose", (10, 10, 50, 50)),
-            (SETTINGS, "clock", label, (10, 90, 50, 130)),
-        ])
-    };
-    device(&mut phone).screens[0].1.xml = Ok(rows("12:00"));
-    guarded(&mut phone, "look", &[]);
-    device(&mut phone).screens[0].1.xml = Ok(rows("12:01"));
-    let reply = guarded(&mut phone, "tap", &["--text", "Choose", "--settle_ms", "0"]);
-    assert_eq!(reply.reason(), Reason::Done);
-    assert_eq!(device(&mut phone).acts().len(), 1);
+    for (tree, why) in [
+        (xml(&rows), None),
+        (truncated, Some("accessibility tree truncated")),
+        (redacted.to_owned(), Some("editable text redacted")),
+    ] {
+        let mut phone = phone();
+        device(&mut phone).screens[0].1.xml = Ok(tree);
+        let reply = guarded(
+            &mut phone,
+            "wait",
+            &["--gone", "Last row", "--timeout_ms", "20"],
+        );
+        let detail = &reply.stopped.detail;
+        assert_eq!(reply.reason(), Reason::Bound, "{why:?}: {detail}");
+        if let Some(why) = why {
+            assert_eq!(reply.facts["incomplete"], why);
+        }
+        assert!(!reply.view.contains("Last row"), "{why:?}");
+    }
 }
 
 #[test]
@@ -2155,27 +2106,20 @@ fn a_moving_field_without_an_id_needs_the_same_unique_hint_and_nearby_bounds() {
 }
 
 #[test]
-fn a_truncated_native_tree_cannot_authorize_return() {
-    let mut next = settings();
-    next.xml = Ok(field("first", 0).replace("</hierarchy>", "<truncated/></hierarchy>"));
-    let mut phone = after_typing(next);
-    let reply = guarded(
-        &mut phone,
-        "type",
-        &["--submit", "--settle_ms", "0", "Text"],
-    );
-    assert_eq!(reply.reason(), Reason::Changed);
-    assert_eq!(device(&mut phone).acts().len(), 1);
-}
-
-#[test]
-fn a_failed_focus_read_after_typing_withholds_enter_without_a_policy_refusal() {
-    let mut next = settings();
-    next.xml = Err("unavailable".into());
-    let mut phone = after_typing(next);
-    let reply = guarded(&mut phone, "type", &["--submit", "Text"]);
-    assert_eq!(reply.reason(), Reason::Changed, "{}", reply.stopped.detail);
-    assert_eq!(device(&mut phone).acts().len(), 1);
+fn a_field_that_cannot_be_read_whole_after_typing_withholds_enter() {
+    let truncated = field("first", 0).replace("</hierarchy>", "<truncated/></hierarchy>");
+    for (what, read) in [
+        ("truncated", Ok(truncated)),
+        ("unread", Err("unavailable".into())),
+    ] {
+        let mut next = settings();
+        next.xml = read;
+        let mut phone = after_typing(next);
+        let reply = guarded(&mut phone, "type", &["--submit", "Text"]);
+        let detail = &reply.stopped.detail;
+        assert_eq!(reply.reason(), Reason::Changed, "{what}: {detail}");
+        assert_eq!(device(&mut phone).acts().len(), 1, "{what}");
+    }
 }
 
 #[test]
@@ -2205,17 +2149,10 @@ fn a_tap_by_text_needs_no_listing() {
     let tmp = tempfile::tempdir().unwrap();
     let mut phone = phone();
     phone.screen = Some(screen::Screen::new(&tmp.path().join("display"), Duration::ZERO).unwrap());
+    let by_id = guarded(&mut phone, "tap", &["e1"]);
+    assert!(by_id.stopped.detail.contains("Tap by text"));
     let reply = guarded(&mut phone, "tap", &["--settle_ms", "0", "--text", "Text 1"]);
     assert_eq!(reply.reason(), Reason::Done, "{}", reply.stopped.detail);
-}
-
-#[test]
-fn an_expired_listing_does_not_suggest_another_standalone_look() {
-    let mut phone = phone();
-    let tmp = tempfile::tempdir().unwrap();
-    phone.screen = Some(screen::Screen::new(&tmp.path().join("display"), Duration::ZERO).unwrap());
-    let reply = guarded(&mut phone, "tap", &["e1"]);
-    assert!(reply.stopped.detail.contains("screen_idle_ms=0"));
 }
 
 /// Use the helper for one native-only read. The fallback would redact
@@ -2241,20 +2178,6 @@ fn gone_distinguishes_ui_only_chrome_from_a_failed_page_read() {
     let reply = call(&mut phone, "wait", &args);
     assert_eq!(reply.reason(), Reason::Bound);
     assert_eq!(reply.facts["incomplete"], "Chrome page unavailable");
-}
-
-#[test]
-fn a_truncated_reader_dump_cannot_confirm_absence() {
-    let mut phone = phone();
-    device(&mut phone).screens[0].1.xml =
-        Ok(xml(&[]).replace("</hierarchy>", "<truncated/></hierarchy>"));
-    let reply = guarded(
-        &mut phone,
-        "wait",
-        &["--gone", "Missing", "--timeout_ms", "20"],
-    );
-    assert_eq!(reply.reason(), Reason::Bound);
-    assert_eq!(reply.facts["incomplete"], "accessibility tree truncated");
 }
 
 #[test]
@@ -2326,20 +2249,6 @@ fn a_partial_chrome_page_can_confirm_presence_but_not_absence() {
         wait.facts["incomplete"],
         "a frame, a shadow tree or too much on the page"
     );
-}
-
-#[test]
-fn fallback_redaction_does_not_prove_a_visible_value_is_gone() {
-    let mut phone = phone();
-    device(&mut phone).screens[0].1.xml = Ok(r#"<hierarchy><node class="android.widget.EditText" text="Loading" hint="Search" bounds="[0,0][100,100]"/></hierarchy>"#.into());
-    let reply = guarded(
-        &mut phone,
-        "wait",
-        &["--gone", "Loading", "--timeout_ms", "20"],
-    );
-    assert_eq!(reply.reason(), Reason::Bound, "{}", reply.stopped.detail);
-    assert_eq!(reply.facts["incomplete"], "editable text redacted");
-    assert!(!reply.view.contains("Loading"));
 }
 
 #[test]

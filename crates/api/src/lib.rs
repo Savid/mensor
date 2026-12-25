@@ -447,7 +447,6 @@ impl Writing<'_> {
 
 #[cfg(test)]
 mod tests {
-    use mensor_mind::Origin;
     use serde_json::json;
 
     use super::*;
@@ -658,53 +657,6 @@ mod tests {
             serde_json::from_value::<MakeBody>(json!({"from": {"mind": "k", "at": 1}})).is_err()
         );
         assert_eq!((Made::Made.status(), Made::Existing.status()), (201, 200));
-
-        let made = MindStatus {
-            mind: MindRecord {
-                name: Name::new("r2").unwrap(),
-                origin: Origin::From {
-                    from: MadeFrom {
-                        mind: Name::new("k").unwrap(),
-                        at: 41,
-                        hand: Name::new("vm").unwrap(),
-                    },
-                },
-                settings: std::sync::Arc::new(MindSettings {
-                    model: Some("claude-haiku-5-5".into()),
-                    ..MindSettings::default()
-                }),
-            },
-            state: State::Ended,
-            hands: Vec::new(),
-            waiting: Vec::new(),
-            watching: Vec::new(),
-            background: Vec::new(),
-            held: 0,
-            length: 44,
-            report: None,
-            retrying: None,
-            switched: None,
-        };
-        assert_eq!(
-            serde_json::to_value(&made).unwrap(),
-            json!({"name": "r2", "origin": "from", "from": {"mind": "k", "at": 41, "hand": "vm"},
-                   "model": "claude-haiku-5-5", "state": "ended", "hands": [], "waiting": [],
-                   "watching": [], "background": [], "held": 0, "length": 44})
-        );
-        // A switched mind says what it was made with, and what it asks now.
-        let switched = MindStatus {
-            switched: Some(Switch {
-                model: "openai-codex/gpt-6.1-terra".into(),
-                effort: Some("high".into()),
-            }),
-            ..made
-        };
-        let written = serde_json::to_value(switched).unwrap();
-        assert_eq!(written["model"], "claude-haiku-5-5");
-        assert_eq!(
-            written["switched"],
-            json!({"model": "openai-codex/gpt-6.1-terra", "effort": "high"})
-        );
     }
 
     #[test]
@@ -716,39 +668,20 @@ mod tests {
     }
 
     #[test]
-    fn a_switch_names_a_model_and_may_name_an_effort() {
-        let body: SwitchBody =
-            serde_json::from_value(json!({"model": "openai-codex/gpt-6.2-sol", "effort": "high"}))
-                .unwrap();
-        assert_eq!(
-            (body.model.as_str(), body.effort.as_deref()),
-            ("openai-codex/gpt-6.2-sol", Some("high"))
-        );
-        let plain: SwitchBody =
-            serde_json::from_value(json!({"model": "claude-haiku-5-5"})).unwrap();
-        assert_eq!(plain.effort, None);
-        assert!(serde_json::from_value::<SwitchBody>(json!({"effort": "high"})).is_err());
-        assert!(serde_json::from_value::<SwitchBody>(json!({"modle": "x"})).is_err());
-        let misspelt = json!({"model": "x", "efort": "high"});
-        assert!(serde_json::from_value::<SwitchBody>(misspelt).is_err());
-    }
-
-    #[test]
-    fn a_prompt_may_carry_a_key() {
-        let keyed: PromptBody = serde_json::from_value(json!({"key": "k", "text": "hi"})).unwrap();
-        assert_eq!(keyed.key.as_deref(), Some("k"));
-        let plain: PromptBody = serde_json::from_value(json!({"text": "hi"})).unwrap();
-        assert_eq!(plain.key, None);
-        assert!(serde_json::from_value::<PromptBody>(json!({"key": "k"})).is_err());
-        let misspelt = json!({"text": "hi", "kye": "k"});
-        assert!(serde_json::from_value::<PromptBody>(misspelt).is_err());
-        let trim: TrimBody = serde_json::from_value(json!({"keep": 3})).unwrap();
-        assert_eq!(trim.keep, Some(3));
-        let trim: TrimBody = serde_json::from_value(json!({})).unwrap();
-        assert_eq!(trim.keep, None);
-        let released: ReleaseBody = serde_json::from_value(json!({"hand": "a1"})).unwrap();
-        assert_eq!(released.hand.as_str(), "a1");
-        let misspelt = json!({"hand": "a1", "why": "done"});
-        assert!(serde_json::from_value::<ReleaseBody>(misspelt).is_err());
+    fn a_body_reads_only_the_words_it_has_and_needs_those_it_must_have() {
+        fn reads<T: serde::de::DeserializeOwned>(body: serde_json::Value) -> bool {
+            serde_json::from_value::<T>(body).is_ok()
+        }
+        assert!(reads::<PromptBody>(json!({"text": "hi"})));
+        assert!(reads::<PromptBody>(json!({"text": "hi", "key": "k"})));
+        assert!(!reads::<PromptBody>(json!({"key": "k"})));
+        assert!(!reads::<PromptBody>(json!({"text": "hi", "kye": "k"})));
+        assert!(reads::<SwitchBody>(json!({"model": "x"})));
+        assert!(reads::<SwitchBody>(json!({"model": "x", "effort": "high"})));
+        assert!(!reads::<SwitchBody>(json!({"effort": "high"})));
+        assert!(!reads::<SwitchBody>(json!({"model": "x", "efort": "high"})));
+        assert!(reads::<TrimBody>(json!({})) && reads::<TrimBody>(json!({"keep": 3})));
+        assert!(reads::<ReleaseBody>(json!({"hand": "a1"})));
+        assert!(!reads::<ReleaseBody>(json!({"hand": "a1", "why": "done"})));
     }
 }

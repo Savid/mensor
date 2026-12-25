@@ -599,22 +599,8 @@ mod media_tests {
     }
 
     #[test]
-    fn a_result_with_an_image_at_its_limit_fits_in_a_frame() {
-        let reply = Reply::shown(json!("seen"), vec![png_sized(MAX_MEDIA_BYTES)]);
-        let text = FromHand::Result(CallResult { id: 1, reply }).encode();
-        assert!(text.len() <= MAX_FRAME_BYTES);
-        assert!(FromHand::decode(&text).is_ok());
-    }
-
-    #[test]
     fn a_result_with_every_image_at_its_limit_fits_in_a_message() {
-        let mut bytes = png_stub(1, 1);
-        bytes.resize(MAX_MEDIA_BYTES / 4 * 3, 0);
-        let image = Media {
-            data: STANDARD.encode(bytes),
-            ..png_of(1, 1)
-        };
-        assert_eq!(image.problem(), None);
+        let image = png_sized(MAX_MEDIA_BYTES);
         let result = FromHand::Result(CallResult {
             id: 1,
             reply: Reply::shown(

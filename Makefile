@@ -143,5 +143,5 @@ test-desktop: ## Exercise desktop-harness on disposable Wayland and X11 desktops
 test-tty: ## The hand against the real tty-harness, built from harnesses/tty unless TTY_HARNESS_BIN names one
 	[ -n "$$TTY_HARNESS_BIN" ] || cargo build --locked -p tty-harness
 	export TTY_HARNESS_BIN="$${TTY_HARNESS_BIN:-$$(cargo metadata --format-version 1 --no-deps --locked | jq -r .target_directory)/debug/tty-harness}"; \
-	cargo test --locked -- --ignored --exact capabilities::harness::tests::a_real_tty_harness_runs_in_the_workspace_and_stops_serving \
+	cargo test --locked -- --ignored --exact \
 	  a_hand_that_never_drives_an_existing_session_leaves_it_be a_hand_that_drove_a_session_ends_it

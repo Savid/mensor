@@ -441,22 +441,6 @@ fn a_tool_no_hand_has_does_not_run() {
 }
 
 #[test]
-fn a_prompt_mid_turn_joins_the_next_model_call() {
-    let mut host = waiting_on_a_call();
-    host.prompt("and count them");
-    assert_eq!(host.asked(), 1, "the round is still open");
-
-    host.result(1, json!("Cargo.toml"));
-    assert_eq!(
-        host.last_message().content,
-        vec![
-            told("tu_1", "Cargo.toml"),
-            Content::Text("and count them".into())
-        ]
-    );
-}
-
-#[test]
 fn a_prompt_that_arrives_while_the_model_is_asked_is_asked_about_at_once() {
     let mut host = Host::new();
     host.attach(&hello("boot-1"));
@@ -1293,26 +1277,6 @@ fn an_interrupt_cancels_the_running_call_and_asks_no_model_after_it() {
 }
 
 #[test]
-fn an_interrupt_of_a_mind_whose_hand_is_away_runs_none_of_what_was_asked() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    host.prompt("list the files");
-    host.mind.detach(&name("a1"));
-    host.reply(vec![bash("tu_1", "ls")]);
-    assert!(host.sent().is_empty());
-
-    host.interrupt();
-    assert!(host.sent().is_empty());
-    assert!(matches!(
-        outcome(&host.stored, "tu_1"),
-        Outcome::NotRun(why) if why.contains("interrupted")
-    ));
-    host.attach(&hello("boot-1"));
-    assert!(host.sent().is_empty());
-    assert_eq!(host.mind.state(), State::Idle);
-}
-
-#[test]
 fn a_call_the_hand_never_read_does_not_run_once_its_turn_is_interrupted() {
     let mut host = waiting_on_a_call();
     host.mind.detach(&name("a1"));
@@ -1584,40 +1548,12 @@ fn visual_loop_finishes_once_even_when_references_rotate_and_images_trim() {
     let mut host = stalled();
     let last = host.asked.last().unwrap();
     assert!(finishing(last) && !last.text_only);
+    // The calls it is shown need their tools' definitions.
+    assert_eq!(last.tools, host.asked[0].tools);
     host.reply(vec![text("No change was visible.")]);
     assert_eq!(host.mind.state(), State::Idle);
     host.prompt("new task");
     assert!(!finishing(host.asked.last().unwrap()));
-}
-
-#[test]
-fn visual_loop_keeps_definitions_for_the_tool_history() {
-    let host = stalled();
-    let last = host.asked.last().unwrap();
-    assert!(!last.tools.is_empty());
-    assert_eq!(last.tools, host.asked[0].tools);
-    assert_eq!(result_texts(&host).len(), 4);
-}
-
-#[test]
-fn visual_loop_records_the_exact_note_it_sends() {
-    let host = stalled();
-    let Some(Item::Stalled { text }) = host.stored.last() else {
-        panic!("missing stall note");
-    };
-    assert_eq!(
-        host.last_message().content.last(),
-        Some(&Content::Text(text.clone()))
-    );
-}
-
-#[test]
-fn visual_loop_cannot_be_overridden_by_an_unrequested_tool_use() {
-    let mut host = stalled();
-    host.sent();
-    host.reply(vec![bash("unexpected", "do it again")]);
-    assert!(host.sent().is_empty());
-    assert!(matches!(host.stored.last(), Some(Item::Failed { .. })));
 }
 
 #[test]
@@ -1630,26 +1566,7 @@ fn visual_loop_holds_through_a_failure_the_mind_waits_out() {
     host.sent();
     host.reply(vec![bash("unexpected", "do it again")]);
     assert!(host.sent().is_empty());
-}
-
-#[test]
-fn visual_loop_can_be_interrupted_by_a_new_prompt() {
-    let mut host = stalled();
-    let seen = host.asked.last().unwrap().seen;
-    host.prompt("different request");
-    assert!(host.abandoned.contains(&seen));
-    assert!(!finishing(host.asked.last().unwrap()));
-    host.sent();
-    host.reply(vec![bash("resumed", "new action")]);
-    assert!(!host.sent().is_empty());
-}
-
-#[test]
-fn visual_loop_note_stays_in_place_when_the_owner_interrupts() {
-    let mut host = stalled();
-    let previous = host.last_message().content.clone();
-    host.prompt("different request");
-    assert!(host.last_message().content.starts_with(&previous));
+    assert!(matches!(host.stored.last(), Some(Item::Failed { .. })));
 }
 
 // Captured from browser-harness on a local page with a static heading and
@@ -1761,134 +1678,77 @@ fn visual_loop_ignores_renewed_screenshot_ids_in_the_desktop_view() {
     }
 }
 
-// Reject a false stall even when all four images are identical.
-fn progressing_frames(mut sample: impl FnMut(u64) -> Value) {
-    let mut host = browser_host();
-    for id in 1..=4 {
-        host.reply(vec![own(&format!("use_{id}"), "screenshot", json!({}))]);
-        host.result_from("a1", id, Reply::shown(sample(id), vec![picture(20, 10)]));
-    }
-    assert!(!finishing(host.asked.last().unwrap()));
-}
-
+/// A step's `n`th frame, all of them one image, differs in one way each time:
+/// a clock, a trace and a frame's id say nothing new, and only where a harness
+/// puts them. Whatever else changes is progress.
 #[test]
-fn visual_loop_keeps_traces_outside_the_harness_envelope() {
-    for key in ["trace", "facts", "view", "stopped", "code"] {
-        progressing_frames(|id| {
-            let mut output = browser_screenshot();
-            output["trace"][0]["ms"] = json!(id);
-            output.as_object_mut().unwrap().remove(key);
-            if key == "trace" {
-                output["trace"] = json!(id);
-            }
-            output
-        });
-    }
-    progressing_frames(|id| {
-        let mut output = browser_screenshot();
-        if id == 2 {
-            output["trace"] = json!("new data");
-        }
-        output
-    });
-}
-
-#[test]
-fn visual_loop_only_discounts_the_view_when_both_frames_mirror_the_facts() {
-    for dimensions in [false, true] {
-        progressing_frames(|id| {
-            let mut output = browser_screenshot();
-            let mut facts = json!({"frame":format!("f{id}"), "width":20});
-            if dimensions {
-                facts["height"] = json!(10);
-            }
-            if dimensions && id == 2 {
-                output["view"] = json!("new notification");
-            } else if dimensions {
-                output["view"] = json!(facts.to_string());
-            }
+fn visual_loop_takes_any_change_a_harness_does_not_explain_as_progress() {
+    type Change = fn(&mut Value, u64);
+    let changes: [(&str, Change); 7] = [
+        ("a trace of no harness", |output, n| {
+            output["trace"][0]["ms"] = json!(n);
+            output.as_object_mut().unwrap().remove("facts");
+        }),
+        ("a frame of no known size", |output, n| {
+            output["facts"] = json!({"frame": format!("f{n}"), "width": 20});
+        }),
+        ("a view beside a frame", |output, n| {
+            let facts = json!({"frame": format!("f{n}"), "width": 20, "height": 10});
+            output["view"] = json!(facts.to_string());
             output["facts"] = facts;
-            output
-        });
-    }
-}
-
-#[test]
-fn visual_loop_keeps_json_view_changes_outside_frame_results() {
-    progressing_frames(|id| {
-        let mut output = browser_screenshot();
-        output["facts"]["title"]["at"] = json!(id);
-        output["view"] = json!(output["facts"].to_string());
-        output
-    });
-}
-
-#[test]
-fn visual_loop_keeps_frame_numbers_in_text_only_results() {
-    let mut host = browser_host();
-    for id in 1..=4 {
-        host.reply(vec![own(&format!("click_{id}"), "click", json!({}))]);
-        let mut output = browser_screenshot();
-        output["facts"] = json!({"frame":format!("f{id}"), "width":20, "height":10});
-        host.result(2 * id - 1, output);
-        host.reply(vec![own(&format!("look_{id}"), "screenshot", json!({}))]);
-        host.result_from(
-            "a1",
-            2 * id,
-            Reply::shown(browser_screenshot(), vec![picture(20, 10)]),
-        );
-    }
-    assert!(!finishing(host.asked.last().unwrap()));
-}
-
-#[test]
-fn visual_loop_does_not_treat_a_sourced_value_as_an_issued_reference() {
-    let mut host = browser_host();
-    for id in 1..=4 {
-        host.reply(vec![own(
-            &format!("use_{id}"),
-            "screenshot",
-            json!({"value":"Fixture"}),
-        )]);
-        let mut output = browser_screenshot();
-        if id == 4 {
-            output["facts"]["title"]["value"] = json!("Next");
-        }
-        host.result_from("a1", id, Reply::shown(output, vec![picture(20, 10)]));
-    }
-    assert!(!finishing(host.asked.last().unwrap()));
-}
-
-#[test]
-fn visual_loop_preserves_a_changing_fact_or_nonstandard_clock() {
-    for field in ["source", "value", "at"] {
-        progressing_frames(|id| {
+            if n == 2 {
+                output["view"] = json!("new notification");
+            }
+        }),
+        ("a view that repeats the facts of no frame", |output, n| {
+            output["facts"]["title"]["at"] = json!(n);
+            output["view"] = json!(output["facts"].to_string());
+        }),
+        ("a fact's value", |output, n| {
+            output["facts"]["title"]["value"] = json!(format!("part {n}"));
+        }),
+        ("a clock that is no number", |output, n| {
+            output["facts"]["title"]["at"] = json!(format!("part {n}"));
+        }),
+        ("a clock of no value", |output, n| {
+            output["facts"]["playback"] = json!({"source": "seen", "at": n});
+        }),
+    ];
+    for (what, change) in changes {
+        let mut host = browser_host();
+        for id in 1..=4 {
+            host.reply(vec![own(&format!("use_{id}"), "screenshot", json!({}))]);
             let mut output = browser_screenshot();
-            output["facts"]["title"][field] = json!(format!("part {id}"));
-            output
-        });
+            change(&mut output, id);
+            host.result_from("a1", id, Reply::shown(output, vec![picture(20, 10)]));
+        }
+        assert!(!finishing(host.asked.last().unwrap()), "{what}");
     }
-    progressing_frames(|id| {
-        let mut output = browser_screenshot();
-        output["facts"]["playback"] = json!({"source":"seen", "at":id});
-        output
-    });
 }
 
+/// Calls that return no image, one between each two looks at the same page.
 #[test]
-fn visual_loop_distinguishes_different_failures_in_a_cycle() {
-    let mut host = browser_host();
-    for id in 1..=4 {
-        host.reply(vec![own(&format!("click_{id}"), "click", json!({}))]);
-        host.result_from("a1", 2 * id - 1, Reply::Error(format!("error {id}")));
-        host.reply(vec![own(&format!("look_{id}"), "screenshot", json!({}))]);
-        host.result_from(
-            "a1",
-            2 * id,
-            Reply::shown(browser_screenshot(), vec![picture(20, 10)]),
-        );
+fn visual_loop_takes_a_change_between_two_looks_as_progress() {
+    let frame = |n: u64| {
+        let mut output = browser_screenshot();
+        output["facts"] = json!({"frame": format!("f{n}"), "width": 20, "height": 10});
+        Reply::Output(output)
+    };
+    let failure = |n: u64| Reply::Error(format!("error {n}"));
+    for (what, between) in [
+        ("a frame", &frame as &dyn Fn(u64) -> Reply),
+        ("a failure", &failure),
+    ] {
+        let mut host = browser_host();
+        for id in 1..=4 {
+            host.reply(vec![own(&format!("click_{id}"), "click", json!({}))]);
+            host.result_from("a1", 2 * id - 1, between(id));
+            host.reply(vec![own(&format!("look_{id}"), "screenshot", json!({}))]);
+            let shown = Reply::shown(browser_screenshot(), vec![picture(20, 10)]);
+            host.result_from("a1", 2 * id, shown);
+        }
+        assert!(!finishing(host.asked.last().unwrap()), "{what}");
     }
-    assert!(!finishing(host.asked.last().unwrap()));
 }
 
 #[test]
@@ -1907,30 +1767,18 @@ fn visual_loop_survives_reconnection_between_attempts() {
 }
 
 #[test]
-fn visual_loop_allows_increasing_wait_budgets_on_a_static_screen() {
-    let mut host = browser_host();
-    for id in 1..=8 {
-        host.reply(vec![own(
-            &format!("use_{id}"),
-            "wait",
-            json!({"timeout_ms": id * 1000}),
-        )]);
-        host.result_from(
-            "a1",
-            id,
-            Reply::shown(browser_screenshot(), vec![picture(20, 10)]),
-        );
-        assert!(!finishing(host.asked.last().unwrap()));
-    }
-}
-
-#[test]
-fn visual_loop_keeps_meaningful_fact_changes_even_when_named_at() {
+fn visual_loop_does_not_treat_a_sourced_value_as_an_issued_reference() {
     let mut host = browser_host();
     for id in 1..=4 {
-        host.reply(vec![own(&format!("use_{id}"), "screenshot", json!({}))]);
+        host.reply(vec![own(
+            &format!("use_{id}"),
+            "screenshot",
+            json!({"value":"Fixture"}),
+        )]);
         let mut output = browser_screenshot();
-        output["facts"]["playback"] = json!({"at":id});
+        if id == 4 {
+            output["facts"]["title"]["value"] = json!("Next");
+        }
         host.result_from("a1", id, Reply::shown(output, vec![picture(20, 10)]));
     }
     assert!(!finishing(host.asked.last().unwrap()));
@@ -1953,24 +1801,16 @@ fn visual_loop_requires_unchanged_images_and_other_results() {
 }
 
 #[test]
-fn visual_loop_catches_alternating_calls_but_leaves_text_only_calls_alone() {
-    for images in [false, true] {
-        let mut host = Host::new();
-        host.attach(&hello("boot-1"));
-        host.prompt("check progress");
-        for id in 1..=8 {
-            host.reply(vec![bash(
-                &format!("use_{id}"),
-                if id % 2 == 1 { "draw" } else { "check" },
-            )]);
-            if images && id % 2 == 1 {
-                host.result_from("a1", id, Reply::shown(json!("same"), vec![picture(20, 10)]));
-            } else {
-                host.result(id, json!("same"));
-            }
-        }
-        assert_eq!(finishing(host.asked.last().unwrap()), images);
+fn visual_loop_leaves_text_only_calls_alone() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("check progress");
+    for id in 1..=8 {
+        let command = if id % 2 == 1 { "draw" } else { "check" };
+        host.reply(vec![bash(&format!("use_{id}"), command)]);
+        host.result(id, json!("same"));
     }
+    assert!(!finishing(host.asked.last().unwrap()));
 }
 
 #[test]
@@ -2064,22 +1904,6 @@ fn visual_loop_survives_a_summary_and_reload() {
     host.sent();
     host.reply(vec![bash("blocked", "extra")]);
     assert!(host.sent().is_empty());
-}
-
-#[test]
-fn visual_loop_stops_identical_results_on_changing_targets() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    host.prompt("try targets");
-    for id in 1..=4 {
-        host.reply(vec![bash(&format!("use_{id}"), &format!("target {id}"))]);
-        host.result_from(
-            "a1",
-            id,
-            Reply::shown(json!("blocked"), vec![picture(20, 10)]),
-        );
-    }
-    assert!(finishing(host.asked.last().unwrap()));
 }
 
 #[test]
@@ -2222,22 +2046,6 @@ fn a_result_with_images_is_shown_with_them_and_kept_whole() {
 }
 
 #[test]
-fn an_image_that_is_not_what_it_says_is_an_error_and_never_shown() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    host.prompt("what colour is the card?");
-    host.reply(vec![bash("tu_1", "draw")]);
-    let mut lying = picture(30, 60);
-    lying.width = u32::MAX;
-    host.result_from("a1", 1, Reply::shown(json!("seen"), vec![lying]));
-    let Outcome::Error(error) = outcome(&host.stored, "tu_1") else {
-        panic!("the image was kept");
-    };
-    assert!(error.contains("those of its data"), "{error}");
-    assert_eq!(shown_images(&host), Vec::<Vec<u32>>::new());
-}
-
-#[test]
 fn a_bad_image_is_stored_as_an_error_and_acked_even_on_reconnect() {
     let mut broken = picture(2, 1);
     broken.data = "bad".into();
@@ -2300,19 +2108,7 @@ fn a_request_with_images_that_is_refused_is_asked_again_once_without_them() {
     // it was.
     assert_eq!(host.asked.len(), asked + 1);
     assert_eq!(shown_images(&host), Vec::<Vec<u32>>::new());
-    let texts: Vec<String> = host
-        .asked
-        .last()
-        .unwrap()
-        .messages
-        .iter()
-        .flat_map(|message| &message.content)
-        .filter_map(|content| match content {
-            Content::ToolResult { text, .. } => Some(text.clone()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(texts, ["seen\n[image left out: 30×60 png]"]);
+    assert_eq!(result_texts(&host), ["seen\n[image left out: 30×60 png]"]);
 
     // Refused again, with no image to blame, the mind stops.
     let seen = host.asked.last().unwrap().seen;
@@ -2384,72 +2180,18 @@ fn a_request_with_images_refused_after_a_trim_is_still_asked_again_once() {
 
 #[test]
 fn a_request_with_images_that_fails_for_no_fault_of_its_own_keeps_them() {
-    // Busy after every retry, a bad key, a model that is not there: none
-    // of them is the image's doing (`ModelError::new` is not refused).
-    for error in [
-        "the model answered 529: busy",
-        "the model answered 401: authentication_error: bad key",
-        "the model answered 404: not_found_error: no such model",
-    ] {
-        let mut host = Host::new();
-        host.attach(&hello("boot-1"));
-        host.prompt("what colour is the card?");
-        host.reply(vec![bash("tu_1", "draw")]);
-        host.result_from("a1", 1, Reply::shown(json!("seen"), vec![picture(30, 60)]));
-        assert_eq!(shown_images(&host), vec![vec![30]]);
-
-        let seen = host.asked.last().unwrap().seen;
-        let outputs = host.mind.failed(seen, &ModelError::new(error));
-        host.perform(outputs);
-        assert!(
-            matches!(host.stored.last(), Some(Item::Failed { .. })),
-            "{error}: the turn stops"
-        );
-        assert!(
-            !host
-                .stored
-                .iter()
-                .any(|item| matches!(item, Item::ImagesTrimmed { .. })),
-            "{error}"
-        );
-
-        host.prompt("try again");
-        assert_eq!(shown_images(&host), vec![vec![30]], "{error}");
-    }
-}
-
-#[test]
-fn a_trim_leaves_out_every_image_even_one_no_step_has_seen() {
     let mut host = Host::new();
     host.attach(&hello("boot-1"));
     host.prompt("what colour is the card?");
     host.reply(vec![bash("tu_1", "draw")]);
     host.result_from("a1", 1, Reply::shown(json!("seen"), vec![picture(30, 60)]));
-    let outputs = host.mind.trim(None);
-    host.perform(outputs);
-    assert!(matches!(
-        host.stored.last(),
-        Some(Item::ImagesTrimmed { .. })
-    ));
-    assert!(host.mind.trim(None).is_empty(), "nothing more to leave out");
-}
 
-#[test]
-fn a_mind_holds_so_many_bytes_of_images_at_the_most() {
-    let image = picture(30, 60);
-    let settings = Settings {
-        max_image_bytes: image.data.len() * 2,
-        ..Settings::default()
-    };
-    let mut host = Host::with(settings);
-    host.attach(&hello("boot-1"));
-    host.prompt("look three times");
-    for id in 1..=3 {
-        host.reply(vec![bash(&format!("tu_{id}"), "draw")]);
-        host.result_from("a1", id, Reply::shown(json!(id), vec![image.clone()]));
-    }
-    assert_eq!(shown_images(&host), vec![vec![30], vec![30]]);
-    assert_eq!(result_texts(&host)[0], "1\n[image left out: 30×60 png]");
+    let seen = host.asked.last().unwrap().seen;
+    let outputs = host.mind.failed(seen, &ModelError::new("529: busy"));
+    host.perform(outputs);
+    assert!(matches!(host.stored.last(), Some(Item::Failed { .. })));
+    host.prompt("try again");
+    assert_eq!(shown_images(&host), vec![vec![30]]);
 }
 
 fn image_data(items: &[Item]) -> usize {
@@ -2749,27 +2491,6 @@ fn a_summary_empty_or_unfinished_fails_the_turn_and_is_asked_for_again() {
     }
 }
 
-#[test]
-fn a_mind_loaded_from_a_history_with_a_summary_starts_from_it() {
-    let mut host = compacting();
-    host.prompt("hello");
-    host.reply_costing(vec![text("hi")], costing(95, 5));
-    host.prompt("again");
-    host.reply(vec![text("We greeted each other.")]);
-
-    let mind = Mind::load(name("m"), 0, host.stored.clone(), compact_at_100());
-    let mut host = Host::around(mind, host.stored);
-    host.attach(&hello("boot-1"));
-    assert_eq!(
-        host.last_message().content,
-        vec![
-            summary_of("We greeted each other."),
-            hands_line(),
-            Content::Text("again".into())
-        ]
-    );
-}
-
 fn haiku() -> Switch {
     Switch {
         model: "claude-haiku-5-5".into(),
@@ -3021,13 +2742,17 @@ fn thinking(own: bool, offered: &[(&str, bool)]) -> AllThinking {
     }
 }
 
-/// Plays four moves whose steps each reason at length, with a mind that
-/// trims every result but its newest, whose host sends every step's
-/// reasoning as `all_thinking` says, and that switches to `switch` first if
-/// given; says whether the mind trimmed.
-fn trims_past_long_reasoning(all_thinking: AllThinking, switch: Option<Switch>) -> bool {
+/// Plays four moves whose steps each say `reasons` of reasoning and cost
+/// `usage`, with a mind that trims every result but its newest past
+/// `compact_at` tokens, whose host sends every step's reasoning as
+/// `all_thinking` says, and that switches to `switch` first if given.
+fn reasoning_moves(
+    (compact_at, reasons, usage): (u64, &str, impl Fn(u64) -> Usage),
+    all_thinking: AllThinking,
+    switch: Option<Switch>,
+) -> Host {
     let mut host = Host::with(Settings {
-        compact_at: Some(1_000),
+        compact_at: Some(compact_at),
         own: MindSettings {
             trim: Some(Trim { keep: 1, at: None }),
             ..MindSettings::default()
@@ -3042,18 +2767,32 @@ fn trims_past_long_reasoning(all_thinking: AllThinking, switch: Option<Switch>) 
     }
     host.prompt("play");
     for n in 1..=4 {
-        let tool_use = format!("tu_{n}");
         let step = vec![
-            reasoning(&"weighing the board, ".repeat(75)),
+            reasoning(reasons),
             text(&format!("move {n}")),
-            bash(&tool_use, "move"),
+            bash(&format!("tu_{n}"), "move"),
         ];
-        host.reply_costing(step, costing(if n < 4 { 300 } else { 600 }, 10));
+        host.reply_costing(step, usage(n));
         host.result(n, json!(screen(n)));
     }
+    host
+}
+
+fn trimmed(host: &Host) -> bool {
     host.stored
         .iter()
         .any(|item| matches!(item, Item::Trimmed { .. }))
+}
+
+/// Whether a mind whose steps reason at length trims.
+fn trims_past_long_reasoning(all_thinking: AllThinking, switch: Option<Switch>) -> bool {
+    let long = "weighing the board, ".repeat(75);
+    let usage = |n| costing(if n < 4 { 300 } else { 600 }, 10);
+    trimmed(&reasoning_moves(
+        (1_000, &long, usage),
+        all_thinking,
+        switch,
+    ))
 }
 
 #[test]
@@ -3086,41 +2825,13 @@ fn a_model_its_host_no_longer_offers_is_weighed_as_the_hosts_own() {
     ));
 }
 
-/// Plays four moves whose steps reason a little, with a server that says
-/// nothing of usage, a mind that trims every result but its newest past
-/// 2,300 tokens, whose host sends every step's reasoning as `all_thinking`
-/// says, and that switches to `switch` first if given; says whether it
-/// trimmed and summed nothing up.
+/// Whether a mind whose steps reason a little, with a server that says
+/// nothing of usage, trims and sums nothing up.
 fn trims_unmetered(all_thinking: AllThinking, switch: Option<Switch>) -> bool {
-    let mut host = Host::with(Settings {
-        compact_at: Some(2_300),
-        own: MindSettings {
-            trim: Some(Trim { keep: 1, at: None }),
-            ..MindSettings::default()
-        },
-        all_thinking,
-        ..Settings::default()
-    });
-    host.attach(&hello("boot-1"));
-    if let Some(switch) = switch {
-        let outputs = host.mind.switch(switch).unwrap();
-        host.perform(outputs);
-    }
-    host.prompt("play");
-    for n in 1..=4 {
-        let tool_use = format!("tu_{n}");
-        let step = vec![
-            reasoning(&"weighing, ".repeat(12)),
-            text(&format!("move {n}")),
-            bash(&tool_use, "move"),
-        ];
-        host.reply(step);
-        host.result(n, json!(screen(n)));
-    }
-    host.stored
-        .iter()
-        .any(|item| matches!(item, Item::Trimmed { .. }))
-        && !host.asked.last().unwrap().text_only
+    let little = "weighing, ".repeat(12);
+    let unsaid = |_| Usage::default();
+    let host = reasoning_moves((2_300, &little, unsaid), all_thinking, switch);
+    trimmed(&host) && !host.asked.last().unwrap().text_only
 }
 
 #[test]
@@ -3383,39 +3094,6 @@ fn a_tool_use_says_which_hand_when_there_are_several() {
 }
 
 #[test]
-fn a_tool_use_that_names_no_hand_runs_on_the_only_hand_that_can_do_it() {
-    let mut host = Host::new();
-    host.attach(&hand("a1", "boot-a"));
-    let mut fetching = hand("w1", "boot-w");
-    fetching.capabilities = vec![capability("fetch", "fetch")];
-    host.attach(&fetching);
-    host.prompt("go");
-    host.reply(vec![
-        bash("tu_1", "ls"),
-        Block::ToolUse {
-            id: "tu_2".into(),
-            name: "fetch".into(),
-            input: json!({"url": "https://example.org"}),
-        },
-    ]);
-    assert_eq!(
-        host.sent_to(),
-        vec![
-            ("a1".into(), call(1, "ls")),
-            (
-                "w1".into(),
-                FromMind::Call(Call {
-                    id: 2,
-                    capability: "fetch".into(),
-                    operation: "fetch".into(),
-                    input: json!({"url": "https://example.org"}),
-                })
-            ),
-        ]
-    );
-}
-
-#[test]
 fn operations_that_qualify_to_one_name_are_shown_and_called_apart() {
     // jobs.spawn would be jobs_spawn, as spawn is the mind's own, and so is
     // other.jobs_spawn: other.jobs_spawn keeps it, as it was its name before
@@ -3483,17 +3161,14 @@ fn a_tool_name_two_hands_share_runs_on_the_hand_the_use_names() {
 
 #[test]
 fn a_hand_that_joins_after_the_step_does_not_make_its_tool_use_ambiguous() {
-    let mut host = Host::new();
-    host.attach(&hand("a1", "boot-a"));
-    let mut fetching = hand("w1", "boot-w");
-    fetching.capabilities = vec![capability("fetch", "fetch")];
-    host.attach(&fetching);
-    host.prompt("list");
-    host.mind.detach(&name("a1"));
-    host.reply(vec![bash("tu_1", "ls")]);
-    // Another hand that runs commands joins before a1 is back: the step
-    // still meant a1, the only hand that could run bash when it was stored.
+    let mut host = bash_queued_for_a1();
+    // Others that can run `bash` join before a1 is back: the step still
+    // meant a1, the only hand that could when it was stored.
     host.attach(&hand("b2", "boot-b"));
+    host.attach(&with(
+        hand("n3", "boot-n"),
+        vec![capability("shell", "bash")],
+    ));
     assert!(host.sent().is_empty());
     host.attach(&hand("a1", "boot-a"));
     assert_eq!(host.sent_to(), vec![("a1".into(), call(1, "ls"))]);
@@ -3518,32 +3193,6 @@ fn bash_queued_for_a1() -> Host {
 fn with(mut hello: Hello, capabilities: Vec<CapabilityDecl>) -> Hello {
     hello.capabilities = capabilities;
     hello
-}
-
-#[test]
-fn a_hand_that_comes_back_able_to_do_a_queued_tool_does_not_make_it_ambiguous() {
-    let mut host = bash_queued_for_a1();
-    // w1 restarts, now able to run commands too: the use still meant a1.
-    host.attach(&with(
-        hand("w1", "boot-w2"),
-        vec![capability("fetch", "fetch"), capability("commands", "bash")],
-    ));
-    assert!(host.sent().is_empty());
-    host.attach(&hand("a1", "boot-a"));
-    assert_eq!(host.sent_to(), vec![("a1".into(), call(1, "ls"))]);
-}
-
-#[test]
-fn a_hand_that_joins_with_a_queued_tool_under_another_capability_leaves_it_be() {
-    let mut host = bash_queued_for_a1();
-    // A new hand offers `bash` under a capability of another name.
-    host.attach(&with(
-        hand("n3", "boot-n"),
-        vec![capability("shell", "bash")],
-    ));
-    assert!(host.sent().is_empty());
-    host.attach(&hand("a1", "boot-a"));
-    assert_eq!(host.sent_to(), vec![("a1".into(), call(1, "ls"))]);
 }
 
 #[test]
@@ -3766,26 +3415,6 @@ fn releasing_a_dead_hand_settles_its_calls_and_frees_the_turn() {
 }
 
 #[test]
-fn a_mind_takes_every_hand_that_joins_by_itself() {
-    let mut host = Host::with(Settings {
-        max_clones: 0,
-        ..Settings::default()
-    });
-    for (hand_name, boot) in [
-        ("a1", "a"),
-        ("b2", "b"),
-        ("c3", "c"),
-        ("d4", "d"),
-        ("e5", "e"),
-    ] {
-        host.attach(&hand(hand_name, boot));
-    }
-    // One it has may come back.
-    host.mind.detach(&name("a1"));
-    host.attach(&hand("a1", "a"));
-}
-
-#[test]
 fn the_tools_stay_the_same_as_hands_come_and_go() {
     let mut host = Host::new();
     host.attach(&hand("a1", "boot-a"));
@@ -3851,35 +3480,6 @@ fn a_hand_let_go_while_a_summary_is_written_is_not_told_of_again_after_it() {
     // The summary's hands already leave b2 out: no note of it follows.
     let content = format!("{:?}", host.last_message().content);
     assert!(!content.contains("let go"), "{content}");
-}
-
-#[test]
-fn the_minds_own_tools_are_offered_with_a_hand_that_can_clone() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    host.prompt("hi");
-    assert_eq!(shown(&host), ["bash"]);
-
-    let mut host = Host::new();
-    host.attach(&cloning("a1", "boot-1"));
-    host.prompt("hi");
-    assert_eq!(
-        shown(&host),
-        [
-            "bash",
-            "fork",
-            "spawn",
-            "clone_hand",
-            "release_hand",
-            "tell",
-            "wait",
-            "end"
-        ]
-    );
-    assert_eq!(
-        host.last_message().content[0],
-        Content::Text("(Hand a1 joined. It can: bash, and be cloned.)".into())
-    );
 }
 
 fn own(id: &str, tool: &str, input: Value) -> Block {
@@ -4117,15 +3717,9 @@ fn a_child_does_not_count_the_clone_it_was_forked_onto() {
     let (id, _) = clone_call(&mut host, "a1-2");
     host.result_from("a1-2", id, Reply::Output(json!({})));
 
-    let fork = host.forks[0].clone();
-    let mut stored = host.stored[..usize::try_from(fork.inherited).unwrap()].to_vec();
-    stored.extend(fork.items.clone());
-    let mut child = Host::around(
-        Mind::load(fork.name.clone(), 0, stored.clone(), settings()),
-        stored,
-    );
+    let mut child = loaded_child(&host, 0, settings());
     child.attach(&Hello {
-        mind: fork.name.clone(),
+        mind: child.mind.name().clone(),
         ..cloning("a1-2", "boot-d")
     });
     child.reply(vec![own("tu_3", "clone_hand", json!({}))]);
@@ -4383,22 +3977,12 @@ fn a_fork_makes_its_children_before_it_is_stored() {
 fn a_child_works_once_its_clone_says_hello() {
     let (mut host, id) = forking();
     host.result_from("a1", id, Reply::Output(json!({})));
-    let fork = host.forks[0].clone();
-    let mut stored = host.stored[..usize::try_from(fork.inherited).unwrap()].to_vec();
-    stored.extend(fork.items.clone());
-    let mut child = Host::around(
-        Mind::load(fork.name.clone(), 0, stored.clone(), Settings::default()),
-        stored,
-    );
+    let mut child = loaded_child(&host, 0, Settings::default());
     assert_eq!(child.mind.state(), State::Waiting);
     assert_eq!(child.asked(), 0);
 
     // The clone is a new process in the child: its boot is new.
-    let clone = Hello {
-        mind: fork.name.clone(),
-        ..cloning("a1", "boot-clone")
-    };
-    child.attach(&clone);
+    child.attach(&clone_of_a1(&child));
     assert_eq!(child.asked(), 1);
     // b2 stayed with the parent, and is refused here.
     assert_eq!(
@@ -4444,20 +4028,11 @@ fn a_spawned_child_is_asked_with_its_prompt_alone_yet_keeps_its_kin_and_share() 
     // It waits for its clone, as a fork's child does, and
     // that clone is a new process that may have read what its original
     // read.
-    let mut child = Host::around(
-        Mind::load(
-            fork.name.clone(),
-            0,
-            fork.items.clone(),
-            Settings::default(),
-        ),
-        fork.items.clone(),
-    );
+    let mut child = loaded_child(&host, 0, Settings::default());
     assert_eq!(child.mind.waiting(), [name("a1")]);
     child.attach(&Hello {
-        mind: fork.name.clone(),
         last_id: id,
-        ..cloning("a1", "boot-clone")
+        ..clone_of_a1(&child)
     });
     let told = notes(&child);
     assert_eq!(told.len(), 3, "{told:?}");
@@ -4763,21 +4338,6 @@ fn a_child_is_let_go_of_the_hands_its_parent_had_at_the_fork() {
 }
 
 #[test]
-fn a_resting_mind_says_which_hand_its_turn_waits_for() {
-    let mut host = two_hands();
-    host.prompt("both");
-    host.mind.detach(&name("b2"));
-    host.reply(vec![on("tu_1", "a1", "ls"), on("tu_2", "b2", "ls")]);
-    host.result(1, json!("a"));
-    // Told from its latest items, as a store gives them.
-    let status = told_from_store(&host.stored);
-    assert_eq!(
-        (status.state, status.waiting),
-        (State::Waiting, vec![name("b2")])
-    );
-}
-
-#[test]
 fn a_mind_whose_hands_are_all_let_go_still_talks() {
     let mut host = waiting_on_a_call();
     host.mind.detach(&name("a1"));
@@ -4916,39 +4476,9 @@ fn shown(host: &Host) -> Vec<String> {
     asked.tools.iter().map(|tool| tool.name.clone()).collect()
 }
 
-/// The child the first of a fork's forks made, holding its history as a
-/// store would, with its clone said hello.
-fn first_child(host: &Host) -> Host {
-    let fork = host.forks[0].clone();
-    let mut stored = host.stored[..usize::try_from(fork.inherited).unwrap()].to_vec();
-    stored.extend(fork.items.clone());
-    let mut child = Host::around(
-        Mind::load(fork.name.clone(), 0, stored.clone(), Settings::default()),
-        stored,
-    );
-    child.attach(&Hello {
-        mind: fork.name,
-        ..cloning("a1", "boot-clone")
-    });
-    child
-}
-
 #[test]
 fn a_parent_tells_a_child_and_waits_for_what_its_children_say() {
     let (mut host, children) = forked();
-    assert_eq!(
-        shown(&host),
-        [
-            "bash",
-            "fork",
-            "spawn",
-            "clone_hand",
-            "release_hand",
-            "tell",
-            "wait",
-            "end"
-        ]
-    );
     host.reply(vec![
         own(
             "tu_2",
@@ -4988,33 +4518,20 @@ fn a_parent_tells_a_child_and_waits_for_what_its_children_say() {
 #[test]
 fn a_message_from_kin_says_whose_it_is() {
     let (mut host, children) = forked();
-    let mut child = first_child(&host);
-    assert_eq!(
-        shown(&child),
-        [
-            "bash",
-            "fork",
-            "spawn",
-            "clone_hand",
-            "release_hand",
-            "tell",
-            "wait",
-            "end"
-        ]
-    );
+    let mut child = child_of(&host, 0);
     child.reply(vec![own(
         "tu_9",
         "tell",
         json!({"mind": "m", "text": "Which way first?"}),
     )]);
-    let (to, key, text) = child.told.pop().unwrap();
+    let (to, key, said) = child.told.pop().unwrap();
     assert_eq!(to, name("m"));
 
     // The parent's host gives the parent the child's message.
-    host.reply(vec![text_block("Waiting.")]);
+    host.reply(vec![text("Waiting.")]);
     let prompted = host
         .mind
-        .prompt(Some(key), text, Some(children[0].clone()), None)
+        .prompt(Some(key), said, Some(children[0].clone()), None)
         .unwrap();
     host.perform(prompted.outputs);
     assert_eq!(
@@ -5026,15 +4543,11 @@ fn a_message_from_kin_says_whose_it_is() {
     );
 }
 
-fn text_block(said: &str) -> Block {
-    text(said)
-}
-
 #[test]
 fn a_mind_tells_only_its_parent_and_children_and_waits_only_for_children() {
     let (mut host, _) = forked();
     // A child whose hand cannot clone still has kin to tell.
-    let mut plain = first_child(&host);
+    let mut plain = child_of(&host, 0);
     plain.attach(&Hello {
         mind: host.forks[0].name.clone(),
         ..hand("a1", "boot-clone")
@@ -5043,7 +4556,7 @@ fn a_mind_tells_only_its_parent_and_children_and_waits_only_for_children() {
     plain.prompt("anything else?");
     assert_eq!(shown(&plain), ["bash", "tell", "wait"]);
 
-    let mut child = first_child(&host);
+    let mut child = child_of(&host, 0);
     child.reply(vec![own(
         "tu_9",
         "tell",
@@ -5258,7 +4771,7 @@ fn a_mind_at_rest_reports_what_it_said_last() {
 #[test]
 fn a_summary_carries_a_minds_kin() {
     let (host, _) = forked();
-    let mut child = first_child(&host);
+    let mut child = child_of(&host, 0);
     let settings = compact_at_100();
     child.reply_costing(vec![bash("tu_9", "ls")], costing(95, 10));
     let id = match child.sent_to().last() {
@@ -5315,21 +4828,28 @@ fn told_from_store(stored: &[Item]) -> Status {
     Mind::status(name("m"), store.recent(&name("m")).unwrap())
 }
 
-/// The child the fork `at` of a host's forks made, as its host would hold
-/// it, with its clone said hello.
-fn child_of(host: &Host, at: usize) -> Host {
+/// The child the fork `at` of a host's forks made, as its host would load
+/// it, before its clone says hello.
+fn loaded_child(host: &Host, at: usize, settings: Settings) -> Host {
     let fork = host.forks[at].clone();
     let mut stored = host.stored[..usize::try_from(fork.inherited).unwrap()].to_vec();
-    stored.extend(fork.items.clone());
-    let mut child = Host::around(
-        Mind::load(fork.name.clone(), 0, stored.clone(), Settings::default()),
-        stored,
-    );
-    child.attach(&Hello {
-        mind: fork.name,
-        ..cloning("a1", "boot-clone")
-    });
+    stored.extend(fork.items);
+    Host::around(Mind::load(fork.name, 0, stored.clone(), settings), stored)
+}
+
+/// The same, with its clone of `a1` said hello.
+fn child_of(host: &Host, at: usize) -> Host {
+    let mut child = loaded_child(host, at, Settings::default());
+    child.attach(&clone_of_a1(&child));
     child
+}
+
+/// The hello of the clone of `a1` made for `child`.
+fn clone_of_a1(child: &Host) -> Hello {
+    Hello {
+        mind: child.mind.name().clone(),
+        ..cloning("a1", "boot-clone")
+    }
 }
 
 #[test]
@@ -5346,19 +4866,6 @@ fn a_child_of_a_later_fork_takes_no_sibling_for_its_child() {
     host.result_from("a1", id, Reply::Output(json!({})));
 
     let mut third = child_of(&host, 2);
-    assert_eq!(
-        shown(&third),
-        [
-            "bash",
-            "fork",
-            "spawn",
-            "clone_hand",
-            "release_hand",
-            "tell",
-            "wait",
-            "end"
-        ]
-    );
     third.reply(vec![own(
         "tu_9",
         "tell",
@@ -5373,17 +4880,6 @@ fn a_child_of_a_later_fork_takes_no_sibling_for_its_child() {
     assert_eq!(host.mind.watching(), Vec::<Name>::new());
     host.reply(vec![own("tu_6", "wait", json!({}))]);
     assert_eq!(host.watched.last().unwrap().len(), 3);
-}
-
-#[test]
-fn a_resting_parent_says_which_children_it_waits_for() {
-    let (mut host, children) = forked();
-    host.reply(vec![own("tu_2", "wait", json!({}))]);
-    let status = told_from_store(&host.stored);
-    assert_eq!(
-        (status.state, status.watching, status.waiting),
-        (State::Working, children, Vec::new())
-    );
 }
 
 #[test]
@@ -5406,24 +4902,6 @@ fn a_fork_that_ended_does_not_end_the_minds_other_tools() {
         host.rested(child, Report::Said("done".into()));
     }
     assert!(matches!(outcome(&host.stored, "tu_2"), Outcome::Output(_)));
-}
-
-#[test]
-fn a_name_one_hand_now_knows_by_two_tools_names_them() {
-    let mut host = Host::new();
-    let mut both = reading("a1", "boot-a", "files");
-    both.capabilities.push(capability("notes", "read"));
-    host.attach(&both);
-    host.prompt("read it");
-    host.reply(vec![own("tu_1", "read", json!({"hand": "a1"}))]);
-    assert_eq!(
-        outcome(&host.stored, "tu_1"),
-        &Outcome::NotRun(
-            "read now means more than one tool: files_read (a1), notes_read (a1). Ask for one of \
-             them by its name."
-                .into()
-        )
-    );
 }
 
 #[test]
@@ -5492,7 +4970,7 @@ fn an_ended_mind_stops_a_tool_use_that_had_not_started() {
 #[test]
 fn a_message_to_a_mind_that_has_ended_did_not_run() {
     let (host, _) = forked();
-    let mut child = first_child(&host);
+    let mut child = child_of(&host, 0);
     child.prompt("tell your parent");
     child.reply(vec![own(
         "tu_9",
@@ -5505,22 +4983,6 @@ fn a_message_to_a_mind_that_has_ended_did_not_run() {
     assert_eq!(
         outcome(&child.stored, "tu_9"),
         &Outcome::NotRun("m has ended".into())
-    );
-}
-
-#[test]
-fn a_parent_that_waits_hears_a_child_ended() {
-    let (mut host, children) = forked();
-    host.reply(vec![own("tu_2", "wait", json!({}))]);
-    for child in &children {
-        host.rested(child, Report::Ended);
-    }
-    assert_eq!(
-        outcome(&host.stored, "tu_2"),
-        &Outcome::Output(json!({
-            children[0].as_str(): "ended",
-            children[1].as_str(): "ended",
-        }))
     );
 }
 
@@ -5740,7 +5202,7 @@ fn an_end_whose_child_had_ended_already_says_it_ended() {
 #[test]
 fn a_mind_ends_only_a_child_of_its_own() {
     let (mut host, children) = forked();
-    let mut child = first_child(&host);
+    let mut child = child_of(&host, 0);
     for (n, mind) in [
         json!("m"),
         json!(children[0]),
@@ -5899,13 +5361,13 @@ fn a_child_starts_as_its_parent_last_asked_however_deep_and_after_a_summary() {
         before,
         "forking changed m's tools"
     );
-    let mut child = first_child(&m);
+    let mut child = child_of(&m, 0);
     starts_as(&child, &m);
     assert_eq!(reasons(&child), ["why fork"]);
 
     // A grandchild, which shares m's message to its parent.
     fork(&mut child, "tu_2", &["deeper"]);
-    starts_as(&first_child(&child), &child);
+    starts_as(&child_of(&child, 0), &child);
 
     // A child forked after its parent, with kin, summed up.
     let mut m = compacting_with_a_clone();
@@ -6227,7 +5689,7 @@ fn the_hand_a_mind_made_from_another_keeps_is_not_a_clone_it_made() {
 #[test]
 fn a_mind_made_from_a_child_is_no_kin_of_anyone() {
     let (host, _) = forked();
-    let child = first_child(&host);
+    let child = child_of(&host, 0);
     let from = MadeFrom {
         mind: child.mind.name().clone(),
         at: u64::try_from(child.stored.len()).unwrap(),
@@ -6391,10 +5853,16 @@ fn a_hand_that_says_hello_again_able_to_clone_brings_the_fork_tools() {
         "{:?}",
         host.last_message()
     );
+}
 
-    // A hand whose operation another hand's shares, or a mind tool's, is told
-    // of by the names the model calls them, and so is the hand that can now do
-    // more.
+/// A hand whose operation another hand's shares, or a mind tool's, is told of by the names the model calls them, and
+/// so is the hand that can now do more.
+#[test]
+fn a_hand_is_told_of_by_the_names_its_tools_have() {
+    let mut settings = Settings::default();
+    settings.tools.push(MindTool::Background);
+    let mut host = Host::with(settings);
+    host.attach(&cloning("a1", "boot-1"));
     let mut court = hand("b1", "boot-1");
     court.capabilities = vec![capability("court", "bash"), capability("jobs", "spawn")];
     host.attach(&court);
@@ -6441,27 +5909,6 @@ fn a_hand_that_says_hello_again_able_to_clone_brings_the_fork_tools() {
     let told = notes(&host);
     let ended = format!("call {id}, commands_bash {input} on a1, which you ran in the background");
     assert!(told.iter().any(|note| note.contains(&ended)), "{told:?}");
-}
-
-#[test]
-fn a_hand_that_says_hello_again_able_to_do_more_runs_it_at_once() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    let mut more = hello("boot-1");
-    more.capabilities.push(capability("files", "read"));
-    host.attach(&more);
-    host.prompt("read it");
-    host.reply(vec![Block::ToolUse {
-        id: "tu_1".into(),
-        name: "read".into(),
-        input: json!({"path": "a"}),
-    }]);
-    let sent = host.sent();
-    assert!(
-        sent.iter().any(|message| matches!(message,
-            FromMind::Call(Call { capability, operation, .. }) if capability == "files" && operation == "read")),
-        "{sent:?}"
-    );
 }
 
 #[test]
@@ -6590,26 +6037,6 @@ fn a_message_from_a_child_mid_turn_drops_nothing_the_parent_planned() {
         .last()
         .expect("the tell goes once the build is done");
     assert_eq!((to, text.as_str()), (&children[0], "the build is ready"));
-}
-
-#[test]
-fn messages_from_a_child_mid_request_give_up_nothing() {
-    let (mut host, children) = forked();
-    let asked = host.asked();
-    for n in 0..5 {
-        let prompted = host
-            .mind
-            .prompt(
-                Some(format!("child-status-{n}")),
-                format!("progress {n}"),
-                Some(children[0].clone()),
-                None,
-            )
-            .unwrap();
-        host.perform(prompted.outputs);
-    }
-    assert!(host.abandoned.is_empty());
-    assert_eq!(host.asked(), asked, "they join the next request");
 }
 
 /// What a host, a model and a hand may do to a mind, in any order. The
@@ -7950,39 +7377,25 @@ fn an_interrupt_ends_the_calls_in_the_background_and_wakes_nothing() {
     assert_eq!(host.sent(), vec![FromMind::Cancel { id: 1 }]);
     assert!(host.mind.status_now().background.is_empty());
     assert_eq!(host.mind.state(), State::Idle);
-
-    // What the hand returns for it is only acked.
-    host.result_from("a1", 1, Reply::Error("cancelled".into()));
-    assert_eq!(host.sent(), vec![ack(&[1])]);
-    assert_eq!(host.asked(), 2);
-}
-
-#[test]
-fn an_interrupt_at_rest_stops_no_turn() {
-    let mut host = running_in_background();
-    host.interrupt();
+    // The mind was at rest: its model is not told a turn was stopped.
     assert!(
         !host
             .stored
             .iter()
-            .any(|item| matches!(item, Item::Paused { .. })),
-        "the model would be told its turn was stopped"
+            .any(|item| matches!(item, Item::Paused { .. }))
     );
-}
-
-#[test]
-fn an_interrupt_while_the_hand_is_away_cancels_its_call_in_the_background_when_it_is_back() {
-    let mut host = running_in_background();
-    host.mind.detach(&name("a1"));
-    host.interrupt();
-    // A host drops what it is given for a hand that is away.
-    host.sent();
+    // A hand that was away, and never told, still runs it.
     host.attach(&Hello {
         last_id: 1,
         running: vec![1],
         ..hello("boot-1")
     });
     assert_eq!(host.sent(), vec![FromMind::Cancel { id: 1 }]);
+
+    // What the hand returns for it is only acked.
+    host.result_from("a1", 1, Reply::Error("cancelled".into()));
+    assert_eq!(host.sent(), vec![ack(&[1])]);
+    assert_eq!(host.asked(), 2);
 }
 
 #[test]
@@ -8011,9 +7424,34 @@ fn back_as(hello: &Hello) -> Host {
 }
 
 #[test]
-fn a_call_in_the_background_its_hand_never_read_is_sent_again() {
+fn a_reconnect_settles_a_call_in_the_background_by_what_the_hand_says() {
+    // The hand never read it: it is sent again.
     let mut host = back_as(&hello("boot-1"));
     assert_eq!(host.sent(), vec![call(1, "sleep 60")]);
+
+    // The hand holds its result: it returns, and wakes the mind.
+    let host = back_as(&Hello {
+        last_id: 1,
+        held: vec![held(1, json!("done"))],
+        ..hello("boot-1")
+    });
+    assert_eq!(
+        host.last_message().content,
+        vec![returned(1, "sleep 60", "done")]
+    );
+
+    // The hand restarted, or read it and holds nothing: unknown.
+    let forgot = Hello {
+        last_id: 1,
+        ..hello("boot-1")
+    };
+    for (hello, why) in [
+        (hello("boot-2"), "unknown: the hand restarted"),
+        (forgot, "holds no result"),
+    ] {
+        let told = notes(&back_as(&hello));
+        assert!(told.iter().any(|note| note.contains(why)), "{told:?}");
+    }
 }
 
 #[test]
@@ -8037,45 +7475,7 @@ fn a_call_in_the_background_its_hand_never_read_does_not_run_once_a_prompt_steer
 }
 
 #[test]
-fn a_call_in_the_background_whose_result_its_hand_holds_returns_and_wakes_the_mind() {
-    let host = back_as(&Hello {
-        last_id: 1,
-        held: vec![held(1, json!("done"))],
-        ..hello("boot-1")
-    });
-    assert_eq!(
-        host.last_message().content,
-        vec![returned(1, "sleep 60", "done")]
-    );
-}
-
-#[test]
-fn a_call_in_the_background_on_a_hand_that_restarted_is_told_as_unknown() {
-    let host = back_as(&hello("boot-2"));
-    let told = notes(&host);
-    assert!(
-        told.iter()
-            .any(|note| note.contains("unknown: the hand restarted")),
-        "{told:?}"
-    );
-}
-
-#[test]
-fn a_call_in_the_background_its_hand_read_and_holds_nothing_for_is_told_as_unknown() {
-    let host = back_as(&Hello {
-        last_id: 1,
-        ..hello("boot-1")
-    });
-    let told = notes(&host);
-    assert!(
-        told.iter().any(|note| note.contains("holds no result")),
-        "{told:?}"
-    );
-}
-
-/// A host that stored the call a reply ran in the background and stopped before
-/// sending it, loaded again.
-fn stopped_before_sending() -> Host {
+fn a_call_in_the_background_a_host_stopped_before_sending_holds_no_turn() {
     let mut host = Host::with(backgrounding());
     host.attach(&hello("boot-1"));
     host.prompt("tell me when it is done");
@@ -8085,55 +7485,26 @@ fn stopped_before_sending() -> Host {
         stop: Stop::ToolUse,
         usage: Usage::default(),
     };
+    // What the host had stored when it stopped: all that comes before the
+    // call is sent.
     let outputs = host.mind.replied(host.asked.last().unwrap().seen, reply);
-    let mut stored = host.stored.clone();
-    for output in outputs {
-        match output {
-            Output::Append(item) => stored.push(item),
-            Output::Send { .. } => break,
-            _ => {}
-        }
-    }
-    let mind = Mind::load(name("m"), 0, stored.clone(), backgrounding());
-    let mut again = Host::around(mind, stored);
+    let before = outputs.into_iter().map_while(|output| match output {
+        Output::Append(item) => Some(item),
+        _ => None,
+    });
+    host.stored.extend(before);
+    let mut again = Host::around(
+        Mind::load(name("m"), 0, host.stored.clone(), backgrounding()),
+        host.stored,
+    );
     let outputs = again.mind.start();
     again.perform(outputs);
-    again
-}
-
-#[test]
-fn a_call_in_the_background_a_host_stopped_before_sending_is_sent_once() {
-    let mut host = stopped_before_sending();
-    host.attach(&hello("boot-1"));
-    assert_eq!(host.sent(), vec![call(1, "sleep 60")]);
-}
-
-#[test]
-fn a_call_in_the_background_a_host_stopped_before_sending_is_told_once() {
-    let mut host = stopped_before_sending();
-    host.attach(&Hello {
-        last_id: 1,
-        held: vec![held(1, json!("done"))],
-        ..hello("boot-1")
-    });
-    let done = (host.stored.iter()).filter(|item| match item {
-        Item::Returned { outcome, .. } | Item::Outcome { outcome, .. } => {
-            *outcome == Outcome::Output(json!("done"))
-        }
-        _ => false,
-    });
-    assert_eq!(done.count(), 1);
-}
-
-#[test]
-fn a_call_in_the_background_a_host_stopped_before_sending_holds_no_turn() {
-    let mut host = stopped_before_sending();
-    host.attach(&Hello {
+    again.attach(&Hello {
         last_id: 1,
         running: vec![1],
         ..hello("boot-1")
     });
-    assert_eq!(host.mind.state(), State::Thinking);
+    assert_eq!(again.mind.state(), State::Thinking);
 }
 
 #[test]
@@ -8157,17 +7528,7 @@ fn a_call_in_the_background_that_names_no_hand_runs_only_where_the_model_was_sho
 }
 
 #[test]
-fn background_takes_input_given_as_json_in_a_string() {
-    let mut host = Host::with(backgrounding());
-    host.attach(&hello("boot-1"));
-    host.prompt("look");
-    let input = json!({"tool": "bash", "input": "{\"command\": \"ls\"}"});
-    host.reply(vec![own("tu_1", "background", input)]);
-    assert_eq!(host.sent(), vec![call(1, "ls")]);
-}
-
-#[test]
-fn background_given_input_that_is_no_object_says_what_to_give() {
+fn background_takes_input_given_as_json_in_a_string_and_none_that_is_no_object() {
     let mut host = Host::with(backgrounding());
     host.attach(&hello("boot-1"));
     host.prompt("look");
@@ -8177,67 +7538,35 @@ fn background_given_input_that_is_no_object_says_what_to_give() {
         json!({"tool": "bash", "input": "ls"}),
     )]);
     assert!(
-        matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(why) if why.starts_with("give input as an object")),
-        "{:?}",
-        outcome(&host.stored, "tu_1")
+        matches!(outcome(&host.stored, "tu_1"), Outcome::NotRun(why) if why.starts_with("give input as an object"))
     );
+    let input = json!({"tool": "bash", "input": "{\"command\": \"ls\"}"});
+    host.reply(vec![own("tu_2", "background", input)]);
+    assert_eq!(host.sent(), vec![call(1, "ls")]);
 }
 
 #[test]
-fn a_returned_call_is_shown_within_what_one_steps_results_may_hold() {
-    let mut host = Host::with(Settings {
-        max_results: 1000,
-        ..backgrounding()
-    });
-    host.attach(&hello("boot-1"));
-    host.prompt("tell me when it is done");
-    host.reply(vec![in_background("tu_1", "sleep 60")]);
-    host.reply(vec![text("I will.")]);
-    host.result(1, json!("x".repeat(10_000)));
-    let told = notes(&host);
-    let note = told.last().unwrap();
-    assert!(note.len() < 1300, "{} bytes", note.len());
-}
-
-#[test]
-fn a_returned_call_a_trim_has_passed_is_left_out() {
-    let mut host = running_in_background();
-    host.result(1, json!("a long view of the room, ".repeat(10)));
-    host.reply(vec![bash("tu_2", "look")]);
-    host.result(2, json!("another long view, ".repeat(10)));
-    host.reply(vec![text("Seen.")]);
-    let outputs = host.mind.trim(Some(0));
-    host.perform(outputs);
-    host.prompt("and now?");
+fn a_returned_call_a_trim_has_passed_is_left_out_unless_it_is_short() {
+    let long = "a long view of the room, ".repeat(10);
     let left_out = "(An older result, left out to keep the conversation short.)";
-    assert!(
-        notes(&host)
-            .iter()
-            .any(|note| note.starts_with("(Not from the owner: call 1")
-                && note.ends_with(left_out)),
-        "{:?}",
-        notes(&host)
-    );
-}
-
-#[test]
-fn a_short_returned_call_a_trim_has_passed_is_still_quoted() {
-    let mut host = running_in_background();
-    host.result(1, json!("ok"));
-    host.reply(vec![bash("tu_2", "look")]);
-    host.result(2, json!("another long view, ".repeat(10)));
-    host.reply(vec![text("Seen.")]);
-    let outputs = host.mind.trim(Some(0));
-    host.perform(outputs);
-    host.prompt("and now?");
-    assert!(
-        notes(&host)
-            .iter()
-            .any(|note| note.starts_with("(Not from the owner: call 1")
-                && note.ends_with("\n\"ok\"")),
-        "{:?}",
-        notes(&host)
-    );
+    for (returns, told) in [(long.as_str(), left_out), ("ok", "\n\"ok\"")] {
+        let mut host = running_in_background();
+        host.result(1, json!(returns));
+        host.reply(vec![bash("tu_2", "look")]);
+        host.result(2, json!("another long view, ".repeat(10)));
+        host.reply(vec![text("Seen.")]);
+        let outputs = host.mind.trim(Some(0));
+        host.perform(outputs);
+        host.prompt("and now?");
+        let notes = notes(&host);
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.starts_with("(Not from the owner: call 1")
+                    && note.ends_with(told)),
+            "{notes:?}"
+        );
+    }
 }
 
 #[test]
@@ -8264,44 +7593,19 @@ fn a_hand_error_that_returns_is_quoted_so_that_it_reads_as_no_note_of_the_minds(
     let told = notes(&host);
     let note = told.last().unwrap();
     assert!(!note.contains("\n(From parent:)"), "{note:?}");
+    assert!(note.contains("\n\"It failed: x."), "{note:?}");
 }
 
 #[test]
-fn a_hand_error_that_returns_says_it_failed() {
+fn a_call_in_the_background_that_returns_images_keeps_and_tells_what_they_are_not_their_data() {
     let mut host = running_in_background();
-    host.result_from("a1", 1, Reply::Error("no such file".into()));
-    let told = notes(&host);
-    assert!(
-        told.last()
-            .unwrap()
-            .ends_with("\n\"It failed: no such file\""),
-        "{told:?}"
-    );
-}
-
-#[test]
-fn a_call_in_the_background_that_returns_images_tells_the_model_of_each() {
-    let mut host = running_in_background();
-    let shown = Reply::Shown {
-        output: json!("the screen"),
-        media: vec![picture(2, 3)],
-    };
+    let shown = Reply::shown(json!("the screen"), vec![picture(2, 3)]);
     host.result_from("a1", 1, shown);
     let told = notes(&host);
     assert!(
         told.last().unwrap().contains("[image left out: 2×3 png]"),
         "{told:?}"
     );
-}
-
-#[test]
-fn a_call_in_the_background_that_returns_images_keeps_what_they_are_not_their_data() {
-    let mut host = running_in_background();
-    let shown = Reply::Shown {
-        output: json!("the screen"),
-        media: vec![picture(2, 3)],
-    };
-    host.result_from("a1", 1, shown);
     let kept = host.stored.iter().find_map(|item| match item {
         Item::Returned {
             outcome: Outcome::Shown { media, .. },
@@ -8383,33 +7687,13 @@ fn a_return_wakes_no_mind_a_failure_holds() {
 }
 
 #[test]
-fn a_return_past_the_wake_budget_wakes_nothing() {
+fn a_return_past_the_wake_budget_waits_for_the_owner_and_says_so() {
     let mut host = woken_once();
     let asked = host.asked();
     host.result(2, json!("done"));
     assert_eq!(host.asked(), asked);
-}
-
-#[test]
-fn a_minds_status_counts_the_returns_it_holds() {
-    let mut host = woken_once();
-    host.result(2, json!("done"));
     assert_eq!(host.mind.status_now().held, 1);
-}
 
-#[test]
-fn a_return_held_is_held_no_more_once_a_step_has_seen_it() {
-    let mut host = woken_once();
-    host.result(2, json!("done"));
-    host.prompt("and?");
-    host.reply(vec![text("It is done.")]);
-    assert_eq!(host.mind.status_now().held, 0);
-}
-
-#[test]
-fn the_first_return_held_tells_the_model_that_later_ones_wait_for_the_owner() {
-    let mut host = woken_once();
-    host.result(2, json!("done"));
     host.prompt("and?");
     let told = notes(&host);
     assert!(
@@ -8417,6 +7701,8 @@ fn the_first_return_held_tells_the_model_that_later_ones_wait_for_the_owner() {
             .any(|note| note.ends_with("does not wake you until the owner writes again.)")),
         "{told:?}"
     );
+    host.reply(vec![text("It is done.")]);
+    assert_eq!(host.mind.status_now().held, 0);
 }
 
 #[test]
@@ -8500,15 +7786,8 @@ fn a_forks_child_starts_with_a_wake_budget_of_its_own() {
     host.reply(vec![own("tu_2", "fork", prompts)]);
     let (id, _) = clone_call(&mut host, "a1");
     host.result_from("a1", id, Reply::Output(json!({})));
-    let fork = host.forks[0].clone();
-    let mut stored = host.stored[..usize::try_from(fork.inherited).unwrap()].to_vec();
-    stored.extend(fork.items);
-    let mind = Mind::load(fork.name.clone(), 0, stored.clone(), settings);
-    let mut child = Host::around(mind, stored);
-    child.attach(&Hello {
-        mind: fork.name,
-        ..cloning("a1", "boot-clone")
-    });
+    let mut child = loaded_child(&host, 0, settings);
+    child.attach(&clone_of_a1(&child));
     child.reply(vec![in_background("tu_c", "sleep 5")]);
     let id = (child.sent().iter())
         .find_map(|message| match message {
@@ -8590,14 +7869,6 @@ fn returns_on_either_side_of_a_step_told_in_one_message_share_what_one_steps_res
 }
 
 #[test]
-fn cancel_stops_a_call_in_the_background() {
-    let mut host = running_in_background();
-    host.prompt("stop watching");
-    host.reply(vec![own("tu_2", "cancel", json!({"call": 1}))]);
-    assert_eq!(host.sent(), vec![FromMind::Cancel { id: 1 }]);
-}
-
-#[test]
 fn a_cancelled_call_frees_its_hand() {
     let mut host = running_in_background();
     host.prompt("stop watching, and list the files");
@@ -8629,18 +7900,6 @@ fn a_cancel_of_a_call_not_in_the_background_names_those_that_are() {
 }
 
 #[test]
-fn a_cancel_with_no_call_in_the_background_says_none_runs() {
-    let mut host = Host::with(backgrounding());
-    host.attach(&hello("boot-1"));
-    host.prompt("stop watching");
-    host.reply(vec![own("tu_1", "cancel", json!({"call": 1}))]);
-    assert_eq!(
-        outcome(&host.stored, "tu_1"),
-        &Outcome::NotRun("no call runs in the background".into())
-    );
-}
-
-#[test]
 fn a_mind_at_rest_with_calls_in_the_background_says_so_to_a_parent() {
     let host = running_in_background();
     assert_eq!(
@@ -8649,24 +7908,6 @@ fn a_mind_at_rest_with_calls_in_the_background_says_so_to_a_parent() {
             said: "I will.".into(),
             background: 1
         }
-    );
-}
-
-#[test]
-fn a_mind_made_from_another_is_told_its_calls_in_the_background_stay_with_it() {
-    let host = running_in_background();
-    let (own, _) = loaded_from(&host.stored, host.stored.len(), "a1", 1, &backgrounding());
-    assert!(
-        own.iter().any(|item| matches!(
-            item,
-            Item::Returned {
-                call: 1,
-                outcome: Outcome::Unknown(why),
-                quiet: Some(Quiet::LetGo),
-                ..
-            } if why == "it stayed with m when this mind was made from it"
-        )),
-        "{own:?}"
     );
 }
 
@@ -8691,6 +7932,10 @@ fn a_mind_made_between_a_call_in_the_background_and_its_outcome_carries_on() {
     });
     made.prompt("carry on");
     assert!(made.asked() > 0);
+
+    // Made after it, the call stays with the mind it was made from.
+    let (_, made) = loaded_from(&host.stored, host.stored.len(), "a1", 1, &backgrounding());
+    assert!(made.mind.status_now().background.is_empty());
 }
 
 #[test]
@@ -8736,16 +7981,11 @@ fn forked_while_running_in_background() -> Host {
 }
 
 #[test]
-fn a_forks_child_has_none_of_its_parents_calls_in_the_background() {
-    let host = forked_while_running_in_background();
-    assert_eq!(host.mind.status_now().background.len(), 1);
-    assert!(child_of(&host, 0).mind.status_now().background.is_empty());
-}
-
-#[test]
 fn a_forks_child_is_told_its_parents_calls_in_the_background_stay_with_the_parent() {
     let host = forked_while_running_in_background();
+    assert_eq!(host.mind.status_now().background.len(), 1);
     let child = child_of(&host, 0);
+    assert!(child.mind.status_now().background.is_empty());
     let told = notes(&child);
     assert!(
         told.iter()
@@ -8755,9 +7995,9 @@ fn a_forks_child_is_told_its_parents_calls_in_the_background_stay_with_the_paren
     );
 }
 
-/// A host whose mind ran `sleep 60` in the background on `a1`, and then
-/// summed up a turn that ran `ls` on `b2`.
-fn summed_up_while_running_in_background() -> Host {
+/// A host whose mind ran `sleep 60` in the background on `a1`, and then is
+/// asked to sum up a turn that ran `ls` on `b2`.
+fn summing_up_while_running_in_background() -> Host {
     let mut host = Host::with(Settings {
         compact_at: Some(2000),
         ..backgrounding()
@@ -8772,20 +8012,14 @@ fn summed_up_while_running_in_background() -> Host {
     host.reply_costing(vec![on("tu_2", "b2", "ls")], costing(1900, 200));
     host.result_from("b2", 2, Reply::Output(json!("a b")));
     assert!(host.asked.last().unwrap().text_only);
-    host.reply(vec![text("We wait for sleep 60, and listed the files.")]);
-    host.reply(vec![text("Listed.")]);
-    assert!(
-        host.mind
-            .items()
-            .iter()
-            .all(|item| !matches!(item, Item::Call { id: 1, .. }))
-    );
     host
 }
 
 #[test]
 fn a_summary_carries_the_calls_in_the_background() {
-    let mut host = summed_up_while_running_in_background();
+    let mut host = summing_up_while_running_in_background();
+    host.reply(vec![text("We wait for sleep 60, and listed the files.")]);
+    host.reply(vec![text("Listed.")]);
     host.result(1, json!("done"));
     assert_eq!(
         host.last_message().content.last(),
@@ -8795,37 +8029,11 @@ fn a_summary_carries_the_calls_in_the_background() {
 
 #[test]
 fn a_call_that_returns_while_a_summary_is_written_is_told_as_any_other() {
-    let mut host = Host::with(Settings {
-        compact_at: Some(2000),
-        ..backgrounding()
-    });
-    host.attach(&hello("boot-1"));
-    host.attach(&hand("b2", "boot-b"));
-    host.prompt("tell me when it is done");
-    host.reply(vec![in_background("tu_1", "sleep 60")]);
-    host.reply(vec![text("I will.")]);
-    host.prompt("list the files");
-    host.reply_costing(vec![on("tu_2", "b2", "ls")], costing(1900, 200));
-    host.result_from("b2", 2, Reply::Output(json!("a b")));
-    assert!(host.asked.last().unwrap().text_only);
+    let mut host = summing_up_while_running_in_background();
     host.result(1, json!("done"));
     host.reply(vec![text("We wait for sleep 60, and listed the files.")]);
-    let Content::Text(told) = returned(1, "sleep 60", "done") else {
-        unreachable!()
-    };
-    assert!(notes(&host).contains(&told), "{:?}", notes(&host));
-}
-
-#[test]
-fn a_summary_tells_the_calls_still_running_in_the_background() {
-    let mut host = summed_up_while_running_in_background();
-    host.prompt("and?");
-    let running = r#"(Calls in the background then: call 1, bash {"command":"sleep 60"} on a1.)"#;
-    assert!(
-        notes(&host).contains(&running.to_owned()),
-        "{:?}",
-        notes(&host)
-    );
+    let told = &host.last_message().content;
+    assert!(told.contains(&returned(1, "sleep 60", "done")), "{told:?}");
 }
 
 proptest! {

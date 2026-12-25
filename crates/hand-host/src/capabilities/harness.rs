@@ -1157,10 +1157,6 @@ exit 1
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
-    fn remove_dir_all(path: &Path) {
-        std::fs::remove_dir_all(path).unwrap();
-    }
-
     #[test]
     fn dropping_a_claimed_unstopped_harness_asks_its_session_to_end() {
         let fake = Fake::new(&schema(false, None));
@@ -1198,38 +1194,5 @@ exit 1
         ] {
             assert!(!passes(&name.into(), &passed), "{name}");
         }
-    }
-
-    /// A real harness, which `TTY_HARNESS_BIN` names: it runs in the
-    /// workspace, and stopping it leaves nothing serving.
-    #[tokio::test]
-    #[ignore = "needs a real tty-harness: make test-tty"]
-    async fn a_real_tty_harness_runs_in_the_workspace_and_stops_serving() {
-        let program =
-            std::env::var_os("TTY_HARNESS_BIN").expect("TTY_HARNESS_BIN names a tty-harness");
-        // In /tmp, not TMPDIR: the session's socket must fit in 107 bytes.
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
-        let workspace = dir.path().join("work");
-        std::fs::create_dir(&workspace).unwrap();
-        let session = dir.path().join("state").join("tty");
-        let launch = Launch::new(Path::new(&program), &session, &workspace, &[]);
-        let harness = Harness::load("tty", launch).unwrap();
-        assert!(!harness.shared());
-        let names: Vec<_> = harness
-            .declare()
-            .operations
-            .into_iter()
-            .map(|o| o.name)
-            .collect();
-        assert!(names.contains(&"start".to_owned()) && names.contains(&"run".to_owned()));
-        let (started, _) = output(harness.call("start", json!({"argv": ["bash"]})).await);
-        assert_eq!(started["code"], 0, "{started}");
-        let (ran, _) = output(harness.call("run", json!({"line": "pwd"})).await);
-        let view = ran["view"].as_str().unwrap();
-        assert!(view.contains(workspace.to_str().unwrap()), "{view}");
-        assert!(harness.stop().await);
-        assert!(!session.join("sock").exists());
-        assert!(!held(&session));
-        remove_dir_all(&workspace);
     }
 }

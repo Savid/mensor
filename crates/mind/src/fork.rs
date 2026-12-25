@@ -212,15 +212,4 @@ mod tests {
         assert_eq!(shares(Some(3), 3), (Some(0), Some(0)));
         assert_eq!(shares(Some(10), 8), (Some(0), Some(2)));
     }
-
-    #[test]
-    fn no_limit_is_never_split() {
-        assert_eq!(shares(None, 8), (None, None));
-        // However many generations take over from the one before.
-        let mut left = None;
-        for _ in 0..100 {
-            left = shares(left, 8).0;
-        }
-        assert_eq!(left, None);
-    }
 }

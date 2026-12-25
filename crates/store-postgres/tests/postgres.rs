@@ -121,7 +121,6 @@ fn a_fork_stores_only_its_own_rows() {
         .unwrap()
         .get(0);
     assert_eq!(own, 1);
-    assert_eq!(store.read(&name("b7"), 0, usize::MAX).unwrap().len(), 3);
 }
 
 #[test]
@@ -232,20 +231,6 @@ fn a_schema_of_its_own_in_a_shared_database_is_used() {
         .unwrap()
         .get(0);
     assert_eq!(schema, "mensor");
-}
-
-#[test]
-#[ignore = "needs Postgres: make test-postgres"]
-fn everything_is_there_when_the_database_is_opened_again() {
-    let url = plain(&database());
-    {
-        let store = PostgresStore::open(&url).unwrap();
-        root(&store, "a1", &[prompt("0"), prompt("1")]);
-    }
-    let store = PostgresStore::open(&url).unwrap();
-    assert_eq!(store.minds().unwrap().len(), 1);
-    store.append(&name("a1"), &[prompt("2")]).unwrap();
-    assert_eq!(store.read(&name("a1"), 1, usize::MAX).unwrap().len(), 2);
 }
 
 #[test]

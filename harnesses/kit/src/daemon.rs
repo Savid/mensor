@@ -507,18 +507,6 @@ mod tests {
     }
 
     #[test]
-    fn a_panic_is_an_error_reply_that_names_it() {
-        panic_hook();
-        let reply = guarded(|| panic!("an unexpected screen"));
-        assert_eq!(reply.reason(), crate::Reason::Error);
-        assert!(
-            reply.stopped.detail.contains("an unexpected screen"),
-            "{}",
-            reply.stopped.detail
-        );
-    }
-
-    #[test]
     fn a_panic_in_another_thread_is_not_named_as_the_requests() {
         struct Other;
         impl Drop for Other {

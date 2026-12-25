@@ -467,7 +467,7 @@ impl Session {
     }
 
     /// [`Session::ask`], of `session`, which is of a frame in `tab`: the tab is told of a dialog that frame opens.
-    fn ask_in<M: Method>(
+    pub(crate) fn ask_in<M: Method>(
         &self,
         watch: &mut Watch,
         tab: &Tab,
@@ -1555,6 +1555,7 @@ impl Session {
         // Without a target, any change from the page the last reply showed ends it.
         let mut first = self.shown.clone();
         first = first.filter(|first| first.target == tab.target);
+        let mut again = false;
         let [text, gone] =
             [text, gone].map(|text| text.map(|t| (t, snapshot::clean(t).to_lowercase())));
         loop {
@@ -1571,10 +1572,16 @@ impl Session {
             }
             // The snapshot reads shadow roots and names, the page's own text every line as it is laid out.
             let laid = if text.is_some() || gone.is_some() {
-                self.laid_out(&tab, &said.documents)
+                self.laid_out(&mut watch, &tab, &said.documents)
             } else {
                 None
             };
+            let current = self.tab(&tab.target);
+            if current.is_some_and(|tab| tab.dialog.is_some()) {
+                // It opened after the page was read: the next look tells it.
+                noted.append(&mut out.facts.notes);
+                continue;
+            }
             let laid = laid.map(|laid| laid.to_lowercase());
             let all = said.page.said.to_lowercase();
             let has = |t: &String| all.contains(t) || laid.as_ref().is_some_and(|l| l.contains(t));
@@ -1603,6 +1610,17 @@ impl Session {
                         return Ok(out);
                     }
                     first = now;
+                }
+                Some(_)
+                    if !again
+                        && text
+                            .as_ref()
+                            .is_some_and(|(_, sought)| !all.contains(sought)) =>
+                {
+                    // It may have come after the elements were read, so they are read once more.
+                    again = true;
+                    noted.append(&mut out.facts.notes);
+                    continue;
                 }
                 Some(met) => {
                     // Where the text is, if what is shown has it not.

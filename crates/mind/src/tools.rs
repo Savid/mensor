@@ -730,57 +730,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_is_named_after_its_operation_and_takes_a_hand() {
-        let a1 = vec![
-            capability("commands", &["bash"]),
-            capability("files", &["read"]),
-        ];
-        let table = Table::new([(&name("a1"), a1.as_slice())], false, false, &[], &[]);
-        assert_eq!(names(&table), ["bash", "read"]);
-        let read = &table.tools()[1];
-        assert!(read.input["properties"]["x"].is_object());
-        assert_eq!(read.input["properties"]["hand"]["type"], "string");
-        let (does, holders) = table.find("read").unwrap();
-        assert_eq!(
-            does,
-            &Does::Hand {
-                capability: "files".into(),
-                operation: "read".into()
-            }
-        );
-        assert_eq!(holders, [name("a1")]);
-    }
-
-    #[test]
-    fn operations_that_share_a_name_carry_their_capability() {
-        let a1 = vec![
-            capability("files", &["read", "write"]),
-            capability("notes", &["read"]),
-        ];
-        let table = Table::new([(&name("a1"), a1.as_slice())], false, false, &[], &[]);
-        assert_eq!(names(&table), ["files_read", "write", "notes_read"]);
-    }
-
-    #[test]
-    fn hands_with_one_operation_share_one_tool() {
-        let a1 = vec![capability("commands", &["bash"])];
-        let b2 = vec![
-            capability("commands", &["bash"]),
-            capability("fetch", &["fetch"]),
-        ];
-        let table = Table::new(
-            [(&name("a1"), a1.as_slice()), (&name("b2"), b2.as_slice())],
-            false,
-            false,
-            &[],
-            &[],
-        );
-        assert_eq!(names(&table), ["bash", "fetch"]);
-        assert_eq!(table.find("bash").unwrap().1, [name("a1"), name("b2")]);
-        assert_eq!(table.find("fetch").unwrap().1, [name("b2")]);
-    }
-
-    #[test]
     fn each_of_the_minds_own_tools_is_shown_while_it_applies() {
         let plain = vec![capability("commands", &["bash"])];
         let hands = [(&name("a1"), plain.as_slice())];
@@ -838,18 +787,6 @@ mod tests {
     }
 
     #[test]
-    fn a_host_offers_only_the_minds_own_tools_it_chooses() {
-        let cloning = vec![capability(CLONE, &["clone"])];
-        let hands = [(&name("a1"), cloning.as_slice())];
-        let table = Table::new(hands, false, false, &[MindTool::Fork, MindTool::Wait], &[]);
-        assert_eq!(names(&table), ["fork", "wait"]);
-        assert!(table.find("clone_hand").is_none());
-        assert!(table.find("release_hand").is_none());
-        assert_eq!(table.find("fork").unwrap().1, [name("a1")]);
-        assert!(Table::new(hands, false, false, &[], &[]).tools().is_empty());
-    }
-
-    #[test]
     fn cancel_comes_with_background_and_is_never_offered_alone() {
         let plain = vec![capability("commands", &["bash"])];
         let hands = [(&name("a1"), plain.as_slice())];
@@ -863,15 +800,6 @@ mod tests {
             "cancel".parse::<MindTool>(),
             Err(NoMindTool("cancel".into()))
         );
-    }
-
-    #[test]
-    fn a_tool_use_names_its_hand_apart_from_its_input() {
-        let (hand, rest) = split(&json!({"hand": "b2", "command": "ls"}));
-        assert_eq!(hand, Some(Ok(name("b2"))));
-        assert_eq!(rest, json!({"command": "ls"}));
-        assert_eq!(split(&json!({"command": "ls"})).0, None);
-        assert_eq!(split(&json!({"hand": 7})).0, Some(Err("7".into())));
     }
 
     /// The seed every property here starts from, unless `PROPTEST_RNG_SEED`

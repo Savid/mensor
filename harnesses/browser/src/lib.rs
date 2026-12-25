@@ -19,8 +19,6 @@ mod page;
 mod session;
 mod settle;
 mod snapshot;
-#[cfg(test)]
-mod testdir;
 mod watch;
 
 use std::path::{Path, PathBuf};

@@ -120,10 +120,12 @@ fn member(process: &Path, session: Pid) -> Option<Pid> {
     // Past its name, which may hold anything: its state, parent, group and session.
     let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_whitespace();
     let state = fields.next()?;
-    let group = fields.nth(1)?.parse().ok().and_then(Pid::from_raw)?;
+    let group = fields.nth(1)?.parse().ok()?;
     if fields.next()? != session.as_raw_nonzero().to_string() {
         return None;
     }
+    // Of one that is being reaped, Linux says -1 for both, so its group is no id.
+    let group = Pid::from_raw(group)?;
     // One whose first thread has ended is a zombie while the others run.
     let threads = || std::fs::read_dir(process.join("task")).map_or(0, Iterator::count);
     (!matches!(state, "Z" | "X") || threads() > 1).then_some(group)

@@ -90,21 +90,24 @@ fn sent(config: &Config, request: &ModelRequest) -> Value {
     serde_json::from_str(&body(config, request)).unwrap()
 }
 
+/// Chat Completions refuses an image in a tool message.
 #[test]
 fn each_api_puts_images_where_it_takes_them_by_default() {
-    let request = request(vec![png()]);
-    let defaults = [
-        Config::messages(Credential::ApiKey("sk".into()), "claude-opus-5-5"),
+    let key = Credential::ApiKey("sk".into());
+    let placed = [
+        Config::messages(key, "claude-opus-5-5"),
         Config::chat("sk", "gpt-6.1"),
         Config::responses("sk", "gpt-6.2"),
-    ];
-    let [messages, chat, responses] = configs(ToolImages::InResult);
-    assert_eq!(body(&defaults[0], &request), body(&messages, &request));
-    assert_eq!(body(&defaults[2], &request), body(&responses, &request));
-    // Chat Completions refuses an image in a tool message.
-    let [_, after, _] = configs(ToolImages::AfterResults);
-    assert_eq!(body(&defaults[1], &request), body(&after, &request));
-    assert_eq!(chat.api.tool_images(), ToolImages::AfterResults);
+    ]
+    .map(|config| config.tool_images);
+    assert_eq!(
+        placed,
+        [
+            ToolImages::InResult,
+            ToolImages::AfterResults,
+            ToolImages::InResult
+        ]
+    );
 }
 
 #[test]

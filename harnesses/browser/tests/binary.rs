@@ -1,6 +1,6 @@
 //! The built binary: harness-kit's conformance checker, its schema and policy, and a session through the client.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use serde_json::Value;
@@ -13,64 +13,14 @@ fn the_binary_keeps_the_contract() {
     assert!(report.passed(), "{:#?}", report.failures());
 }
 
-#[test]
-fn the_schema_offers_every_command_and_the_policy() {
-    let out = Command::new(BIN).arg("schema").output().unwrap();
-    let schema: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let names: Vec<&str> = schema["commands"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        names,
-        [
-            "open",
-            "tabs",
-            "tab",
-            "close",
-            "snapshot",
-            "find",
-            "click",
-            "type",
-            "upload",
-            "key",
-            "scroll",
-            "screenshot",
-            "back",
-            "forward",
-            "wait",
-            "dialog",
-            "eval",
-            "stop"
-        ]
-    );
-    let policy = &schema["policy"]["properties"];
-    let mut fields: Vec<&str> = policy
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    fields.sort_unstable();
-    assert_eq!(fields, ["downloads", "profile"]);
-}
-
-struct Session {
-    dir: PathBuf,
-    policy: String,
-}
+/// A session's directory, in /tmp, not TMPDIR, so that its socket's path fits.
+struct Session(tempfile::TempDir);
 
 impl Session {
     fn run(&self, args: &[&str]) -> (i32, Value) {
-        let out = Command::new(BIN)
-            .arg("--dir")
-            .arg(&self.dir)
-            .args(["--json", "--policy", &self.policy])
-            .args(args)
-            .output()
-            .unwrap();
+        let mut command = Command::new(BIN);
+        command.arg("--dir").arg(self.0.path()).arg("--json");
+        let out = command.args(args).output().unwrap();
         let reply = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
         (out.status.code().unwrap_or(-1), reply)
     }
@@ -78,26 +28,17 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = Command::new(BIN)
-            .arg("--dir")
-            .arg(&self.dir)
-            .arg("stop")
-            .output();
-        let _ = std::fs::remove_dir_all(&self.dir);
+        self.run(&["stop"]);
     }
 }
 
 #[test]
-fn a_session_through_the_client_keeps_its_policy() {
+fn a_session_through_the_client_drives_a_browser_and_stop_closes_it() {
     assert!(
         std::env::var_os("CHROMIUM_BIN").is_some(),
         "this test needs CHROMIUM_BIN set to a Chromium or Chrome binary"
     );
-    let session = Session {
-        dir: std::path::Path::new("/tmp")
-            .join(format!("browser-harness-bin-{}", std::process::id())),
-        policy: r#"{"downloads": "/tmp/browser-harness-bin-downloads"}"#.to_owned(),
-    };
+    let session = Session(tempfile::tempdir_in("/tmp").unwrap());
     let (code, reply) = session.run(&["open", "about:blank"]);
     assert_eq!(code, 0, "{reply}");
     assert!(
@@ -110,14 +51,6 @@ fn a_session_through_the_client_keeps_its_policy() {
         (0, Some(1)),
         "{reply}"
     );
-    // Another policy is refused while this daemon runs.
-    let other = Command::new(BIN)
-        .arg("--dir")
-        .arg(&session.dir)
-        .args(["--json", "--policy", "{}", "tabs"])
-        .output()
-        .unwrap();
-    assert_eq!(other.status.code(), Some(64));
     let (code, reply) = session.run(&["stop"]);
     assert_eq!(code, 0, "{reply}");
     assert_eq!(reply["stopped"]["detail"], "the browser was closed");

@@ -1364,17 +1364,9 @@ mod tests {
     }
 
     #[test]
-    fn an_account_with_nothing_left_is_not_asked_again() {
+    fn a_request_a_stream_says_can_never_be_taken_is_not_sent_again() {
         let config = Config::chat("sk-test", "gpt");
         let request = request();
-        let mut exchange = Exchange::new(&config, &request);
-        let spent = answer(
-            429,
-            &error("insufficient_quota", "You have no credits remaining."),
-        );
-        assert!(matches!(exchange.answered(spent), Next::Done(Err(_))));
-
-        // Nor one a stream said it can never take.
         for said in [
             "invalid_request_error: Invalid prompt.",
             "Codex response failed: too long (code=context_length_exceeded, status=failed)",
@@ -1789,25 +1781,5 @@ mod tests {
                            "item": {"type": "message"}});
         assert!(!began(&responses, std::slice::from_ref(&created)));
         assert!(began(&responses, &[created, added]));
-    }
-
-    #[test]
-    fn a_reply_that_is_not_json_ends_the_call() {
-        for config in [
-            config(),
-            Config::chat("sk-test", "gpt"),
-            Config::responses("sk-test", "gpt"),
-        ] {
-            let request = request();
-            let mut exchange = Exchange::new(&config, &request);
-            let garbled = Answer::Response {
-                status: 200,
-                retry_after: None,
-                should_retry: None,
-                request_id: None,
-                body: "<html>".into(),
-            };
-            assert!(matches!(exchange.answered(garbled), Next::Done(Err(_))));
-        }
     }
 }

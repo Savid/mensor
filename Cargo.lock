@@ -15,6 +15,7 @@ dependencies = [
  "harness-kit",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -198,6 +199,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -616,6 +618,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1049,7 +1052,6 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "clap",
- "futures-util",
  "mensor-hand",
  "mensor-hand-host",
  "mensor-mind",
@@ -1065,7 +1067,6 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
- "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
 ]
@@ -2381,6 +2382,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "unicode-width",
 ]
 

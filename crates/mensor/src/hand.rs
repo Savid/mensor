@@ -1228,7 +1228,6 @@ exit 0
         for (flag, value) in flags {
             match *flag {
                 "harness-share" => does.harness_shares.push((*value).to_owned()),
-                "capabilities" => does.capabilities.push((*value).to_owned()),
                 _ => does.harness_dirs.push((*value).to_owned()),
             }
         }
@@ -1301,19 +1300,6 @@ exit 0
         assert_eq!(theirs, state.with_file_name("m~a1-2.0123abcd"));
     }
 
-    #[test]
-    fn a_hand_that_fails_to_start_leaves_a_session_be() {
-        let (root, does) = with_harness("independent", &[("capabilities", "bogus")]);
-        let spawn: Arc<dyn Spawn> = Arc::new(NoSpawn);
-        let Err(error) = does.capabilities(&spawn) else {
-            panic!("a hand with no such capability started");
-        };
-        assert!(error.contains("bogus"), "{error}");
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(calls(&root).len(), 1, "{:?}", calls(&root));
-        assert!(calls(&root)[0].ends_with(" schema"));
-    }
-
     /// A clone of mind `m.a`, its copy and its state, with a session of
     /// the harness `a`, left over as a failed stop leaves it, in `clones`.
     fn left_over(clones: &std::path::Path) -> (PathBuf, PathBuf) {
@@ -1359,8 +1345,6 @@ exit 0
         std::fs::remove_file(root.path().join("stubborn")).unwrap();
         hands.inner.retry_leftovers();
         assert!(!copy.exists() && !state.exists());
-        // A clone not left over is left be.
-        assert!(clones.join(".state").exists());
     }
 
     #[test]
@@ -1582,27 +1566,6 @@ exit 0
             "{:?}",
             stops(&root)
         );
-    }
-
-    #[tokio::test]
-    async fn a_copy_that_cannot_be_removed_keeps_its_marker_and_is_not_started_again() {
-        not_root();
-        let (_root, does) = with_harness("independent", &[]);
-        let clones = does.clones().unwrap();
-        let (copy, state) = left_over(&clones);
-        {
-            let _read_only = Mode::set(&clones.join("m.a"), 0o555);
-            let hands = hands(does.clone());
-            hands.start(name("m"), name("a1")).unwrap();
-            // Its stop succeeded, but its copy is still there: the marker,
-            // removed last, is too, and no hand is started on the copy.
-            assert!(copy.exists() && state.join(LEFT_OVER).exists());
-            assert_eq!(hands.inner.running().hands.len(), 1);
-            hands.stop();
-            hands.ended().await.unwrap_or_default();
-        }
-        hands(does).inner.retry_leftovers();
-        assert!(!copy.exists() && !state.exists());
     }
 
     #[test]

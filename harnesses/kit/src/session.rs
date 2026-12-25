@@ -258,6 +258,8 @@ pub(crate) fn processes() -> impl Iterator<Item = Process> {
             session: next()?,
         })
     })
+    // One that is being reaped is of no group, for which Linux says -1.
+    .filter(|process| process.group >= 0)
 }
 
 /// Kills each of `found` with its whole process group, so that none starts another meanwhile. One in this process's own
@@ -457,10 +459,8 @@ mod tests {
         let me = Record::mine().unwrap();
         assert!(me.alive());
         assert_eq!(me.nonce.len(), 32);
-        let dir = std::path::Path::new("/tmp")
-            .join(format!("harness-kit-session-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let paths = Paths::new(&dir);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
         assert!(me.verify().is_ok());
         let mut later = me.clone();
         later.start += 1;
@@ -474,6 +474,5 @@ mod tests {
         assert!(paths.record.exists() && paths.socket.exists());
         me.leave(&paths);
         assert!(!paths.record.exists() && !paths.socket.exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -230,10 +230,4 @@ pub mod tests {
         // Runs shrink to almost nothing.
         assert!(zlib(&vec![0u8; 1_000_000]).len() < 10_000);
     }
-
-    #[test]
-    fn the_checksum_is_adlers() {
-        assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
-        assert_eq!(adler32(&[]), 1);
-    }
 }

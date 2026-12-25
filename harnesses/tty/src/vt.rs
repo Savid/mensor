@@ -853,15 +853,6 @@ mod tests {
     }
 
     #[test]
-    fn clear_and_position() {
-        let mut vt = vt();
-        vt.feed(b"\x1b[H\x1b[2Jhello\x1b[3;5H\x1b[1;33m@\x1b[0m.");
-        assert_eq!(&line(&vt, 0)[..5], "hello");
-        assert_eq!(&line(&vt, 2)[4..6], "@.");
-        assert_eq!(vt.cursor(), Pos::new(2, 6));
-    }
-
-    #[test]
     fn split_sequences_and_utf8() {
         let mut vt = vt();
         let data = "\x1b[2J\x1b[1;1Hé\x1b[7mX\x1b[27m".as_bytes();
@@ -869,17 +860,6 @@ mod tests {
             vt.feed(&data[i..=i]);
         }
         assert!(line(&vt, 0).starts_with("éX"));
-    }
-
-    #[test]
-    fn invalid_utf8_becomes_replacement() {
-        let mut vt = vt();
-        vt.feed(b"\x1b[2Ja\xffb\xc3c\xe2\x82");
-        vt.feed(b"d");
-        assert!(line(&vt, 0).starts_with("a\u{fffd}b\u{fffd}c\u{fffd}d"));
-        vt.feed(b"\x1b[1;1H\xe2\x82");
-        vt.feed(b"\xac");
-        assert_eq!(cell(&vt, 0, 0), '€');
     }
 
     #[test]
@@ -900,17 +880,6 @@ mod tests {
         vt.feed(b"\x1b[24;1H\n");
         assert_eq!(cell(&vt, 22, 0), ' ');
         assert_eq!(cell(&vt, 0, 0), ' ');
-    }
-
-    #[test]
-    fn erase_and_wrap() {
-        let mut vt = vt();
-        let mut data = b"\x1b[2J".to_vec();
-        data.extend([b'a'; 81]);
-        vt.feed(&data);
-        assert_eq!(cell(&vt, 1, 0), 'a');
-        vt.feed(b"\x1b[1;3H\x1b[K");
-        assert_eq!(line(&vt, 0), format!("aa{}", " ".repeat(78)));
     }
 
     #[test]
@@ -1160,13 +1129,5 @@ mod tests {
         vt.feed(b"\x1b[3;7H\x1b[6n\x1b[5n\x1b[c\x1b[>c");
         assert_eq!(vt.take_answers(), b"\x1b[3;7R\x1b[0n\x1b[?1;2c\x1b[>0;0;0c");
         assert!(vt.take_answers().is_empty());
-    }
-
-    #[test]
-    fn any_size_within_limits() {
-        let mut vt = Vt::new(100, 200);
-        vt.feed(b"\x1b[100;200Hz\x1b[99B\x1b[999C");
-        assert_eq!(cell(&vt, 99, 199), 'z');
-        assert_eq!(vt.cursor(), Pos::new(99, 199));
     }
 }

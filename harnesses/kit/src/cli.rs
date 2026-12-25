@@ -843,15 +843,14 @@ mod tests {
         let args = parse(&["--policy", r#"{"most": 3}"#, "say", "hi"]).unwrap();
         assert_eq!(args.policy, Some(json!({"most": 3})));
         assert_eq!(parse(&["say", "hi"]).unwrap().policy, None);
-        let file =
-            std::path::Path::new("/tmp").join(format!("harness-kit-policy-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("policy.json");
         std::fs::write(&file, r#"{"most": 9}"#).unwrap();
         let at = format!("@{}", file.display());
         assert_eq!(
             parse(&["--policy", &at, "schema"]).unwrap().policy,
             Some(json!({"most": 9}))
         );
-        let _ = std::fs::remove_file(&file);
         assert!(
             parse(&["--policy", r#"{"most": 10}"#, "schema"])
                 .unwrap_err()

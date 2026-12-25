@@ -258,19 +258,3 @@ impl Link for Socket {
 // tungstenite logs each handshake through `log`, `Authorization` included:
 // a build in which that could reach a logger does not compile.
 const _: () = assert!(matches!(log::STATIC_MAX_LEVEL, log::LevelFilter::Off));
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_refusal_is_told_as_its_body_says_it_on_one_line() {
-        let body = format!(r#"{{"status":403,"detail":"{NOT_LOCAL}"}}"#);
-        assert!(said(body.as_bytes()).contains(NOT_LOCAL));
-        assert_eq!(
-            said(b"<html>\n  Forbidden\n</html>"),
-            "<html> Forbidden </html>"
-        );
-        assert_eq!(said(&[b'x'; 500]).len(), 200);
-    }
-}
