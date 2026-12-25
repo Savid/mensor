@@ -6,11 +6,13 @@
 #![forbid(unsafe_code)]
 
 pub mod bounded;
+pub mod caller;
 pub mod cli;
 pub mod conformance;
 pub mod curl;
 pub mod daemon;
 pub mod golden;
+mod keeper;
 pub mod known;
 pub mod policy;
 pub mod reply;
@@ -40,6 +42,12 @@ pub trait Harness: Sized {
     const ABOUT: &'static str;
     /// What `stop` ends and what it leaves, as its description: a caller must be able to tell before it asks.
     const STOPS: &'static str;
+    /// Whether what the session started, such as an application opened for a person, runs on after a `stop` the daemon
+    /// answered. Otherwise everything ends with the daemon; when the daemon is killed, everything does in any case.
+    const LEAVES: bool = false;
+    /// Folders in the session directory that end with the session, such as a browser's temporary profile. The harness
+    /// makes them; the kit removes them once all it started has ended, though the daemon was killed, and before a start.
+    const SCRATCH: &'static [&'static str] = &[];
 
     /// The harness's commands. The kit adds `stop`.
     fn commands() -> Vec<Spec>;
@@ -62,10 +70,12 @@ pub trait Harness: Sized {
 
     /// Whether two sessions under `policy` can run at once without touching each other: `Independent` when each
     /// daemon makes its own environment, `Shared` when it drives something that exists once. `Shared` by default,
-    /// the safe claim for a harness that does not say.
-    fn sessions(policy: &Args) -> Sessions {
+    /// the safe claim for a harness that does not say. The error says why no session can run under `policy`, such as a
+    /// program it names that is not there: `schema` then refuses it, so a caller hears of it before it starts one. Nothing else
+    /// asks this, so `open` refuses such a policy too, where it can tell.
+    fn sessions(policy: &Args) -> Result<Sessions, String> {
         let _ = policy;
-        Sessions::Shared
+        Ok(Sessions::Shared)
     }
 }
 
@@ -107,21 +117,16 @@ pub fn specs<H: Harness>() -> Vec<Spec> {
     all
 }
 
-/// What `schema` prints with no `--policy`.
-pub fn schema<H: Harness>() -> Value {
-    schema_for::<H>(&Args::default())
-}
-
 /// What `schema` prints under `policy`: the commands' inputs, the request and reply shapes, the exit codes and what
-/// sessions share.
-pub fn schema_for<H: Harness>(policy: &Args) -> Value {
+/// sessions share. The error says why no session can run under it.
+pub fn schema<H: Harness>(policy: &Args) -> Result<Value, String> {
     let commands: Vec<Value> = specs::<H>().iter().map(Spec::schema).collect();
     let reasons: Vec<&str> = Reason::ALL.iter().map(|r| r.name()).collect();
     let mut schema = json!({
         "harness": H::NAME,
         "version": H::VERSION,
         "about": H::ABOUT,
-        "sessions": H::sessions(policy).name(),
+        "sessions": H::sessions(policy)?.name(),
         "request": "One JSON object on one line: {\"cmd\": NAME, ...that command's input}, and \"policy\" when --policy is given.",
         "commands": commands,
         "reply": {
@@ -166,5 +171,5 @@ pub fn schema_for<H: Harness>(policy: &Args) -> Value {
         ));
         schema["policy"] = p;
     }
-    schema
+    Ok(schema)
 }

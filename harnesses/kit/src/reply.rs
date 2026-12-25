@@ -1,6 +1,7 @@
 //! The reply every command answers with: a text view, typed facts, why the action stopped, what happened on the way,
 //! and any images.
 
+use std::fmt::Write as _;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -290,14 +291,24 @@ impl Reply {
         self
     }
 
-    /// Adds images; ones that break the contract make this an error reply that names why.
+    /// Adds images. Those that break the contract, and all but the last `MEDIA_MAX`, are left out, and `stopped.detail`
+    /// says so and why: what the action did is told all the same.
     #[must_use]
-    pub fn media(mut self, media: Vec<Media>) -> Reply {
+    pub fn media(mut self, mut media: Vec<Media>) -> Reply {
+        let given = media.len();
+        let mut problem = media.iter().find_map(Media::problem);
+        media.retain(|image| image.problem().is_none());
         if media.len() > MEDIA_MAX {
-            return Reply::error(format!("a reply carries at most {MEDIA_MAX} images"));
+            media.drain(..media.len() - MEDIA_MAX);
+            problem = problem.or(Some(format!("a reply carries the last {MEDIA_MAX}")));
         }
-        if let Some(problem) = media.iter().find_map(Media::problem) {
-            return Reply::error(problem);
+        if let Some(problem) = problem {
+            let detail = &mut self.stopped.detail;
+            if !detail.is_empty() {
+                detail.push_str("; ");
+            }
+            let left = given - media.len();
+            let _ = write!(detail, "{left} of {given} images left out: {problem}");
         }
         self.media = media;
         self
@@ -356,6 +367,28 @@ mod tests {
     }
 
     #[test]
+    fn images_left_out_do_not_hide_what_the_action_did() {
+        let image = |width, data: &str| Media {
+            media_type: "image/png".into(),
+            width,
+            height: 1,
+            data: data.into(),
+        };
+        let mut images: Vec<Media> = (1..=6).map(|width| image(width, "iVBO")).collect();
+        images.push(image(7, "not base64"));
+        let reply = Reply::new(Reason::Changed, "ran 7 steps").media(images);
+        assert_eq!(reply.reason(), Reason::Changed);
+        assert!(
+            reply
+                .stopped
+                .detail
+                .starts_with("ran 7 steps; 3 of 7 images left out")
+        );
+        let widths: Vec<u32> = reply.media.iter().map(|m| m.width).collect();
+        assert_eq!(widths, [3, 4, 5, 6]);
+    }
+
+    #[test]
     fn media_is_checked() {
         let png = |data: &str| Media {
             media_type: "image/png".into(),
@@ -369,23 +402,8 @@ mod tests {
                 .reason(),
             Reason::Done
         );
-        assert_eq!(
-            Reply::new(Reason::Done, "")
-                .media(vec![png("iVB")])
-                .reason(),
-            Reason::Error
-        );
-        assert_eq!(
-            Reply::new(Reason::Done, "")
-                .media(vec![png("iV!O")])
-                .reason(),
-            Reason::Error
-        );
-        let five = vec![png("iVBO"); 5];
-        assert_eq!(
-            Reply::new(Reason::Done, "").media(five).reason(),
-            Reason::Error
-        );
+        assert!(png("iVB").problem().is_some());
+        assert!(png("iV!O").problem().is_some());
         let gif = Media {
             media_type: "image/gif".into(),
             ..png("iVBO")

@@ -1,6 +1,7 @@
-//! The daemon: one thread blocked in `accept` on `<dir>/sock`, answering one JSON request line with one JSON reply
-//! line per connection, in order. It holds the harness and all its memory, has no timers, and writes only its log,
-//! which is standard error, on errors. Another thread blocks until the session directory is removed, and ends it.
+//! The daemon: one thread that answers one JSON request line with one JSON reply line per connection, in order. It
+//! holds the harness and all its memory, has no timers, and writes only its log, which is standard error, on errors.
+//! Another thread blocks in `accept` on `<dir>/sock` and queues the requests, so that a `stop` is known of during an
+//! action (see `caller`), and a third until the session directory is removed, and ends the daemon.
 
 use std::cell::Cell;
 use std::fs::{File, OpenOptions, Permissions};
@@ -11,25 +12,31 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::inotify;
+use rustix::process::{PidfdFlags, getppid, pidfd_open, set_parent_process_death_signal};
 use serde_json::{Map, Value};
 
 use crate::session::{Record, STOP_TIMEOUT_MS};
 use crate::spec::Spec;
-use crate::{Harness, Reply, policy, specs};
+use crate::{Args, Harness, Reply, caller, policy, specs};
 
 /// Longest request line accepted, in bytes.
 pub const REQUEST_MAX: usize = 65536;
 /// Longest the daemon waits on one client to send its whole request, and again to take its whole reply.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Most requests read ahead of their turn. A `stop` behind more is not known of during an action.
+const QUEUE: usize = 64;
+
 /// The paths of the socket, its lock, the start lock, the daemon's record and the log in a session directory.
 pub struct Paths {
     /// The daemon's Unix socket.
     pub socket: PathBuf,
-    /// The lock held by the daemon that owns the socket.
+    /// The lock held by the keeper of the daemon that owns the socket, until all the daemon started has ended.
     pub socket_lock: PathBuf,
     /// The lock a client holds while it starts a daemon.
     pub lock: PathBuf,
@@ -61,7 +68,7 @@ pub struct Rules {
     /// The policy as given, which a request's `policy` must equal.
     pub policy: Value,
     /// The policy as checked.
-    pub policy_args: crate::Args,
+    pub policy_args: Args,
 }
 
 impl Rules {
@@ -78,61 +85,47 @@ impl Rules {
     }
 }
 
-/// Serves `H` in the session directory `dir`, with the startup `policy`, until a `stop`.
-/// Writes `ready` and a newline to `ready` once listening.
+/// Serves `H` in the session directory `dir`, whose socket's lock its keeper holds, with the startup `policy`, until a
+/// `stop`. Writes `ready` and a newline to `ready` once listening.
 pub fn serve<H: Harness>(dir: &Path, policy: Value, ready: &mut dyn Write) -> std::io::Result<()> {
     let rules = Rules::new::<H>(policy).map_err(std::io::Error::other)?;
     let paths = Paths::new(dir);
-    let (listener, _held) = bind(&paths)?;
+    let listener = bind(&paths)?;
+    caller::open()?;
     let record = Record::mine()?;
-    if let Err(e) = record.write(&paths) {
-        let _ = std::fs::remove_file(&paths.socket);
-        return Err(std::io::Error::new(
+    record.write(&paths).map_err(|e| {
+        std::io::Error::new(
             e.kind(),
             format!("cannot write {}: {e}", paths.record.display()),
-        ));
-    }
-    let mut harness = match H::open(dir, &rules.policy_args) {
-        Ok(h) => h,
-        Err(why) => {
-            record.leave(&paths);
-            return Err(std::io::Error::other(why));
-        }
-    };
-    if let Err(e) = ready.write_all(b"ready\n").and_then(|()| ready.flush()) {
-        record.leave(&paths);
-        return Err(e);
-    }
-    if let Err(e) = end_with_directory(dir, &paths, &listener, record.clone()) {
-        log(format_args!(
+        )
+    })?;
+    match end_with(dir, &paths, &listener, record) {
+        Err(e) if e.kind() != ErrorKind::NotFound => log(format_args!(
             "cannot watch {}, so the daemon would outlive it: {e}",
             dir.display()
-        ));
+        )),
+        watched => watched?,
     }
-    let mut line = Vec::with_capacity(1024);
+    let mut harness = H::open(dir, &rules.policy_args).map_err(std::io::Error::other)?;
+    ready.write_all(b"ready\n").and_then(|()| ready.flush())?;
+    let (queue, asked) = sync_channel(QUEUE);
+    std::thread::Builder::new().spawn(move || accept(&listener, &rules, &queue))?;
     let mut out = Vec::with_capacity(64 * 1024);
-    let result = loop {
-        match listener.accept() {
-            Ok((stream, _)) if answer(&stream, &mut harness, &rules, &mut line, &mut out) => {
-                break Ok(());
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => {
-                let _ = guarded(|| harness.stop());
-                break Err(e);
-            }
+    while let Ok(asked) = asked.recv() {
+        if answer(asked, &mut harness, &mut out) {
+            return Ok(());
         }
-    };
-    drop(harness);
-    record.leave(&paths);
-    result
+    }
+    // The socket was shut: see `end_with`.
+    let _ = guarded(|| harness.stop());
+    Ok(())
 }
 
-/// Ends the daemon once its session directory is removed, from a thread that blocks until then: no `stop` finds it any
-/// more. No request is taken from then on, so the session ends as on `stop`, unless a request holds it for longer than
-/// `stop` would wait: then the daemon is killed as `stop` kills it.
-fn end_with_directory(
+/// Ends the daemon once its session directory is removed, as no `stop` finds it any more, or its keeper is killed, as
+/// nothing would end what it starts, from a thread that blocks until then. No request is taken from then on, so the
+/// session ends as on `stop`, unless a request holds it for longer than `stop` would wait: then the daemon is killed as
+/// `stop` kills it.
+fn end_with(
     dir: &Path,
     paths: &Paths,
     listener: &UnixListener,
@@ -154,11 +147,33 @@ fn end_with_directory(
         Some((found.dev(), found.ino()))
     };
     let mine = file(&held);
+    let keeper = getppid()
+        .ok_or(rustix::io::Errno::SRCH)
+        .and_then(|keeper| pidfd_open(keeper, PidfdFlags::empty()));
+    // Before Linux 5.3 there is no such descriptor, and the daemon is killed with its keeper.
+    if keeper.is_ok() {
+        set_parent_process_death_signal(None)?;
+    }
+    // One that had gone before had let go of the lock.
+    if !serving(paths) {
+        return Err(ErrorKind::NotFound.into());
+    }
     std::thread::Builder::new().spawn(move || {
         let mut events = [0u8; 4096];
-        // The lock this daemon holds is removed by nobody else while it runs. Another at its path is another daemon's,
+        // The lock its keeper holds is removed by nobody else while it runs. Another at its path is another daemon's,
         // in a directory made since.
+        let mut keeper_gone = false;
         while mine.is_some() && file(&held) == mine {
+            let mut fds = vec![PollFd::new(&watch, PollFlags::IN)];
+            fds.extend(keeper.iter().map(|fd| PollFd::new(fd, PollFlags::IN)));
+            let _ = poll(&mut fds, None);
+            keeper_gone = fds.get(1).is_some_and(|fd| !fd.revents().is_empty());
+            if keeper_gone {
+                break;
+            }
+            if fds[0].revents().is_empty() {
+                continue;
+            }
             match watch.read(&mut events) {
                 Err(e) if e.kind() != ErrorKind::Interrupted => {
                     return log(format_args!("cannot watch the session directory: {e}"));
@@ -167,7 +182,11 @@ fn end_with_directory(
             }
         }
         let _ = listener.shutdown(Shutdown::Both);
+        caller::stopping(&listener);
         std::thread::sleep(Duration::from_millis(STOP_TIMEOUT_MS));
+        if keeper_gone {
+            record.end_marked();
+        }
         if let Err(why) = record.kill() {
             log(format_args!("{why}"));
         }
@@ -175,27 +194,67 @@ fn end_with_directory(
     Ok(())
 }
 
-/// Answers the one request on `stream`; true when the daemon is to exit.
-fn answer<H: Harness>(
-    stream: &UnixStream,
-    harness: &mut H,
-    rules: &Rules,
-    line: &mut Vec<u8>,
-    out: &mut Vec<u8>,
-) -> bool {
-    let mut stopped = false;
-    let reply = match read_line(stream, line) {
-        // A connection that sends nothing, such as a liveness probe, gets no reply.
-        Ok(0) => return false,
-        Ok(_) => match parse(line, rules) {
-            Ok((name, _)) if name == "stop" => {
-                stopped = true;
-                guarded(|| harness.stop())
+/// A client's request, checked, or why it is refused.
+struct Asked {
+    stream: UnixStream,
+    request: Result<(String, Args), String>,
+}
+
+/// How long until a client is accepted again when one could not be, as when no file descriptor is left for it.
+const ACCEPT_AGAIN: Duration = Duration::from_millis(50);
+
+/// Takes each client's request and queues it, until the socket is shut.
+fn accept(listener: &UnixListener, rules: &Rules, queue: &SyncSender<Asked>) {
+    let mut failing = false;
+    loop {
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(e) if e.kind() == ErrorKind::InvalidInput => return,
+            Err(e) => {
+                if !failing {
+                    log(format_args!("cannot accept a client, trying again: {e}"));
+                }
+                failing = true;
+                std::thread::sleep(ACCEPT_AGAIN);
+                continue;
             }
-            Ok((name, args)) => guarded(|| harness.handle(&name, &args)),
-            Err(why) => Reply::refused(why),
-        },
-        Err(e) => Reply::refused(format!("cannot read the request: {e}")),
+        };
+        failing = false;
+        let request = match read_line(&stream) {
+            // A connection that sends nothing, such as a liveness probe, gets no reply.
+            Ok(line) if line.is_empty() => continue,
+            Ok(line) => parse(&line, rules),
+            Err(e) => Err(format!("cannot read the request: {e}")),
+        };
+        if request.as_ref().is_ok_and(|(name, _)| name == "stop") {
+            caller::stopping(&stream);
+        }
+        if queue.send(Asked { stream, request }).is_err() {
+            return;
+        }
+    }
+}
+
+/// Answers one request; true when the daemon is to exit.
+fn answer<H: Harness>(asked: Asked, harness: &mut H, out: &mut Vec<u8>) -> bool {
+    let Asked { stream, request } = asked;
+    let mut stopped = false;
+    let reply = match request {
+        Ok((name, _)) if name == "stop" => {
+            stopped = true;
+            guarded(|| harness.stop())
+        }
+        Ok((name, args)) => {
+            caller::watch(&stream);
+            let reply = if caller::wait(Duration::ZERO) {
+                Reply::refused("nothing was done: the session is being stopped")
+            } else {
+                guarded(|| harness.handle(&name, &args))
+            };
+            caller::unwatch(&stream);
+            reply
+        }
+        Err(why) => Reply::refused(why),
     };
     out.clear();
     if let Err(e) = serde_json::to_writer(&mut *out, &reply) {
@@ -203,7 +262,7 @@ fn answer<H: Harness>(
         return stopped;
     }
     out.push(b'\n');
-    if let Err(e) = write_all(stream, out) {
+    if let Err(e) = write_all(&stream, out) {
         log(format_args!("cannot write a reply: {e}"));
     }
     stopped
@@ -211,7 +270,7 @@ fn answer<H: Harness>(
 
 /// Decodes one request line, checks its policy, if it has one, is the daemon's, and checks it against its command's
 /// spec. `stop` goes through with any policy, so a caller with a new one can end the old daemon.
-pub fn parse(line: &[u8], rules: &Rules) -> Result<(String, crate::Args), String> {
+pub fn parse(line: &[u8], rules: &Rules) -> Result<(String, Args), String> {
     let end = line.iter().position(|&b| b == b'\n').unwrap_or(line.len());
     if end >= REQUEST_MAX {
         return Err(format!("a request line takes at most {REQUEST_MAX} bytes"));
@@ -230,7 +289,7 @@ pub fn parse(line: &[u8], rules: &Rules) -> Result<(String, crate::Args), String
 }
 
 /// Checks a request object against its command's spec.
-pub fn request(value: Value, specs: &[Spec]) -> Result<(String, crate::Args), String> {
+pub fn request(value: Value, specs: &[Spec]) -> Result<(String, Args), String> {
     let Value::Object(mut input) = value else {
         return Err("a request is a JSON object".to_owned());
     };
@@ -296,11 +355,11 @@ fn left(deadline: Instant) -> std::io::Result<Duration> {
         .ok_or_else(|| ErrorKind::TimedOut.into())
 }
 
-/// Reads one request line within `CLIENT_TIMEOUT` in all; returns the bytes read, 0 for a connection that sent
-/// nothing. A line over `REQUEST_MAX` bytes is cut there.
-fn read_line(mut stream: &UnixStream, line: &mut Vec<u8>) -> std::io::Result<usize> {
+/// Reads one request line within `CLIENT_TIMEOUT` in all; empty for a connection that sent nothing. A line over
+/// `REQUEST_MAX` bytes is cut there.
+fn read_line(mut stream: &UnixStream) -> std::io::Result<Vec<u8>> {
     let deadline = Instant::now() + CLIENT_TIMEOUT;
-    line.clear();
+    let mut line = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
     while !line.contains(&b'\n') && line.len() <= REQUEST_MAX {
         stream.set_read_timeout(Some(left(deadline)?))?;
@@ -312,7 +371,7 @@ fn read_line(mut stream: &UnixStream, line: &mut Vec<u8>) -> std::io::Result<usi
             Err(e) => return Err(e),
         }
     }
-    Ok(line.len())
+    Ok(line)
 }
 
 /// Writes all of `out` to `stream` within `CLIENT_TIMEOUT` in all.
@@ -335,7 +394,7 @@ pub fn log(message: std::fmt::Arguments) {
     let _ = writeln!(std::io::stderr(), "harness: {message}");
 }
 
-/// Whether a daemon holds the socket's lock, so the socket is live.
+/// Whether a daemon's keeper holds the socket's lock: the daemon serves, or what it started has not all ended.
 pub fn serving(paths: &Paths) -> bool {
     OpenOptions::new()
         .write(true)
@@ -343,10 +402,8 @@ pub fn serving(paths: &Paths) -> bool {
         .is_ok_and(|file| file.try_lock().is_err())
 }
 
-/// Binds the listening socket, readable and writable by its owner only, and returns it with the lock the daemon
-/// holds for as long as it serves. A socket file nobody holds the lock for is stale and replaced; while a daemon
-/// holds it, binding fails with `AddrInUse`.
-pub fn bind(paths: &Paths) -> std::io::Result<(UnixListener, File)> {
+/// Takes the socket's lock, for as long as the file returned is open. While another holds it, `AddrInUse`.
+pub(crate) fn hold(paths: &Paths) -> std::io::Result<File> {
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -358,13 +415,19 @@ pub fn bind(paths: &Paths) -> std::io::Result<(UnixListener, File)> {
             format!("a daemon already answers on {}", paths.socket.display()),
         ));
     }
+    Ok(lock)
+}
+
+/// Binds the listening socket, readable and writable by its owner only, in place of a stale one: the keeper holds the
+/// socket's lock, so it is no other daemon's.
+fn bind(paths: &Paths) -> std::io::Result<UnixListener> {
     match std::fs::remove_file(&paths.socket) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
         _ => {}
     }
     let listener = UnixListener::bind(&paths.socket)?;
     std::fs::set_permissions(&paths.socket, Permissions::from_mode(0o600))?;
-    Ok((listener, lock))
+    Ok(listener)
 }
 
 #[cfg(test)]

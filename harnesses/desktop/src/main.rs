@@ -234,6 +234,7 @@ impl Harness for Desktop {
     const STOPS: &'static str = "End this session with the desktop. Its windows are left as they are, but an \
 app it opened may close if an action is still under way, and a GTK 3 app may freeze if a dialog \
 that activate opened is still open: answer it first.";
+    const LEAVES: bool = true;
 
     fn commands() -> Vec<Spec> {
         spec::commands()

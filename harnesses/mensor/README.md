@@ -65,7 +65,7 @@ refused.
 | `watch` | A short absolute folder in which each session serves a Unix socket of its own, mode 0600, through which the policy's writer reads the minds while the harness works: see Watching. None if not given; a relative one stops the daemon from starting, since each clone of a hand runs from a folder of its own. |
 | `dir` | Where the hands' directories go, relative to where the harness runs: the calling hand's directory, which it is if not given. Best a short absolute folder outside that directory: a hand that can be cloned has its directory copied for each fork, its minds' files in it; and a template that runs a harness needs it short: see Sockets. |
 
-Under a policy that cannot run, the daemon does not start, and says why: one that names a model or hand twice, an API at
+Under a policy that cannot run, neither the daemon nor `schema` does, and each says why: one that names a model or hand twice, an API at
 two places, or a `url` without `http://` or `https://`. What only `mensor` can tell, such as a wrong `mind_tools` or a
 harness that is not there, `mind_make` says, and a variable in `env` that the daemon was not given. A daemon keeps the
 environment of the client that started it: after a change to that, such as to `PATH`, `stop` first.
@@ -80,8 +80,9 @@ environment of the client that started it: after a change to that, such as to `P
   run `mensor serve --store` on a copy of its store. `schema` says `"sessions": "independent"`,
   unless a template's harness acts on something that exists once: one with `share`, or whose own `schema`, under its
   policy, does not say `independent`, as android-harness's does not, or has not said within 5 s, every harness
-  asked once per policy and all by one deadline. Then it says `shared`. A `watch` folder changes nothing, since each
-  session serves a socket of its own there.
+  asked once per policy and all by one deadline. Then it says `shared`. A harness that is not there, or refuses its
+  policy, makes `schema` exit 64 with why, so a hand given this harness does not start. A `watch` folder changes
+  nothing, since each session serves a socket of its own there.
 - **The port** is one the system chooses for `mensor serve` (`--listen 127.0.0.1:0`), read from its log. No other
   process can take it first and be sent the token. The watch socket forwards to it only while the host runs: once it
   has exited, its port could be anyone's.
@@ -96,8 +97,7 @@ environment of the client that started it: after a change to that, such as to `P
   before it makes the token, so the commands of the hands that call it, run as the same user, cannot read it. It
   goes to `curl` on its standard input, as mind-harness's token does, and `curl` is not closed so: a command that
   can trace a process of its user reads it there while a request runs. `curl` is given no credential of the daemon's
-  environment, and no proxy, the host being here; it asks only while the host runs. The client a caller runs is closed
-  to nobody: whoever holds a credential in the shell that starts it shows it to its user's other processes.
+  environment, and no proxy, the host being here; it asks only while the host runs.
 - **A mind's hand** holds a token for that mind and its children alone, and runs its commands without it, as every
   `mensor hand` does.
 
@@ -137,25 +137,20 @@ however it ends.
   harness sessions' `stop` at once, each killed at 12 s; a hand that has not ended within 13 s is killed with
   SIGKILL. A hand that died before, or is killed so, leaves its harness sessions running: `mind_end` runs the `stop` of
   each, the hand's clones' too, and is bound, naming them, when one could not be made sure of. That takes 9 s
-  more at most. A command such a hand was running may still run, as `mind_end` says: `stop` ends it, unless the daemon
-  has to be killed.
+  more at most. A command such a hand was running may still run, as `mind_end` says: `stop` ends it.
 - **The host's end**, if it dies by itself, ends its hands at once, and the request under way with an error. Every request after
   it says so too, until `stop`.
 - **`stop`** asks every hand to end the same way, and then the host, within the 5 s the kit's `stop` waits: a hand
   that has not ended within 3 s is killed with SIGKILL, and the host 1 s after. Beside the host, the harness sessions of
   hands that died are stopped, and one that could not be made sure of is named.
 - **A `stop` during a request**, as when the hand that called it ends mid-`mind_ask`, cannot be served, since the
-  daemon serves one request at a time. Past `stop --timeout`, the kit kills the daemon's group with SIGKILL: the
-  host with it. The hands are outside that group, and the daemon's death sends each the SIGTERM it ends on cleanly,
-  its harness sessions and commands with it. `stop` does not wait for them: they may run for some seconds after it
-  returns, longer the more deployments are inside one another.
-- **A daemon killed alone**, as by the system, likewise takes the host and every hand with it.
-- **What a killed daemon leaves**: the commands and harness sessions of a hand that had died before it. End such a session
-  with `<harness> --dir <the hand's directory>.clones/.state/<id>/<name> stop`.
-- **What nothing here ends**: a command that leaves its session, as `setsid` does; and this whole deployment, when the hand
-  that runs this harness is killed with SIGKILL, until that hand runs again, calls this harness and ends, or the session directory is removed. A
-  supervisor that owns every process, such as a systemd service with `KillMode=mixed` around the outermost hand, ends
-  both.
+  daemon serves one request at a time. Past `stop --timeout`, the kit kills the daemon with SIGKILL, and then everything
+  it started, before `stop` returns: the host, every hand, and their commands and harness sessions, those of a hand that
+  had died before and those in a session of their own (`setsid`) too.
+- **A daemon killed alone**, as by the system, likewise takes all of them with it.
+- **What nothing here ends**: this whole deployment, when the hand that runs this harness is killed with SIGKILL, until
+  that hand runs again, calls this harness and ends, or the session directory is removed. A supervisor that owns every
+  process, such as a systemd service with `KillMode=mixed` around the outermost hand, ends it.
 
 ## Sockets
 

@@ -2,9 +2,8 @@
 //! session directory and a token held in this process's memory alone, and one `mensor hand` per mind, holding a token
 //! made for that mind alone.
 //!
-//! The host is in this daemon's process group, so the kit's SIGKILL of the group ends it. Each hand leads a group of its
-//! own, outside that SIGKILL. Both are started through `setpriv --pdeathsig TERM`, so however this daemon ends, a
-//! SIGKILL included, each is sent the SIGTERM it ends on.
+//! The host and the hands are started through `setpriv --pdeathsig TERM`, so however this daemon ends, a SIGKILL
+//! included, each is sent the SIGTERM it ends on, and harness-kit then kills what is left.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -19,7 +18,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use harness_kit::session::kill_strays;
 use harness_kit::{Args, Harness as _, Reason, Reply};
 use minds_client::Client;
 use minds_client::api::{Api, Failure, Status};
@@ -612,8 +610,6 @@ or `mind_end` it and make another",
             end(&mut [&mut self.host], HOST_GRACE);
             left.join().unwrap_or_default()
         });
-        // The commands of a hand that died, each in a process group of its own.
-        kill_strays();
         (hands.len(), left)
     }
 }
@@ -757,21 +753,28 @@ fn end(children: &mut [&mut Child], grace: Duration) {
 }
 
 /// Whether `harness`'s sessions act on something that exists once: it may be cloned though they do, or its own
-/// `schema`, under its policy, does not say they are `independent`, or cannot be read by `until`.
-pub(crate) fn shared(harness: &HarnessUse, until: Instant) -> bool {
+/// `schema`, under its policy, does not say they are `independent`, or is not read by `until`. The error says why it
+/// gave none.
+pub(crate) fn shared(harness: &HarnessUse, until: Instant) -> Result<bool, String> {
     if harness.share {
-        return true;
+        return Ok(true);
     }
     let mut schema = Command::new(&harness.path);
     if let Some(policy) = &harness.policy {
         schema.args(["--policy", policy]);
     }
     schema.arg("schema");
-    let Ok(out) = bounded(cleared(&mut schema), until) else {
-        return true;
+    let failed = |why: &str| format!("the harness {} ({}): {why}", harness.name, harness.path);
+    let out = match bounded(cleared(&mut schema), until) {
+        Ok(out) => out,
+        Err(None) => return Ok(true),
+        Err(Some(why)) => return Err(failed(&why)),
     };
+    if !out.status.success() {
+        return Err(failed(&line_of(&String::from_utf8_lossy(&out.stderr), 600)));
+    }
     let said: Option<Value> = serde_json::from_slice(&out.stdout).ok();
-    !(out.status.success() && said.is_some_and(|s| s["sessions"] == "independent"))
+    Ok(said.is_none_or(|s| s["sessions"] != "independent"))
 }
 
 /// What `command` printed, the first `OUTPUT_MAX` bytes of each stream, and how it ended, once it ends by `until`:

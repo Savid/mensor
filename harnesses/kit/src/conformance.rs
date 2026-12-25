@@ -326,6 +326,8 @@ fn check_in(bin: &Path, root: &Path, report: &mut Report) {
             Err("a field is named cmd, which the request uses for the command".to_owned())
         } else if input["properties"].get("policy").is_some() {
             Err("a field is named policy, which the request uses for the startup policy".to_owned())
+        } else if ["request", "schema", "serve", "daemon"].contains(&name) {
+            Err("the command line has a command of its own of this name".to_owned())
         } else if c["description"].as_str().is_none_or(str::is_empty) {
             Err("no description".to_owned())
         } else {

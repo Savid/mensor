@@ -407,7 +407,7 @@ fn a_daemon_that_ends_mid_request_takes_its_hosts_hands_and_harnesses_with_it() 
         left
     };
 
-    // `stop` while a request runs: the kit kills the daemon's group.
+    // `stop` while a request runs: the kit kills the daemon, and all it started before `stop` returns.
     let session = sleeping(port);
     let mut asking = Command::new(env!("CARGO_BIN_EXE_mensor-harness"))
         .arg("--dir")
@@ -423,13 +423,9 @@ fn a_daemon_that_ends_mid_request_takes_its_hosts_hands_and_harnesses_with_it() 
     assert_eq!(code, 0, "{stopped}");
     assert!(detail(&stopped).starts_with("killed"), "{stopped}");
     let _ = asking.wait();
-    let began = Instant::now();
-    while !leftovers(&session).is_empty() && began.elapsed() < Duration::from_secs(10) {
-        std::thread::sleep(Duration::from_millis(50));
-    }
     assert!(
         leftovers(&session).is_empty(),
-        "outlived a killed daemon's group: {:#?}",
+        "outlived a killed daemon: {:#?}",
         leftovers(&session)
     );
     drop(session);
