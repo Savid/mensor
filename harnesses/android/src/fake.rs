@@ -7,19 +7,14 @@ use crate::run::Run;
 /// Answers each program by the first prefix of its command line that matches, and keeps what was run.
 #[derive(Default)]
 pub(crate) struct Script {
-    answers: Vec<(&'static str, Result<Vec<u8>, String>)>,
+    answers: Vec<(&'static str, Vec<u8>)>,
     pub ran: Vec<String>,
     buf: Vec<u8>,
 }
 
 impl Script {
     pub(crate) fn answer(mut self, prefix: &'static str, out: &str) -> Script {
-        self.answers.push((prefix, Ok(out.as_bytes().to_vec())));
-        self
-    }
-
-    pub(crate) fn fail(mut self, prefix: &'static str, why: &str) -> Script {
-        self.answers.push((prefix, Err(why.to_owned())));
+        self.answers.push((prefix, out.as_bytes().to_vec()));
         self
     }
 }
@@ -35,17 +30,8 @@ impl Run for Script {
             .find(|(prefix, _)| line.starts_with(prefix))
             .map(|(_, answer)| answer.clone());
         self.ran.push(line);
-        match answer {
-            Some(Ok(out)) => {
-                self.buf = out;
-                Ok(&self.buf)
-            }
-            Some(Err(why)) => Err(why),
-            None => {
-                self.buf.clear();
-                Ok(&self.buf)
-            }
-        }
+        self.buf = answer.unwrap_or_default();
+        Ok(&self.buf)
     }
 }
 

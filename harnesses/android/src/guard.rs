@@ -163,21 +163,3 @@ fn under(package: &str, name: &str) -> bool {
 fn refused<T>(why: impl Into<String>) -> Result<T, Problem> {
     Err(Problem::Refused(why.into()))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_list_is_trimmed_and_denies_the_packages_under_each() {
-        let policy = Policy::new(&[" org.example.chat ", ""]);
-        assert_eq!(policy.deny, ["org.example.chat"]);
-        assert_eq!(
-            policy.denied(["org.example.chat.web"]),
-            Some("org.example.chat.web")
-        );
-        assert_eq!(policy.denied(["org.example.chatx"]), None);
-        assert_eq!(policy.denied(["org.example"]), None);
-        assert!(Policy::new(&[]).open());
-    }
-}

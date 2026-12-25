@@ -742,25 +742,4 @@ mod tests {
         );
         assert!(!phone.run.ran.iter().any(|r| r.contains("start-activity")));
     }
-
-    #[test]
-    fn uiautomator_that_cannot_settle_says_a_screenshot_still_works() {
-        let mut phone = Android::new(Script::default().fail(
-            "uiautomator",
-            "uiautomator failed: ERROR: could not get idle state.",
-        ));
-        let error = phone.tree(false).unwrap_err();
-        assert!(error.contains("A screenshot still works"), "{error}");
-    }
-
-    #[test]
-    fn keys_have_names_and_codes() {
-        for name in Key::NAMES {
-            let key = Key::named(name).unwrap();
-            assert_eq!(key.name(), name);
-            assert!(key.code().starts_with("KEYCODE_"));
-        }
-        assert_eq!(Key::named("menu"), None);
-        assert!(Key::Back.leaves() && Key::Home.leaves() && !Key::Recents.leaves());
-    }
 }

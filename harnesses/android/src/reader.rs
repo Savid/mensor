@@ -563,7 +563,7 @@ mod tests {
     fn the_helper_s_lines_are_read() {
         let xml = "<hierarchy><node text=\"a\"/></hierarchy>";
         let text = format!(
-            "ready\nok\nok 1 {}\n{xml}err no window is active\n",
+            "ready\nok\nok 1 {}\n{xml}ok 0 2\n<>err no window is active\n",
             xml.len()
         );
         assert_eq!(
@@ -574,6 +574,10 @@ mod tests {
                 Said::Dump(Dump {
                     xml: xml.to_owned(),
                     settled: true
+                }),
+                Said::Dump(Dump {
+                    xml: "<>".to_owned(),
+                    settled: false
                 }),
                 Said::Err("no window is active".to_owned()),
             ]
@@ -658,18 +662,6 @@ done
                 "dump-service window -a",
                 "shot 743 1568 80 0 0 10 10",
             ]
-        );
-    }
-
-    #[test]
-    fn a_dump_that_has_not_settled_says_so() {
-        let text = "ok 0 2\n<>";
-        assert_eq!(
-            said(text.as_bytes()),
-            vec![Said::Dump(Dump {
-                xml: "<>".to_owned(),
-                settled: false
-            })]
         );
     }
 

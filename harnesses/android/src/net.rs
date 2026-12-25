@@ -1428,6 +1428,12 @@ mod tests {
         let tmp = dir();
         let net = Net::new(tmp.path(), STORE_MAX);
         let mut recorder = Recorder::new(Box::new(chrome.clone()), net.clone());
+        recorder.tick(Instant::now());
+        assert_eq!(
+            chrome.0.borrow().dials,
+            0,
+            "nothing is asked of Chrome until it is seen in front"
+        );
         net.saw(true);
         recorder.tick(Instant::now());
         // A tab opened once the recorder is on: held, and watched.
@@ -1512,25 +1518,6 @@ mod tests {
         recorder.tick(Instant::now());
         assert_eq!(chrome.0.borrow().dials, dials);
         assert!(net.state().starts_with("off"));
-    }
-
-    #[test]
-    fn chrome_behind_records_nothing() {
-        let chrome = fake::Chrome::default();
-        {
-            let mut s = chrome.0.borrow_mut();
-            s.tabs = vec![("7".into(), "https://example.org/".into())];
-            s.targets.insert("7".into(), ("H7".into(), "D".into()));
-        }
-        let tmp = dir();
-        let net = Net::new(tmp.path(), STORE_MAX);
-        let mut recorder = Recorder::new(Box::new(chrome.clone()), net.clone());
-        recorder.tick(Instant::now());
-        assert_eq!(
-            chrome.0.borrow().dials,
-            0,
-            "nothing is asked of Chrome until it is seen in front"
-        );
     }
 
     #[test]

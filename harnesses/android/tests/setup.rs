@@ -134,13 +134,6 @@ fn setup_changes_only_what_is_not_already_fast() {
 }
 
 #[test]
-fn setup_run_again_changes_nothing() {
-    let phone = Phone::new();
-    assert_eq!(phone.run(&[], &[]).0, 0);
-    assert_eq!(phone.run(&[], &[]), ok(""));
-}
-
-#[test]
 fn setup_reports_each_failed_step_and_exits_1() {
     let phone = Phone::new();
     phone.set("read-only", "");

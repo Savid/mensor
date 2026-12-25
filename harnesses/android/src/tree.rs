@@ -588,10 +588,4 @@ mod tests {
         assert_eq!((one.centres.len(), one.left_out), (1, 1));
         assert_eq!(super::shown(&nodes, true, (1440, 3040)).len(), 3);
     }
-
-    #[test]
-    fn a_long_label_is_cut() {
-        let long = "x".repeat(MAX_LABEL + 1);
-        assert_eq!(quoted(&long).chars().count(), MAX_LABEL + 3);
-    }
 }

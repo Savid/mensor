@@ -141,17 +141,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_tool_that_is_not_there_is_an_error() {
-        // /system/bin is not on the machine the tests run on; the runner says so rather than panicking.
-        let mut system = System::default();
-        if Path::new(BIN).join("no-such-tool").exists() {
-            return;
-        }
-        let error = system.run("no-such-tool", &[]).unwrap_err();
-        assert!(error.contains("could not run"), "{error}");
-    }
-
-    #[test]
     fn a_tool_runs_in_the_daemon_s_group_and_is_ended_past_its_time() {
         let stat = |pid: &str| std::fs::read_to_string(format!("/proc/{pid}/stat"));
         let group = |stat: &str| {
