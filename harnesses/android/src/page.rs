@@ -460,8 +460,8 @@ pub fn readable(window: &Window) -> bool {
 
 /// Where Chrome shows the page, among `nodes`: its view of the page (a `WebView`, or the layout a screen reader
 /// calls "Web View" when Chrome builds no tree of the page), less its toolbar, above or below, and its bar below, which
-/// it draws over the view.
-fn page_area(nodes: &[Node]) -> Option<Rect> {
+/// it draws over the view. An edge-to-edge view can also extend behind Android's navigation bar.
+fn page_area(nodes: &[Node], navigation_top: Option<u32>) -> Option<Rect> {
     let web = nodes.iter().find(|n| {
         n.package == CHROME
             && (n.class == "android.webkit.WebView" || n.description == "Web View")
@@ -482,13 +482,16 @@ fn page_area(nodes: &[Node]) -> Option<Rect> {
         .map(|bar| bar.y + bar.height)
         .filter(|&y| y > top && y < bottom)
         .unwrap_or(top);
-    let bottom = [below, edge("com.android.chrome:id/bottom_bar_container")]
-        .into_iter()
-        .flatten()
-        .map(|bar| bar.y)
-        .filter(|&y| y > top && y < bottom)
-        .min()
-        .unwrap_or(bottom);
+    let bottom = [
+        below.map(|bar| bar.y),
+        edge("com.android.chrome:id/bottom_bar_container").map(|bar| bar.y),
+        navigation_top,
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|&y| y > top && y < bottom)
+    .min()
+    .unwrap_or(bottom);
     Some(Rect::of(web.bounds.x, top, web.bounds.width, bottom - top))
 }
 
@@ -584,7 +587,7 @@ pub fn elements(
     if !readable(window) {
         return Err("Chrome's focused window cannot be verified".into());
     }
-    let Some(area) = page_area(nodes) else {
+    let Some(area) = page_area(nodes, window.navigation_top) else {
         // Native Chrome screens have no page. A WebView can also be
         // temporarily missing while accessibility connects. Neither is a
         // DevTools error, and the native view alone cannot prove absence.
@@ -1007,10 +1010,43 @@ mod tests {
         };
         let area = |y| {
             let web = node("", "Web View", 100, 2800);
-            page_area(&[web, node("com.android.chrome:id/toolbar", "", y, 200)])
+            page_area(
+                &[web, node("com.android.chrome:id/toolbar", "", y, 200)],
+                None,
+            )
         };
         assert_eq!(area(100), Some(Rect::of(0, 300, 1440, 2600)));
         assert_eq!(area(2700), Some(Rect::of(0, 100, 1440, 2600)));
+    }
+
+    #[test]
+    fn a_chrome_page_ends_before_the_system_navigation_bar() {
+        let nodes = [
+            Node {
+                description: "Web View".into(),
+                package: CHROME.into(),
+                bounds: Rect::of(0, 113, 1440, 2927),
+                ..Node::default()
+            },
+            Node {
+                id: "com.android.chrome:id/toolbar".into(),
+                bounds: Rect::of(0, 113, 1440, 168),
+                ..Node::default()
+            },
+        ];
+        let mut page = fake::page(json!([
+            ["edit", "", [16, 158.24, 241.67, 25.67], "Email", []],
+            ["edit", "", [16, 226.91, 241.67, 25.67], "Name", []],
+        ]));
+        page["h"] = json!(895.67);
+        page["f"] = json!(895.67);
+        let page = parse(&page).unwrap();
+        let area = page_area(&nodes, Some(2968)).unwrap();
+        assert_eq!(area, Rect::of(0, 281, 1440, 2687));
+        let fields = place(&page, area).unwrap();
+        assert_eq!(fields[0].bounds.centre(), (410, 793));
+        assert_eq!(fields[1].bounds.centre(), (410, 999));
+        assert!(place(&page, page_area(&nodes, None).unwrap()).is_err());
     }
 
     #[test]

@@ -27,6 +27,8 @@ pub struct Window {
     pub locked: bool,
     /// The screen's size in pixels as it is turned now.
     pub size: (u32, u32),
+    /// The top of a visible navigation bar spanning the bottom of the main display.
+    pub navigation_top: Option<u32>,
 }
 
 /// One visible window.
@@ -186,6 +188,7 @@ pub fn parse(text: &str) -> Result<Window, String> {
     }
     blocks.extend(block.take());
     window.size = size.ok_or("dumpsys window did not say the screen's size")?;
+    window.navigation_top = navigation_top(&text[now..], window.size);
     if focuses > 1 || apps > 1 || keyguards > 1 {
         forged = Some("what has focus is said more than once".into());
     }
@@ -284,6 +287,44 @@ fn record_hash(record: &str) -> Option<String> {
     inside.split(' ').next().map(str::to_owned)
 }
 
+/// The main display's navigation inset, from its own window manager section.
+fn navigation_top(text: &str, size: (u32, u32)) -> Option<u32> {
+    let (_, displays) = text.split_once("\nWINDOW MANAGER DISPLAY CONTENTS")?;
+    displays
+        .lines()
+        .take_while(|line| !line.starts_with("WINDOW MANAGER "))
+        .skip_while(|line| !line.starts_with("  Display: mDisplayId=0 "))
+        .skip(1)
+        .take_while(|line| !line.starts_with("  Display: mDisplayId="))
+        .filter_map(|line| bottom_inset(line, size))
+        .min()
+}
+
+/// The visible, full-width bottom inset from the display's `InsetsState`. Side bars and floating
+/// insets cannot tell where a page ends.
+fn bottom_inset(line: &str, (width, height): (u32, u32)) -> Option<u32> {
+    let mut fields = line
+        .strip_prefix("        InsetsSource id=")?
+        .split_whitespace();
+    fields.next()?;
+    if fields.next()? != "type=navigationBars" {
+        return None;
+    }
+    let frame = fields
+        .next()?
+        .strip_prefix("frame=[0,")?
+        .strip_suffix(']')?;
+    let (top, end) = frame.split_once("][")?;
+    let (right, bottom) = end.split_once(',')?;
+    let top: u32 = top.parse().ok()?;
+    (top > 0
+        && top < height
+        && right.parse::<u32>().ok()? == width
+        && bottom.parse::<u32>().ok()? == height
+        && fields.any(|field| field == "visible=true"))
+    .then_some(top)
+}
+
 fn dimensions(text: &str) -> Option<(u32, u32)> {
     let (width, height) = text.split_once('x')?;
     Some((width.parse().ok()?, height.parse().ok()?))
@@ -328,6 +369,31 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
 ---------------------------------------------------------------------
 WINDOW MANAGER TRACE (dumpsys window trace)
 ";
+
+    #[test]
+    fn reads_only_the_main_displays_visible_bottom_navigation_inset() {
+        let inset = "        InsetsSource id=6c1b0001 type=navigationBars frame=[0,2968][1440,3040] visible=true";
+        let other = "  Display: mDisplayId=2 (organized)\n        InsetsSource id=ab000001 type=navigationBars frame=[0,2800][1440,3040] visible=true";
+        let with = |line: &str| {
+            SETTINGS.replace(
+                "WINDOW MANAGER WINDOWS",
+                &format!("{line}\n{other}\nWINDOW MANAGER WINDOWS"),
+            )
+        };
+        assert_eq!(parse(&with(inset)).unwrap().navigation_top, Some(2968));
+        assert_eq!(
+            parse(&with(&inset.replace("visible=true", "visible=false")))
+                .unwrap()
+                .navigation_top,
+            None
+        );
+        assert_eq!(
+            parse(&with(&inset.replace("[0,2968]", "[1350,0]")))
+                .unwrap()
+                .navigation_top,
+            None
+        );
+    }
 
     #[test]
     fn the_focused_app_and_every_visible_window_are_read() {
