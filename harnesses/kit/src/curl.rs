@@ -8,8 +8,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::caller;
-
 /// How long one request may take, its connection included.
 const REQUEST: Duration = Duration::from_secs(30);
 /// The least time left a request is sent with.
@@ -163,8 +161,7 @@ impl Curl {
     /// One request, sent up to `retries` more times, `delay` apart, while it may be and time is left: the last try's
     /// status and body, and whether some try may have been carried out with nothing to say so: it was sent and got no
     /// answer, or a 408 or 5xx, as from a proxy that lost it. The retries are here and not `curl --retry`'s, whose
-    /// attempts each take their own `--max-time` and so can outlast the deadline. A `GET` is not sent again once whoever
-    /// asked the harness has gone or a `stop` waits.
+    /// attempts each take their own `--max-time` and so can outlast the deadline.
     pub fn ask(
         &self,
         method: &str,
@@ -193,11 +190,7 @@ impl Curl {
                 return (answer, unsure);
             }
             tries += 1;
-            if method != "GET" {
-                std::thread::sleep(delay);
-            } else if caller::wait(delay) {
-                return (answer, unsure);
-            }
+            std::thread::sleep(delay);
         }
     }
 
