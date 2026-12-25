@@ -507,7 +507,11 @@ fn place(page: &Page, web: Rect) -> Result<Vec<Node>, String> {
     let scale = f64::from(web.width) / page.width;
     let (seen, full) = (page.height * scale, page.full * scale);
     if !(seen - FIT_PX..=full + FIT_PX).contains(&f64::from(web.height)) {
-        return Err("the page's size does not fit Chrome's view of it".into());
+        return Err(format!(
+            "the page's size does not fit Chrome's view of it: {seen:.0} px high, {full:.0} without the keyboard, in {} \
+             from y {}",
+            web.height, web.y
+        ));
     }
     // Items are kept clear of the view's top and bottom edges, so a tap on one never lands on the status bar or a
     // bar of Chrome's beside them, but on the page.
