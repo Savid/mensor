@@ -2,11 +2,12 @@
 
 A headless Chromium behind the [harness contract](../kit/HARNESS.md). The
 daemon owns the browser and drives it over CDP on a pipe. The caller reads a page as its accessibility tree, one line
-an element, and acts on the refs it marks.
+an element, and acts on the refs it marks. An action answers with what it changed.
 
 ```sh
 browser-harness open https://example.org       # the page as text, each actionable element [rN]
-browser-harness click r23                       # click, wait for what it loads, show the page
+browser-harness find 'learn more'               # the lines that hold a text, with their refs
+browser-harness click r23                       # click, wait for what it loads, show what changed
 browser-harness type --ref r3 --submit pear     # replace a field's text, press Enter
 browser-harness wait --text 'Results'           # until the page's text holds it
 browser-harness screenshot --full               # a PNG, long edge at most 1568 px
@@ -15,11 +16,12 @@ browser-harness stop                            # closes the browser and the dae
 browser-harness schema                          # every command, its bounded input, and the policy
 ```
 
-With `--json` every reply is the contract's envelope. `view` is the page: a header with its tab, title and URL and
-any notes since the last view (downloads), then the snapshot. `facts` holds `tab`, `url` and `title` (`Known`:
-`seen`, or `remembered` when the page could not be read after an action), `status`, `loading`, `dialog`, `notes`,
-`opened` (tabs an action opened), and `refs`, `lines`, `from` and `shown` of the snapshot. `trace` holds the
-navigations, inputs, tabs opened, dialogs, downloads and browser restarts on the way. Screenshots are in `media`.
+With `--json` every reply is the contract's envelope. `view` is what the caller reads: a header with the tab, its title
+and URL and any notes since the last view (downloads), then the page or what changed in it. `facts` holds `tab`, `url`
+and `title` (`Known`: `seen`, or `remembered` when the page could not be read after an action), `status`, `loading`,
+`dialog`, `notes`, `opened` (tabs an action opened), and the page's `refs` and `lines`: which are shown (`from`,
+`shown`), how many are new or gone (`changed`), or how many hold a text (`found`). `trace` holds the navigations,
+inputs, tabs opened, dialogs, downloads and browser restarts on the way. Screenshots are in `media`.
 
 A real reply, from `browser-harness --json open https://example.org`:
 
@@ -35,13 +37,15 @@ A real reply, from `browser-harness --json open https://example.org`:
 
 | Command | Input | Stops with |
 |---|---|---|
-| `open` | `url` (operand, any scheme), `new_tab`, `timeout_ms` | done once loaded; error (it could not be loaded); changed (a dialog); bound (still loading) |
+| `open` | `url` (operand, any scheme), `new_tab`, `timeout_ms` | done once loaded; error (it could not be loaded); changed (a dialog); bound (still loading: 5 s after its document was read, at most) |
 | `tabs` | | done; starts no browser |
 | `tab` | `id` (operand) | done, once a tab a page has just opened shows its document; bound (it has not within 20 s); refused (no such tab) |
-| `close` | `id` (operand, the current tab unless given) | done |
+| `close` | `id` (operand, the current tab unless given) | done; after the current one, none is |
 | `snapshot` | `from` | done |
-| `click` | `ref` (operand; an option of a select is selected, or in a `multiple` one turned on or off), `timeout_ms` | done; changed (a tab opened, a dialog); bound; refused (a ref not in the last snapshot of this document) |
-| `type` | `text` (operand), `ref`, `append`, `submit`, `timeout_ms` | as `click`; refused for a select, a button, a box or a file, and for a value a date, time, colour or range does not take |
+| `find` | `text` (operand) | done, with the lines that hold it, or saying that none does |
+| `click` | `ref` (operand; an option of a select is selected, or in a `multiple` one turned on or off), `timeout_ms` | done; changed (a tab opened or closed, a dialog, the page asks for a file); bound; refused (a ref not in the last snapshot of this document, or disabled) |
+| `type` | `text` (operand), `ref`, `append`, `submit`, `timeout_ms` | as `click`; changed (typed, but Enter not pressed: the focus had moved); refused for what takes no text, when the page moves the focus away, and for a value a date, time, colour or range does not take |
+| `upload` | `paths` (operand), `ref` (a file input; without it, the one the page last asked with), `timeout_ms` | as `click`; refused (no such file, or the current page asks for none; an input that is disabled, or takes one file or a folder) |
 | `key` | `key` (operand), `modifiers`, `timeout_ms` | as `click` |
 | `scroll` | `px` (600), `up`, `ref` | done, with `facts.scroll` |
 | `screenshot` | `full`, `ref` | done, with one PNG (JPEG past 4 MiB); refused while a dialog is open |
@@ -55,24 +59,58 @@ Exit codes: 0 done, 2 changed or bound, 3 ended, 64 refused, 1 error.
 
 A page's JavaScript dialog (`alert`, `confirm`, `prompt`, `beforeunload`) holds up the page. The action that set it
 off stops `changed`, and the dialog is in `facts.dialog` and the view until the caller answers it with `dialog`: any
-other action on that page is refused, since it would only wait. The harness never answers one itself.
+other action on that page is refused, since it would only wait. The harness never answers one itself. One in a tab the
+page opened holds up the page too: `tabs` shows which.
 
 An action on a page that does not answer, as one whose script never ends, is bound at its time (`timeout_ms`, or 20 s).
 One whose page still loads then takes up to 2 s more to show what there is. `close` closes a tab that never answers.
 
-A click goes to the middle of its element, as a pointer would. When something else is on top there, the detail says what
-took it. An element no click can reach, such as one placed off the page, is refused.
+An action waits for a page it loads. It also waits for what the page's scripts ask for in the first 400 ms, 1.5 s at most,
+and for the page to draw it, as an app that changes its page without loading one does. When something is still being
+fetched after that, the detail says so, and `wait` with no target shows what it brings.
 
-The snapshot is of the whole page, a long text on several lines and a name cut at 200 characters; past 24 KiB or 400
-refs it is cut, and `from` shows the rest. An action on the same document shows it from the line `snapshot` last did.
-`wait` looks in all of it, uncut, as a person reads it: `Total: 42 items` is found though the 42 is bold, and a role is
-no text.
+A click goes to the middle of its element, as a pointer would, and follows one that moves as the pointer comes. When
+something else is on top there, the detail says what took it. An element no click can reach, such as one placed off the
+page, is refused.
+
+`type` puts the text in at once, as a paste does, and says what the field holds if that is not it: a field that reads keys
+takes them from `key`, one at a time.
+
+The snapshot is of the whole page, a long text on several lines and a name cut at 200 characters; past 24 KiB it is cut,
+and `from` shows the rest. What a page says twice is shown once, an address of its own site begins with its path, and a
+plain element that shows a hand under the pointer is `clickable`, with a ref. An item with one element in it is one line,
+`listitem > button "Save" [r7]`; after a colon, as in `listitem: Apple`, is the page's own text.
+
+After an action, `wait` or `scroll`, only the lines that are new (`+`) or gone (`-`) since the last reply are shown,
+wherever they are, each under the elements it is in and after the number of its line, for `from`. A line in a row or an
+item of a list comes with the rest of it:
+
+```text
+what changed since the last reply, + new and - gone (snapshot shows all 906 lines):
+@ line 91
+  - table
+    - row
+      - cell "Person 18"
+-     - cell "Waiting"
++     - cell "Approved"
+@ line 904
++ - dialog "Confirm"
++   - button "Yes, delete" [r2719]
+```
+
+`= 4 more in it as before` counts what stayed in a list whose items came or went. What a menu hid is told against the
+reply before it opened, and says so. Changes too many to tell are said to be, and the page is shown from where they
+begin. A page at another address, and one that this would not make 1 KiB shorter, is shown as `snapshot` does.
+
+`wait` looks in all of the page, uncut, as a person reads it, in capitals or not: `Total: 42 items` is found though the 42
+is bold, and a role is no text. With no target it ends at a change, or once a download has. `find` looks in the
+snapshot's lines, roles and addresses and all, and follows a text from one line into the next.
 
 What a frame (`iframe`) shows is under its `Iframe` line, frames in it too, and every command acts on its elements as
 on the page's; `eval` runs in the page itself. A frame of another site has refs such as `f2r15`. One that does not
 answer within 1 s, or 2 s for all of them, is shown as `(this frame could not be read)`, and `wait` calls no text gone
 until it can be. One the browser keeps from assistive tools is not read at all, as under `aria-hidden` or behind a modal
-`<dialog>`. An action waits for a page it loads, not for a frame: `wait` for what the frame is to show.
+`<dialog>`. An action does not wait for what a frame loads: `wait` for what it is to show.
 
 ## Policy
 
@@ -98,12 +136,15 @@ browser, and they would share cookies and logins.
   reply's trace says so). Giving a child fds 3 and 4 takes `unsafe` in Rust, so the pipes are `sh`'s standard input
   and output and `sh` moves them: `exec "$0" "$@" 3<&0 4>&1 </dev/null >/dev/null`; paths reach it only as positional
   parameters. It gets the daemon's whole environment. `stop` asks it to close, then `kill -9 -- -PGID` ends what is left of its
-  group. Its own files are in `<session>/browser`, made 0700 and new at each start.
+  group. Its own files are in `<session>/browser`, made 0700, new at each start and removed when it stops,
+  or by the kit when the daemon is killed.
 - **CDP.** A writer thread fed by a channel, so a request never blocks on a full pipe, and a reader thread that
   splits NUL-ended messages in linear time. Requests are typed: each names its method and its answer's shape.
 - **The hook.** Every event is first handled on the reader thread, before any action sees it: tabs, documents (a
   ref belongs to one document's loader), dialogs and downloads. It never waits for the browser: setting up a new
   target, which needs answers, runs in a short thread of its own.
+- **Its own scripts** run in an isolated world of each document, where a page that gives `Node` or `innerWidth` another
+  meaning gives them none. Only `eval` runs among the page's.
 - **Targets.** `Target.setAutoAttach` with `waitForDebuggerOnStart` and `flatten`, on the browser and on every page,
   iframe and worker it attaches, so every tab is seen before it runs.
 - **Frames.** A frame of the page's own site is read through the page's session. One of another site is a process, so
@@ -111,10 +152,12 @@ browser, and they would share cookies and logins.
   another for each document it shows. Where an element is in it is carried out through each frame's own box, transforms
   included. Clicks and keys go to the page, and the browser passes them on: to where it last drew the frame, so nothing
   is pressed until the element says the pointer is over it.
-- **Downloads** are saved under their id in `<downloads>/.partial`, then moved into the directory under their own
-  name (`name (2)` if it is taken); the next view notes `downloaded: name`.
-- **`eval`** awaits a promise; a script still running at its bound is stopped (`Runtime.terminateExecution`), so the
-  tab answers the next command.
+- **Downloads** are saved under their id in a folder of the session's own in `<downloads>`, then moved into the
+  directory under their own name (`name (2)` if it is taken). The next view notes one that has begun, one that failed,
+  and `downloaded: ` with the path of one that is saved.
+- **`eval`** awaits a promise, and runs in a block, so what it declares with `let` or `const` is gone after. A script still running at its
+  bound is stopped (`Runtime.terminateExecution`), so the tab answers the next command; what it left to a timer or a
+  promise may go on.
 - **Waiting** is on events: a load is the load of the navigation's own loader; a move within a
   document counts; history restored from the back-forward cache waits on a promise for `load`; `wait` waits on a
   `MutationObserver` promise between reads, for 500 ms at most, since a value a script sets or a shadow root tells it

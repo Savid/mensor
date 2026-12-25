@@ -76,7 +76,7 @@ struct Tests {
     }
 
     @MainActor static func checkInput() async throws {
-        for key in ["alt+shift+cmd+q", "primary+shift+q", "ctrl+command+q", "super+option+escape"] {
+        for key in ["alt+shift+cmd+q", "primary+shift+q", "ctrl+command+q", "super+option+escape", "cmd+alt+Esc"] {
             try await expectRefusal("System shortcut outside the focused target") { _ = try Keyboard.chord(key) }
         }
         let text = String(repeating: "a", count: 15) + "👩‍💻e\u{301}"
@@ -85,7 +85,7 @@ struct Tests {
         try await expectRefusal("Character exceeds one keyboard event") {
             _ = try Keyboard.chunks("e" + String(repeating: "\u{301}", count: 16))
         }
-        let desktop = Desktop(["auto_observe": true])
+        let desktop = Desktop([:])
         var posted = 0
         let partial = try await desktop.insert(String(repeating: "x", count: 17), submit: true, focused: { true }) { _, units in
             precondition(units?.count == 16)
@@ -200,13 +200,11 @@ struct Tests {
         precondition(writable.closeable.isEmpty)
         let restricted = Desktop(["allow": ["Example"]])
         try await expectRefusal("AT-SPI application restrictions are unavailable on macOS") { _ = try await restricted.handle(["cmd": "state", "args": Object()]) }
-        for key in ["target_checks", "terminal_text"] {
-            try await expectRefusal("\(key) is unavailable on macOS") {
-                _ = try await Desktop([key: true]).handle(["cmd": "state", "args": Object()])
-            }
-        }
         let keyboard = try Keyboard.chord("primary+shift+s")
         precondition(keyboard.0 == 1 && keyboard.1 == [.maskShift, .maskCommand])
+        let named = try ["PageDown", "F5", "plus", "A", "ctrl+A"].map(Keyboard.chord)
+        precondition(named.map(\.0) == [121, 96, 24, 0, 0])
+        precondition(named.map(\.1) == [[], [], .maskShift, .maskShift, .maskControl])
         try await expectRefusal("Unknown modifier") { _ = try Keyboard.chord("unknown+a") }
     }
 
@@ -223,32 +221,40 @@ struct Tests {
                                space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
         padded.data!.storeBytes(of: UInt8(42), toByteOffset: 1280, as: UInt8.self)
         let other = Frame(token: "f2", front: nil, focus: nil, display: 1, native: native, image: padded.makeImage()!)
-        precondition(first.matches(other))
+        precondition(other.pixelsChanged(from: first) == false)
         let point = try first.point(["x": 0, "y": 0])
         precondition(point.x == 12 && point.y == 22)
         try await expectRefusal("Point outside the frame") { _ = try first.point(["x": 320, "y": 0]) }
-        precondition(first.matches(makeFrame(1)) && !first.matches(makeFrame(2)))
+        let middle = CGPoint(x: native.midX, y: native.midY)
+        precondition(first.matches(makeFrame(1), at: middle) && !first.matches(makeFrame(2), at: middle))
         var changedOwner = makeFrame(1)
         changedOwner.desktopOwner = 2
-        precondition(!first.matches(changedOwner))
+        precondition(!first.matches(changedOwner, at: middle))
+        // One image pixel is four screen points. The bottom left corner changes.
         context.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
         context.fill(CGRect(x: 0, y: 0, width: 1, height: 1))
-        precondition(!first.matches(makeFrame(1)))
+        let corner = CGPoint(x: native.minX + 1, y: native.maxY - 1)
+        precondition(first.matches(makeFrame(1), at: middle) && !first.matches(makeFrame(1), at: corner))
         let target = Window(pid: 1, number: 1, app: "test", title: "", rect: native)
-        func wheelFrame(_ image: CGImage, _ front: Window = target) -> Frame {
-            Frame(token: "wheel", front: front, focus: nil, display: 1, native: native, image: image)
+        func windowFrame(_ image: CGImage, _ front: Window = target) -> Frame {
+            Frame(token: "window", front: front, focus: nil, display: 1, native: native, image: image)
         }
-        let initial = wheelFrame(first.image)
-        let middle = CGPoint(x: native.midX, y: native.midY)
-        let changed = wheelFrame(context.makeImage()!)
-        precondition(!initial.matches(changed))
-        precondition(initial.matches(changed, scrollAt: middle))
-        precondition(!initial.matches(changed, scrollAt: CGPoint(x: native.minX + 1, y: native.maxY - 1)))
-        precondition(!first.matches(makeFrame(1), scrollAt: middle))
+        let initial = windowFrame(first.image)
+        let caret = windowFrame(context.makeImage()!)
+        precondition(initial.matches(caret, typingIn: native) && initial.matches(caret, typingIn: nil))
         let otherWindow = Window(pid: 2, number: 1, app: "other", title: "", rect: native)
-        precondition(!initial.matches(wheelFrame(changed.image, otherWindow), scrollAt: middle))
-        context.fill(CGRect(x: 1, y: 1, width: 20, height: 20))
-        precondition(!initial.matches(wheelFrame(context.makeImage()!), scrollAt: middle))
+        precondition(!initial.matches(windowFrame(caret.image, otherWindow), typingIn: native))
+        // A short prompt is wider than a caret, and two lines are taller.
+        for prompt in [CGRect(x: 0, y: 0, width: 6, height: 2), CGRect(x: 0, y: 0, width: 1, height: 10)] {
+            context.fill(prompt)
+            precondition(!initial.matches(windowFrame(context.makeImage()!), typingIn: native))
+            precondition(initial.matches(windowFrame(context.makeImage()!),
+                                         typingIn: CGRect(x: native.minX, y: native.minY, width: 1280, height: 400)))
+            context.clear(prompt)
+        }
+        // Two strokes of a letter, no larger than a caret.
+        context.fill([CGRect(x: 0, y: 0, width: 1, height: 3), CGRect(x: 2, y: 0, width: 1, height: 3)])
+        precondition(!initial.matches(windowFrame(context.makeImage()!), typingIn: native))
         let readOnly = Desktop(["read_only": true])
         readOnly.frame = first
         readOnly.reset()

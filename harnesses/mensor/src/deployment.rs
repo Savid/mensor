@@ -2,9 +2,8 @@
 //! session directory and a token held in this process's memory alone, and one `mensor hand` per mind, holding a token
 //! made for that mind alone.
 //!
-//! The host is in this daemon's process group, so the kit's SIGKILL of the group ends it. Each hand leads a group of its
-//! own, outside that SIGKILL. Both are started through `setpriv --pdeathsig TERM`, so however this daemon ends, a
-//! SIGKILL included, each is sent the SIGTERM it ends on.
+//! The host and the hands are started through `setpriv --pdeathsig TERM`, so however this daemon ends, a SIGKILL
+//! included, each is sent the SIGTERM it ends on, and harness-kit then kills what is left.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -19,17 +18,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use harness_kit::session::kill_strays;
-use harness_kit::{Reason, Reply};
+use harness_kit::{Args, Harness as _, Reason, Reply};
 use minds_client::Client;
 use minds_client::api::{Api, Failure, Status};
 use minds_client::history::{Item, line_of};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Signal, kill_process, pidfd_open, pidfd_send_signal};
+use serde_json::{Map, Value};
 
 use crate::policy::{HarnessUse, Policy, Template, variable};
-use crate::{MAY_RUN, watch};
+use crate::{MAY_RUN, Mensor, again, descendants, watch};
 
 /// The variables no process here takes from this one's environment: a host's token, a store's URL, a model's keys and
 /// where a model is. Each is set here, or not at all. mensor's own list is `CREDENTIALS` in `crates/mensor/src/lib.rs`:
@@ -63,6 +62,8 @@ const HAND_GRACE: Duration = Duration::from_secs(13);
 /// take in all: on `mind_end`, and on `stop`, beside the host's `HOST_GRACE`.
 const SESSIONS: (Duration, Duration) = (Duration::from_secs(5), Duration::from_secs(9));
 const SESSIONS_AT_STOP: (Duration, Duration) = (Duration::from_millis(500), Duration::from_secs(1));
+/// How long a look at a mind's children may take once its turn is told.
+const GLANCE: Duration = Duration::from_secs(2);
 /// How long ending a mind that could be given no hand may take.
 const ABANDON: Duration = Duration::from_secs(5);
 /// The most bytes of a log's end shown when a process fails, and of a host's log read for its address.
@@ -148,9 +149,17 @@ pub(crate) struct Hand {
     pub(crate) dir: PathBuf,
     /// Its harnesses, each by name and program.
     harnesses: Vec<(String, String)>,
+    /// Whether one before it died: a command that ran may still run.
+    after_dead: bool,
 }
 
 impl Hand {
+    /// Whether it, or one before it, has died or was killed. One that ended when asked, or whose mind let it go, ended
+    /// what it ran.
+    fn died(&mut self) -> bool {
+        self.after_dead || matches!(self.child.try_wait(), Ok(Some(status)) if !status.success())
+    }
+
     /// Each session of its harnesses, its clones' too, that still has a socket, as one left by a hand that died does:
     /// the harness's program and the session's directory.
     fn sessions(&self) -> Vec<(String, PathBuf)> {
@@ -194,6 +203,9 @@ impl Deployment {
             serve.args(["--models", &others.join(",")]);
         }
         serve.args(["--max-forks", &policy.max_forks.to_string()]);
+        if let Some(tokens) = policy.compact_at {
+            serve.args(["--compact-at", &tokens.to_string()]);
+        }
         if let Some(tools) = &policy.mind_tools {
             serve.args(["--mind-tools", tools]);
         }
@@ -213,15 +225,8 @@ impl Deployment {
                 .env(variable(&model.api), &model.url);
         }
         // The address is read from the first line that gives one: a host that failed before left its own.
-        match std::fs::remove_file(&log) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(Problem::error(format!(
-                    "cannot remove {}: {e}",
-                    log.display()
-                )));
-            }
-            _ => {}
-        }
+        File::create(&log)
+            .map_err(|e| Problem::error(format!("cannot make {}: {e}", log.display())))?;
         let mut host = spawn(&mut serve, &log, &policy.mensor)?;
         let port = match listening(&mut host, &log, until) {
             Ok(port) => port,
@@ -302,7 +307,8 @@ impl Deployment {
         until: Instant,
     ) -> Result<Status, Problem> {
         if !self.runs(mind) {
-            let hand = self.start_hand(policy, mind, template, hands_dir, until)?;
+            let mut hand = self.start_hand(policy, mind, template, hands_dir, until)?;
+            hand.after_dead = self.hands.get_mut(mind).is_some_and(Hand::died);
             if let Ok(fd) = pidfd_open(Pid::from_child(&hand.child), PidfdFlags::empty()) {
                 let mut following = self
                     .following
@@ -329,6 +335,15 @@ impl Deployment {
                 return Err(Problem::error("the hand went missing"));
             };
             if let Ok(Some(status)) = hand.child.try_wait() {
+                // It ends well by itself only when its mind let go of a hand of its name.
+                if status.success() {
+                    self.hands.remove(mind);
+                    return Err(Problem::refused(format!(
+                        "{mind} released its hand {0}, and no hand of that name joins it again: it goes on without one, \
+or `mind_end` it and make another",
+                        template.name
+                    )));
+                }
                 let log = self.folder.join(format!("{mind}.log"));
                 return Err(Problem::error(format!(
                     "{mind}'s hand exited ({status}): {}",
@@ -424,6 +439,7 @@ impl Deployment {
             harnesses: (template.harnesses.iter())
                 .map(|h| (h.name.clone(), h.path.clone()))
                 .collect(),
+            after_dead: false,
         })
     }
 
@@ -473,7 +489,7 @@ impl Deployment {
         Problem(reason, format!("{why}; {ended}"))
     }
 
-    /// Stops `mind`'s hand, if it has one here, and what it left if it had died: whether it had, and each of its harness
+    /// Stops `mind`'s hand, if it has one here, and what it left if one of its hands died or was killed: whether one was, and each of its harness
     /// sessions that may still run.
     pub(crate) fn end_hand(&mut self, mind: &str) -> Option<(bool, Vec<String>)> {
         let mut hand = self.hands.remove(mind)?;
@@ -483,10 +499,85 @@ impl Deployment {
         {
             hands.remove(mind);
         }
-        // One whose mind let it go has ended by itself, and what it ran with it.
-        let died = matches!(hand.child.try_wait(), Ok(Some(status)) if !status.success());
         end(&mut [&mut hand.child], HAND_GRACE);
+        let died = hand.died();
         Some((died, end_sessions(&hand.sessions(), SESSIONS)))
+    }
+
+    /// `mind_ask` and `mind_wait`, as the client answers them, and what this deployment alone knows: which minds wait for
+    /// a hand that has stopped, so that only `mind_make` ends their wait, and which children of a mind whose turn is over
+    /// still work. While `mind` or a child of it waits so, nothing is waited for: a prompt is given, what was said is read.
+    pub(crate) fn wait(&mut self, command: &str, mind: &str, args: &Args) -> Reply {
+        let root = mind.split('.').next().unwrap_or(mind);
+        let reply = if self.stopped(root).is_some() && !self.kin(mind).0.is_empty() {
+            self.client.handle(command, mind, &at_once(command, args))
+        } else {
+            self.client.handle(command, mind, args)
+        };
+        if !matches!(
+            reply.reason(),
+            Reason::Done | Reason::Changed | Reason::Bound
+        ) {
+            return reply;
+        }
+        let (stuck, working) = self.kin(mind);
+        let mut notes = Vec::new();
+        if !working.is_empty() {
+            notes.push(format!(
+                "still at work under {mind}: {}",
+                working.join(", ")
+            ));
+        }
+        let why = (self.stopped(root).filter(|_| !stuck.is_empty())).map(|template| {
+            format!(
+                "waiting for {root}'s hand {template}, which has stopped: {}; {}, and each goes on with what it was asked",
+                stuck.join(", "),
+                again(root)
+            )
+        });
+        let Reply {
+            view,
+            facts,
+            stopped,
+            ..
+        } = reply;
+        // An answer is still one, though a child of the mind that gave it waits.
+        let mut reply = match why {
+            Some(why) if stopped.reason == Reason::Done && !stuck.iter().any(|m| m == mind) => {
+                notes.push(why);
+                Reply::new(stopped.reason, stopped.detail)
+            }
+            Some(why) => Reply::new(Reason::Changed, why),
+            None => Reply::new(stopped.reason, stopped.detail),
+        };
+        notes.push(view);
+        reply.facts = facts;
+        reply.view(notes.join("\n"))
+    }
+
+    /// Of `mind` and its descendants, those that wait for a hand their root's process has stopped running, and of its
+    /// descendants, those otherwise at work. None when the host does not say so soon.
+    fn kin(&mut self, mind: &str) -> (Vec<String>, Vec<String>) {
+        let stopped = self
+            .stopped(mind.split('.').next().unwrap_or(mind))
+            .is_some();
+        let Ok(minds) = self.client.api().minds(Instant::now() + GLANCE) else {
+            return Default::default();
+        };
+        let mut kin = descendants(&minds, mind, &[]);
+        kin.retain(|m| m.state != "idle");
+        kin.extend(minds.iter().find(|m| m.name == mind));
+        let (stuck, working): (Vec<_>, Vec<_>) =
+            (kin.into_iter()).partition(|m| stopped && m.state == "waiting");
+        let names = |minds: Vec<&Status>| minds.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
+        let working = working.into_iter().filter(|m| m.name != mind).collect();
+        (names(stuck), names(working))
+    }
+
+    /// The template of `root`'s hand, if it was given one here that has stopped. Its process ran its clones' hands too.
+    fn stopped(&mut self, root: &str) -> Option<String> {
+        let template = self.hands.get(root)?.template.clone();
+        (!self.runs(root)).then_some(template)
     }
 
     /// Whether `mind`'s hand runs.
@@ -519,10 +610,21 @@ impl Deployment {
             end(&mut [&mut self.host], HOST_GRACE);
             left.join().unwrap_or_default()
         });
-        // The commands of a hand that died, each in a process group of its own.
-        kill_strays();
         (hands.len(), left)
     }
+}
+
+/// `args` of `command`, `mind_ask` or `mind_wait`, with the least wait it takes.
+fn at_once(command: &str, args: &Args) -> Args {
+    let mut input = match args.to_value() {
+        Value::Object(input) => input,
+        _ => Map::new(),
+    };
+    let least = if command == "mind_ask" { 0 } else { 1000 };
+    input.insert("timeout_ms".to_owned(), least.into());
+    (Mensor::commands().iter().find(|spec| spec.name == command))
+        .and_then(|spec| spec.check(input).ok())
+        .unwrap_or_else(|| args.clone())
 }
 
 /// Where the hand working in `dir` keeps its harnesses' sessions, and its clones', each hand's in a folder of its own, as
@@ -651,21 +753,28 @@ fn end(children: &mut [&mut Child], grace: Duration) {
 }
 
 /// Whether `harness`'s sessions act on something that exists once: it may be cloned though they do, or its own
-/// `schema`, under its policy, does not say they are `independent`, or cannot be read by `until`.
-pub(crate) fn shared(harness: &HarnessUse, until: Instant) -> bool {
+/// `schema`, under its policy, does not say they are `independent`, or is not read by `until`. The error says why it
+/// gave none.
+pub(crate) fn shared(harness: &HarnessUse, until: Instant) -> Result<bool, String> {
     if harness.share {
-        return true;
+        return Ok(true);
     }
     let mut schema = Command::new(&harness.path);
     if let Some(policy) = &harness.policy {
         schema.args(["--policy", policy]);
     }
     schema.arg("schema");
-    let Ok(out) = bounded(cleared(&mut schema), until) else {
-        return true;
+    let failed = |why: &str| format!("the harness {} ({}): {why}", harness.name, harness.path);
+    let out = match bounded(cleared(&mut schema), until) {
+        Ok(out) => out,
+        Err(None) => return Ok(true),
+        Err(Some(why)) => return Err(failed(&why)),
     };
-    let said: Option<serde_json::Value> = serde_json::from_slice(&out.stdout).ok();
-    !(out.status.success() && said.is_some_and(|s| s["sessions"] == "independent"))
+    if !out.status.success() {
+        return Err(failed(&line_of(&String::from_utf8_lossy(&out.stderr), 600)));
+    }
+    let said: Option<Value> = serde_json::from_slice(&out.stdout).ok();
+    Ok(said.is_none_or(|s| s["sessions"] != "independent"))
 }
 
 /// What `command` printed, the first `OUTPUT_MAX` bytes of each stream, and how it ended, once it ends by `until`:

@@ -24,7 +24,8 @@ def navigate(entries, args, default_handler):
     entry = entries.get(app)
     if (not entry or not entry.supports_uris() or
             "x-scheme-handler/" + parsed.scheme not in (entry.get_supported_types() or [])):
-        raise ValueError("no permitted web handler, choose a web app ID from apps")
+        raise ValueError("no permitted web handler, choose one marked web in apps" if entries
+                         else "the startup policy permits no launches")
     if not entry.launch_uris([url], None):
         raise RuntimeError("browser could not open the URL")
     return {"app": app, "requested": url}

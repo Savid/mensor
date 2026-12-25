@@ -23,7 +23,7 @@ const SCHEMA_TIMEOUT: Duration = Duration::from_secs(10);
 /// `--timeout`, in milliseconds.
 const STOP_TIMEOUT_MS: u64 = 5000;
 
-/// How long `stop` may run before it is killed: its timeout, the three
+/// How long `stop` may run before it is killed: its timeout, the five
 /// seconds harness-kit then waits for a killed daemon to go, and room to
 /// start and answer.
 const STOP_DEADLINE: Duration = Duration::from_secs(12);

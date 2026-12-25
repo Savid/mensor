@@ -172,6 +172,62 @@ fn keys_after_a_guarded_prompt_are_not_sent() {
 }
 
 #[test]
+fn run_does_not_answer_a_question() {
+    let s = Session::new("run-asks");
+    let kept = s.root.join("kept");
+    std::fs::write(&kept, "").unwrap();
+    s.call(&["start", "rm", "-i", kept.to_str().unwrap()]);
+    let (_, r) = s.call(&["run", "--guard", "remove", "yes"]);
+    assert_eq!(reason(&r), "guard", "{r}");
+    assert!(kept.exists());
+    s.call(&["stop"]);
+    // One of the shell's own, with a line editor, looks much like a prompt.
+    s.start_bash();
+    for asks in ["read -e -p 'Delete? ' a", "if true; then"] {
+        s.call(&["run", asks]);
+        let (code, r) = s.call(&["run", "ls"]);
+        assert_eq!(code, 64, "{asks}: {r}");
+        s.call(&["send", "\\x03"]);
+    }
+    // Another program's, whatever its editor or its modes.
+    for program in [
+        "bash --norc -c \"read -e -p 'Delete? ' x\"",
+        "bash -c \"read -n1 -p 'Delete? ' x\"",
+        r#"bash -c 'printf "\e[?1049h\e[?2004h"; read -n1; printf "\e[?2004l\e[?1049l"'"#,
+    ] {
+        s.call(&["run", program]);
+        let (code, r) = s.call(&["run", "ls"]);
+        assert_eq!(code, 64, "{program}: {r}");
+        s.call(&["send", "x\\r"]);
+    }
+}
+
+#[test]
+fn a_refusal_leaves_the_last_output_to_be_told() {
+    let s = Session::new("refused-end");
+    s.start_bash();
+    s.call(&["send", "--quiet_ms", "10", "sleep 0.3; seq 100; exit 3\\r"]);
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    let (code, _) = s.call(&["run", "ls"]);
+    assert_eq!(code, 64);
+    let (_, r) = s.call(&["wait"]);
+    assert!(
+        view(&r).starts_with("1\n2\n") && view(&r).contains("\n100\n"),
+        "{r}"
+    );
+}
+
+#[test]
+fn a_guarded_prompt_that_is_slow_to_come_is_waited_for() {
+    let s = Session::new("slow-guard");
+    s.start_bash();
+    let asks = "bash -c 'read a; sleep 0.5; read -p \"Overwrite? \" b; echo b=$b'\\rfirst\\ry\\r";
+    let (_, r) = s.call(&["send", "--guard", "Overwrite", asks]);
+    assert_eq!(reason(&r), "guard", "{r}");
+    assert!(!view(&r).contains("b=y"), "{r}");
+}
+
+#[test]
 fn a_long_command_stops_at_its_bound_and_keeps_running() {
     let s = Session::new("bound");
     s.start_bash();
@@ -196,10 +252,138 @@ fn a_long_command_stops_at_its_bound_and_keeps_running() {
 }
 
 #[test]
+fn a_command_that_waits_for_input_is_told_from_one_that_works() {
+    for shell in ["bash", "zsh"] {
+        let s = Session::new(&format!("input-{shell}"));
+        s.call(&["start", shell]);
+        for (line, waiting, answer) in [
+            ("sh -c 'printf \"Name? \"; read x'", "line", "bob\\r"),
+            (
+                "stty -echo; sh -c 'read x'; stty echo",
+                "hidden",
+                "secret\\r",
+            ),
+            ("bash --norc", "keys", "exit\\r"),
+            // The rest of a command.
+            ("if true; then", "keys", "fi\\x03"),
+        ] {
+            let (_, r) = s.call(&["run", line]);
+            assert_eq!(reason(&r), "changed", "{line}: {r}");
+            assert_eq!(r["facts"]["waiting"], waiting, "{line}: {r}");
+            assert_eq!(r["facts"]["at_prompt"], false, "{line}: {r}");
+            let (_, r) = s.call(&["send", answer]);
+            assert_eq!(r["facts"]["at_prompt"], true, "{line}: {r}");
+        }
+        let (_, r) = s.call(&["run", "--timeout_ms", "700", "sleep 1; (exit 3)"]);
+        assert_eq!(reason(&r), "bound", "{r}");
+        assert!(r["facts"]["waiting"].is_null(), "{r}");
+        let (_, r) = s.call(&["wait", "--ready"]);
+        assert_eq!(detail(&r), "exit 3", "{r}");
+    }
+}
+
+#[test]
+fn what_a_program_does_with_its_terminal_is_not_always_a_question() {
+    let s = Session::new("no-question");
+    s.start_bash();
+    for line in [
+        ": $(sleep 0.5)",
+        "read -t 0.5 x < <(sleep 1)",
+        "stty -echo; sleep 0.5; stty echo",
+    ] {
+        let (_, r) = s.call(&["run", line]);
+        assert_eq!(reason(&r), "done", "{line}: {r}");
+    }
+    // One whose first thread does not read asks all the same.
+    let threaded = "python3 -c 'import threading; threading.Thread(target=input).start()'";
+    let (_, r) = s.call(&["run", threaded]);
+    assert_eq!(r["facts"]["waiting"], "line", "{r}");
+    s.call(&["send", "bob\\r"]);
+    // One that takes keys may work meanwhile, as one that passes them on does: a wait for its text goes on.
+    let relay = "sh -c 'stty raw; (sleep 1; echo DO\"\"NE; kill $$) & exec cat'; stty sane";
+    let (_, r) = s.call(&["run", relay]);
+    assert_eq!(r["facts"]["waiting"], "keys", "{r}");
+    let (_, r) = s.call(&["wait", "--text", "DONE"]);
+    assert_eq!(reason(&r), "done", "{r}");
+}
+
+#[test]
+fn a_program_runs_on_while_no_request_does() {
+    let s = Session::new("between");
+    s.start_bash();
+    let made = s.root.join("made");
+    let line = format!("sleep 0.3; seq 20000; touch {}", made.display());
+    let (_, r) = s.call(&["run", "--timeout_ms", "100", &line]);
+    assert_eq!(reason(&r), "bound", "{r}");
+    // More than a terminal holds: the program would stop there if no one read it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !made.exists() {
+        assert!(std::time::Instant::now() < deadline, "it stopped");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let (_, r) = s.call(&["wait", "--ready"]);
+    assert_eq!(detail(&r), "exit 0", "{r}");
+    assert!(view(&r).contains("\n20000\n"), "{r}");
+}
+
+#[test]
+fn the_last_output_of_a_program_that_ends_is_shown() {
+    let s = Session::new("last");
+    for _ in 0..5 {
+        let (_, r) = s.call(&["start", "sh", "-c", "seq 20000; echo LAST"]);
+        assert_eq!(reason(&r), "ended", "{r}");
+        assert!(view(&r).ends_with("LAST\n"), "{r}");
+    }
+}
+
+#[test]
+fn a_line_the_shell_does_not_run_has_no_exit_status() {
+    for shell in ["bash", "zsh"] {
+        let s = Session::new(&format!("not-run-{shell}"));
+        s.call(&["start", shell]);
+        s.call(&["run", "false"]);
+        let (code, r) = s.call(&["run", "echo \"no!such\""]);
+        assert_eq!((code, reason(&r)), (2, "changed"), "{r}");
+        assert!(detail(&r).contains("ran no command"), "{r}");
+    }
+}
+
+#[test]
+fn a_paste_goes_whole_to_a_program_that_tells_it_from_typing() {
+    let s = Session::new("paste");
+    s.start_bash();
+    // Typed, the tabs would complete and each line would run by itself.
+    let (_, r) = s.call(&[
+        "send",
+        "--paste",
+        "for i in 1 2; do\n\techo \"<\\t$i>\"\ndone",
+        "\\r",
+    ]);
+    assert!(view(&r).ends_with("done\n<\\t1>\n<\\t2>\n$\n"), "{r}");
+    let sent = r["trace"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"] == "sent");
+    assert_eq!(sent.count(), 2, "{r}");
+    // To any other it is typed, at once, but with a guard line by line: one of them could answer a question.
+    let got = s.root.join("got");
+    s.call(&["run", &format!("cat > {}", got.display())]);
+    let lines = "line\n".repeat(200);
+    let (_, r) = s.call(&["send", "--timeout_ms", "3000", "--paste", &lines, "\\x04"]);
+    assert_eq!(reason(&r), "done", "{r}");
+    assert_eq!(std::fs::read_to_string(got).unwrap(), lines);
+    s.call(&["run", "bash --norc --noediting"]);
+    let asks = "read -p 'Sure? ' x\necho \"answered $x\"\n";
+    let (_, r) = s.call(&["send", "--guard", "sure", "--paste", asks, "\\r"]);
+    assert_eq!(reason(&r), "guard", "{r}");
+}
+
+#[test]
 fn wait_for_text_and_for_quiet() {
     let s = Session::new("wait");
     s.start_bash();
-    s.call(&["send", "sleep 0.4; echo READY\\r"]);
+    s.call(&["send", "sleep 0.4; echo REA''DY\\r"]);
     let (code, r) = s.call(&["wait", "--text", "READY", "--timeout_ms", "5000"]);
     assert_eq!(
         (code, detail(&r)),
@@ -220,9 +404,40 @@ fn wait_for_text_and_for_quiet() {
     std::thread::sleep(std::time::Duration::from_millis(600));
     let (_, r) = s.call(&["wait"]);
     assert_eq!(reason(&r), "changed", "{r}");
-    assert!(view(&r).contains("\nLATE\n"), "{r}");
+    assert!(view(&r).contains("LATE\n"), "{r}");
+    // A text that scrolled off before its command ended came all the same.
+    s.call(&[
+        "send",
+        "--quiet_ms",
+        "10",
+        "sleep 0.3; echo NEE''DLE; seq 60\\r",
+    ]);
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let (_, r) = s.call(&["wait", "--text", "NEEDLE"]);
+    assert_eq!(reason(&r), "done", "{r}");
+    // The command that was to write the text ends without it.
+    s.call(&["send", "echo OLD; sleep 0.4; (exit 4)\\r"]);
+    let (_, r) = s.call(&["wait", "--text", "NEVER "]);
+    let ended = "the command ended: exit 4".to_owned();
+    assert_eq!((reason(&r), detail(&r)), ("changed", ended), "{r}");
+    // A text that a reply showed is not waited for again: the next one is.
+    s.call(&["send", "--quiet_ms", "10", "sleep 0.4; echo O''LD\\r"]);
+    let (_, r) = s.call(&["wait", "--text", "OLD"]);
+    assert_eq!(reason(&r), "done", "{r}");
+    assert!(view(&r).starts_with("OLD\n"), "{r}");
+    s.call(&["wait", "--ready"]);
+    let (_, r) = s.call(&["wait", "--text", "OLD", "--timeout_ms", "100"]);
+    assert!(detail(&r).contains("did not come again"), "{r}");
+    // One on a row that says something else meanwhile came again.
+    let again =
+        r"printf 'up'; sleep 0.4; printf '\r\033[Kdown'; sleep 0.4; printf '\r\033[Kup'; sleep 0.4";
+    s.call(&["run", "--timeout_ms", "200", again]);
+    let (_, r) = s.call(&["wait", "--text", "up"]);
+    assert_eq!(reason(&r), "done", "{r}");
+    s.call(&["wait", "--ready"]);
     // A program that has ended still shows its text.
-    s.call(&["send", "echo BYE; exit\\r"]);
+    s.call(&["send", "--quiet_ms", "10", "sleep 0.3; echo B''YE; exit\\r"]);
+    std::thread::sleep(std::time::Duration::from_millis(600));
     let (_, r) = s.call(&["wait", "--text", "BYE"]);
     assert_eq!(reason(&r), "done", "{r}");
     let (_, r) = s.call(&["wait", "--text", "NEVER"]);
@@ -298,19 +513,36 @@ fn run_adds_nothing_to_keys_typed_ahead_of_the_prompt() {
     s.call(&["send", "\\x03"]);
     let (_, r) = s.call(&["run", "echo hi"]);
     assert_eq!(detail(&r), "exit 0", "{r}");
+    // Nor to those of a prompt that is drawn again.
+    s.call(&["send", "echo a\\x0c"]);
+    let (code, r) = s.call(&["run", "echo hi"]);
+    assert_eq!(code, 64, "{r}");
+    s.call(&["send", "\\x03"]);
     // A background job that writes at the prompt types nothing.
     s.call(&["run", "(sleep 0.2; echo $((40+2)) up) &"]);
     let (_, r) = s.call(&["wait", "--text", "42 up"]);
     assert_eq!(reason(&r), "done", "{r}");
     let (_, r) = s.call(&["run", "echo hi"]);
     assert_eq!(detail(&r), "exit 0", "{r}");
+    // Nor does one that writes after a question was answered.
+    s.call(&["run", "(sleep 0.7; echo $((40+3)) up) &"]);
+    s.call(&["run", "read x"]);
+    s.call(&["send", "y\\r"]);
+    let (_, r) = s.call(&["wait", "--text", "43 up"]);
+    assert_eq!(reason(&r), "done", "{r}");
+    let (_, r) = s.call(&["run", "echo hi"]);
+    assert_eq!(detail(&r), "exit 0", "{r}");
+    // A terminal's answer that no one read is at the prompt too.
+    s.call(&["run", "printf '\\033[6n'; sleep 0.1"]);
+    let (code, r) = s.call(&["run", "echo hi"]);
+    assert_eq!(code, 64, "{r}");
 }
 
 #[test]
 fn a_prompt_the_users_own_hook_writes_each_time_is_still_marked() {
-    for (shell, hook) in [
-        ("bash", "PROMPT_COMMAND='hook;'\n"),
-        ("zsh", "precmd_functions=(hook)\n"),
+    for (shell, hook, plain) in [
+        ("bash", "PROMPT_COMMAND='hook;'\n", "--norc"),
+        ("zsh", "precmd_functions=(hook)\n", "-f"),
     ] {
         let s = Session::new(&format!("hook-{shell}"));
         let rc = format!("hook() {{ PS1=\"<$?> \"; }}\n{hook}");
@@ -320,29 +552,140 @@ fn a_prompt_the_users_own_hook_writes_each_time_is_still_marked() {
         let (_, r) = s.call(&["run", "false"]);
         assert_eq!(detail(&r), "exit 1", "{r}");
         assert!(view(&r).contains("<1>"), "{r}");
-        // A shell it starts is not marked as if it were this one.
-        let (_, r) = s.call(&["run", "--timeout_ms", "700", shell]);
-        assert_eq!(reason(&r), "bound", "{r}");
+        // A shell it starts is not taken for this one, though it may inherit its prompt.
+        let (_, r) = s.call(&["run", &format!("export PS1; {shell} {plain}")]);
+        assert_eq!(reason(&r), "changed", "{r}");
+        let (_, r) = s.call(&["run", "(exit 9)"]);
+        assert_eq!(r["facts"]["last_exit"]["value"], 1, "{r}");
+        // Nor is what another program marks.
+        s.call(&["send", "\\x04"]);
+        let (_, r) = s.call(&["run", r"printf '\033]133;D;5\007\033]133;B\007'; false"]);
+        assert_eq!(detail(&r), "exit 1", "{r}");
     }
 }
 
 #[test]
-fn output_that_scrolls_away_is_in_the_trace() {
-    let s = Session::new("scroll");
+fn commands_are_told_after_the_startup_files_are_read_again() {
+    for (shell, rc) in [
+        (
+            "bash",
+            "PS1='> '\nPROMPT_COMMAND=\"true; $PROMPT_COMMAND\"\n",
+        ),
+        ("bash", "PS1='> '\nPROMPT_COMMAND=true\n"),
+        ("bash", "PS1='> '\nPS0='run '\n"),
+        ("zsh", "PS1='> '\nmine() { :; }\npreexec_functions=(mine)\n"),
+        (
+            "zsh",
+            "PS1='> '\nmine() { :; }\nzle -N zle-line-init mine\n",
+        ),
+    ] {
+        let s = Session::new(&format!("reread-{shell}"));
+        std::fs::write(s.root.join(format!("home/.{shell}rc")), rc).unwrap();
+        s.call(&["start", shell]);
+        let (_, r) = s.call(&["run", &format!(". ~/.{shell}rc")]);
+        assert_eq!(detail(&r), "exit 0", "{rc}: {r}");
+        let (_, r) = s.call(&["run", "(exit 3)"]);
+        assert_eq!(detail(&r), "exit 3", "{rc}: {r}");
+    }
+}
+
+#[test]
+fn run_takes_its_line_as_it_is() {
+    for shell in ["bash", "zsh"] {
+        let s = Session::new(&format!("as-is-{shell}"));
+        // A key of the user's that writes something else, as one that pairs quotes does.
+        std::fs::write(s.root.join("home/.inputrc"), "\"x\": \"rewritten\"\n").unwrap();
+        std::fs::write(s.root.join("home/.zshrc"), "bindkey -s x rewritten\n").unwrap();
+        s.call(&["start", shell]);
+        let (_, r) = s.call(&["run", "cat <<'E'\n\tx\nE\n(exit 5)"]);
+        assert_eq!(detail(&r), "exit 5", "{r}");
+        assert!(view(&r).contains("\n        x\n"), "{r}");
+    }
+}
+
+#[test]
+fn a_reply_shows_what_no_reply_showed_before() {
+    let s = Session::new("news");
     s.start_bash();
     let (_, r) = s.call(&["run", "seq", "1", "12"]);
-    let scrolled: Vec<&str> = r["trace"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| e["event"] == "output")
-        .filter_map(|e| e["text"].as_str())
-        .collect();
-    assert!(
-        scrolled.contains(&"$ seq 1 12") && scrolled.contains(&"5"),
-        "{scrolled:?}"
-    );
     harness_kit::golden::check(&goldens(), "scroll.view", view(&r)).unwrap();
+    let (_, r) = s.call(&["run", "echo hi"]);
+    assert_eq!(view(&r), "$ echo hi\nhi\n$\n", "{r}");
+    let (_, r) = s.call(&["look"]);
+    assert_eq!(view(&r), "8\n9\n10\n11\n12\n$ echo hi\nhi\n$\n", "{r}");
+    // A full-screen program's screen is shown whole each time, and what came before it once it is over.
+    let full = r"printf 'before\n\033[?1049h\033[Hone\ntwo\n'; read -n1; printf '\033[2;1HTWO'; read -n1; printf '\033[?1049l'";
+    let (_, r) = s.call(&["run", full]);
+    assert!(view(&r) == "one\ntwo\n", "{r}");
+    let (_, r) = s.call(&["send", "x"]);
+    assert!(view(&r).starts_with("one\nTWO"), "{r}");
+    let (_, r) = s.call(&["send", "x"]);
+    assert!(view(&r).ends_with("\nbefore\n$\n"), "{r}");
+}
+
+#[test]
+fn run_works_where_a_program_marks_its_prompt() {
+    let s = Session::new("repl");
+    // A REPL that reads whole lines, and is slow.
+    let repl =
+        r#"while printf '> \033]133;B\007' && read -r line; do sleep 0.3; echo "got $line"; done"#;
+    s.call(&["start", "bash", "-c", repl]);
+    let (_, r) = s.call(&["run", "one"]);
+    assert_eq!(
+        (reason(&r), view(&r)),
+        ("done", "> one\ngot one\n>\n"),
+        "{r}"
+    );
+    // What the line was is on the screen: the trace has no need of it.
+    assert_eq!(r["trace"], serde_json::json!([]), "{r}");
+    let (code, _) = s.call(&["send", "tw"]);
+    assert_eq!(code, 0);
+    let (code, r) = s.call(&["run", "three"]);
+    assert_eq!(code, 64, "{r}");
+}
+
+#[test]
+fn run_works_in_python_and_leaves_its_questions_alone() {
+    for (name, basic) in [("new", "0"), ("basic", "1")] {
+        let s = Session::new(&format!("python-{name}"));
+        let user = s.root.join("home/startup.py");
+        std::fs::write(&user, "import os\nmine = 40\n").unwrap();
+        s.start_bash();
+        s.call(&[
+            "run",
+            &format!("[ {basic} = 0 ] || export PYTHON_BASIC_REPL=1"),
+        ]);
+        let (_, r) = s.call(&["run", "python3 -q"]);
+        assert_eq!(r["facts"]["at_prompt"], true, "{r}");
+        let (_, r) = s.call(&["run", "import time; time.sleep(0.4); 40 + 2"]);
+        assert_eq!(reason(&r), "done", "{r}");
+        assert!(view(&r).contains("\n42\n"), "{r}");
+        // The rest of a block is no prompt, and neither is a question.
+        for asks in ["if True:", "\n\nx = input('Delete? ')"] {
+            s.call(&["send", "--paste", asks, "\\r"]);
+            let (code, r) = s.call(&["run", "y"]);
+            assert_eq!(code, 64, "{asks}: {r}");
+            s.call(&["send", "\\x03"]);
+        }
+        s.call(&["send", "\\x04"]);
+        // What the user has Python read as it starts is read too.
+        s.call(&["stop"]);
+        let out = Command::new(BIN)
+            .env("HOME", s.root.join("home"))
+            .env("PYTHONSTARTUP", &user)
+            .env("PYTHON_BASIC_REPL", if basic == "0" { "" } else { "1" })
+            .arg("--dir")
+            .arg(s.root.join("s"))
+            .args(["start", "python3", "-q"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let (_, r) = s.call(&["run", "mine + 2, os.environ['PYTHONSTARTUP']"]);
+        assert!(
+            view(&r).contains("(42, '") && view(&r).contains("startup.py"),
+            "{r}"
+        );
+    }
 }
 
 #[test]
@@ -352,8 +695,6 @@ fn any_program_and_its_end() {
     assert_eq!((code, r["facts"]["shell"].is_null()), (0, true), "{r}");
     let (_, r) = s.call(&["send", "abc\\r"]);
     assert_eq!(view(&r), "abc\nabc\n");
-    let (code, _) = s.call(&["run", "ls"]);
-    assert_eq!(code, 64, "run needs an integrated shell");
     let (code, r) = s.call(&["send", "\\x04"]);
     assert_eq!(
         (code, reason(&r), r["facts"]["exit_status"].as_i64()),
@@ -390,6 +731,15 @@ fn a_program_gets_the_signals_its_launcher_ignored_at_their_defaults() {
         .unwrap_or_else(|| panic!("{r}"));
     // Bit n-1 is signal n: SIGHUP is 1, SIGINT 2.
     assert_eq!(ignored & 0b11, 0, "{r}");
+}
+
+#[test]
+fn a_prompt_that_runs_commands_does_not_change_the_status() {
+    let s = Session::new("prompt-runs");
+    std::fs::write(s.root.join("home/.bashrc"), "PS1='$(exit 7)> '\n").unwrap();
+    s.call(&["start", "bash"]);
+    let (_, r) = s.call(&["run", "(exit 3)"]);
+    assert_eq!(detail(&r), "exit 3", "{r}");
 }
 
 /// Starts a plain job, a disowned one and a nohup one, which bash passes its hangup to none of but the first: their

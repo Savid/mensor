@@ -1,28 +1,34 @@
 """Bounded AT-SPI observations. IDs only resolve in the current visible tree."""
 
+from collections import deque
 from functools import wraps
 from hashlib import blake2s
 from itertools import islice
 import os
+import threading
 import time
 from urllib.parse import urlsplit
 
 import gi
 
 gi.require_version("Atspi", "2.0")
-from gi.repository import Atspi, GLib
+from gi.repository import Atspi, Gio, GLib
 
 _STATE = Atspi.StateType
 _DEAD = {_STATE.DEFUNCT, _STATE.STALE, _STATE.ICONIFIED}
 _DIALOGS = {"dialog", "alert", "file-chooser", "color-chooser"}
 _WINDOWS = {"frame", "window"} | _DIALOGS
-_ACTIVATE = {"click", "press", "activate", "toggle", "invoke", "jump", "open"}
+_ACTIVATE = {"click", "press", "activate", "toggle", "invoke", "jump", "open",
+             "check", "uncheck", "select", "switch"}
 _BROWSERS = {"google chrome", "google-chrome", "chrome", "chromium", "chromium-browser",
              "brave", "brave browser", "brave-browser", "firefox", "firefox-esr", "mozilla firefox"}
 _DOCUMENTS = {"document-web", "document-frame"}
 _CONTROLS = {"link", "button", "push-button-menu", "toggle-button", "check-box",
-             "radio-button", "combo-box", "entry", "text", "spin-button"}
-_PROSE = {"heading", "paragraph", "block-quote", "list-item"}
+             "radio-button", "combo-box", "entry", "text", "spin-button", "password-text"}
+_PROSE = {"heading", "paragraph", "block-quote", "list-item", "table-cell", "column-header", "row-header",
+          "description-term", "description-value", "caption", "section"}
+_INLINE = {"static", "link", "label"}
+_CHECKS = {"check-box", "radio-button", "check-menu-item", "radio-menu-item"}
 _CONTROL_LIMIT = 128
 
 
@@ -49,6 +55,19 @@ def _inside(node, viewport):
                 and rect[2] <= viewport[2] and rect[3] <= viewport[3])
 
 
+def _inline(node, index):
+    # The text of a link, code or emphasis inside a paragraph, which holds only a mark for it.
+    try:
+        child = node.get_link(index).get_object(0) if index < 16 else None
+        if (child and child.get_role().value_nick in _INLINE and child.is_text()
+                and _STATE.EDITABLE not in _states(child)):
+            text = Atspi.Text.get_text(child, 0, min(256, child.get_character_count()))
+            return text.replace("\ufffc", "…")
+    except (AttributeError, GLib.Error, TypeError):
+        pass
+    return "…"
+
+
 def _prose(node, viewport, limit):
     # Only static prose roles in the showing document. Never query Text on
     # entries, controls, an editable ancestor or the whole document.
@@ -59,12 +78,15 @@ def _prose(node, viewport, limit):
         if n <= 0:
             return ""
         raw = Atspi.Text.get_text(node, 0, n)
+        if not raw or not raw.replace("\ufffc", "").strip() and node.get_role().value_nick == "section":
+            return ""  # A container. What it holds is read on its own.
         states = _states(node)
         if (not raw or _STATE.EDITABLE in states or _STATE.SHOWING not in states
                 or _DEAD & states or node.get_role().value_nick not in _PROSE
                 or not _inside(node, viewport)):
             return ""
-        return _clean(raw.replace("\ufffc", "…"), limit=n)
+        head, *rest = raw.split("\ufffc")
+        return _clean(head + "".join(_inline(node, i) + part for i, part in enumerate(rest)), limit=limit)
     except (AttributeError, GLib.Error, TypeError, UnicodeError):
         return ""
 
@@ -95,6 +117,29 @@ def _safe(method):
             raise RuntimeError("AT-SPI request failed") from None
 
     return call
+
+
+def _call(connection, name, path, interface, method, args=None):
+    return connection.call_sync(name, path, interface, method, args, None,
+                                Gio.DBusCallFlags.NONE, 500, None).unpack()[0]
+
+
+def _session():
+    # Without an address, a library may start an empty bus of its own.
+    if not (os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+            or os.path.exists(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/"), "bus"))):
+        raise RuntimeError("no session bus, pass DBUS_SESSION_BUS_ADDRESS from the desktop session")
+    return Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+
+def _bus_address():
+    # libatspi aborts the whole process when it cannot find this bus. Ask first.
+    try:
+        return os.environ.get("AT_SPI_BUS_ADDRESS") or _call(
+            _session(), "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress")
+    except GLib.Error as e:
+        raise RuntimeError("no accessibility bus in this session, check DBUS_SESSION_BUS_ADDRESS "
+                           f"and at-spi2-core ({e.message[:120]})") from None
 
 
 def _clean(s, limit=256):
@@ -160,12 +205,22 @@ def _action(node):
     return None
 
 
+def _firefox_prompt(parent, role):
+    # A page's alert, confirm or prompt has no dialog role. It is a panel beside the
+    # page, where a sidebar's panel is elsewhere.
+    if role != "panel" or parent.get_role().value_nick != "internal-frame":
+        return False
+    above = parent.get_parent()
+    return bool(above) and above.get_role().value_nick == "scroll-pane"
+
+
 class Accessibility:
     class Transition(RuntimeError):
         """Focus is missing, ambiguous or changed during a read."""
 
     @_safe
-    def __init__(self, headless=False, foreground=None):
+    def __init__(self, headless=False, foreground=None, page_text=True):
+        self.address = _bus_address()
         Atspi.init()
         Atspi.set_timeout(300, 500)
         self.headless = headless
@@ -173,16 +228,61 @@ class Accessibility:
         # Only ACTIVE identifies the foreground top-level on this desktop.
         self.require_active = "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":")
         self.foreground = foreground
+        self.page_text = page_text
         self.observed_window = None
         self._key = os.urandom(16)
         self._seen = set()
         self._browser = False
+        self._woken = None
+        self._terminal = None
+        self._bus = None
+        self._acted = deque(maxlen=256)
+
+    def _do_action(self, node, index):
+        # at-spi2-core before 1049c27b (December 2026) runs the action inside the
+        # handler of the connection that asked. A GTK 3 dialog opened there keeps
+        # that connection from answering until it closes, and any further message
+        # on it, even a disconnect, can deadlock the application. So each action
+        # gets a connection to the application of its own, left open and unused.
+        flags = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+
+        def connect(address, extra=Gio.DBusConnectionFlags.NONE):
+            # An application that has stopped answering never finishes the handshake.
+            cancel = Gio.Cancellable()
+            timer = threading.Timer(.5, cancel.cancel)
+            timer.start()
+            try:
+                return Gio.DBusConnection.new_for_address_sync(address, flags | extra, None, cancel)
+            finally:
+                timer.cancel()
+
+        try:
+            if self._bus is None or self._bus.is_closed():
+                self._bus = connect(self.address, Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION)
+            address = _call(self._bus, node.app.bus_name, "/org/a11y/atspi/accessible/root",
+                           "org.a11y.atspi.Application", "GetApplicationBusAddress")
+            peer = connect(address) if address else None
+        except GLib.Error:
+            peer = None
+        if peer is None:
+            return node.do_action(index)
+        self._acted.append(peer)
+        return _call(peer, None, node.path, "org.a11y.atspi.Action", "DoAction", GLib.Variant("(i)", (index,)))
 
     def _ref(self, prefix, node, *parts):
         # The bus name distinguishes applications with identical object paths.
         # A new worker invalidates every reference from the previous one.
         data = repr((node.app.bus_name, node.path, parts)).encode()
-        return prefix + blake2s(data, key=self._key, digest_size=8).hexdigest()
+        return prefix + blake2s(data, key=self._key, digest_size=5).hexdigest()
+
+    @staticmethod
+    def enabled():
+        """Whether the session tells browsers and Electron to expose their content."""
+        try:
+            return _call(_session(), "org.a11y.Bus", "/org/a11y/bus", "org.freedesktop.DBus.Properties", "Get",
+                         GLib.Variant("(ss)", ("org.a11y.Status", "IsEnabled")))
+        except (GLib.Error, RuntimeError):
+            return None
 
     def _windows(self):
         context = GLib.MainContext.default()
@@ -244,10 +344,9 @@ class Accessibility:
             windows = [(row, node) for row, node in windows
                        if address and pid and pid > 0 and node.get_process_id() == pid]
             if len(windows) > 1:
+                # An untitled dialog has a name of its toolkit's, such as "Question".
                 title = _clean(current.get("title"))
-                windows = [(row, node) for row, node in windows if title and row["title"] == title]
-                if len(windows) != 1:
-                    raise self.Transition("ambiguous foreground window, check state")
+                windows = [(row, node) for row, node in windows if not title or row["title"] == title]
         active = [(row, node) for row, node in windows if row["active"]]
         if len(active) == 1:
             row, node = active[0]
@@ -290,6 +389,7 @@ class Accessibility:
                 if window is not None and role == "password-text":
                     return None
                 # A terminal accepts keystrokes but has no replaceable field.
+                self._terminal = node if role == "terminal" else None
                 if _STATE.EDITABLE in states or (role == "terminal" and _STATE.SENSITIVE in states):
                     return role, self._ref("input", node, info["_identity"], role)
             count = min(384 - len(pending), node.get_child_count())
@@ -298,6 +398,10 @@ class Accessibility:
                     return None
                 pending.append(node.get_child_at_index(i))
         return None
+
+    def terminal_screen(self):
+        """What the terminal that focused_input found shows now. None if it does not say."""
+        return _terminal_text(self._terminal) if self._terminal else None
 
     @_safe
     def active(self):
@@ -311,9 +415,12 @@ class Accessibility:
             if row["id"] == ident:
                 if row["active"]:
                     return
-                if node.is_component() and node.grab_focus():
-                    return
-                raise RuntimeError("AT-SPI window does not support focus")
+                try:
+                    if node.is_component() and node.grab_focus():
+                        return
+                except GLib.Error:
+                    pass
+                raise RuntimeError("the application does not take focus this way, click its window in a screenshot")
         raise ValueError("unknown or stale window")
 
     def _element(self, window, child, states=None, role=None):
@@ -326,21 +433,20 @@ class Accessibility:
         # Never read editable values via Text.get_text. GTK can expose
         # an invisible entry's cleartext under an ordinary text role.
         password = role == "password-text"
-        if self._browser and (_STATE.EDITABLE in states or role in ("entry", "text")):
-            name = "[field]"
-        else:
-            name = "[password]" if password else child.get_name()
+        name = "[password]" if password else child.get_name()
         editable = (not password and role != "terminal" and _STATE.EDITABLE in states
                     and _STATE.READ_ONLY not in states and child.is_editable_text())
         action = None if password or _STATE.SENSITIVE not in states else _action(child)
-        checked = _STATE.CHECKED in states if _STATE.CHECKABLE in states else None
+        # GTK 3 never says a check box is checkable, only that it is checked.
+        checked = _STATE.CHECKED in states if _STATE.CHECKABLE in states or role in _CHECKS else None
         ident = self._ref("e", child, window, role, name, action, editable, checked)
         element = dict(id=ident, role=role, name=_clean(name), editable=editable,
                        activate=action is not None, focused=_STATE.FOCUSED in states,
-                       disabled=_STATE.SENSITIVE not in states)
+                       selected=_STATE.SELECTED in states, disabled=_STATE.SENSITIVE not in states)
         if checked is not None:
             element["checked"] = checked
-        if not (element["name"] or editable or action or _STATE.FOCUSABLE in states or role == "terminal"):
+        if not (element["name"] or editable or element["focused"] or role == "terminal"
+                or action and role not in ("table-cell", "list-item")):
             # Unnamed structural node. Traverse its children without emitting it.
             return {}, None
         return element, action
@@ -348,7 +454,7 @@ class Accessibility:
     def _scan(self, read_text=False):
         info, window = self._current()
         if self._browser and info["app"].casefold() not in _BROWSERS:
-            raise ValueError("active application is not a supported browser")
+            raise ValueError("the window in front is not a supported browser, focus one from state")
         details = dict(url=None) if self._browser else {}
         tabs = {}
         blocked = window.get_role().value_nick in _DIALOGS
@@ -358,98 +464,108 @@ class Accessibility:
         bounds = _rect(window) if self._browser else None
         paragraphs = []
         text_left = 4096
-        players = {}
-        sliders = {}
         nodes = {}
         dialog_nodes = {}
         deadline = time.monotonic() + 1.5
         remaining = 2048
         truncated = False
 
-        def visit(parent, depth, parent_name, page=None, player=None, viewport=None, dialog=False):
-            nonlocal remaining, truncated, document, text_left, blocked
+        def visit(parent, depth, *context, **scope):
+            nonlocal remaining, truncated
             for index in range(parent.get_child_count()):
-                if remaining <= 0 or depth > 24 or time.monotonic() >= deadline:
+                if remaining <= 0 or depth > 64 or time.monotonic() >= deadline:
                     truncated = True
                     return
                 remaining -= 1
-                child = parent.get_child_at_index(index)
-                if not child:
-                    continue
-                states = _states(child)
-                if _DEAD & states or _STATE.SHOWING not in states:
-                    continue
-                role = child.get_role().value_nick
-                in_dialog = dialog
-                if role in _DIALOGS:
+                try:
+                    enter(parent, index, depth, *context, **scope)
+                except GLib.Error:
+                    # It went, or failed to answer, while it was read.
+                    truncated = True
+
+        def enter(parent, index, depth, parent_name, page=None, viewport=None, dialog=False):
+            nonlocal truncated, document, text_left, blocked
+            child = parent.get_child_at_index(index)
+            if not child:
+                return
+            states = _states(child)
+            if states == {_STATE.DEFUNCT}:
+                # What libatspi also says of a child that did not answer in time.
+                truncated = True
+                return
+            if _DEAD & states or _STATE.SHOWING not in states:
+                return
+            role = child.get_role().value_nick
+            in_dialog = dialog
+            if role in _DIALOGS or _firefox_prompt(parent, role):
+                # A non-modal alert can be a banner above the page.
+                if role != "alert" or _STATE.MODAL in states:
+                    blocked = in_dialog = True
+                # In a browser it is an infobar.
+                if blocked or info["app"].casefold() not in _BROWSERS:
                     details["dialog"] = True
-                    # A non-modal alert can be a banner above the page.
-                    if role != "alert" or _STATE.MODAL in states:
-                        blocked = in_dialog = True
-                    if self._browser:
-                        continue
-                # Reused object paths and window titles can survive navigation.
-                # Bind each descendant to its entire chain of documents.
-                scope = page
-                if role in _DOCUMENTS:
-                    url = _document_url(child)
-                    scope = self._ref("d", child, page, url)
                 if self._browser:
-                    if role == "password-text":
-                        continue
-                    if _STATE.EDITABLE in states and role not in _CONTROLS:
-                        continue
-                    if role in _DOCUMENTS:
-                        if page:
-                            visit(child, depth + 1, "", scope, viewport=_clip(viewport, _rect(child)))
-                            continue
-                        if document is not None:
-                            raise RuntimeError("ambiguous active browser document")
-                        document = child
-                        details["url"] = url[:2048] if url else None
-                        visit(child, depth + 1, "", scope, viewport=_clip(bounds, _rect(child) or bounds))
-                        continue
-                    if page and read_text and text_left > 0 and role in _PROSE:
-                        line = _prose(child, viewport, text_left)
-                        if line:
-                            paragraphs.append(line)
-                            text_left -= len(line) + 1
-                    if (page and role == "slider" and parent.get_role().value_nick == "panel"
-                            and _inside(child, _clip(viewport, _rect(parent)))
-                            and _clean(child.get_name()).casefold() in ("position", "seek", "playback position")):
-                        panel = self._ref("p", parent, page)
-                        sliders[panel] = sliders.get(panel, 0) + 1
-                    if not (role in _CONTROLS if page else role == "page-tab"):
-                        group = self._ref("p", child, page) if role in ("video", "audio") else player
-                        visit(child, depth + 1, "", page, group, viewport)
-                        continue
-                owner = (info["window"], scope) if scope else info["window"]
-                element, _ = self._element(owner, child, states, role)
-                if element is None:
-                    continue
-                if element:
-                    if element["role"] == "label" and element["name"] == parent_name:
-                        continue
-                    nodes[element["id"]] = element, child, owner
-                    if in_dialog:
-                        dialog_nodes[element["id"]] = nodes[element["id"]]
-                    if (self._browser and page and role in ("button", "toggle-button")
-                            and element["activate"] and not element["disabled"]
-                            and element["name"].casefold() in ("play", "pause")
-                            and _inside(child, viewport)):
-                        group = player or self._ref("p", parent, page)
-                        players.setdefault(group, []).append((element, bool(player)))
-                    if self._browser and element["role"] == "page-tab":
-                        tabs[element["id"]] = dict(id=element["id"], title=element["name"],
-                                                   selected=_STATE.SELECTED in states,
-                                                   activate=element["activate"])
-                    if role == "password-text" or (self._browser and (
-                            role in ("page-tab", "entry", "text") or _STATE.EDITABLE in states)):
-                        continue
-                visit(child, depth + 1, element.get("name", ""), scope, player, viewport, in_dialog)
+                    return
+            # Reused object paths and window titles can survive navigation.
+            # Bind each descendant to its entire chain of documents.
+            scope = page
+            if role in _DOCUMENTS:
+                url = _document_url(child)
+                scope = self._ref("d", child, page, url)
+            if self._browser:
+                if _STATE.EDITABLE in states and role not in _CONTROLS:
+                    return
+                if role in _DOCUMENTS:
+                    if page:
+                        visit(child, depth + 1, "", scope, viewport=_clip(viewport, _rect(child)))
+                        return
+                    if document is not None:
+                        raise RuntimeError("ambiguous active browser document")
+                    document = child
+                    details["url"] = url[:2048] if url else None
+                    visit(child, depth + 1, "", scope, viewport=_clip(bounds, _rect(child) or bounds))
+                    return
+                if page and read_text and text_left > 0 and role in _PROSE:
+                    line = _prose(child, viewport, text_left)
+                    if line:
+                        paragraphs.append(line)
+                        text_left -= len(line) + 1
+                        if text_left <= 0:
+                            details["text_clipped"] = True
+                if not (role in _CONTROLS if page else role == "page-tab"):
+                    visit(child, depth + 1, "", page, viewport)
+                    return
+            if scope and not self.page_text and role not in _CONTROLS:
+                visit(child, depth + 1, "", scope, viewport, in_dialog)
+                return
+            owner = (info["window"], scope) if scope else info["window"]
+            element, _ = self._element(owner, child, states, role)
+            if element is None:
+                return
+            if element:
+                if element["role"] == "label" and element["name"] == parent_name:
+                    return
+                nodes[element["id"]] = element, child, owner
+                if in_dialog:
+                    dialog_nodes[element["id"]] = nodes[element["id"]]
+                if self._browser and element["role"] == "page-tab":
+                    tabs[element["id"]] = dict(id=element["id"], title=element["name"],
+                                               selected=_STATE.SELECTED in states,
+                                               activate=element["activate"])
+                # What an editor holds is its value, however it is marked up.
+                if (role == "password-text" or _STATE.EDITABLE in states
+                        or self._browser and role in ("page-tab", "entry", "text")):
+                    return
+            visit(child, depth + 1, element.get("name", ""), scope, viewport, in_dialog)
 
         visit(window, 1, info["title"], dialog=blocked)
         truncated = truncated or time.monotonic() >= deadline
+        if not (nodes or document or blocked or truncated) and self._woken != info["_identity"]:
+            # Chromium and Electron build their tree once something asks for attributes.
+            self._woken = info["_identity"]
+            window.get_attributes()
+            time.sleep(.5)
+            return self._scan(read_text)
         if blocked:
             # A dialog can appear after its background in tree order.
             # Only look exposes the dialog's own controls.
@@ -458,7 +574,7 @@ class Accessibility:
                 nodes = {}
         elif self._browser and document is None and not tabs:
             raise RuntimeError("browser exposes no accessible document or tabs")
-        # A later dialog or second player matters even when the reply is full.
+        # A later dialog matters even when the reply is full.
         # Cap the IDs only after traversal, both here and on action rescans.
         if len(nodes) > _CONTROL_LIMIT:
             details["controls_clipped"] = True
@@ -467,15 +583,6 @@ class Accessibility:
             details["tabs"] = [tabs[key] for key in nodes if key in tabs]
         if paragraphs and not blocked:
             details["document_text"] = "\n".join(paragraphs)
-        # Some providers expose two equivalent Play buttons alongside
-        # a seek slider. Never choose between different players.
-        if not truncated and not blocked and len(players) == 1:
-            group, buttons = next(iter(players.items()))
-            first, native = buttons[0]
-            actions = {b["name"].casefold() for b, _ in buttons}
-            if (first["id"] in nodes and len(actions) == 1 and len(buttons) <= 2
-                    and (native or sliders.get(group) == 1)):
-                details["playback"] = dict(player=group, element=first["id"], action=actions.pop())
         return info, nodes, truncated, details
 
     @_safe
@@ -512,15 +619,13 @@ class Accessibility:
             self._seen = set(nodes)
         return dict(info, elements=elements, truncated=truncated, **details)
 
-    def _target(self, ident, playback=None):
+    def _target(self, ident):
         if ident not in self._seen:
             raise ValueError("unknown element, look again")
-        info, nodes, truncated, details = self._scan()
+        info, nodes, truncated, _ = self._scan()
         if truncated:
             self._seen.clear()
-            raise ValueError("incomplete accessibility scan")
-        if playback and details.get("playback") != playback:
-            raise ValueError("player changed, check browser_state")
+            raise ValueError("incomplete accessibility scan, use a screenshot")
         if ident not in nodes:
             raise ValueError("stale element, look again")
         # Scanning other controls can take time. Recheck this exact object
@@ -530,15 +635,20 @@ class Accessibility:
         if not element or element["id"] != ident or info != self._current()[0]:
             raise ValueError("stale element, look again")
         if element["disabled"]:
-            raise ValueError("disabled element")
+            raise ValueError("this control is disabled")
         return element, node, action
 
     @_safe
-    def activate(self, ident, playback=None):
-        _, node, action = self._target(ident, playback)
+    def activate(self, ident):
+        _, node, action = self._target(ident)
         if action is None:
-            raise ValueError("element has no activation action")
-        if not node.do_action(action[0]):
+            raise ValueError("this control has no action, take a screenshot and click it")
+        try:
+            accepted = self._do_action(node, action[0])
+        except GLib.Error:
+            raise RuntimeError("no answer from the application, which may have been activated. "
+                               "Look before trying again") from None
+        if not accepted:
             raise RuntimeError("AT-SPI activation failed")
 
     @_safe
@@ -547,6 +657,11 @@ class Accessibility:
         if element["role"] == "terminal":
             raise ValueError("use insert with a fresh frame for terminal input, submit=true for a command")
         if not element["editable"] or "\x00" in text:
-            raise ValueError("cannot set that text on this element")
-        if not node.set_text_contents(text):
+            raise ValueError("this control does not take text this way, click it and use insert")
+        try:
+            accepted = node.set_text_contents(text)
+        except GLib.Error:
+            raise RuntimeError("no answer from the application, which may have taken the text. "
+                               "Look before trying again") from None
+        if not accepted:
             raise RuntimeError("AT-SPI edit failed")

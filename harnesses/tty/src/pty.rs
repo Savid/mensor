@@ -10,7 +10,7 @@
 //! the terminal's signals back to their defaults before exec: the crate's one `unsafe`, as no safe API does it.
 
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, PipeReader, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -25,7 +25,8 @@ use rustix::process::{
     Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, kill_process_group, pidfd_open, waitid,
 };
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-use rustix::termios::{Winsize, tcsetwinsize};
+use rustix::termios::{LocalModes, Winsize, tcgetattr, tcgetpgrp, tcsetwinsize};
+use serde::Serialize;
 
 /// Where `setsid` may be when it is not on `PATH`.
 const SETSID: [&str; 3] = ["/usr/bin/setsid", "/bin/setsid", "/system/bin/setsid"];
@@ -47,6 +48,32 @@ const TERMINAL_SIGNALS: [libc::c_int; 7] = [
     libc::SIGTTOU,
     libc::SIGPIPE,
 ];
+
+/// The calls a program that takes keys as they are typed sleeps in until one comes. The older of them are gone from
+/// newer architectures.
+const POLLS: &[libc::c_long] = &[
+    libc::SYS_pselect6,
+    libc::SYS_ppoll,
+    libc::SYS_epoll_pwait,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_select,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_poll,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_epoll_wait,
+];
+
+/// What a program in the foreground waits for its user to type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Input {
+    /// A line, shown as it is typed.
+    Line,
+    /// A line that is not shown, as a password is not.
+    Hidden,
+    /// Keys, each taken as it is typed: an editor, a menu, a line editor.
+    Keys,
+}
 
 /// Has the child set [`TERMINAL_SIGNALS`] to their defaults before it execs, whatever it inherited.
 #[expect(
@@ -82,6 +109,8 @@ pub enum Got {
 /// A program in a pseudo-terminal: the master side, the child, and its exit.
 pub struct Pty {
     master: File,
+    /// The terminal's path, which the program has open.
+    name: String,
     child: Child,
     /// Readable once the program has exited (Linux 5.3 and later), so its end is waited for, not polled.
     pidfd: Option<OwnedFd>,
@@ -178,6 +207,7 @@ impl Pty {
             .and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok());
         Ok(Pty {
             master: File::from(master),
+            name,
             child,
             pidfd,
             ctty: setsid.is_some(),
@@ -207,6 +237,59 @@ impl Pty {
                 .or_else(|| status.terminating_signal().map(|s| 128 + s));
         }
         self.status
+    }
+
+    /// What the program in the foreground is seen to wait for, or `None` when it works on, or when that cannot be seen,
+    /// as for another user's program. One of those is taken to wait for a password while the terminal hides a line.
+    pub fn waiting(&self) -> Option<Input> {
+        let modes = tcgetattr(&self.master).ok()?.local_modes;
+        let input = match (
+            modes.contains(LocalModes::ICANON),
+            modes.contains(LocalModes::ECHO),
+        ) {
+            (false, _) => Input::Keys,
+            (true, false) => Input::Hidden,
+            (true, true) => Input::Line,
+        };
+        let group = tcgetpgrp(&self.master).ok()?.as_raw_nonzero().to_string();
+        let mut asks = std::fs::read_dir("/proc")
+            .ok()?
+            .flatten()
+            .filter(|entry| in_group(&entry.path(), &group).unwrap_or(false))
+            .flat_map(|process| {
+                // Any thread may be the one that reads: a Go or Java program's first seldom is.
+                let threads = std::fs::read_dir(process.path().join("task"));
+                threads.into_iter().flatten().flatten().map(move |thread| {
+                    let first = thread.file_name() == process.file_name();
+                    self.asks(&thread.path(), first, input)
+                })
+            });
+        asks.any(|asks| asks.unwrap_or(input == Input::Hidden))
+            .then_some(input)
+    }
+
+    /// Whether the program itself is in the foreground, and not one that it started in a group of its own.
+    pub fn foreground(&self) -> bool {
+        tcgetpgrp(&self.master)
+            .is_ok_and(|group| group.as_raw_nonzero().get().unsigned_abs() == self.pid())
+    }
+
+    /// Whether the thread at `proc` sleeps until something is typed: in a read of the terminal, or, but for a line it
+    /// would see typed, in a call that waits on several files. Only the `first` of a process counts there, as others wait
+    /// for work in such calls. `None` when that cannot be seen.
+    fn asks(&self, proc: &Path, first: bool, input: Input) -> Option<bool> {
+        let call = std::fs::read_to_string(proc.join("syscall")).ok()?;
+        let mut call = call.split_whitespace();
+        // One that does not sleep is "running".
+        let Ok(number) = call.next()?.parse::<libc::c_long>() else {
+            return Some(false);
+        };
+        if number != libc::SYS_read {
+            return Some(first && input != Input::Line && POLLS.contains(&number));
+        }
+        let fd = u32::from_str_radix(call.next()?.strip_prefix("0x")?, 16).ok()?;
+        let file = std::fs::read_link(proc.join("fd").join(fd.to_string())).ok()?;
+        Some(file == Path::new(&self.name) || file == Path::new("/dev/tty"))
     }
 
     /// Writes `bytes` to the program as it makes room for them, until `until` at the latest: how many went.
@@ -275,6 +358,23 @@ impl Pty {
         Ok(got)
     }
 
+    /// Waits until there is output to read, or `stop` has closed: whether there is output. Once the terminal has closed
+    /// there is none.
+    pub fn output_before(&self, stop: &PipeReader) -> bool {
+        let mut fds = [
+            PollFd::new(&self.master, PollFlags::IN),
+            PollFd::new(stop, PollFlags::IN),
+        ];
+        loop {
+            match poll(&mut fds, None) {
+                Ok(_) => break,
+                Err(rustix::io::Errno::INTR) => {}
+                Err(_) => return false,
+            }
+        }
+        fds[1].revents().is_empty() && fds[0].revents().contains(PollFlags::IN)
+    }
+
     /// Waits until the program has exited, or until `until`; then its status, if it has.
     pub fn wait_exit(&mut self, until: Instant) -> Option<i32> {
         while self.status().is_none() && Instant::now() < until {
@@ -317,6 +417,13 @@ impl Pty {
             self.status = status.code().or_else(|| status.signal().map(|s| 128 + s));
         }
     }
+}
+
+/// Whether the process at `proc` is in `group`.
+fn in_group(proc: &Path, group: &str) -> Option<bool> {
+    let stat = std::fs::read_to_string(proc.join("stat")).ok()?;
+    // The name, which may hold anything, is in parentheses; the state, parent and group follow.
+    Some(stat.rsplit_once(") ")?.1.split(' ').nth(2)? == group)
 }
 
 /// The time left until `until`, as `poll` takes it.

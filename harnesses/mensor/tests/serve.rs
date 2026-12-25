@@ -23,7 +23,7 @@ const SLEEP: &str = "31415926";
 type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
 /// A Chat Completions server. A prompt to "fork please" is answered with a fork into two, one to "spawn please" with
-/// a spawn of two, one to "make a judge" with mensor-harness's `mind_make` of one, one to "start sleep" with
+/// a spawn of two that "slow down", one to "make a judge" with mensor-harness's `mind_make` of one, one to "start sleep" with
 /// tty-harness's `start` of a `sleep`, one to "slow down" 5 s late, a tool's result with "done", and any other with
 /// `pong: ` and its start.
 fn model() -> (u16, Seen) {
@@ -96,7 +96,7 @@ fn answer(stream: std::net::TcpStream, kept: &Seen) {
     } else if said.contains("fork please") {
         call("fork", json!({"prompts": ["one", "two"]}))
     } else if said.contains("spawn please") {
-        call("spawn", json!({"prompts": ["three", "four"]}))
+        call("spawn", json!({"prompts": ["slow down", "slow down"]}))
     } else if said.contains("make a judge") {
         call(
             "mind_make",
@@ -242,6 +242,7 @@ fn a_deployment_makes_asks_forks_and_ends_minds_within_its_policy() {
         "hands": [{"name": "plain"}, {"name": "brood", "capabilities": ["clone"]}],
         "max_minds": 2,
         "max_forks": 4,
+        "compact_at": 90_000,
         "dir": "team",
     }));
 
@@ -261,13 +262,16 @@ fn a_deployment_makes_asks_forks_and_ends_minds_within_its_policy() {
         requests.last().unwrap(),
         &("\"You are judge.\"".to_owned(), "Bearer keyless".to_owned())
     );
-    // The host forks as the policy says.
+    // The host forks and sums up as the policy says.
     let host = session
         .running()
         .into_iter()
         .find(|(_, line)| line.contains(" serve --listen "));
     let host = host.unwrap().1;
-    assert!(host.contains(" --max-forks 4 "), "{host}");
+    assert!(
+        host.contains(" --max-forks 4 --compact-at 90000 "),
+        "{host}"
+    );
 
     // A mind made with one hand is not made again with another.
     let (code, other) = session.make("judge", "brood");
@@ -292,16 +296,22 @@ fn a_deployment_makes_asks_forks_and_ends_minds_within_its_policy() {
     );
 
     // A mind's end ends the children it forked and spawned, which share its `max_forks`, and its place is free.
-    let (code, forked) = session.ask("clerk", "fork please");
-    assert_eq!(code, 0, "{forked}");
     let children = || {
         let (_, minds) = session.run(&["minds"]);
         view(&minds).matches("clerk.").count()
     };
-    eventually("clerk never forked", || children() == 2);
     let (code, spawned) = session.ask("clerk", "spawn please");
     assert_eq!(code, 0, "{spawned}");
-    eventually("clerk never spawned", || children() == 4);
+    // The clerk's turn is over and theirs are not, so its answer names them.
+    let working = view(&spawned).lines().next().unwrap();
+    assert!(
+        working.starts_with("still at work under clerk"),
+        "{spawned}"
+    );
+    assert_eq!(working.matches("clerk.").count(), 2, "{spawned}");
+    let (code, forked) = session.ask("clerk", "fork please");
+    assert_eq!(code, 0, "{forked}");
+    eventually("clerk never forked", || children() == 4);
     let (code, ended) = session.run(&["mind_end", "--mind", "clerk"]);
     assert_eq!(code, 0, "{ended}");
     assert_eq!(children(), 0);
@@ -397,7 +407,7 @@ fn a_daemon_that_ends_mid_request_takes_its_hosts_hands_and_harnesses_with_it() 
         left
     };
 
-    // `stop` while a request runs: the kit kills the daemon's group.
+    // `stop` while a request runs: the kit kills the daemon, and all it started before `stop` returns.
     let session = sleeping(port);
     let mut asking = Command::new(env!("CARGO_BIN_EXE_mensor-harness"))
         .arg("--dir")
@@ -413,13 +423,9 @@ fn a_daemon_that_ends_mid_request_takes_its_hosts_hands_and_harnesses_with_it() 
     assert_eq!(code, 0, "{stopped}");
     assert!(detail(&stopped).starts_with("killed"), "{stopped}");
     let _ = asking.wait();
-    let began = Instant::now();
-    while !leftovers(&session).is_empty() && began.elapsed() < Duration::from_secs(10) {
-        std::thread::sleep(Duration::from_millis(50));
-    }
     assert!(
         leftovers(&session).is_empty(),
-        "outlived a killed daemon's group: {:#?}",
+        "outlived a killed daemon: {:#?}",
         leftovers(&session)
     );
     drop(session);
@@ -447,8 +453,24 @@ fn a_daemon_that_ends_mid_request_takes_its_hosts_hands_and_harnesses_with_it() 
         let hand = hand.unwrap().0.to_string();
         let killed = Command::new("kill").args(["-KILL", &hand]).status();
         assert!(killed.unwrap().success());
+        // Its mind waits for a hand that never comes by itself: a prompt is given, and neither command waits for it.
+        let began = Instant::now();
+        let asked = session.run(&["mind_ask", "--mind", "w12345678901", "hello"]);
+        let waited = session.run(&["mind_wait", "--mind", "w12345678901"]);
+        for (code, reply) in [asked, waited] {
+            assert_eq!(code, 2, "{reply}");
+            assert!(detail(&reply).contains("`mind_make` with"), "{reply}");
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(9),
+            "{:?}",
+            began.elapsed()
+        );
         let (code, ended) = session.run(ending);
         assert_eq!(code, 0, "{ended}");
+        if ending.len() > 1 {
+            assert!(view(&ended).contains("its hand died"), "{ended}");
+        }
         let left = leftovers(&session);
         assert!(
             !left

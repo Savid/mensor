@@ -4,6 +4,7 @@ import io
 import fcntl
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -12,6 +13,15 @@ from PIL import Image
 
 assert os.path.isfile("/.dockerenv") and os.environ["XDG_RUNTIME_DIR"] == "/tmp/xdg"
 backend = sys.argv[1]
+ROW = re.compile(r'^([^"|\[\s]\S*) (?:(\S+) )?("(?:[^"\\]|\\.)*") ?(.*)$')
+
+
+def rows(reply):
+    """The windows, applications or controls a reply lists."""
+    found = (ROW.match(line) for line in reply["view"].splitlines())
+    return [dict(id=m[1], name=json.loads(m[3]), state=m[4].split()) for m in found if m]
+
+
 def run(cmd, code=0, session="main", policy=None, **values):
     args = ["./desktop-harness", "--dir", "/tmp/" + session, "--json"]
     if cmd == "stop":
@@ -32,15 +42,31 @@ def frame():
     return reply["facts"]["frame"]
 
 
+def accessibility_enabled():
+    return subprocess.run(["gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus",
+                           "--method", "org.freedesktop.DBus.Properties.Get", "org.a11y.Status", "IsEnabled"],
+                          capture_output=True, text=True, timeout=5).stdout
+
+
+def check_wait_leaves_accessibility_on():
+    # It goes off for the whole session when the last client listening for events leaves.
+    subprocess.run(["gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus",
+                    "--method", "org.freedesktop.DBus.Properties.Set", "org.a11y.Status", "IsEnabled", "<true>"],
+                   check=True, capture_output=True, timeout=5)
+    run("wait", 2, text="not present", timeout=100)
+    run("release")
+    time.sleep(.5)
+    assert "true" in accessibility_enabled()
+
+
 def check_accessible_actions():
     deadline = time.monotonic() + 5
-    while not run("windows")["facts"]["windows"]:
+    while not rows(run("state")):
         assert time.monotonic() < deadline
         time.sleep(.05)
     assert run("status")["facts"]["input"]
     assert "locked" in run("look", 64, session="second")["stopped"]["detail"]
-    info = run("look")["facts"]
-    button = next(e for e in info["elements"] if e["name"] == "Before")
+    button = find("Before")
     run("activate", element=button["id"])
     run("wait", text="Clicked")
     run("activate", 64, element=button["id"])
@@ -59,7 +85,7 @@ def check_frame_lifetime_and_handoff():
             if "screen changed" not in str(error) or time.monotonic() > deadline:
                 raise
     run("wait", text="Typed")
-    run("key", 64, key="a", frame=current)
+    assert run("key", 2, key="a", frame=current)["facts"]["input_sent"] is False
     current = frame()
     run("click", 64, x=640, y=80, frame=current)
     run("click", x=320, y=180, frame=current)
@@ -67,8 +93,52 @@ def check_frame_lifetime_and_handoff():
     run("release")
     run("look", session="second")
     run("release", session="second")
-    run("click", 64, x=320, y=180, frame=current)
+    assert run("click", 2, x=320, y=180, frame=current)["facts"]["input_sent"] is False
     run("release")
+
+
+def find(name):
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            return next(e for e in rows(run("look")) if e["name"] == name)
+        except (AssertionError, StopIteration):
+            assert time.monotonic() < deadline, name
+            time.sleep(.05)
+
+
+def check_blocking_dialog():
+    # gtk_dialog_run holds up the connection that asked for the action. Opened
+    # through that connection, the dialog would freeze at its first key.
+    fixture = """
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+window = Gtk.Window(title="Three")
+def ask(button):
+    dialog = Gtk.MessageDialog(transient_for=window, modal=True, buttons=Gtk.ButtonsType.OK, text="Sure?")
+    dialog.run()
+    dialog.destroy()
+    button.set_label("Answered")
+button = Gtk.Button(label="Ask")
+button.connect("clicked", ask)
+window.add(button)
+window.show_all()
+window.present()
+Gtk.main()
+"""
+    app = subprocess.Popen([sys.executable, "-I", "-c", fixture])
+    try:
+        run("activate", element=find("Ask")["id"])
+        find("Sure?")
+        # Whoever answers it may do so without this session.
+        run("release")
+        run("key", key="Return", frame=frame())
+        find("Answered")
+    finally:
+        app.kill()
+        app.wait()
+        run("release")
 
 
 def check_restrictions():
@@ -84,7 +154,7 @@ def check_restrictions():
 def check_idle_expiry():
     # A quiet session must yield without receiving another request.
     short = {"screen_idle_ms": 300}
-    saved = run("look", session="brief", policy=short)["facts"]["elements"][0]["id"]
+    saved = rows(run("look", session="brief", policy=short))[0]["id"]
     with open("/tmp/xdg/desktop.lock", "rb") as lock:
         deadline = time.monotonic() + 2
         while True:
@@ -101,26 +171,26 @@ def check_idle_expiry():
 def check_launch_policy():
     restricted = {"allow": ["unrelated"]}
     run("launch", 64, app="org.gtk.Demo4.desktop")
-    assert not run("apps")["facts"]["apps"]
+    assert not rows(run("apps"))
     run("release")
     installed = {"launch_installed": True}
-    apps = run("apps", session="guest", policy=installed)["facts"]["apps"]
+    apps = rows(run("apps", session="guest", policy=installed))
     assert any(entry["id"] == "org.gnome.TextEditor.desktop" for entry in apps)
     run("launch", 64, session="guest", policy=installed, app="../tmp/editor.desktop")
     run("release", session="guest", policy=installed)
     for name, lock in [("blocked", restricted), ("observer", {"read_only": True})]:
         policy = {**installed, **lock}
-        assert not run("apps", session=name, policy=policy)["facts"]["apps"]
+        assert not rows(run("apps", session=name, policy=policy))
         run("launch", 64, session=name, policy=policy, app="org.gnome.TextEditor.desktop")
         run("release", session=name, policy=policy)
 
 
 def check_automatic_observations():
-    auto = {"auto_observe": True, "image_size": 640, "compact": True}
+    auto = {"image_size": 640}
     def act(cmd, code=0, **values):
         return run(cmd, code, session="auto", policy=auto, **values)
-    listing = act("state")["facts"]
-    assert listing["windows"] and "focused" in listing
+    listing = act("state")
+    assert rows(listing) and "focused" in listing["facts"]
     act("browser_state", 64)
     observed = act("screenshot")["facts"]
     assert observed["width"] == 640
@@ -134,8 +204,8 @@ def check_automatic_observations():
     assert refreshed["media"][0]["width"] == 640
     act("move", frame=refreshed["facts"]["frame"], x=25, y=20)
     if backend == "x11":
-        window = next(w for w in act("state")["facts"]["windows"] if w["title"] == "Isolated desktop")
-        assert window["closeable"]
+        window = next(w for w in rows(act("state")) if w["name"] == "Isolated desktop")
+        assert "closeable" in window["state"]
         closed = act("close", windows=[window["id"]])
         assert closed["facts"]["closed"] == [window["id"]]
         assert not closed.get("media")
@@ -145,6 +215,9 @@ def check_automatic_observations():
 try:
     check_accessible_actions()
     check_frame_lifetime_and_handoff()
+    check_wait_leaves_accessibility_on()
+    if backend == "x11":
+        check_blocking_dialog()
     check_restrictions()
     check_idle_expiry()
     check_launch_policy()

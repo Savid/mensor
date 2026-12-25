@@ -27,7 +27,8 @@ pub enum Kind {
     Flag,
     /// One of these words.
     Choice(&'static [&'static str]),
-    /// A list of `min` to `max` strings, each of `each.0` to `each.1` characters, none with a control character.
+    /// A list of `min` to `max` strings, each of `each.0` to `each.1` characters, and with `line`, of one line as a
+    /// `Text`'s is.
     Texts {
         /// Fewest strings.
         min: usize,
@@ -35,6 +36,8 @@ pub enum Kind {
         max: usize,
         /// Fewest and most characters in each.
         each: (usize, usize),
+        /// Whether each is one line.
+        line: bool,
     },
     /// A list of `min` to `max` closed objects, each holding only `fields`, its required ones always: a list of
     /// commands to run in turn, say, each checked again against its own command when it runs.
@@ -107,14 +110,42 @@ impl Field {
         Field::new(name, about, Kind::Choice(words))
     }
 
-    /// A list of 1 to `max` strings of `each.0` to `each.1` characters.
+    /// A list of 1 to `max` strings of `each.0` to `each.1` characters, each one line.
     pub fn texts(
         name: &'static str,
         about: &'static str,
         max: usize,
         each: (usize, usize),
     ) -> Field {
-        Field::new(name, about, Kind::Texts { min: 1, max, each })
+        Field::new(
+            name,
+            about,
+            Kind::Texts {
+                min: 1,
+                max,
+                each,
+                line: true,
+            },
+        )
+    }
+
+    /// A program's 1 to `max` arguments, each of `each.0` to `each.1` characters and any number of lines, as a script is.
+    pub fn argv(
+        name: &'static str,
+        about: &'static str,
+        max: usize,
+        each: (usize, usize),
+    ) -> Field {
+        Field::new(
+            name,
+            about,
+            Kind::Texts {
+                min: 1,
+                max,
+                each,
+                line: false,
+            },
+        )
     }
 
     /// A list of 1 to `max` objects holding `fields`.
@@ -154,20 +185,17 @@ impl Field {
     /// The field's JSON Schema.
     fn schema(&self) -> Value {
         let mut s = match &self.kind {
-            Kind::Text { min, max, line } => {
-                let mut s = json!({"type": "string", "minLength": min, "maxLength": max});
-                if *line {
-                    s["pattern"] = json!("^[^\\u0000-\\u0008\\u000a-\\u001f\\u007f]*$");
-                }
-                s
-            }
+            Kind::Text { min, max, line } => text_schema((*min, *max), *line),
             Kind::Int { min, max } => json!({"type": "integer", "minimum": min, "maximum": max}),
             Kind::Flag => json!({"type": "boolean"}),
             Kind::Choice(words) => json!({"type": "string", "enum": words}),
-            Kind::Texts { min, max, each } => json!({
-                "type": "array", "minItems": min, "maxItems": max,
-                "items": {"type": "string", "minLength": each.0, "maxLength": each.1,
-                          "pattern": "^[^\\u0000-\\u001f\\u007f]*$"},
+            Kind::Texts {
+                min,
+                max,
+                each,
+                line,
+            } => json!({
+                "type": "array", "minItems": min, "maxItems": max, "items": text_schema(*each, *line),
             }),
             Kind::Objects { min, max, fields } => json!({
                 "type": "array", "minItems": min, "maxItems": max, "items": object_schema(fields),
@@ -177,47 +205,53 @@ impl Field {
         s
     }
 
-    /// Checks one value against the field; the error says what the field takes.
-    fn check(&self, value: &Value) -> Result<(), String> {
+    /// Checks one value against the field, and writes an integer given as `2000.0`, which JSON Schema takes for one, as
+    /// `2000`; the error says what the field takes.
+    fn check(&self, value: &mut Value) -> Result<(), String> {
         let name = self.name;
-        let control = |s: &str, tab: bool| s.chars().any(|c| c.is_control() && !(tab && c == '\t'));
         match (&self.kind, value) {
             (Kind::Text { min, max, line }, Value::String(s)) => {
-                if !(*min..=*max).contains(&s.chars().count()) {
-                    return Err(format!("{name} takes {min} to {max} characters"));
-                }
-                if *line && control(s, true) {
-                    return Err(format!("{name} takes one line, without control characters"));
-                }
-                Ok(())
+                check_text(name, s, (*min, *max), *line)
             }
-            (Kind::Int { min, max }, Value::Number(n)) => match n.as_u64() {
-                Some(v) if (*min..=*max).contains(&v) => Ok(()),
-                _ => Err(format!("{name} takes an integer from {min} to {max}")),
-            },
+            (Kind::Int { min, max }, Value::Number(n)) => {
+                let float = || n.as_f64()?.to_string().parse().ok();
+                match n.as_u64().or_else(float) {
+                    Some(v) if (*min..=*max).contains(&v) => {
+                        *n = v.into();
+                        Ok(())
+                    }
+                    _ => Err(format!("{name} takes an integer from {min} to {max}")),
+                }
+            }
             (Kind::Flag, Value::Bool(_)) => Ok(()),
             (Kind::Choice(words), Value::String(s)) if words.contains(&s.as_str()) => Ok(()),
             (Kind::Choice(words), _) => Err(format!("{name} takes one of {}", words.join(", "))),
-            (Kind::Texts { min, max, each }, Value::Array(items)) => {
-                let fits = |v: &Value| {
-                    v.as_str().is_some_and(|s| {
-                        (each.0..=each.1).contains(&s.chars().count()) && !control(s, false)
-                    })
-                };
-                if (*min..=*max).contains(&items.len()) && items.iter().all(fits) {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "{name} takes {min} to {max} texts, each of {} to {} characters on one line",
-                        each.0, each.1
-                    ))
+            (
+                Kind::Texts {
+                    min,
+                    max,
+                    each,
+                    line,
+                },
+                Value::Array(items),
+            ) => {
+                if !(*min..=*max).contains(&items.len()) {
+                    return Err(format!("{name} takes {min} to {max} texts"));
                 }
+                for (i, item) in items.iter().enumerate() {
+                    let name = format!("{name}[{i}]");
+                    let text = item
+                        .as_str()
+                        .ok_or_else(|| format!("{name} is not a string"))?;
+                    check_text(&name, text, *each, *line)?;
+                }
+                Ok(())
             }
             (Kind::Objects { min, max, fields }, Value::Array(items)) => {
                 if !(*min..=*max).contains(&items.len()) {
                     return Err(format!("{name} takes {min} to {max} objects"));
                 }
-                for (i, item) in items.iter().enumerate() {
+                for (i, item) in items.iter_mut().enumerate() {
                     let Value::Object(item) = item else {
                         return Err(format!("{name}[{i}] is not an object"));
                     };
@@ -234,6 +268,31 @@ impl Field {
             (Kind::Texts { .. }, _) => Err(format!("{name} takes a list of strings")),
         }
     }
+}
+
+/// A string's JSON Schema: `bounds` its fewest and most characters, and with `line` no control character but tab.
+fn text_schema(bounds: (usize, usize), line: bool) -> Value {
+    let mut s = json!({"type": "string", "minLength": bounds.0, "maxLength": bounds.1});
+    if line {
+        s["pattern"] = json!("^[^\\u0000-\\u0008\\u000a-\\u001f\\u007f-\\u009f]*$");
+    }
+    s
+}
+
+/// Checks `text` as [`text_schema`] describes it.
+fn check_text(
+    name: &str,
+    text: &str,
+    (min, max): (usize, usize),
+    line: bool,
+) -> Result<(), String> {
+    if !(min..=max).contains(&text.chars().count()) {
+        return Err(format!("{name} takes {min} to {max} characters"));
+    }
+    if line && text.chars().any(|c| c.is_control() && c != '\t') {
+        return Err(format!("{name} takes one line, without control characters"));
+    }
+    Ok(())
 }
 
 /// One command: its name, what it does, its fields, and which field, if any, takes the command line's operands.
@@ -294,8 +353,8 @@ impl Spec {
     }
 
     /// Checks a request's input: every field known, every required one present, every value within its bounds.
-    pub fn check(&self, input: Map<String, Value>) -> Result<Args, String> {
-        check_object(&format!("{} ", self.name), &self.fields, &input)?;
+    pub fn check(&self, mut input: Map<String, Value>) -> Result<Args, String> {
+        check_object(&format!("{} ", self.name), &self.fields, &mut input)?;
         Ok(Args(input))
     }
 }
@@ -317,7 +376,7 @@ fn object_schema(fields: &[Field]) -> Value {
 
 /// Checks each of `fields` in `input`, every required one present; `who` begins the error of a field unknown or
 /// missing.
-fn check_object(who: &str, fields: &[Field], input: &Map<String, Value>) -> Result<(), String> {
+fn check_object(who: &str, fields: &[Field], input: &mut Map<String, Value>) -> Result<(), String> {
     if let Some(unknown) = input
         .keys()
         .find(|k| !fields.iter().any(|f| f.name == k.as_str()))
@@ -332,7 +391,7 @@ fn check_object(who: &str, fields: &[Field], input: &Map<String, Value>) -> Resu
         });
     }
     for field in fields {
-        match input.get(field.name) {
+        match input.get_mut(field.name) {
             Some(value) => field.check(value)?,
             None if field.required => return Err(format!("{who}needs {}", field.name)),
             None => {}
@@ -397,13 +456,24 @@ impl Args {
 
 /// Turns a command's command-line arguments into its input object: `--name value` for each field, a list's option
 /// repeated, a flag alone, and, from the first operand on, every argument as the operand field's: a list's items, or a
-/// text's words joined by single spaces.
+/// text's words joined by single spaces. One of the command's options there is more likely misplaced than meant, so it is
+/// refused, unless `--` begins the operands.
 pub fn from_command_line(spec: &Spec, args: &[String]) -> Result<Map<String, Value>, String> {
     let mut input = Map::new();
     let mut operands: Vec<&str> = Vec::new();
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         if !operands.is_empty() {
+            if arg
+                .strip_prefix("--")
+                .is_some_and(|name| spec.find(name).is_some())
+            {
+                return Err(format!(
+                    "{arg} comes after {:?}, which begins the operands: give options first, or `--` before the \
+                     operands if it is one of them",
+                    operands[0]
+                ));
+            }
             operands.push(arg);
             continue;
         }
@@ -524,6 +594,9 @@ mod tests {
         assert!(bad(json!({"keys": "ls", "colour": 1})).contains("takes only keys, guard"));
         assert!(bad(json!({"keys": "123456789"})).contains("1 to 8 characters"));
         assert!(bad(json!({"keys": "a\nb"})).contains("one line"));
+        assert!(
+            bad(json!({"keys": "a", "guard": ["b", "c\nd"]})).contains("guard[1] takes one line")
+        );
         assert!(bad(json!({"keys": "a", "quiet_ms": 101})).contains("10 to 100"));
         assert!(bad(json!({"keys": "a", "quiet_ms": -1})).contains("10 to 100"));
         assert!(bad(json!({"keys": "a", "guard": ["1", "2", "3"]})).contains("1 to 2 texts"));
@@ -531,6 +604,12 @@ mod tests {
         assert!(bad(json!({"keys": "a", "mode": "c"})).contains("one of a, b"));
         assert!(bad(json!({"keys": "a", "enter": 1})).contains("true or false"));
         assert!(s.check(obj(json!({"keys": "a\tb"}))).is_ok());
+        // An integer to JSON Schema, and to who reads it.
+        let float = s
+            .check(obj(json!({"keys": "a", "quiet_ms": 20.0})))
+            .unwrap();
+        assert_eq!(float.to_value()["quiet_ms"], json!(20));
+        assert!(bad(json!({"keys": "a", "quiet_ms": 20.5})).contains("10 to 100"));
     }
 
     #[test]
@@ -594,6 +673,11 @@ mod tests {
         assert_eq!(input["properties"]["quiet_ms"]["maximum"], json!(100));
         assert_eq!(input["properties"]["guard"]["maxItems"], json!(2));
         assert_eq!(input["properties"]["guard"]["items"]["maxLength"], json!(5));
+        let line = "^[^\\u0000-\\u0008\\u000a-\\u001f\\u007f-\\u009f]*$";
+        assert_eq!(
+            input["properties"]["guard"]["items"]["pattern"],
+            json!(line)
+        );
         assert_eq!(input["properties"]["mode"]["enum"], json!(["a", "b"]));
     }
 
@@ -612,15 +696,19 @@ mod tests {
                 "20",
                 "--enter",
                 "-x",
-                "--mode",
+                "--other",
             ]),
         )
         .unwrap();
-        // The operand takes everything from its first word on, options included.
+        // The operand takes everything from its first word on, but what is likely an option out of place.
         assert_eq!(
             Value::Object(input),
-            json!({"guard": ["y/n", "sure"], "quiet_ms": 20, "enter": true, "keys": "-x --mode"})
+            json!({"guard": ["y/n", "sure"], "quiet_ms": 20, "enter": true, "keys": "-x --other"})
         );
+        let misplaced = from_command_line(&s, &args(&["ls", "--mode", "a"]));
+        assert!(misplaced.unwrap_err().contains("--mode comes after \"ls\""));
+        let meant = from_command_line(&s, &args(&["--enter", "--", "ls", "--mode", "a"]));
+        assert_eq!(meant.unwrap()["keys"], "ls --mode a");
         assert!(
             from_command_line(&s, &args(&["--nope"]))
                 .unwrap_err()

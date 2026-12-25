@@ -27,7 +27,7 @@ impl Screen {
             })
             .filter(|p| p.is_absolute())
             .ok_or("set an absolute screen_lock or XDG_RUNTIME_DIR")?;
-        let idle = Duration::from_millis(policy.int("screen_idle_ms").unwrap_or(15_000));
+        let idle = Duration::from_millis(policy.int("screen_idle_ms").unwrap_or(60_000));
         let slot: Slot = Arc::default();
         let timer = Arc::clone(&slot);
         let (wake, rx) = mpsc::sync_channel(1);

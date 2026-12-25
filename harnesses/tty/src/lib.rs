@@ -1,8 +1,8 @@
 //! tty-harness: any program in a pseudo-terminal, behind the harness contract (`harness-kit`'s `HARNESS.md`).
 //!
-//! `start` runs a program; `look` shows its screen; `send` types keys; `run` types one command line into an integrated
-//! bash or zsh and waits for its exit status; `wait` waits for text, quiet or a change; `stop` ends the program's
-//! process group and the session. Guards stop an action at a prompt whose text contains one; the prompt is left open.
+//! `start` runs a program; `look` shows its screen; `send` types keys; `run` gives a shell or a REPL a line and waits until
+//! it ends, in an integrated bash or zsh for its exit status; `wait` waits for text, quiet, an end or a change; `stop`
+//! ends the program's session, background jobs included. Guards stop an action at a prompt whose text contains one; the prompt is left open.
 
 #![deny(unsafe_code)]
 
@@ -13,7 +13,11 @@ pub mod pty;
 pub mod shell;
 pub mod vt;
 
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::io::{PipeReader, PipeWriter};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use harness_kit::{
@@ -24,15 +28,15 @@ use serde::Serialize;
 
 use crate::grid::{COLS_MAX, COLS_MIN, Pos, ROWS_MAX, ROWS_MIN};
 use crate::guard::Guards;
-use crate::pty::{Got, Pty};
+use crate::pty::{Got, Input, Pty};
 use crate::shell::{Mark, Shell};
 use crate::vt::Vt;
 
 /// Most arguments a program may be started with, and the longest one.
 const ARGV_MAX: usize = 64;
 const ARG_MAX: usize = 4096;
-/// Longest `send` keys and `run` line, in bytes as written.
-const KEYS_MAX: usize = 4096;
+/// Longest `send` keys or paste, and `run` line, in characters as written: a request holds 64 KiB.
+const KEYS_MAX: usize = 32 * 1024;
 /// Most guard texts one request takes, and the longest.
 const GUARDS_MAX: usize = 16;
 const GUARD_MAX: usize = 80;
@@ -48,8 +52,16 @@ const RUN_TIMEOUT_MS: u64 = 30_000;
 const WAIT_TIMEOUT_MS: u64 = 10_000;
 /// How long a program that is not an integrated shell must be quiet after it starts to count as ready.
 const START_QUIET: Duration = Duration::from_millis(300);
+/// How long output rests before the program is first looked at, to see whether it waits for input. It is looked at
+/// again after twice as long each time, as nothing tells when a program starts to wait.
+const REST: Duration = Duration::from_millis(200);
+const REST_MAX: Duration = Duration::from_secs(2);
 /// After output arrives, how much longer the same observation gathers more.
 const BURST: Duration = Duration::from_millis(15);
+/// Longest a REPL is given to show what was pasted.
+const PASTE_SHOWN: Duration = Duration::from_secs(1);
+/// Longest the last output of a program that has ended is read for.
+const LAST_OUTPUT: Duration = Duration::from_millis(500);
 /// The default screen.
 const ROWS_DEFAULT: u64 = 30;
 const COLS_DEFAULT: u64 = 100;
@@ -61,19 +73,117 @@ const READ_CHUNK: usize = 16 * 1024;
 /// The program in the terminal, and what the harness knows of it.
 struct Program {
     pty: Pty,
-    argv: Vec<String>,
     vt: Vt,
     shell: Option<Shell>,
-    /// Whether an integrated shell waits at its prompt for a command line, and what was typed there since.
-    at_prompt: bool,
+    /// What the integrated shell's marks end in.
+    key: String,
+    phase: Phase,
+    /// What was typed at the prompt since it came.
     typed: Typed,
-    /// Whether the last keys went to a running command and ended no line. Those it did not read are at the next prompt,
-    /// where the cursor is then past `input`, the column the prompt ended at.
+    /// Whether the last keys went to a running command. Those it did not read are at the next prompt, where the shell runs
+    /// a line of them at once, and otherwise the cursor is past `input`, the column the prompt ended at.
     ahead: bool,
     input: u16,
     last_exit: Known<i32>,
     cwd: Known<String>,
     title: Known<String>,
+}
+
+/// Reads the program's output while no request does: a program whose output no one reads stops once the terminal is full.
+struct Reader {
+    /// Closing it asks for the program back.
+    stop: PipeWriter,
+    thread: JoinHandle<Option<Program>>,
+}
+
+impl Reader {
+    fn end(self) -> Option<Program> {
+        drop(self.stop);
+        self.thread.join().ok().flatten()
+    }
+}
+
+impl Program {
+    /// Keeps the screen up to date, and answers what the program asks its terminal, until `stop` closes.
+    fn read_until(mut self, stop: &PipeReader) -> Program {
+        let mut buf = vec![0; READ_CHUNK];
+        while self.pty.output_before(stop) {
+            let Ok(Got::Bytes(n)) = self.pty.read(&mut buf, Instant::now()) else {
+                break;
+            };
+            // A failure here is the next request's to tell.
+            let _ = self.take(buf.get(..n).unwrap_or_default());
+        }
+        self
+    }
+
+    /// Draws what the program wrote, and answers what it asked its terminal.
+    fn take(&mut self, output: &[u8]) -> Result<(), String> {
+        self.vt.feed(output);
+        let answers = self.vt.take_answers();
+        if !answers.is_empty() {
+            // One that the program does not read is at the next prompt, as keys typed ahead are.
+            self.ahead |= self.phase != Phase::Prompt;
+            // A program that takes no answer does not wait for one.
+            self.pty.write(&answers, Instant::now())?;
+        }
+        Ok(())
+    }
+
+    /// The line the cursor is on, with the rows it wrapped from.
+    fn prompt(&self) -> String {
+        let mut lines = self.vt.lines().into_iter();
+        lines
+            .find(|l| l.cursor)
+            .map_or_else(String::new, |l| l.text)
+    }
+
+    /// The last command's status, in words.
+    fn exit(&self) -> String {
+        match self.last_exit {
+            Known::Seen { value, .. } | Known::Remembered { value, .. } => format!("exit {value}"),
+            Known::Unknown => "ended; its exit status is unknown".to_owned(),
+        }
+    }
+
+    /// Whether keys are at an integrated shell's prompt: the cursor is not where the prompt ended, or there is text after
+    /// it. A background job that writes moves the cursor too, to a row of its own.
+    fn typed_at_prompt(&self) -> bool {
+        let mut row = String::new();
+        self.vt.grid().row_text(self.vt.cursor().y, &mut row);
+        let moved = self.vt.cursor().x != self.input;
+        let keys = moved || row.chars().skip(self.input.into()).any(|c| c != ' ');
+        match self.typed {
+            Typed::Line => true,
+            Typed::Keys => keys,
+            Typed::Nothing => self.ahead && moved && !self.prompt().is_empty(),
+        }
+    }
+
+    /// Whether an integrated shell is at its prompt, and no line was ended there that it has yet to run.
+    fn prompted(&self) -> bool {
+        self.phase == Phase::Prompt && self.typed != Typed::Line
+    }
+
+    /// Whether a REPL, or any other program that is not an integrated shell, is at a prompt whose end it marks. A question
+    /// has no such mark, and is not for `run` to answer: models that sent lines one after another confirmed one so.
+    fn at_marked_prompt(&self) -> bool {
+        // The rest of a command that an integrated shell asks for may look like its prompt.
+        let other = self.shell.is_none() || !self.pty.foreground();
+        let takes = matches!(self.pty.waiting(), Some(Input::Keys | Input::Line));
+        other && takes && self.vt.at_marked_prompt()
+    }
+}
+
+/// What an integrated shell does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// It runs a command, or starts.
+    Running,
+    /// The command ended, and the prompt is still to come.
+    Prompting,
+    /// It waits at its prompt for a command line.
+    Prompt,
 }
 
 /// What was typed since the last prompt.
@@ -90,9 +200,13 @@ pub struct Tty {
     dir: PathBuf,
     started: Instant,
     program: Option<Program>,
+    /// Who has the program between requests.
+    reader: Option<Reader>,
     buf: Vec<u8>,
-    /// The screen the last reply showed the caller.
+    /// The screen as it was at the last reply that told what is on it.
     shown: String,
+    /// The line the cursor was on then.
+    asked: String,
     /// What happened since the request being answered began.
     trace: Trace,
 }
@@ -104,12 +218,8 @@ enum Mode<'a> {
     Quiet(Duration),
     /// Stop when the command line just typed has ended and the prompt is back.
     Command {
-        /// `None` until the command ends, then the exit status its mark gave, if any.
-        #[expect(
-            clippy::option_option,
-            reason = "whether the command has ended, and then whether its status is known"
-        )]
-        ended: Option<Option<i32>>,
+        /// Whether the shell ran it: it runs no empty line, comment, or failed history expansion.
+        started: bool,
     },
     /// Stop as a `wait` was asked to.
     Wait(Target<'a>),
@@ -118,25 +228,37 @@ enum Mode<'a> {
 }
 
 /// What ends a `wait`, whichever is first; with none, a screen that is not the one last shown to the caller.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Target<'a> {
     text: Option<&'a str>,
     gone: Option<&'a str>,
     quiet: Option<Duration>,
+    /// The program waits for input, or an integrated shell is at its prompt.
+    ready: bool,
+    /// Ready is a REPL at its prompt again, after a `run` gave it a line.
+    repl: bool,
 }
 
 impl Target<'_> {
     /// Whether nothing is named, so any change ends it.
     fn any(&self) -> bool {
-        self.text.is_none() && self.gone.is_none() && self.quiet.is_none()
+        self.text.is_none() && self.gone.is_none() && self.quiet.is_none() && !self.ready
     }
 
-    /// Which text `screen` has, or does not, as was waited for.
-    fn met(&self, screen: &str) -> Option<String> {
-        if let Some(text) = self.text.filter(|t| screen.contains(t)) {
-            return Some(format!("{text:?} is on the screen"));
+    /// Which text came, or is gone, as was waited for. One that a reply showed already does not come again by being there.
+    fn met(&self, vt: &Vt) -> Option<String> {
+        let lines = vt.lines();
+        if let Some(text) = self.text {
+            if lines.iter().any(|l| l.new && l.text.contains(text)) {
+                return Some(format!("{text:?} is on the screen"));
+            }
+            if vt.scrolled_has(text) {
+                return Some(format!("{text:?} came and scrolled off the screen"));
+            }
         }
-        let gone = self.gone.filter(|g| !screen.contains(g))?;
+        let gone = self
+            .gone
+            .filter(|gone| !lines.iter().any(|l| l.text.contains(gone)))?;
         Some(format!("{gone:?} is not on the screen"))
     }
 }
@@ -152,16 +274,17 @@ enum Step {
 struct Obs {
     /// The observation waited a whole quiet period and nothing came.
     quiet: bool,
+    /// There is something that no reply told.
+    news: bool,
     /// The program has ended, with this status.
     ended: Option<i32>,
     marks: Vec<Mark>,
-    /// The line the cursor is on, where a program waits for an answer.
-    prompt: String,
-    /// It holds a guard's text, and output rests there.
-    guarded: bool,
-    screen: String,
-    /// An integrated shell is at its prompt, with nothing on the screen its caller has not seen.
-    resting: bool,
+    /// The line the cursor is on, when it holds a guard's text and output rests there.
+    open: Option<String>,
+    /// What the program was seen to wait for, when the action heeds that.
+    waiting: Option<Input>,
+    /// With a guard given, whether the program is seen to wait for the next line.
+    asks: bool,
 }
 
 /// The program as the bounded loop drives it.
@@ -171,6 +294,8 @@ struct Session<'a> {
     mode: Mode<'a>,
     guards: Guards<'a>,
     shown: &'a str,
+    /// The line the cursor was on then.
+    asked: &'a str,
     started: Instant,
     deadline: Instant,
     /// How many bytes of this action's keys went, and whether the program took no more in time.
@@ -187,24 +312,49 @@ impl Session<'_> {
         let Mode::Wait(target) = self.mode else {
             return false;
         };
-        let screen = self.p.vt.grid().text();
-        target.met(&screen).is_some() || target.any() && screen != self.shown
+        target.met(&self.p.vt).is_some()
+            || (target.any() && (self.changed() || self.p.phase == Phase::Prompt))
+            || self.over(target)
     }
 
-    /// The line the cursor is on, with the rows it wrapped from.
-    fn prompt(&self) -> String {
-        let vt = &self.p.vt;
-        let y = vt.cursor().y;
-        let first = (0..y).rev().take_while(|y| vt.wrapped(*y)).last();
-        let line: String = (first.unwrap_or(y)..=y)
-            .flat_map(|y| vt.grid().row(y))
-            .collect();
-        line.trim_end().to_owned()
+    /// Whether the screen is not the one last shown. While a shell is about to show its prompt it is not said to be.
+    fn changed(&self) -> bool {
+        self.p.phase != Phase::Prompting
+            && (self.p.vt.has_news() || self.p.vt.grid().text() != self.shown)
+    }
+
+    /// Whether an integrated shell is back at its prompt, which ends a `wait` for it to be ready, and one for a text if a
+    /// command ended meanwhile. What a background job writes is waited for at the prompt.
+    fn over(&self, target: Target<'_>) -> bool {
+        let ended = target.quiet.is_none()
+            && !target.any()
+            && matches!(self.p.last_exit, Known::Seen { .. });
+        self.p.prompted() && (target.ready || ended)
+    }
+
+    /// Whether the action stops once the program waits for `input`. A `wait` for a text does for a question its caller has
+    /// not seen, which leaves the cursor after it: one that reads lines may write a log, and one that takes keys may pass
+    /// on what works elsewhere, as `ssh` does.
+    fn heeds(&self, input: Input) -> bool {
+        match self.mode {
+            // Of the plans that watch, only the start of a shell waits, and its startup may ask something.
+            Mode::Command { .. } | Mode::Watch => true,
+            Mode::Wait(target) => {
+                target.ready
+                    || target.quiet.is_none()
+                        && !target.any()
+                        && input != Input::Keys
+                        && self.p.vt.cursor().x > 0
+                        && self.changed()
+                        && self.p.prompt() != self.asked
+            }
+            Mode::Quiet(_) => false,
+        }
     }
 
     /// Whether the line the cursor is on holds a guard's text.
     fn named(&self) -> bool {
-        self.guards.find(&self.prompt()).is_some()
+        self.guards.find(&self.p.prompt()).is_some()
     }
 
     /// Whether output rests at a line that holds a guard's text, for a burst: one that is only passing by is no prompt.
@@ -222,10 +372,8 @@ impl Session<'_> {
             match self.p.pty.read(self.buf, Instant::now() + BURST)? {
                 Got::Bytes(n) => {
                     obs.quiet = false;
-                    if let Some(bytes) = self.buf.get(..n) {
-                        self.p.vt.feed(bytes);
-                    }
-                    self.absorb(obs, trace)?;
+                    self.p.take(self.buf.get(..n).unwrap_or_default())?;
+                    self.absorb(obs, trace);
                 }
                 Got::Nothing => return Ok(true),
                 Got::Closed | Got::Exited => return Ok(false),
@@ -238,36 +386,40 @@ impl Session<'_> {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    /// Takes what the terminal emulator gathered: answers to the program's queries, marks, and scrolled rows.
-    fn absorb(&mut self, obs: &mut Obs, trace: &mut Trace) -> Result<(), String> {
-        let answers = self.p.vt.take_answers();
-        if !answers.is_empty() {
-            // A program that takes no answer does not wait for one.
-            self.p.pty.write(&answers, Instant::now())?;
-        }
+    /// Takes the marks the terminal emulator gathered.
+    fn absorb(&mut self, obs: &mut Obs, trace: &mut Trace) {
         let at = self.at();
         let oscs: Vec<(String, Pos)> = self.p.vt.take_oscs().collect();
         for (mark, pos) in oscs
             .iter()
-            .filter_map(|(o, pos)| Some((shell::mark(o)?, pos)))
+            .filter_map(|(o, pos)| Some((shell::mark(o, &self.p.key)?, pos)))
         {
             match &mark {
-                Mark::PromptStart => {}
-                Mark::PromptEnd => {
-                    self.p.at_prompt = true;
-                    self.p.typed = Typed::Nothing;
+                Mark::PromptStart(pid, _) | Mark::PromptEnd(pid) if *pid != self.p.pty.pid() => {
+                    continue;
+                }
+                Mark::PromptStart(_, status) => {
+                    // One that is only drawn again tells no command's end.
+                    if self.p.phase != Phase::Prompt {
+                        self.p.last_exit =
+                            status.map_or(Known::Unknown, |value| Known::Seen { value, at });
+                        trace.push("exit", &self.p.exit());
+                    }
+                }
+                Mark::PromptEnd(_) => {
+                    // A prompt that is only drawn again, as after ^L, keeps the keys typed at it.
+                    if self.p.phase != Phase::Prompt || self.p.typed == Typed::Line {
+                        self.p.typed = Typed::Nothing;
+                    }
+                    self.p.phase = Phase::Prompt;
                     self.p.input = pos.x;
                 }
                 Mark::CommandStart => {
-                    self.p.at_prompt = false;
+                    self.p.phase = Phase::Running;
                     trace.push("command", "started");
                 }
-                Mark::CommandEnd(code) => {
-                    if let Some(code) = code {
-                        self.p.last_exit = Known::Seen { value: *code, at };
-                    }
-                    let text = code.map_or_else(|| "ended".to_owned(), |c| format!("exit {c}"));
-                    trace.push("exit", &text);
+                Mark::CommandEnd => {
+                    self.p.phase = Phase::Prompting;
                 }
                 Mark::Cwd(dir) => {
                     self.p.cwd = Known::Seen {
@@ -285,10 +437,15 @@ impl Session<'_> {
             }
             obs.marks.push(mark);
         }
-        let (rows, dropped) = self.p.vt.take_scrolled();
-        trace.dropped(dropped);
-        for row in rows {
-            trace.push("output", &row);
+    }
+
+    /// Takes output for at most `longest`, or until none has come for `gap`.
+    fn drain(&mut self, longest: Duration, gap: Duration) -> Result<(), String> {
+        let stop = Instant::now() + longest;
+        while Instant::now() < stop
+            && let Got::Bytes(n) = self.p.pty.read(self.buf, Instant::now() + gap)?
+        {
+            self.p.take(self.buf.get(..n).unwrap_or_default())?;
         }
         Ok(())
     }
@@ -307,13 +464,13 @@ impl Session<'_> {
         };
         let waits = matches!(self.mode, Mode::Wait(_));
         let mut burst = None;
+        let mut rest = REST;
         loop {
-            match self.p.pty.read(self.buf, wait_until)? {
+            let look = wait_until.min(Instant::now() + rest);
+            match self.p.pty.read(self.buf, look)? {
                 Got::Bytes(n) => {
-                    if let Some(bytes) = self.buf.get(..n) {
-                        self.p.vt.feed(bytes);
-                    }
-                    self.absorb(obs, trace)?;
+                    self.p.take(self.buf.get(..n).unwrap_or_default())?;
+                    self.absorb(obs, trace);
                     let now = Instant::now();
                     let over = *burst.get_or_insert(now + BURST);
                     if now >= until
@@ -325,11 +482,25 @@ impl Session<'_> {
                     }
                     wait_until = quiet.map_or(over, |q| now + q).min(until);
                 }
+                Got::Nothing if Instant::now() < wait_until => {
+                    obs.waiting = self.p.pty.waiting().filter(|input| self.heeds(*input));
+                    // A line editor may draw its prompt again before it runs the line, so this counts once output rests.
+                    obs.quiet = matches!(self.mode, Mode::Command { .. }) && self.p.prompted();
+                    if obs.waiting.is_some() || obs.quiet {
+                        return Ok(());
+                    }
+                    rest = (2 * rest).min(REST_MAX);
+                }
                 Got::Nothing => {
                     obs.quiet = quiet.is_some() && Instant::now() < until;
                     return Ok(());
                 }
-                Got::Closed | Got::Exited => return Ok(()),
+                // Nothing more comes from a terminal that is closed, though the program may run on.
+                Got::Closed => {
+                    obs.quiet = quiet.is_some();
+                    return Ok(());
+                }
+                Got::Exited => return Ok(()),
             }
         }
     }
@@ -347,40 +518,48 @@ impl Env for Session<'_> {
         } else {
             // What is there now, without waiting, for at most a burst: a program that never stops writing would
             // otherwise keep this from ever returning.
-            let stop = Instant::now() + BURST;
-            while Instant::now() < stop
-                && let Got::Bytes(n) = self.p.pty.read(self.buf, Instant::now())?
-            {
-                if let Some(bytes) = self.buf.get(..n) {
-                    self.p.vt.feed(bytes);
-                }
-            }
-            self.absorb(&mut obs, trace)?;
+            self.drain(BURST, Duration::ZERO)?;
+            self.absorb(&mut obs, trace);
         }
-        obs.guarded = self.guarded(&mut obs, trace, until)?;
+        let guarded = self.guarded(&mut obs, trace, until)?;
         obs.ended = self.p.pty.status();
-        obs.prompt = self.prompt();
-        obs.screen = self.p.vt.grid().text();
-        obs.resting = self.p.at_prompt && obs.screen == self.shown;
+        if obs.ended.is_some() {
+            // Its last output may still be on the way.
+            self.drain(LAST_OUTPUT, 2 * BURST)?;
+            self.absorb(&mut obs, trace);
+        }
+        obs.open = guarded.then(|| self.p.prompt());
+        obs.asks = !self.guards.is_empty()
+            && obs.quiet
+            && (self.p.prompted() || self.p.pty.waiting().is_some());
+        obs.news = self.p.vt.has_news();
         Ok(obs)
     }
 
     fn act(&mut self, step: Step, trace: &mut Trace) -> Result<(), String> {
         match step {
             Step::Keys(keys) => {
+                let keys = if self.p.vt.application_keys() {
+                    keys::application(&keys)
+                } else {
+                    keys
+                };
                 let line = keys.ends_with(b"\r") || keys.ends_with(b"\n");
-                let running = !self.p.at_prompt || self.p.typed == Typed::Line;
-                self.p.ahead = running && !line;
+                let running = self.p.phase != Phase::Prompt || self.p.typed == Typed::Line;
+                self.p.ahead = running;
                 self.p.typed = if line || self.p.typed == Typed::Line {
                     Typed::Line
                 } else {
                     Typed::Keys
                 };
                 if let Mode::Command { .. } = self.mode {
-                    self.p.at_prompt = false;
+                    self.p.phase = Phase::Running;
                 }
                 let sent = self.p.pty.write(&keys, self.deadline)?;
-                trace.push("sent", &keys::escape(&keys[..sent]));
+                // A line that is run is on the screen.
+                if let Mode::Quiet(_) = self.mode {
+                    trace.push("sent", &keys::escape(&keys[..sent]));
+                }
                 self.sent += sent;
                 self.cut = sent < keys.len();
                 Ok(())
@@ -394,7 +573,7 @@ impl Env for Session<'_> {
             Mode::Wait(target) => Some(target),
             _ => None,
         };
-        if let Some(met) = target.and_then(|t| t.met(&after.screen)) {
+        if let Some(met) = target.and_then(|t| t.met(&self.p.vt)) {
             return Verdict::Stop(Reason::Done, met);
         }
         if let Some(status) = after.ended {
@@ -413,34 +592,67 @@ impl Env for Session<'_> {
         }
         for mark in &after.marks {
             match (&mut self.mode, mark) {
-                (Mode::Command { ended }, Mark::CommandEnd(code)) => *ended = Some(*code),
-                (Mode::Command { ended: Some(code) }, Mark::PromptEnd) => {
-                    let detail = code.map_or_else(|| "ended".to_owned(), |c| format!("exit {c}"));
-                    return Verdict::Stop(Reason::Done, detail);
+                (Mode::Command { started }, Mark::CommandStart) => *started = true,
+                (Mode::Command { started: true }, Mark::PromptEnd(_)) => {
+                    return Verdict::Stop(Reason::Done, self.p.exit());
                 }
                 _ => {}
             }
         }
-        if after.guarded
-            && let Some(guard) = self.guards.find(&after.prompt)
+        if let Some(target) = target.filter(|t| self.over(*t)) {
+            let detail = match self.p.last_exit {
+                Known::Unknown => "the shell is at its prompt".to_owned(),
+                _ => self.p.exit(),
+            };
+            return if target.ready {
+                Verdict::Stop(Reason::Done, detail)
+            } else {
+                Verdict::Stop(Reason::Changed, format!("the command ended: {detail}"))
+            };
+        }
+        if let Some(prompt) = &after.open
+            && let Some(guard) = self.guards.find(prompt)
         {
-            trace.push("prompt", &after.prompt);
+            trace.push("prompt", prompt);
             return Verdict::Stop(
                 Reason::Guard,
                 format!("stopped at a prompt that contains {guard:?}; it is left open"),
             );
         }
-        if target.is_some_and(|t| t.any()) && after.screen != self.shown {
+        if matches!(self.mode, Mode::Command { .. }) && after.quiet {
+            let detail = "the shell ran no command and is at its prompt".to_owned();
+            return Verdict::Stop(Reason::Changed, detail);
+        }
+        if let Some(input) = after.waiting {
+            let prompt = self.p.at_marked_prompt();
+            let reason = match target {
+                Some(t) if t.ready && (!t.repl || prompt) => Reason::Done,
+                _ => Reason::Changed,
+            };
+            let detail = if prompt {
+                "the program is at its prompt"
+            } else {
+                waits_for(input)
+            };
+            return Verdict::Stop(reason, detail.to_owned());
+        }
+        if target.is_some_and(|t| t.any()) && self.changed() {
             return Verdict::Stop(Reason::Changed, "the screen changed".to_owned());
+        }
+        if target.is_some_and(|t| t.any()) && self.p.phase == Phase::Prompt {
+            return Verdict::Stop(Reason::Done, "the shell is at its prompt".to_owned());
         }
         Verdict::Same
     }
 }
 
-#[derive(Serialize)]
-struct Size {
-    rows: u16,
-    cols: u16,
+/// What a program that waits for `input` waits for, in words.
+fn waits_for(input: Input) -> &'static str {
+    match input {
+        Input::Line => "the program waits for a line of input",
+        Input::Hidden => "the program waits for a line it does not show, as for a password",
+        Input::Keys => "the program takes keys",
+    }
 }
 
 #[derive(Serialize)]
@@ -452,17 +664,17 @@ struct Cursor {
 #[derive(Serialize)]
 struct Facts<'a> {
     running: bool,
-    program: &'a [String],
-    pid: Option<u32>,
     /// The program's exit status once it has ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
     exit_status: Option<i32>,
     /// Whether the terminal is the program's controlling terminal.
     ctty: bool,
-    size: Size,
     cursor: Cursor,
     /// The integrated shell, if the program is one.
     shell: Option<Shell>,
     at_prompt: bool,
+    /// What the program is seen to wait for. None when it works on, or when that cannot be seen.
+    waiting: Option<Input>,
     /// The last command's exit status, from the shell's marks.
     last_exit: &'a Known<i32>,
     cwd: &'a Known<String>,
@@ -472,45 +684,75 @@ struct Facts<'a> {
 #[derive(Serialize)]
 struct NoProgram {
     running: bool,
-    program: [&'static str; 0],
+}
+
+/// Whether `text` holds a character that a terminal takes as a key, not as text.
+fn holds_keys(text: &str) -> bool {
+    text.contains(|c: char| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+}
+
+/// `text` as a terminal pastes it: its line ends as Enter.
+fn as_typed(text: &str) -> String {
+    text.replace("\r\n", "\r").replace('\n', "\r")
+}
+
+/// `text` as one paste, marked as such.
+fn bracketed(text: &str) -> Vec<u8> {
+    format!("\x1b[200~{}\x1b[201~", as_typed(text)).into_bytes()
+}
+
+/// Says in a reply that is done that the program may not be, when it is not seen to wait.
+fn tell_working(program: Option<&Program>, reply: &mut Reply) {
+    if reply.reason() == Reason::Done
+        && let Some(p) = program
+        && !p.prompted()
+        && p.pty.waiting().is_none()
+    {
+        reply
+            .stopped
+            .detail
+            .push_str("; the program is not seen to wait for more, so it may still be working");
+    }
 }
 
 impl Tty {
-    fn reply(&mut self, reason: Reason, detail: impl Into<String>) -> Reply {
+    /// A reply with what the program wrote and no reply showed yet, or the whole screen when asked for.
+    fn reply(&mut self, reason: Reason, detail: impl Into<String>, whole: bool) -> Reply {
         let trace = std::mem::take(&mut self.trace);
         let Some(p) = self.program.as_mut() else {
-            let none = NoProgram {
-                running: false,
-                program: [],
-            };
+            let none = NoProgram { running: false };
             return Reply::new(reason, detail).facts(&none).trace(trace);
         };
+        let view = p.vt.news(whole);
+        self.shown = p.vt.grid().text();
+        self.asked = p.prompt();
         let status = p.pty.status();
-        let grid = p.vt.grid();
         let facts = Facts {
             running: status.is_none(),
-            program: &p.argv,
-            pid: status.is_none().then(|| p.pty.pid()),
             exit_status: status,
             ctty: p.pty.ctty,
-            size: Size {
-                rows: grid.rows(),
-                cols: grid.cols(),
-            },
             cursor: Cursor {
                 row: p.vt.cursor().y,
                 col: p.vt.cursor().x,
             },
             shell: p.shell,
-            at_prompt: p.at_prompt && status.is_none(),
+            at_prompt: status.is_none() && (p.prompted() || p.at_marked_prompt()),
+            waiting: p.pty.waiting().filter(|_| status.is_none()),
             last_exit: &p.last_exit,
             cwd: &p.cwd,
             title: &p.title,
         };
         Reply::new(reason, detail)
-            .view(grid.text())
+            .view(view)
             .facts(&facts)
             .trace(trace)
+    }
+
+    /// Takes the program back from whoever read its output since the last request.
+    fn take_back(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            self.program = reader.end();
+        }
     }
 
     /// Ages what earlier actions saw, so each fact's source says whether this action saw it.
@@ -528,7 +770,20 @@ impl Tty {
             None => return Some(Reply::refused("no program; start one")),
             Some(p) => p.pty.status().is_some(),
         };
-        ended.then(|| self.reply(Reason::Refused, "the program has ended; start another"))
+        // What it wrote last is the next reply's to show: a caller may pass on no more of a refusal than its detail.
+        ended.then(|| {
+            Reply::refused("the program has ended; look at its last output, or start another")
+        })
+    }
+
+    /// A reply that types nothing, when a prompt that one of `guards` names is open already.
+    fn open_prompt(&mut self, guards: Vec<&str>) -> Option<Reply> {
+        let guards = Guards::new(guards);
+        let prompt = self.catch_up(guards.clone())?.open?;
+        let guard = guards.find(&prompt)?;
+        self.trace.push("prompt", &prompt);
+        let detail = format!("a prompt that contains {guard:?} is open; nothing was sent");
+        Some(self.reply(Reason::Guard, detail, false))
     }
 
     /// Runs one action through the kit's bounded loop, until `plan` has no step left: where it ended, if there is a
@@ -551,6 +806,7 @@ impl Tty {
             mode,
             guards,
             shown: &self.shown,
+            asked: &self.asked,
             started: self.started,
             deadline: bounds.deadline,
             sent: 0,
@@ -582,7 +838,7 @@ impl Tty {
             (Reason::Done, true) => done.to_owned(),
             _ => outcome.detail,
         };
-        self.reply(outcome.reason, detail)
+        self.reply(outcome.reason, detail, false)
     }
 
     fn start(&mut self, input: &Args) -> Reply {
@@ -607,12 +863,23 @@ impl Tty {
                     "clean needs an integrated, non-login bash or zsh with only -i or bash --noprofile",
                 );
             }
-            None => (None, argv.clone(), Vec::new()),
+            None => (None, argv, Vec::new()),
         };
+        // Random, as each state of the standard library's hasher is.
+        let key = format!("{:016x}", RandomState::new().build_hasher().finish());
         if let Some(shell) = shell
-            && let Err(why) = shell::write_file(&self.dir, shell, clean)
+            && let Err(why) = shell::write_file(&self.dir, shell, clean, &key)
         {
             return Reply::error(why);
+        }
+        if !input.flag("plain") {
+            match shell::write_python(&self.dir) {
+                Ok(path) => env.push((shell::PYTHON_STARTUP, path)),
+                Err(why) => return Reply::error(why),
+            }
+            if !clean && let Ok(user) = std::env::var(shell::PYTHON_STARTUP) {
+                env.push((shell::USER_PYTHON_STARTUP, user));
+            }
         }
         // The session's folder takes the place of the user's, which the startup files there read.
         if shell == Some(Shell::Zsh)
@@ -628,10 +895,10 @@ impl Tty {
         };
         self.program = Some(Program {
             pty,
-            argv,
             vt: Vt::new(rows, cols),
             shell,
-            at_prompt: false,
+            key,
+            phase: Phase::Running,
             typed: Typed::Nothing,
             ahead: false,
             input: 0,
@@ -641,7 +908,7 @@ impl Tty {
         });
         let timeout = input.int("timeout_ms").unwrap_or(START_TIMEOUT_MS);
         let deadline = Instant::now() + Duration::from_millis(timeout);
-        match shell {
+        let mut reply = match shell {
             // A fast shell may have printed its prompt before the very first observation.
             Some(_) => self.act(
                 Mode::Watch,
@@ -649,8 +916,9 @@ impl Tty {
                 deadline,
                 "ready at its prompt",
                 |obs| {
-                    (obs.ended.is_some() || !obs.marks.contains(&Mark::PromptEnd))
-                        .then_some(Step::Idle)
+                    (obs.ended.is_some()
+                        || !obs.marks.iter().any(|m| matches!(m, Mark::PromptEnd(_))))
+                    .then_some(Step::Idle)
                 },
             ),
             None => self.act(
@@ -660,62 +928,109 @@ impl Tty {
                 "started; output went quiet",
                 |obs| (!obs.quiet).then_some(Step::Idle),
             ),
+        };
+        if shell.is_some() && reply.reason() == Reason::Bound {
+            reply.stopped.detail = format!(
+                "the shell has marked no prompt after {timeout} ms, and run needs that; its startup files may still run"
+            );
         }
+        tell_working(self.program.as_ref(), &mut reply);
+        reply
     }
 
     fn look(&mut self) -> Reply {
         if self.program.is_none() {
-            return self.reply(Reason::Done, "no program; start one");
+            return self.reply(Reason::Done, "no program; start one", true);
         }
-        self.act(Mode::Watch, Guards::default(), Instant::now(), "", |_| None)
+        self.catch_up(Guards::default());
+        self.reply(Reason::Done, "", true)
     }
 
     fn send(&mut self, args: &Args) -> Reply {
         if let Some(reply) = self.not_running() {
             return reply;
         }
-        let keys = match keys::unescape(args.text("keys").unwrap_or_default()) {
-            Ok(keys) if !keys.is_empty() => keys,
-            Ok(_) => return Reply::refused("send needs at least one key"),
+        let mut keys = match keys::unescape(args.text("keys").unwrap_or_default()) {
+            Ok(keys) => keys,
             Err(why) => return Reply::refused(why),
         };
+        let paste = args.text("paste").unwrap_or_default();
+        if keys.is_empty() && paste.is_empty() {
+            return Reply::refused("send needs keys, or text to paste");
+        }
+        if holds_keys(paste) {
+            return Reply::refused("the text to paste holds a control character; send it as a key");
+        }
         let quiet = Duration::from_millis(args.int("quiet_ms").unwrap_or(SEND_QUIET_MS));
         let timeout = args.int("timeout_ms").unwrap_or(SEND_TIMEOUT_MS);
         let deadline = Instant::now() + Duration::from_millis(timeout);
         let guard_texts = args.texts("guard");
-        // A prompt a guard names that is already open is not typed into.
-        let open = self.catch_up(Guards::new(guard_texts.clone()));
-        if let Some(obs) = open.filter(|obs| obs.guarded)
-            && let Some(guard) = Guards::new(guard_texts.clone()).find(&obs.prompt)
-        {
-            self.trace.push("prompt", &obs.prompt);
-            return self.reply(
-                Reason::Guard,
-                format!("a prompt that contains {guard:?} is open; nothing was sent"),
-            );
+        if let Some(reply) = self.open_prompt(guard_texts.clone()) {
+            return reply;
         }
         // Keys go a line at a time, each up to and including its Enter, so a prompt one line opens is seen before
         // the next line could answer it.
-        let mut lines: Vec<Vec<u8>> = keys
-            .split_inclusive(|&b| b == b'\r' || b == b'\n')
-            .map(<[u8]>::to_vec)
-            .collect();
-        lines.reverse();
-        let sent = match String::from_utf8_lossy(&keys).chars().count() {
+        // A program that tells a paste from typing gets it whole; to any other it is typed.
+        let sent = match paste.chars().count() + String::from_utf8_lossy(&keys).chars().count() {
             1 => "sent 1 key".to_owned(),
             n => format!("sent {n} keys"),
         };
-        self.act(
+        // Without marks around it a paste may answer a question: with a guard it goes line by line, as keys do.
+        let whole = if paste.is_empty() {
+            None
+        } else if self.takes_paste() {
+            Some(bracketed(paste))
+        } else if guard_texts.is_empty() {
+            Some(as_typed(paste).into_bytes())
+        } else {
+            keys.splice(0..0, as_typed(paste).into_bytes());
+            None
+        };
+        let mut lines: Vec<Vec<u8>> = whole
+            .into_iter()
+            .chain(
+                keys.split_inclusive(|&b| b == b'\r' || b == b'\n')
+                    .map(<[u8]>::to_vec),
+            )
+            .collect();
+        let all = lines.len();
+        let guarded = !guard_texts.is_empty();
+        lines.reverse();
+        let mut left = all;
+        let mut reply = self.act(
             Mode::Quiet(quiet),
             Guards::new(guard_texts),
             deadline,
             &sent,
-            move |obs| match lines.pop() {
-                Some(line) => Some(Step::Keys(line)),
+            |obs| match lines.last() {
+                // The prompt a guard names may be slow to come: the next line waits until something asks for it.
+                Some(_) if guarded && lines.len() < all && !obs.asks => Some(Step::Idle),
+                // Out of time: what is left is not sent.
+                Some(_) if Instant::now() >= deadline => Some(Step::Idle),
+                Some(_) => {
+                    left = lines.len() - 1;
+                    lines.pop().map(Step::Keys)
+                }
                 // Output that has not gone quiet is waited on, to the deadline.
                 None => (!obs.quiet).then_some(Step::Idle),
             },
-        )
+        );
+        if reply.reason() == Reason::Bound && !reply.stopped.detail.starts_with(CUT) {
+            reply.stopped.detail = match left {
+                0 => format!("{sent}; output has not gone quiet"),
+                _ => format!(
+                    "ran out of time: sent {} of {all} lines, and not the rest",
+                    all - left
+                ),
+            };
+        }
+        tell_working(self.program.as_ref(), &mut reply);
+        reply
+    }
+
+    /// Whether the program asked for what is pasted to be marked as such.
+    fn takes_paste(&self) -> bool {
+        self.program.as_ref().is_some_and(|p| p.vt.bracketed())
     }
 
     fn run(&mut self, args: &Args) -> Reply {
@@ -723,43 +1038,81 @@ impl Tty {
             return reply;
         }
         let line = args.text("line").unwrap_or_default();
-        if line.contains('\t') {
-            return Reply::refused("a tab at a prompt completes a word; use send");
+        if holds_keys(line) {
+            return Reply::refused("the line holds a control character, which is a key; use send");
         }
         self.catch_up(Guards::default());
-        let ready = self.program.as_ref().map(|p| {
-            // Output of a background job moves the cursor too, as does a prompt that is drawn again.
-            let typed = p.typed != Typed::Nothing || p.ahead && p.vt.cursor().x != p.input;
-            (p.shell.is_some(), p.at_prompt, typed)
-        });
-        match ready {
-            Some((false, ..)) => {
-                return Reply::refused("run needs an integrated bash or zsh; use send");
-            }
-            Some((true, false, _)) => {
-                return Reply::refused("the shell is not at its prompt; wait, or send keys");
-            }
-            Some((true, true, true)) => {
+        // A shell's own prompt may hold a guard's text, as the name of a folder.
+        if !self.program.as_ref().is_some_and(Program::prompted)
+            && let Some(reply) = self.open_prompt(args.texts("guard"))
+        {
+            return reply;
+        }
+        if self.program.as_ref().is_some_and(|p| p.ahead) {
+            let settled = Instant::now() + REST;
+            self.drive(Mode::Quiet(2 * BURST), Guards::default(), settled, |obs| {
+                (!obs.quiet).then_some(Step::Idle)
+            });
+        }
+        let Some(p) = &self.program else {
+            return Reply::refused("no program; start one");
+        };
+        let mode = if p.shell.is_some() && p.phase == Phase::Prompt {
+            if p.typed_at_prompt() {
                 return Reply::refused(
                     "keys are typed at the prompt already; send \\r to run them, or \\x03 to drop them",
                 );
             }
-            _ => {}
-        }
-        let mut line = line.as_bytes().to_vec();
-        line.push(b'\r');
+            Mode::Command { started: false }
+        } else if p.at_marked_prompt() {
+            Mode::Wait(Target {
+                ready: true,
+                repl: true,
+                ..Target::default()
+            })
+        } else {
+            return Reply::refused(
+                "nothing is at a prompt that run knows, bash's, zsh's, Python's or one that marks its end; use send, and wait with ready",
+            );
+        };
+        // As a paste it is taken as it is: typed, the user's key bindings could rewrite it.
+        let mut line = if self.takes_paste() {
+            bracketed(line)
+        } else if line.contains(['\n', '\t']) {
+            return Reply::refused(
+                "this program takes no paste, so a line end would run what is before it, and a tab complete a word; use send",
+            );
+        } else {
+            line.as_bytes().to_vec()
+        };
         let timeout = args.int("timeout_ms").unwrap_or(RUN_TIMEOUT_MS);
         let deadline = Instant::now() + Duration::from_millis(timeout);
+        if let Mode::Wait(_) = mode
+            && self.takes_paste()
+        {
+            // Python 3.14 takes an Enter that comes with a paste for a part of it: it goes once the paste shows.
+            let mut paste = Some(std::mem::take(&mut line));
+            let shown = deadline.min(Instant::now() + PASTE_SHOWN);
+            self.drive(
+                Mode::Quiet(2 * BURST),
+                Guards::default(),
+                shown,
+                |obs| match paste.take() {
+                    Some(paste) => Some(Step::Keys(paste)),
+                    None => (!obs.quiet || !obs.news).then_some(Step::Idle),
+                },
+            );
+        }
+        line.push(b'\r');
         let mut keys = Some(line);
-        let mut reply = self.act(
-            Mode::Command { ended: None },
-            Guards::new(args.texts("guard")),
-            deadline,
-            "",
-            move |_| Some(keys.take().map_or(Step::Idle, Step::Keys)),
-        );
+        let mut reply = self.act(mode, Guards::new(args.texts("guard")), deadline, "", |_| {
+            Some(keys.take().map_or(Step::Idle, Step::Keys))
+        });
         if reply.reason() == Reason::Bound && !reply.stopped.detail.starts_with(CUT) {
-            reply.stopped.detail = format!("the command still runs after {timeout} ms");
+            reply.stopped.detail = match keys {
+                Some(_) => "ran out of time; nothing was typed".to_owned(),
+                None => format!("the command still runs after {timeout} ms"),
+            };
         }
         reply
     }
@@ -767,23 +1120,38 @@ impl Tty {
     fn wait(&mut self, args: &Args) -> Reply {
         let timeout = args.int("timeout_ms").unwrap_or(WAIT_TIMEOUT_MS);
         let deadline = Instant::now() + Duration::from_millis(timeout);
+        // A row of the screen has no blanks at its end, though the text may have been copied with one.
+        let text = args.text("text").map(str::trim_end);
         let target = Target {
-            text: args.text("text"),
-            gone: args.text("gone"),
+            text,
+            gone: args.text("gone").map(str::trim_end),
             quiet: args.int("quiet_ms").map(Duration::from_millis),
+            ready: args.flag("ready"),
+            repl: false,
         };
-        let any = target.any();
-        self.act(
+        if target.text == Some("") || target.gone == Some("") {
+            return Reply::refused("blanks are on every screen; wait for text");
+        }
+        // What came before the wait ends it, however short its time.
+        self.catch_up(Guards::default());
+        if let Some(met) = self.program.as_ref().and_then(|p| target.met(&p.vt)) {
+            return self.reply(Reason::Done, met, false);
+        }
+        let mut reply = self.act(
             Mode::Wait(target),
             Guards::new(args.texts("guard")),
             deadline,
-            if any {
-                "the shell is at its prompt"
-            } else {
-                "quiet"
-            },
-            move |obs| (!(obs.quiet || any && obs.resting)).then_some(Step::Idle),
-        )
+            "quiet",
+            |obs| (!obs.quiet).then_some(Step::Idle),
+        );
+        if reply.reason() == Reason::Bound
+            && let Some(text) = text.filter(|text| self.shown.contains(text))
+        {
+            reply.stopped.detail = format!(
+                "ran out of time: {text:?} did not come again after an earlier reply showed it"
+            );
+        }
+        reply
     }
 }
 
@@ -815,49 +1183,51 @@ included. The next command begins with no program.";
                 "Start a program in a new terminal and wait until it is ready: an integrated bash or zsh at its prompt, anything else once its output goes quiet. bash and zsh are integrated unless plain, so run can report each command's exit status.",
             )
             .field(
-                Field::texts("argv", "The program and its arguments.", ARGV_MAX, (1, ARG_MAX))
+                Field::argv("argv", "The program and its arguments.", ARGV_MAX, (1, ARG_MAX))
                     .required(),
             )
             .field(Field::int("rows", "Rows of the terminal (default 30).", u64::from(ROWS_MIN), u64::from(ROWS_MAX)))
             .field(Field::int("cols", "Columns of the terminal (default 100).", u64::from(COLS_MIN), u64::from(COLS_MAX)))
             .field(Field::line("cwd", "The directory to start in.", 1, ARG_MAX))
-            .field(Field::flag("plain", "Do not integrate a bash or zsh."))
+            .field(Field::flag("plain", "Integrate nothing: not bash, zsh, nor Python's prompt."))
             .field(Field::flag("clean", "Start integrated non-login bash or zsh without the user's startup file or saved history. Accepts only -i and bash --noprofile. Incompatible with plain."))
             .field(timeout_field("Longest to wait for the program to be ready, in ms (default 10000)."))
             .operand("argv"),
-            Spec::new("look", "Show the screen and what is known of the program, taking what it wrote since the last action; waits for nothing."),
+            Spec::new("look", "Show the whole screen and what is known of the program; waits for nothing. Rows that scrolled off before any reply showed them come first, and a line says where the screen, from whose first row facts.cursor counts, begins. The other commands show only what the program wrote since the last reply, rows that scrolled off included, or all of a full-screen program's screen."),
             Spec::new(
                 "send",
-                "Type keys, a line at a time: after each Enter, wait until output is quiet, and stop at a guarded prompt before typing more. Escapes: \\e Escape, \\r Enter, \\n, \\t, \\\\ and \\xHH (\\x03 is Ctrl-C).",
+                "Type keys, a line at a time: after each Enter, wait until output is quiet, and stop at a guarded prompt before typing more. With a guard, each line but the first waits until the program is seen to ask for it. Quiet is not finished: facts.waiting says whether the program waits for more, and wait with ready waits until it does. Escapes: \\e Escape, \\r Enter, \\n, \\t, \\\\ and \\xHH (\\x03 is Ctrl-C).",
             )
-            .field(Field::text("keys", "The keys, in escape syntax.", 1, KEYS_MAX).required())
+            .field(Field::text("paste", "Text to paste before the keys, as it is, without escapes: code of several lines, which typed line by line an editor or a REPL would indent again. Follow it with the keys \\r to enter it.", 1, KEYS_MAX))
+            .field(Field::text("keys", "The keys, in escape syntax.", 1, KEYS_MAX))
             .field(guard_field())
             .field(Field::int("quiet_ms", "How long output must be quiet after each line (default 200).", 10, QUIET_MAX_MS))
             .field(timeout_field("Longest the keys may take to send and the output to go quiet, in ms (default 10000)."))
             .operand("keys"),
             Spec::new(
                 "run",
-                "Type one command line into an integrated bash or zsh at its prompt and wait until it ends; the reply's detail and facts.last_exit hold its exit status. Stops at a guarded prompt, or at timeout_ms with the command still running.",
+                "Give bash, zsh or Python at its prompt, or another program that marks its prompt's end (OSC 133;B), a line and wait until it ends. Refused anywhere else, as at a question or in psql or gdb: use send there, and wait with ready. In an integrated bash or zsh the reply's detail and facts.last_exit hold its exit status. Stops when the command asks for something, at a guarded prompt, or at timeout_ms with the command still running; wait with ready then waits for its end. A program under sudo is not seen to ask, but for a password: give it a short timeout_ms and read the screen. One that takes keys, as ssh does, may be working.",
             )
-            .field(Field::line("line", "The command line.", 1, KEYS_MAX).required())
+            .field(Field::text("line", "The command line, or several lines, such as a loop or a here-document. In Python, end several lines with an empty one, or they wait for more at `...`.", 1, KEYS_MAX).required())
             .field(guard_field())
             .field(timeout_field("Longest the command may run before the action stops, in ms; it keeps running (default 30000)."))
             .operand("line"),
             Spec::new(
                 "wait",
-                "Wait until text is on the screen, or gone is not, or output is quiet for quiet_ms, whichever is first. With none of them, wait until the screen is not the one last shown: at once if it is not already, or if an integrated shell is at its prompt, so wait for a background job by its text. Stops at a guarded prompt or when the program ends.",
+                "Wait for whichever comes first: text the program writes, text gone off the screen, output quiet for quiet_ms, or ready. With none, stop once the screen is not the one last shown, or at once at a shell's prompt: wait for a background job by its text. Stops too at a guarded prompt, when the program or the command ends, and when it asks for a line.",
             )
-            .field(Field::line("text", "Text to wait for.", 1, TEXT_MAX))
+            .field(Field::line("text", "Text to wait for, in its exact case, in rows the program wrote or changed since the last reply.", 1, TEXT_MAX))
             .field(Field::line("gone", "Text to wait to leave the screen.", 1, TEXT_MAX))
             .field(Field::int("quiet_ms", "How long output must be quiet.", 10, QUIET_MAX_MS))
+            .field(Field::flag("ready", "Until the command or statement that runs is over, or asks for something: an integrated shell is at its prompt, and the detail gives the exit status, or any other program waits for input."))
             .field(guard_field())
             .field(timeout_field("Longest to wait, in ms (default 10000).")),
         ]
     }
 
     // Each daemon starts its own shell on its own pseudo-terminal: two sessions never touch each other.
-    fn sessions(_: &Args) -> Sessions {
-        Sessions::Independent
+    fn sessions(_: &Args) -> Result<Sessions, String> {
+        Ok(Sessions::Independent)
     }
 
     fn open(dir: &Path, _: &Args) -> Result<Tty, String> {
@@ -865,19 +1235,24 @@ included. The next command begins with no program.";
             dir: dir.to_path_buf(),
             started: Instant::now(),
             program: None,
+            reader: None,
             buf: vec![0; READ_CHUNK],
             shown: String::new(),
+            asked: String::new(),
             trace: Trace::new(),
         })
     }
 
     fn handle(&mut self, command: &str, args: &Args) -> Reply {
+        self.take_back();
         self.age();
         // What a refusal took in and did not tell is still to be told.
         if self.trace.events().is_empty() {
             self.trace = Trace::new();
         }
+        let blank = args.texts("guard").iter().any(|g| g.trim().is_empty());
         let reply = match command {
+            _ if blank => Reply::refused("a guard needs text: blanks are at every prompt"),
             "start" => self.start(args),
             "look" => self.look(),
             "send" => self.send(args),
@@ -885,14 +1260,23 @@ included. The next command begins with no program.";
             "wait" => self.wait(args),
             other => Reply::refused(format!("no command {other:?}")),
         };
-        // A reply with facts shows the screen; a refusal without them does not.
-        if !reply.facts.is_empty() {
-            self.shown.clone_from(&reply.view);
+        // The thread is given the program once it runs. When none can be started, the output waits for the next request.
+        let (give, given) = mpsc::channel::<Program>();
+        if self.program.is_some()
+            && let Ok((stopped, stop)) = std::io::pipe()
+            && let Ok(thread) = std::thread::Builder::new()
+                .spawn(move || Some(given.recv().ok()?.read_until(&stopped)))
+        {
+            if let Some(program) = self.program.take() {
+                let _ = give.send(program);
+            }
+            self.reader = Some(Reader { stop, thread });
         }
         reply
     }
 
     fn stop(&mut self) -> Reply {
+        self.take_back();
         match self.program.take() {
             Some(mut p) => {
                 p.pty.end();
