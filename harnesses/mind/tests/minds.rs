@@ -705,31 +705,36 @@ fn an_answer_that_was_read_is_given_though_the_host_says_no_more() {
 
 #[test]
 fn a_host_that_stops_answering_is_not_told_as_a_mind_at_work() {
-    let (fake, mut minds) = main_mind();
-    ask(&mut minds, "go");
-    fake.use_tool("main");
-    let gone = meanwhile(
-        &fake,
-        || {
-            fake.fail("GET /main", Trouble::Silent);
-            for _ in 0..12 {
-                fake.fail("GET /main", Trouble::Status(503, "gone".into()));
-            }
-        },
-        || run(&mut minds, "mind_wait", json!({"timeout_ms": 4000})),
-    );
-    assert_eq!(reason(&gone), "bound", "{gone}");
-    assert_eq!(
-        detail(&gone),
-        "the host stopped answering before main's turn was over"
-    );
-    // Heard as the wait began, and not since.
-    assert!(
-        ["3", "4"].iter().any(|s| view(&gone).starts_with(&format!(
-            "main was working when its host was last heard, {s} s ago"
-        ))),
-        "{gone}"
-    );
+    for hangs in [true, false] {
+        let (fake, mut minds) = main_mind();
+        ask(&mut minds, "go");
+        fake.use_tool("main");
+        let gone = meanwhile(
+            &fake,
+            || {
+                if hangs {
+                    fake.fail("GET /main", Trouble::Silent);
+                }
+                for _ in 0..12 {
+                    fake.fail("GET /main", Trouble::Status(503, "gone".into()));
+                }
+            },
+            || run(&mut minds, "mind_wait", json!({"timeout_ms": 4000})),
+        );
+        assert_eq!(reason(&gone), "bound", "hangs {hangs}: {gone}");
+        assert_eq!(
+            detail(&gone),
+            "the host stopped answering before main's turn was over",
+            "hangs {hangs}"
+        );
+        // Heard as the wait began, and not since.
+        assert!(
+            ["3", "4"].iter().any(|s| view(&gone).starts_with(&format!(
+                "main was working when its host was last heard, {s} s ago"
+            ))),
+            "hangs {hangs}: {gone}"
+        );
+    }
 }
 
 #[test]
@@ -824,6 +829,8 @@ fn waits_for_the_background(woke: bool) {
         view(&first),
         "main is idle\n1 call(s) run in its background, and may wake it when they return\n\nmain:\nThe tests run."
     );
+    // Its hand is away, as after its host started again, and may come back.
+    fake.with("main", |m| m.hands.clear());
     fake.state().requests.clear();
     let then = meanwhile(
         &fake,

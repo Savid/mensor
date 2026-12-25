@@ -935,7 +935,7 @@ fn a_lock_screen_that_is_not_secure_is_dismissed() {
     let mut phone = waking();
     device(&mut phone).lock = (true, true, false);
     let shot_phone = &mut phone;
-    device(shot_phone).capture = raw(1440, 3040);
+    device(shot_phone).capture = raw(4, 4);
     let shot = guarded(shot_phone, "screenshot", &[]);
     assert_eq!(shot.reason(), Reason::Done, "{}", shot.stopped.detail);
     assert_eq!(shot.facts["woke"], json!(true));
@@ -1767,13 +1767,13 @@ fn a_wait_for_a_text_runs_to_its_time_unless_a_whole_page_is_still() {
     };
     let cannot_be_read = |phone: &mut Phone<fake::Phone>| phone.device.pages = None;
     let cases: [fn(&mut Phone<fake::Phone>); 3] = [loads, changes, cannot_be_read];
-    for case in cases {
+    for (case, what) in cases.iter().zip(["loads", "changes", "cannot be read"]) {
         let mut phone = chrome_with_a_page();
         case(&mut phone);
         let wait = wait_for_performance(&mut phone, "1500");
         assert!(
             wait.stopped.detail.contains("did not show in 1500 ms"),
-            "{}",
+            "{what}: {}",
             wait.stopped.detail
         );
     }
@@ -1943,11 +1943,12 @@ fn an_incomplete_view_cannot_confirm_text_disappeared() {
             "wait",
             &["--gone", "Last row", "--timeout_ms", "20"],
         );
-        assert_eq!(reply.reason(), Reason::Bound, "{}", reply.stopped.detail);
+        let detail = &reply.stopped.detail;
+        assert_eq!(reply.reason(), Reason::Bound, "{why:?}: {detail}");
         if let Some(why) = why {
             assert_eq!(reply.facts["incomplete"], why);
         }
-        assert!(!reply.view.contains("Last row"));
+        assert!(!reply.view.contains("Last row"), "{why:?}");
     }
 }
 
@@ -2104,13 +2105,17 @@ fn a_moving_field_without_an_id_needs_the_same_unique_hint_and_nearby_bounds() {
 #[test]
 fn a_field_that_cannot_be_read_whole_after_typing_withholds_enter() {
     let truncated = field("first", 0).replace("</hierarchy>", "<truncated/></hierarchy>");
-    for read in [Ok(truncated), Err("unavailable".into())] {
+    for (what, read) in [
+        ("truncated", Ok(truncated)),
+        ("unread", Err("unavailable".into())),
+    ] {
         let mut next = settings();
         next.xml = read;
         let mut phone = after_typing(next);
         let reply = guarded(&mut phone, "type", &["--submit", "Text"]);
-        assert_eq!(reply.reason(), Reason::Changed, "{}", reply.stopped.detail);
-        assert_eq!(device(&mut phone).acts().len(), 1);
+        let detail = &reply.stopped.detail;
+        assert_eq!(reply.reason(), Reason::Changed, "{what}: {detail}");
+        assert_eq!(device(&mut phone).acts().len(), 1, "{what}");
     }
 }
 
@@ -2141,6 +2146,8 @@ fn a_tap_by_text_needs_no_listing() {
     let tmp = tempfile::tempdir().unwrap();
     let mut phone = phone();
     phone.screen = Some(screen::Screen::new(&tmp.path().join("display"), Duration::ZERO).unwrap());
+    let by_id = guarded(&mut phone, "tap", &["e1"]);
+    assert!(by_id.stopped.detail.contains("Tap by text"));
     let reply = guarded(&mut phone, "tap", &["--settle_ms", "0", "--text", "Text 1"]);
     assert_eq!(reply.reason(), Reason::Done, "{}", reply.stopped.detail);
 }

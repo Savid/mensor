@@ -1070,6 +1070,16 @@ fn a_recursive_halt_goes_on_past_what_fails_and_says_what_may_still_run() {
     let reply = halt_tree(&mut amp, &root);
     assert_eq!(reason(&reply), "changed", "{reply}");
     assert!(!interrupts(&fake).contains(&"T-c".to_owned()));
+
+    // The children found before a page of the list failed are stopped.
+    let (fake, _dir, mut amp, root) = begun();
+    fake.state().threads.push(child(&root, "T-a"));
+    let first = json!({"threads": [{"id": "T-a", "parentThreadID": root}], "nextCursor": "c1"});
+    for page in [&first, &json!({}), &first, &json!({})] {
+        fake.fail("GET /user/threads", Trouble::Page(page.clone()));
+    }
+    assert_eq!(reason(&halt_tree(&mut amp, &root)), "changed");
+    assert_eq!(interrupts(&fake), [&root, "T-a"]);
 }
 
 #[test]
@@ -1350,25 +1360,25 @@ fn an_unseen_follow_up_does_not_repeat_the_settled_answer() {
 }
 
 // A queued send older than a minute that Amp has not shown in the transcript.
-fn missing_follow_up(dir: &TempDir, fake: &Fake) -> (Amp, String, Value) {
+fn missing_follow_up(dir: &TempDir, fake: &Fake) -> (Amp, String) {
     let limited = || json!({"max_concurrent": 1});
     let mut amp = open(dir.path(), fake, limited());
     let root = started(&mut amp, "a");
     let queue = json!({"thread": root, "queue": true, "text": "removed"});
     assert_eq!(reason(&run(&mut amp, "thread_send", queue)), "done");
-    let removed = fake.state().threads[0].messages.pop().unwrap();
+    fake.state().threads[0].messages.pop().unwrap();
     let ledger = dir.path().join("ledger.json");
     let mut kept: Value = serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
     kept["threads"][0]["sent"] = json!(1);
     std::fs::write(&ledger, kept.to_string()).unwrap();
-    (open(dir.path(), fake, limited()), root, removed)
+    (open(dir.path(), fake, limited()), root)
 }
 
 #[test]
 fn a_follow_up_missing_for_a_minute_frees_its_thread() {
     let fake = Fake::start();
     let dir = session_dir();
-    let (mut amp, root, _) = missing_follow_up(&dir, &fake);
+    let (mut amp, root) = missing_follow_up(&dir, &fake);
     fake.answer_at(&root, "first answer", "2026-01-01T00:00:01Z");
     // Sent long ago, it waited for a turn that has only just ended: it may still come.
     fake.report(&root, "idle", &fake::now());
@@ -1383,6 +1393,8 @@ fn a_follow_up_missing_for_a_minute_frees_its_thread() {
     assert_eq!(reason(&reply), "changed", "{reply}");
     assert_eq!(reply["facts"]["threads"][0]["settled"], true, "{reply}");
     assert!(view(&reply).ends_with("first answer"), "{reply}");
+    let read = run(&mut amp, "thread_read", json!({"thread": root}));
+    assert_eq!(read["facts"]["state"]["value"], "undelivered", "{read}");
     // The next follow-up is not held up by it, and the thread's slot is free.
     send(&mut amp, &root, "next");
     fake.answer(&root, "next answer");
@@ -1396,7 +1408,7 @@ fn a_follow_up_missing_for_a_minute_frees_its_thread() {
 fn a_follow_up_expires_after_failure_but_never_during_approval() {
     let fake = Fake::start();
     let dir = session_dir();
-    let (mut amp, root, _) = missing_follow_up(&dir, &fake);
+    let (mut amp, root) = missing_follow_up(&dir, &fake);
     let wait = |amp: &mut Amp| run(amp, "thread_wait", json!({"timeout_ms":1000}));
     fake.report(&root, "awaiting_approval", "2026-01-01T00:00:01Z");
     assert_eq!(wait(&mut amp)["facts"]["threads"][0]["settled"], false);

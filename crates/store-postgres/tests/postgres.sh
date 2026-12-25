@@ -51,11 +51,11 @@ docker exec "$name" pg_isready -q -h 127.0.0.1 -U postgres
 port=$(docker port "$name" 5432/tcp | head -1 | sed 's/.*://')
 
 # The end-to-end tests name their databases; the store's make their own.
-for database in e2e_restart e2e_wait e2e_from e2e_delete; do
+for database in e2e_restart; do
   docker exec "$name" createdb -U postgres "$database"
 done
 
 export MENSOR_TEST_POSTGRES="postgres://postgres:$password@127.0.0.1:$port"
 export MENSOR_TEST_POSTGRES_ROOT="$work/root.pem"
 cargo test --locked -p mensor-store-postgres -- --include-ignored
-cargo test --locked -p mensor --features postgres --test e2e -- --include-ignored postgres
+cargo test --locked -p mensor --features postgres --test e2e --test run -- --include-ignored postgres
