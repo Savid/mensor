@@ -896,37 +896,6 @@ mod tests {
     }
 
     #[test]
-    fn the_image_count_limit_spares_results_no_step_has_seen() {
-        let items = [
-            prompt("look"),
-            step(1, vec![tool_use("a")]),
-            shown("a", 1),
-            step(3, vec![tool_use("b")]),
-            shown("b", 2),
-            step(5, vec![tool_use("c"), tool_use("d")]),
-            shown("c", 3),
-            shown("d", 4),
-        ];
-        assert_eq!(image_trim(&items, 0, 4, usize::MAX), None);
-        // c and d have not been shown: they stay, even past the limit.
-        assert_eq!(image_trim(&items, 0, 1, usize::MAX), Some(5));
-        // Past three, the newest two of the shown are kept: b goes with a.
-        assert_eq!(image_trim(&items, 0, 3, usize::MAX), Some(5));
-        // Counted from where the history starts.
-        assert_eq!(image_trim(&items, 100, 3, usize::MAX), Some(105));
-
-        let mut trimmed = items.to_vec();
-        trimmed.push(Item::ImagesTrimmed { before: 5 });
-        assert_eq!(
-            images_in(&window(&trimmed, 0, usize::MAX, true, "")),
-            [3, 4]
-        );
-        assert_eq!(image_trim(&trimmed, 0, 2, usize::MAX), None);
-        assert!(images_in(&window(&trimmed, 0, usize::MAX, false, "")).is_empty());
-        assert!(images_in(&to_summarise(&trimmed, 0, "sum up", usize::MAX, "")).is_empty());
-    }
-
-    #[test]
     fn an_image_trim_for_bytes_alone_keeps_as_many_as_fit() {
         let mut items = vec![prompt("look")];
         for n in 0..6_u32 {

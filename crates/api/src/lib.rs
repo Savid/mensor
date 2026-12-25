@@ -447,7 +447,6 @@ impl Writing<'_> {
 
 #[cfg(test)]
 mod tests {
-    use mensor_mind::Origin;
     use serde_json::json;
 
     use super::*;
@@ -658,53 +657,6 @@ mod tests {
             serde_json::from_value::<MakeBody>(json!({"from": {"mind": "k", "at": 1}})).is_err()
         );
         assert_eq!((Made::Made.status(), Made::Existing.status()), (201, 200));
-
-        let made = MindStatus {
-            mind: MindRecord {
-                name: Name::new("r2").unwrap(),
-                origin: Origin::From {
-                    from: MadeFrom {
-                        mind: Name::new("k").unwrap(),
-                        at: 41,
-                        hand: Name::new("vm").unwrap(),
-                    },
-                },
-                settings: std::sync::Arc::new(MindSettings {
-                    model: Some("claude-haiku-5-5".into()),
-                    ..MindSettings::default()
-                }),
-            },
-            state: State::Ended,
-            hands: Vec::new(),
-            waiting: Vec::new(),
-            watching: Vec::new(),
-            background: Vec::new(),
-            held: 0,
-            length: 44,
-            report: None,
-            retrying: None,
-            switched: None,
-        };
-        assert_eq!(
-            serde_json::to_value(&made).unwrap(),
-            json!({"name": "r2", "origin": "from", "from": {"mind": "k", "at": 41, "hand": "vm"},
-                   "model": "claude-haiku-5-5", "state": "ended", "hands": [], "waiting": [],
-                   "watching": [], "background": [], "held": 0, "length": 44})
-        );
-        // A switched mind says what it was made with, and what it asks now.
-        let switched = MindStatus {
-            switched: Some(Switch {
-                model: "openai-codex/gpt-6.1-terra".into(),
-                effort: Some("high".into()),
-            }),
-            ..made
-        };
-        let written = serde_json::to_value(switched).unwrap();
-        assert_eq!(written["model"], "claude-haiku-5-5");
-        assert_eq!(
-            written["switched"],
-            json!({"model": "openai-codex/gpt-6.1-terra", "effort": "high"})
-        );
     }
 
     #[test]

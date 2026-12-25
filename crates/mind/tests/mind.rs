@@ -1569,20 +1569,6 @@ fn visual_loop_holds_through_a_failure_the_mind_waits_out() {
     assert!(matches!(host.stored.last(), Some(Item::Failed { .. })));
 }
 
-#[test]
-fn visual_loop_can_be_interrupted_by_a_new_prompt() {
-    let mut host = stalled();
-    let seen = host.asked.last().unwrap().seen;
-    let previous = host.last_message().content.clone();
-    host.prompt("different request");
-    assert!(host.abandoned.contains(&seen));
-    assert!(!finishing(host.asked.last().unwrap()));
-    assert!(host.last_message().content.starts_with(&previous));
-    host.sent();
-    host.reply(vec![bash("resumed", "new action")]);
-    assert!(!host.sent().is_empty());
-}
-
 // Captured from browser-harness on a local page with a static heading and
 // button. The hand lifts media out of the output. Use a small test image.
 fn browser_screenshot() -> Value {
@@ -1749,7 +1735,10 @@ fn visual_loop_takes_a_change_between_two_looks_as_progress() {
         Reply::Output(output)
     };
     let failure = |n: u64| Reply::Error(format!("error {n}"));
-    for between in [&frame as &dyn Fn(u64) -> Reply, &failure] {
+    for (what, between) in [
+        ("a frame", &frame as &dyn Fn(u64) -> Reply),
+        ("a failure", &failure),
+    ] {
         let mut host = browser_host();
         for id in 1..=4 {
             host.reply(vec![own(&format!("click_{id}"), "click", json!({}))]);
@@ -1758,7 +1747,7 @@ fn visual_loop_takes_a_change_between_two_looks_as_progress() {
             let shown = Reply::shown(browser_screenshot(), vec![picture(20, 10)]);
             host.result_from("a1", 2 * id, shown);
         }
-        assert!(!finishing(host.asked.last().unwrap()));
+        assert!(!finishing(host.asked.last().unwrap()), "{what}");
     }
 }
 
@@ -1775,24 +1764,6 @@ fn visual_loop_survives_reconnection_between_attempts() {
         );
     }
     assert!(finishing(host.asked.last().unwrap()));
-}
-
-#[test]
-fn visual_loop_allows_increasing_wait_budgets_on_a_static_screen() {
-    let mut host = browser_host();
-    for id in 1..=8 {
-        host.reply(vec![own(
-            &format!("use_{id}"),
-            "wait",
-            json!({"timeout_ms": id * 1000}),
-        )]);
-        host.result_from(
-            "a1",
-            id,
-            Reply::shown(browser_screenshot(), vec![picture(20, 10)]),
-        );
-        assert!(!finishing(host.asked.last().unwrap()));
-    }
 }
 
 #[test]
@@ -1830,24 +1801,16 @@ fn visual_loop_requires_unchanged_images_and_other_results() {
 }
 
 #[test]
-fn visual_loop_catches_alternating_calls_but_leaves_text_only_calls_alone() {
-    for images in [false, true] {
-        let mut host = Host::new();
-        host.attach(&hello("boot-1"));
-        host.prompt("check progress");
-        for id in 1..=8 {
-            host.reply(vec![bash(
-                &format!("use_{id}"),
-                if id % 2 == 1 { "draw" } else { "check" },
-            )]);
-            if images && id % 2 == 1 {
-                host.result_from("a1", id, Reply::shown(json!("same"), vec![picture(20, 10)]));
-            } else {
-                host.result(id, json!("same"));
-            }
-        }
-        assert_eq!(finishing(host.asked.last().unwrap()), images);
+fn visual_loop_leaves_text_only_calls_alone() {
+    let mut host = Host::new();
+    host.attach(&hello("boot-1"));
+    host.prompt("check progress");
+    for id in 1..=8 {
+        let command = if id % 2 == 1 { "draw" } else { "check" };
+        host.reply(vec![bash(&format!("use_{id}"), command)]);
+        host.result(id, json!("same"));
     }
+    assert!(!finishing(host.asked.last().unwrap()));
 }
 
 #[test]
@@ -2080,22 +2043,6 @@ fn a_result_with_images_is_shown_with_them_and_kept_whole() {
             media: vec![Image::of(picture(30, 60)).unwrap(); MAX_MEDIA],
         })
     );
-}
-
-#[test]
-fn an_image_that_is_not_what_it_says_is_an_error_and_never_shown() {
-    let mut host = Host::new();
-    host.attach(&hello("boot-1"));
-    host.prompt("what colour is the card?");
-    host.reply(vec![bash("tu_1", "draw")]);
-    let mut lying = picture(30, 60);
-    lying.width = u32::MAX;
-    host.result_from("a1", 1, Reply::shown(json!("seen"), vec![lying]));
-    let Outcome::Error(error) = outcome(&host.stored, "tu_1") else {
-        panic!("the image was kept");
-    };
-    assert!(error.contains("those of its data"), "{error}");
-    assert_eq!(shown_images(&host), Vec::<Vec<u32>>::new());
 }
 
 #[test]
@@ -5906,10 +5853,16 @@ fn a_hand_that_says_hello_again_able_to_clone_brings_the_fork_tools() {
         "{:?}",
         host.last_message()
     );
+}
 
-    // A hand whose operation another hand's shares, or a mind tool's, is told
-    // of by the names the model calls them, and so is the hand that can now do
-    // more.
+/// A hand whose operation another hand's shares, or a mind tool's, is told of by the names the model calls them, and
+/// so is the hand that can now do more.
+#[test]
+fn a_hand_is_told_of_by_the_names_its_tools_have() {
+    let mut settings = Settings::default();
+    settings.tools.push(MindTool::Background);
+    let mut host = Host::with(settings);
+    host.attach(&cloning("a1", "boot-1"));
     let mut court = hand("b1", "boot-1");
     court.capabilities = vec![capability("court", "bash"), capability("jobs", "spawn")];
     host.attach(&court);

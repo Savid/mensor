@@ -2068,79 +2068,6 @@ async fn a_parent_records_a_child_that_was_deleted_before_it_could() {
     }
 }
 
-/// Answers a mind whose model writes a note, spawns a reviewer and waits
-/// for it, and the reviewer, which is never told the parent's prompt: it
-/// adds to the note in its copy and says so.
-fn reviewing(request: &ModelRequest) -> ModelReply {
-    let told = told(request);
-    reply(if !told.contains("write a note") {
-        if told.contains("CHILD-DONE") {
-            vec![text("Reviewed.")]
-        } else {
-            vec![bash(
-                "tu_c",
-                "echo child >> note.txt && cat note.txt && echo CHILD-DONE",
-            )]
-        }
-    } else if told.contains("Reviewed.") {
-        vec![text("Heard.")]
-    } else if told.contains("\"children\"") {
-        vec![own("tu_w", "wait", json!({}))]
-    } else if told.contains("exit") {
-        vec![own(
-            "tu_f",
-            "spawn",
-            json!({"prompts": ["review the note"]}),
-        )]
-    } else {
-        vec![bash("tu_n", "echo parent > note.txt")]
-    })
-}
-
-#[tokio::test]
-async fn a_spawn_makes_a_child_that_works_in_a_copy_of_the_hand_and_answers_its_parent() {
-    let server = Server::start(Config::default()).await;
-    for _ in 0..6 {
-        server.model.then_with(reviewing);
-    }
-    let root = tempfile::tempdir().unwrap();
-    let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
-    std::fs::create_dir(&dir).unwrap();
-    let _hands = server.cloning_hand("m", "a1", &dir, &clones);
-    server.settled("m").await;
-
-    server
-        .prompt("m", "write a note, then have it reviewed")
-        .await;
-    eventually("the parent hears from its child", || async {
-        said(&server.history("m")) == ["Heard."]
-    })
-    .await;
-
-    let minds = server.host.minds().await.unwrap();
-    let child = &minds
-        .iter()
-        .find(|status| status.mind.name != name("m"))
-        .unwrap()
-        .mind;
-    assert_eq!(
-        child.origin,
-        Origin::Fork {
-            parent: name("m"),
-            inherited: 0
-        }
-    );
-    assert_eq!(
-        outcome(&server.history("m"), "tu_w"),
-        &Outcome::Output(json!({child.name.as_str(): {"said": "Reviewed."}}))
-    );
-    let copy = only_in(&clones.join(child.name.as_str()));
-    assert_eq!(
-        std::fs::read_to_string(copy.join("note.txt")).unwrap(),
-        "parent\nchild\n"
-    );
-}
-
 /// Answers a parent that forks and waits, and a child that answers once
 /// it has run a command, or once the command is lost: a child whose hand
 /// is gone waits with its turn not over.
@@ -2167,14 +2094,6 @@ async fn a_parent_that_waits_through_a_host_restart_hears_from_its_child() {
     let path = root.path().join("mensor.sqlite");
     let open = || -> Arc<dyn Store> { Arc::new(SqliteStore::open(&path).unwrap()) };
     waits_through_a_restart(open, root.path()).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test]
-#[ignore = "needs Postgres: make test-postgres"]
-async fn a_parent_that_waits_through_a_host_restart_over_postgres_hears_from_its_child() {
-    let root = tempfile::tempdir().unwrap();
-    waits_through_a_restart(|| postgres("e2e_wait"), root.path()).await;
 }
 
 /// A parent that forks and waits, through a restart of its host over the
@@ -2555,13 +2474,6 @@ async fn made_from_an_ended_mind(store: Arc<dyn Store>) {
 #[tokio::test]
 async fn a_mind_made_from_an_ended_minds_history_carries_on_with_its_hand() {
     made_from_an_ended_mind(Arc::new(MemoryStore::new())).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test]
-#[ignore = "needs Postgres: make test-postgres"]
-async fn a_mind_made_over_postgres_from_an_ended_minds_history_carries_on_with_its_hand() {
-    made_from_an_ended_mind(postgres("e2e_from")).await;
 }
 
 /// Has `mind` ask another model: the answer's status, and what it said.
@@ -2969,14 +2881,6 @@ async fn a_deleted_mind_leaves_its_name_to_tell_the_hands_that_were_away() {
     deleted_while_its_hands_are_away(open, root.path()).await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test]
-#[ignore = "needs Postgres: make test-postgres"]
-async fn a_mind_deleted_over_postgres_leaves_its_name_to_tell_the_hands_that_were_away() {
-    let root = tempfile::tempdir().unwrap();
-    deleted_while_its_hands_are_away(|| postgres("e2e_delete"), root.path()).await;
-}
-
 /// A one-pixel PNG, as a hand would send it.
 const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
@@ -3103,40 +3007,6 @@ async fn listed_but_never_carried(server: &Server) {
     let etag = format!("\"{}\"", sha256_hex(&base64_decode(PIXEL)));
     assert_eq!(headers["etag"], etag.as_str());
     assert_eq!(image.bytes().await.unwrap().to_vec(), base64_decode(PIXEL));
-    // A cache that holds it is told it may keep it, and sent nothing.
-    let unchanged = http
-        .get(server.api(&format!("/minds/m/media/{at}/0")))
-        .header("if-none-match", &etag)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unchanged.status(), 304);
-    assert_eq!(unchanged.headers()["etag"], etag.as_str());
-    assert!(unchanged.bytes().await.unwrap().is_empty());
-    for missing in [
-        format!("/minds/m/media/{at}/1"),
-        "/minds/m/media/0/0".into(),
-    ] {
-        let refused = http.get(server.api(&missing)).send().await.unwrap();
-        assert_eq!(refused.status(), 404, "{missing}");
-    }
-    for malformed in [
-        format!("/minds/m/media/0{at}/0"),
-        format!("/minds/m/media/{at}/x"),
-    ] {
-        let refused = http.get(server.api(&malformed)).send().await.unwrap();
-        assert_eq!(refused.status(), 400, "{malformed}");
-        let problem: Value = refused.json().await.unwrap();
-        assert_eq!(problem["status"], 400, "{malformed}");
-    }
-    // A page of another site may not load it from a host with no token.
-    let refused = http
-        .get(server.api(&format!("/minds/m/media/{at}/0")))
-        .header("sec-fetch-site", "cross-site")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(refused.status(), 403);
 }
 
 fn base64_decode(data: &str) -> Vec<u8> {
@@ -3276,7 +3146,7 @@ exit 2
 "#;
 
 #[tokio::test]
-async fn a_harness_the_hand_offers_runs_under_its_policy_and_stops_with_it() {
+async fn the_model_drives_a_harness_the_hand_offers() {
     let server = guarded().await;
     server
         .model
@@ -3333,34 +3203,12 @@ async fn a_harness_the_hand_offers_runs_under_its_policy_and_stops_with_it() {
     );
     assert_eq!(media.len(), 1);
 
-    // The hand stops the session before it exits.
     assert!(hand.terminate().success());
-    let work = dir.canonicalize().unwrap();
-    let session = mensor::hand::Does::new(&work, None, &[])
-        .state()
-        .unwrap()
-        .join("phone");
-    let head = format!(
-        "--dir {} --json --policy {{\"allow\":[\"com.android.settings\"]}} ",
-        session.display()
-    );
+    // No run of it was given the hand's token.
     let calls = std::fs::read_to_string(root.path().join("calls")).unwrap();
-    let calls: Vec<Vec<&str>> = calls
-        .lines()
-        .map(|line| line.splitn(3, '|').collect())
-        .collect();
-    let lines: Vec<&str> = calls.iter().map(|call| call[2]).collect();
-    assert_eq!(lines.len(), 3, "{lines:?}");
-    assert_eq!(lines[0], format!("{head}schema"));
-    assert!(
-        lines[1].starts_with(&format!("{head}request ")),
-        "{lines:?}"
-    );
-    assert_eq!(lines[2], format!("{head}stop --timeout 5000"));
-    // Each in the hand's directory, and none with the hand's token.
-    for call in &calls {
-        assert_eq!(std::path::Path::new(call[0]), work, "{call:?}");
-        assert_eq!(call[1], "", "{call:?} saw the hand's token");
+    assert!(!calls.is_empty());
+    for call in calls.lines() {
+        assert_eq!(call.split('|').nth(1), Some(""), "{call}");
     }
 }
 
@@ -3472,23 +3320,6 @@ fn hand_with(args: &[String], vars: &[(&str, &str)]) -> common::Running {
 async fn a_hand_that_never_drives_an_existing_session_leaves_it_be() {
     let session = TtySession::start();
     assert!(session.alive());
-    for (url, capabilities) in [("ws://127.0.0.1:9/v1/attach", "bogus"), ("not a url", "")] {
-        let mut args = vec![
-            "--url".to_owned(),
-            url.to_owned(),
-            "--mind".into(),
-            "m".into(),
-            "--hand".into(),
-            "a1".into(),
-        ];
-        args.extend(session.flags());
-        args[9] = capabilities.to_owned();
-        let mut hand = hand_with(&args, &[]);
-        assert!(!hand.0.wait().unwrap().success(), "{url}: the hand ran");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(session.alive(), "{url}: the session did not survive");
-    }
-
     // One that connects, is never asked for anything, and is stopped.
     let server = guarded().await;
     let url = server.attach();

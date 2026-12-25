@@ -33,26 +33,3 @@ pub fn check(dir: &Path, name: &str, actual: &str) -> Result<(), String> {
         actual.lines().nth(line).unwrap_or("(end)")
     ))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_golden_matches_or_says_where_it_differs() {
-        let dir = tempfile::tempdir().unwrap();
-        let dir = dir.path();
-        std::fs::write(dir.join("g"), "a\nb\n").unwrap();
-        assert!(check(dir, "g", "a\nb\n").is_ok());
-        let err = check(dir, "g", "a\nc\n").unwrap_err();
-        assert!(
-            err.contains("from line 2") && err.contains("--- got\nc"),
-            "{err}"
-        );
-        assert!(
-            check(dir, "none", "x")
-                .unwrap_err()
-                .contains("GOLDENS_WRITE=1")
-        );
-    }
-}

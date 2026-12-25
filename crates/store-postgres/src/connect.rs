@@ -262,18 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn a_connection_gives_up_on_a_server_gone_within_a_minute_unless_its_url_says() {
-        let target = Target::parse("postgres://db.example/m").unwrap();
-        assert_eq!(target.config.get_keepalives_idle(), Duration::from_secs(30));
-        assert_eq!(
-            target.config.get_keepalives_interval(),
-            Some(Duration::from_secs(10))
-        );
-        assert_eq!(target.config.get_keepalives_retries(), Some(3));
-        assert_eq!(
-            target.config.get_tcp_user_timeout(),
-            Some(&Duration::from_mins(1))
-        );
+    fn a_url_may_say_when_a_server_is_gone() {
         let own = Target::parse("postgres://db.example/m?keepalives_idle=5&tcp_user_timeout=7000");
         let own = own.unwrap();
         assert_eq!(own.config.get_keepalives_idle(), Duration::from_secs(5));

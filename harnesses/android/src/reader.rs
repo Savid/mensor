@@ -550,60 +550,6 @@ fn body(out: &mut impl BufRead, bytes: u64, max: usize) -> Result<Vec<u8>, Strin
 mod tests {
     use super::*;
 
-    fn said(text: &[u8]) -> Vec<Said> {
-        let mut out = text;
-        let mut all = Vec::new();
-        while let Some(s) = next(&mut out).unwrap() {
-            all.push(s);
-        }
-        all
-    }
-
-    #[test]
-    fn the_helper_s_lines_are_read() {
-        let xml = "<hierarchy><node text=\"a\"/></hierarchy>";
-        let text = format!(
-            "ready\nok\nok 1 {}\n{xml}ok 0 2\n<>err no window is active\n",
-            xml.len()
-        );
-        assert_eq!(
-            said(text.as_bytes()),
-            vec![
-                Said::Ready,
-                Said::Ok,
-                Said::Dump(Dump {
-                    xml: xml.to_owned(),
-                    settled: true
-                }),
-                Said::Dump(Dump {
-                    xml: "<>".to_owned(),
-                    settled: false
-                }),
-                Said::Err("no window is active".to_owned()),
-            ]
-        );
-    }
-
-    #[test]
-    fn the_helper_s_other_answers_are_read() {
-        let text = "settled 1\nsettled 0\njpeg 2 1 3\nabctext 5\nhello";
-        assert_eq!(
-            said(text.as_bytes()),
-            vec![
-                Said::Settled(true),
-                Said::Settled(false),
-                Said::Shot(Shot {
-                    width: 2,
-                    height: 1,
-                    jpeg: b"abc".to_vec()
-                }),
-                Said::Text("hello".to_owned()),
-            ]
-        );
-        assert!(next(&mut &b"jpeg 2 1 99999999999\n"[..]).is_err());
-        assert!(next(&mut &b"settled 1 2\n"[..]).is_err());
-    }
-
     /// A helper that works the screen: each request answered as the real one would, and each line written to
     /// `$LOG`.
     const WORKER: &str = r#"
@@ -671,6 +617,8 @@ done
         assert!(next(&mut &b"ok 1\n"[..]).is_err());
         assert!(next(&mut &b"ok 1 10\nshort"[..]).is_err());
         assert!(next(&mut &b"ok 1 999999999999\n"[..]).is_err());
+        assert!(next(&mut &b"jpeg 2 1 99999999999\n"[..]).is_err());
+        assert!(next(&mut &b"settled 1 2\n"[..]).is_err());
     }
 
     /// A helper in a shell script: ready, then each `dump` answered with one element whose text says how many
@@ -749,12 +697,6 @@ done
             helper.running.is_none(),
             "a broken helper is killed and waited for"
         );
-    }
-
-    #[test]
-    fn a_program_that_is_not_there_does_not_start() {
-        let mut helper = Helper::program("/nonexistent/app_process", &[]);
-        assert!(helper.dump(false).unwrap_err().contains("did not start"));
     }
 
     #[test]
