@@ -561,14 +561,17 @@ again with the same key, which finds it, or starts it from {} s on",
             .trace(trace)
     }
 
-    /// The thread of the key owner's newest that carries `label`.
+    /// The thread of the key owner's newest that carries `label`, but for one another thread started: it has its parent's
+    /// labels, and this harness starts none that has a parent.
     fn find(&self, label: &str, until: Instant) -> Result<Option<api::Meta>, Failure> {
         let mut cursor = None;
         for _ in 0..LOOKUP_PAGES {
             let page = self.api.threads(cursor.as_deref(), until)?;
             for meta in page.items {
                 match &meta.labels {
-                    Some(labels) if labels.iter().any(|l| l == label) => return Ok(Some(meta)),
+                    Some(labels) if meta.parent.is_none() && labels.iter().any(|l| l == label) => {
+                        return Ok(Some(meta));
+                    }
                     Some(_) => {}
                     None => return Err(Failure::NoLabels),
                 }

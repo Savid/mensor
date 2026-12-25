@@ -226,6 +226,28 @@ fn a_start_with_no_answer_holds_its_key_and_its_place_until_its_thread_appears()
 }
 
 #[test]
+fn a_key_finds_its_own_thread_and_not_a_child_that_inherited_its_label() {
+    let fake = Fake::start();
+    let dir = Dir::new("inherited");
+    let root = started(&mut open(&dir.0, &fake, policy()), "p");
+    {
+        let mut state = fake.state();
+        let labels = state.threads[0].labels.clone();
+        let inherited = fake::Thread {
+            labels,
+            ..child(&root, "T-child")
+        };
+        state.threads.push(inherited);
+    }
+    // Another session, which has no ledger of it.
+    let dir = Dir::new("inherited-again");
+    let mut amp = open(&dir.0, &fake, policy());
+    let reply = start(&mut amp, "p");
+    assert_eq!(reply["facts"]["thread"], root.as_str(), "{reply}");
+    assert_eq!(fake.creates(), 1);
+}
+
+#[test]
 fn a_key_is_not_looked_for_among_threads_without_their_labels() {
     let fake = Fake::start();
     let dir = Dir::new("unlabelled");

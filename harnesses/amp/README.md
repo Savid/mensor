@@ -72,9 +72,10 @@ A key names one task in one project, among all the sessions of the key's owner. 
 nothing: it gives the thread back with the prompt, sandbox, labels and preamble that thread was started with.
 
 The ledger answers first. It keeps the last 200 threads. Past them, or without the ledger, the harness looks for the
-key's label among the 200 threads the owner's list shows first. The list leaves out archived threads, and may miss one
-that is updated meanwhile. A key whose thread it misses starts another. So do two sessions that start a new key at the
-same moment, since Amp's create takes no idempotency key.
+key's label among the 200 threads the owner's list shows first, but for threads that another thread started, as they
+have its labels. The list leaves out archived threads, and may miss one that is updated meanwhile. A key whose thread it
+misses starts another. So do two sessions that start a new key at the same moment, since Amp's create takes no
+idempotency key.
 
 A start that gets no answer, or a 5xx other than 503, may still have made its thread, so the harness notes it in the
 ledger before it asks. For two minutes, by this machine's clock, that key starts no other thread, and the start counts
