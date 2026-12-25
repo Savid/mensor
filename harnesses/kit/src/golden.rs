@@ -40,21 +40,19 @@ mod tests {
 
     #[test]
     fn a_golden_matches_or_says_where_it_differs() {
-        let dir =
-            std::path::Path::new("/tmp").join(format!("harness-kit-golden-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
         std::fs::write(dir.join("g"), "a\nb\n").unwrap();
-        assert!(check(&dir, "g", "a\nb\n").is_ok());
-        let err = check(&dir, "g", "a\nc\n").unwrap_err();
+        assert!(check(dir, "g", "a\nb\n").is_ok());
+        let err = check(dir, "g", "a\nc\n").unwrap_err();
         assert!(
             err.contains("from line 2") && err.contains("--- got\nc"),
             "{err}"
         );
         assert!(
-            check(&dir, "none", "x")
+            check(dir, "none", "x")
                 .unwrap_err()
                 .contains("GOLDENS_WRITE=1")
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

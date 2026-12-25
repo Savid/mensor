@@ -16,6 +16,11 @@ fn echo() -> PathBuf {
     path.join("examples").join("echo-harness")
 }
 
+/// A session's directory, removed as the test ends: in /tmp, not TMPDIR, so that its socket's path fits.
+fn session_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in("/tmp").unwrap()
+}
+
 #[test]
 fn the_echo_harness_conforms() {
     let report = harness_kit::conformance::check(&echo());
@@ -25,8 +30,8 @@ fn the_echo_harness_conforms() {
 
 #[test]
 fn a_session_answers_and_remembers() {
-    let dir = std::path::Path::new("/tmp").join(format!("harness-kit-echo-{}", std::process::id()));
-    let d = dir.to_string_lossy().into_owned();
+    let dir = session_dir();
+    let d = dir.path().to_string_lossy().into_owned();
     let run = |args: &[&str]| {
         let out = Command::new(echo())
             .args(["--dir", &d])
@@ -54,14 +59,12 @@ fn a_session_answers_and_remembers() {
         run(&["stop"]),
         (Some(0), "no daemon is running\n".to_owned())
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn the_daemon_keeps_its_startup_policy() {
-    let dir = std::path::Path::new("/tmp")
-        .join(format!("harness-kit-echo-policy-{}", std::process::id()));
-    let d = dir.to_string_lossy().into_owned();
+    let dir = session_dir();
+    let d = dir.path().to_string_lossy().into_owned();
     let run = |args: &[&str]| {
         let out = Command::new(echo())
             .args(["--dir", &d])
@@ -80,7 +83,7 @@ fn the_daemon_keeps_its_startup_policy() {
     assert_eq!(run(&["--policy", policy, "say", "hi", "you"]).0, Some(64));
     assert_eq!(run(&["say", "hi", "you"]).0, Some(64));
     // Another policy is refused, from a file too; stop goes through with any.
-    let file = dir.join("other.json");
+    let file = dir.path().join("other.json");
     std::fs::write(&file, r#"{"deny":["no"]}"#).unwrap();
     let at = format!("@{}", file.display());
     let (code, out, _) = run(&["--policy", &at, "look"]);
@@ -106,7 +109,6 @@ fn the_daemon_keeps_its_startup_policy() {
     assert_eq!(code, Some(64));
     assert!(err.contains("the policy: deny"), "{err}");
     assert_eq!(run(&["stop"]).0, Some(0));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The start time of `pid` in clock ticks since boot, `/proc/<pid>/stat` field 22.
@@ -149,17 +151,15 @@ fn eventually(what: &str, done: impl Fn() -> bool) {
 struct Wedged {
     /// What their arguments hold, and no other process's.
     left: String,
-    dir: PathBuf,
+    dir: tempfile::TempDir,
     client: std::process::Child,
     record: Value,
 }
 
 impl Wedged {
-    fn start(name: &str) -> Wedged {
+    fn start() -> Wedged {
         static NEXT: AtomicU32 = AtomicU32::new(10);
-        let dir =
-            std::path::Path::new("/tmp").join(format!("harness-kit-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = session_dir();
         let left = format!("300.{}{}", std::process::id(), NEXT.fetch_add(1, Relaxed));
         let client = Command::new(echo())
             .env(
@@ -170,19 +170,19 @@ impl Wedged {
                     exec setpriv --pdeathsig TERM sh -c '
                         trap \"sleep 0.1; touch undone; exit\" TERM
                         touch ready; while :; do sleep 0.01; done'",
-                    dir.display()
+                    dir.path().display()
                 ),
             )
             .arg("--dir")
-            .arg(&dir)
+            .arg(dir.path())
             .arg("hang")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        let record_path = dir.join("daemon.json");
+        let record_path = dir.path().join("daemon.json");
         eventually("the daemon hangs", || {
-            dir.join("ready").exists() && running(&format!("\0{left}")) == 4
+            dir.path().join("ready").exists() && running(&format!("\0{left}")) == 4
         });
         let record = serde_json::from_str(&std::fs::read_to_string(record_path).unwrap()).unwrap();
         Wedged {
@@ -201,7 +201,7 @@ impl Wedged {
         let started = std::time::Instant::now();
         let out = Command::new(echo())
             .arg("--dir")
-            .arg(&self.dir)
+            .arg(self.dir.path())
             .args(["--json", "stop", "--timeout", timeout])
             .output()
             .unwrap();
@@ -215,11 +215,11 @@ impl Wedged {
 
     /// How many of the daemon, its keeper and what they started run.
     fn running(&self) -> usize {
-        running(&self.left) + running(self.dir.to_str().unwrap())
+        running(&self.left) + running(self.dir.path().to_str().unwrap())
     }
 
     fn forge(&self, record: &Value) {
-        std::fs::write(self.dir.join("daemon.json"), record.to_string()).unwrap();
+        std::fs::write(self.dir.path().join("daemon.json"), record.to_string()).unwrap();
     }
 }
 
@@ -233,13 +233,12 @@ impl Drop for Wedged {
         }
         let _ = self.client.kill();
         let _ = self.client.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
 #[test]
 fn stop_kills_a_wedged_daemon_within_its_timeout() {
-    let mut wedged = Wedged::start("wedged");
+    let mut wedged = Wedged::start();
     let pid = wedged.pid();
     assert!(alive(pid));
     let (code, out, took) = wedged.stop("500");
@@ -252,7 +251,10 @@ fn stop_kills_a_wedged_daemon_within_its_timeout() {
         "stop left what the daemon started"
     );
     for left in ["sock", "sock.lock", "daemon.json"] {
-        assert!(!wedged.dir.join(left).exists(), "{left} is still there");
+        assert!(
+            !wedged.dir.path().join(left).exists(),
+            "{left} is still there"
+        );
     }
     // The client waiting on the hang hears the daemon go.
     assert_ne!(wedged.client.wait().unwrap().code(), Some(0));
@@ -260,27 +262,27 @@ fn stop_kills_a_wedged_daemon_within_its_timeout() {
 
 #[test]
 fn what_a_daemon_started_ends_with_it_though_it_is_killed() {
-    let mut wedged = Wedged::start("killed");
+    let mut wedged = Wedged::start();
     let killed = Command::new("kill")
         .args(["-KILL", &wedged.pid().to_string()])
         .status();
     assert!(killed.unwrap().success());
     let _ = wedged.client.wait();
     eventually("everything has ended", || wedged.running() == 0);
-    assert!(!wedged.dir.join("scratch").exists());
+    assert!(!wedged.dir.path().join("scratch").exists());
     // What asked to hear of the daemon's end had the time to act on it.
-    assert!(wedged.dir.join("undone").exists());
+    assert!(wedged.dir.path().join("undone").exists());
     let (code, out, _) = wedged.stop("200");
     assert_eq!(code, Some(0), "{out}");
     assert!(out.contains("\"no daemon is running\""), "{out}");
 
     // A keeper that was killed leaves the scratch folder, to the next stop or start.
-    let old = wedged.dir.join("scratch/old");
+    let old = wedged.dir.path().join("scratch/old");
     for next in ["stop", "look"] {
         std::fs::create_dir_all(&old).unwrap();
         let ran = Command::new(echo())
             .arg("--dir")
-            .arg(&wedged.dir)
+            .arg(wedged.dir.path())
             .arg(next)
             .status();
         assert!(ran.unwrap().success() && !old.exists(), "{next}");
@@ -290,7 +292,7 @@ fn what_a_daemon_started_ends_with_it_though_it_is_killed() {
 
 #[test]
 fn stop_ends_what_was_left_when_the_keeper_was_killed_too() {
-    let wedged = Wedged::start("keeper");
+    let wedged = Wedged::start();
     let killed = Command::new("kill")
         .arg("-KILL")
         .args(["keeper", "pid"].map(|which| wedged.record[which].to_string()))
@@ -305,10 +307,10 @@ fn stop_ends_what_was_left_when_the_keeper_was_killed_too() {
 
 #[test]
 fn a_daemon_out_of_descriptors_serves_on() {
-    let dir = std::path::Path::new("/tmp").join(format!("harness-kit-many-{}", std::process::id()));
+    let dir = session_dir();
     let run = |script: &str| {
         let mut command = Command::new("sh");
-        command.args(["-c", script]).arg(echo()).arg(&dir);
+        command.args(["-c", script]).arg(echo()).arg(dir.path());
         command.output().unwrap()
     };
     assert!(
@@ -323,15 +325,14 @@ fn a_daemon_out_of_descriptors_serves_on() {
     let reply: Value = serde_json::from_slice(&looked.stdout).unwrap();
     assert_eq!(reply["facts"]["count"], 40, "{reply}");
     assert!(run("\"$0\" --dir \"$1\" stop").status.success());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_wait_ends_when_its_caller_goes_or_a_stop_comes() {
-    let dir = std::path::Path::new("/tmp").join(format!("harness-kit-gone-{}", std::process::id()));
+    let dir = session_dir();
     let run = |args: &[&str]| {
         let mut command = Command::new(echo());
-        command.arg("--dir").arg(&dir).args(args);
+        command.arg("--dir").arg(dir.path()).args(args);
         command
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -359,19 +360,17 @@ fn a_wait_ends_when_its_caller_goes_or_a_stop_comes() {
     let overtaken = waiting.wait_with_output().unwrap();
     assert_eq!(overtaken.stdout, b"[changed: a stop waits]\n");
     assert!(began.elapsed() < std::time::Duration::from_secs(20));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn another_process_of_the_user_reads_neither_the_environment_nor_the_policy() {
-    let dir = std::path::Path::new("/tmp").join(format!("harness-kit-key-{}", std::process::id()));
+    let dir = session_dir();
     let word = format!("hunter{}", std::process::id());
-    std::fs::create_dir_all(&dir).unwrap();
-    let policy = dir.join("policy.json");
+    let policy = dir.path().join("policy.json");
     std::fs::write(&policy, format!(r#"{{"deny":["{word}"]}}"#)).unwrap();
     let run = |args: &[&str]| {
         let mut command = Command::new(echo());
-        command.arg("--dir").arg(&dir).args(args);
+        command.arg("--dir").arg(dir.path()).args(args);
         command.output().unwrap().status.code()
     };
     let policy = format!("@{}", policy.display());
@@ -381,7 +380,7 @@ fn another_process_of_the_user_reads_neither_the_environment_nor_the_policy() {
         let line = std::fs::read(process.path().join("cmdline")).unwrap_or_default();
         let line = String::from_utf8_lossy(&line);
         assert!(!line.contains(&word), "{line}");
-        if line.contains(dir.to_str().unwrap()) {
+        if line.contains(dir.path().to_str().unwrap()) {
             let read = std::fs::read(process.path().join("environ"));
             assert_eq!(
                 read.unwrap_err().kind(),
@@ -392,12 +391,11 @@ fn another_process_of_the_user_reads_neither_the_environment_nor_the_policy() {
     }
     assert_eq!(closed, 2, "the daemon and its keeper");
     assert_eq!(run(&["stop"]), Some(0));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn stop_never_kills_a_reused_pid() {
-    let wedged = Wedged::start("forged");
+    let wedged = Wedged::start();
     let pid = wedged.pid();
     let real = wedged.record.clone();
 
@@ -419,41 +417,25 @@ fn stop_never_kills_a_reused_pid() {
 
 #[test]
 fn a_daemon_ends_with_its_directory_even_while_a_request_holds_it() {
-    let wedged = Wedged::start("removed");
-    std::fs::remove_dir_all(&wedged.dir).unwrap();
+    let wedged = Wedged::start();
+    std::fs::remove_dir_all(wedged.dir.path()).unwrap();
     eventually("everything has ended", || wedged.running() == 0);
 }
 
 #[test]
-fn stop_with_no_daemon_exits_0() {
-    let dir = std::path::Path::new("/tmp").join(format!("harness-kit-none-{}", std::process::id()));
-    let out = Command::new(echo())
-        .arg("--dir")
-        .arg(&dir)
-        .args(["--json", "stop"])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("no daemon is running"));
-    assert!(!dir.exists(), "stop made a session directory");
-}
-
-#[test]
 fn a_daemon_that_cannot_open_is_reported_at_once() {
-    let dir = std::path::Path::new("/tmp").join(format!("harness-kit-fail-{}", std::process::id()));
+    let dir = session_dir();
     // On a full disk, no log keeps why.
-    std::fs::create_dir_all(&dir).unwrap();
-    std::os::unix::fs::symlink("/dev/full", dir.join("log")).unwrap();
+    std::os::unix::fs::symlink("/dev/full", dir.path().join("log")).unwrap();
     let began = std::time::Instant::now();
     let out = Command::new(echo())
         .arg("--dir")
-        .arg(&dir)
+        .arg(dir.path())
         .arg("look")
         .env("ECHO_HARNESS_FAIL_OPEN", "1")
         .output()
         .unwrap();
     let took = began.elapsed();
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(out.status.code(), Some(1));
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(

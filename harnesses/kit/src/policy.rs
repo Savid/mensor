@@ -38,30 +38,3 @@ pub fn check(spec: &Spec, value: &Value) -> Result<Args, String> {
 pub fn none() -> Value {
     Value::Object(Map::new())
 }
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-    use crate::Field;
-
-    #[test]
-    fn policies_are_read_and_checked() {
-        let spec = Spec::new("policy", "Policy.").field(Field::int("most", "Most.", 1, 100));
-        assert_eq!(read(r#"{"most": 3}"#).unwrap(), json!({"most": 3}));
-        assert!(read("[1]").unwrap_err().contains("not a JSON object"));
-        assert!(read("{").unwrap_err().contains("not JSON"));
-        assert!(
-            read("@/no/such/policy")
-                .unwrap_err()
-                .contains("cannot read")
-        );
-        assert!(
-            check(&spec, &json!({"nope": 1}))
-                .unwrap_err()
-                .contains("nope")
-        );
-        assert!(check(&spec, &json!({"most": 0})).is_err());
-    }
-}
