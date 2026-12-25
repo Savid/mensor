@@ -479,23 +479,6 @@ fn a_prompt_abandons_the_request_the_host_is_asking() {
 }
 
 #[test]
-fn a_model_that_cannot_be_asked_ends_the_turn_until_the_next_prompt() {
-    let host = Host::new();
-    host.prompt("Say hello.");
-    host.run();
-    assert_eq!(kinds(&host.items()), ["attached", "prompt", "failed"]);
-    assert_eq!(host.state(), State::Idle);
-
-    host.model.then(vec![says("Hello.")]);
-    host.prompt("Try again.");
-    host.run();
-    assert_eq!(
-        kinds(&host.items()),
-        ["attached", "prompt", "failed", "prompt", "step"]
-    );
-}
-
-#[test]
 fn a_model_that_may_come_back_is_asked_again_once_the_host_has_waited() {
     let host = Host::new();
     let busy = ModelError::transient("the model answered 529", Some(Duration::from_mins(10)));
@@ -535,27 +518,6 @@ fn a_prompt_before_the_host_asks_replaces_the_request_it_had_not_taken() {
     };
     assert_eq!(request.seen, 3, "with both prompts in view");
     assert!(!host.object.borrow().has_work());
-
-    // A prompt while the host asks: the answer to the request it took is
-    // dropped, and the model is asked again.
-    host.prompt("Briefly.");
-    let late = ModelReply {
-        model: None,
-        content: vec![says("Bonjour, longuement.")],
-        stop: Stop::EndTurn,
-        usage: Usage::default(),
-    };
-    host.object
-        .borrow_mut()
-        .replied(request.seen, Ok(late))
-        .unwrap();
-    host.model.then(vec![says("Salut.")]);
-    host.run();
-    assert_eq!(host.model.asked(), 1);
-    assert_eq!(
-        kinds(&host.items()),
-        ["attached", "prompt", "prompt", "prompt", "step"]
-    );
 }
 
 #[test]

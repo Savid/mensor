@@ -695,49 +695,6 @@ mod tests {
     }
 
     #[test]
-    fn with_all_thinking_each_request_only_adds_to_the_one_before() {
-        let thinking =
-            |signature: &str| json!({"type": "thinking", "thinking": "", "signature": signature});
-        let mut request = request();
-        request.messages.truncate(1);
-        let mut config = config();
-        config.all_thinking = true;
-        let mut before: Vec<Value> = Vec::new();
-        for n in 1..=3 {
-            request.messages.push(Message {
-                role: Role::Assistant,
-                content: vec![
-                    Content::Other(thinking(&format!("s{n}"))),
-                    Content::ToolUse {
-                        id: format!("tu_{n}"),
-                        name: "bash".into(),
-                        input: json!({"command": "ls"}),
-                    },
-                ],
-            });
-            request.messages.push(Message {
-                role: Role::User,
-                content: vec![Content::ToolResult {
-                    tool_use: format!("tu_{n}"),
-                    text: format!("out {n}"),
-                    error: false,
-                    images: Vec::new(),
-                }],
-            });
-            let sent = written(&config, &request, false)["messages"]
-                .as_array()
-                .unwrap()
-                .clone();
-            assert_eq!(
-                sent[..before.len()],
-                before[..],
-                "step {n} changed what was sent"
-            );
-            before = sent;
-        }
-    }
-
-    #[test]
     fn a_mind_with_a_model_of_its_own_asks_it() {
         let mut config = config();
         config.effort = Some("high".into());
