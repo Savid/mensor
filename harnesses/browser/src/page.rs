@@ -16,7 +16,7 @@ use crate::methods::{
 };
 use crate::outcome::{Dialog, Fail, Outcome, note_lines, refused};
 use crate::session::{DRAWN, OURS, REACH, READ_LATE, Session};
-use crate::settle::{Settled, Watch};
+use crate::settle::{Asked, Settled, Watch};
 use crate::snapshot::{self, Document, Ref, Snapshot, quoted};
 use crate::watch::Tab;
 use crate::{MAX_FIELD, field};
@@ -517,15 +517,22 @@ impl Session {
     }
 
     /// The text of each of `documents` in `tab` as it is laid out, a line each, its spaces and lines each one space, if
-    /// all could be read.
-    pub(crate) fn laid_out(&self, tab: &Tab, documents: &[Ref]) -> Option<String> {
+    /// all could be read before a dialog held up the page.
+    pub(crate) fn laid_out(
+        &self,
+        watch: &mut Watch,
+        tab: &Tab,
+        documents: &[Ref],
+    ) -> Option<String> {
         let until = Instant::now() + self.reading();
         let left = || until.saturating_duration_since(Instant::now());
         let texts: Option<Vec<String>> = documents
             .iter()
             .map(|&document| {
                 let session = self.session_of(tab, document).ok()?;
-                let object = self.object(&session, document, left()).ok()?;
+                // This request is not told of a dialog that opens meanwhile, so it has not all the time there is.
+                let most = left().min(READ_LATE);
+                let object = self.object(&session, document, most).ok()?;
                 let text = CallFunctionOn {
                     function_declaration: "function () { return this.body?.innerText || ''; }",
                     object_id: &object,
@@ -533,10 +540,13 @@ impl Session {
                     return_by_value: true,
                     user_gesture: false,
                 };
-                let text = self.client.send_within(Some(&session), &text, left());
+                let text = self.ask_in(watch, tab, &session, &text, until);
                 self.client
                     .post(Some(&session), &ReleaseObjectGroup { object_group: OURS });
-                Some(snapshot::clean(text.ok()?.result.value?.as_str()?))
+                let Ok(Asked::Answer(text)) = text else {
+                    return None;
+                };
+                Some(snapshot::clean(text.result.value?.as_str()?))
             })
             .collect();
         Some(texts?.join("\n"))
