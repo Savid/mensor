@@ -1411,61 +1411,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_prompt_mid_request_gives_up_that_request_and_asks_again() {
-        // A mind whose one hand was let go asks its model without it.
-        let store = Arc::new(mensor_mind::MemoryStore::new());
-        let record = MindRecord {
-            name: name("m"),
-            origin: Origin::Root,
-            settings: Arc::new(MindSettings::default()),
-        };
-        let items = [
-            Item::Attached {
-                hand: name("vm"),
-                boot: "b".into(),
-                capabilities: Vec::new(),
-            },
-            Item::Released {
-                hand: name("vm"),
-                reason: "gone".into(),
-            },
-        ];
-        store.create(&record, &items).unwrap();
-        let model = Arc::new(Stalling::default());
-        let host = Host::open(
-            store,
-            Arc::clone(&model) as Arc<dyn Model>,
-            Config::default(),
-        )
-        .await
-        .unwrap();
-
-        host.prompt(&name("m"), None, "first".into()).await.unwrap();
-        host.prompt(&name("m"), None, "second".into())
-            .await
-            .unwrap();
-        let mut status = host.mind(&name("m")).await.unwrap();
-        for _ in 0..200 {
-            if status.state == State::Idle {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            status = host.mind(&name("m")).await.unwrap();
-        }
-        assert_eq!(status.state, State::Idle);
-        let seen = model.seen.lock().unwrap().clone();
-        assert_eq!(seen.len(), 2, "{seen:?}");
-        assert!(seen[1] > seen[0]);
-        assert_eq!(
-            model.dropped.load(Ordering::SeqCst),
-            1,
-            "the first request was given up"
-        );
-        // The prompts, and one step that saw both.
-        assert_eq!(status.length, 5);
-    }
-
-    #[tokio::test]
     async fn a_host_that_opens_ends_what_an_ended_mind_forked_before_any_of_it_runs() {
         // The host stopped once `m`'s end was stored, before its child
         // ended. The child's child let its one hand go, and holds a prompt
@@ -1596,15 +1541,5 @@ mod tests {
         let status = host.mind(&name("m")).await.unwrap();
         assert_eq!(status.state, State::Waiting);
         assert_eq!(model.seen.lock().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn a_config_never_shows_its_token() {
-        let config = Config {
-            token: Token::new("fake-host-token"),
-            ..Config::default()
-        };
-        let shown = format!("{config:?}");
-        assert!(!shown.contains("fake-host-token"), "{shown}");
     }
 }

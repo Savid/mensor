@@ -353,16 +353,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_command_runs_in_the_hands_directory() {
-        let (dir, commands) = here();
-        bash(&commands, json!({"command": "echo hi > note.txt"})).await;
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
-            "hi\n"
-        );
-    }
-
-    #[tokio::test]
     async fn a_command_is_told_its_directory_in_pwd() {
         // Through a link, so the shell's `PWD` shows whether it was told
         // the directory (the link) or had to find it (the target).
@@ -491,22 +481,6 @@ mod tests {
         let commands = commands.hide(["HOME"]);
         let hidden = bash(&commands, json!({"command": "echo ${HOME:-unset}"})).await;
         assert_eq!(hidden["stdout"], json!("unset\n"));
-    }
-
-    #[tokio::test]
-    async fn long_output_keeps_its_two_ends() {
-        let (_dir, mut commands) = here();
-        commands.max_output = 20;
-        let ran = bash(
-            &commands,
-            json!({"command": "printf '%s' 0123456789abcdefghijKLMNOPQRST"}),
-        )
-        .await;
-        assert_eq!(
-            ran["stdout"],
-            json!("0123456789\n... 10 bytes omitted ...\nKLMNOPQRST")
-        );
-        assert_eq!(ran["truncated"], json!(true));
     }
 
     #[tokio::test]

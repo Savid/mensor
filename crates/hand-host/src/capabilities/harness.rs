@@ -1157,10 +1157,6 @@ exit 1
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
-    fn remove_dir_all(path: &Path) {
-        std::fs::remove_dir_all(path).unwrap();
-    }
-
     #[test]
     fn dropping_a_claimed_unstopped_harness_asks_its_session_to_end() {
         let fake = Fake::new(&schema(false, None));
@@ -1230,6 +1226,5 @@ exit 1
         assert!(harness.stop().await);
         assert!(!session.join("sock").exists());
         assert!(!held(&session));
-        remove_dir_all(&workspace);
     }
 }
