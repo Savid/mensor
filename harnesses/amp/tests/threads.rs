@@ -1175,7 +1175,7 @@ fn an_approval_or_a_failure_before_a_follow_up_is_delivered_is_told_once() {
         "thread_send",
         json!({"thread": root, "queue":true, "text":"later"}),
     );
-    fake.state().threads[0].messages.pop();
+    let later = fake.state().threads[0].messages.pop().unwrap();
     for state in ["awaiting_approval", "error"] {
         fake.report(&root, state, &fake::now());
         let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
@@ -1186,6 +1186,12 @@ fn an_approval_or_a_failure_before_a_follow_up_is_delivered_is_told_once() {
             "bound"
         );
     }
+    // Delivered, a failure ends its turn, and is no answer.
+    fake.state().threads[0].messages.push(later);
+    fake.report(&root, "error", &fake::now());
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert_eq!(reply["facts"]["threads"][0]["settled"], true);
 }
 
 #[test]

@@ -7384,6 +7384,13 @@ fn an_interrupt_ends_the_calls_in_the_background_and_wakes_nothing() {
             .iter()
             .any(|item| matches!(item, Item::Paused { .. }))
     );
+    // A hand that was away, and never told, still runs it.
+    host.attach(&Hello {
+        last_id: 1,
+        running: vec![1],
+        ..hello("boot-1")
+    });
+    assert_eq!(host.sent(), vec![FromMind::Cancel { id: 1 }]);
 
     // What the hand returns for it is only acked.
     host.result_from("a1", 1, Reply::Error("cancelled".into()));
@@ -7472,9 +7479,20 @@ fn a_call_in_the_background_a_host_stopped_before_sending_holds_no_turn() {
     let mut host = Host::with(backgrounding());
     host.attach(&hello("boot-1"));
     host.prompt("tell me when it is done");
-    host.reply(vec![in_background("tu_1", "sleep 60")]);
-    // The host stopped once it had stored the call and the end of its tool
-    // use, before it sent the call or asked the model again.
+    let reply = ModelReply {
+        model: None,
+        content: vec![in_background("tu_1", "sleep 60")],
+        stop: Stop::ToolUse,
+        usage: Usage::default(),
+    };
+    // What the host had stored when it stopped: all that comes before the
+    // call is sent.
+    let outputs = host.mind.replied(host.asked.last().unwrap().seen, reply);
+    let before = outputs.into_iter().map_while(|output| match output {
+        Output::Append(item) => Some(item),
+        _ => None,
+    });
+    host.stored.extend(before);
     let mut again = Host::around(
         Mind::load(name("m"), 0, host.stored.clone(), backgrounding()),
         host.stored,
@@ -7914,6 +7932,10 @@ fn a_mind_made_between_a_call_in_the_background_and_its_outcome_carries_on() {
     });
     made.prompt("carry on");
     assert!(made.asked() > 0);
+
+    // Made after it, the call stays with the mind it was made from.
+    let (_, made) = loaded_from(&host.stored, host.stored.len(), "a1", 1, &backgrounding());
+    assert!(made.mind.status_now().background.is_empty());
 }
 
 #[test]

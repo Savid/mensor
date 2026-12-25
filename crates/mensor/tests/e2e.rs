@@ -2275,6 +2275,8 @@ async fn a_mind_trimmed_through_the_api_keeps_its_own_trim_over_its_hosts() {
     let path = server.api("/minds/p1/trim");
     let answer = client().post(&path).json(&json!({})).send().await.unwrap();
     assert_eq!(answer.status(), 200);
+    let last = server.history("p1").pop();
+    assert!(matches!(last, Some(Item::Trimmed { .. })), "{last:?}");
     server.model.then(vec![text("Still counted.")]);
     server.prompt("p1", "again").await;
     server.settled("p1").await;

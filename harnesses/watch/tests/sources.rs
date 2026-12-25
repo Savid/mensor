@@ -638,6 +638,7 @@ fn an_ignored_line_is_neither_a_match_nor_new() {
     let (_, _, view) =
         s.wait(json!({"new": true, "ignore": ["api=^starting"], "timeout_ms": 5000}));
     assert!(view.contains("> #7 "), "{view}");
+    assert!(view.contains("1 lines ignored"), "{view}");
     let read = s.run("read", json!({"match": "error", "ignore": "gone"}));
     assert_eq!(read.stopped.detail, "all 1");
 }
@@ -1012,6 +1013,9 @@ fn a_wait_whose_caller_has_gone_ends_and_has_told_nothing() {
     let mut waiting = waiting(dir.path(), &["--match", "api=never"]);
     waiting.kill().unwrap();
     waiting.wait().unwrap();
+    eventually("the job has ended", || {
+        output(&mut binary(dir.path(), &["sources"])).contains("exited 0")
+    });
     let began = Instant::now();
     let next = output(&mut binary(dir.path(), &["--json", "wait", "--new"]));
     assert!(began.elapsed() < Duration::from_secs(20));

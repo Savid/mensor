@@ -466,6 +466,10 @@ mod tests {
         assert!(parsed(&["--max-image-bytes", "14680064"]).is_ok());
         assert!(parsed(&["--max-image-bytes", "1000"]).is_err());
         assert!(parsed(&["--trim-at", "60000"]).is_err(), "nothing to keep");
+        assert_eq!(host_trim(&parsed(&[]).unwrap()), None);
+        let trims = parsed(&["--trim-keep", "8", "--trim-at", "60000"]).unwrap();
+        let at = Some(60_000);
+        assert_eq!(host_trim(&trims), Some(Trim { keep: 8, at }));
     }
 
     #[test]

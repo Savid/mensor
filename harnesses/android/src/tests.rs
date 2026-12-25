@@ -375,6 +375,9 @@ fn a_deny_list_denies_the_packages_under_each_and_lets_back_through() {
     device(&mut phone).screens.push(("web", web));
     device(&mut phone).now = "web";
     assert_eq!(call(&mut phone, "look", &deny).reason(), Reason::Refused);
+    let mut key = |key| call(&mut phone, "key", &with(&["--no_look", key], &deny)).reason();
+    assert_eq!(key("recents"), Reason::Refused);
+    assert_eq!(key("home"), Reason::Done);
 }
 
 #[test]

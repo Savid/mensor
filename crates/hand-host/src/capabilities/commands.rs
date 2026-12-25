@@ -483,6 +483,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn long_output_keeps_its_two_ends() {
+        let (_dir, mut commands) = here();
+        commands.max_output = 20;
+        let command = "printf '%s' 0123456789abcdefghijKLMNOPQRST";
+        let ran = bash(&commands, json!({"command": command})).await;
+        assert_eq!(
+            ran["stdout"],
+            json!("0123456789\n... 10 bytes omitted ...\nKLMNOPQRST")
+        );
+        assert_eq!(ran["truncated"], json!(true));
+    }
+
+    #[tokio::test]
     async fn bad_input_and_unknown_operations_are_errors() {
         let (_dir, commands) = here();
         let bad = commands.call("bash", json!({"cmd": "ls"})).await;
