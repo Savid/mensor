@@ -9,7 +9,7 @@ the same replies: `minds`, `mind_ask`, `mind_wait`, `mind_read` and `mind_interr
 - **A turn's end.** A wait follows the mind's history as it is stored, and ends where the mind itself says its turn
   rests, pauses, fails, waits for a hand or ends.
 - **The event stream.** A history is read from `/events` a bounded event at a time, on a thread of its own, and read
-  again from where it stopped when the host stops sending it.
+  again from where it stopped when it breaks off.
 
 The API is reached through `curl`: TLS without a crate, and no async runtime. Dependencies are harness-kit, serde and
 serde_json.

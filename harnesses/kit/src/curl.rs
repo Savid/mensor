@@ -159,9 +159,10 @@ impl Curl {
         Ok(child)
     }
 
-    /// One request, sent up to `retries` more times, `delay` apart, while it may be and time is left: its status and
-    /// body. The retries are here and not `curl --retry`'s, whose attempts each take their own `--max-time` and so can
-    /// outlast the deadline.
+    /// One request, sent up to `retries` more times, `delay` apart, while it may be and time is left: the last try's
+    /// status and body, and whether some try may have been carried out with nothing to say so: it was sent and got no
+    /// answer, or a 408 or 5xx, as from a proxy that lost it. The retries are here and not `curl --retry`'s, whose
+    /// attempts each take their own `--max-time` and so can outlast the deadline.
     pub fn ask(
         &self,
         method: &str,
@@ -170,10 +171,15 @@ impl Curl {
         until: Instant,
         retries: u32,
         delay: Duration,
-    ) -> Result<(u16, Vec<u8>), Failure> {
-        let mut tries = 0;
+    ) -> (Result<(u16, Vec<u8>), Failure>, bool) {
+        let (mut tries, mut unsure) = (0, false);
         loop {
-            let answer = self.once(method, path, body, until);
+            let (answer, sent) = self.once(method, path, body, until);
+            unsure |= sent
+                && match &answer {
+                    Ok((code, _)) => *code == 408 || *code >= 500,
+                    Err(_) => true,
+                };
             let again = match &answer {
                 Ok((code, _)) => retriable(*code),
                 Err(failure) => matches!(failure, Failure::Unreached(_)),
@@ -182,23 +188,24 @@ impl Curl {
                 || tries >= retries
                 || until.saturating_duration_since(Instant::now()) <= delay
             {
-                return answer;
+                return (answer, unsure);
             }
             tries += 1;
             std::thread::sleep(delay);
         }
     }
 
-    /// One request, cut at `REQUEST`: one so cut with the caller's time left got no answer, and is not late.
+    /// One request, cut at `REQUEST`: one so cut with the caller's time left got no answer, and is not late. And whether
+    /// it may have been sent.
     fn once(
         &self,
         method: &str,
         path: &str,
         body: Option<&Value>,
         until: Instant,
-    ) -> Result<(u16, Vec<u8>), Failure> {
+    ) -> (Result<(u16, Vec<u8>), Failure>, bool) {
         let most = ANSWER_MAX + STATUS_MARK.len() as u64 + 3;
-        let mut child = self.spawn(
+        let child = self.spawn(
             method,
             path,
             body,
@@ -211,7 +218,11 @@ impl Curl {
                 "--write-out",
                 &format!("{STATUS_MARK}%{{http_code}}"),
             ],
-        )?;
+        );
+        let mut child = match child {
+            Ok(child) => child,
+            Err(failure) => return (Err(failure), false),
+        };
         // `--max-filesize` misses an answer whose size is not given ahead, such as a chunked one, so the output is cut
         // here too: the body at its bound, the status mark and a status, and one byte more to tell it went past.
         let mut out = Vec::new();
@@ -222,18 +233,22 @@ impl Curl {
         if read.is_err() || out.len() as u64 > most {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(read.map_or_else(
+            let failure = read.map_or_else(
                 |e| Failure::Unreached(format!("curl's output was not read: {e}")),
                 |_| Failure::TooLong,
-            ));
+            );
+            return (Err(failure), true);
         }
-        let ended = child
-            .wait_with_output()
-            .map_err(|e| Failure::Unreached(format!("curl failed: {e}")))?;
+        let ended = match child.wait_with_output() {
+            Ok(ended) => ended,
+            Err(e) => return (Err(Failure::Unreached(format!("curl failed: {e}"))), true),
+        };
         // 63: past `--max-filesize`.
         if ended.status.code() == Some(63) {
-            return Err(Failure::TooLong);
+            return (Err(Failure::TooLong), true);
         }
+        // 5 to 7, 35 and 60: a name not resolved, no connection, or none that TLS trusts.
+        let sent = !matches!(ended.status.code(), Some(5..=7 | 35 | 60));
         let mark = out
             .windows(STATUS_MARK.len())
             .rposition(|w| w == STATUS_MARK.as_bytes());
@@ -246,7 +261,7 @@ impl Curl {
                     .ok()
             })
             .unwrap_or(0);
-        match mark {
+        let answer = match mark {
             Some(at) if ended.status.success() && code != 0 => {
                 out.truncate(at);
                 Ok((code, out))
@@ -255,7 +270,8 @@ impl Curl {
             _ => Err(Failure::Unreached(
                 String::from_utf8_lossy(&ended.stderr).trim().to_owned(),
             )),
-        }
+        };
+        (answer, sent)
     }
 }
 
