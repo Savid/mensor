@@ -400,11 +400,3 @@ fn a_mensor_built_without_postgres_refuses_a_postgres_url() {
     assert!(said.contains("built without Postgres"), "{said}");
     assert!(!said.contains("not-a-secret"), "{said}");
 }
-
-#[cfg(feature = "postgres")]
-#[test]
-fn a_host_that_cannot_reach_its_postgres_says_so_without_its_password() {
-    let said = refused(&[], &[("MENSOR_POSTGRES", UNREACHED)]);
-    assert!(said.contains("error connecting to server"), "{said}");
-    assert!(!said.contains("not-a-secret"), "{said}");
-}

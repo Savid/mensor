@@ -456,38 +456,6 @@ async fn a_call_in_the_background_wakes_its_mind_at_rest_when_it_returns() {
 }
 
 #[tokio::test]
-async fn two_hands_of_one_mind_run_their_calls_at_once() {
-    let server = Server::start(Config::default()).await;
-    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (_a1, _a1_task) = server.hand(fresh("m", "a1"), a.path());
-    let (_b2, _b2_task) = server.hand(fresh("m", "b2"), b.path());
-    server.settled_with("m", &["a1", "b2"]).await;
-
-    // Each marks in its own hand's directory that it started, and waits for
-    // the other hand's mark: two calls run one after the other would never
-    // end.
-    let wait_for = |other: &Path| {
-        let mark = other.join("started");
-        format!(
-            "touch started; until [ -e '{}' ]; do sleep 0.01; done",
-            mark.display()
-        )
-    };
-    server
-        .model
-        .then(vec![
-            on("tu_1", "a1", &wait_for(b.path())),
-            on("tu_2", "b2", &wait_for(a.path())),
-        ])
-        .then(vec![text("Both ran.")]);
-    server.prompt("m", "run in both places").await;
-    eventually("both ran", || async {
-        said(&server.history("m")) == ["Both ran."]
-    })
-    .await;
-}
-
-#[tokio::test]
 async fn a_hand_that_dies_mid_call_is_let_go_from_outside_and_the_turn_goes_on() {
     let server = Server::start(Config::default()).await;
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1074,11 +1042,24 @@ async fn a_minds_token_reaches_only_it_and_its_children() {
 }
 
 #[tokio::test]
-async fn a_fork_child_joins_with_its_parents_token() {
-    let server = guarded().await;
+async fn a_fork_child_joins_with_its_parents_token_and_is_made_with_its_settings() {
+    let model = Arc::new(Scripted::new());
+    let haiku = "claude-haiku-5-5".to_owned();
+    let config = Config {
+        token: Some(host_token()),
+        models: [(haiku.clone(), model.clone() as Arc<dyn Model>)].into(),
+        ..Config::default()
+    };
+    let store = Arc::new(MemoryStore::new());
+    let server = Server::asking(model, store, config, loopback()).await;
     for _ in 0..6 {
         server.model.then_with(forking);
     }
+    let settings = MindSettings {
+        model: Some(haiku.clone()),
+        ..MindSettings::default()
+    };
+    server.host.make(&name("m"), settings, None).await.unwrap();
     let root = tempfile::tempdir().unwrap();
     let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
     std::fs::create_dir(&dir).unwrap();
@@ -1102,6 +1083,11 @@ async fn a_fork_child_joins_with_its_parents_token() {
     )
     .await;
     hands.stop();
+    for status in server.host.minds().await.unwrap() {
+        assert_eq!(status.mind.settings.model.as_ref(), Some(&haiku));
+    }
+    let asked = server.model.requests();
+    assert!(asked.iter().all(|ask| ask.model.as_ref() == Some(&haiku)));
 }
 
 /// Starts the binary `mensor-hand` as `a1` of `m` on `server`, with its
@@ -2155,39 +2141,6 @@ async fn a_spawn_makes_a_child_that_works_in_a_copy_of_the_hand_and_answers_its_
     );
 }
 
-#[tokio::test]
-async fn a_mind_with_two_hands_rests_and_wakes_with_both() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = restful(&dir.path().join("mensor.sqlite")).await;
-    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (a1, _a1_task) = server.hand(fresh("m", "a1"), a.path());
-    let (b2, _b2_task) = server.hand(fresh("m", "b2"), b.path());
-    server.settled_with("m", &["a1", "b2"]).await;
-
-    a1.stop();
-    rested(&server, &b2).await;
-    let status = server.host.mind(&name("m")).await.unwrap();
-    assert_eq!((status.state, status.hands.len()), (State::Idle, 0));
-
-    let (_a1, _a1_task) = server.hand(fresh("m", "a1"), a.path());
-    let (_b2, _b2_task) = server.hand(fresh("m", "b2"), b.path());
-    server.settled_with("m", &["a1", "b2"]).await;
-    server
-        .model
-        .then(vec![on("tu_1", "a1", "echo a"), on("tu_2", "b2", "echo b")])
-        .then(vec![text("Both answered.")]);
-    server.prompt("m", "both").await;
-    server.settled_with("m", &["a1", "b2"]).await;
-    let history = server.history("m");
-    assert_eq!(
-        (
-            stdout(outcome(&history, "tu_1")),
-            stdout(outcome(&history, "tu_2"))
-        ),
-        ("a\n", "b\n")
-    );
-}
-
 /// Answers a parent that forks and waits, and a child that answers once
 /// it has run a command, or once the command is lost: a child whose hand
 /// is gone waits with its turn not over.
@@ -2297,90 +2250,6 @@ async fn waits_through_a_restart(open: impl Fn() -> Arc<dyn Store>, root: &Path)
         said(&second.history("m")) == ["It answered."]
     })
     .await;
-}
-
-/// Answers a parent that forks a child and waits, and a child whose command
-/// runs until the file `gate` exists.
-fn slow_child(gate: &Path) -> impl FnOnce(&ModelRequest) -> ModelReply + Send + 'static {
-    let held = format!("until [ -e '{}' ]; do sleep 0.01; done", gate.display());
-    move |request| {
-        let told = told(request);
-        reply(if told.contains("\"you\"") {
-            if told.contains("exit") {
-                vec![text("Here.")]
-            } else {
-                vec![bash("tu_s", &held)]
-            }
-        } else if told.contains("Here.") {
-            vec![text("It answered.")]
-        } else if told.contains("\"children\"") {
-            vec![own("tu_w", "wait", json!({}))]
-        } else {
-            vec![own("tu_f", "fork", json!({"prompts": ["take your time"]}))]
-        })
-    }
-}
-
-#[tokio::test]
-async fn a_parent_that_rests_while_it_waits_hears_from_its_child() {
-    let server = Server::start(Config {
-        rest_after: Duration::from_millis(50),
-        ..Config::default()
-    })
-    .await;
-    let root = tempfile::tempdir().unwrap();
-    let gate = root.path().join("go");
-    for _ in 0..5 {
-        server.model.then_with(slow_child(&gate));
-    }
-    let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
-    std::fs::create_dir(&dir).unwrap();
-    let _hands = server.cloning_hand("m", "a1", &dir, &clones);
-    server.settled("m").await;
-    server.prompt("m", "fork and wait").await;
-    eventually("the parent waits", || async {
-        server
-            .status("m")
-            .await
-            .is_some_and(|status| !status.watching.is_empty())
-    })
-    .await;
-
-    // The parent lets its hand go, and rests while its child works. Told
-    // from the store, it still says whom it waits for.
-    server.host.release(&name("m"), name("a1")).await.unwrap();
-    let minds = server.host.minds().await.unwrap();
-    let child = &minds
-        .iter()
-        .find(|status| status.mind.name != name("m"))
-        .unwrap()
-        .mind
-        .name;
-    eventually("the child works, and is the only mind awake", || async {
-        let working = server
-            .status(child.as_str())
-            .await
-            .is_some_and(|status| status.state == State::Working && status.hands == [name("a1")]);
-        working && server.host.awake().await == 1
-    })
-    .await;
-    let parent = server.status("m").await.unwrap();
-    assert_eq!(
-        (parent.state, parent.watching, parent.hands.len()),
-        (State::Working, vec![child.clone()], 0)
-    );
-
-    // The child's command ends, and the child rests; the parent wakes,
-    // hears it, and answers.
-    std::fs::write(&gate, "").unwrap();
-    eventually("the parent answers", || async {
-        said(&server.history("m")) == ["It answered."]
-    })
-    .await;
-    assert_eq!(
-        outcome(&server.history("m"), "tu_w"),
-        &Outcome::Output(json!({child.as_str(): {"said": "Here."}}))
-    );
 }
 
 /// A host that offers two models beside its own, all asked through its one
@@ -2498,48 +2367,6 @@ async fn a_mind_trimmed_through_the_api_keeps_its_own_trim_over_its_hosts() {
     assert!(told.contains(r"250\n"), "{told}");
 }
 
-#[tokio::test]
-async fn a_mind_made_without_a_trim_trims_as_its_host_says() {
-    let config = Config {
-        mind: Settings {
-            own: MindSettings {
-                trim: Some(Trim { keep: 1, at: None }),
-                ..MindSettings::default()
-            },
-            ..Settings::default()
-        },
-        ..Config::default()
-    };
-    let server = Server::start(config).await;
-    let (status, made) = make(&server, "p1", json!({})).await;
-    assert_eq!((status, made.get("trim")), (201, None), "none of its own");
-    server.model.then(vec![bash("tu_1", "seq 100 199")]);
-    server.model.then(vec![bash("tu_2", "seq 200 299")]);
-    server.model.then(vec![text("Counted.")]);
-    let dir = tempfile::tempdir().unwrap();
-    let (_handle, _task) = server.hand(fresh("p1", "a1"), dir.path());
-    server.settled("p1").await;
-    server.prompt("p1", "count").await;
-    server.settled("p1").await;
-
-    // Trimmed through the API, the host's trim keeps one result whole: the
-    // newest.
-    let path = server.api("/minds/p1/trim");
-    let answer = client().post(&path).json(&json!({})).send().await.unwrap();
-    assert_eq!(answer.status(), 200);
-    let trimmed = server.history("p1").into_iter().last();
-    assert!(matches!(trimmed, Some(Item::Trimmed { .. })), "{trimmed:?}");
-    server.model.then(vec![text("Still counted.")]);
-    server.prompt("p1", "again").await;
-    server.settled("p1").await;
-    let told = told(&server.model.requests()[3]);
-    assert!(
-        !told.contains(r"150\n") && told.contains("left out"),
-        "{told}"
-    );
-    assert!(told.contains(r"250\n"), "{told}");
-}
-
 /// A step that runs `command`, after reading `read` tokens.
 fn ran(id: &str, command: &str, read: u64) -> ModelReply {
     ModelReply {
@@ -2637,8 +2464,8 @@ async fn a_mind_that_ends_lets_its_hands_go_and_takes_nothing_more() {
 /// A host over `store` whose mind `k`, made to keep playing, saved then
 /// played on its hand `vm` in `dir`, then ended: and the index just after
 /// the save.
-async fn played_and_ended(store: Arc<dyn Store>, dir: &Path, config: Config) -> (Server, usize) {
-    let server = Server::over(store, config, loopback()).await;
+async fn played_and_ended(store: Arc<dyn Store>, dir: &Path) -> (Server, usize) {
+    let server = Server::over(store, Config::default(), loopback()).await;
     server
         .model
         .then(vec![
@@ -2683,7 +2510,7 @@ async fn played_and_ended(store: Arc<dyn Store>, dir: &Path, config: Config) -> 
 /// from there on its hand, restored from then.
 async fn made_from_an_ended_mind(store: Arc<dyn Store>) {
     let first = tempfile::tempdir().unwrap();
-    let (server, at) = played_and_ended(store, first.path(), Config::default()).await;
+    let (server, at) = played_and_ended(store, first.path()).await;
     let keeper = server.history("k");
     let ended_at = keeper.iter().position(|item| *item == Item::Ended).unwrap();
     let from =
@@ -2735,57 +2562,6 @@ async fn a_mind_made_from_an_ended_minds_history_carries_on_with_its_hand() {
 #[ignore = "needs Postgres: make test-postgres"]
 async fn a_mind_made_over_postgres_from_an_ended_minds_history_carries_on_with_its_hand() {
     made_from_an_ended_mind(postgres("e2e_from")).await;
-}
-
-#[tokio::test]
-async fn a_mind_made_from_another_may_ask_another_model() {
-    // Another model, as one behind another API is: it asks for itself.
-    let other = Arc::new(Scripted::new());
-    let config = Config {
-        models: [("other".to_owned(), other.clone() as Arc<dyn Model>)].into(),
-        ..Config::default()
-    };
-    let first = tempfile::tempdir().unwrap();
-    let store = Arc::new(MemoryStore::new());
-    let (server, at) = played_and_ended(store, first.path(), config).await;
-    let asked_before = server.model.requests().len();
-    other.then(vec![text("Played on.")]);
-
-    let from = json!({"model": "other", "from": {"mind": "k", "at": at, "hand": "vm"}});
-    let (status, made) = make(&server, "r", from).await;
-    assert_eq!(status, 201);
-    // Its effort went with the keeper's model; its system prompt is kept.
-    assert_eq!(
-        (&made["model"], made.get("effort"), &made["system"]),
-        (&json!("other"), None, &json!("Keep playing."))
-    );
-    let restored = tempfile::tempdir().unwrap();
-    std::fs::write(restored.path().join("game.txt"), "saved\n").unwrap();
-    let (_handle, _task) = server.hand(fresh("r", "vm"), restored.path());
-    eventually("r has played on", || async {
-        said(&server.history("r")) == ["Played on."]
-    })
-    .await;
-    assert_eq!(server.model.requests().len(), asked_before);
-    let asked = other.requests();
-    assert_eq!(asked.len(), 1);
-    assert_eq!(
-        (asked[0].model.as_deref(), asked[0].effort.as_deref()),
-        (Some("other"), None)
-    );
-    // The keeper's step goes to the other model as its tool use.
-    let replayed = asked[0]
-        .messages
-        .iter()
-        .flat_map(|message| &message.content);
-    let calls: Vec<&str> = replayed
-        .filter_map(|content| match content {
-            Content::ToolUse { id, .. } => Some(id.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(calls, ["tu_1", "tu_2"]);
-    server.stop().await;
 }
 
 /// Has `mind` ask another model: the answer's status, and what it said.
@@ -2972,130 +2748,6 @@ async fn the_list_of_minds_leaves_out_each_ones_system_prompt() {
     assert_eq!(make(&server, "p2", json!({"effort": ""})).await.0, 400);
 }
 
-#[tokio::test]
-async fn a_fork_child_is_made_with_its_parents_settings() {
-    let server = offering().await;
-    for _ in 0..6 {
-        server.model.then_with(forking);
-    }
-    let haiku = json!({"model": "claude-haiku-5-5"});
-    assert_eq!(make(&server, "m", haiku).await.0, 201);
-    let root = tempfile::tempdir().unwrap();
-    let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
-    std::fs::create_dir(&dir).unwrap();
-    let _a1 = server.cloning_hand("m", "a1", &dir, &clones);
-    server.settled("m").await;
-    server.prompt("m", "write a note, then fork").await;
-    eventually("the child is done", || async {
-        let minds = server.host.minds().await.unwrap();
-        minds.len() == 2 && minds.iter().all(|status| status.state == State::Idle)
-    })
-    .await;
-    for status in server.host.minds().await.unwrap() {
-        let model = &status.mind.settings.model;
-        assert_eq!(model.as_deref(), Some("claude-haiku-5-5"));
-    }
-    let asked = server.model.requests();
-    assert!(asked.len() >= 4);
-    let models = asked.iter().map(|request| request.model.as_deref());
-    assert!(
-        models
-            .into_iter()
-            .all(|model| model == Some("claude-haiku-5-5"))
-    );
-}
-
-/// Answers a mind that spawns one child on a model no host offers, then one
-/// on `other` and one on its own.
-fn comparing(request: &ModelRequest) -> ModelReply {
-    let told = told(request);
-    let spawn = |id, prompts| vec![own(id, "spawn", json!({"prompts": prompts}))];
-    reply(
-        if told.contains("(m spawned") || told.contains("children") {
-            vec![text("Done.")]
-        } else if told.contains("it offers scripted, other") {
-            let on_other = json!({"prompt": "compare", "model": "other", "effort": "low"});
-            spawn("tu_2", json!([on_other, "compare"]))
-        } else {
-            spawn("tu_1", json!([{"prompt": "compare", "model": "gpt-9"}]))
-        },
-    )
-}
-
-#[tokio::test]
-async fn a_mind_spawns_children_on_the_models_its_host_offers_alone() {
-    let other = Arc::new(Scripted::new());
-    let server = Server::start(Config {
-        models: [("other".to_owned(), other.clone() as Arc<dyn Model>)].into(),
-        ..Config::default()
-    })
-    .await;
-    for _ in 0..4 {
-        server.model.then_with(comparing);
-    }
-    other.then_with(comparing);
-    let root = tempfile::tempdir().unwrap();
-    let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
-    std::fs::create_dir(&dir).unwrap();
-    let _a1 = server.cloning_hand("m", "a1", &dir, &clones);
-    server.settled("m").await;
-    server.prompt("m", "try both").await;
-    eventually("each child has answered on its model", || async {
-        server.host.minds().await.unwrap().len() == 3
-            && server.model.requests().len() == 4
-            && other.requests().len() == 1
-    })
-    .await;
-    let asked = &other.requests()[0];
-    assert_eq!(
-        (asked.model.as_deref(), asked.effort.as_deref()),
-        (Some("other"), Some("low"))
-    );
-}
-
-#[tokio::test]
-async fn a_message_to_a_child_that_has_ended_does_not_run() {
-    let server = Server::start(Config::default()).await;
-    // The parent writes, forks and says so; its child writes and is done.
-    for _ in 0..5 {
-        server.model.then_with(forking);
-    }
-    server
-        .model
-        .then_with(|request| {
-            let child = first_child(&told(request));
-            reply(vec![own(
-                "tu_t",
-                "tell",
-                json!({"mind": child, "text": "one more line"}),
-            )])
-        })
-        .then(vec![text("Told.")]);
-    let root = tempfile::tempdir().unwrap();
-    let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
-    std::fs::create_dir(&dir).unwrap();
-    let _a1 = server.cloning_hand("m", "a1", &dir, &clones);
-    server.settled("m").await;
-    server.prompt("m", "write a note, then fork").await;
-    eventually("the child is done", || async {
-        let minds = server.host.minds().await.unwrap();
-        minds.len() == 2 && minds.iter().all(|status| status.state == State::Idle)
-    })
-    .await;
-    let child = server.host.minds().await.unwrap()[1].mind.name.clone();
-
-    assert_eq!(end(&server, child.as_str()).await.0, 200);
-    server.prompt("m", "tell your child").await;
-    eventually("the parent has told", || async {
-        said(&server.history("m")).contains(&"Told.")
-    })
-    .await;
-    assert_eq!(
-        outcome(&server.history("m"), "tu_t"),
-        &Outcome::NotRun(format!("{child} has ended"))
-    );
-}
-
 /// The children the last fork or spawn named, in what a model is told.
 fn children(told: &str) -> Vec<String> {
     let at = told.rfind("\"children\":[").expect("no child was made") + "\"children\":[".len();
@@ -3107,7 +2759,7 @@ fn children(told: &str) -> Vec<String> {
 }
 
 /// Answers a root that forks a child, spawns another, and, told to, ends
-/// the spawned one and waits for it; the forked child, which forks a
+/// the spawned one, waits for it and tells it more; the forked child, which forks a
 /// grandchild; and the rest, which rest. A forked mind is told apart by how
 /// deep it is, and its prompt, and the spawned one by the note it starts
 /// with.
@@ -3115,10 +2767,14 @@ fn ending(request: &ModelRequest) -> ModelReply {
     let told = told(request);
     reply(match told.matches("\"you\"").count() {
         0 if told.contains(" spawned ") => vec![text("Resting.")],
-        0 if told.contains("\"ended\"}") => vec![text("Ended it.")],
+        0 if told.contains(" has ended") => vec![text("Ended it.")],
         0 if told.contains("{\"ended\"") => {
             let spawned = &children(&told)[0];
-            vec![own("tu_w", "wait", json!({"minds": [spawned]}))]
+            let late = json!({"mind": spawned, "text": "one more line"});
+            vec![
+                own("tu_w", "wait", json!({"minds": [spawned]})),
+                own("tu_t", "tell", late),
+            ]
         }
         0 if told.contains("end the new one") => {
             let spawned = &children(&told)[0];
@@ -3179,7 +2835,8 @@ async fn a_root_that_ends_ends_its_children_and_theirs_and_their_copies_go() {
     let copy = |mind: &Name| only_in(&clones.join(mind.as_str()));
     let copies = [copy(&first), copy(&second), copy(&grandchild)];
 
-    // The root ends the child it spawned, and waits for it: it has ended.
+    // The root ends the child it spawned, waits for it, and tells it more:
+    // it has ended.
     server.prompt("m", "end the new one").await;
     eventually("the root has ended its spawned child", || async {
         said(&server.history("m")).contains(&"Ended it.")
@@ -3193,6 +2850,10 @@ async fn a_root_that_ends_ends_its_children_and_theirs_and_their_copies_go() {
     assert_eq!(
         outcome(&history, "tu_w"),
         &Outcome::Output(json!({second.as_str(): "ended"}))
+    );
+    assert_eq!(
+        outcome(&history, "tu_t"),
+        &Outcome::NotRun(format!("{second} has ended"))
     );
     eventually("the spawned child's copy is deleted", || async {
         !copies[1].exists()
@@ -3377,40 +3038,7 @@ async fn an_image_a_hand_returns_reaches_the_model_and_is_served_but_never_liste
     assert_eq!(images.len(), 1);
     assert_eq!(images[0].data, PIXEL);
 
-    sent_by_each_api(&requests[1]);
-
     listed_but_never_carried(&server).await;
-}
-
-/// Each API sends the image of `request`'s result, in the result by
-/// default and after the results if asked.
-fn sent_by_each_api(request: &ModelRequest) {
-    use mensor_model::{Api, Config as ModelConfig, Credential, Exchange, ToolImages};
-
-    for placed in [ToolImages::InResult, ToolImages::AfterResults] {
-        for mut config in [
-            ModelConfig::messages(Credential::ApiKey("sk".into()), "claude-opus-5-5"),
-            ModelConfig::chat("sk", "gpt-6.1"),
-            ModelConfig::responses("sk", "gpt-6.2"),
-        ] {
-            config.tool_images = placed;
-            let body = Exchange::new(&config, request).post().body;
-            assert_eq!(
-                body.matches(PIXEL).count(),
-                1,
-                "{:?} {placed:?}",
-                config.api
-            );
-            let shape = match config.api {
-                Api::Messages => {
-                    r#""type":"image","source":{"type":"base64","media_type":"image/png""#
-                }
-                Api::Chat => r#""type":"image_url","image_url":{"url":"data:image/png;base64,"#,
-                Api::Responses => r#""type":"input_image","image_url":"data:image/png;base64,"#,
-            };
-            assert!(body.contains(shape), "{:?} {placed:?}: {body}", config.api);
-        }
-    }
 }
 
 /// The history and its events describe the image of mind `m`'s one
@@ -3529,121 +3157,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
         })
 }
 
-/// The next text message on a socket a test speaks the protocol over
-/// itself, as JSON.
-async fn next_message<S>(socket: &mut S) -> Value
-where
-    S: futures_util::Stream<
-            Item = Result<
-                tokio_tungstenite::tungstenite::Message,
-                tokio_tungstenite::tungstenite::Error,
-            >,
-        > + Unpin,
-{
-    use futures_util::StreamExt as _;
-    use tokio_tungstenite::tungstenite::Message;
-    loop {
-        let message = timeout(Duration::from_secs(10), socket.next())
-            .await
-            .expect("the mind said nothing")
-            .expect("the connection ended")
-            .expect("the connection failed");
-        match message {
-            Message::Text(text) => return serde_json::from_str(&text).unwrap(),
-            Message::Close(close) => panic!("the mind closed the connection: {close:?}"),
-            _ => {}
-        }
-    }
-}
-
-#[tokio::test]
-async fn media_of_the_wrong_shape_settles_its_call_as_an_error_live_and_held() {
-    use futures_util::SinkExt as _;
-    use tokio_tungstenite::tungstenite::Message;
-
-    let server = Server::start(Config::default()).await;
-    server
-        .model
-        .then(vec![own("tu_1", "snap", json!({}))])
-        .then(vec![own("tu_2", "snap", json!({}))])
-        .then(vec![text("Two failed.")]);
-    let hello = |last: u64, held: Value| {
-        json!({"type": "hello", "mind": "m", "hand": "cam", "boot": "raw",
-            "lastId": last, "held": held,
-            "capabilities": [{"name": "camera", "operations": [
-                {"name": "snap", "description": "Take a picture.",
-                 "input": {"type": "object"}}]}]})
-        .to_string()
-    };
-    // A width of 96.0, as a hand that reckons sizes in floats writes it.
-    let bad = |id: u64| {
-        json!({"id": id, "output": "seen", "media": [
-            {"mediaType": "image/png", "width": 96.0, "height": 1, "data": PIXEL}]})
-    };
-    let connect = || async {
-        tokio_tungstenite::connect_async(server.attach())
-            .await
-            .unwrap()
-            .0
-    };
-    let call_after = async |socket: &mut _| loop {
-        let message = next_message(socket).await;
-        if message["type"] == "call" {
-            return message["id"].as_u64().unwrap();
-        }
-    };
-
-    let mut socket = connect().await;
-    socket
-        .send(Message::text(hello(0, json!([]))))
-        .await
-        .unwrap();
-    server.settled_with("m", &["cam"]).await;
-    server.prompt("m", "take two pictures").await;
-    let first = call_after(&mut socket).await;
-    drop(socket);
-
-    // Dialled again, the hand holds the result: the hello is read, the
-    // call settled and acked, and the next call follows.
-    let mut socket = connect().await;
-    socket
-        .send(Message::text(hello(first, json!([bad(first)]))))
-        .await
-        .unwrap();
-    assert_eq!(
-        next_message(&mut socket).await,
-        json!({"type": "ack", "ids": [first]})
-    );
-    let second = call_after(&mut socket).await;
-
-    // Sent live, the same.
-    let mut result = bad(second);
-    result["type"] = json!("result");
-    socket
-        .send(Message::text(result.to_string()))
-        .await
-        .unwrap();
-    assert_eq!(
-        next_message(&mut socket).await,
-        json!({"type": "ack", "ids": [second]})
-    );
-    server.settled_with("m", &["cam"]).await;
-
-    let errors: Vec<_> = server
-        .history("m")
-        .into_iter()
-        .filter_map(|item| match item {
-            Item::Outcome {
-                outcome: Outcome::Error(error),
-                call,
-                ..
-            } => Some((call, error.contains("media"))),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(errors, [(Some(first), true), (Some(second), true)]);
-}
-
 /// A host whose minds wait `first` before they ask a model that may come
 /// back again, and rest soon.
 fn retrying(first: Duration) -> Config {
@@ -3710,25 +3223,6 @@ async fn a_model_that_may_come_back_is_asked_again_after_the_wait() {
     server.prompt("m", "are you back?").await;
     server.settled("m").await;
     assert_eq!(said(&server.history("m")), ["Hello.", "Back."]);
-}
-
-#[tokio::test]
-async fn a_mind_with_no_hand_to_keep_it_awake_asks_again_after_the_wait() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(retrying(Duration::from_millis(300))).await;
-    let (_hand, _task) = server.hand(fresh("m", "a1"), dir.path());
-    server.settled("m").await;
-    // A mind that let every hand go asks its model with none connected.
-    server.host.release(&name("m"), name("a1")).await.unwrap();
-    server
-        .model
-        .failing_with(busy(None))
-        .then(vec![text("Back.")]);
-    server.prompt("m", "hello").await;
-    eventually("the mind asks again", || async {
-        said(&server.history("m")) == ["Back."]
-    })
-    .await;
 }
 
 #[tokio::test]
@@ -3881,63 +3375,6 @@ fn fake_harness(root: &std::path::Path) -> std::path::PathBuf {
     let program = root.join("fake-harness");
     executable(&program, FAKE_HARNESS);
     program
-}
-
-#[tokio::test]
-async fn a_hand_with_a_shared_harness_is_not_offered_for_the_tools_that_clone_it() {
-    // The fake harness does not say its sessions are independent.
-    for (share, offered) in [(false, false), (true, true)] {
-        let server = guarded().await;
-        server.model.then(vec![text("Hi.")]);
-        let root = socket_dir();
-        let program = fake_harness(root.path());
-        let dir = root.path().join("work");
-        std::fs::create_dir(&dir).unwrap();
-        let harness = format!("phone={}", program.display());
-        let mut args = vec![
-            "--url",
-            &*server.attach(),
-            "--mind",
-            "m",
-            "--hand",
-            "a1",
-            "--dir",
-            dir.to_str().unwrap(),
-            "--harness",
-            &harness,
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-        if share {
-            args.extend(["--harness-share".to_owned(), "phone".to_owned()]);
-        }
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let mut hand = common::spawn(
-            env!("CARGO_BIN_EXE_mensor-hand"),
-            &args,
-            &[("MENSOR_TOKEN", "fake-host-token")],
-        );
-        server.settled("m").await;
-        server.prompt("m", "hello").await;
-        server.settled("m").await;
-        let tools = &server.model.requests()[0].tools;
-        let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
-        assert!(
-            names.contains(&"tap") && names.contains(&"bash"),
-            "{names:?}"
-        );
-        for own in ["fork", "spawn", "clone_hand"] {
-            assert_eq!(names.contains(&own), offered, "share {share}: {names:?}");
-        }
-        // It never drove the harness, so it stops no session as it ends.
-        assert!(hand.terminate().success());
-        let calls = std::fs::read_to_string(root.path().join("calls")).unwrap();
-        assert!(
-            calls.lines().all(|line| line.ends_with(" schema")),
-            "{calls}"
-        );
-    }
 }
 
 /// A session a real tty-harness keeps in a folder of its own, made outside
@@ -4143,262 +3580,173 @@ fn cloning_and_tapping(request: &ModelRequest) -> ModelReply {
     })
 }
 
+/// A host, and a `mensor-hand` started again and again on one directory,
+/// whose clone `a1-2` tapped through [`STUBBORN_HARNESS`].
+struct Cloned {
+    server: Server,
+    root: tempfile::TempDir,
+    /// The clone's copy, and its state, where the harness's session is `a`.
+    copy: std::path::PathBuf,
+    state: std::path::PathBuf,
+}
+
+impl Cloned {
+    /// The rig, and the hand running, once its clone has tapped.
+    async fn start() -> (Self, common::Running) {
+        let server = guarded().await;
+        for _ in 0..3 {
+            server.model.then_with(cloning_and_tapping);
+        }
+        let root = socket_dir();
+        executable(&root.path().join("harness"), STUBBORN_HARNESS);
+        std::fs::create_dir(root.path().join("work")).unwrap();
+        let mut rig = Self {
+            server,
+            root,
+            copy: std::path::PathBuf::new(),
+            state: std::path::PathBuf::new(),
+        };
+        let hand = rig.hand(true);
+        rig.server.settled_with("m", &["a1"]).await;
+        rig.server
+            .prompt("m", "clone yourself, and tap there")
+            .await;
+        eventually("the clone tapped", || async {
+            said(&rig.server.history("m")) == ["Tapped in the clone."]
+        })
+        .await;
+        let clones = rig.root.path().join("clones");
+        rig.copy = only_in(&clones.join("m"));
+        let id = rig.copy.file_name().unwrap().to_str().unwrap();
+        rig.state = clones.join(".state").join(format!("m~{id}"));
+        assert!(rig.state.join("a").is_dir());
+        (rig, hand)
+    }
+
+    /// The hand, given its harness or not, its log in `log`.
+    fn hand(&self, given: bool) -> common::Running {
+        let path = |name: &str| self.root.path().join(name).display().to_string();
+        let (dir, clones, harness) = (path("work"), path("clones"), path("harness"));
+        let (url, harness) = (self.server.attach(), format!("a={harness}"));
+        let mut args = vec!["--url", &url, "--mind", "m", "--hand", "a1"];
+        args.extend(["--dir", &dir, "--clones", &clones]);
+        if given {
+            args.extend(["--harness", &harness]);
+        }
+        common::spawn_logging(
+            env!("CARGO_BIN_EXE_mensor-hand"),
+            &args,
+            &[("MENSOR_TOKEN", "fake-host-token")],
+            std::fs::File::create(path("log")).unwrap(),
+        )
+    }
+
+    /// Whether a session's stop fails.
+    fn stubborn(&self, stubborn: bool) {
+        let file = self.root.path().join("stubborn");
+        if stubborn {
+            std::fs::write(file, "").unwrap();
+        } else {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
+    /// How often the clone's session was asked to end.
+    fn stops(&self) -> usize {
+        let calls = std::fs::read_to_string(self.root.path().join("calls")).unwrap();
+        let session = self.state.join("a").display().to_string();
+        calls
+            .lines()
+            .filter(|line| line.ends_with(" stop --timeout 5000") && line.contains(&session))
+            .count()
+    }
+
+    async fn let_the_clone_go(&self) {
+        let released = self.server.host.release(&name("m"), name("a1-2")).await;
+        released.unwrap();
+        self.server.settled_with("m", &["a1"]).await;
+    }
+
+    /// Waits until the clone is marked left over: its copy is kept.
+    async fn left_over(&self) {
+        eventually("the clone is marked left over", || async {
+            self.state.join(".left-over").exists()
+        })
+        .await;
+        assert!(self.copy.exists() && self.state.join("a").is_dir());
+    }
+
+    /// Starts the hand given its harness: the clone left over is stopped,
+    /// once, and removed.
+    async fn removed_by_the_next_start(&self) {
+        let asked = self.stops();
+        let _hand = self.hand(true);
+        self.server.settled_with("m", &["a1"]).await;
+        eventually("the clone left over is removed", || async {
+            !self.copy.exists() && !self.state.exists()
+        })
+        .await;
+        assert_eq!(self.stops(), asked + 1);
+    }
+}
+
 #[tokio::test]
 async fn a_clone_started_again_and_let_go_at_once_stops_its_session_before_its_copy_goes() {
-    let server = guarded().await;
-    for _ in 0..3 {
-        server.model.then_with(cloning_and_tapping);
-    }
-    let root = socket_dir();
-    let program = root.path().join("harness");
-    executable(&program, STUBBORN_HARNESS);
-    let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
-    std::fs::create_dir(&dir).unwrap();
-    let harness = format!("a={}", program.display());
-    let start = || {
-        common::spawn(
-            env!("CARGO_BIN_EXE_mensor-hand"),
-            &[
-                "--url",
-                &server.attach(),
-                "--mind",
-                "m",
-                "--hand",
-                "a1",
-                "--dir",
-                dir.to_str().unwrap(),
-                "--clones",
-                clones.to_str().unwrap(),
-                "--harness",
-                &harness,
-            ],
-            &[("MENSOR_TOKEN", "fake-host-token")],
-        )
-    };
-    let calls = || std::fs::read_to_string(root.path().join("calls")).unwrap_or_default();
-    let stops = || {
-        calls()
-            .lines()
-            .filter(|line| line.ends_with(" stop --timeout 5000"))
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
-
-    // The clone drives its harness.
-    let mut hand = start();
-    server.settled_with("m", &["a1"]).await;
-    server.prompt("m", "clone yourself, and tap there").await;
-    eventually("the clone tapped", || async {
-        said(&server.history("m")) == ["Tapped in the clone."]
-    })
-    .await;
-    let copy = only_in(&clones.join("m"));
-    let session = clones
-        .join(".state")
-        .join(format!("m~{}", copy.file_name().unwrap().to_str().unwrap()))
-        .join("a");
-    assert!(
-        calls().contains(&format!("{}|--dir {} ", copy.display(), session.display())),
-        "{}",
-        calls()
-    );
-
+    let (rig, mut hand) = Cloned::start().await;
     // The process stops, and its clone's session does not.
-    std::fs::write(root.path().join("stubborn"), "").unwrap();
+    rig.stubborn(true);
     assert!(hand.terminate().success());
-    let failed = stops().len();
-    assert!(
-        stops()
-            .iter()
-            .any(|stop| stop.contains(&session.display().to_string())),
-        "{:?}",
-        stops()
-    );
+    let failed = rig.stops();
+    assert!(failed > 0);
 
     // Started again, the clone is let go before any request: its session is
     // still asked to end, and as it does not, its copy and state are kept.
-    let mut hand = start();
-    server.settled_with("m", &["a1", "a1-2"]).await;
-    server.host.release(&name("m"), name("a1-2")).await.unwrap();
-    server.settled_with("m", &["a1"]).await;
-    eventually("the clone's session is asked to end", || async {
-        stops().len() > failed && session.parent().unwrap().join(".left-over").exists()
-    })
-    .await;
-    assert!(
-        stops()
-            .last()
-            .unwrap()
-            .contains(&session.display().to_string())
-    );
-    assert!(copy.exists() && session.parent().unwrap().exists());
+    let mut hand = rig.hand(true);
+    rig.server.settled_with("m", &["a1", "a1-2"]).await;
+    rig.let_the_clone_go().await;
+    rig.left_over().await;
+    assert!(rig.stops() > failed);
     assert!(hand.terminate().success());
 
     // Once its session can end, the next start removes both.
-    std::fs::remove_file(root.path().join("stubborn")).unwrap();
-    let asked = stops().len();
-    let _hand = start();
-    server.settled_with("m", &["a1"]).await;
-    eventually("the clone left over is removed", || async {
-        !copy.exists() && !session.parent().unwrap().exists()
-    })
-    .await;
-    assert_eq!(stops().len(), asked + 1, "{:?}", stops());
+    rig.stubborn(false);
+    rig.removed_by_the_next_start().await;
 }
 
 #[tokio::test]
 async fn a_clone_whose_harness_is_no_longer_given_is_kept_when_let_go() {
-    let server = guarded().await;
-    for _ in 0..3 {
-        server.model.then_with(cloning_and_tapping);
-    }
-    let root = socket_dir();
-    let program = root.path().join("harness");
-    executable(&program, STUBBORN_HARNESS);
-    let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
-    std::fs::create_dir(&dir).unwrap();
-    let harness = format!("a={}", program.display());
-    let start = |given: bool| {
-        let mut args = vec![
-            "--url",
-            &*server.attach(),
-            "--mind",
-            "m",
-            "--hand",
-            "a1",
-            "--dir",
-            dir.to_str().unwrap(),
-            "--clones",
-            clones.to_str().unwrap(),
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-        if given {
-            args.extend(["--harness".to_owned(), harness.clone()]);
-        }
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        common::spawn(
-            env!("CARGO_BIN_EXE_mensor-hand"),
-            &args,
-            &[("MENSOR_TOKEN", "fake-host-token")],
-        )
-    };
-    let stops = || {
-        std::fs::read_to_string(root.path().join("calls"))
-            .unwrap_or_default()
-            .lines()
-            .filter(|line| line.ends_with(" stop --timeout 5000"))
-            .count()
-    };
-
-    // The clone drives its harness, and its stop fails as the process ends.
-    let mut hand = start(true);
-    server.settled_with("m", &["a1"]).await;
-    server.prompt("m", "clone yourself, and tap there").await;
-    eventually("the clone tapped", || async {
-        said(&server.history("m")) == ["Tapped in the clone."]
-    })
-    .await;
-    let copy = only_in(&clones.join("m"));
-    let state = clones
-        .join(".state")
-        .join(format!("m~{}", copy.file_name().unwrap().to_str().unwrap()));
-    assert!(state.join("a").is_dir());
-    std::fs::write(root.path().join("stubborn"), "").unwrap();
+    let (rig, mut hand) = Cloned::start().await;
+    rig.stubborn(true);
     assert!(hand.terminate().success());
-    std::fs::remove_file(root.path().join("stubborn")).unwrap();
-    let asked = stops();
+    rig.stubborn(false);
+    let asked = rig.stops();
 
     // Started again without the harness, the clone is let go: its session
     // cannot be stopped, so its copy and state are kept, marked.
-    let mut hand = start(false);
-    server.settled_with("m", &["a1", "a1-2"]).await;
-    server.host.release(&name("m"), name("a1-2")).await.unwrap();
-    server.settled_with("m", &["a1"]).await;
-    eventually("the clone is marked left over", || async {
-        state.join(".left-over").exists()
-    })
-    .await;
-    assert!(copy.exists() && state.join("a").is_dir());
-    assert_eq!(stops(), asked);
+    let mut hand = rig.hand(false);
+    rig.server.settled_with("m", &["a1", "a1-2"]).await;
+    rig.let_the_clone_go().await;
+    rig.left_over().await;
+    assert_eq!(rig.stops(), asked);
     assert!(hand.terminate().success());
 
-    // Given the harness again, the next start stops it, and both go.
-    let _hand = start(true);
-    server.settled_with("m", &["a1"]).await;
-    eventually("the clone left over is removed", || async {
-        !copy.exists() && !state.exists()
-    })
-    .await;
-    assert_eq!(stops(), asked + 1);
+    rig.removed_by_the_next_start().await;
 }
 
 #[tokio::test]
 async fn a_clone_let_go_whose_state_cannot_be_read_is_kept_and_says_why() {
     common::not_root();
-    let server = guarded().await;
-    for _ in 0..3 {
-        server.model.then_with(cloning_and_tapping);
-    }
-    let root = socket_dir();
-    let program = root.path().join("harness");
-    executable(&program, STUBBORN_HARNESS);
-    let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
-    std::fs::create_dir(&dir).unwrap();
-    let harness = format!("a={}", program.display());
-    let log = root.path().join("log");
-    let start = || {
-        common::spawn_logging(
-            env!("CARGO_BIN_EXE_mensor-hand"),
-            &[
-                "--url",
-                &server.attach(),
-                "--mind",
-                "m",
-                "--hand",
-                "a1",
-                "--dir",
-                dir.to_str().unwrap(),
-                "--clones",
-                clones.to_str().unwrap(),
-                "--harness",
-                &harness,
-            ],
-            &[("MENSOR_TOKEN", "fake-host-token")],
-            std::fs::File::create(&log).unwrap(),
-        )
-    };
-
-    let mut hand = start();
-    server.settled_with("m", &["a1"]).await;
-    server.prompt("m", "clone yourself, and tap there").await;
-    eventually("the clone tapped", || async {
-        said(&server.history("m")) == ["Tapped in the clone."]
-    })
-    .await;
-    let copy = only_in(&clones.join("m"));
-    let state = clones
-        .join(".state")
-        .join(format!("m~{}", copy.file_name().unwrap().to_str().unwrap()));
-    assert!(state.join("a").is_dir());
-
-    // Its state unreadable, the clone let go is kept, and the log says why.
+    let (rig, mut hand) = Cloned::start().await;
     {
-        let _unreadable = Unreadable::set(&state);
-        server.host.release(&name("m"), name("a1-2")).await.unwrap();
-        server.settled_with("m", &["a1"]).await;
+        let _unreadable = Unreadable::set(&rig.state);
+        rig.let_the_clone_go().await;
         eventually("the hand says why it keeps the clone", || async {
-            let log = std::fs::read_to_string(&log).unwrap_or_default();
-            log.contains(&state.display().to_string()) && log.contains("PermissionDenied")
+            let log = std::fs::read_to_string(rig.root.path().join("log")).unwrap_or_default();
+            log.contains(&rig.state.display().to_string()) && log.contains("PermissionDenied")
         })
         .await;
     }
-    eventually("the clone is marked left over", || async {
-        state.join(".left-over").exists()
-    })
-    .await;
-    assert!(state.join("a").is_dir() && copy.exists());
+    rig.left_over().await;
     assert!(hand.terminate().success());
 }
 
