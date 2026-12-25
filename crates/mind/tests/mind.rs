@@ -1796,6 +1796,24 @@ fn visual_loop_allows_increasing_wait_budgets_on_a_static_screen() {
 }
 
 #[test]
+fn visual_loop_does_not_treat_a_sourced_value_as_an_issued_reference() {
+    let mut host = browser_host();
+    for id in 1..=4 {
+        host.reply(vec![own(
+            &format!("use_{id}"),
+            "screenshot",
+            json!({"value":"Fixture"}),
+        )]);
+        let mut output = browser_screenshot();
+        if id == 4 {
+            output["facts"]["title"]["value"] = json!("Next");
+        }
+        host.result_from("a1", id, Reply::shown(output, vec![picture(20, 10)]));
+    }
+    assert!(!finishing(host.asked.last().unwrap()));
+}
+
+#[test]
 fn visual_loop_requires_unchanged_images_and_other_results() {
     let mut host = Host::new();
     host.attach(&hello("boot-1"));
@@ -3897,6 +3915,17 @@ fn a_use_that_names_its_hand_does_not_run_as_another_tool_the_hands_changed_it_t
         );
     }
     assert!(host.sent().is_empty());
+}
+
+#[test]
+fn a_clone_naming_no_hand_waits_for_the_only_hand_that_can_clone() {
+    let mut host = Host::new();
+    host.attach(&cloning("a1", "boot-a"));
+    host.attach(&hand("b2", "boot-b"));
+    host.prompt("clone");
+    host.mind.detach(&name("a1"));
+    host.reply(vec![own("tu_1", "clone_hand", json!({}))]);
+    assert_eq!(host.mind.waiting(), [name("a1")]);
 }
 
 #[test]
@@ -7410,6 +7439,15 @@ fn an_interrupt_ends_the_calls_in_the_background_and_wakes_nothing() {
 }
 
 #[test]
+fn an_ended_mind_has_no_call_in_the_background() {
+    let mut host = running_in_background();
+    let outputs = host.mind.end();
+    host.perform(outputs);
+    assert!(host.mind.status_now().background.is_empty());
+    assert_eq!(host.asked(), 2);
+}
+
+#[test]
 fn releasing_a_hand_from_outside_wakes_no_mind_at_rest() {
     let mut host = running_in_background();
     let outputs = host.mind.release(&name("a1")).unwrap();
@@ -7704,6 +7742,31 @@ fn the_owners_prompt_renews_the_wake_budget() {
     let asked = host.asked();
     host.result(2, json!("done"));
     assert_eq!(host.asked(), asked + 1);
+}
+
+#[test]
+fn a_summary_keeps_the_wake_budget() {
+    let mut host = Host::with(Settings {
+        compact_at: Some(2000),
+        max_wakes: 1,
+        ..backgrounding()
+    });
+    host.attach(&hello("boot-1"));
+    host.attach(&hand("b2", "boot-b"));
+    host.prompt("watch");
+    host.reply(vec![in_background("tu_1", "sleep 60")]);
+    host.reply(vec![text("Watching.")]);
+    host.result(1, json!("done"));
+    // The turn it woke for is summed up, the owner's prompt with it.
+    host.reply_costing(vec![on("tu_2", "b2", "ls")], costing(1900, 200));
+    host.result_from("b2", 2, Reply::Output(json!("a b")));
+    assert!(host.asked.last().unwrap().text_only);
+    host.reply(vec![text("Summed up.")]);
+    host.reply(vec![in_background("tu_3", "sleep 30")]);
+    host.reply(vec![text("Watching again.")]);
+    let asked = host.asked();
+    host.result(3, json!("done"));
+    assert_eq!(host.asked(), asked);
 }
 
 #[test]
