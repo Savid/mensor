@@ -2,33 +2,53 @@
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use harness_kit::{Known, Reason, Trace};
 use serde_json::Value;
 
+use crate::lines::{self, Changes, Line, SAVED};
 use crate::methods::{
-    Area, CallArgument, CallFunctionOn, Clip, DescribeNode, Evaluate, Evaluated, GetBoxModel,
-    GetContentQuads, GetFullAxTree, GetLayoutMetrics, GetTargetInfo, ResolveNode,
+    Area, CallArgument, CallFunctionOn, CaptureSnapshot, Captured, Clip, DescribeNode, GetBoxModel,
+    GetContentQuads, GetFullAxTree, GetLayoutMetrics, GetTargetInfo, ReleaseObjectGroup,
     ScrollIntoViewIfNeeded,
 };
 use crate::outcome::{Dialog, Fail, Outcome, note_lines, refused};
-use crate::session::{DRAWN, REACH, READ_LATE, Session};
-use crate::settle::Settled;
-use crate::snapshot::{self, Document, Ref};
+use crate::session::{DRAWN, OURS, REACH, READ_LATE, Session};
+use crate::settle::{Settled, Watch};
+use crate::snapshot::{self, Document, Ref, Snapshot, quoted};
 use crate::watch::Tab;
 use crate::{MAX_FIELD, field};
 
 /// How long one frame may take to be read, when a page must not wait for a frame that hangs.
 const FRAME_LATE: Duration = Duration::from_secs(1);
 
+/// What of a page a reply shows.
+#[derive(Clone, Copy)]
+pub(crate) enum Show {
+    /// Its lines from this one on.
+    From(usize),
+    /// What changed since the last reply, or all of it from the top where that says more.
+    Changes,
+}
+
+/// A page as a reply showed it: what the next is told against.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Seen {
+    pub(crate) target: String,
+    /// The document, and its address without what comes after its path: a page at another is another page.
+    loader: String,
+    path: String,
+    title: String,
+    pub(crate) lines: Arc<[Line]>,
+}
+
 /// What a page says, to look in.
 pub(crate) struct Said {
-    pub(crate) text: String,
+    pub(crate) page: Snapshot,
     /// Its documents: its own, and those of the frames it shows.
     pub(crate) documents: Vec<Ref>,
-    /// All of them could be read.
-    pub(crate) whole: bool,
 }
 
 /// Where an element is in the view of a session, which is a tab's, or that of a frame in a process of its own.
@@ -81,8 +101,16 @@ impl Session {
         opened: &[String],
         trace: &mut Trace,
     ) -> Outcome {
-        let tab = self.tab(&tab.target).unwrap_or_else(|| tab.clone());
-        if let Err(Fail(_, why)) = self.view(&mut out, &tab, None, trace) {
+        let Some(tab) = self.tab(&tab.target) else {
+            "the action was done\n".clone_into(&mut out.view);
+            out.facts.opened = opened.to_vec();
+            out.stop(
+                Reason::Changed,
+                format!("{} closed: tabs lists the others", tab.short),
+            );
+            return out;
+        };
+        if let Err(Fail(_, why)) = self.view(&mut out, &tab, Show::Changes, trace) {
             let why = field(&why, 300);
             out.view = format!(
                 "the action was done, but the page could not be read after it ({why}); the tab may have closed or \
@@ -106,24 +134,41 @@ impl Session {
         out.facts.opened = opened.to_vec();
         if let Some(dialog) = &out.facts.dialog {
             let detail = format!(
-                "the page opened a {} dialog: \"{}\"; answer it with dialog",
-                dialog.kind, dialog.message
+                "the page opened a {} dialog: {}; answer it with dialog",
+                dialog.kind,
+                quoted(&dialog.message, MAX_FIELD)
             );
-            out.unless_stopped(Reason::Changed, detail);
+            out.stop(Reason::Changed, detail);
         } else if settled == Settled::Dialog {
-            out.unless_stopped(
+            out.stop(
                 Reason::Changed,
                 "the page opened a dialog; answer it with dialog",
             );
         }
         if !opened.is_empty() {
-            out.unless_stopped(Reason::Changed, format!("opened {}", opened.join(", ")));
+            out.stop(Reason::Changed, format!("opened {}", opened.join(", ")));
+        }
+        let asks = self.shared.change(|state| {
+            let asks = state.tab_mut(&tab.target)?.asks.as_mut()?;
+            Some(!std::mem::replace(&mut asks.told, true))
+        });
+        if asks == Some(true) {
+            out.stop(
+                Reason::Changed,
+                "the page asks for a file: upload gives it one",
+            );
         }
         if settled == Settled::Loading {
             out.facts.loading = true;
-            out.unless_stopped(
+            out.stop(
                 Reason::Bound,
-                "the page was still loading when time ran out",
+                "the page is still loading: this is what it shows so far",
+            );
+        }
+        if settled == Settled::Fetching {
+            out.stop(
+                Reason::Done,
+                "the page is still fetching something: wait shows what it brings",
             );
         }
         out
@@ -149,23 +194,34 @@ impl Session {
         let at = self.at();
         let title = field(&info.title, MAX_FIELD);
         let url = field(&info.url, MAX_FIELD);
-        let _ = write!(out.view, "tab {}: \"{title}\"\nurl: {url}\n", tab.short);
+        let _ = write!(
+            out.view,
+            "tab {}: {}\nurl: {url}\n",
+            tab.short,
+            quoted(&title, MAX_FIELD)
+        );
         self.last = Some((url.clone(), title.clone(), at));
         out.facts.tab = Some(tab.short.clone());
         out.facts.url = Known::Seen { value: url, at };
         out.facts.title = Known::Seen { value: title, at };
-        let notes = std::mem::take(&mut self.shared.state().notes);
+        let notes = self.shared.change(|state| {
+            for name in state.downloads.begun() {
+                state.note(format!("a download has begun: {name}"));
+            }
+            std::mem::take(&mut state.notes)
+        });
         note_lines(out, &notes, trace);
         if let Some((kind, message)) = &tab.dialog {
             let _ = writeln!(
                 out.view,
-                "dialog: a {kind} dialog holds up the page: \"{message}\"{}",
+                "dialog: a {kind} dialog holds up the page: {}{}",
+                quoted(message, MAX_FIELD),
                 if tab.prompt.is_empty() {
                     String::new()
                 } else {
                     format!(
-                        ", its answer filled in as \"{}\"",
-                        field(&tab.prompt, MAX_FIELD)
+                        ", its answer filled in as {}",
+                        quoted(&field(&tab.prompt, MAX_FIELD), MAX_FIELD)
                     )
                 }
             );
@@ -183,42 +239,131 @@ impl Session {
         self.left().max(READ_LATE)
     }
 
-    /// Fills `out` with the page in `tab` from snapshot line `from`, or if none is given, from where this document was
-    /// shown last, and gives all the page says, uncut. A page a dialog holds up is not read: reading it would wait for
-    /// the dialog.
+    /// Fills `out` with what `show` says of the page in `tab`, and gives all the page says. A page a dialog holds up is not
+    /// read: reading it would wait for the dialog.
     pub(crate) fn view(
         &mut self,
         out: &mut Outcome,
         tab: &Tab,
-        from: Option<usize>,
+        show: Show,
         trace: &mut Trace,
     ) -> Result<Said, Fail> {
-        if tab.dialog.is_some() {
-            self.header(out, tab, trace)?;
-            return Ok(Said {
-                text: String::new(),
-                documents: Vec::new(),
-                whole: false,
-            });
-        }
-        let shows = |session: &Session| {
-            let kept = session.tab(&tab.target);
-            kept.map(|kept| (kept.loader, kept.from))
-                .unwrap_or_default()
+        let (said, seen) = self.look(out, tab, trace)?;
+        let Some(seen) = seen else {
+            return Ok(said);
         };
+        let page = &said.page.lines;
+        let same = |last: &&Seen| {
+            (&last.target, &last.loader, &last.path) == (&seen.target, &seen.loader, &seen.path)
+        };
+        let last = self.shown.as_ref().filter(same);
+        let mut from = match show {
+            Show::From(from) => from,
+            Show::Changes => 0,
+        };
+        let (mut text, mut shown) = lines::window(page, from);
+        if let (Show::Changes, Some(last)) = (show, last) {
+            let whole = lines::since(page, &last.lines);
+            // What a menu or a dialog hid while it was open is new to the last reply, not to the one before.
+            let before = self.before.as_ref().filter(same);
+            let before = before.map(|before| lines::since(page, &before.lines));
+            let size = |changes: &Changes| match changes {
+                Changes::None => 0,
+                Changes::Told(text, _) => text.len(),
+                Changes::From(_) => usize::MAX,
+            };
+            let (since, when) = match before {
+                Some(before) if size(&before) + SAVED < size(&whole) => {
+                    (before, "the reply before the last")
+                }
+                _ => (whole, "the last reply"),
+            };
+            out.facts.changed = match since {
+                Changes::None => {
+                    let nothing = format!("nothing on the page is other than in {when}\n");
+                    text = if nothing.len() + SAVED < text.len() {
+                        nothing
+                    } else {
+                        nothing + &text
+                    };
+                    Some(0)
+                }
+                // Where not all of the page is shown, that is no help to find them.
+                Changes::Told(told, changed)
+                    if told.len() + SAVED < text.len() || shown < page.len() =>
+                {
+                    text = format!(
+                        "what changed since {when}, + new and - gone (snapshot shows all {} lines):\n{told}",
+                        page.len()
+                    );
+                    Some(changed)
+                }
+                Changes::Told(..) => None,
+                Changes::From(first) => {
+                    // Shown from there, if it is past what the page is shown of from its top.
+                    if first >= shown {
+                        from = first;
+                        (text, shown) = lines::window(page, from);
+                    }
+                    text.insert_str(
+                        0,
+                        &format!("too much changed to tell apart, from line {first} on:\n"),
+                    );
+                    None
+                }
+            };
+        }
+        out.view.push_str(&text);
+        if out
+            .facts
+            .changed
+            .is_none_or(|changed| changed == 0 && text.len() > SAVED)
+        {
+            out.facts.from = Some(from.min(page.len()));
+            out.facts.shown = Some(shown);
+        }
+        // A part of a page that was shown before leaves the rest for the next reply to tell.
+        if matches!(show, Show::Changes) || last.is_none() || shown == page.len() {
+            self.read = Some(seen);
+        }
+        Ok(said)
+    }
+
+    /// Reads the page in `tab`, and fills `out` with its header and facts: nothing is seen of one a dialog holds up.
+    pub(crate) fn look(
+        &mut self,
+        out: &mut Outcome,
+        tab: &Tab,
+        trace: &mut Trace,
+    ) -> Result<(Said, Option<Seen>), Fail> {
+        let mut watch = self.watch();
+        let mut held = |session: &mut Session| {
+            // What an earlier look of this command saw was not shown, so the next reply still tells it.
+            session.read = None;
+            let tab = session.tab(&tab.target).unwrap_or_else(|| tab.clone());
+            session.header(out, &tab, trace)?;
+            let page = Snapshot::default();
+            let documents = Vec::new();
+            Ok((Said { page, documents }, None))
+        };
+        if self
+            .tab(&tab.target)
+            .is_some_and(|tab| tab.dialog.is_some())
+        {
+            return held(self);
+        }
+        let shows = |session: &Session| session.tab(&tab.target).map(|kept| kept.loader);
         let mut tries = 0;
-        let (tree, loader, last) = loop {
-            let (loader, last) = shows(self);
-            let tree = self.client.send_within(
-                Some(&tab.session),
-                &GetFullAxTree { frame_id: None },
-                self.reading(),
-            );
-            let tree = self.answered(tree)?;
+        let (tree, loader) = loop {
+            let loader = shows(self);
+            let ask = GetFullAxTree { frame_id: None };
+            let Some(tree) = self.read_in(&mut watch, tab, &ask)? else {
+                return held(self);
+            };
             tries += 1;
             // A document that came meanwhile has none of these refs: it is read instead.
-            if shows(self).0 == loader || tries == 3 {
-                break (tree, loader, last);
+            if shows(self) == loader || tries == 3 {
+                break (tree, loader.unwrap_or_default());
             }
         };
         let documents = self.with_frames(
@@ -229,39 +374,75 @@ impl Session {
                 nodes: tree.nodes,
             },
         );
+        let Some(clickable) = self.clickable(&mut watch, tab, &documents)? else {
+            return held(self);
+        };
         self.header(out, tab, trace)?;
-        let mut from = from.unwrap_or(last);
-        let mut snapshot = snapshot::render(&documents, from, self.limits);
-        if from == last && from >= snapshot.lines {
-            from = 0;
-            snapshot = snapshot::render(&documents, from, self.limits);
-        }
-        out.facts.refs = snapshot.refs.len();
-        out.facts.lines = snapshot.lines;
-        out.facts.from = from.min(snapshot.lines);
-        out.facts.shown = snapshot.shown;
+        let mut page = snapshot::render(&documents, &clickable);
+        out.facts.refs = page.refs.len();
+        out.facts.lines = page.lines.len();
         self.shared.change(|state| {
             if let Some(kept) = state.tab_mut(&tab.target)
                 && kept.loader == loader
             {
-                kept.refs = snapshot.refs;
+                kept.refs = std::mem::take(&mut page.refs);
                 kept.frames = documents
                     .iter()
                     .filter_map(|document| Some((document.frame, document.owner?)))
                     .filter(|(frame, owner)| *frame != owner.frame)
                     .collect();
-                kept.from = from;
+                out.facts.loading = kept.loading;
             }
         });
-        out.view.push_str(&snapshot.text);
         let title = out.facts.title.value().cloned().unwrap_or_default();
-        self.read = Some((tab.target.clone(), format!("{title}\n{}", snapshot.whole)));
-        let named: Vec<Option<Ref>> = documents.iter().map(Document::node).collect();
-        Ok(Said {
-            text: format!("{title}\n{}", snapshot.said),
-            whole: named.iter().all(Option::is_some),
-            documents: named.into_iter().flatten().collect(),
-        })
+        page.said.insert_str(0, &format!("{title}\n"));
+        let url = out.facts.url.value().cloned().unwrap_or_default();
+        let seen = Seen {
+            target: tab.target.clone(),
+            loader,
+            path: url.split(['?', '#']).next().unwrap_or_default().to_owned(),
+            title,
+            lines: Arc::from(page.lines.as_slice()),
+        };
+        let documents = documents.iter().filter_map(Document::node).collect();
+        Ok((Said { page, documents }, Some(seen)))
+    }
+
+    /// The elements of `documents` a pointer shows can be clicked, whatever their role: of a frame's process, none if it
+    /// does not say in time. None at all once a dialog holds up the page.
+    fn clickable(
+        &self,
+        watch: &mut Watch,
+        tab: &Tab,
+        documents: &[Document],
+    ) -> Result<Option<HashSet<Ref>>, Fail> {
+        let styles = CaptureSnapshot {
+            computed_styles: ["cursor"],
+        };
+        let until = Instant::now() + READ_LATE;
+        let named = |frame: u32, captured: &Captured| -> Vec<Ref> {
+            let nodes = captured.clickable().into_iter();
+            nodes.map(|node| Ref { frame, node }).collect()
+        };
+        let Some(captured) = self.read_in(watch, tab, &styles)? else {
+            return Ok(None);
+        };
+        let mut found: HashSet<Ref> = named(0, &captured).into_iter().collect();
+        // One that has not told what is in it is not asked again.
+        let read = documents
+            .iter()
+            .filter(|document| !document.nodes.is_empty());
+        let frames: HashSet<u32> = read.map(|document| document.frame).collect();
+        for frame in frames.into_iter().filter(|&frame| frame != 0) {
+            let left = until.saturating_duration_since(Instant::now());
+            if let Ok(session) = self.session_of(tab, Ref { frame, node: 0 })
+                && let Ok(captured) =
+                    (self.client).send_within(Some(&session), &styles, left.min(FRAME_LATE))
+            {
+                found.extend(named(frame, &captured));
+            }
+        }
+        Ok(Some(found))
     }
 
     /// `page`, the document `tab` shows, and those of the frames in it, each after the one it is in.
@@ -338,29 +519,24 @@ impl Session {
     /// The text of each of `documents` in `tab` as it is laid out, a line each, its spaces and lines each one space, if
     /// all could be read.
     pub(crate) fn laid_out(&self, tab: &Tab, documents: &[Ref]) -> Option<String> {
+        let until = Instant::now() + self.reading();
+        let left = || until.saturating_duration_since(Instant::now());
         let texts: Option<Vec<String>> = documents
             .iter()
             .map(|&document| {
                 let session = self.session_of(tab, document).ok()?;
-                let node = ResolveNode {
-                    backend_node_id: document.node,
-                };
-                let resolved = self
-                    .client
-                    .send_within(Some(&session), &node, self.reading())
-                    .ok()?;
+                let object = self.object(&session, document, left()).ok()?;
                 let text = CallFunctionOn {
                     function_declaration: "function () { return this.body?.innerText || ''; }",
-                    object_id: resolved.object.object_id.as_deref()?,
+                    object_id: &object,
                     arguments: [CallArgument::Value("")],
                     return_by_value: true,
                     user_gesture: false,
                 };
-                let evaluated: Evaluated = self
-                    .client
-                    .send_within(Some(&session), &text, self.reading())
-                    .ok()?;
-                Some(snapshot::clean(evaluated.result.value?.as_str()?))
+                let text = self.client.send_within(Some(&session), &text, left());
+                self.client
+                    .post(Some(&session), &ReleaseObjectGroup { object_group: OURS });
+                Some(snapshot::clean(text.ok()?.result.value?.as_str()?))
             })
             .collect();
         Some(texts?.join("\n"))
@@ -370,14 +546,10 @@ impl Session {
     pub(crate) fn status(&self, tab: &Tab) -> Option<u64> {
         let script = "(() => { const e = performance.getEntriesByType('navigation')[0]; \
                       return e && e.responseStatus ? e.responseStatus : null; })()";
-        let evaluated: Evaluated = self
-            .client
-            .send_within(
-                Some(&tab.session),
-                &evaluate(script, false),
-                Duration::from_secs(2),
-            )
-            .ok()?;
+        let wait = Duration::from_secs(2);
+        let script = self.script(&tab.session, script, wait).ok()?;
+        let evaluated = self.client.send_within(Some(&tab.session), &script, wait);
+        let evaluated = evaluated.ok()?;
         evaluated.result.value.as_ref().and_then(Value::as_u64)
     }
 
@@ -386,16 +558,30 @@ impl Session {
     pub(crate) fn place(&self, tab: &Tab, target: Ref) -> Result<Vec<Place>, Fail> {
         let session = self.session_of(tab, target)?;
         let backend_node_id = target.node;
-        let _ = self.send_to(
-            &session,
-            &ScrollIntoViewIfNeeded {
+        let scroll = |rect| {
+            let into_view = ScrollIntoViewIfNeeded {
                 backend_node_id,
-                rect: None,
-            },
-        );
-        let quads = self
-            .send_to(&session, &GetContentQuads { backend_node_id })?
-            .quads;
+                rect,
+            };
+            self.send_to(&session, &into_view)
+        };
+        let _ = scroll(None);
+        let corners = GetContentQuads { backend_node_id };
+        let mut quads = self.send_to(&session, &corners)?.quads;
+        // Of one larger than the view, its middle is what is wanted there.
+        let view = self.send_to(&session, &GetLayoutMetrics {})?;
+        let view = view.css_visual_viewport;
+        if let [[left, top, _, _, right, bottom, _, _]] = quads[..]
+            && (right - left > view.client_width || bottom - top > view.client_height)
+        {
+            let _ = scroll(Some(Area {
+                x: (right - left) / 2.0,
+                y: (bottom - top) / 2.0,
+                width: 1.0,
+                height: 1.0,
+            }));
+            quads = self.send_to(&session, &corners)?.quads;
+        }
         if quads.is_empty() {
             return Err(hidden(target).into());
         }
@@ -408,8 +594,9 @@ impl Session {
         while place.target.frame != 0 {
             let owner = *(tab.frames.get(&place.target.frame)).ok_or_else(|| left(target))?;
             let session = self.session_of(tab, owner)?;
-            let size = evaluate("[innerWidth, innerHeight]", false);
-            let size = self.send_to(&place.session, &size)?.result.value;
+            let size = self.script(&place.session, "[innerWidth, innerHeight]", self.left());
+            let size = self.send_to(&place.session, &self.answered(size)?)?;
+            let size = size.result.value;
             let size = size.and_then(|size| serde_json::from_value::<[f64; 2]>(size).ok());
             let [width, height] = size
                 .filter(|s| s[0] > 0.0 && s[1] > 0.0)
@@ -464,11 +651,10 @@ impl Session {
                 // A frame of another process draws by itself, and what is around it shows that later.
                 if places.len() > 1 {
                     for place in &places {
-                        let drawn = self.client.send_within(
-                            Some(&place.session),
-                            &evaluate(DRAWN, true),
-                            self.left().min(REACH),
-                        );
+                        let wait = self.left().min(REACH);
+                        let drawn = self.script(&place.session, DRAWN, wait).and_then(|drawn| {
+                            self.client.send_within(Some(&place.session), &drawn, wait)
+                        });
                         // The browser draws no frame that is out of view.
                         drawn.map_err(|why| match self.gone() {
                             Some(_) => Fail::from(why),
@@ -496,7 +682,7 @@ impl Session {
                 height: area.height,
                 scale: 1.0,
             };
-            return Ok((clip, target.to_string()));
+            return Ok(clamped(clip, target.to_string()));
         }
         if full {
             let size = &metrics.css_content_size;
@@ -504,18 +690,10 @@ impl Session {
                 x: 0.0,
                 y: 0.0,
                 width: size.width.max(1.0),
-                height: size.height.clamp(1.0, 16_384.0),
+                height: size.height.max(1.0),
                 scale: 1.0,
             };
-            let what = if size.height > clip.height {
-                format!(
-                    "the top {:.0} of the page's {:.0} px",
-                    clip.height, size.height
-                )
-            } else {
-                "the whole page".to_owned()
-            };
-            return Ok((clip, what));
+            return Ok(clamped(clip, "the whole page".to_owned()));
         }
         let clip = Clip {
             x: view.page_x,
@@ -548,13 +726,23 @@ impl Session {
     }
 }
 
-pub(crate) fn evaluate(expression: &str, await_promise: bool) -> Evaluate<'_> {
-    Evaluate {
-        expression,
-        return_by_value: true,
-        await_promise,
-        user_gesture: false,
+/// `clip`, and `what` it is of, no larger than the browser can draw at once: much past this it exits.
+fn clamped(clip: Clip, what: String) -> (Clip, String) {
+    let most = |side: f64| side.min(16_384.0);
+    let (width, height) = (most(clip.width), most(clip.height));
+    if (width, height) == (clip.width, clip.height) {
+        return (clip, what);
     }
+    let what = format!(
+        "the first {width:.0}×{height:.0} px of {what}'s {:.0}×{:.0}",
+        clip.width, clip.height
+    );
+    let clip = Clip {
+        width,
+        height,
+        ..clip
+    };
+    (clip, what)
 }
 
 /// The element a ref names, if the last snapshot of `tab` had it.
