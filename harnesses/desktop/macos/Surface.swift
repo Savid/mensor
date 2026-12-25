@@ -133,7 +133,7 @@ extension Desktop {
         var result = reply(facts, "guard", detail)
         // No target or usable input reference survives a guarded observation.
         reset()
-        if auto && images, let shot = try? await snapshot([:]) {
+        if images, let shot = try? await snapshot([:]) {
             result["image"] = shot["image"]
             reset()
         }

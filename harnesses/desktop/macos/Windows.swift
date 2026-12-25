@@ -12,9 +12,9 @@ func frameOf(_ window: AXUIElement) -> CGRect? {
 }
 
 extension Window {
-    // Public Accessibility APIs expose no WindowServer ID. Ambiguous matches,
-    // edited documents, modal sheets and utility windows stay out of a batch.
-    func closeButton(until end: ContinuousClock.Instant) -> AXUIElement? {
+    // Public Accessibility APIs expose no WindowServer ID. Two windows of an app
+    // with the same bounds are ambiguous.
+    func accessible(until end: ContinuousClock.Instant) -> AXUIElement? {
         guard ContinuousClock.now < end, AXIsProcessTrusted(), !app.isEmpty else { return nil }
         let owner = AXUIElementCreateApplication(pid)
         guard let all = attribute(owner, kAXWindowsAttribute) as? [AXUIElement], all.count <= 64 else { return nil }
@@ -26,9 +26,14 @@ extension Window {
                 match = candidate
             }
         }
+        return match
+    }
+
+    // Edited documents, modal sheets and utility windows stay out of a batch.
+    func closeButton(until end: ContinuousClock.Instant) -> AXUIElement? {
         // CG can omit titles without Screen Recording. Still require a unique
         // AX window in this process and the very same button at action time.
-        guard let window = match, ContinuousClock.now < end,
+        guard let window = accessible(until: end), ContinuousClock.now < end,
               subroleOf(window) == kAXStandardWindowSubrole,
               (title.isEmpty && !CGPreflightScreenCaptureAccess()) ||
                   attribute(window, kAXTitleAttribute) as? String == title,
