@@ -15,6 +15,7 @@ dependencies = [
  "harness-kit",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

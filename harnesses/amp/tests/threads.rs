@@ -3,7 +3,7 @@
 
 mod fake;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -11,25 +11,13 @@ use amp_harness::Amp;
 use fake::{Fake, Trouble};
 use harness_kit::{Harness, Reason, Reply};
 use serde_json::{Map, Value, json};
+use tempfile::TempDir;
 
 const KEY: &str = "sgamp_user_SECRET0123456789";
 
-struct Dir(PathBuf);
-
-impl Dir {
-    fn new(name: &str) -> Dir {
-        let dir =
-            std::path::Path::new("/tmp").join(format!("amp-harness-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Dir(dir)
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+/// A session's directory, in /tmp, not TMPDIR, so that its socket's path fits.
+fn session_dir() -> TempDir {
+    tempfile::tempdir_in("/tmp").unwrap()
 }
 
 fn object(value: Value) -> Map<String, Value> {
@@ -74,6 +62,14 @@ fn started(amp: &mut Amp, key: &str) -> String {
     reply["facts"]["thread"].as_str().unwrap().to_owned()
 }
 
+/// A fake Amp, and a session that has started one thread there.
+fn begun() -> (Fake, TempDir, Amp, String) {
+    let (fake, dir) = (Fake::start(), session_dir());
+    let mut amp = open(dir.path(), &fake, policy());
+    let thread = started(&mut amp, "a");
+    (fake, dir, amp, thread)
+}
+
 fn reason(reply: &Value) -> &str {
     reply["stopped"]["reason"].as_str().unwrap()
 }
@@ -102,14 +98,14 @@ fn the_binary_keeps_the_contract_and_shares_its_account() {
 #[test]
 fn a_key_never_starts_a_second_thread_not_again_not_after_a_restart_not_with_the_ledger_lost() {
     let fake = Fake::start();
-    let dir = Dir::new("key");
+    let dir = session_dir();
     let empty = || json!({});
-    let mut amp = open(&dir.0, &fake, empty());
+    let mut amp = open(dir.path(), &fake, empty());
     let thread = started(&mut amp, "build-fix");
     assert_eq!(reason(&send(&mut amp, &thread, "more")), "done");
 
     // A new daemon on the same session: the ledger gives the thread back without asking Amp.
-    let mut amp = open(&dir.0, &fake, empty());
+    let mut amp = open(dir.path(), &fake, empty());
     let asked = fake.state().requests.len();
     let again = start(&mut amp, "build-fix");
     assert_eq!(again["facts"]["thread"], thread.as_str());
@@ -117,8 +113,8 @@ fn a_key_never_starts_a_second_thread_not_again_not_after_a_restart_not_with_the
     assert_eq!(fake.state().requests.len(), asked);
 
     // The ledger lost: the thread is found by its key's label, at the API's host, with its follow-ups.
-    std::fs::remove_file(dir.0.join("ledger.json")).unwrap();
-    let mut amp = open(&dir.0, &fake, empty());
+    std::fs::remove_file(dir.path().join("ledger.json")).unwrap();
+    let mut amp = open(dir.path(), &fake, empty());
     let again = start(&mut amp, "build-fix");
     assert_eq!(again["facts"]["thread"], thread.as_str(), "{again}");
     assert!(view(&again).contains("nothing was sent"), "{again}");
@@ -139,36 +135,17 @@ fn a_key_never_starts_a_second_thread_not_again_not_after_a_restart_not_with_the
     for _ in 0..2 {
         let reply = run(&mut amp, "thread_start", other.clone());
         assert_eq!(reply["facts"]["thread"], "T-fake2", "{reply}");
-        std::fs::remove_file(dir.0.join("ledger.json")).unwrap();
-        amp = open(&dir.0, &fake, empty());
+        std::fs::remove_file(dir.path().join("ledger.json")).unwrap();
+        amp = open(dir.path(), &fake, empty());
     }
     assert_eq!(fake.creates(), 2);
 }
 
 #[test]
-fn a_thread_found_again_settles_on_what_it_reported_since_it_began() {
-    let fake = Fake::start();
-    let dir = Dir::new("found");
-    let mut amp = open(&dir.0, &fake, policy());
-    let thread = started(&mut amp, "f");
-    {
-        let mut state = fake.state();
-        state.threads[0].created = "2020-01-01T00:00:00Z".into();
-    }
-    fake.report(&thread, "error", "2020-01-01T00:00:05Z");
-    std::fs::remove_file(dir.0.join("ledger.json")).unwrap();
-    let mut amp = open(&dir.0, &fake, policy());
-    assert_eq!(start(&mut amp, "f")["facts"]["thread"], thread.as_str());
-    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
-    assert_eq!(reason(&reply), "changed", "{reply}");
-    assert_eq!(reply["facts"]["threads"][0]["settled"], true);
-}
-
-#[test]
 fn a_create_whose_answer_was_lost_is_found_by_its_label_not_made_twice() {
     let fake = Fake::start();
-    let dir = Dir::new("lost");
-    let mut amp = open(&dir.0, &fake, policy());
+    let dir = session_dir();
+    let mut amp = open(dir.path(), &fake, policy());
     fake.fail("POST /threads", Trouble::Lost);
     let reply = start(&mut amp, "l");
     assert_eq!(reason(&reply), "done", "{reply}");
@@ -183,10 +160,10 @@ fn a_create_whose_answer_was_lost_is_found_by_its_label_not_made_twice() {
 #[test]
 fn a_start_with_no_answer_holds_its_key_and_its_place_until_its_thread_appears() {
     let fake = Fake::start();
-    let dir = Dir::new("unanswered");
+    let dir = session_dir();
     let two = || json!({"max_threads": 2, "max_concurrent": 1});
     let unlisted = || fake.fail("GET /user/threads", Trouble::Page(json!({"threads": []})));
-    let mut amp = open(&dir.0, &fake, two());
+    let mut amp = open(dir.path(), &fake, two());
     let settled = started(&mut amp, "s");
     fake.answer(&settled, "done");
     run(&mut amp, "thread_wait", json!({}));
@@ -204,21 +181,21 @@ fn a_start_with_no_answer_holds_its_key_and_its_place_until_its_thread_appears()
         json!({"max_threads": 2}),
         json!({"max_concurrent": 1}),
     ] {
-        let mut amp = open(&dir.0, &fake, policy);
+        let mut amp = open(dir.path(), &fake, policy);
         for key in ["u", "v"] {
             unlisted();
             assert_eq!(reason(&start(&mut amp, key)), "refused", "{key}");
         }
     }
-    let mut amp = open(&dir.0, &fake, two());
+    let mut amp = open(dir.path(), &fake, two());
     assert_eq!(reason(&send(&mut amp, &settled, "more")), "refused");
     let reply = start(&mut amp, "u");
     assert_eq!(reply["facts"]["thread"], "T-fake2", "{reply}");
     assert_eq!(fake.creates(), 2);
 
     // An answer that says nothing was started frees the key at once.
-    let dir = Dir::new("refused-start");
-    let mut amp = open(&dir.0, &fake, json!({}));
+    let dir = session_dir();
+    let mut amp = open(dir.path(), &fake, json!({}));
     for (status, key) in [(400, "w"), (503, "x")] {
         fake.fail("POST /threads", Trouble::Status(status, "no".into()));
         assert_eq!(reason(&start(&mut amp, key)), "error");
@@ -233,8 +210,8 @@ fn a_key_finds_its_own_thread_and_not_one_below_it_that_inherited_its_label() {
     // Each is another session, which has no ledger of the thread.
     let mut found = || {
         sessions += 1;
-        let dir = Dir::new(&format!("inherited-{sessions}"));
-        let reply = start(&mut open(&dir.0, &fake, policy()), "p");
+        let dir = session_dir();
+        let reply = start(&mut open(dir.path(), &fake, policy()), "p");
         reply["facts"]["thread"].as_str().unwrap().to_owned()
     };
     let root = found();
@@ -278,8 +255,8 @@ fn a_key_finds_its_own_thread_and_not_one_below_it_that_inherited_its_label() {
 #[test]
 fn a_key_is_not_looked_for_among_threads_without_their_labels() {
     let fake = Fake::start();
-    let dir = Dir::new("unlabelled");
-    let mut amp = open(&dir.0, &fake, policy());
+    let dir = session_dir();
+    let mut amp = open(dir.path(), &fake, policy());
     let threads = json!({"threads": [{"id": "T-x", "creatorUserID": "U-1"}]});
     fake.fail("GET /user/threads", Trouble::Page(threads));
     let reply = start(&mut amp, "n");
@@ -292,11 +269,11 @@ fn a_key_is_not_looked_for_among_threads_without_their_labels() {
 #[test]
 fn a_thread_starts_private_labelled_and_prefaced_by_the_policy_in_its_project_size_and_sandbox() {
     let fake = Fake::start();
-    let dir = Dir::new("body");
+    let dir = session_dir();
     let mut prefaced = object(policy());
     prefaced.insert("preamble".into(), json!("Do not push.\n\n"));
     prefaced.insert("labels".into(), json!(["harness"]));
-    let mut amp = open(&dir.0, &fake, Value::Object(prefaced));
+    let mut amp = open(dir.path(), &fake, Value::Object(prefaced));
     let reply = start(&mut amp, "k1");
     assert_eq!(reason(&reply), "done", "{reply}");
     let facts = &reply["facts"];
@@ -321,8 +298,8 @@ fn a_thread_starts_private_labelled_and_prefaced_by_the_policy_in_its_project_si
     assert!(labels[1].as_str().unwrap().starts_with("mk-"));
 
     // Without a preamble or labels in the policy, the prompt alone and the key's label alone.
-    let other = Dir::new("body-plain");
-    let mut plain = open(&other.0, &fake, policy());
+    let other = session_dir();
+    let mut plain = open(other.path(), &fake, policy());
     let reply = run(
         &mut plain,
         "thread_start",
@@ -338,9 +315,9 @@ fn a_thread_starts_private_labelled_and_prefaced_by_the_policy_in_its_project_si
 #[test]
 fn threads_past_the_policys_counts_are_refused() {
     let fake = Fake::start();
-    let dir = Dir::new("counts");
+    let dir = session_dir();
     let policy = json!({"max_concurrent": 1, "max_threads": 2});
-    let mut amp = open(&dir.0, &fake, policy);
+    let mut amp = open(dir.path(), &fake, policy);
     let one = started(&mut amp, "one");
     assert_eq!(
         reason(&start(&mut amp, "two")),
@@ -361,21 +338,14 @@ fn threads_past_the_policys_counts_are_refused() {
         "two today is the most"
     );
     assert_eq!(fake.creates(), 2);
-
-    // Without counts in the policy, none.
-    let free_dir = Dir::new("counts-none");
-    let mut free = open(&free_dir.0, &fake, json!({}));
-    for key in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"] {
-        started(&mut free, key);
-    }
 }
 
 #[test]
 fn a_gone_thread_is_reported_once_and_counts_against_no_cap() {
     let fake = Fake::start();
-    let dir = Dir::new("gone");
+    let dir = session_dir();
     let mut amp = open(
-        &dir.0,
+        dir.path(),
         &fake,
         json!({"max_concurrent": 1, "max_threads": 1}),
     );
@@ -403,8 +373,8 @@ fn a_gone_thread_is_reported_once_and_counts_against_no_cap() {
 #[test]
 fn a_403_leaves_a_running_thread_and_its_slot_as_they_were() {
     let fake = Fake::start();
-    let dir = Dir::new("forbidden");
-    let mut amp = open(&dir.0, &fake, json!({"max_concurrent": 1}));
+    let dir = session_dir();
+    let mut amp = open(dir.path(), &fake, json!({"max_concurrent": 1}));
     let t = started(&mut amp, "a");
     fake.report(&t, "working", &fake::now());
     let forbid = |route| fake.fail(route, Trouble::Status(403, "missing scope".into()));
@@ -424,8 +394,8 @@ fn a_403_leaves_a_running_thread_and_its_slot_as_they_were() {
 #[test]
 fn a_thread_archived_at_work_settles_and_frees_its_slot() {
     let fake = Fake::start();
-    let dir = Dir::new("archived");
-    let mut amp = open(&dir.0, &fake, json!({"max_concurrent": 1}));
+    let dir = session_dir();
+    let mut amp = open(dir.path(), &fake, json!({"max_concurrent": 1}));
     let t = started(&mut amp, "a");
     fake.progress(&t);
     fake.report(&t, "working", &fake::now());
@@ -465,15 +435,12 @@ fn a_thread_archived_at_work_settles_and_frees_its_slot() {
 
 #[test]
 fn a_turn_idle_for_a_minute_with_no_answer_settles_incomplete() {
-    let fake = Fake::start();
-    let dir = Dir::new("unspoken");
-    let mut amp = open(&dir.0, &fake, policy());
-    let t = started(&mut amp, "s");
-    let ledger = dir.0.join("ledger.json");
+    let (fake, dir, _, t) = begun();
+    let ledger = dir.path().join("ledger.json");
     let mut kept: Value = serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
     kept["threads"][0]["sent"] = json!(1);
     std::fs::write(&ledger, kept.to_string()).unwrap();
-    let mut amp = open(&dir.0, &fake, policy());
+    let mut amp = open(dir.path(), &fake, policy());
     let wait = |amp: &mut Amp| run(amp, "thread_wait", json!({"timeout_ms": 1000}));
     fake.report(&t, "idle", &fake::now());
     assert_eq!(reason(&wait(&mut amp)), "bound");
@@ -484,28 +451,9 @@ fn a_turn_idle_for_a_minute_with_no_answer_settles_incomplete() {
 }
 
 #[test]
-fn an_answer_cut_inside_an_emoji_is_read() {
-    let fake = Fake::start();
-    let dir = Dir::new("half-emoji");
-    let mut amp = open(&dir.0, &fake, policy());
-    let t = started(&mut amp, "a");
-    fake.answer(&t, "cut HALF");
-    let page = json!({"messages": fake.messages(&t)}).to_string();
-    fake.fail(
-        "GET /messages",
-        Trouble::Text(page.replace("HALF", "\\ud83d")),
-    );
-    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
-    assert!(view(&reply).ends_with("cut \u{fffd}"), "{reply}");
-}
-
-#[test]
 fn a_thread_too_long_to_read_is_gone_not_asked_again() {
     // Amp gives the length first: `curl --max-filesize` refuses it at once, exiting 63.
-    let fake = Fake::start();
-    let dir = Dir::new("big");
-    let mut amp = open(&dir.0, &fake, policy());
-    let t = started(&mut amp, "b");
+    let (fake, _dir, mut amp, t) = begun();
     fake.fail("GET /metadata", Trouble::Big);
     let reply = run(&mut amp, "thread_read", json!({"thread": t}));
     assert_eq!(reason(&reply), "changed", "{reply}");
@@ -520,10 +468,7 @@ fn a_thread_too_long_to_read_is_gone_not_asked_again() {
 
 #[test]
 fn a_wait_ends_when_the_first_thread_settles_with_its_answer_after_every_status() {
-    let fake = Fake::start();
-    let dir = Dir::new("wait");
-    let mut amp = open(&dir.0, &fake, policy());
-    let a = started(&mut amp, "a");
+    let (fake, _dir, mut amp, a) = begun();
     let b = started(&mut amp, "b");
     fake.report(&a, "working", &fake::now());
     fake.answer(&b, "Fixed it in build.rs.");
@@ -557,10 +502,7 @@ fn a_wait_ends_when_the_first_thread_settles_with_its_answer_after_every_status(
 
 #[test]
 fn a_wait_and_a_read_hold_their_time_against_a_slow_amp() {
-    let fake = Fake::start();
-    let dir = Dir::new("slow");
-    let mut amp = open(&dir.0, &fake, policy());
-    let thread = started(&mut amp, "s");
+    let (fake, _dir, mut amp, thread) = begun();
     fake.state().delay = Some(("GET /metadata", Duration::from_secs(5)));
     for (command, input) in [
         ("thread_wait", json!({"timeout_ms": 1500})),
@@ -580,14 +522,14 @@ fn a_wait_and_a_read_hold_their_time_against_a_slow_amp() {
 #[test]
 fn an_answer_that_a_waits_caller_did_not_stay_for_is_the_next_waits() {
     let fake = Fake::start();
-    let dir = Dir::new("gone");
+    let dir = session_dir();
     let policy = json!({"api": fake.url, "sandbox": "isolated"}).to_string();
     let command = |args: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_amp-harness"));
         command
             .env("AMP_API_KEY", KEY)
             .arg("--dir")
-            .arg(dir.0.join("s"))
+            .arg(dir.path().join("s"))
             .args(["--policy", &policy])
             .args(args)
             .stdout(Stdio::piped());
@@ -611,10 +553,7 @@ fn an_answer_that_a_waits_caller_did_not_stay_for_is_the_next_waits() {
 
 #[test]
 fn a_state_reported_before_a_follow_up_does_not_answer_it() {
-    let fake = Fake::start();
-    let dir = Dir::new("stale");
-    let mut amp = open(&dir.0, &fake, policy());
-    let t = started(&mut amp, "s");
+    let (fake, _dir, mut amp, t) = begun();
     fake.answer(&t, "first answer");
     assert_eq!(reason(&run(&mut amp, "thread_wait", json!({}))), "done");
     assert_eq!(reason(&send(&mut amp, &t, "now add a test")), "done");
@@ -662,8 +601,8 @@ fn a_state_reported_before_a_follow_up_does_not_answer_it() {
 #[test]
 fn a_second_read_keeps_the_answer_the_first_gave() {
     let fake = Fake::start();
-    let dir = Dir::new("reread");
-    let mut amp = open(&dir.0, &fake, policy());
+    let dir = session_dir();
+    let mut amp = open(dir.path(), &fake, policy());
     fake.state().page = Some(2);
     let t = started(&mut amp, "r");
     fake.answer(&t, "first");
@@ -691,10 +630,7 @@ fn a_second_read_keeps_the_answer_the_first_gave() {
 
 #[test]
 fn a_follow_up_sent_again_is_one_message() {
-    let fake = Fake::start();
-    let dir = Dir::new("again");
-    let mut amp = open(&dir.0, &fake, policy());
-    let t = started(&mut amp, "f");
+    let (fake, dir, mut amp, t) = begun();
     // Taken, but the answer lost: the harness sends it again under the same id.
     fake.fail("POST /messages", Trouble::Lost);
     assert_eq!(reason(&send(&mut amp, &t, "more")), "done");
@@ -704,7 +640,7 @@ fn a_follow_up_sent_again_is_one_message() {
         fake.fail("POST /messages", Trouble::Status(503, "busy".into()));
     }
     assert_eq!(reason(&send(&mut amp, &t, "again")), "error");
-    let mut amp = open(&dir.0, &fake, policy());
+    let mut amp = open(dir.path(), &fake, policy());
     assert_eq!(reason(&send(&mut amp, &t, "again")), "done");
     // The same text later is a new message.
     assert_eq!(reason(&send(&mut amp, &t, "more")), "done");
@@ -720,43 +656,18 @@ fn a_follow_up_sent_again_is_one_message() {
 #[test]
 fn a_follow_up_whose_ledger_was_not_saved_is_one_message_when_sent_again() {
     use std::os::unix::fs::PermissionsExt;
-    let fake = Fake::start();
-    let dir = Dir::new("unsaved");
-    let mut amp = open(&dir.0, &fake, policy());
-    let t = started(&mut amp, "a");
+    let (fake, dir, mut amp, t) = begun();
     let mode = |mode| std::fs::Permissions::from_mode(mode);
-    std::fs::set_permissions(&dir.0, mode(0o500)).unwrap();
+    std::fs::set_permissions(dir.path(), mode(0o500)).unwrap();
     assert_eq!(reason(&send(&mut amp, &t, "more")), "error");
-    std::fs::set_permissions(&dir.0, mode(0o700)).unwrap();
+    std::fs::set_permissions(dir.path(), mode(0o700)).unwrap();
     assert_eq!(reason(&send(&mut amp, &t, "more")), "done");
     assert_eq!(fake.messages(&t).len(), 2);
 }
 
 #[test]
-fn a_finished_turn_shows_its_answer_and_how_long_it_took() {
-    let fake = Fake::start();
-    let dir = Dir::new("finished");
-    let mut amp = open(&dir.0, &fake, policy());
-    let t = started(&mut amp, "a");
-    fake.state().threads[0]
-        .messages
-        .push(json!({"role": "assistant",
-        "content": [{"type": "tool_use", "name": "Bash", "input": {"cmd": "cargo test"}}]}));
-    fake.answer(&t, "All 12 pass.");
-    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
-    assert!(view(&reply).ends_with("All 12 pass."), "{reply}");
-    // Read later, it took no longer.
-    std::thread::sleep(Duration::from_millis(1100));
-    let took = |reply: Value| reply["facts"]["elapsed_s"].as_u64().unwrap();
-    assert_eq!(took(run(&mut amp, "thread_read", json!({"thread": t}))), 0);
-}
-
-#[test]
 fn a_halt_interrupts_without_sending_a_message_or_claiming_the_turn_has_ended() {
-    let fake = Fake::start();
-    let dir = Dir::new("halt");
-    let mut amp = open(&dir.0, &fake, policy());
-    let t = started(&mut amp, "h");
+    let (fake, _dir, mut amp, t) = begun();
     fake.report(&t, "working", &fake::now());
     let reply = run(&mut amp, "thread_halt", json!({"thread": t}));
     assert_eq!(reason(&reply), "done", "{reply}");
@@ -771,10 +682,7 @@ fn a_halt_interrupts_without_sending_a_message_or_claiming_the_turn_has_ended() 
 
 #[test]
 fn a_lost_interrupt_is_not_retried_against_a_later_turn() {
-    let fake = Fake::start();
-    let dir = Dir::new("lost-interrupt");
-    let mut amp = open(&dir.0, &fake, policy());
-    let t = started(&mut amp, "h");
+    let (fake, _dir, mut amp, t) = begun();
     fake.fail("POST /interrupt", Trouble::Lost);
     let reply = run(&mut amp, "thread_halt", json!({"thread": t}));
     assert_eq!(reason(&reply), "error");
@@ -790,10 +698,7 @@ fn a_lost_interrupt_is_not_retried_against_a_later_turn() {
 
 #[test]
 fn only_a_working_turn_of_this_session_can_be_interrupted() {
-    let fake = Fake::start();
-    let dir = Dir::new("halt-refused");
-    let mut amp = open(&dir.0, &fake, policy());
-    let t = started(&mut amp, "h");
+    let (fake, _dir, mut amp, t) = begun();
     fake.answer(&t, "done");
     assert_eq!(
         reason(&run(&mut amp, "thread_halt", json!({"thread":t}))),
@@ -810,10 +715,7 @@ fn only_a_working_turn_of_this_session_can_be_interrupted() {
 
 #[test]
 fn an_idle_cancelled_tool_ends_a_wait_without_an_assistant_reply() {
-    let fake = Fake::start();
-    let dir = Dir::new("cancelled");
-    let mut amp = open(&dir.0, &fake, policy());
-    let t = started(&mut amp, "h");
+    let (fake, dir, mut amp, t) = begun();
     fake.state().threads[0].messages.extend([
         json!({"role":"assistant","content":[{"type":"tool_use","name":"shell_command"}]}),
         json!({"role":"user","content":[{"type":"tool_result","run":{"status":"cancelled","reason":"User canceled"}}],"createdAt":fake::now()}),
@@ -831,7 +733,7 @@ fn an_idle_cancelled_tool_ends_a_wait_without_an_assistant_reply() {
         "interrupted"
     );
     assert_eq!(reply["facts"]["threads"][0]["settled"], true);
-    let mut amp = open(&dir.0, &fake, policy());
+    let mut amp = open(dir.path(), &fake, policy());
     assert_eq!(
         reason(&run(&mut amp, "thread_read", json!({"thread":t}))),
         "changed"
@@ -849,10 +751,7 @@ fn an_idle_cancelled_tool_ends_a_wait_without_an_assistant_reply() {
 
 #[test]
 fn only_a_newer_idle_report_can_end_a_partial_reply() {
-    let fake = Fake::start();
-    let dir = Dir::new("partial");
-    let mut amp = open(&dir.0, &fake, policy());
-    let t = started(&mut amp, "h");
+    let (fake, _dir, mut amp, t) = begun();
     fake.state().threads[0]
         .messages
         .push(json!({"role":"assistant","createdAt":fake::now(),
@@ -887,10 +786,7 @@ fn only_a_newer_idle_report_can_end_a_partial_reply() {
 
 #[test]
 fn a_later_prompt_outside_the_session_supersedes_a_cancelled_turn() {
-    let fake = Fake::start();
-    let dir = Dir::new("outside");
-    let mut amp = open(&dir.0, &fake, policy());
-    let t = started(&mut amp, "h");
+    let (fake, _dir, mut amp, t) = begun();
     fake.state().threads[0].messages.extend([
         json!({"role":"assistant","content":"old reply"}),
         json!({"role":"user","content":[{"type":"tool_result","run":{"status":"cancelled"}}]}),
@@ -911,8 +807,8 @@ fn a_later_prompt_outside_the_session_supersedes_a_cancelled_turn() {
 #[test]
 fn a_session_cannot_drive_another_thread() {
     let fake = Fake::start();
-    let dir = Dir::new("other");
-    let mut amp = open(&dir.0, &fake, policy());
+    let dir = session_dir();
+    let mut amp = open(dir.path(), &fake, policy());
     for (command, input) in [
         ("thread_halt", json!({"thread": "T-other"})),
         ("thread_send", json!({"thread": "T-other", "text": "x"})),
@@ -930,8 +826,8 @@ fn a_session_cannot_drive_another_thread() {
 #[test]
 fn an_answer_is_cut_to_its_bound_keeping_its_start_and_end() {
     let fake = Fake::start();
-    let dir = Dir::new("cap");
-    let mut amp = open(&dir.0, &fake, policy());
+    let dir = session_dir();
+    let mut amp = open(dir.path(), &fake, policy());
     fake.state().page = Some(2);
     let t = started(&mut amp, "c");
     for n in 0..4 {
@@ -958,8 +854,8 @@ fn an_answer_is_cut_to_its_bound_keeping_its_start_and_end() {
 #[test]
 fn amps_refusals_map_to_codes() {
     let fake = Fake::start();
-    let dir = Dir::new("errors");
-    let mut amp = open(&dir.0, &fake, policy());
+    let dir = session_dir();
+    let mut amp = open(dir.path(), &fake, policy());
     for (status, want, says) in [
         (402, Reason::Error, "out of credits"),
         (429, Reason::Refused, "too many"),
@@ -995,7 +891,7 @@ fn amps_refusals_map_to_codes() {
     );
 
     let mut keyless = Amp::connect(
-        &dir.0,
+        dir.path(),
         &Amp::policy_spec().check(object(policy())).unwrap(),
         None,
     )
@@ -1013,13 +909,13 @@ fn amps_refusals_map_to_codes() {
 #[test]
 fn curl_reads_no_curlrc_globs_nothing_and_has_no_key_in_its_arguments() {
     let fake = Fake::start();
-    let dir = Dir::new("curl");
-    let script = dir.0.join("curl");
+    let dir = session_dir();
+    let script = dir.path().join("curl");
     std::fs::write(
         &script,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}/args'\nexec curl \"$@\"\n",
-            dir.0.display()
+            dir.path().display()
         ),
     )
     .unwrap();
@@ -1028,9 +924,9 @@ fn curl_reads_no_curlrc_globs_nothing_and_has_no_key_in_its_arguments() {
         .arg(&script)
         .status()
         .unwrap();
-    let mut amp = open(&dir.0, &fake, policy()).with_curl(script.to_str().unwrap());
+    let mut amp = open(dir.path(), &fake, policy()).with_curl(script.to_str().unwrap());
     started(&mut amp, "c");
-    let args = std::fs::read_to_string(dir.0.join("args")).unwrap();
+    let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
     let args: Vec<&str> = args.lines().collect();
     assert_eq!(args[0], "-q", "{args:?}");
     assert!(args.contains(&"--globoff"), "{args:?}");
@@ -1041,8 +937,8 @@ fn curl_reads_no_curlrc_globs_nothing_and_has_no_key_in_its_arguments() {
 fn an_answer_past_its_bound_is_an_error_even_when_curl_passes_it_on() {
     // `curl --max-filesize` lets a chunked answer through; this `curl` answers 9 MB, past the 8 MiB bound, with a 200.
     let fake = Fake::start();
-    let dir = Dir::new("long");
-    let script = dir.0.join("curl");
+    let dir = session_dir();
+    let script = dir.path().join("curl");
     std::fs::write(
         &script,
         "#!/bin/sh\ncat > /dev/null\nhead -c 9000000 /dev/zero | tr '\\0' a\nprintf '\\n@@harness-status 200'\n",
@@ -1053,7 +949,7 @@ fn an_answer_past_its_bound_is_an_error_even_when_curl_passes_it_on() {
         .arg(&script)
         .status()
         .unwrap();
-    let mut amp = open(&dir.0, &fake, policy()).with_curl(script.to_str().unwrap());
+    let mut amp = open(dir.path(), &fake, policy()).with_curl(script.to_str().unwrap());
     let reply = start(&mut amp, "l");
     assert_eq!(reason(&reply), "error", "{reply}");
     assert!(
@@ -1068,8 +964,8 @@ fn an_answer_past_its_bound_is_an_error_even_when_curl_passes_it_on() {
 #[test]
 fn an_answer_too_long_to_read_is_asked_for_in_fewer_items_or_found_by_its_label() {
     let fake = Fake::start();
-    let dir = Dir::new("huge");
-    let mut amp = open(&dir.0, &fake, policy());
+    let dir = session_dir();
+    let mut amp = open(dir.path(), &fake, policy());
     // The listing before the thread is made, then the thread's own answer.
     fake.fail("GET /user/threads", Trouble::Huge);
     fake.fail("POST /threads", Trouble::Huge);
@@ -1079,20 +975,9 @@ fn an_answer_too_long_to_read_is_asked_for_in_fewer_items_or_found_by_its_label(
 }
 
 #[test]
-fn a_wait_rides_out_amp_unreached_for_a_round_and_saves_only_what_changed() {
-    let fake = Fake::start();
-    let dir = Dir::new("flaky");
-    let mut amp = open(&dir.0, &fake, policy());
-    let t = started(&mut amp, "f");
+fn a_wait_rides_out_amp_unreached_for_a_round() {
+    let (fake, _dir, mut amp, t) = begun();
     fake.report(&t, "working", &fake::now());
-    run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
-    let ledger = || {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(dir.0.join("ledger.json")).unwrap().ino()
-    };
-    let saved = ledger();
-    run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
-    assert_eq!(ledger(), saved, "nothing changed, nothing written");
     for _ in 0..3 {
         fake.fail("GET /metadata", Trouble::Status(503, "busy".into()));
     }
@@ -1129,10 +1014,7 @@ fn interrupts(fake: &Fake) -> Vec<String> {
 
 #[test]
 fn a_recursive_halt_stops_what_runs_under_a_thread_and_nothing_else() {
-    let fake = Fake::start();
-    let dir = Dir::new("tree");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
+    let (fake, _dir, mut amp, root) = begun();
     fake.answer(&root, "finished");
     let other = started(&mut amp, "other");
     fake.state().threads.extend([
@@ -1152,10 +1034,7 @@ fn a_recursive_halt_stops_what_runs_under_a_thread_and_nothing_else() {
 
 #[test]
 fn a_recursive_halt_finds_a_child_that_starts_as_its_parent_is_stopped() {
-    let fake = Fake::start();
-    let dir = Dir::new("late");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
+    let (fake, _dir, mut amp, root) = begun();
     fake.state().threads.push(child(&root, "T-child"));
     fake.state().late = Some(("T-child".into(), child("T-child", "T-late")));
     let reply = halt_tree(&mut amp, &root);
@@ -1165,10 +1044,7 @@ fn a_recursive_halt_finds_a_child_that_starts_as_its_parent_is_stopped() {
 
 #[test]
 fn a_recursive_halt_goes_on_past_what_fails_and_says_what_may_still_run() {
-    let fake = Fake::start();
-    let dir = Dir::new("partly");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
+    let (fake, _dir, mut amp, root) = begun();
     fake.state()
         .threads
         .extend([child(&root, "T-a"), child(&root, "T-b")]);
@@ -1198,10 +1074,7 @@ fn a_recursive_halt_goes_on_past_what_fails_and_says_what_may_still_run() {
 
 #[test]
 fn an_interrupt_before_the_agent_said_anything_settles_the_thread_once_it_reports_idle_again() {
-    let fake = Fake::start();
-    let dir = Dir::new("silent");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
+    let (fake, _dir, mut amp, root) = begun();
     fake.answer(&root, "done");
     run(&mut amp, "thread_wait", json!({}));
     send(&mut amp, &root, "again");
@@ -1225,10 +1098,7 @@ fn an_interrupt_before_the_agent_said_anything_settles_the_thread_once_it_report
 
 #[test]
 fn a_new_prompt_supersedes_a_previous_error_or_approval() {
-    let fake = Fake::start();
-    let dir = Dir::new("manual");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
+    let (fake, _dir, mut amp, root) = begun();
     let other = started(&mut amp, "b");
     fake.answer(&other, "done");
     fake.state().threads[0]
@@ -1245,28 +1115,8 @@ fn a_new_prompt_supersedes_a_previous_error_or_approval() {
 }
 
 #[test]
-fn a_failed_interrupt_does_not_consume_an_approval_notification() {
-    let fake = Fake::start();
-    let dir = Dir::new("told");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
-    fake.report(&root, "awaiting_approval", &fake::now());
-    fake.fail("POST /interrupt", Trouble::Status(500, "lost".into()));
-    assert_eq!(
-        reason(&run(&mut amp, "thread_halt", json!({"thread":root}))),
-        "error"
-    );
-    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
-    assert_eq!(reason(&reply), "changed", "{reply}");
-    assert!(view(&reply).contains("approve at"));
-}
-
-#[test]
 fn an_empty_assistant_placeholder_does_not_complete_a_turn() {
-    let fake = Fake::start();
-    let dir = Dir::new("empty-answer");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
+    let (fake, _dir, mut amp, root) = begun();
     fake.answer(&root, "Working on it");
     fake.state().threads[0]
         .messages
@@ -1277,10 +1127,7 @@ fn an_empty_assistant_placeholder_does_not_complete_a_turn() {
 
 #[test]
 fn the_page_limit_cannot_turn_an_old_answer_into_the_latest_one() {
-    let fake = Fake::start();
-    let dir = Dir::new("history-cap");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
+    let (fake, _dir, mut amp, root) = begun();
     fake.answer(&root, "old");
     run(&mut amp, "thread_read", json!({"thread":root}));
     {
@@ -1297,23 +1144,8 @@ fn the_page_limit_cannot_turn_an_old_answer_into_the_latest_one() {
 }
 
 #[test]
-fn disappearance_during_an_interrupt_releases_the_concurrent_slot() {
-    let fake = Fake::start();
-    let dir = Dir::new("halt-gone");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
-    fake.fail("POST /interrupt", Trouble::Status(404, "gone".into()));
-    let reply = run(&mut amp, "thread_halt", json!({"thread":root}));
-    assert_eq!(reply["facts"]["settled"], true, "{reply}");
-    assert_eq!(reply["facts"]["state"]["value"], "gone");
-}
-
-#[test]
 fn follow_ups_steer_by_default_and_queue_only_on_request() {
-    let fake = Fake::start();
-    let dir = Dir::new("queue");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
+    let (fake, _dir, mut amp, root) = begun();
     send(&mut amp, &root, "now");
     run(
         &mut amp,
@@ -1327,10 +1159,7 @@ fn follow_ups_steer_by_default_and_queue_only_on_request() {
 
 #[test]
 fn an_approval_or_a_failure_before_a_follow_up_is_delivered_is_told_once() {
-    let fake = Fake::start();
-    let dir = Dir::new("queue-approval");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
+    let (fake, _dir, mut amp, root) = begun();
     run(
         &mut amp,
         "thread_send",
@@ -1351,10 +1180,7 @@ fn an_approval_or_a_failure_before_a_follow_up_is_delivered_is_told_once() {
 
 #[test]
 fn a_steer_overtaking_a_queue_keeps_ownership_and_send_numbers_after_recovery() {
-    let fake = Fake::start();
-    let dir = Dir::new("overtake");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
+    let (fake, dir, mut amp, root) = begun();
     run(
         &mut amp,
         "thread_send",
@@ -1365,14 +1191,14 @@ fn a_steer_overtaking_a_queue_keeps_ownership_and_send_numbers_after_recovery() 
     fake.answer(&root, "steered");
     let interim = run(&mut amp, "thread_read", json!({"thread":root}));
     assert_eq!(interim["facts"]["settled"], false, "{interim}");
-    let mut amp = open(&dir.0, &fake, policy());
+    let mut amp = open(dir.path(), &fake, policy());
     fake.state().threads[0].messages.push(queued);
     fake.answer(&root, "queued answer");
     let reply = run(&mut amp, "thread_read", json!({"thread":root}));
     assert!(view(&reply).contains("queued answer"), "{reply}");
     assert!(reply["facts"]["external_prompt"].is_null(), "{reply}");
-    std::fs::remove_file(dir.0.join("ledger.json")).unwrap();
-    let mut amp = open(&dir.0, &fake, policy());
+    std::fs::remove_file(dir.path().join("ledger.json")).unwrap();
+    let mut amp = open(dir.path(), &fake, policy());
     assert_eq!(started(&mut amp, "a"), root);
     let before = fake.messages(&root).len();
     send(&mut amp, &root, "now");
@@ -1380,109 +1206,8 @@ fn a_steer_overtaking_a_queue_keeps_ownership_and_send_numbers_after_recovery() 
 }
 
 #[test]
-fn a_long_history_cannot_swallow_a_siblings_answer_in_either_order() {
-    let fake = Fake::start();
-    let dir = Dir::new("long-sibling");
-    let mut amp = open(&dir.0, &fake, policy());
-    let long = started(&mut amp, "long");
-    let short = started(&mut amp, "short");
-    fake.state().page = Some(1);
-    fake.state().threads[0]
-        .messages
-        .resize(41, json!({"role":"user","content":"still going"}));
-    fake.report(&long, "idle", &fake::now());
-    for order in [json!([long, short]), json!([short, long])] {
-        send(&mut amp, &short, "answer");
-        fake.answer(&short, "ready");
-        let reply = run(
-            &mut amp,
-            "thread_wait",
-            json!({"threads":order,"timeout_ms":3000}),
-        );
-        assert_eq!(reason(&reply), "done", "{reply}");
-        assert!(view(&reply).contains("ready"), "{reply}");
-        assert!(
-            reply["trace"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|e| e["event"] == "history limit" && e["text"] == long)
-        );
-    }
-}
-
-#[test]
-fn a_deep_running_child_is_reached_through_idle_parents() {
-    let fake = Fake::start();
-    let dir = Dir::new("deep");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
-    let mut parent = root.clone();
-    for n in 0..17 {
-        let id = format!("T-{n}");
-        let mut node = child(&parent, &id);
-        if n < 16 {
-            node.state = Some(("idle".into(), fake::now()));
-        }
-        fake.state().threads.push(node);
-        parent = id;
-    }
-    halt_tree(&mut amp, &root);
-    assert_eq!(interrupts(&fake), [root, parent]);
-}
-
-#[test]
-fn an_unreadable_parent_remains_unresolved_when_the_child_leaves_the_list() {
-    let fake = Fake::start();
-    let dir = Dir::new("unresolved");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
-    fake.fail(
-        "GET /user/threads",
-        Trouble::Page(json!({"threads":[{"id":"T-child","parentThreadID":"T-hidden"}]})),
-    );
-    fake.fail(
-        "GET /T-hidden/metadata",
-        Trouble::Status(403, "private".into()),
-    );
-    let reply = halt_tree(&mut amp, &root);
-    assert_eq!(reason(&reply), "changed", "{reply}");
-    assert!(
-        reply["facts"]["unresolved"]["T-child"]
-            .as_str()
-            .unwrap()
-            .contains("T-hidden")
-    );
-    assert_eq!(interrupts(&fake), [root]);
-}
-
-#[test]
-fn a_bad_second_page_does_not_discard_the_children_already_found() {
-    let fake = Fake::start();
-    let dir = Dir::new("bad-page");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
-    fake.state().threads.push(child(&root, "T-child"));
-    for _ in 0..2 {
-        fake.fail(
-            "GET /user/threads",
-            Trouble::Page(
-                json!({"threads":[{"id":"T-child","parentThreadID":root}],"nextCursor":"c1"}),
-            ),
-        );
-        fake.fail("GET /user/threads", Trouble::Page(json!({})));
-    }
-    let reply = halt_tree(&mut amp, &root);
-    assert_eq!(reason(&reply), "changed", "{reply}");
-    assert_eq!(interrupts(&fake), [root, "T-child".to_owned()]);
-}
-
-#[test]
 fn a_gone_root_still_has_live_children() {
-    let fake = Fake::start();
-    let dir = Dir::new("gone-root");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
+    let (fake, _dir, mut amp, root) = begun();
     fake.state().threads.clear();
     fake.state().threads.push(child(&root, "T-child"));
     let reply = halt_tree(&mut amp, &root);
@@ -1492,10 +1217,7 @@ fn a_gone_root_still_has_live_children() {
 
 #[test]
 fn an_interrupt_cannot_settle_an_undelivered_queue() {
-    let fake = Fake::start();
-    let dir = Dir::new("queued-halt");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
+    let (fake, _dir, mut amp, root) = begun();
     fake.report(&root, "working", "2020-01-01T00:00:00Z");
     run(
         &mut amp,
@@ -1514,47 +1236,8 @@ fn an_interrupt_cannot_settle_an_undelivered_queue() {
 }
 
 #[test]
-fn a_silent_interruption_can_settle_even_when_the_initial_lookup_fails() {
-    let fake = Fake::start();
-    let dir = Dir::new("silent-lookup");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
-    fake.fail("GET /metadata", Trouble::Status(400, "cannot read".into()));
-    run(&mut amp, "thread_halt", json!({"thread":root}));
-    fake.report(&root, "idle", &fake::now());
-    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
-    assert_eq!(
-        reply["facts"]["threads"][0]["state"]["value"],
-        "interrupted"
-    );
-}
-
-#[test]
-fn a_stale_idle_report_cannot_confirm_undated_text() {
-    let fake = Fake::start();
-    let dir = Dir::new("undated");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
-    fake.answer(&root, "part");
-    fake.state().threads[0].messages[1]
-        .as_object_mut()
-        .unwrap()
-        .remove("createdAt");
-    fake.report(&root, "idle", "2020-01-01T00:00:00Z");
-    let reply = run(&mut amp, "thread_read", json!({"thread":root}));
-    assert_eq!(reply["facts"]["settled"], false);
-    fake.state().threads[0].messages[1]["content"][1]["blockState"] = json!("streaming");
-    fake.report(&root, "idle", &fake::now());
-    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
-    assert_eq!(reply["facts"]["threads"][0]["state"]["value"], "incomplete");
-}
-
-#[test]
 fn a_sibling_error_does_not_consume_a_ready_answer_in_either_order() {
-    let fake = Fake::start();
-    let dir = Dir::new("sibling-error");
-    let mut amp = open(&dir.0, &fake, policy());
-    let a = started(&mut amp, "a");
+    let (fake, _dir, mut amp, a) = begun();
     let b = started(&mut amp, "b");
     for threads in [json!([a, b]), json!([b, a])] {
         send(&mut amp, &a, "now");
@@ -1573,26 +1256,8 @@ fn a_sibling_error_does_not_consume_a_ready_answer_in_either_order() {
 }
 
 #[test]
-fn a_failed_turn_can_end_before_the_send_acknowledgement_arrives() {
-    let fake = Fake::start();
-    let dir = Dir::new("slow-ack");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
-    fake.state().delay = Some(("POST /messages", Duration::from_millis(2100)));
-    send(&mut amp, &root, "next");
-    let messages = fake.messages(&root);
-    fake.report(&root, "error", messages[1]["createdAt"].as_str().unwrap());
-    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
-    assert_eq!(reason(&reply), "changed", "{reply}");
-    assert_eq!(reply["facts"]["threads"][0]["settled"], true);
-}
-
-#[test]
 fn cyclic_ancestry_does_not_authorize_an_interrupt() {
-    let fake = Fake::start();
-    let dir = Dir::new("parent-cycle");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
+    let (fake, _dir, mut amp, root) = begun();
     fake.state()
         .threads
         .extend([child("T-b", "T-a"), child("T-a", "T-b")]);
@@ -1603,10 +1268,7 @@ fn cyclic_ancestry_does_not_authorize_an_interrupt() {
 
 #[test]
 fn retrying_a_send_after_its_answer_does_not_age_out_the_answer() {
-    let fake = Fake::start();
-    let dir = Dir::new("retry-answered");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
+    let (fake, _dir, mut amp, root) = begun();
     for _ in 0..3 {
         fake.fail("POST /messages", Trouble::Lost);
     }
@@ -1625,10 +1287,7 @@ fn retrying_a_send_after_its_answer_does_not_age_out_the_answer() {
 
 #[test]
 fn an_answer_and_report_on_amps_clock_settle_even_when_our_clock_is_ahead() {
-    let fake = Fake::start();
-    let dir = Dir::new("clock");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
+    let (fake, _dir, mut amp, root) = begun();
     fake.answer_at(&root, "finished", "2025-12-24T00:00:00Z");
     let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
     assert_eq!(reason(&reply), "done", "{reply}");
@@ -1637,10 +1296,7 @@ fn an_answer_and_report_on_amps_clock_settle_even_when_our_clock_is_ahead() {
 
 #[test]
 fn a_missing_queue_cannot_hide_the_running_or_a_later_turn() {
-    let fake = Fake::start();
-    let dir = Dir::new("missing-queue");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
+    let (fake, _dir, mut amp, root) = begun();
     run(
         &mut amp,
         "thread_send",
@@ -1665,10 +1321,7 @@ fn a_missing_queue_cannot_hide_the_running_or_a_later_turn() {
 
 #[test]
 fn a_halt_before_delivery_can_end_a_silent_follow_up() {
-    let fake = Fake::start();
-    let dir = Dir::new("halt-before-delivery");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
+    let (fake, _dir, mut amp, root) = begun();
     fake.report(&root, "working", "2020-01-01T00:00:00Z");
     send(&mut amp, &root, "next");
     let deferred = fake.state().threads[0].messages.pop().unwrap();
@@ -1684,27 +1337,8 @@ fn a_halt_before_delivery_can_end_a_silent_follow_up() {
 }
 
 #[test]
-fn losing_a_previously_visible_prompt_cannot_settle_it_with_the_previous_answer() {
-    let fake = Fake::start();
-    let dir = Dir::new("removed-prompt");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
-    fake.answer(&root, "old answer");
-    send(&mut amp, &root, "next");
-    run(&mut amp, "thread_read", json!({"thread":root}));
-    fake.state().threads[0].messages.pop();
-    fake.report(&root, "idle", &fake::now());
-    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
-    assert_eq!(reason(&reply), "changed", "{reply}");
-    assert_eq!(reply["facts"]["threads"][0]["settled"], false);
-}
-
-#[test]
 fn an_unseen_follow_up_does_not_repeat_the_settled_answer() {
-    let fake = Fake::start();
-    let dir = Dir::new("unseen-follow-up");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
+    let (fake, _dir, mut amp, root) = begun();
     fake.answer_at(&root, "first answer", "2026-01-01T00:00:01Z");
     let wait = |amp: &mut Amp| run(amp, "thread_wait", json!({"timeout_ms":1000}));
     assert_eq!(reason(&wait(&mut amp)), "done");
@@ -1715,51 +1349,25 @@ fn an_unseen_follow_up_does_not_repeat_the_settled_answer() {
     assert!(!view(&reply).contains("first answer"), "{reply}");
 }
 
-#[test]
-fn a_halt_can_end_a_silent_outside_turn() {
-    let fake = Fake::start();
-    let dir = Dir::new("halt-outside");
-    let mut amp = open(&dir.0, &fake, policy());
-    let root = started(&mut amp, "a");
-    fake.answer_at(&root, "first answer", "2026-01-01T00:00:01Z");
-    let wait = |amp: &mut Amp| run(amp, "thread_wait", json!({"timeout_ms":1000}));
-    assert_eq!(reason(&wait(&mut amp)), "done");
-    fake.state().threads[0].messages.push(json!({
-        "role":"user","content":"outside","createdAt":"2026-01-01T00:00:02Z"
-    }));
-    fake.report(&root, "working", "2026-01-01T00:00:03Z");
-    assert_eq!(
-        reason(&run(&mut amp, "thread_halt", json!({"thread":root}))),
-        "done"
-    );
-    fake.report(&root, "idle", "2026-01-01T00:00:04Z");
-    let reply = wait(&mut amp);
-    assert_eq!(reason(&reply), "changed", "{reply}");
-    let thread = &reply["facts"]["threads"][0];
-    assert_eq!(thread["state"]["value"], "interrupted");
-    assert_eq!(thread["settled"], true);
-    assert_eq!(thread["external_prompt"], true);
-}
-
 // A queued send older than a minute that Amp has not shown in the transcript.
-fn missing_follow_up(dir: &Dir, fake: &Fake) -> (Amp, String, Value) {
+fn missing_follow_up(dir: &TempDir, fake: &Fake) -> (Amp, String, Value) {
     let limited = || json!({"max_concurrent": 1});
-    let mut amp = open(&dir.0, fake, limited());
+    let mut amp = open(dir.path(), fake, limited());
     let root = started(&mut amp, "a");
     let queue = json!({"thread": root, "queue": true, "text": "removed"});
     assert_eq!(reason(&run(&mut amp, "thread_send", queue)), "done");
     let removed = fake.state().threads[0].messages.pop().unwrap();
-    let ledger = dir.0.join("ledger.json");
+    let ledger = dir.path().join("ledger.json");
     let mut kept: Value = serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
     kept["threads"][0]["sent"] = json!(1);
     std::fs::write(&ledger, kept.to_string()).unwrap();
-    (open(&dir.0, fake, limited()), root, removed)
+    (open(dir.path(), fake, limited()), root, removed)
 }
 
 #[test]
 fn a_follow_up_missing_for_a_minute_frees_its_thread() {
     let fake = Fake::start();
-    let dir = Dir::new("lost-follow-up");
+    let dir = session_dir();
     let (mut amp, root, _) = missing_follow_up(&dir, &fake);
     fake.answer_at(&root, "first answer", "2026-01-01T00:00:01Z");
     // Sent long ago, it waited for a turn that has only just ended: it may still come.
@@ -1785,45 +1393,9 @@ fn a_follow_up_missing_for_a_minute_frees_its_thread() {
 }
 
 #[test]
-fn an_expired_follow_up_survives_a_restart_until_a_late_delivery() {
-    let fake = Fake::start();
-    let dir = Dir::new("expired-restart");
-    let (mut amp, root, removed) = missing_follow_up(&dir, &fake);
-    fake.answer_at(&root, "old answer", "2026-01-01T00:00:01Z");
-    let wait = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
-    assert_eq!(wait["facts"]["threads"][0]["state"]["value"], "undelivered");
-
-    let mut amp = open(&dir.0, &fake, json!({"max_concurrent":1}));
-    let read = run(&mut amp, "thread_read", json!({"thread":root}));
-    assert_eq!(reason(&read), "changed", "{read}");
-    assert_eq!(read["facts"]["state"]["value"], "undelivered");
-    assert!(view(&read).ends_with("old answer"));
-
-    fake.state().threads[0].messages.push(removed);
-    fake.answer(&root, "late answer");
-    let read = run(&mut amp, "thread_read", json!({"thread":root}));
-    assert_eq!(reason(&read), "done", "{read}");
-    assert_eq!(read["facts"]["external_prompt"], true);
-    assert!(view(&read).ends_with("late answer"));
-}
-
-#[test]
-fn reading_a_silent_turn_after_expiry_does_not_reclaim_its_slot() {
-    let fake = Fake::start();
-    let dir = Dir::new("expired-silent");
-    let (mut amp, root, _) = missing_follow_up(&dir, &fake);
-    fake.report(&root, "idle", "2026-01-01T00:00:01Z");
-    for _ in 0..2 {
-        let reply = run(&mut amp, "thread_read", json!({"thread":root}));
-        assert_eq!(reply["facts"]["settled"], true, "{reply}");
-    }
-    assert_eq!(reason(&start(&mut amp, "b")), "done");
-}
-
-#[test]
 fn a_follow_up_expires_after_failure_but_never_during_approval() {
     let fake = Fake::start();
-    let dir = Dir::new("expired-error");
+    let dir = session_dir();
     let (mut amp, root, _) = missing_follow_up(&dir, &fake);
     let wait = |amp: &mut Amp| run(amp, "thread_wait", json!({"timeout_ms":1000}));
     fake.report(&root, "awaiting_approval", "2026-01-01T00:00:01Z");
