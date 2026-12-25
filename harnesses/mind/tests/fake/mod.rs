@@ -1,4 +1,4 @@
-//! A fake of mensor's minds API on a loopback port: the endpoints the harness uses, minds held in memory, every
+//! A fake of mensor's minds API on a loopback port: the endpoints its tests use, minds held in memory, every
 //! request recorded, and failures given on demand.
 
 use std::fmt::Write as _;
@@ -20,6 +20,10 @@ pub(crate) struct Mind {
     pub state: String,
     pub hands: Vec<String>,
     pub waiting: Vec<String>,
+    /// How many calls it runs in the background.
+    pub background: usize,
+    /// How many returns are held until its next prompt.
+    pub held: usize,
     pub history: Vec<Value>,
     /// What the mind says as soon as a prompt is stored, its turn then over, if anything.
     pub says: Option<String>,
@@ -35,6 +39,12 @@ pub(crate) enum Trouble {
     Huge(usize),
     /// A 200 whose body is not JSON.
     Garbled,
+    /// A 200 whose body stops inside a history item, the connection then closed.
+    Cut,
+    /// A 404 page, as a proxy gives for a host that is away.
+    Page,
+    /// No answer, the connection left open.
+    Silent,
 }
 
 #[derive(Default)]
@@ -63,6 +73,8 @@ impl Fake {
                 state: "idle".into(),
                 hands: vec!["h".into()],
                 waiting: Vec::new(),
+                background: 0,
+                held: 0,
                 history: Vec::new(),
                 says: None,
             })
@@ -200,6 +212,29 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
             let _ = stream.write_all(&vec![b'a'; size]);
             return;
         }
+        Some(Trouble::Cut) => {
+            drop(s);
+            let mut stream = stream;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 X\r\nConnection: close\r\n\r\nid: 0\ndata: {{\"type\": \"pro"
+            );
+            return;
+        }
+        Some(Trouble::Page) => {
+            drop(s);
+            let mut stream = stream;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 404 X\r\nConnection: close\r\n\r\n404 page not found"
+            );
+            return;
+        }
+        Some(Trouble::Silent) => {
+            drop(s);
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            return;
+        }
         Some(Trouble::Garbled) => (200, json!("not a mind")),
         None if method == "GET" && path.ends_with("/events") => {
             drop(s);
@@ -260,7 +295,7 @@ fn events(mut stream: TcpStream, state: &Mutex<State>, path: &str, query: &str) 
 
 fn status(m: &Mind) -> Value {
     json!({"name": m.name, "origin": "root", "state": m.state, "hands": m.hands,
-        "waiting": m.waiting, "watching": [], "length": m.history.len()})
+        "waiting": m.waiting, "watching": [], "background": vec![json!({"call": 1, "hand": "h"}); m.background], "held": m.held, "length": m.history.len()})
 }
 
 fn route(s: &mut State, method: &str, path: &str, body: &Value) -> (u16, Value) {
@@ -311,19 +346,6 @@ fn route(s: &mut State, method: &str, path: &str, body: &Value) -> (u16, Value) 
                     "content": [{"type": "text", "text": text}]}));
             }
             (202, json!({"status": "accepted"}))
-        }
-        ("POST", ["v1", "minds", name, "interrupt"]) => {
-            match s.minds.iter_mut().find(|m| m.name == *name) {
-                Some(m) => {
-                    if m.state != "idle" {
-                        m.history
-                            .push(json!({"type": "paused", "reason": "interrupted"}));
-                    }
-                    m.state = "idle".into();
-                    (200, status(m))
-                }
-                None => missing(name),
-            }
         }
         _ => (404, json!({"status": 404, "detail": "no route"})),
     }

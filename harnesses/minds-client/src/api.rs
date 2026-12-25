@@ -80,6 +80,10 @@ pub struct Status {
     pub hands: Vec<String>,
     /// The hands its turn waits for.
     pub waiting: Vec<String>,
+    /// Its calls running in the background, which may wake it.
+    pub background: Vec<Background>,
+    /// How many returns are held until its next prompt, past what may wake it.
+    pub held: u64,
     /// How many items its history holds.
     pub length: u64,
     /// The mind that forked or spawned it, if one did.
@@ -88,6 +92,16 @@ pub struct Status {
     /// The failure of its model it waits out, while `retrying`.
     #[serde(default)]
     pub retrying: Option<Retrying>,
+    /// When the host said so.
+    #[serde(skip, default = "Instant::now")]
+    pub read: Instant,
+}
+
+/// A call running in the background.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Background {
+    /// The hand it runs on.
+    pub hand: String,
 }
 
 /// Why a mind is `retrying`.
@@ -97,16 +111,22 @@ pub struct Retrying {
     pub error: String,
     /// How many times in a row it has failed so.
     pub retries: u64,
+    /// How long after the last failure its model is asked again.
+    #[serde(rename = "waitMs")]
+    pub wait_ms: u64,
+}
+
+/// What a host that took a prompt answers.
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum Prompted {
+    Accepted,
+    Existing,
 }
 
 #[derive(Deserialize)]
 struct Problem {
     detail: String,
-}
-
-#[derive(Deserialize)]
-struct Prompted {
-    status: String,
 }
 
 /// A host's minds API, asked with a token if it has one.
@@ -150,24 +170,39 @@ impl Api {
         self.call("GET", &format!("/v1/minds/{mind}"), None, until)
     }
 
-    /// `POST /v1/minds/{m}/prompt` under `key`, which makes it safe to send again: `accepted`, or `existing` when a
-    /// prompt under that key was stored before.
+    /// `POST /v1/minds/{m}/prompt` under `key`, which makes it safe to send again. A failure comes with whether the
+    /// mind may have the prompt all the same.
     pub fn prompt(
         &self,
         mind: &str,
         text: &str,
         key: &str,
         until: Instant,
-    ) -> Result<String, Failure> {
+    ) -> Result<(), (Failure, bool)> {
         let body = json!({"text": text, "key": key});
         let path = format!("/v1/minds/{mind}/prompt");
-        let answer: Prompted = self.call("POST", &path, Some(&body), until)?;
-        Ok(answer.status)
+        let (answer, unsure) =
+            self.curl
+                .ask("POST", &path, Some(&body), until, RETRIES, RETRY_DELAY);
+        match answer {
+            Ok((200..=299, body)) => match serde_json::from_slice(&body) {
+                Ok(Prompted::Accepted | Prompted::Existing) => Ok(()),
+                Err(e) => Err((Failure::Garbled(format!("not understood: {e}")), true)),
+            },
+            Ok((code, body)) => Err((problem(code, &body, self.tokened), unsure)),
+            Err(failure) => Err((failure.into(), unsure)),
+        }
     }
 
-    /// `POST /v1/minds/{m}/interrupt`: the mind as it is after.
-    pub fn interrupt(&self, mind: &str, until: Instant) -> Result<Status, Failure> {
-        self.call("POST", &format!("/v1/minds/{mind}/interrupt"), None, until)
+    /// `POST /v1/minds/{m}/interrupt`: the mind as it is after. Sent once: a second could stop a turn that began since. A
+    /// failure comes with whether the mind may be interrupted all the same.
+    pub fn interrupt(&self, mind: &str, until: Instant) -> Result<Status, (Failure, bool)> {
+        let path = format!("/v1/minds/{mind}/interrupt");
+        let (answer, unsure) = self.curl.ask("POST", &path, None, until, 0, RETRY_DELAY);
+        answer
+            .map_err(Failure::from)
+            .and_then(|(code, body)| self.read(code, &body))
+            .map_err(|failure| (failure, unsure))
     }
 
     /// `PUT /v1/minds/{m}` with `settings`, such as its model and system prompt: the mind as it is after. Made the same
@@ -213,12 +248,17 @@ impl Api {
     ) -> Result<T, Failure> {
         let (code, answer) = self
             .curl
-            .ask(method, path, body, until, RETRIES, RETRY_DELAY)?;
+            .ask(method, path, body, until, RETRIES, RETRY_DELAY)
+            .0?;
+        self.read(code, &answer)
+    }
+
+    /// What an answer says, or the failure it tells.
+    fn read<T: DeserializeOwned>(&self, code: u16, answer: &[u8]) -> Result<T, Failure> {
         if !(200..300).contains(&code) {
-            return Err(problem(code, &answer, self.tokened));
+            return Err(problem(code, answer, self.tokened));
         }
-        serde_json::from_slice(&answer)
-            .map_err(|e| Failure::Garbled(format!("not understood: {e}")))
+        serde_json::from_slice(answer).map_err(|e| Failure::Garbled(format!("not understood: {e}")))
     }
 }
 
@@ -336,15 +376,14 @@ fn follow(
     }
 }
 
-/// Reads one line of at most `ANSWER_MAX` bytes into `line`: false at the end of the output.
+/// Reads one line of at most `ANSWER_MAX` bytes into `line`: false at the end of the output, which may cut a line short.
 fn next_line(out: &mut impl BufRead, line: &mut Vec<u8>) -> Result<bool, Failure> {
     line.clear();
     match out.take(ANSWER_MAX + 1).read_until(b'\n', line) {
-        Ok(0) => Ok(false),
         Ok(_) if line.len() as u64 > ANSWER_MAX => Err(Failure::Garbled(format!(
             "an event of more than {ANSWER_MAX} bytes"
         ))),
-        Ok(_) => Ok(true),
+        Ok(_) => Ok(line.ends_with(b"\n")),
         Err(e) => Err(Failure::Unreached(format!(
             "curl's output was not read: {e}"
         ))),
@@ -356,7 +395,14 @@ fn problem(code: u16, body: &[u8], tokened: bool) -> Failure {
     if code == 401 && !tokened {
         return Failure::NoToken;
     }
-    let why = serde_json::from_slice::<Problem>(body)
-        .map_or_else(|_| String::from_utf8_lossy(body).into_owned(), |p| p.detail);
-    Failure::Status(code, crate::history::line_of(&why, 300))
+    let line = |why: &str| crate::history::line_of(why, 300);
+    match serde_json::from_slice::<Problem>(body) {
+        Ok(problem) => Failure::Status(code, line(&problem.detail)),
+        // Only the host itself knows that a mind is not there: a proxy says so of a host that starts again.
+        Err(_) if code == 404 => Failure::Unreached(format!(
+            "something else answered 404: {}",
+            line(&String::from_utf8_lossy(body))
+        )),
+        Err(_) => Failure::Status(code, line(&String::from_utf8_lossy(body))),
+    }
 }

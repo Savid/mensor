@@ -266,7 +266,9 @@ impl Api {
         retries: u32,
     ) -> Result<Value, Failure> {
         let curl = self.curl.as_ref().ok_or(Failure::NoKey)?;
-        let (code, body) = curl.ask(method, path, body, until, retries, RETRY_DELAY)?;
+        let (code, body) = curl
+            .ask(method, path, body, until, retries, RETRY_DELAY)
+            .0?;
         let answer: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         if (200..300).contains(&code) {
             return Ok(answer);
