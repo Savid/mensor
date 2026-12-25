@@ -1,4 +1,4 @@
-//! A fake of mensor's minds API on a loopback port: the endpoints the harness uses, minds held in memory, every
+//! A fake of mensor's minds API on a loopback port: the endpoints its tests use, minds held in memory, every
 //! request recorded, and failures given on demand.
 
 use std::fmt::Write as _;
@@ -346,19 +346,6 @@ fn route(s: &mut State, method: &str, path: &str, body: &Value) -> (u16, Value) 
                     "content": [{"type": "text", "text": text}]}));
             }
             (202, json!({"status": "accepted"}))
-        }
-        ("POST", ["v1", "minds", name, "interrupt"]) => {
-            match s.minds.iter_mut().find(|m| m.name == *name) {
-                Some(m) => {
-                    if m.state != "idle" {
-                        m.history
-                            .push(json!({"type": "paused", "reason": "interrupted"}));
-                    }
-                    m.state = "idle".into();
-                    (200, status(m))
-                }
-                None => missing(name),
-            }
         }
         _ => (404, json!({"status": 404, "detail": "no route"})),
     }

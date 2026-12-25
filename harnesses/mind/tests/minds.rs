@@ -459,14 +459,6 @@ fn a_name_that_is_not_a_minds_is_refused_and_never_sent() {
 }
 
 #[test]
-fn an_interrupt_gives_the_state_after_it() {
-    let fake = Fake::start(&["main"]);
-    fake.use_tool("main");
-    let interrupted = run(&mut open(&fake, Some("main")), "mind_interrupt", json!({}));
-    assert_eq!(view(&interrupted), "main is idle after the interrupt");
-}
-
-#[test]
 fn a_lost_answer_is_sent_again_under_its_key_and_stored_once() {
     let fake = Fake::start(&["main"]);
     fake.fail("POST /prompt", Trouble::Lost);
@@ -565,18 +557,20 @@ fn a_hosts_refusals_and_failures_are_told_apart() {
         let reply = run(&mut minds, "minds", json!({}));
         (reason(&reply).to_owned(), detail(&reply).to_owned())
     };
+    let another = "; a session keeps the MIND_TOKEN it started with: to give another, start its hand again with it \
+(`--harness-env NAME=MIND_TOKEN`), or without a hand, `stop` the session";
     assert_eq!(
         told(Trouble::Status(401, "who".into())),
         (
             "refused".into(),
-            "the token is wrong: the host refused it (401)".into()
+            format!("the token is wrong: the host refused it (401){another}")
         )
     );
     assert_eq!(
         told(Trouble::Status(403, "no".into())),
         (
             "refused".into(),
-            "the token does not reach that mind (403)".into()
+            format!("the token does not reach that mind (403){another}")
         )
     );
     assert_eq!(
@@ -600,8 +594,7 @@ fn a_hosts_refusals_and_failures_are_told_apart() {
     );
     assert_eq!(
         detail(&tokenless),
-        "the host wants a token, and no MIND_TOKEN was given (a hand passes it with `--harness-env \
-NAME=MIND_TOKEN`)"
+        format!("the host wants a token, and none was given{another}")
     );
 }
 

@@ -12,7 +12,7 @@ a lost answer is stored once, and two callers' prompts are never taken for one.
 export MIND_TOKEN=…                                  # one `mensor token --mind NAME` made, for that mind alone
 P='{"url": "http://127.0.0.1:7878", "default_mind": "main"}'
 mind-harness --policy "$P" minds                    # the minds the token reaches, with state, hands and length
-mind-harness --policy "$P" mind_ask 'Sum up what changed in docs/ today'   # gives it and waits, 90 s at most
+mind-harness --policy "$P" mind_ask --timeout_ms 300000 'Sum up docs/'      # gives it and waits; options go first
 mind-harness --policy "$P" mind_wait                # waits on, after a bound
 mind-harness --policy "$P" mind_read --limit 10     # its newest items
 mind-harness --policy "$P" mind_interrupt           # stop its turn
@@ -20,17 +20,20 @@ mind-harness stop
 ```
 
 A mind drives another through a hand that runs this harness. The hand runs it with a cleared environment, so the
-token is passed by name:
+token is passed by name. Whoever runs the host asked makes it there, with `mensor token --mind main`. Give the hand no
+other capability, and the mind no shell on another hand that runs as the same user: either could read the token, which
+can also end the mind asked.
 
 ```sh
-MIND_TOKEN=$(mensor token --mind main) mensor hand --mind boss --hand minds \
-  --harness mind=/usr/local/bin/mind-harness \
-  --harness-policy mind='{"url": "http://127.0.0.1:7878", "default_mind": "main"}' \
+MIND_TOKEN=… mensor hand --mind boss --hand minds \
+  --capabilities '' --harness mind=/usr/local/bin/mind-harness \
+  --harness-policy mind='{"url": "https://far.example.com", "default_mind": "main"}' \
   --harness-env mind=MIND_TOKEN
 ```
 
 `MIND_TOKEN` goes to `curl` on its standard input, not in its arguments. A host without a token needs none. A
-session serves one call at a time: a wait holds its session until it ends, even when its caller has given up on it.
+session keeps the one it started with: to give another, start its hand again, or without a hand, `stop` it. It
+serves one call at a time: a wait holds its session until it ends, even when its caller has given up on it.
 
 ## Commands
 
@@ -84,7 +87,7 @@ A mind's words follow its name at the end of a wait's view. `facts` holds the mi
 
 Verified against `mensor serve`. A host that makes a mind on its first prompt, as `crates/cloudflare` does, answers 404
 for it before: `mind_ask` reads its turn from the start of its history. `crates/cloudflare` lists no minds: `minds`
-fails there with its 501.
+fails there with its 501. It takes only the host's own token, not one `mensor token` made.
 
 ## Build and verify
 
