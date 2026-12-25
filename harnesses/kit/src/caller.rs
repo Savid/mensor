@@ -21,25 +21,19 @@ struct Callers {
 
 static CALLERS: OnceLock<Callers> = OnceLock::new();
 
-/// Waits for `most` at most, until the caller has gone or a `stop` waits, and says whether one is so: an action that
-/// only waits ends then. Outside the daemon, as in a harness's own tests, neither is.
+/// A descriptor to wait on beside an action's own: readable once the caller has gone or a `stop` waits, when an action
+/// that only waits ends. `None` outside the daemon, as in a harness's own tests.
+pub fn fd() -> Option<BorrowedFd<'static>> {
+    CALLERS.get().map(|c| c.over.as_fd())
+}
+
+/// Waits for `most` at most, until the caller has gone or a `stop` waits, and says whether one is so.
 pub fn wait(most: Duration) -> bool {
-    let Some(callers) = CALLERS.get() else {
+    let Some(fd) = fd() else {
         std::thread::sleep(most);
         return false;
     };
-    readable(callers.over.as_fd(), most)
-}
-
-/// Waits until the caller has gone, a `stop` waits, or `other` is readable or its other end closed: for a thread that
-/// wakes an action which waits for something else, and which holds that other end.
-pub fn wait_or(other: impl AsFd) {
-    let callers = CALLERS.get().map(|c| c.over.as_fd());
-    let mut fds: Vec<PollFd<'_>> = std::iter::once(other.as_fd())
-        .chain(callers)
-        .map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN))
-        .collect();
-    while matches!(poll(&mut fds, None), Err(Errno::INTR)) {}
+    readable(fd, most)
 }
 
 /// Whether the caller has gone, so nobody takes the reply: what it would hand out once is kept for the next request. A

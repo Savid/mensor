@@ -2,12 +2,11 @@
 //! token goes to `curl` on its standard input as a config line, not in its arguments. Every request ends by a
 //! deadline, and an answer, or each event of a history, is read to a bound.
 
-use std::io::{BufRead, BufReader, PipeWriter, Read};
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, ChildStderr, ChildStdout};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
-use harness_kit::caller;
 use harness_kit::curl::{self, ANSWER_MAX, Curl};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -227,23 +226,15 @@ impl Api {
         let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
             return Err(Failure::Unreached("curl's output was not piped".to_owned()));
         };
-        let (ended, open) = std::io::pipe()
-            .map_err(|e| Failure::Unreached(format!("no pipe could be made: {e}")))?;
         let (send, receive) = mpsc::sync_channel(AHEAD);
         let tokened = self.tokened;
-        let over = send.clone();
-        std::thread::spawn(move || {
-            caller::wait_or(&ended);
-            let _ = over.send(Err(Failure::Late));
-        });
         std::thread::spawn(move || {
             let failure = follow(out, err, &send, tokened);
             let _ = send.send(Err(failure));
         });
         Ok(Events {
             child,
-            items: receive,
-            _open: open,
+            events: receive,
         })
     }
 
@@ -282,20 +273,17 @@ impl From<curl::Failure> for Failure {
     }
 }
 
-/// A history's items as they come, read on a thread of their own until the caller lets go. They end late, too, once
-/// whoever asked the harness has gone or a `stop` waits.
+/// A history's items as they come, read on a thread of their own until the caller lets go.
 pub struct Events {
     child: Child,
-    items: Receiver<Result<Entry, Failure>>,
-    /// Closing it ends the thread that looks out for that.
-    _open: PipeWriter,
+    events: Receiver<Result<Entry, Failure>>,
 }
 
 impl Events {
     /// The next item, or why there is none, if either comes by `by`. After a failure, nothing more comes.
     pub fn next(&self, by: Instant) -> Option<Result<Entry, Failure>> {
         match self
-            .items
+            .events
             .recv_timeout(by.saturating_duration_since(Instant::now()))
         {
             Ok(event) => Some(event),

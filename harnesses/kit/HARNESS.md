@@ -165,8 +165,8 @@ serves on. The client starts it detached, in its own session and process group (
 
 A caller has gone once it has closed its connection; one that only writes no more has not. A request whose caller has
 gone before its turn, or that a `stop` overtakes, is not begun. One under way is not stopped: only the harness knows
-what may be cut short. `caller::wait` sleeps until its caller has gone or a `stop` waits, and `caller::wait_or`
-does so on a thread that is to wake an action waiting for something else.
+what may be cut short. `caller::wait` sleeps until its caller has gone or a `stop` waits, and `caller::fd` is a
+descriptor to poll beside others for the same.
 
 - An action that only waits ends then. One that changes something ends where it leaves no half of it.
 - A reply nobody takes is lost, as the kit keeps none. So an action that hands something out once, such as an answer

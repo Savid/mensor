@@ -276,8 +276,8 @@ enum Step {
 struct Obs {
     /// The observation waited a whole quiet period and nothing came.
     quiet: bool,
-    /// There is something that no reply told.
-    news: bool,
+    /// The program wrote something.
+    wrote: bool,
     /// The program has ended, with this status.
     ended: Option<i32>,
     marks: Vec<Mark>,
@@ -367,7 +367,7 @@ impl Session<'_> {
         until: Instant,
     ) -> Result<bool, String> {
         let until = until.max(Instant::now() + 4 * BURST);
-        while self.named() {
+        while self.named() && !self.abandoned() {
             if Instant::now() >= until {
                 return Ok(true);
             }
@@ -477,6 +477,7 @@ impl Session<'_> {
             let look = wait_until.min(Instant::now() + rest);
             match self.p.pty.read(self.buf, look)? {
                 Got::Bytes(n) => {
+                    obs.wrote = true;
                     self.p.take(self.buf.get(..n).unwrap_or_default())?;
                     self.absorb(obs, trace);
                     let now = Instant::now();
@@ -541,7 +542,6 @@ impl Env for Session<'_> {
         obs.asks = !self.guards.is_empty()
             && obs.quiet
             && (self.p.prompted() || self.p.pty.waiting().is_some());
-        obs.news = self.p.vt.has_news();
         Ok(obs)
     }
 
@@ -736,19 +736,22 @@ fn tell_working(program: Option<&Program>, reply: &mut Reply) {
 impl Tty {
     /// A reply with what the program wrote and no reply showed yet, or the whole screen when asked for.
     fn reply(&mut self, reason: Reason, detail: impl Into<String>, whole: bool) -> Reply {
-        // What nobody is told is told by the next reply.
+        let Some(p) = self.program.as_mut() else {
+            let none = NoProgram { running: false };
+            let trace = std::mem::take(&mut self.trace);
+            return Reply::new(reason, detail).facts(&none).trace(trace);
+        };
+        let status = p.pty.status();
+        let at_prompt = status.is_none() && (p.prompted() || p.at_marked_prompt());
+        let waiting = p.pty.waiting().filter(|_| status.is_none());
+        // What nobody is told is told by the next reply. Asked last, as those looks take a while.
         if caller::gone() {
             return Reply::new(reason, detail);
         }
         let trace = std::mem::take(&mut self.trace);
-        let Some(p) = self.program.as_mut() else {
-            let none = NoProgram { running: false };
-            return Reply::new(reason, detail).facts(&none).trace(trace);
-        };
         let view = p.vt.news(whole);
         self.shown = p.vt.grid().text();
         self.asked = p.prompt();
-        let status = p.pty.status();
         let facts = Facts {
             running: status.is_none(),
             exit_status: status,
@@ -758,8 +761,8 @@ impl Tty {
                 col: p.vt.cursor().x,
             },
             shell: p.shell,
-            at_prompt: status.is_none() && (p.prompted() || p.at_marked_prompt()),
-            waiting: p.pty.waiting().filter(|_| status.is_none()),
+            at_prompt,
+            waiting,
             last_exit: &p.last_exit,
             cwd: &p.cwd,
             title: &p.title,
@@ -953,6 +956,8 @@ impl Tty {
                 |obs| (!obs.quiet).then_some(Step::Idle),
             ),
         };
+        // The first prompt gives a status, but no command has ended.
+        self.age();
         if shell.is_some() && reply.reason() == Reason::Bound {
             reply.stopped.detail = format!(
                 "the shell has marked no prompt after {timeout} ms, and run needs that; its startup files may still run"
@@ -1115,17 +1120,16 @@ impl Tty {
             && self.takes_paste()
         {
             // Python 3.14 takes an Enter that comes with a paste for a part of it: it goes once the paste shows.
-            let mut paste = Some(std::mem::take(&mut line));
+            let (mut paste, mut drawn) = (Some(std::mem::take(&mut line)), false);
             let shown = deadline.min(Instant::now() + PASTE_SHOWN);
-            self.drive(
-                Mode::Quiet(2 * BURST),
-                Guards::default(),
-                shown,
-                |obs| match paste.take() {
-                    Some(paste) => Some(Step::Keys(paste)),
-                    None => (!obs.quiet || !obs.news).then_some(Step::Idle),
-                },
-            );
+            self.drive(Mode::Quiet(2 * BURST), Guards::default(), shown, |obs| {
+                if let Some(paste) = paste.take() {
+                    Some(Step::Keys(paste))
+                } else {
+                    drawn |= obs.wrote;
+                    (!obs.quiet || !drawn).then_some(Step::Idle)
+                }
+            });
         }
         line.push(b'\r');
         let mut keys = Some(line);

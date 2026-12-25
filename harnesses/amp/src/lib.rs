@@ -220,9 +220,13 @@ and the threads it started run on unless `recursive`.",
                 !args.flag("queue"),
             ),
             "thread_halt" => self.halt(thread, args.flag("recursive")),
-            "thread_wait" => {
+            "thread_wait" | "thread_read" => {
                 let before = self.ledger.threads.clone();
-                let reply = self.wait(args);
+                let reply = if command == "thread_wait" {
+                    self.wait(args)
+                } else {
+                    self.read(thread, args)
+                };
                 // What nobody is told is told by the next wait.
                 if caller::gone() {
                     self.ledger.threads = before;
@@ -231,7 +235,6 @@ and the threads it started run on unless `recursive`.",
                 }
                 reply
             }
-            "thread_read" => self.read(thread, args),
             "threads" => self.list(),
             other => Reply::refused(format!("no command {other:?}")),
         }
@@ -906,7 +909,7 @@ again with the same key, which finds it, or starts it from {} s on",
             let mut late = false;
             let mut limited = None;
             let mut fatal = None;
-            for &at in &targets {
+            for &at in targets.iter().take_while(|_| !caller::wait(Duration::ZERO)) {
                 match self.look(at, chars, until) {
                     Ok(look) => {
                         if look.external {

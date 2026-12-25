@@ -517,6 +517,10 @@ impl Client {
             return Ok(None);
         };
         loop {
+            // Nobody waits any more, or a `stop` does.
+            if caller::wait(Duration::ZERO) {
+                return Err(Failure::Late);
+            }
             match stream.next((Instant::now() + QUIET).min(until)) {
                 None => return Ok(None),
                 Some(Ok(entry)) => {
