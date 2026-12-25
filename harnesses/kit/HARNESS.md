@@ -106,7 +106,9 @@ code. A session directory belongs to one caller, and stopping it ends whatever d
 - **Keeper.** However the daemon ends, by `stop`, a crash or a SIGKILL, everything it started ends with it, in whatever
   process group or session: the keeper is the subreaper (`PR_SET_CHILD_SUBREAPER`) of it all, kills what is left with
   SIGKILL, and holds `sock.lock` until nothing is. Then it removes `sock`, the record and the folders the harness says
-  end with the session (`Harness::SCRATCH`), such as a temporary profile. A session inside this one, which has a keeper
+  end with the session (`Harness::SCRATCH`), such as a temporary profile. After a daemon that failed or was killed it
+  waits 500 ms before it kills: a program that must undo something, such as a key held down, asks for a signal at its
+  parent's death (`PR_SET_PDEATHSIG`) and does it then. A session inside this one, which has a keeper
   of its own, is given 2 s to do the same. A harness whose `stop` leaves something running on purpose, such as an
   application opened for a person, says so (`Harness::LEAVES`), and then only a daemon that fails or is killed takes
   that with it.
@@ -124,9 +126,9 @@ code. A session directory belongs to one caller, and stopping it ends whatever d
 - **Environment.** The kit closes every process of the harness's own to its user's others as it starts
   (`PR_SET_DUMPABLE`): they cannot read its environment, where a key may be, or its memory, or trace it. That is the
   first thing the program does, so one that watches for it can still read it in the moment before, and hold its memory
-  open from then on. Only the kernel closes that gap: install the binary so that its user may run it but not read it (owned
-  by root, mode 0711). What a harness runs is not closed, and has the daemon's environment unless the harness clears it.
-  Root still reads it all.
+  open from then on. Only the kernel closes that gap: install the binary so that its user may run it but not read it
+  (owned by root, mode 0711). What a harness runs is not closed, and has the daemon's environment unless the harness
+  clears it. Root still reads it all.
 - **Stop.** A harness says what its `stop` ends and what it leaves, as the command's description. `stop [--timeout MS]`,
   5000 by default, at most 600000, with any policy:
   1. Asks the daemon over the socket, once it has one if it is starting, and waits until no one holds `sock.lock` and

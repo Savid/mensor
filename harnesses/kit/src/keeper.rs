@@ -24,6 +24,9 @@ use crate::session::{KEEPER, Left, Process, Record, clear, kill_all, nonce, proc
 /// How long what the daemon left is killed for, before the keeper gives up on what does not die, such as another
 /// user's process: less than `stop` waits.
 const SWEEP: Duration = Duration::from_secs(4);
+/// How much of that a program has to end by itself once a daemon that failed or was killed has gone, if it asked to hear
+/// of its parent's death (`PR_SET_PDEATHSIG`), as one that holds a key down does.
+const LAST_ACT: Duration = Duration::from_millis(500);
 
 /// Runs the daemon for `args` as a child, waits for its end, and ends what it left: its processes, unless the harness
 /// leaves them and it ended by itself, and its scratch folders. Returns the daemon's exit status.
@@ -58,7 +61,7 @@ pub(crate) fn keep<H: Harness>(args: &Args) -> std::io::Result<i32> {
     };
     let code = status.exit_status().unwrap_or(1);
     if !(H::LEAVES && code == 0) {
-        left.extend(sweep());
+        left.extend(sweep(if code == 0 { Duration::ZERO } else { LAST_ACT }));
     }
     // Where the session's directory is by now. One that was removed has no record.
     let dir = std::fs::read_link(format!("/proc/self/fd/{}", folder.as_raw_fd()))?;
@@ -77,19 +80,21 @@ pub(crate) fn keep<H: Harness>(args: &Args) -> std::io::Result<i32> {
     Ok(1)
 }
 
-/// Kills every descendant of this process until it has no child, and so no descendant, left: those that do not die. It
+/// Kills every descendant of this process, once `last_act` has passed, until it has no child, and so no descendant, left: those that do not die. It
 /// does not return while there is one that `/proc` does not show (`hidepid`).
 /// Another session's keeper is given half the time to end by itself, once its daemon is killed: it has files to remove.
-fn sweep() -> Vec<Left> {
+fn sweep(last_act: Duration) -> Vec<Left> {
     let began = Instant::now();
     let mut pause = Duration::from_millis(1);
     loop {
         let keepers_too = began.elapsed() > SWEEP / 2;
-        kill_all(
-            descendants()
-                .into_iter()
-                .filter(|p| keepers_too || !p.keeps()),
-        );
+        if began.elapsed() >= last_act {
+            kill_all(
+                descendants()
+                    .into_iter()
+                    .filter(|p| keepers_too || !p.keeps()),
+            );
+        }
         loop {
             match wait(WaitOptions::NOHANG) {
                 Ok(Some(_)) | Err(Errno::INTR) => {}

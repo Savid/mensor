@@ -166,7 +166,10 @@ impl Wedged {
                 "ECHO_HARNESS_HANG",
                 format!(
                     "cd {}; mkdir scratch; s='sleep {left}'; $s & setsid $s & (setsid $s &)
-                    cp \"$(command -v sleep)\" aaaaaaaaaaaaaaé; setsid ./aaaaaaaaaaaaaaé {left} &",
+                    cp \"$(command -v sleep)\" aaaaaaaaaaaaaaé; setsid ./aaaaaaaaaaaaaaé {left} &
+                    exec setpriv --pdeathsig TERM sh -c '
+                        trap \"sleep 0.1; touch undone; exit\" TERM
+                        touch ready; while :; do sleep 0.01; done'",
                     dir.display()
                 ),
             )
@@ -178,7 +181,9 @@ impl Wedged {
             .spawn()
             .unwrap();
         let record_path = dir.join("daemon.json");
-        eventually("the daemon hangs", || running(&format!("\0{left}")) == 4);
+        eventually("the daemon hangs", || {
+            dir.join("ready").exists() && running(&format!("\0{left}")) == 4
+        });
         let record = serde_json::from_str(&std::fs::read_to_string(record_path).unwrap()).unwrap();
         Wedged {
             left,
@@ -263,6 +268,8 @@ fn what_a_daemon_started_ends_with_it_though_it_is_killed() {
     let _ = wedged.client.wait();
     eventually("everything has ended", || wedged.running() == 0);
     assert!(!wedged.dir.join("scratch").exists());
+    // What asked to hear of the daemon's end had the time to act on it.
+    assert!(wedged.dir.join("undone").exists());
     let (code, out, _) = wedged.stop("200");
     assert_eq!(code, Some(0), "{out}");
     assert!(out.contains("\"no daemon is running\""), "{out}");
