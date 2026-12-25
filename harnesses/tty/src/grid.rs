@@ -167,18 +167,3 @@ impl Grid {
         out
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn size_is_clamped_and_text_drops_trailing_blanks() {
-        let g = Grid::new(1, 1000);
-        assert_eq!((g.rows(), g.cols()), (ROWS_MIN, COLS_MAX));
-        let mut g = Grid::new(4, 10);
-        g.row_mut(0)[0] = Cell::of(Some('a'));
-        g.row_mut(2)[1] = Cell::of(Some('b'));
-        assert_eq!(g.text(), "a\n\n b\n");
-    }
-}

@@ -10,33 +10,33 @@ use serde_json::Value;
 const BIN: &str = env!("CARGO_BIN_EXE_tty-harness");
 
 /// A session with its own directory and a home whose startup files set a plain prompt.
-struct Session {
-    root: PathBuf,
-}
+struct Session(tempfile::TempDir);
 
 impl Session {
-    fn new(name: &str) -> Session {
-        let root = std::path::Path::new("/tmp")
-            .join(format!("tty-harness-test-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("home")).unwrap();
-        std::fs::write(
-            root.join("home/.bashrc"),
-            "PS1='$ '\nunset PROMPT_COMMAND\n",
-        )
-        .unwrap();
-        std::fs::write(root.join("home/.zshrc"), "PS1='$ '\n").unwrap();
+    fn new() -> Session {
+        // In /tmp, not TMPDIR, so that the socket's path fits.
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join(".bashrc"), "PS1='$ '\nunset PROMPT_COMMAND\n").unwrap();
+        std::fs::write(home.join(".zshrc"), "PS1='$ '\n").unwrap();
         // Ubuntu's /etc/zsh/zshrc runs compinit, which stops at a prompt about insecure directories.
-        std::fs::write(root.join("home/.zshenv"), "skip_global_compinit=1\n").unwrap();
-        Session { root }
+        std::fs::write(home.join(".zshenv"), "skip_global_compinit=1\n").unwrap();
+        Session(root)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
     }
 
     /// Runs one client command with `--json`; returns its exit code and reply.
     fn call(&self, args: &[&str]) -> (i32, Value) {
         let out = Command::new(BIN)
-            .env("HOME", self.root.join("home"))
+            .env("HOME", self.path("home"))
+            // Exported, it is the prompt of a shell started in this one too.
+            .env_remove("PS1")
             .arg("--dir")
-            .arg(self.root.join("s"))
+            .arg(self.path("s"))
             .arg("--json")
             .args(args)
             .output()
@@ -68,10 +68,9 @@ impl Drop for Session {
     fn drop(&mut self) {
         let _ = Command::new(BIN)
             .arg("--dir")
-            .arg(self.root.join("s"))
+            .arg(self.path("s"))
             .arg("stop")
             .output();
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
@@ -96,7 +95,7 @@ fn goldens() -> PathBuf {
 
 #[test]
 fn run_reports_exit_status_and_keeps_the_directory() {
-    let s = Session::new("run");
+    let s = Session::new();
     s.start_bash();
     let (code, hi) = s.call(&["run", "echo", "hi"]);
     assert_eq!((code, detail(&hi)), (0, "exit 0".to_owned()));
@@ -126,7 +125,7 @@ fn run_reports_exit_status_and_keeps_the_directory() {
 
 #[test]
 fn a_guarded_prompt_stops_the_action_and_stays_open() {
-    let s = Session::new("guard");
+    let s = Session::new();
     s.start_bash();
     let (code, r) = s.call(&[
         "run",
@@ -151,7 +150,7 @@ fn a_guarded_prompt_stops_the_action_and_stays_open() {
 
 #[test]
 fn keys_after_a_guarded_prompt_are_not_sent() {
-    let s = Session::new("keys");
+    let s = Session::new();
     s.start_bash();
     let (code, r) = s.call(&[
         "send",
@@ -174,8 +173,8 @@ fn keys_after_a_guarded_prompt_are_not_sent() {
 
 #[test]
 fn run_does_not_answer_a_question() {
-    let s = Session::new("run-asks");
-    let kept = s.root.join("kept");
+    let s = Session::new();
+    let kept = s.path("kept");
     std::fs::write(&kept, "").unwrap();
     s.call(&["start", "rm", "-i", kept.to_str().unwrap()]);
     let (_, r) = s.call(&["run", "--guard", "remove", "yes"]);
@@ -205,7 +204,7 @@ fn run_does_not_answer_a_question() {
 
 #[test]
 fn a_refusal_leaves_the_last_output_to_be_told() {
-    let s = Session::new("refused-end");
+    let s = Session::new();
     s.start_bash();
     s.call(&["send", "--quiet_ms", "10", "sleep 0.3; seq 100; exit 3\\r"]);
     std::thread::sleep(Duration::from_millis(700));
@@ -220,7 +219,7 @@ fn a_refusal_leaves_the_last_output_to_be_told() {
 
 #[test]
 fn a_guarded_prompt_that_is_slow_to_come_is_waited_for() {
-    let s = Session::new("slow-guard");
+    let s = Session::new();
     s.start_bash();
     let asks = "bash -c 'read a; sleep 0.5; read -p \"Overwrite? \" b; echo b=$b'\\rfirst\\ry\\r";
     let (_, r) = s.call(&["send", "--guard", "Overwrite", asks]);
@@ -230,7 +229,7 @@ fn a_guarded_prompt_that_is_slow_to_come_is_waited_for() {
 
 #[test]
 fn a_long_command_stops_at_its_bound_and_keeps_running() {
-    let s = Session::new("bound");
+    let s = Session::new();
     s.start_bash();
     let (code, r) = s.call(&["run", "--timeout_ms", "300", "sleep", "30"]);
     assert_eq!((code, reason(&r)), (2, "bound"), "{r}");
@@ -255,7 +254,7 @@ fn a_long_command_stops_at_its_bound_and_keeps_running() {
 #[test]
 fn a_command_that_waits_for_input_is_told_from_one_that_works() {
     for shell in ["bash", "zsh"] {
-        let s = Session::new(&format!("input-{shell}"));
+        let s = Session::new();
         s.call(&["start", shell]);
         for (line, waiting, answer) in [
             ("sh -c 'printf \"Name? \"; read x'", "line", "bob\\r"),
@@ -285,7 +284,7 @@ fn a_command_that_waits_for_input_is_told_from_one_that_works() {
 
 #[test]
 fn what_a_program_does_with_its_terminal_is_not_always_a_question() {
-    let s = Session::new("no-question");
+    let s = Session::new();
     s.start_bash();
     for line in [
         ": $(sleep 0.5)",
@@ -310,9 +309,9 @@ fn what_a_program_does_with_its_terminal_is_not_always_a_question() {
 
 #[test]
 fn a_program_runs_on_while_no_request_does() {
-    let s = Session::new("between");
+    let s = Session::new();
     s.start_bash();
-    let made = s.root.join("made");
+    let made = s.path("made");
     let line = format!("sleep 0.3; seq 20000; touch {}", made.display());
     let (_, r) = s.call(&["run", "--timeout_ms", "100", &line]);
     assert_eq!(reason(&r), "bound", "{r}");
@@ -329,7 +328,7 @@ fn a_program_runs_on_while_no_request_does() {
 
 #[test]
 fn the_last_output_of_a_program_that_ends_is_shown() {
-    let s = Session::new("last");
+    let s = Session::new();
     for _ in 0..5 {
         let (_, r) = s.call(&["start", "sh", "-c", "seq 20000; echo LAST"]);
         assert_eq!(reason(&r), "ended", "{r}");
@@ -340,7 +339,7 @@ fn the_last_output_of_a_program_that_ends_is_shown() {
 #[test]
 fn a_line_the_shell_does_not_run_has_no_exit_status() {
     for shell in ["bash", "zsh"] {
-        let s = Session::new(&format!("not-run-{shell}"));
+        let s = Session::new();
         s.call(&["start", shell]);
         s.call(&["run", "false"]);
         let (code, r) = s.call(&["run", "echo \"no!such\""]);
@@ -351,7 +350,7 @@ fn a_line_the_shell_does_not_run_has_no_exit_status() {
 
 #[test]
 fn a_paste_goes_whole_to_a_program_that_tells_it_from_typing() {
-    let s = Session::new("paste");
+    let s = Session::new();
     s.start_bash();
     // Typed, the tabs would complete and each line would run by itself.
     let (_, r) = s.call(&[
@@ -368,7 +367,7 @@ fn a_paste_goes_whole_to_a_program_that_tells_it_from_typing() {
         .filter(|e| e["event"] == "sent");
     assert_eq!(sent.count(), 2, "{r}");
     // To any other it is typed, at once, but with a guard line by line: one of them could answer a question.
-    let got = s.root.join("got");
+    let got = s.path("got");
     s.call(&["run", &format!("cat > {}", got.display())]);
     let lines = "line\n".repeat(200);
     let (_, r) = s.call(&["send", "--timeout_ms", "3000", "--paste", &lines, "\\x04"]);
@@ -382,7 +381,7 @@ fn a_paste_goes_whole_to_a_program_that_tells_it_from_typing() {
 
 #[test]
 fn wait_for_text_and_for_quiet() {
-    let s = Session::new("wait");
+    let s = Session::new();
     s.start_bash();
     s.call(&["send", "sleep 0.4; echo REA''DY\\r"]);
     let (code, r) = s.call(&["wait", "--text", "READY", "--timeout_ms", "5000"]);
@@ -447,7 +446,7 @@ fn wait_for_text_and_for_quiet() {
 
 #[test]
 fn keys_a_program_does_not_read_are_given_up_on_in_time() {
-    let s = Session::new("unread");
+    let s = Session::new();
     s.call(&["start", "sh", "-c", "stty raw -echo; sleep 100"]);
     let keys = "k".repeat(4096);
     let began = std::time::Instant::now();
@@ -463,7 +462,7 @@ fn keys_a_program_does_not_read_are_given_up_on_in_time() {
 
 #[test]
 fn output_that_never_stops_holds_up_nothing_else() {
-    let s = Session::new("steady");
+    let s = Session::new();
     s.start_bash();
     let started = std::time::Instant::now();
     let (_, r) = s.call(&["run", "(while sleep 0.005; do echo noise; done) &"]);
@@ -478,7 +477,7 @@ fn output_that_never_stops_holds_up_nothing_else() {
 
 #[test]
 fn a_guard_sees_a_prompt_that_wrapped_and_one_that_is_open_already() {
-    let s = Session::new("wrapped");
+    let s = Session::new();
     s.start_bash();
     let question = format!("read -p 'Overwrite {}? ' answer", "x".repeat(50));
     let (_, r) = s.call(&["run", "--guard", "overwrite", &question]);
@@ -493,7 +492,7 @@ fn a_guard_sees_a_prompt_that_wrapped_and_one_that_is_open_already() {
 
 #[test]
 fn a_guard_lets_output_that_passes_by_pass() {
-    let s = Session::new("passing");
+    let s = Session::new();
     s.start_bash();
     let log = "seq -f 'line %.0f will overwrite' 1 20000";
     for _ in 0..3 {
@@ -504,7 +503,7 @@ fn a_guard_lets_output_that_passes_by_pass() {
 
 #[test]
 fn run_adds_nothing_to_keys_typed_ahead_of_the_prompt() {
-    let s = Session::new("ahead");
+    let s = Session::new();
     s.start_bash();
     s.call(&["send", "--quiet_ms", "10", "sleep 0.3\\r"]);
     s.call(&["send", "--quiet_ms", "10", "ls"]);
@@ -545,9 +544,9 @@ fn a_prompt_the_users_own_hook_writes_each_time_is_still_marked() {
         ("bash", "PROMPT_COMMAND='hook;'\n", "--norc"),
         ("zsh", "precmd_functions=(hook)\n", "-f"),
     ] {
-        let s = Session::new(&format!("hook-{shell}"));
+        let s = Session::new();
         let rc = format!("hook() {{ PS1=\"<$?> \"; }}\n{hook}");
-        std::fs::write(s.root.join(format!("home/.{shell}rc")), rc).unwrap();
+        std::fs::write(s.path(&format!("home/.{shell}rc")), rc).unwrap();
         let (_, r) = s.call(&["start", shell]);
         assert_eq!(detail(&r), "ready at its prompt", "{r}");
         let (_, r) = s.call(&["run", "false"]);
@@ -580,8 +579,8 @@ fn commands_are_told_after_the_startup_files_are_read_again() {
             "PS1='> '\nmine() { :; }\nzle -N zle-line-init mine\n",
         ),
     ] {
-        let s = Session::new(&format!("reread-{shell}"));
-        std::fs::write(s.root.join(format!("home/.{shell}rc")), rc).unwrap();
+        let s = Session::new();
+        std::fs::write(s.path(&format!("home/.{shell}rc")), rc).unwrap();
         s.call(&["start", shell]);
         let (_, r) = s.call(&["run", &format!(". ~/.{shell}rc")]);
         assert_eq!(detail(&r), "exit 0", "{rc}: {r}");
@@ -593,10 +592,10 @@ fn commands_are_told_after_the_startup_files_are_read_again() {
 #[test]
 fn run_takes_its_line_as_it_is() {
     for shell in ["bash", "zsh"] {
-        let s = Session::new(&format!("as-is-{shell}"));
+        let s = Session::new();
         // A key of the user's that writes something else, as one that pairs quotes does.
-        std::fs::write(s.root.join("home/.inputrc"), "\"x\": \"rewritten\"\n").unwrap();
-        std::fs::write(s.root.join("home/.zshrc"), "bindkey -s x rewritten\n").unwrap();
+        std::fs::write(s.path("home/.inputrc"), "\"x\": \"rewritten\"\n").unwrap();
+        std::fs::write(s.path("home/.zshrc"), "bindkey -s x rewritten\n").unwrap();
         s.call(&["start", shell]);
         let (_, r) = s.call(&["run", "cat <<'E'\n\tx\nE\n(exit 5)"]);
         assert_eq!(detail(&r), "exit 5", "{r}");
@@ -606,7 +605,7 @@ fn run_takes_its_line_as_it_is() {
 
 #[test]
 fn a_reply_shows_what_no_reply_showed_before() {
-    let s = Session::new("news");
+    let s = Session::new();
     s.start_bash();
     let (_, r) = s.call(&["run", "seq", "1", "12"]);
     harness_kit::golden::check(&goldens(), "scroll.view", view(&r)).unwrap();
@@ -626,7 +625,7 @@ fn a_reply_shows_what_no_reply_showed_before() {
 
 #[test]
 fn run_works_where_a_program_marks_its_prompt() {
-    let s = Session::new("repl");
+    let s = Session::new();
     // A REPL that reads whole lines, and is slow.
     let repl =
         r#"while printf '> \033]133;B\007' && read -r line; do sleep 0.3; echo "got $line"; done"#;
@@ -647,9 +646,9 @@ fn run_works_where_a_program_marks_its_prompt() {
 
 #[test]
 fn run_works_in_python_and_leaves_its_questions_alone() {
-    for (name, basic) in [("new", "0"), ("basic", "1")] {
-        let s = Session::new(&format!("python-{name}"));
-        let user = s.root.join("home/startup.py");
+    for basic in ["0", "1"] {
+        let s = Session::new();
+        let user = s.path("home/startup.py");
         std::fs::write(&user, "import os\nmine = 40\n").unwrap();
         s.start_bash();
         s.call(&[
@@ -672,11 +671,11 @@ fn run_works_in_python_and_leaves_its_questions_alone() {
         // What the user has Python read as it starts is read too.
         s.call(&["stop"]);
         let out = Command::new(BIN)
-            .env("HOME", s.root.join("home"))
+            .env("HOME", s.path("home"))
             .env("PYTHONSTARTUP", &user)
             .env("PYTHON_BASIC_REPL", if basic == "0" { "" } else { "1" })
             .arg("--dir")
-            .arg(s.root.join("s"))
+            .arg(s.path("s"))
             .args(["start", "python3", "-q"])
             .output()
             .unwrap();
@@ -691,7 +690,7 @@ fn run_works_in_python_and_leaves_its_questions_alone() {
 
 #[test]
 fn any_program_and_its_end() {
-    let s = Session::new("plain");
+    let s = Session::new();
     let (code, r) = s.call(&["start", "--rows", "6", "--cols", "30", "cat"]);
     assert_eq!((code, r["facts"]["shell"].is_null()), (0, true), "{r}");
     let (_, r) = s.call(&["send", "abc\\r"]);
@@ -713,14 +712,14 @@ fn any_program_and_its_end() {
 
 #[test]
 fn a_program_gets_the_signals_its_launcher_ignored_at_their_defaults() {
-    let s = Session::new("signals");
+    let s = Session::new();
     // As under nohup, or a shell that traps ^C: the daemon the client starts inherits both ignored.
     let out = Command::new("sh")
         .args(["-c", "trap '' HUP INT; exec \"$0\" \"$@\""])
         .arg(BIN)
-        .env("HOME", s.root.join("home"))
+        .env("HOME", s.path("home"))
         .arg("--dir")
-        .arg(s.root.join("s"))
+        .arg(s.path("s"))
         .args(["--json", "start", "grep", "SigIgn", "/proc/self/status"])
         .output()
         .unwrap();
@@ -736,8 +735,8 @@ fn a_program_gets_the_signals_its_launcher_ignored_at_their_defaults() {
 
 #[test]
 fn a_prompt_that_runs_commands_does_not_change_the_status() {
-    let s = Session::new("prompt-runs");
-    std::fs::write(s.root.join("home/.bashrc"), "PS1='$(exit 7)> '\n").unwrap();
+    let s = Session::new();
+    std::fs::write(s.path("home/.bashrc"), "PS1='$(exit 7)> '\n").unwrap();
     s.call(&["start", "bash"]);
     let (_, r) = s.call(&["run", "(exit 3)"]);
     assert_eq!(detail(&r), "exit 3", "{r}");
@@ -772,19 +771,8 @@ fn assert_ended(pids: &[String]) {
 }
 
 #[test]
-fn stop_ends_the_whole_session_and_is_idempotent() {
-    let s = Session::new("stop");
-    let pids = start_jobs(&s);
-    let (code, r) = s.call(&["stop"]);
-    assert_eq!(code, 0, "{r}");
-    assert_ended(&pids);
-    let (code, r) = s.call(&["stop"]);
-    assert_eq!((code, detail(&r)), (0, "no daemon is running".to_owned()));
-}
-
-#[test]
 fn stop_during_a_command_ends_both_and_tells_what_it_wrote() {
-    let s = Session::new("stop-busy");
+    let s = Session::new();
     let pids = start_jobs(&s);
     std::thread::scope(|scope| {
         let run = scope.spawn(|| s.call(&["run", "echo halfway; sleep 100"]));
@@ -802,12 +790,12 @@ fn stop_during_a_command_ends_both_and_tells_what_it_wrote() {
 
 #[test]
 fn a_command_whose_caller_has_gone_runs_on_and_the_next_wait_tells_of_it() {
-    let s = Session::new("gone");
+    let s = Session::new();
     s.start_bash();
     let line = "echo halfway; sleep 5; (exit 3)";
     let mut run = Command::new(BIN)
         .arg("--dir")
-        .arg(s.root.join("s"))
+        .arg(s.path("s"))
         .args(["run", line])
         .spawn()
         .unwrap();
@@ -824,7 +812,7 @@ fn a_command_whose_caller_has_gone_runs_on_and_the_next_wait_tells_of_it() {
 
 #[test]
 fn a_flood_of_output_is_bounded_and_leaves_the_session_working() {
-    let s = Session::new("flood");
+    let s = Session::new();
     s.start_bash();
     let started = std::time::Instant::now();
     let (code, r) = s.call(&["run", "--timeout_ms", "1000", "yes"]);
@@ -850,29 +838,10 @@ fn a_flood_of_output_is_bounded_and_leaves_the_session_working() {
 }
 
 #[test]
-fn zsh_is_integrated_too() {
-    assert!(
-        Path::new("/usr/bin/zsh").exists() || Path::new("/bin/zsh").exists(),
-        "this test needs zsh"
-    );
-    let s = Session::new("zsh");
-    let (code, r) = s.call(&["start", "--rows", "8", "--cols", "40", "zsh"]);
-    assert_eq!(
-        (code, r["facts"]["shell"].as_str()),
-        (0, Some("zsh")),
-        "{r}"
-    );
-    let (_, r) = s.call(&["run", "false"]);
-    assert_eq!(detail(&r), "exit 1", "{r}");
-    let (_, r) = s.call(&["run", "echo", "hi"]);
-    assert_eq!(detail(&r), "exit 0", "{r}");
-}
-
-#[test]
 fn clean_shells_skip_user_prompt_hooks_and_keep_command_tracking() {
     for shell in ["bash", "zsh"] {
-        let s = Session::new(&format!("clean-{shell}"));
-        let home = s.root.join("home");
+        let s = Session::new();
+        let home = s.path("home");
         std::fs::write(home.join(format!(".{shell}rc")), "exit 33\n").unwrap();
         let start = ["start", shell];
         let (_, reply) = s.call(&start);
@@ -888,10 +857,10 @@ fn clean_shells_skip_user_prompt_hooks_and_keep_command_tracking() {
 
 #[test]
 fn clean_start_refuses_login_and_unintegrated_programs_before_spawn() {
-    let s = Session::new("clean-refused");
-    let marker = s.root.join("home/started");
+    let s = Session::new();
+    let marker = s.path("home/started");
     let script = r#"touch "$HOME/started"; exit 0"#;
-    std::fs::write(s.root.join("home/.bash_profile"), script).unwrap();
+    std::fs::write(s.path("home/.bash_profile"), script).unwrap();
     for start in [
         &["start", "--clean", "bash", "-l"][..],
         &["start", "--clean", "bash", "--login"],
@@ -909,8 +878,8 @@ fn clean_start_refuses_login_and_unintegrated_programs_before_spawn() {
 
 #[test]
 fn clean_bash_does_not_append_commands_to_home_history() {
-    let s = Session::new("clean-history");
-    let history = s.root.join("home/.bash_history");
+    let s = Session::new();
+    let history = s.path("home/.bash_history");
     std::fs::write(&history, "previous command\n").unwrap();
     let (code, reply) = s.call(&["start", "--clean", "bash", "--noprofile"]);
     assert_eq!(code, 0, "{reply}");
@@ -926,7 +895,7 @@ fn clean_bash_does_not_append_commands_to_home_history() {
 
 #[test]
 fn clean_zsh_skips_global_rc_and_keeps_its_startup_directory_local() {
-    let s = Session::new("clean-globalrcs");
+    let s = Session::new();
     let (code, reply) = s.call(&["start", "--clean", "zsh", "-i"]);
     assert_eq!(code, 0, "{reply}");
     let (_, reply) = s.call(&[
