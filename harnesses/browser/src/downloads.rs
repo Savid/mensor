@@ -138,7 +138,7 @@ mod tests {
 
     #[test]
     fn downloads_are_kept_under_their_own_name() {
-        let dir = crate::testdir::TestDir::new("downloads");
+        let dir = tempfile::tempdir().unwrap();
         let mut downloads = Downloads::new(dir.path(), Path::new("/one")).unwrap();
         // Another browser that shares the directory leaves what this one saves alone.
         let mut save = |guid: &str, name: &str| {
@@ -160,7 +160,7 @@ mod tests {
 
     #[test]
     fn a_download_that_comes_is_told_once_and_one_that_fails_too() {
-        let dir = crate::testdir::TestDir::new("downloads-failed");
+        let dir = tempfile::tempdir().unwrap();
         let mut downloads = Downloads::new(dir.path(), Path::new("/one")).unwrap();
         downloads.begin("a", ".hidden");
         assert_eq!(downloads.begun(), ["hidden"]);

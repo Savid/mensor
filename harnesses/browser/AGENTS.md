@@ -18,6 +18,6 @@ no `unsafe`, no `unwrap` or `expect` outside tests; no polling but the look `wai
 | `src/lines.rs` | What of those lines a reply shows: a window, what changed, or what holds a text |
 | `src/keys.rs`, `src/downloads.rs` | Keys by name, PNG size; downloads kept by name |
 | `tests/browser.rs` | Against a real Chromium (`CHROMIUM_BIN`), requests checked as the daemon checks them |
-| `tests/binary.rs` | Conformance, the schema, a session through the client |
+| `tests/binary.rs` | Conformance, a session through the client |
 
 Gates: `make check-harnesses` from the repository's root with `CHROMIUM_BIN` set to a Chrome or Chromium binary.

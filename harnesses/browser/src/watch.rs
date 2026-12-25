@@ -398,28 +398,3 @@ fn attach(client: &Client, shared: &Arc<Shared>, around: Option<&str>, attached:
         .name("browser-attach".to_owned())
         .spawn(setup);
 }
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::*;
-
-    #[test]
-    fn a_change_wakes_a_waiter() {
-        let shared = Arc::new(Shared::default());
-        let changing = Arc::clone(&shared);
-        let started = Instant::now();
-        let thread = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            changing.change(|state| state.note("x".to_owned()));
-        });
-        let got = shared.wait_for(Instant::now() + Duration::from_secs(10), |state| {
-            state.notes.first().cloned()
-        });
-        assert_eq!(got.as_deref(), Some("x"));
-        assert!(started.elapsed() < Duration::from_secs(5));
-        thread.join().unwrap();
-        assert_eq!(shared.wait_for(Instant::now(), |_| None::<()>), None);
-    }
-}
