@@ -561,16 +561,17 @@ again with the same key, which finds it, or starts it from {} s on",
             .trace(trace)
     }
 
-    /// The thread of the key owner's newest that carries `label`, but for one another thread started: it has its parent's
-    /// labels, and this harness starts none that has a parent.
+    /// The thread started with `label`, if one of the key owner's newest, or of those it started, carries it.
     fn find(&self, label: &str, until: Instant) -> Result<Option<api::Meta>, Failure> {
         let mut cursor = None;
         for _ in 0..LOOKUP_PAGES {
             let page = self.api.threads(cursor.as_deref(), until)?;
             for meta in page.items {
                 match &meta.labels {
-                    Some(labels) if meta.parent.is_none() && labels.iter().any(|l| l == label) => {
-                        return Ok(Some(meta));
+                    Some(labels) if labels.iter().any(|l| l == label) => {
+                        if let Some(own) = self.own(meta, label, until)? {
+                            return Ok(Some(own));
+                        }
                     }
                     Some(_) => {}
                     None => return Err(Failure::NoLabels),
@@ -582,6 +583,29 @@ again with the same key, which finds it, or starts it from {} s on",
             }
         }
         Ok(None)
+    }
+
+    /// The thread started with `label`, from one that carries it: Amp gives a thread's labels to those it starts too. So it
+    /// is the highest that has it, whose own parent, if any, is a Space or such. None if that is archived or gone.
+    fn own(
+        &self,
+        mut meta: api::Meta,
+        label: &str,
+        until: Instant,
+    ) -> Result<Option<api::Meta>, Failure> {
+        while let Some(parent) = &meta.parent {
+            let above = match self.api.metadata(parent, until) {
+                Ok(above) => above,
+                Err(failure) if gone(&failure) => return Ok(None),
+                Err(failure) => return Err(failure),
+            };
+            let labels = above.labels.as_ref().ok_or(Failure::NoLabels)?;
+            if !labels.iter().any(|l| l == label) {
+                break;
+            }
+            meta = above;
+        }
+        Ok((!meta.archived).then_some(meta))
     }
 
     fn send(&mut self, thread: &str, text: &str, steer: bool) -> Reply {

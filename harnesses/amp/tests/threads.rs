@@ -226,25 +226,52 @@ fn a_start_with_no_answer_holds_its_key_and_its_place_until_its_thread_appears()
 }
 
 #[test]
-fn a_key_finds_its_own_thread_and_not_a_child_that_inherited_its_label() {
+fn a_key_finds_its_own_thread_and_not_one_below_it_that_inherited_its_label() {
     let fake = Fake::start();
-    let dir = Dir::new("inherited");
-    let root = started(&mut open(&dir.0, &fake, policy()), "p");
+    let mut sessions = 0;
+    // Each is another session, which has no ledger of the thread.
+    let mut found = || {
+        sessions += 1;
+        let dir = Dir::new(&format!("inherited-{sessions}"));
+        let reply = start(&mut open(&dir.0, &fake, policy()), "p");
+        reply["facts"]["thread"].as_str().unwrap().to_owned()
+    };
+    let root = found();
     {
         let mut state = fake.state();
         let labels = state.threads[0].labels.clone();
-        let inherited = fake::Thread {
-            labels,
-            ..child(&root, "T-child")
-        };
-        state.threads.push(inherited);
+        // It is in a Space, which is its parent and has none of its labels.
+        state.threads[0].body["parentThreadID"] = json!("T-space");
+        state.threads.insert(0, child("T-above", "T-space"));
+        state.threads.extend([
+            fake::Thread {
+                labels: labels.clone(),
+                ..child(&root, "T-child")
+            },
+            fake::Thread {
+                labels,
+                ..child("T-child", "T-grand")
+            },
+        ]);
     }
-    // Another session, which has no ledger of it.
-    let dir = Dir::new("inherited-again");
-    let mut amp = open(&dir.0, &fake, policy());
-    let reply = start(&mut amp, "p");
-    assert_eq!(reply["facts"]["thread"], root.as_str(), "{reply}");
+    assert_eq!(found(), root);
     assert_eq!(fake.creates(), 1);
+
+    // Archived, it is left out, though what it started runs on: the key starts another, and finds that.
+    let archive = |id: &str| {
+        let mut state = fake.state();
+        let thread = state.threads.iter_mut().find(|t| t.id == id).unwrap();
+        thread.archived = true;
+    };
+    archive(&root);
+    let next = found();
+    assert_ne!(next, root);
+    let mut state = fake.state();
+    let newest = state.threads.pop().unwrap();
+    state.threads.insert(0, newest);
+    drop(state);
+    assert_eq!(found(), next);
+    assert_eq!(fake.creates(), 2);
 }
 
 #[test]
