@@ -207,7 +207,14 @@ fn watch_exit(
             // Its last words, if they come soon: a process it started may hold its standard error open.
             let _ = last.recv_timeout(LAST_WORDS);
             let text = String::from_utf8_lossy(&lock(&said)).into_owned();
-            let line = text
+            // Chrome's own code for it, of which it says something else last.
+            let in_use = matches!(&status, Ok(status) if status.code() == Some(21));
+            let line = if in_use {
+                "another browser uses its profile"
+            } else {
+                &text
+            };
+            let line = line
                 .lines()
                 .rev()
                 .find(|l| !l.trim().is_empty())

@@ -146,6 +146,9 @@ pub(crate) struct Evaluate<'a> {
     pub(crate) return_by_value: bool,
     pub(crate) await_promise: bool,
     pub(crate) user_gesture: bool,
+    /// The world to run in: the page's own unless given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) context_id: Option<i64>,
 }
 method!("Runtime.evaluate", Evaluate<'_> => Evaluated);
 
@@ -186,8 +189,21 @@ pub(crate) enum CallArgument<'a> {
 
 #[derive(Deserialize)]
 pub(crate) struct ExceptionDetails {
-    pub(crate) text: String,
-    pub(crate) exception: Option<RemoteObject>,
+    text: String,
+    exception: Option<RemoteObject>,
+}
+
+impl ExceptionDetails {
+    /// What was thrown, in words.
+    pub(crate) fn said(self) -> String {
+        let thrown = self.exception.and_then(|thrown| {
+            let value = |value: Value| value.to_string();
+            thrown.description.or_else(|| thrown.value.map(value))
+        });
+        format!("{} {}", self.text, thrown.unwrap_or_default())
+            .trim()
+            .to_owned()
+    }
 }
 
 // Page
@@ -208,6 +224,53 @@ pub(crate) struct Navigated {
     /// None for a navigation within the same document.
     pub(crate) loader_id: Option<String>,
     pub(crate) error_text: Option<String>,
+}
+
+/// A world of a frame's document that shares its nodes and none of its scripts' names: the same one for the same name.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CreateIsolatedWorld<'a> {
+    pub(crate) frame_id: &'a str,
+    pub(crate) world_name: &'static str,
+}
+method!("Page.createIsolatedWorld", CreateIsolatedWorld<'_> => World);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct World {
+    pub(crate) execution_context_id: i64,
+}
+
+/// The frames of a session's own process.
+#[derive(Serialize)]
+pub(crate) struct GetFrameTree {}
+method!("Page.getFrameTree", GetFrameTree => Frames);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Frames {
+    pub(crate) frame_tree: FrameTree,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FrameTree {
+    frame: Frame,
+    #[serde(default)]
+    child_frames: Vec<FrameTree>,
+}
+
+impl FrameTree {
+    /// The ids of the frames in this one.
+    pub(crate) fn inner(self) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut trees = self.child_frames;
+        while let Some(tree) = trees.pop() {
+            found.push(tree.frame.id);
+            trees.extend(tree.child_frames);
+        }
+        found
+    }
 }
 
 #[derive(Serialize)]
@@ -308,6 +371,53 @@ pub(crate) struct Frame {
     pub(crate) loader_id: String,
 }
 
+/// Has a page that asks for a file tell of it: a browser with no window has nowhere to ask.
+#[derive(Serialize)]
+pub(crate) struct SetInterceptFileChooserDialog {
+    pub(crate) enabled: bool,
+}
+method!("Page.setInterceptFileChooserDialog", SetInterceptFileChooserDialog => Empty);
+
+/// `Page.fileChooserOpened`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FileChooserOpened {
+    /// The input that asks: none when a script does without one.
+    pub(crate) backend_node_id: Option<i64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SetFileInputFiles<'a> {
+    pub(crate) files: &'a [&'a str],
+    pub(crate) backend_node_id: i64,
+}
+method!("DOM.setFileInputFiles", SetFileInputFiles<'_> => Empty);
+
+// Network
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EnableNetwork {
+    /// How much of the answers the browser keeps for whoever asks for them.
+    pub(crate) max_total_buffer_size: u64,
+}
+method!("Network.enable", EnableNetwork => Empty);
+
+#[derive(Serialize)]
+pub(crate) struct DisableNetwork {}
+method!("Network.disable", DisableNetwork => Empty);
+
+/// `Network.requestWillBeSent`, `Network.loadingFinished`, `Network.loadingFailed`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RequestEvent {
+    pub(crate) request_id: String,
+    /// What it is for: `Fetch`, `Script`, `Image`.
+    #[serde(rename = "type", default)]
+    pub(crate) kind: String,
+}
+
 // Accessibility
 
 /// The tree of the document in `frame_id`, a frame of the session's own process, or else of the session's.
@@ -324,14 +434,91 @@ pub(crate) struct AxTree {
     pub(crate) nodes: Vec<AxNode>,
 }
 
+/// Every document of a session's process as it is laid out, with the pointer's shape over each node.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CaptureSnapshot {
+    pub(crate) computed_styles: [&'static str; 1],
+}
+method!("DOMSnapshot.captureSnapshot", CaptureSnapshot => Captured);
+
+/// Nodes are named by their place in their document's lists, and strings by theirs in `strings`.
+#[derive(Deserialize)]
+pub(crate) struct Captured {
+    pub(crate) documents: Vec<LaidOut>,
+    pub(crate) strings: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LaidOut {
+    pub(crate) nodes: NodeTree,
+    pub(crate) layout: LayoutTree,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NodeTree {
+    /// -1 for the document.
+    pub(crate) parent_index: Vec<i64>,
+    pub(crate) node_type: Vec<u8>,
+    pub(crate) backend_node_id: Vec<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LayoutTree {
+    pub(crate) node_index: Vec<usize>,
+    /// The styles asked for: none for a text.
+    pub(crate) styles: Vec<Vec<usize>>,
+}
+
+impl Captured {
+    /// The elements the pointer becomes a hand over, but for those that only take it from the one they are in.
+    pub(crate) fn clickable(&self) -> Vec<i64> {
+        let mut found = Vec::new();
+        for LaidOut { nodes, layout } in &self.documents {
+            let mut hand = vec![None; nodes.backend_node_id.len()];
+            for (&node, styles) in layout.node_index.iter().zip(&layout.styles) {
+                let cursor = styles.first().and_then(|&style| self.strings.get(style));
+                if let (Some(hand), Some(cursor)) = (hand.get_mut(node), cursor) {
+                    *hand = Some(cursor == "pointer");
+                }
+            }
+            // A parent comes before its children. One that is not laid out, such as a shadow root, is as its own.
+            for node in 0..hand.len() {
+                let parent = nodes.parent_index.get(node).copied();
+                let parent = parent.and_then(|parent| *hand.get(usize::try_from(parent).ok()?)?);
+                if hand[node] == Some(true)
+                    && parent != Some(true)
+                    && nodes.node_type.get(node) == Some(&1)
+                {
+                    found.push(nodes.backend_node_id[node]);
+                }
+                hand[node] = hand[node].or(parent);
+            }
+        }
+        found
+    }
+}
+
 // DOM
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ResolveNode {
     pub(crate) backend_node_id: i64,
+    pub(crate) execution_context_id: i64,
+    pub(crate) object_group: &'static str,
 }
 method!("DOM.resolveNode", ResolveNode => Resolved);
+
+/// Lets go of what scripts were given: until then the browser keeps it, off the page or not.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReleaseObjectGroup {
+    pub(crate) object_group: &'static str,
+}
+method!("Runtime.releaseObjectGroup", ReleaseObjectGroup => Empty);
 
 #[derive(Deserialize)]
 pub(crate) struct Resolved {

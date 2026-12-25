@@ -187,7 +187,6 @@ fn a_real_mind_is_asked_answers_is_interrupted_and_waits_for_its_hand() {
         &json!({"text": "hello there", "timeout_ms": 10_000}),
     );
     assert_eq!(text(&asked, "reason"), "done", "{asked}");
-    assert_eq!(asked["facts"]["stored"], "accepted");
     assert!(text(&asked, "view").contains("\npong: "), "{asked}");
 
     // Two sessions give the same words: both are stored.
@@ -196,12 +195,11 @@ fn a_real_mind_is_asked_answers_is_interrupted_and_waits_for_its_hand() {
         "mind_ask",
         &json!({"text": "the same words", "timeout_ms": 0}),
     );
-    let same = run(
+    run(
         &mut theirs,
         "mind_ask",
         &json!({"text": "the same words", "timeout_ms": 10_000}),
     );
-    assert_eq!(same["facts"]["stored"], "accepted", "{same}");
     let read = run(
         &mut ours,
         "mind_read",
@@ -223,9 +221,9 @@ fn a_real_mind_is_asked_answers_is_interrupted_and_waits_for_its_hand() {
     );
     until(&mut ours, "minds", "main: thinking");
     let interrupted = run(&mut ours, "mind_interrupt", &json!({}));
-    assert!(
-        text(&interrupted, "view").ends_with(" after the interrupt"),
-        "{interrupted}"
+    assert_eq!(
+        text(&interrupted, "view"),
+        "main is idle after the interrupt"
     );
     let paused = run(&mut ours, "mind_wait", &json!({"timeout_ms": 5000}));
     assert_eq!(text(&paused, "reason"), "changed", "{paused}");

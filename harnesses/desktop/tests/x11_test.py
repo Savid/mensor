@@ -5,6 +5,7 @@ import os
 import runpy
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from PIL import Image
 from Xlib import X, XK, Xatom, display
@@ -163,18 +164,46 @@ class X11Test(unittest.TestCase):
             self.backend.chord(["Return"], target=target)
         self.assertFalse(self.events())
 
+    def test_a_session_releases_what_a_dead_one_was_pressing(self):
+        dead = type(self.backend)()
+        dead.capture()
+        dead.button("left", True)
+        dead._press("Control_L", dead._resolve_keys(["Control_L"])["Control_L"])
+        dead.d.close()
+        self.assertTrue(self.root.query_pointer().mask & X.Button1Mask)
+        self.backend._check_input()
+        self.assertFalse(self.root.query_pointer().mask & (X.ControlMask | X.Button1Mask))
+
+    def test_a_window_raised_under_the_pointer_changes_the_layers(self):
+        other = self.new_window("Other", 100)
+        before = self.backend.layers()
+        self.window.raise_window()
+        self.d.sync()
+        now = self.backend.layers()
+        self.assertTrue(self.backend.same_layers(before, now, [(20, 20), (250, 20)]))
+        self.assertFalse(self.backend.same_layers(before, now, [(20, 20), (150, 20)]))
+        other.destroy()
+
+    def test_keys_wait_for_the_layout_they_were_looked_up_in(self):
+        with patch.object(type(self.backend.root), "query_pointer", return_value=Mock(mask=1 << 13)):
+            with self.assertRaisesRegex(ValueError, "keyboard layout"):
+                self.backend.chord(["a"], target=self.backend.active()["id"])
+        self.assertFalse(self.events())
+
     def test_unavailable_chord_key_sends_no_modifier(self):
         target = self.backend.active()["id"]
-        with self.assertRaisesRegex(ValueError, "keysym unavailable"):
+        with self.assertRaisesRegex(ValueError, "not on this keyboard"):
             self.backend.chord(["Super_L", "UnknownKey"], target=target)
         self.assertFalse(self.events())
 
-    def test_shifted_symbol_uses_the_planned_modifier(self):
+    def test_a_shifted_symbol_is_sent_with_shift_named_or_not(self):
         target = self.backend.active()["id"]
-        self.backend.chord(["Shift_L", "exclam"], target=target)
-        keys = [event for event in self.events() if event.type == X.KeyPress]
-        self.assertTrue(keys[1].state & X.ShiftMask)
-        self.assertEqual(self.d.keycode_to_keysym(keys[1].detail, 1), XK.XK_exclam)
+        for keys in (["Shift_L", "exclam"], ["exclam"]):
+            self.backend.chord(keys, target=target)
+            pressed = [event for event in self.events() if event.type == X.KeyPress]
+            self.assertEqual(len(pressed), 2)
+            self.assertTrue(pressed[1].state & X.ShiftMask)
+            self.assertEqual(self.d.keycode_to_keysym(pressed[1].detail, 1), XK.XK_exclam)
 
     def test_focus_change_during_chord_releases_the_modifier_and_reports_partial_delivery(self):
         target = self.backend.active()["id"]

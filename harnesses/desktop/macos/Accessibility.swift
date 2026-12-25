@@ -45,6 +45,36 @@ func roleOf(_ node: AXUIElement) -> String? {
     return role
 }
 
+// What a node is, as far as a scan has to know. Nil when it did not say and
+// what it hides could matter.
+struct Kind {
+    var role = ""
+    var subrole = ""
+    var gone = false
+
+    // Some buttons and groups never answer for a subrole. In a native window only a text
+    // field's matters, which may be secure. In a document one may also say it is a dialog.
+    static let plain: Set = ["AXButton", "AXMenuButton", "AXPopUpButton", "AXCheckBox", "AXRadioButton",
+                             "AXImage", "AXStaticText", "AXLink"]
+    static let textual: Set = [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole]
+
+    init?(_ node: AXUIElement, inDocument: Bool) {
+        var value: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &value) {
+        case .success: break
+        case .invalidUIElement: // It went after its parent listed it.
+            gone = true
+            return
+        default: return nil
+        }
+        guard let role = value as? String, role.utf8.count <= 128 else { return nil }
+        let vouched = inDocument ? Self.plain.contains(role) : !Self.textual.contains(role)
+        guard let subrole = subroleOf(node) ?? (vouched ? "" : nil) else { return nil }
+        self.role = role
+        self.subrole = subrole
+    }
+}
+
 func secure(_ node: AXUIElement) -> Bool {
     guard let subrole = subroleOf(node) else { return true }
     return subrole == kAXSecureTextFieldSubrole
@@ -134,7 +164,9 @@ extension Desktop {
         while !pending.isEmpty, remaining > 0, controls.count < 100, ContinuousClock.now < end {
             let node = pending.removeLast()
             remaining -= 1
-            guard let role = roleOf(node), let subrole = subroleOf(node) else { clipped = true; continue }
+            guard let kind = Kind(node, inDocument: false) else { clipped = true; continue }
+            if kind.gone { continue }
+            let role = kind.role, subrole = kind.subrole
             // Web content needs document identity, viewport clipping and hit testing.
             if role == "AXWebArea" || subrole == kAXSecureTextFieldSubrole { continue }
             let control = Control(node, role: role)
@@ -219,7 +251,8 @@ extension Desktop {
             attribute(window, kAXModalAttribute) as? Bool == true {
             facts["dialog"] = subrole.isEmpty ? "modal" : subrole
         }
-        if ContinuousClock.now < end, let sheets = attribute(window, "AXSheets") as? [AXUIElement], !sheets.isEmpty {
+        // The sheet itself can be the focused window.
+        if roleOf(window) == kAXSheetRole || (try? sheet(in: window, until: end)) != nil {
             facts["dialog"] = kAXSheetRole
         }
         if ContinuousClock.now < end, let field = element(app, kAXFocusedUIElementAttribute), !secure(field) {

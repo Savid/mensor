@@ -31,6 +31,8 @@ pub enum Item {
     Step {
         seen: u64,
         content: Vec<Block>,
+        #[serde(default)]
+        stop: String,
     },
     Call {
         hand: String,
@@ -96,14 +98,26 @@ impl Entry {
         let Item::Step { content, .. } = &self.item else {
             return String::new();
         };
-        content
+        let said: Vec<&str> = content
             .iter()
             .filter_map(|b| match b {
                 Block::Text { text } => Some(text.as_str()),
                 _ => None,
             })
-            .collect::<Vec<_>>()
-            .join("\n")
+            .collect();
+        plain(&said.join("\n"))
+    }
+
+    /// Why a step is not all its model had to say, if it is not.
+    pub fn cut_off(&self) -> Option<&'static str> {
+        let Item::Step { stop, .. } = &self.item else {
+            return None;
+        };
+        match stop.as_str() {
+            "max_tokens" => Some("its reply was cut off, too long for its model"),
+            "refusal" => Some("its model declined to go on"),
+            _ => None,
+        }
     }
 
     /// The tools a step asks for.
@@ -151,10 +165,15 @@ impl Entry {
             Item::Prompt { text, .. } => format!("prompt: {text}"),
             Item::Step { .. } => {
                 let (said, uses) = (self.said(), self.uses());
+                let how = self
+                    .cut_off()
+                    .map_or_else(String::new, |why| format!(" ({why})"));
                 match (said.is_empty(), uses.is_empty()) {
-                    (_, true) => format!("said: {said}"),
+                    (_, true) => format!("said{how}: {said}"),
                     (true, false) => format!("asked for {}", uses.join(", ")),
-                    (false, false) => format!("said: {said}\nand asked for {}", uses.join(", ")),
+                    (false, false) => {
+                        format!("said{how}: {said}\nand asked for {}", uses.join(", "))
+                    }
                 }
             }
             Item::Call {
@@ -208,7 +227,7 @@ impl Entry {
             },
             Item::Ended {} => self.kind.clone(),
         };
-        format!("#{} {}", self.index, body.replace('\n', "\n  "))
+        format!("#{} {}", self.index, plain(&body).replace('\n', "\n  "))
     }
 }
 
@@ -231,6 +250,19 @@ fn outcome_of(outcome: &Value) -> String {
         (how, Value::String(why)) => format!("{}: {why}", how.replace('_', " ")),
         (how, v) => format!("{}: {v}", how.replace('_', " ")),
     }
+}
+
+/// `text` with every line break a `\n` and no other control character but a tab, so that none of it can pass for a line
+/// of the harness's own.
+fn plain(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .chars()
+        .filter_map(|c| match c {
+            '\n' | '\t' => Some(c),
+            '\r' | '\x0b' | '\x0c' | '\u{85}' | '\u{2028}' | '\u{2029}' => Some('\n'),
+            c => (!c.is_control()).then_some(c),
+        })
+        .collect()
 }
 
 /// `text` as one printable line of at most `max` characters: control characters and line breaks become spaces.

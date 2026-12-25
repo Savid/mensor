@@ -79,6 +79,7 @@ def serve(scenario):
         "SelectDevices": ("o a{sv}", "o"),
         "NotifyKeyboardKeysym": ("o a{sv} i u", ""),
         "NotifyPointerMotionAbsolute": ("o a{sv} u d d", ""),
+        "NotifyPointerMotion": ("o a{sv} d d", ""),
         "NotifyPointerButton": ("o a{sv} i u", ""),
         "NotifyPointerAxisDiscrete": ("o a{sv} u i", ""),
     }, "AvailableDeviceTypes")
@@ -213,6 +214,7 @@ class WaylandTest(unittest.TestCase):
     def test_portal_input_maps_to_selected_monitor(self):
         def check(backend):
             self.assertTrue(backend.capture().startswith(b"\x89PNG"))
+            backend.session.mutter = False
             backend.move(480, 640)
             with self.assertRaises(ValueError):
                 backend.move(1280, 0)
@@ -230,6 +232,35 @@ class WaylandTest(unittest.TestCase):
             ["NotifyKeyboardKeysym", 97, 1], ["NotifyKeyboardKeysym", 97, 0],
             ["NotifyPointerAxisDiscrete", 0, -1], ["Close"],
         ])
+
+    def test_a_scaled_gnome_monitor_gets_the_rest_of_the_way_as_a_relative_step(self):
+        # Mutter lands an absolute 639, 320 at 319.5, 160 on this 2x monitor.
+        def check(backend):
+            backend.capture()
+            backend.move(1000, 320)
+            # A detour under a held button would draw a line of its own.
+            backend.button("left", True)
+            backend.move(1040, 300)
+            backend.button("left", False)
+        node, events = self.session(Wayland(), check)
+        self.assertEqual(events[5:-1], [
+            ["NotifyPointerMotionAbsolute", node, 639., 320.], ["NotifyPointerMotion", 180.5, 0.],
+            ["NotifyPointerButton", 272, 1], ["NotifyPointerMotion", 20., -10.], ["NotifyPointerButton", 272, 0]])
+
+    def test_only_a_stream_that_has_worked_is_ended_by_a_failed_frame(self):
+        # Ending it asks a person for permission again.
+        def check(backend):
+            frame = type(backend).capture.__globals__
+            with patch.dict(frame, _frame=Mock(side_effect=RuntimeError)):
+                with self.assertRaisesRegex(RuntimeError, "check PipeWire"):
+                    backend.capture()
+                self.assertIsNotNone(backend.session)
+            backend.capture()
+            with patch.dict(frame, _frame=Mock(side_effect=RuntimeError)):
+                with self.assertRaisesRegex(RuntimeError, "another screenshot"):
+                    backend.capture()
+            self.assertIsNone(backend.session)
+        self.session(Wayland(), check)
 
 
 if __name__ == "__main__":

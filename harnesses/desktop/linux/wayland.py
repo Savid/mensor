@@ -1,8 +1,11 @@
 """One monitor via the XDG portals, or the private headless Mutter fixture."""
 
 import contextlib
+import errno
+import functools
 import os
 import secrets
+import shutil
 import struct
 import subprocess
 import time
@@ -73,6 +76,10 @@ class _Portal:
         self.handle = None
         self.subscription = None
         self.closed = False
+        # Whose portal this is decides how it reads a position.
+        self.mutter, = self.bus.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
+            _V("(s)", ("org.gnome.Mutter.ScreenCast",)), None, Gio.DBusCallFlags.NONE, 3000, None).unpack()
         deadline = time.monotonic() + 55
         owner = _CAST if read_only else _REMOTE
         session = _request(
@@ -93,7 +100,7 @@ class _Portal:
             result = _request(self.bus, deadline, owner, "Start", "os",
                               self.handle, "")
             if not read_only and result.get("devices", 0) & 3 != 3:
-                raise RuntimeError("keyboard and pointer permission required")
+                raise RuntimeError("input was not shared, turn on Allow Remote Interaction in the permission dialog")
             if len(result.get("streams", [])) != 1:
                 raise RuntimeError("select one monitor in the desktop portal")
             self.node, properties = result["streams"][0]
@@ -130,7 +137,7 @@ class _Portal:
 
     def notify(self, event, *args):
         signature = {
-            "PointerMotionAbsolute": "udd", "PointerButton": "iu",
+            "PointerMotionAbsolute": "udd", "PointerMotion": "dd", "PointerButton": "iu",
             "PointerAxisDiscrete": "ui", "KeyboardKeysym": "iu"
         }[event]
         if event == "PointerMotionAbsolute":
@@ -242,6 +249,16 @@ def _frame(session):
             os.close(fd)
 
 
+@functools.cache
+def _need_gstreamer():
+    for program in ("gst-launch-1.0", "gst-inspect-1.0"):
+        if not shutil.which(program):
+            raise FileNotFoundError(errno.ENOENT, "missing", program)
+    for element in ("pipewiresrc", "videoconvert", "pngenc"):
+        if subprocess.run(["gst-inspect-1.0", "--exists", element], timeout=5).returncode:
+            raise RuntimeError(f"missing GStreamer element {element}")
+
+
 def _private_display():
     if (os.path.exists("/.dockerenv") and os.environ.get("WAYLAND_DISPLAY") == "wayland-test"
             and os.environ.get("XDG_RUNTIME_DIR") == "/tmp/xdg"):
@@ -266,8 +283,12 @@ class Wayland:
         self.read_only = read_only
         self.session = None
         self.pixels = None
+        self.shown = False
+        self.at = None
+        self.pressed = False
 
     def status(self):
+        _need_gstreamer()
         info = dict(backend="mutter-test" if self.private else "wayland")
         if self.pixels:
             info.update(width=self.pixels[0], height=self.pixels[1])
@@ -301,13 +322,15 @@ class Wayland:
         if self.session is None:
             if not connect:
                 raise RuntimeError("take a screenshot before input")
+            _need_gstreamer()
             try:
                 self.session = (_Mutter if self.private else _Portal)(self.read_only)
             except (GLib.Error, KeyError, TypeError):
                 raise RuntimeError("Wayland desktop session unavailable") from None
+            self.shown = False
         self._pump()
         if self.session.closed:
-            raise RuntimeError("desktop session closed, restart the harness")
+            raise RuntimeError("the screen is no longer shared, release and take a screenshot to ask again")
         return self.session
 
     def capture(self):
@@ -315,8 +338,13 @@ class Wayland:
         session = self._active(connect=True)
         try:
             png = _frame(session)
-        except GLib.Error:
-            raise RuntimeError("desktop capture unavailable") from None
+        except (GLib.Error, RuntimeError):
+            if not self.shown:
+                raise RuntimeError("no picture from the shared monitor, check PipeWire") from None
+            # A monitor that changed its mode or scale ends the stream for good.
+            self.close()
+            raise RuntimeError("screen capture ended, take another screenshot to start it again") from None
+        self.shown = True
         width, height = struct.unpack(">II", png[16:24])
         if not 0 < width * height <= 32_000_000:
             raise RuntimeError("monitor exceeds 32 megapixels")
@@ -340,13 +368,29 @@ class Wayland:
         logical = self.pixels if self.private else self.session.logical
         if not logical or min(logical) <= 0:
             raise RuntimeError("portal did not supply monitor geometry")
-        self._send("PointerMotionAbsolute", x * logical[0] / w, y * logical[1] / h)
+        lx, ly = x * logical[0] / w, y * logical[1] / h
+        if self.private or not self.session.mutter:
+            self._send("PointerMotionAbsolute", lx, ly)
+        elif self.pressed:
+            # A drag goes on from where it is, without the detour below.
+            self._send("PointerMotion", lx - self.at[0], ly - self.at[1])
+        else:
+            # The portal means logical units and refuses any past the logical size, but Mutter
+            # divides what it is given by the scale again. Go as far as that reaches, then on
+            # with a relative step, which both take as logical.
+            ax, ay = min(x, logical[0] - 1), min(y, logical[1] - 1)
+            self._send("PointerMotionAbsolute", ax, ay)
+            step = lx - ax * logical[0] / w, ly - ay * logical[1] / h
+            if any(step):
+                self._send("PointerMotion", *step)
+        self.at = lx, ly
         time.sleep(.025)
 
     def button(self, name, pressed):
         code = {"left": 272, "right": 273, "middle": 274}.get(name)
         if code is None:
             raise ValueError("unknown mouse button")
+        self.pressed = pressed
         self._send("PointerButton", code, pressed)
 
     def scroll(self, dx, dy):
@@ -359,7 +403,7 @@ class Wayland:
         symbol = (Gdk.unicode_to_keyval(ord(name)) if len(name) == 1
                   else Gdk.keyval_from_name(name))
         if not symbol or symbol == 0xffffff:
-            raise ValueError("unknown key")
+            raise ValueError(f"unknown key {name!r}, use an XKB name such as Return, Page_Down or F5")
         return symbol
 
     def key(self, name, pressed):
@@ -382,11 +426,14 @@ class Wayland:
         if not self.private or self.read_only or not foreground or not validate:
             raise ValueError("Mutter insert needs a verified input target")
         if not text or not all(" " <= char <= "~" for char in text):
-            raise ValueError("Mutter insert needs a single printable ASCII line")
+            raise ValueError("Mutter insert takes one line of printable ASCII, for other text use type on an editable control")
 
         def tap(symbol):
-            self.key(symbol, True)
-            self.key(symbol, False)
+            # The press can arrive even when its acknowledgement does not.
+            try:
+                self.key(symbol, True)
+            finally:
+                self.key(symbol, False)
 
         validate()
         if time.monotonic() >= deadline:

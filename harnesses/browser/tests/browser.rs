@@ -165,6 +165,15 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
             "<select aria-label=\"Fruit\" onchange=\"document.title = value\"><option>Apple</option>\
              <option>Pear</option></select><input aria-label=\"Day\" type=\"date\">",
         )),
+        // Controls as many a web app makes them: of plain elements, known by their pointer.
+        "/app" => ok(page(
+            "App",
+            "<span id=\"chips\"><b>Fig</b> <b>Plum</b></span>\
+             <input aria-label=\"Tags\" onkeydown=\"if (event.key == 'Backspace' && !value) \
+             document.getElementById('chips').lastElementChild.remove()\">\
+             <div style=\"cursor: pointer\" onclick=\"document.title = 'Chosen'\"><i>Choice</i></div>\
+             <div style=\"cursor: pointer; visibility: hidden\">Unseen</div>",
+        )),
         "/frame" => ok(page(
             "Framed",
             &format!("<h1>Framed</h1><iframe src=\"http://localhost:{port}/elsewhere\"></iframe>"),
@@ -198,6 +207,91 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
              <i style=\"position: absolute; inset: 0\" onclick=\"this.textContent = 'Took it'\">Lid</i></div>"
                 .to_owned(),
         ),
+        // A page, and a frame of another site, that give the names a script relies on a meaning of their own.
+        "/renames" => ok(page(
+            "Renames",
+            &format!(
+                "<script>class Node {{}} class Event {{ constructor() {{ throw 'no'; }} }}</script>\
+                 <select aria-label=\"Size\" onchange=\"document.title = value\"><option>S</option><option>L</option></select>\
+                 <div style=\"position: relative; width: 200px\"><button>Buy</button>\
+                 <i style=\"position: absolute; inset: 0\">Ad</i></div>\
+                 <iframe style=\"display: block; border: 0; width: 300px; height: 150px\" \
+                 src=\"http://localhost:{port}/shrinks\"></iframe>\
+                 <button style=\"display: block; width: 300px; height: 300px\" \
+                 onclick=\"document.title = 'Paid'\">Pay</button>"
+            ),
+        )),
+        "/shrinks" => ok(page(
+            "Shrinks",
+            "<script>class Node {} Object.defineProperty(window, 'innerHeight', {value: 30})</script>\
+             <button style=\"width: 200px; height: 90px\" onclick=\"this.textContent = 'Closed'\">Close</button>",
+        )),
+        // Controls that are not what they were once the pointer or the focus comes.
+        "/shifts" => ok(page(
+            "Shifts",
+            "<div style=\"position: relative; width: 200px\">\
+             <button onmouseenter=\"document.getElementById('late').hidden = false\">Save</button>\
+             <b id=\"late\" hidden style=\"position: absolute; inset: 0\">Delete all</b></div>\
+             <div style=\"position: relative; width: 200px\"><button>Remove</button>\
+             <i style=\"position: absolute; inset: 0\" onclick=\"confirm('Remove it?')\"></i></div>\
+             <input aria-label=\"Search\" onfocus=\"document.querySelector('textarea').focus()\">\
+             <textarea aria-label=\"Notes\">long notes</textarea>\
+             <input aria-label=\"Code\" oninput=\"value = value[0]; document.getElementById('drop').focus()\">\
+             <button id=\"drop\" onclick=\"document.title = 'Dropped'\">Drop</button>\
+             <button disabled>Off</button><a href=\"/\">Away</a>",
+        )),
+        // An app that moves within its page and then asks for what to show there.
+        "/routes" => ok(page(
+            "Routes",
+            "<a href=\"/a\" onclick=\"event.preventDefault(); history.pushState(1, '', '/a'); \
+             fetch('/slow').then(() => { document.querySelector('h1').textContent = 'View A'; })\">Go</a><h1>Home</h1>\
+             <button onclick=\"fetch('/never')\">Poll</button>\
+             <button onclick=\"fetch('/never'); location = '/slow'\">Leave</button>\
+             <button onclick=\"setTimeout(() => { document.querySelector('h1').textContent = 'Placed'; }, 700); \
+             setTimeout(() => confirm('Sure?'), 1800)\">Order</button>",
+        )),
+        "/slow" => {
+            std::thread::sleep(Duration::from_millis(700));
+            ok(page("Slow", "<h1>Slow</h1>"))
+        }
+        "/never" => {
+            std::thread::sleep(Duration::from_mins(1));
+            ok(String::new())
+        }
+        "/hangs" => ok(page(
+            "Hangs",
+            &format!("<button>Go</button><iframe src=\"http://localhost:{port}/spins\"></iframe>"),
+        )),
+        "/spins" => ok(page("Spins", "<script>setTimeout(() => { for (;;); }, 200)</script>")),
+        "/stuck" => ok(page("Stuck", "<h1>Readable</h1><img src=\"/never\">")),
+        // As the pointer comes, something above the link puts an advert where that was.
+        "/lazy" => ok(page(
+            "Lazy",
+            "<style>* { overflow-anchor: none; margin: 0 } div, a { display: block; height: 40px }</style>\
+             <div style=\"height: 3000px\"></div><div id=\"late\" style=\"height: 0\"></div>\
+             <a href=\"#ad\">Ad</a><a href=\"#guide\" \
+             onmouseenter=\"document.getElementById('late').style.height = '40px'\">Guide</a><div style=\"height: 3000px\"></div>",
+        )),
+        "/upload" => ok(page(
+            "Upload",
+            "<input type=\"file\" aria-label=\"Photo\" onchange=\"document.title = files[0].name\">\
+             <input type=\"file\" multiple hidden onchange=\"document.title = \
+             [...files].map(file => file.name + ' ' + file.size)\">\
+             <button onclick=\"document.querySelector('[hidden]').click()\">Attach</button>",
+        )),
+        // More than one reply shows, and what a button on it opens comes at its end.
+        "/shop" => ok(page(
+            "Shop",
+            &format!(
+                "<button onclick=\"document.body.insertAdjacentHTML('beforeend', \
+                 '<div role=dialog aria-label=Confirm><button>Yes, delete</button></div>')\">Delete</button>\
+                 <button>Idle</button><ul>{}</ul><p>The very end</p>",
+                (0..900)
+                    .map(|n| format!("<li><a href=\"/item/{n}\">Item {n}</a></li>"))
+                    .collect::<Vec<_>>()
+                    .concat()
+            ),
+        )),
         "/confirm" => ok(page(
             "Confirm",
             "<h1 id=\"h\">Not yet</h1><button onclick=\"document.getElementById('h').textContent = \
@@ -386,7 +480,11 @@ fn a_page_is_read_filled_in_and_shown() {
             .contains("heading \"Elsewhere\"")
     );
     h.ok("open", json!({"url": format!("{site}/frame")}));
-    h.ok("open", json!({"url": "data:text/html,<h1>Data</h1>"}));
+    // Drawn whole, a page as wide as this takes the browser down with it.
+    let wide = "data:text/html,<p tabindex=0 style='width: 2000000px; height: 2000px'>Wide";
+    let page = h.ok("open", json!({"url": wide}));
+    h.ok("screenshot", json!({"full": true}));
+    h.ok("screenshot", json!({"ref": ref_of(&page, "]: Wide")}));
 }
 
 #[test]
@@ -450,10 +548,11 @@ fn eval_runs_is_stopped_past_its_time_and_a_dead_browser_starts_again() {
     let profile = TestDir::new("profile-eval");
     let needle = profile.path().display().to_string();
     let mut h = Harnessed::new("eval", json!({"profile": needle}));
-    assert_eq!(
-        h.ok("eval", json!({"js": "1 + 2"})).lines().last(),
-        Some("3")
-    );
+    // What one declares is not in the way of the next.
+    for _ in 0..2 {
+        let summed = h.ok("eval", json!({"js": "const a = 1; a + 2 // three"}));
+        assert_eq!(summed.lines().last(), Some("3"));
+    }
     assert!(
         h.ok("eval", json!({"js": "Promise.resolve({a: [1]})"}))
             .ends_with("{\"a\":[1]}\n")
@@ -554,7 +653,7 @@ fn moving_within_a_page_is_quick_and_wait_reads_all_of_it() {
     let long = h.expect(Reason::Done, "open", json!({"url": format!("{site}/long")}));
     assert!(!long.view.contains("End marker"), "the page was not cut");
     assert!(long.facts["shown"].as_u64() < long.facts["lines"].as_u64());
-    h.ok("wait", json!({"text": "End marker", "timeout_ms": 2000}));
+    h.ok("wait", json!({"text": "End marker"}));
     // Nor is what a long name or a long text would be cut to.
     assert!(
         long.view.contains("past the text's cut"),
@@ -562,7 +661,7 @@ fn moving_within_a_page_is_quick_and_wait_reads_all_of_it() {
     );
     for text in ["past the link's cut", "past the text's cut"] {
         let whole = "word ".to_owned() + text;
-        h.ok("wait", json!({"text": whole, "timeout_ms": 2000}));
+        h.ok("wait", json!({"text": whole}));
     }
     h.expect(
         Reason::Bound,
@@ -667,6 +766,284 @@ fn a_click_says_what_took_it_and_wait_reads_a_line_as_a_person_does() {
         "wait",
         json!({"text": "button", "timeout_ms": 300}),
     );
+}
+
+#[test]
+fn plain_elements_that_act_as_controls_are_used_as_controls() {
+    needs_chromium();
+    let (mut h, port) = start("app", json!({}));
+    let page = h.ok(
+        "open",
+        json!({"url": format!("http://127.0.0.1:{port}/app")}),
+    );
+    // An empty field that takes a Backspace as a wish to remove its last tag loses none.
+    let tags = ref_of(&page, "textbox \"Tags\"");
+    for text in ["kiwi", "", "lime"] {
+        let typed = h.ok("type", json!({"ref": tags, "text": text}));
+        assert!(typed.contains("- text: Fig Plum\n"), "{typed}");
+        assert_eq!(typed.contains("value="), !text.is_empty(), "{typed}");
+    }
+    assert!(page.matches("clickable").count() == 1, "{page}");
+    let chosen = h.ok("click", json!({"ref": ref_of(&page, "clickable")}));
+    assert!(chosen.starts_with("tab t1: \"Chosen\""), "{chosen}");
+}
+
+#[test]
+fn a_page_that_renames_what_a_script_relies_on_misleads_no_action() {
+    needs_chromium();
+    let (mut h, port) = start("renames", json!({}));
+    let page = h.ok(
+        "open",
+        json!({"url": format!("http://127.0.0.1:{port}/renames")}),
+    );
+    let chosen = h.ok("click", json!({"ref": ref_of(&page, "option \"L\"")}));
+    assert!(chosen.starts_with("tab t1: \"L\""), "{chosen}");
+    let missed = h.expect(
+        Reason::Done,
+        "click",
+        json!({"ref": ref_of(&page, "button \"Buy\"")}),
+    );
+    let detail = &missed.stopped.detail;
+    assert!(detail.contains("landed on <i> \"Ad\""), "{detail}");
+    // The frame says it is smaller than it is, which would put the click on what is under it.
+    let closed = h.ok("click", json!({"ref": ref_of(&page, "button \"Close\"")}));
+    assert!(closed.contains("button \"Closed\""), "{closed}");
+}
+
+#[test]
+fn an_action_says_done_only_of_what_it_was_asked() {
+    needs_chromium();
+    let (mut h, port) = start("shifts", json!({}));
+    let page = h.ok(
+        "open",
+        json!({"url": format!("http://127.0.0.1:{port}/shifts")}),
+    );
+    let on = |name: &str| ref_of(&page, &format!("\"{name}\""));
+    let saved = h.expect(Reason::Done, "click", json!({"ref": on("Save")}));
+    let detail = &saved.stopped.detail;
+    assert!(detail.contains("landed on <b id=\"late\">"), "{detail}");
+    // Of a click that missed and one that opened a dialog, the dialog is what the caller must answer.
+    let asked = h.expect(Reason::Changed, "click", json!({"ref": on("Remove")}));
+    let detail = &asked.stopped.detail;
+    assert!(
+        detail.contains("\"Remove it?\"") && detail.contains("landed on <i>"),
+        "{detail}"
+    );
+    h.ok("dialog", json!({}));
+
+    let mut refused = |cmd: &str, input: Value| {
+        let reply = h.expect(Reason::Refused, cmd, input);
+        reply.stopped.detail
+    };
+    let moved = refused("type", json!({"ref": on("Search"), "text": "pear"}));
+    assert!(moved.contains("moved the focus") && moved.contains("<textarea>"));
+    assert!(refused("type", json!({"ref": on("Away"), "text": "x"})).contains("takes no text"));
+    assert!(refused("click", json!({"ref": on("Off")})).contains("is disabled"));
+
+    let code = json!({"ref": on("Code"), "text": "12", "submit": true});
+    let typed = h.expect(Reason::Changed, "type", code);
+    let detail = &typed.stopped.detail;
+    assert!(detail.contains("Enter not pressed") && detail.contains("id=\"drop\""));
+    let view = h.ok("snapshot", json!({}));
+    assert!(view.starts_with("tab t1: \"Shifts\""), "{view}");
+    assert!(view.contains("\"Notes\" value=\"long notes\""), "{view}");
+    // A `type` that was refused leaves nothing selected for the next key to replace.
+    let search = json!({"ref": on("Search"), "text": "pear"});
+    h.expect(Reason::Refused, "type", search);
+    let keyed = h.ok("key", json!({"key": "z"}));
+    assert!(keyed.contains("long notes"), "{keyed}");
+    let more = json!({"ref": on("Notes"), "text": " more", "append": true});
+    let longer = h.ok("type", more);
+    assert!(longer.contains("long notes more\""), "{longer}");
+    let short = h.expect(
+        Reason::Done,
+        "type",
+        json!({"ref": on("Code"), "text": "12"}),
+    );
+    assert!(short.stopped.detail.contains("now holds \"1\""));
+
+    let lazy = h.ok(
+        "open",
+        json!({"url": format!("http://127.0.0.1:{port}/lazy")}),
+    );
+    let guide = json!({"ref": ref_of(&lazy, "\"Guide\"")});
+    let followed = h.expect(Reason::Done, "click", guide);
+    assert!(
+        followed
+            .view
+            .contains(&format!("url: http://127.0.0.1:{port}/lazy#guide\n")),
+        "{}",
+        followed.view
+    );
+}
+
+#[test]
+fn an_action_shows_what_it_led_to_and_waits_for_nothing_endless() {
+    needs_chromium();
+    let (mut h, port) = start("routes", json!({}));
+    let site = format!("http://127.0.0.1:{port}");
+    let page = h.ok("open", json!({"url": format!("{site}/routes")}));
+    let went = json!({"ref": ref_of(&page, "link \"Go\"")});
+    let gone = h.expect(Reason::Done, "click", went);
+    assert_eq!(gone.stopped.detail, "");
+    let gone = gone.view;
+    assert!(
+        gone.contains(&format!("url: {site}/a\n")) && gone.contains("\"View A\""),
+        "{gone}"
+    );
+
+    let started = Instant::now();
+    let poll = json!({"ref": ref_of(&page, "button \"Poll\"")});
+    let polled = h.expect(Reason::Done, "click", poll);
+    let detail = &polled.stopped.detail;
+    assert!(detail.contains("still fetching"), "{detail}");
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    // What a `wait` saw on its way to a dialog is still to be told.
+    let order = json!({"ref": ref_of(&page, "button \"Order\"")});
+    h.ok("click", order);
+    h.expect(
+        Reason::Changed,
+        "wait",
+        json!({"text": "Never on the page"}),
+    );
+    let placed = h.ok("dialog", json!({}));
+    assert!(!placed.contains("nothing on the page"), "{placed}");
+
+    // A page that takes its time is waited for, and what the last one asked for is not.
+    let leave = json!({"ref": ref_of(&page, "button \"Leave\"")});
+    let left = h.expect(Reason::Done, "click", leave);
+    assert!(left.view.contains("heading \"Slow\""), "{}", left.view);
+    assert_eq!(left.stopped.detail, "");
+
+    // An image that never comes holds up a page that can be read for a few seconds, not for all the time there is.
+    let started = Instant::now();
+    let stuck = h.expect(
+        Reason::Bound,
+        "open",
+        json!({"url": format!("{site}/stuck")}),
+    );
+    assert!(stuck.view.contains("\"Readable\""), "{}", stuck.view);
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    // Nor does a frame of another site that hangs hold up the page around it.
+    h.ok("open", json!({"url": format!("{site}/hangs")}));
+    std::thread::sleep(Duration::from_millis(400));
+    let started = Instant::now();
+    let page = h.ok("snapshot", json!({}));
+    assert!(page.contains("could not be read"), "{page}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn a_file_is_given_to_the_input_that_asks_for_it() {
+    needs_chromium();
+    let (mut h, port) = start("upload", json!({}));
+    let files = TestDir::new("upload-files");
+    let path = |name: &str| files.path().join(name).display().to_string();
+    std::fs::write(path("one.txt"), "one").unwrap();
+    std::fs::write(path("three.txt"), "three").unwrap();
+    let page = h.ok(
+        "open",
+        json!({"url": format!("http://127.0.0.1:{port}/upload")}),
+    );
+    h.expect(
+        Reason::Refused,
+        "upload",
+        json!({"paths": [path("one.txt")]}),
+    );
+
+    let photo = ref_of(&page, "\"Photo\"");
+    let given = h.ok("upload", json!({"ref": photo, "paths": [path("one.txt")]}));
+    assert!(given.starts_with("tab t1: \"one.txt\""), "{given}");
+
+    // The button's own input is not on the page to be named.
+    let attach = json!({"ref": ref_of(&page, "\"Attach\"")});
+    let asked = h.expect(Reason::Changed, "click", attach.clone());
+    assert!(asked.stopped.detail.contains("asks for a file"));
+    h.expect(
+        Reason::Refused,
+        "upload",
+        json!({"paths": [path("none.txt")]}),
+    );
+    // The page of another tab has not asked.
+    let one = json!({"paths": [path("one.txt")]});
+    h.ok("open", json!({"url": "about:blank", "new_tab": true}));
+    h.expect(Reason::Refused, "upload", one);
+    h.ok("tab", json!({"id": "t1"}));
+    let both = [path("one.txt"), path("three.txt")];
+    let given = h.ok("upload", json!({"paths": both.clone()}));
+    assert!(
+        given.starts_with("tab t1: \"one.txt 3,three.txt 5\""),
+        "{given}"
+    );
+
+    // Nor has the page that took the place of the one that asked.
+    h.expect(Reason::Changed, "click", attach);
+    h.ok("open", json!({"url": "about:blank"}));
+    h.expect(Reason::Refused, "upload", json!({"paths": both}));
+}
+
+#[test]
+fn an_action_on_a_long_page_shows_what_it_changed_wherever_that_is() {
+    needs_chromium();
+    let (mut h, port) = start("shop", json!({}));
+    let page = h.ok(
+        "open",
+        json!({"url": format!("http://127.0.0.1:{port}/shop")}),
+    );
+    assert!(!page.contains("The very end"));
+    let opened = h.ok("click", json!({"ref": ref_of(&page, "\"Delete\"")}));
+    assert!(
+        opened.contains("+ - dialog \"Confirm\"") && opened.contains("button \"Yes, delete\" [r")
+    );
+    assert!(opened.len() < 600, "{opened}");
+    let idle = json!({"ref": ref_of(&page, "\"Idle\"")});
+    let nothing = h.ok("wait", json!({"text": "Item 899"}));
+    assert!(
+        nothing.contains("nothing on the page is other than in the last reply")
+            && nothing.contains("link \"Item 899\" [r")
+    );
+
+    let found = h.expect(Reason::Done, "find", json!({"text": "item 77"}));
+    assert_eq!(found.facts["found"], 11);
+    assert!(
+        found.view.contains("link \"Item 779\" [r"),
+        "{}",
+        found.view
+    );
+    h.ok(
+        "eval",
+        json!({"js": "document.querySelector('p').textContent = 'New end'"}),
+    );
+    h.ok("find", json!({"text": "New end"}));
+    let told = h.ok("click", idle);
+    assert!(
+        told.contains("+ - text: New end") && told.contains("- - text: The very end"),
+        "{told}"
+    );
+    assert!(h.ok("snapshot", json!({})).contains("\"Item 1\""));
+}
+
+#[test]
+fn a_frame_of_another_origin_on_the_same_site_is_acted_on() {
+    needs_chromium();
+    let (mut h, port) = start("origins", json!({}));
+    // Another port is another origin, whose nodes a script of the page's is not given, though its process is the same.
+    let other = serve();
+    let framed = format!(
+        "document.body.innerHTML = '<iframe src=\"http://127.0.0.1:{other}/card\"></iframe>'"
+    );
+    h.ok(
+        "open",
+        json!({"url": format!("http://127.0.0.1:{port}/elsewhere")}),
+    );
+    h.ok("eval", json!({"js": framed}));
+    let page = h.ok("wait", json!({"text": "Pay"}));
+    let number = ref_of(&page, "textbox \"Number\"");
+    h.ok("type", json!({"ref": number, "text": "44"}));
+    let paid = h.ok("click", json!({"ref": ref_of(&page, "button \"Pay\"")}));
+    assert!(paid.contains("Paid $44.00, 1"), "{paid}");
 }
 
 /// The lines under the frame titled `title`.
@@ -829,7 +1206,10 @@ fn downloads_are_kept_in_the_policys_folder() {
         ]
     );
     assert!(
-        after.contains("downloaded: small.bin") && after.contains("downloaded: big.bin"),
+        ["small.bin", "big.bin"].iter().all(|name| {
+            let saved = downloads.path().join(name).display().to_string();
+            after.contains(&format!("downloaded: {saved}\n"))
+        }),
         "{after}"
     );
 }
