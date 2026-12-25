@@ -200,7 +200,8 @@ does not limit how many sources there are or how often a probe runs.
 so what is followed cannot be read during a wait: wait in shorter stretches, or follow it in a second session too.
 
 A `wait` ends once its caller has gone, and has then passed nothing: the next one tells its lines, and what became of a
-source meanwhile. It ends for a `stop` too, and its reply says that it was cut short.
+source meanwhile. It ends for a `stop` too, and its reply says that it was cut short. A reply that was sent is taken for
+read: if its caller is killed before it reads it, no `wait` tells that again, and `read` still shows the lines.
 
 ## Build and verify
 
