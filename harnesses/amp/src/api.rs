@@ -26,6 +26,8 @@ pub enum Failure {
     TooLong,
     /// The last allowed page still had a successor.
     HistoryLimit,
+    /// Threads came without their labels.
+    NoLabels,
 }
 
 impl Failure {
@@ -34,21 +36,40 @@ impl Failure {
         match self {
             Failure::Unreached(_) => true,
             Failure::Status(code, _) => curl::retriable(*code),
-            Failure::NoKey | Failure::Late | Failure::TooLong | Failure::HistoryLimit => false,
+            Failure::NoKey
+            | Failure::Late
+            | Failure::TooLong
+            | Failure::HistoryLimit
+            | Failure::NoLabels => false,
         }
+    }
+
+    /// Whether Amp answered, and so did nothing. It gives a 503 when it could not check the rate limit.
+    pub fn answered(&self) -> bool {
+        matches!(self, Failure::Status(..=499 | 503, _))
     }
 
     /// One line for the caller.
     pub fn describe(&self) -> String {
         match self {
-            Failure::NoKey => "AMP_API_KEY is not set for the harness".to_owned(),
+            Failure::NoKey => {
+                "AMP_API_KEY was not set when the harness's daemon started: stop it, and start it \
+with the key set"
+                    .to_owned()
+            }
             Failure::Late => "Amp did not answer in the time given".to_owned(),
-            Failure::Unreached(why) => format!("Amp was not reached: {why}"),
+            Failure::Unreached(why) => format!("Amp gave no usable answer: {why}"),
+            Failure::NoLabels => {
+                "AMP_API_KEY may not read labels, so a key's thread cannot be found: it needs \
+amp.api:threads.contents:read"
+                    .to_owned()
+            }
             Failure::HistoryLimit => "message history exceeds the page limit".to_owned(),
             Failure::TooLong => format!("Amp answered more than {ANSWER_MAX} bytes"),
             Failure::Status(400, why) => {
                 format!("Amp refused the request as malformed (400: {why})")
             }
+            Failure::Status(401, why) => format!("Amp refused AMP_API_KEY (401: {why})"),
             Failure::Status(402, why) => {
                 format!("Amp: the token's owner is out of credits (402: {why})")
             }
@@ -72,8 +93,10 @@ pub struct Meta {
     pub created: Option<u64>,
     /// Its direct parent as reported by Amp, if any.
     pub parent: Option<String>,
-    /// Its labels, as Amp keeps them.
-    pub labels: Vec<String>,
+    /// Whether it is archived: its agent is stopped and it takes no message.
+    pub archived: bool,
+    /// Its labels, as Amp keeps them; `None` if the key may not read them.
+    pub labels: Option<Vec<String>>,
 }
 
 impl Meta {
@@ -90,14 +113,12 @@ impl Meta {
             state_at: state["updatedAt"].as_str().and_then(crate::time::parse),
             created: value["createdAt"].as_str().and_then(crate::time::parse),
             parent,
-            labels: value["labels"]
-                .as_array()
-                .map(|l| {
-                    l.iter()
-                        .filter_map(|l| l.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default(),
+            archived: value["archived"] == true,
+            labels: value["labels"].as_array().map(|l| {
+                l.iter()
+                    .filter_map(|l| l.as_str().map(str::to_owned))
+                    .collect()
+            }),
         })
     }
 }
@@ -110,8 +131,6 @@ pub struct Created {
     pub url: String,
     /// The model it runs on, if the API says.
     pub model: Option<String>,
-    /// Its agent mode, if the API says.
-    pub mode: Option<String>,
 }
 
 /// One page of a list, and the cursor of the next.
@@ -167,7 +186,6 @@ impl Api {
                 id,
                 url,
                 model: text("model"),
-                mode: text("agentMode"),
             }),
             _ => Err(Failure::Unreached(
                 "the thread created has no id or url".to_owned(),
@@ -269,10 +287,17 @@ impl Api {
         let (code, body) = curl
             .ask(method, path, body, until, retries, RETRY_DELAY)
             .0?;
-        let answer: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let answer =
+            serde_json::from_slice(&body).or_else(|_| serde_json::from_slice(&mended(&body)));
         if (200..300).contains(&code) {
-            return Ok(answer);
+            return match answer {
+                Err(_) if !body.is_empty() => {
+                    Err(Failure::Unreached("the answer is not JSON".to_owned()))
+                }
+                answer => Ok(answer.unwrap_or(Value::Null)),
+            };
         }
+        let answer = answer.unwrap_or(Value::Null);
         let why = answer["error"].as_str().map_or_else(
             || harness_kit::reply::clip(&String::from_utf8_lossy(&body), 300).to_owned(),
             str::to_owned,
@@ -321,6 +346,34 @@ fn listing(path: &str, limit: u32, cursor: Option<&str>) -> String {
     url
 }
 
+/// `json` with each half of a surrogate pair that stands alone replaced: text cut inside an emoji is written so, as
+/// `"\ud83d"`, and does not parse.
+fn mended(json: &[u8]) -> Vec<u8> {
+    let unit = |at: usize| {
+        let digits = json.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    };
+    let mut out = Vec::with_capacity(json.len());
+    let mut at = 0;
+    while at < json.len() {
+        let paired = || matches!(unit(at + 6), Some(0xDC00..=0xDFFF));
+        let len = match unit(at) {
+            Some(0xD800..=0xDBFF) if paired() => 12,
+            Some(0xD800..=0xDFFF) => {
+                out.extend_from_slice(b"\\ufffd");
+                at += 6;
+                continue;
+            }
+            // An escaped character is no start of an escape.
+            _ if json[at] == b'\\' => 2,
+            _ => 1,
+        };
+        out.extend_from_slice(&json[at..json.len().min(at + len)]);
+        at += len;
+    }
+    out
+}
+
 fn next(answer: &Value) -> Result<Option<String>, Failure> {
     match &answer["nextCursor"] {
         Value::Null => Ok(None),
@@ -331,7 +384,18 @@ fn next(answer: &Value) -> Result<Option<String>, Failure> {
 
 #[cfg(test)]
 mod tests {
-    use super::origin;
+    use super::{mended, origin};
+
+    #[test]
+    fn half_a_surrogate_pair_is_replaced_and_nothing_else_is() {
+        for (json, want) in [
+            (r#""\ud83d\ud83d\ude00\ude00""#, "\u{fffd}\u{1f600}\u{fffd}"),
+            (r#""a \\ud83d path \n""#, "a \\ud83d path \n"),
+        ] {
+            let text: String = serde_json::from_slice(&mended(json.as_bytes())).unwrap();
+            assert_eq!(text, want);
+        }
+    }
 
     #[test]
     fn an_api_gives_its_origin() {

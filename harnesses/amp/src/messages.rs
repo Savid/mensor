@@ -44,7 +44,7 @@ pub struct Tail {
     pub latest: Option<u64>,
     /// The text of the agent's last message after it with text.
     pub reply: String,
-    /// The last tool the agent called after it, and its input.
+    /// The last tool the agent called after it, and its input; empty once the turn has its answer.
     pub tool: String,
     /// The cursor of the page holding the last message sent, to start the next read there.
     pub cursor: Option<String>,
@@ -68,19 +68,30 @@ pub fn tail(api: &Api, entry: &Entry, reported: u64, until: Instant) -> Result<T
     let external = prompt.is_some();
     let answer = prompt.map_or(answer, |i| &answer[i + 1..]);
     let agent = || answer.iter().rev().filter(|m| m["role"] == "assistant");
+    // A note of Amp's own, as of a compaction, may follow the last answer.
+    let end = answer
+        .iter()
+        .rfind(|m| m["role"] != "info")
+        .map_or(End::Pending, |m| end(m, reported));
+    // What the agent did before its answer is over.
+    let tool = if end == End::Answered {
+        String::new()
+    } else {
+        agent().find_map(tool).unwrap_or_default()
+    };
     Ok(Tail {
-        // A note of Amp's own, as of a compaction, may follow the last answer.
-        end: answer
-            .iter()
-            .rfind(|m| m["role"] != "info")
-            .map_or(End::Pending, |m| end(m, reported)),
+        end,
         external,
-        latest: since.iter().filter_map(created_at).max(),
+        latest: since
+            .iter()
+            .filter(|m| m["role"] != "info")
+            .filter_map(created_at)
+            .max(),
         reply: agent()
             .map(text)
             .find(|t| !t.trim().is_empty())
             .unwrap_or_default(),
-        tool: agent().find_map(tool).unwrap_or_default(),
+        tool,
         ..tail
     })
 }

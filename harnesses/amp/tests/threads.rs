@@ -110,23 +110,17 @@ fn a_key_never_starts_a_second_thread_not_again_not_after_a_restart_not_with_the
     // A new daemon on the same session: the ledger gives the thread back without asking Amp.
     let mut amp = open(&dir.0, &fake, empty());
     let asked = fake.state().requests.len();
-    assert_eq!(
-        start(&mut amp, "build-fix")["facts"]["thread"],
-        thread.as_str()
-    );
+    let again = start(&mut amp, "build-fix");
+    assert_eq!(again["facts"]["thread"], thread.as_str());
+    assert!(view(&again).contains("nothing was sent"), "{again}");
     assert_eq!(fake.state().requests.len(), asked);
-    // The same key in another project is refused, not given this thread.
-    let other = json!({"prompt": "p", "project": "acme/app", "key": "build-fix"});
-    assert_eq!(
-        reason(&run(&mut amp, "thread_start", other.clone())),
-        "refused"
-    );
 
     // The ledger lost: the thread is found by its key's label, at the API's host, with its follow-ups.
     std::fs::remove_file(dir.0.join("ledger.json")).unwrap();
     let mut amp = open(&dir.0, &fake, empty());
     let again = start(&mut amp, "build-fix");
     assert_eq!(again["facts"]["thread"], thread.as_str(), "{again}");
+    assert!(view(&again).contains("nothing was sent"), "{again}");
     assert_eq!(
         again["facts"]["url"],
         format!("{}/threads/{thread}", fake.origin())
@@ -139,13 +133,14 @@ fn a_key_never_starts_a_second_thread_not_again_not_after_a_restart_not_with_the
         "the same text later is a new message"
     );
 
-    // The label is the project's and the key's: the key in another project is another thread.
-    std::fs::remove_file(dir.0.join("ledger.json")).unwrap();
-    let mut amp = open(&dir.0, &fake, empty());
-    assert_ne!(
-        run(&mut amp, "thread_start", other)["facts"]["thread"],
-        thread.as_str()
-    );
+    // The key in another project is another thread, with the first in the ledger and with it lost.
+    let other = json!({"prompt": "p", "project": "acme/app", "key": "build-fix"});
+    for _ in 0..2 {
+        let reply = run(&mut amp, "thread_start", other.clone());
+        assert_eq!(reply["facts"]["thread"], "T-fake2", "{reply}");
+        std::fs::remove_file(dir.0.join("ledger.json")).unwrap();
+        amp = open(&dir.0, &fake, empty());
+    }
     assert_eq!(fake.creates(), 2);
 }
 
@@ -185,6 +180,115 @@ fn a_create_whose_answer_was_lost_is_found_by_its_label_not_made_twice() {
 }
 
 #[test]
+fn a_start_with_no_answer_holds_its_key_and_its_place_until_its_thread_appears() {
+    let fake = Fake::start();
+    let dir = Dir::new("unanswered");
+    let two = || json!({"max_threads": 2, "max_concurrent": 1});
+    let unlisted = || fake.fail("GET /user/threads", Trouble::Page(json!({"threads": []})));
+    let mut amp = open(&dir.0, &fake, two());
+    let settled = started(&mut amp, "s");
+    fake.answer(&settled, "done");
+    run(&mut amp, "thread_wait", json!({}));
+    unlisted();
+    fake.fail("POST /threads", Trouble::Lost);
+    unlisted();
+    let reply = start(&mut amp, "u");
+    assert_eq!(reason(&reply), "error", "{reply}");
+    let detail = reply["stopped"]["detail"].as_str().unwrap();
+    assert!(detail.contains("may have started"), "{detail}");
+
+    // Not listed yet: its key starts no second thread, after a restart too, and its places are taken.
+    for policy in [
+        two(),
+        json!({"max_threads": 2}),
+        json!({"max_concurrent": 1}),
+    ] {
+        let mut amp = open(&dir.0, &fake, policy);
+        for key in ["u", "v"] {
+            unlisted();
+            assert_eq!(reason(&start(&mut amp, key)), "refused", "{key}");
+        }
+    }
+    let mut amp = open(&dir.0, &fake, two());
+    assert_eq!(reason(&send(&mut amp, &settled, "more")), "refused");
+    let reply = start(&mut amp, "u");
+    assert_eq!(reply["facts"]["thread"], "T-fake2", "{reply}");
+    assert_eq!(fake.creates(), 2);
+
+    // An answer that says nothing was started frees the key at once.
+    let dir = Dir::new("refused-start");
+    let mut amp = open(&dir.0, &fake, json!({}));
+    for (status, key) in [(400, "w"), (503, "x")] {
+        fake.fail("POST /threads", Trouble::Status(status, "no".into()));
+        assert_eq!(reason(&start(&mut amp, key)), "error");
+        assert_eq!(reason(&start(&mut amp, key)), "done");
+    }
+}
+
+#[test]
+fn a_key_finds_its_own_thread_and_not_one_below_it_that_inherited_its_label() {
+    let fake = Fake::start();
+    let mut sessions = 0;
+    // Each is another session, which has no ledger of the thread.
+    let mut found = || {
+        sessions += 1;
+        let dir = Dir::new(&format!("inherited-{sessions}"));
+        let reply = start(&mut open(&dir.0, &fake, policy()), "p");
+        reply["facts"]["thread"].as_str().unwrap().to_owned()
+    };
+    let root = found();
+    {
+        let mut state = fake.state();
+        let labels = state.threads[0].labels.clone();
+        // It is in a Space, which is its parent and has none of its labels.
+        state.threads[0].body["parentThreadID"] = json!("T-space");
+        state.threads.insert(0, child("T-above", "T-space"));
+        state.threads.extend([
+            fake::Thread {
+                labels: labels.clone(),
+                ..child(&root, "T-child")
+            },
+            fake::Thread {
+                labels,
+                ..child("T-child", "T-grand")
+            },
+        ]);
+    }
+    assert_eq!(found(), root);
+    assert_eq!(fake.creates(), 1);
+
+    // Archived, it is left out, though what it started runs on: the key starts another, and finds that.
+    let archive = |id: &str| {
+        let mut state = fake.state();
+        let thread = state.threads.iter_mut().find(|t| t.id == id).unwrap();
+        thread.archived = true;
+    };
+    archive(&root);
+    let next = found();
+    assert_ne!(next, root);
+    let mut state = fake.state();
+    let newest = state.threads.pop().unwrap();
+    state.threads.insert(0, newest);
+    drop(state);
+    assert_eq!(found(), next);
+    assert_eq!(fake.creates(), 2);
+}
+
+#[test]
+fn a_key_is_not_looked_for_among_threads_without_their_labels() {
+    let fake = Fake::start();
+    let dir = Dir::new("unlabelled");
+    let mut amp = open(&dir.0, &fake, policy());
+    let threads = json!({"threads": [{"id": "T-x", "creatorUserID": "U-1"}]});
+    fake.fail("GET /user/threads", Trouble::Page(threads));
+    let reply = start(&mut amp, "n");
+    assert_eq!(reason(&reply), "error", "{reply}");
+    let detail = reply["stopped"]["detail"].as_str().unwrap();
+    assert!(detail.contains("threads.contents:read"), "{detail}");
+    assert_eq!(fake.creates(), 0);
+}
+
+#[test]
 fn a_thread_starts_private_labelled_and_prefaced_by_the_policy_in_its_project_size_and_sandbox() {
     let fake = Fake::start();
     let dir = Dir::new("body");
@@ -196,8 +300,8 @@ fn a_thread_starts_private_labelled_and_prefaced_by_the_policy_in_its_project_si
     assert_eq!(reason(&reply), "done", "{reply}");
     let facts = &reply["facts"];
     assert_eq!(
-        (&facts["project"], &facts["model"], &facts["agentMode"]),
-        (&json!("acme/web"), &json!("m"), &json!("m"))
+        (&facts["project"], &facts["model"]),
+        (&json!("acme/web"), &json!("m"))
     );
     assert_eq!(facts["state"]["source"], "seen", "{facts}");
     let body = fake.state().threads[0].body.clone();
@@ -293,6 +397,105 @@ fn a_gone_thread_is_reported_once_and_counts_against_no_cap() {
     // A read or a halt of it says it is gone, as does one too long to read.
     let reply = run(&mut amp, "thread_read", json!({"thread": t}));
     assert_eq!(reason(&reply), "changed", "{reply}");
+}
+
+#[test]
+fn a_403_leaves_a_running_thread_and_its_slot_as_they_were() {
+    let fake = Fake::start();
+    let dir = Dir::new("forbidden");
+    let mut amp = open(&dir.0, &fake, json!({"max_concurrent": 1}));
+    let t = started(&mut amp, "a");
+    fake.report(&t, "working", &fake::now());
+    let forbid = |route| fake.fail(route, Trouble::Status(403, "missing scope".into()));
+    forbid("POST /messages");
+    assert_eq!(reason(&send(&mut amp, &t, "more")), "error");
+    forbid("GET /metadata");
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
+    assert_eq!(reason(&reply), "error", "{reply}");
+    let detail = reply["stopped"]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains(&t) && detail.contains("missing scope"),
+        "{detail}"
+    );
+    assert_eq!(reason(&start(&mut amp, "b")), "refused");
+}
+
+#[test]
+fn a_thread_archived_at_work_settles_and_frees_its_slot() {
+    let fake = Fake::start();
+    let dir = Dir::new("archived");
+    let mut amp = open(&dir.0, &fake, json!({"max_concurrent": 1}));
+    let t = started(&mut amp, "a");
+    fake.progress(&t);
+    fake.report(&t, "working", &fake::now());
+    fake.state().threads[0].archived = true;
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    let fact = &reply["facts"]["threads"][0];
+    assert_eq!(
+        (&fact["state"]["value"], &fact["settled"]),
+        (&json!("archived"), &json!(true))
+    );
+    let b = started(&mut amp, "b");
+    // Archived after its answer, it has its answer, though Amp still reports it working.
+    fake.answer(&b, "all done");
+    fake.report(&b, "working", "2026-01-01T00:00:00Z");
+    fake.state().threads[1].archived = true;
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
+    assert_eq!(reason(&reply), "done", "{reply}");
+    // A queued follow-up it never took is not that answer's, and nothing failed.
+    let c = started(&mut amp, "c");
+    send(&mut amp, &c, "then this");
+    fake.state().threads[2].messages.pop();
+    fake.answer(&c, "first part");
+    fake.report(&c, "working", &fake::now());
+    fake.state().threads[2].archived = true;
+    for command in ["thread_wait", "thread_read"] {
+        let input = if command == "thread_read" {
+            json!({"thread": c})
+        } else {
+            json!({"timeout_ms": 1000})
+        };
+        let reply = run(&mut amp, command, input);
+        let detail = reply["stopped"]["detail"].as_str().unwrap();
+        assert!(detail.contains("archived"), "{command}: {reply}");
+    }
+}
+
+#[test]
+fn a_turn_idle_for_a_minute_with_no_answer_settles_incomplete() {
+    let fake = Fake::start();
+    let dir = Dir::new("unspoken");
+    let mut amp = open(&dir.0, &fake, policy());
+    let t = started(&mut amp, "s");
+    let ledger = dir.0.join("ledger.json");
+    let mut kept: Value = serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+    kept["threads"][0]["sent"] = json!(1);
+    std::fs::write(&ledger, kept.to_string()).unwrap();
+    let mut amp = open(&dir.0, &fake, policy());
+    let wait = |amp: &mut Amp| run(amp, "thread_wait", json!({"timeout_ms": 1000}));
+    fake.report(&t, "idle", &fake::now());
+    assert_eq!(reason(&wait(&mut amp)), "bound");
+    fake.report(&t, "idle", "2026-01-01T00:00:00Z");
+    let reply = wait(&mut amp);
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert_eq!(reply["facts"]["threads"][0]["state"]["value"], "incomplete");
+}
+
+#[test]
+fn an_answer_cut_inside_an_emoji_is_read() {
+    let fake = Fake::start();
+    let dir = Dir::new("half-emoji");
+    let mut amp = open(&dir.0, &fake, policy());
+    let t = started(&mut amp, "a");
+    fake.answer(&t, "cut HALF");
+    let page = json!({"messages": fake.messages(&t)}).to_string();
+    fake.fail(
+        "GET /messages",
+        Trouble::Text(page.replace("HALF", "\\ud83d")),
+    );
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
+    assert!(view(&reply).ends_with("cut \u{fffd}"), "{reply}");
 }
 
 #[test]
@@ -482,6 +685,40 @@ fn a_follow_up_sent_again_is_one_message() {
 }
 
 #[test]
+fn a_follow_up_whose_ledger_was_not_saved_is_one_message_when_sent_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = Fake::start();
+    let dir = Dir::new("unsaved");
+    let mut amp = open(&dir.0, &fake, policy());
+    let t = started(&mut amp, "a");
+    let mode = |mode| std::fs::Permissions::from_mode(mode);
+    std::fs::set_permissions(&dir.0, mode(0o500)).unwrap();
+    assert_eq!(reason(&send(&mut amp, &t, "more")), "error");
+    std::fs::set_permissions(&dir.0, mode(0o700)).unwrap();
+    assert_eq!(reason(&send(&mut amp, &t, "more")), "done");
+    assert_eq!(fake.messages(&t).len(), 2);
+}
+
+#[test]
+fn a_finished_turn_shows_its_answer_and_how_long_it_took() {
+    let fake = Fake::start();
+    let dir = Dir::new("finished");
+    let mut amp = open(&dir.0, &fake, policy());
+    let t = started(&mut amp, "a");
+    fake.state().threads[0]
+        .messages
+        .push(json!({"role": "assistant",
+        "content": [{"type": "tool_use", "name": "Bash", "input": {"cmd": "cargo test"}}]}));
+    fake.answer(&t, "All 12 pass.");
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
+    assert!(view(&reply).ends_with("All 12 pass."), "{reply}");
+    // Read later, it took no longer.
+    std::thread::sleep(Duration::from_millis(1100));
+    let took = |reply: Value| reply["facts"]["elapsed_s"].as_u64().unwrap();
+    assert_eq!(took(run(&mut amp, "thread_read", json!({"thread": t}))), 0);
+}
+
+#[test]
 fn a_halt_interrupts_without_sending_a_message_or_claiming_the_turn_has_ended() {
     let fake = Fake::start();
     let dir = Dir::new("halt");
@@ -571,7 +808,7 @@ fn an_idle_cancelled_tool_ends_a_wait_without_an_assistant_reply() {
     // A note of Amp's own after it ends nothing and hides nothing.
     fake.state().threads[0]
         .messages
-        .push(json!({"role": "info", "content": []}));
+        .push(json!({"role": "info", "content": [], "createdAt": "2100-01-01T00:00:00Z"}));
     let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
     assert_eq!(reason(&reply), "done");
     assert!(view(&reply).contains("resumed"));
@@ -840,6 +1077,7 @@ fn child(parent: &str, id: &str) -> fake::Thread {
         state: Some(("working".into(), fake::now())),
         messages: vec![],
         created: fake::now(),
+        archived: false,
     }
 }
 

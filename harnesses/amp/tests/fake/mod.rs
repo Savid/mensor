@@ -24,12 +24,15 @@ pub(crate) struct Thread {
     pub messages: Vec<Value>,
     pub body: Value,
     pub created: String,
+    pub archived: bool,
 }
 
 /// What a request gets instead of its answer.
 pub(crate) enum Trouble {
     /// A successful response with a chosen body, including a page that changes between passes.
     Page(Value),
+    /// A successful response with a body no JSON value can hold.
+    Text(String),
     /// This status and error, with nothing done.
     Status(u16, String),
     /// Done, then the connection closed with no answer.
@@ -203,8 +206,13 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
         .iter()
         .position(|(route, _)| matches(route, &method, &path))
         .map(|at| s.trouble.remove(at).1);
+    let mut raw = None;
     let (status, answer) = match trouble {
         Some(Trouble::Page(value)) => (200, value),
+        Some(Trouble::Text(text)) => {
+            raw = Some(text);
+            (200, Value::Null)
+        }
         Some(Trouble::Status(code, error)) => (code, json!({"error": error})),
         Some(Trouble::Lost) => {
             let _ = route(&mut s, &method, &path, query, &body);
@@ -242,7 +250,7 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
     if let Some((_, delay)) = delay {
         std::thread::sleep(delay);
     }
-    let text = answer.to_string();
+    let text = raw.unwrap_or_else(|| answer.to_string());
     let mut stream = stream;
     let _ = write!(
         stream,
@@ -252,8 +260,8 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
 }
 
 fn meta(t: &Thread) -> Value {
-    let mut m =
-        json!({"id": t.id, "creatorUserID": "U-1", "labels": t.labels, "createdAt": t.created});
+    let mut m = json!({"id": t.id, "creatorUserID": "U-1", "labels": t.labels, "createdAt": t.created,
+            "archived": t.archived});
     if let Some(parent) = t.body.get("parentThreadID") {
         m["parentThreadID"] = parent.clone();
     }
@@ -303,10 +311,11 @@ fn route(s: &mut State, method: &str, path: &str, query: &str, body: &Value) -> 
                 ],
                 body: body.clone(),
                 created: now(),
+                archived: false,
             });
             (
                 201,
-                json!({"thread": {"id": id, "url": format!("https://ampcode.com/threads/{id}"), "model": "m", "agentMode": "m"}}),
+                json!({"thread": {"id": id, "url": format!("https://ampcode.com/threads/{id}"), "model": "m"}}),
             )
         }
         ("POST", ["threads", id, "interrupt"]) => {
@@ -355,7 +364,13 @@ fn route(s: &mut State, method: &str, path: &str, query: &str, body: &Value) -> 
             None => (404, json!({"error": "no thread"})),
         },
         ("GET", ["user", "threads"]) => {
-            let all: Vec<Value> = s.threads.iter().rev().map(meta).collect();
+            let all: Vec<Value> = s
+                .threads
+                .iter()
+                .rev()
+                .filter(|t| !t.archived)
+                .map(meta)
+                .collect();
             let (items, next) = page(&all, query, s.page);
             (200, json!({"threads": items, "nextCursor": next}))
         }

@@ -1,7 +1,8 @@
 //! The threads this session started, kept in `ledger.json` in the session directory (mode 0600) so that a daemon
-//! started again, after a crash or a restart, knows them: a `key` the caller gave once never starts a second
-//! thread, and a follow-up sent again goes under the same idempotency key, which follows from what it has taken.
+//! started again, after a crash or a restart, knows them: a `key` given again finds its thread, and a follow-up sent
+//! again goes under the same idempotency key, which follows from what it has taken.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -13,13 +14,15 @@ const FILE: &str = "ledger.json";
 /// The most threads kept; past it, the oldest settled ones go.
 const KEPT: usize = 200;
 
-/// What this session started, kept in its folder so a key never starts a second thread.
+/// What this session started, kept in its folder so a key used again finds its thread.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Ledger {
     /// When the ledger was begun, ms since the epoch: the session's clock starts here.
     pub began: u64,
     /// The threads started, oldest first.
     pub threads: Vec<Entry>,
+    /// Starts that have had no answer: the label each thread would carry, and when it was asked for.
+    pub unanswered: BTreeMap<String, u64>,
 }
 
 /// A thread this session started.
@@ -35,8 +38,6 @@ pub struct Entry {
     pub project: String,
     /// The model it runs on, if the API said.
     pub model: Option<String>,
-    /// Its agent mode, if the API said.
-    pub mode: Option<String>,
     /// When it was started; ms since the epoch.
     pub started: u64,
     /// When the message it now answers was sent.
@@ -44,7 +45,7 @@ pub struct Entry {
     /// The id of the follow-up it now answers; `None` while it answers its first message.
     pub after: Option<String>,
     /// Accepted sends not yet visible in the transcript. A steer can overtake a queued message.
-    pub pending: std::collections::BTreeSet<String>,
+    pub pending: BTreeSet<String>,
     /// Follow-ups sent.
     pub sends: u32,
     /// The last state seen: `starting` until the agent first reports, then the API's.
@@ -53,6 +54,8 @@ pub struct Entry {
     pub seen: u64,
     /// Whether its turn on the last message sent is over: the thread is waiting for the caller.
     pub settled: bool,
+    /// When it settled.
+    pub ended: u64,
     /// Timestamp of the last report that settled the turn or was shown by a wait.
     pub told: u64,
     /// State timestamp before interrupting a delivered turn. A newer idle can end even a silent turn.
@@ -109,9 +112,11 @@ impl Ledger {
         fs::rename(&tmp, Ledger::path(dir)).map_err(|e| format!("{FILE} cannot be written: {e}"))
     }
 
-    /// Where the thread started under `key` is.
-    pub fn by_key(&self, key: &str) -> Option<usize> {
-        self.threads.iter().position(|e| e.key == key)
+    /// Where the thread started in `project` under `key` is.
+    pub fn by_key(&self, project: &str, key: &str) -> Option<usize> {
+        self.threads
+            .iter()
+            .position(|e| e.key == key && e.project.eq_ignore_ascii_case(project))
     }
 
     /// Where `thread` is.
