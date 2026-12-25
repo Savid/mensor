@@ -1,5 +1,5 @@
 //! A bearer-token HTTP API reached through `curl`: TLS without a crate, and no async runtime. The token and the body go
-//! on its standard input, not in its arguments; every request ends by a deadline and every answer is read to a bound.
+//! on its standard input, not in its arguments, and so does the URL, which may hold a password; every request ends by a deadline and every answer is read to a bound.
 
 use std::fmt::Write as _;
 use std::io::{Read, Write as _};
@@ -115,7 +115,7 @@ impl Curl {
         if self.up.as_ref().is_some_and(|up| !up()) {
             return Err(Failure::Down);
         }
-        let mut config = String::new();
+        let mut config = format!("url = \"{}\"\n", quoted(&format!("{}{path}", self.base)));
         if let Some(token) = &self.token {
             let _ = writeln!(config, "header = \"Authorization: Bearer {token}\"");
         }
@@ -144,7 +144,6 @@ impl Curl {
             .args(["--max-time", &format!("{:.3}", left.as_secs_f64())])
             .args(["--request", method])
             .args(extra)
-            .arg(format!("{}{path}", self.base))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

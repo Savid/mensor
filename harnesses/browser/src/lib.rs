@@ -309,6 +309,8 @@ impl Harness for Browser {
                                  act on, screenshots, tabs and history.";
     const STOPS: &'static str =
         "Close the browser, with every tab. The next command starts another.";
+    // The temporary profile.
+    const SCRATCH: &'static [&'static str] = &["browser"];
 
     fn commands() -> Vec<Spec> {
         [pages(), actions()].concat()
@@ -336,12 +338,12 @@ impl Harness for Browser {
 
     /// Each session's browser has its own temporary profile, unless the policy names one: two browsers on one
     /// persistent profile collide.
-    fn sessions(policy: &Args) -> Sessions {
-        if policy.has("profile") {
+    fn sessions(policy: &Args) -> Result<Sessions, String> {
+        Ok(if policy.has("profile") {
             Sessions::Shared
         } else {
             Sessions::Independent
-        }
+        })
     }
 
     fn open(dir: &Path, policy: &Args) -> Result<Browser, String> {

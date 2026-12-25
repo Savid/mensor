@@ -125,10 +125,9 @@ failed or been interrupted: `mind_wait` says which for your last prompt, and `mi
     // Each daemon starts a host of its own, in a folder of its own, and serves a watch socket of its own; but two
     // sessions' hands act on the same thing when a template's harness does. Each harness is asked once for each policy
     // it runs under, all by one deadline.
-    fn sessions(policy: &Args) -> Sessions {
-        let Ok(policy) = Policy::read(policy, Path::new(".")) else {
-            return Sessions::Shared;
-        };
+    fn sessions(policy: &Args) -> Result<Sessions, String> {
+        let policy = Policy::read(policy, Path::new("."))?;
+        policy.check()?;
         let until = Instant::now() + deployment::SCHEMA;
         let mut asked = Vec::new();
         for harness in policy.hands.iter().flat_map(|h| &h.harnesses) {
@@ -136,16 +135,15 @@ failed or been interrupted: `mind_wait` says which for your last prompt, and `mi
             if asked.contains(&probe) && !harness.share {
                 continue;
             }
-            if deployment::shared(harness, until) {
-                return Sessions::Shared;
+            if deployment::shared(harness, until)? {
+                return Ok(Sessions::Shared);
             }
             asked.push(probe);
         }
-        Sessions::Independent
+        Ok(Sessions::Independent)
     }
 
     fn open(dir: &Path, policy: &Args) -> Result<Mensor, String> {
-        undumpable()?;
         let cwd =
             std::env::current_dir().map_err(|e| format!("cannot tell where this runs: {e}"))?;
         let policy = Policy::read(policy, &cwd)?;
@@ -605,20 +603,6 @@ fn listed(names: &[&str]) -> String {
     } else {
         names.join(", ")
     }
-}
-
-/// Keeps this user's other processes, the commands of the hands that call this harness among them, from reading this
-/// daemon's memory, where the host's token is.
-#[cfg(target_os = "linux")]
-fn undumpable() -> Result<(), String> {
-    use rustix::process::{DumpableBehavior, set_dumpable_behavior};
-    set_dumpable_behavior(DumpableBehavior::NotDumpable)
-        .map_err(|e| format!("cannot close this process to its user's other processes: {e}"))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn undumpable() -> Result<(), String> {
-    Ok(())
 }
 
 /// `bytes` random bytes as hex, from the system's random source.

@@ -306,8 +306,9 @@ fn asked(stream: &mut UnixStream, buffer: &mut [u8]) -> Result<String, (u16, &'s
 
 /// Whether process `pid` runs and has not exited, by its state in `/proc/<pid>/stat`.
 pub(crate) fn alive(pid: u32) -> bool {
-    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => stat,
+    let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+        // The kernel cuts its name at 15 bytes, which may be inside a character.
+        Ok(stat) => String::from_utf8_lossy(&stat).into_owned(),
         // Only these say it is gone: a daemon out of descriptors cannot tell.
         Err(e) => {
             return e.kind() != ErrorKind::NotFound

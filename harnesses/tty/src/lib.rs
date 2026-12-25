@@ -1183,7 +1183,7 @@ included. The next command begins with no program.";
                 "Start a program in a new terminal and wait until it is ready: an integrated bash or zsh at its prompt, anything else once its output goes quiet. bash and zsh are integrated unless plain, so run can report each command's exit status.",
             )
             .field(
-                Field::texts("argv", "The program and its arguments.", ARGV_MAX, (1, ARG_MAX))
+                Field::argv("argv", "The program and its arguments.", ARGV_MAX, (1, ARG_MAX))
                     .required(),
             )
             .field(Field::int("rows", "Rows of the terminal (default 30).", u64::from(ROWS_MIN), u64::from(ROWS_MAX)))
@@ -1226,8 +1226,8 @@ included. The next command begins with no program.";
     }
 
     // Each daemon starts its own shell on its own pseudo-terminal: two sessions never touch each other.
-    fn sessions(_: &Args) -> Sessions {
-        Sessions::Independent
+    fn sessions(_: &Args) -> Result<Sessions, String> {
+        Ok(Sessions::Independent)
     }
 
     fn open(dir: &Path, _: &Args) -> Result<Tty, String> {

@@ -115,7 +115,8 @@ character takes. A program on the alternate screen, as a full-screen one is, lea
 scrolls off its own is in no reply.
 
 The program's exit is waited for on a pidfd (Linux 5.3 and later), with a short bounded retry on older kernels.
-`stop` sends SIGHUP to the program's process group, then SIGKILL to what is left, so background jobs end with it.
+`stop` sends SIGHUP to the program's process group, then SIGKILL to what is left, so background jobs end with it, and so
+does what has moved to a session of its own (`setsid`, a daemon).
 
 ## Building
 

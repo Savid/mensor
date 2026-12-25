@@ -136,8 +136,8 @@ browser, and they would share cookies and logins.
   reply's trace says so). Giving a child fds 3 and 4 takes `unsafe` in Rust, so the pipes are `sh`'s standard input
   and output and `sh` moves them: `exec "$0" "$@" 3<&0 4>&1 </dev/null >/dev/null`; paths reach it only as positional
   parameters. It gets the daemon's whole environment. `stop` asks it to close, then `kill -9 -- -PGID` ends what is left of its
-  group. Its own files are in `<session>/browser`, made 0700, new at each start and removed when it stops; a daemon that is
-  killed leaves them until the next.
+  group. Its own files are in `<session>/browser`, made 0700, new at each start and removed when it stops,
+  or by the kit when the daemon is killed.
 - **CDP.** A writer thread fed by a channel, so a request never blocks on a full pipe, and a reader thread that
   splits NUL-ended messages in linear time. Requests are typed: each names its method and its answer's shape.
 - **The hook.** Every event is first handled on the reader thread, before any action sees it: tabs, documents (a
