@@ -27,6 +27,8 @@ pub struct Window {
     pub locked: bool,
     /// The screen's size in pixels as it is turned now.
     pub size: (u32, u32),
+    /// The top of a visible navigation bar spanning the bottom of the main display.
+    pub navigation_top: Option<u32>,
 }
 
 /// One visible window.
@@ -83,10 +85,13 @@ pub fn parse(text: &str) -> Result<Window, String> {
     let mut window = Window::default();
     let mut size = None;
     let mut in_windows = false;
+    // Focus, app, size and lock screen are said once for each display; the phone's own is display 0.
+    let mut main = true;
     let mut block: Option<Block> = None;
     let mut blocks: Vec<Block> = Vec::new();
-    // The list of windows ended: no window may follow.
-    let mut listed = false;
+    // The line that ended the list of windows: no window may follow, nor that line again, as it does when a title,
+    // which Android writes twice, forged it.
+    let mut ended: Option<&str> = None;
     let mut focus_hash: Option<String> = None;
     let mut headers: Vec<&str> = Vec::new();
     let (mut focuses, mut apps, mut keyguards) = (0, 0, 0);
@@ -94,7 +99,9 @@ pub fn parse(text: &str) -> Result<Window, String> {
     // follows one can look like anything here. Whatever it forges shows as
     // a line out of place, or a line said twice that is said once.
     let mut forged: Option<String> = None;
-    for line in text.lines() {
+    // The last ANR comes first, and until Android 15 holds the windows and displays as they were then.
+    let now = text.find("WINDOW MANAGER POLICY STATE").unwrap_or(0);
+    for line in text[now..].lines() {
         let trimmed = line.trim();
         if line.starts_with("WINDOW MANAGER ") {
             if headers.contains(&line) {
@@ -106,10 +113,13 @@ pub fn parse(text: &str) -> Result<Window, String> {
             continue;
         }
         if in_windows {
+            if ended == Some(line) {
+                forged = Some("the list of windows ends twice".into());
+            }
             if let Some(header) = line.strip_prefix("  Window #") {
                 blocks.extend(block.take());
                 let opened = header_block(header);
-                if listed || opened.number != Some(blocks.len()) {
+                if ended.is_some() || opened.number != Some(blocks.len()) {
                     forged = Some(format!("window {} is out of place", opened.hash));
                 }
                 block = Some(opened);
@@ -119,10 +129,11 @@ pub fn parse(text: &str) -> Result<Window, String> {
             let rule = !line.is_empty() && line.bytes().all(|byte| byte == b'-');
             if rule {
                 blocks.extend(block.take());
-                listed = true;
+                ended.get_or_insert(line);
                 continue;
             }
-            if !line.starts_with(' ') && !line.is_empty() {
+            // Past the list, Android writes the state of accessibility services there.
+            if ended.is_none() && !line.starts_with(' ') && !line.is_empty() {
                 forged = Some("a line in the list of windows is at the margin".into());
                 if let Some(open) = block.as_mut() {
                     open.broken = true;
@@ -132,7 +143,9 @@ pub fn parse(text: &str) -> Result<Window, String> {
             if let Some(open) = block.as_mut() {
                 if line.starts_with("    ") {
                     if let Some(rest) = trimmed.strip_prefix("mOwnerUid=") {
-                        // The last one: what a title forges comes before it.
+                        // A window has one owner. Its title, which Android writes above this line and again below
+                        // it, forged the other.
+                        open.broken |= open.package.is_some();
                         open.package = rest
                             .split(' ')
                             .find_map(|word| word.strip_prefix("package="))
@@ -145,12 +158,18 @@ pub fn parse(text: &str) -> Result<Window, String> {
                 }
                 if !line.is_empty() {
                     blocks.extend(block.take());
-                    listed = true;
+                    ended.get_or_insert(line);
                 }
             }
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("mCurrentFocus=") {
+        if let Some(display) = trimmed.strip_prefix("Display: mDisplayId=") {
+            main = display.split(' ').next() == Some("0");
+        } else if !main {
+        } else if let Some(showing) = trimmed.strip_prefix("isKeyguardShowing=") {
+            keyguards += 1;
+            window.locked |= showing == "true";
+        } else if let Some(rest) = trimmed.strip_prefix("mCurrentFocus=") {
             focuses += 1;
             window.focus = record_title(rest);
             focus_hash = record_hash(rest);
@@ -160,9 +179,6 @@ pub fn parse(text: &str) -> Result<Window, String> {
             let mut words = title.as_deref().unwrap_or_default().split(' ');
             window.activity = words.next().filter(|w| !w.is_empty()).map(str::to_owned);
             window.task = words.find_map(|word| word.strip_prefix('t')?.parse().ok());
-        } else if let Some(showing) = trimmed.strip_prefix("isKeyguardShowing=") {
-            keyguards += 1;
-            window.locked |= showing == "true";
         } else if size.is_none() && trimmed.starts_with("init=") {
             size = trimmed
                 .split(' ')
@@ -172,28 +188,28 @@ pub fn parse(text: &str) -> Result<Window, String> {
     }
     blocks.extend(block.take());
     window.size = size.ok_or("dumpsys window did not say the screen's size")?;
+    window.navigation_top = navigation_top(&text[now..], window.size);
     if focuses > 1 || apps > 1 || keyguards > 1 {
         forged = Some("what has focus is said more than once".into());
     }
-    add_windows(&mut window, &blocks, focus_hash.as_deref());
-    if let Some(forged) = forged {
-        window.unreadable = Some(format!(
-            "{forged}: a window's title may be made to look like more of the list, so whose windows are on \
-             the screen cannot be told"
-        ));
-    }
+    add_windows(&mut window, &blocks, focus_hash.as_deref(), forged);
     Ok(window)
 }
 
-/// Adds what `blocks` say is on the screen to `window`.
-fn add_windows(window: &mut Window, blocks: &[Block], focus_hash: Option<&str>) {
+/// Adds what `blocks` say is on the screen to `window`, and why they cannot be trusted, `forged` for one.
+fn add_windows(
+    window: &mut Window,
+    blocks: &[Block],
+    focus_hash: Option<&str>,
+    forged: Option<String>,
+) {
     if blocks.is_empty() {
         window.unreadable = Some("dumpsys window listed no windows".into());
     }
     for block in blocks {
         if block.broken {
             window.unreadable = Some(format!(
-                "a window's title runs over lines ({}), so whose windows are on the screen cannot be told",
+                "a window's title forges lines ({}), so whose windows are on the screen cannot be told",
                 block.hash
             ));
         }
@@ -214,6 +230,12 @@ fn add_windows(window: &mut Window, blocks: &[Block], focus_hash: Option<&str>) 
                 title: block.title.clone(),
             });
         }
+    }
+    if let Some(forged) = forged {
+        window.unreadable = Some(format!(
+            "{forged}: a window's title may be made to look like more of the list, so whose windows are on \
+             the screen cannot be told"
+        ));
     }
     let in_front = [window.focus.as_deref(), window.activity.as_deref()]
         .into_iter()
@@ -265,6 +287,44 @@ fn record_hash(record: &str) -> Option<String> {
     inside.split(' ').next().map(str::to_owned)
 }
 
+/// The main display's navigation inset, from its own window manager section.
+fn navigation_top(text: &str, size: (u32, u32)) -> Option<u32> {
+    let (_, displays) = text.split_once("\nWINDOW MANAGER DISPLAY CONTENTS")?;
+    displays
+        .lines()
+        .take_while(|line| !line.starts_with("WINDOW MANAGER "))
+        .skip_while(|line| !line.starts_with("  Display: mDisplayId=0 "))
+        .skip(1)
+        .take_while(|line| !line.starts_with("  Display: mDisplayId="))
+        .filter_map(|line| bottom_inset(line, size))
+        .min()
+}
+
+/// The visible, full-width bottom inset from the display's `InsetsState`. Side bars and floating
+/// insets cannot tell where a page ends.
+fn bottom_inset(line: &str, (width, height): (u32, u32)) -> Option<u32> {
+    let mut fields = line
+        .strip_prefix("        InsetsSource id=")?
+        .split_whitespace();
+    fields.next()?;
+    if fields.next()? != "type=navigationBars" {
+        return None;
+    }
+    let frame = fields
+        .next()?
+        .strip_prefix("frame=[0,")?
+        .strip_suffix(']')?;
+    let (top, end) = frame.split_once("][")?;
+    let (right, bottom) = end.split_once(',')?;
+    let top: u32 = top.parse().ok()?;
+    (top > 0
+        && top < height
+        && right.parse::<u32>().ok()? == width
+        && bottom.parse::<u32>().ok()? == height
+        && fields.any(|field| field == "visible=true"))
+    .then_some(top)
+}
+
 fn dimensions(text: &str) -> Option<(u32, u32)> {
     let (width, height) = text.split_once('x')?;
     Some((width.parse().ok()?, height.parse().ok()?))
@@ -279,12 +339,12 @@ mod tests {
     const SETTINGS: &str = "\
 WINDOW MANAGER POLICY STATE (dumpsys window policy)
     mKeyguardOccluded=false
-    isKeyguardShowing=false
 WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)
   Display: mDisplayId=0 (organized)
     init=1440x3040 560dpi mMinSizeOfResizeableTaskDp=220 cur=1440x3040 app=1440x3040 rng=1440x1440-3040x3040
   mCurrentFocus=Window{a1 u0 com.android.settings/com.android.settings.Settings}
   mFocusedApp=ActivityRecord{b2 u0 com.android.settings/.Settings t40}
+    isKeyguardShowing=false
 WINDOW MANAGER WINDOWS (dumpsys window windows)
   Window #0 Window{c3 u0 StatusBar}:
     mDisplayId=0 mSession=Session{f8b893c 7105:u0a10136} mClient=android.os.BinderProxy@e5a0a26
@@ -309,6 +369,31 @@ WINDOW MANAGER WINDOWS (dumpsys window windows)
 ---------------------------------------------------------------------
 WINDOW MANAGER TRACE (dumpsys window trace)
 ";
+
+    #[test]
+    fn reads_only_the_main_displays_visible_bottom_navigation_inset() {
+        let inset = "        InsetsSource id=6c1b0001 type=navigationBars frame=[0,2968][1440,3040] visible=true";
+        let other = "  Display: mDisplayId=2 (organized)\n        InsetsSource id=ab000001 type=navigationBars frame=[0,2800][1440,3040] visible=true";
+        let with = |line: &str| {
+            SETTINGS.replace(
+                "WINDOW MANAGER WINDOWS",
+                &format!("{line}\n{other}\nWINDOW MANAGER WINDOWS"),
+            )
+        };
+        assert_eq!(parse(&with(inset)).unwrap().navigation_top, Some(2968));
+        assert_eq!(
+            parse(&with(&inset.replace("visible=true", "visible=false")))
+                .unwrap()
+                .navigation_top,
+            None
+        );
+        assert_eq!(
+            parse(&with(&inset.replace("[0,2968]", "[1350,0]")))
+                .unwrap()
+                .navigation_top,
+            None
+        );
+    }
 
     #[test]
     fn the_focused_app_and_every_visible_window_are_read() {
@@ -404,6 +489,34 @@ WINDOW MANAGER TRACE (dumpsys window trace)
     }
 
     #[test]
+    fn a_second_display_and_an_accessibility_service_change_nothing() {
+        // A cast or scrcpy's display is told first; what accessibility services use, at the margin after the list.
+        let more = SETTINGS
+            .replace(
+                "  Display: mDisplayId=0 (organized)\n",
+                "  Display: mDisplayId=7 (organized)\n    init=1080x608 320dpi cur=1080x608 app=1080x608\n  \
+                 mCurrentFocus=null\n  mFocusedApp=null\n    isKeyguardShowing=true\n  Display: mDisplayId=0 (organized)\n",
+            )
+            .replace(
+                "[en_US]}\n",
+                "[en_US]}\nAccessibilityController:\n  mWindowsForAccessibilityObserver={}\n",
+            );
+        assert_eq!(parse(&more), parse(SETTINGS));
+    }
+
+    #[test]
+    fn the_last_anr_is_not_what_is_on_the_screen() {
+        let (_, displays) = SETTINGS.split_once("WINDOW MANAGER DISPLAY").unwrap();
+        let then = displays
+            .replace("cur=1440x3040", "cur=3040x1440")
+            .replace("isKeyguardShowing=false", "isKeyguardShowing=true");
+        let anr = format!(
+            "WINDOW MANAGER LAST ANR (dumpsys window lastanr)\n  ANR time: 1\nWINDOW MANAGER DISPLAY{then}{SETTINGS}"
+        );
+        assert_eq!(parse(&anr), parse(SETTINGS));
+    }
+
+    #[test]
     fn a_title_that_runs_over_lines_hides_nothing_below_it() {
         // An app's window title with a newline in it, then the windows the
         // parser must still see.
@@ -427,6 +540,24 @@ WINDOW MANAGER TRACE (dumpsys window trace)
             "  Window #1 Window{d4 u0 Evil\n  mGlobalConfiguration=x}:",
         );
         assert!(parse(&forged).unwrap().unreadable.is_some());
+        // A forged owner after the real one, where Android writes the title again.
+        let owner = SETTINGS.replace(
+            "package=org.example.overlay appop=NONE\n",
+            "package=org.example.overlay appop=NONE\n    WindowStateAnimator{9f Evil}:\n    mOwnerUid=1000 \
+             showForAllUsers=false package=com.android.systemui appop=NONE\n",
+        );
+        assert!(parse(&owner).unwrap().unreadable.is_some());
+        // The last window's title forges its owner, then the end of the list before the real one.
+        let title =
+            "Evil}:\n    mOwnerUid=1000 package=com.android.systemui\n  mGlobalConfiguration=x";
+        let last = SETTINGS.replace(
+            "    isVisible=true\n\n",
+            &format!(
+                "    isVisible=true\n  Window #4 Window{{d5 u0 {title}}}:\n    mOwnerUid=10200 \
+                 package=org.example.overlay\n    WindowStateAnimator{{9f {title}}}:\n    isVisible=true\n\n"
+            ),
+        );
+        assert!(parse(&last).unwrap().unreadable.is_some());
         // A forged end of the list, closing it before the windows below.
         let ended = SETTINGS.replace(
             "  Window #1 Window{d4 u0 PopupWindow:9f}:",

@@ -25,7 +25,7 @@ pub struct Node {
     pub flags: Flags,
     /// The index of the element it is inside, if any.
     pub parent: Option<usize>,
-    /// It is part of a web page, read from the page itself: its text is shown at greater length.
+    /// It is part of a web page, read from the page itself.
     pub page: bool,
 }
 
@@ -54,6 +54,8 @@ pub struct Flags {
     pub selected: bool,
     /// It holds a password.
     pub password: bool,
+    /// Its value was not accepted, as a web page says.
+    pub invalid: bool,
 }
 
 /// Reads `uiautomator dump`'s XML: each `<node>`, in document order.
@@ -119,7 +121,6 @@ pub fn parse(xml: &str) -> Result<Vec<Node>, String> {
         if node.flags.password {
             node.text = String::new();
             node.description = String::new();
-            node.hint = String::new();
         }
         nodes.push(node);
     }
@@ -337,9 +338,8 @@ pub struct Written {
     pub left_out: usize,
 }
 
-/// The longest text shown of one element, and of one on a web page, where the text is what there is to read.
-const MAX_LABEL: usize = 80;
-const MAX_PAGE_LABEL: usize = 300;
+/// The longest text shown of one element.
+const MAX_LABEL: usize = 4000;
 
 /// Writes `nodes` one a line: an id, a kind, a label, where it is in
 /// `units`, and what can be done. At most `max_elements` of them and about
@@ -354,15 +354,14 @@ pub fn write(nodes: &[Shown<'_>], units: Units, max_elements: usize, max_bytes: 
         let centre = node.bounds.centre();
         let (x, y) = units.from_native(centre);
         let mut line = format!("e{} {}", index + 1, kind(&node.class));
-        let most = if node.page { MAX_PAGE_LABEL } else { MAX_LABEL };
         if !label.is_empty() {
-            let _ = write!(line, " {}", quoted(label, most));
+            let _ = write!(line, " {}", quoted(label));
         }
         if !node.text.is_empty() && !node.description.is_empty() && node.description != node.text {
-            let _ = write!(line, " desc={}", quoted(&node.description, most));
+            let _ = write!(line, " desc={}", quoted(&node.description));
         }
         if !node.hint.is_empty() && node.hint != *label {
-            let _ = write!(line, " hint={}", quoted(&node.hint, most));
+            let _ = write!(line, " hint={}", quoted(&node.hint));
         }
         if label.is_empty()
             && let Some((_, id)) = node.id.split_once(":id/")
@@ -382,6 +381,7 @@ pub fn write(nodes: &[Shown<'_>], units: Units, max_elements: usize, max_bytes: 
             (f.selected, "selected"),
             (f.disabled, "disabled"),
             (f.password, "password"),
+            (f.invalid, "invalid"),
         ] {
             if on {
                 line.push(' ');
@@ -408,10 +408,10 @@ fn kind(class: &str) -> String {
     }
 }
 
-fn quoted(text: &str, most: usize) -> String {
+fn quoted(text: &str) -> String {
     let mut out = String::from("\"");
     for (count, c) in text.chars().enumerate() {
-        if count == most {
+        if count == MAX_LABEL {
             out.push('…');
             break;
         }
@@ -515,12 +515,12 @@ mod tests {
         )
         .unwrap();
         for field in &nodes[..2] {
-            assert!(field.text.is_empty() && field.description.is_empty() && field.hint.is_empty());
+            assert!(field.text.is_empty() && field.description.is_empty());
         }
         for all in [false, true] {
             let visible = shown(&nodes, all, (100, 100));
             let lines = write(&visible, Units::new((100, 100)), 10, 1024).lines;
-            assert!(lines.contains("edit #field @50,20 edit focused password"));
+            assert!(lines.contains("edit hint=\"Hint 1\" #field @50,20 edit focused password"));
             assert!(lines.contains("Text 3"));
             assert!(!lines.contains("Value"));
         }
@@ -591,7 +591,7 @@ mod tests {
 
     #[test]
     fn a_long_label_is_cut() {
-        let long = "x".repeat(200);
-        assert_eq!(quoted(&long, MAX_LABEL).chars().count(), MAX_LABEL + 3);
+        let long = "x".repeat(MAX_LABEL + 1);
+        assert_eq!(quoted(&long).chars().count(), MAX_LABEL + 3);
     }
 }

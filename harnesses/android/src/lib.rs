@@ -35,12 +35,13 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use harness_kit::bounded::Outcome;
+use harness_kit::reply::MEDIA_MAX;
 use harness_kit::{
     ACTION_MAX_MS, Args, Bounds, Env, Field, Harness, Kind, Known, Media, Reason, Reply, Sessions,
     Spec, Trace, Verdict, bounded,
 };
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::device::{Act, Android, Incomplete, Key, UNSETTLED};
 use crate::guard::{Policy, Problem};
@@ -89,11 +90,15 @@ const SETTLED: &str = "nothing changed; the screen is settled";
 /// the page has said what it will, and only a scroll or a tap brings more.
 const PAGE_STILL: Duration = Duration::from_millis(800);
 const PAGE_STILL_SAYS: &str = "the page has loaded and stopped changing";
+/// The most characters of the element tapped that a reply repeats.
+const TAPPED_MAX: usize = 80;
 /// The longest text typed, and the longest text waited for.
 const TEXT_MAX: usize = 500;
 const FIND_MAX: usize = 200;
 const SWIPE_MS: u64 = 300;
 const SWIPE_MAX_MS: u64 = 5000;
+/// The most bytes `steps` keeps of what its looks and `net`s showed.
+const STEPS_VIEWS_MAX: usize = 1 << 20;
 /// Most steps one `steps` runs, and the longest it may take: a step that would start later is not run.
 const STEPS_MAX: usize = 12;
 /// `net`'s requests listed, and characters of a body shown, by default and at most.
@@ -275,6 +280,14 @@ impl Table {
             .ok_or_else(|| format!("the last look listed no element {id}; look again"))
     }
 
+    /// Why a text it does not show may be on the screen all the same, if it may.
+    fn unseen(&self) -> Option<&'static str> {
+        if self.left_out > 0 {
+            return Some("the listing is incomplete, some elements left out");
+        }
+        self.incomplete
+    }
+
     fn shows(&self, text: &str) -> bool {
         let text = text.to_lowercase();
         self.targets.iter().any(|Target { node, label, .. }| {
@@ -314,9 +327,15 @@ impl Table {
         }
         match hits.as_slice() {
             [i] => Ok(*i),
-            [] => Err(format!(
-                "no element listed shows {text:?}: look, then tap by element"
-            )),
+            [] => {
+                let part = self
+                    .unseen()
+                    .map(|why| format!(" (not all of the screen was read: {why})"))
+                    .unwrap_or_default();
+                Err(format!(
+                    "no element listed shows {text:?}{part}: scroll, or wait for it"
+                ))
+            }
             many => {
                 let ids: Vec<String> = many.iter().map(|i| format!("e{}", i + 1)).collect();
                 Err(format!(
@@ -432,6 +451,8 @@ enum Mode {
         since: Instant,
         /// Whether the screen went quiet, as the fast reader last said; `None` when it was not asked.
         quiet: Option<bool>,
+        /// It waits for a text to go, which a page that has loaded and stopped changing may still do.
+        gone: bool,
         /// For a wait for a text: since when a page in Chrome has loaded and listed the same elements, with their hash.
         still: Option<(u64, Instant)>,
     },
@@ -463,6 +484,8 @@ struct Session<'a, R: Run> {
     steps: usize,
     done: usize,
     acted: bool,
+    /// The element tapped, as listed but for its id and place.
+    tapped: Option<String>,
     /// The bounded kit carries String errors. Preserve a typed stop reason alongside it.
     stopped: Option<Reason>,
     submission: Submission,
@@ -579,6 +602,19 @@ impl<R: Run> Session<'_, R> {
         Ok(())
     }
 
+    /// The screen's units, when `point` is on it: a point past it is likely in pixels.
+    fn on_screen(&mut self, (x, y): (u32, u32)) -> Result<Units, String> {
+        let units = self.units()?;
+        let (width, height) = units.size();
+        if x > width || y > height {
+            return Err(self.stop(
+                Reason::Refused,
+                format!("{x},{y} is off the screen, which is {width}x{height} in screen units"),
+            ));
+        }
+        Ok(units)
+    }
+
     fn stale(&mut self) -> String {
         self.stop(
             Reason::Changed,
@@ -586,28 +622,33 @@ impl<R: Run> Session<'_, R> {
         )
     }
 
-    // Resolve eN in the old listing. A new eN can identify a different
-    // control. Text selectors must still resolve uniquely to the same target.
-    fn listed(&mut self, step: &Step) -> Result<(usize, (u32, u32)), String> {
-        let Some(old) = self.table else {
-            return Err(self.stop(
-                Reason::Refused,
-                "no elements are listed since the screen was last acted on: look first",
-            ));
-        };
-        let index = match step {
-            Step::Element(id) => old.index(id),
-            Step::Showing(text) => old.find(text),
+    // Resolve eN in the old listing. A new eN can identify a different control. A text the old listing shows must
+    // still resolve uniquely to the same target; one it does not show is looked for in the screen as it is now.
+    fn listed(&mut self, step: &Step) -> Result<(u32, u32), String> {
+        let index = match (step, self.table) {
+            (Step::Element(id), Some(old)) => Some(
+                old.index(id)
+                    .map_err(|why| self.stop(Reason::Refused, why))?,
+            ),
+            (Step::Element(_), None) => {
+                return Err(self.stop(
+                    Reason::Refused,
+                    "no elements are listed since the screen was last acted on: look first",
+                ));
+            }
+            (Step::Showing(text), Some(old)) => old.find(text).ok(),
+            (Step::Showing(_), None) => None,
             _ => return Err("expected a named control".into()),
-        }
-        .map_err(|why| self.stop(Reason::Refused, why))?;
+        };
+        let all = self.table.is_some_and(|old| old.all);
         let Some(window) = self.last.as_ref().map(|obs| &obs.window) else {
             return Err(self.stale());
         };
-        if window != old.window.as_ref() {
+        let old = index.and(self.table);
+        if old.is_some_and(|old| window != old.window.as_ref()) {
             return Err(self.stale());
         }
-        let nodes = match self.policy.tree(self.device, old.all, window) {
+        let nodes = match self.policy.tree(self.device, all, window) {
             Ok(nodes) => nodes,
             Err(Problem::Refused(why)) => return Err(self.stop(Reason::Refused, why)),
             Err(Problem::Failed(why)) => {
@@ -617,30 +658,51 @@ impl<R: Run> Session<'_, R> {
         let fresh = Table::read(
             &nodes,
             window,
-            old.all,
+            all,
             self.device.incomplete.map(Incomplete::detail),
         );
-        let target = &old.targets[index];
-        let mut hits = fresh
-            .targets
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| *item == target);
-        let Some((at, _)) = hits.next() else {
-            return Err(self.stale());
+        let found = match step {
+            Step::Showing(text) => Some(fresh.find(text)),
+            _ => None,
         };
-        if hits.next().is_some()
-            || matches!(step, Step::Showing(text) if fresh.find(text) != Ok(at))
-        {
-            return Err(self.stale());
-        }
-        if target.node.flags.disabled {
+        let at = if let (Some(index), Some(old)) = (index, old) {
+            let target = &old.targets[index];
+            let mut hits = (0..fresh.targets.len()).filter(|&i| fresh.targets[i] == *target);
+            match (hits.next(), hits.next(), found) {
+                (Some(at), None, None) => at,
+                (Some(at), None, Some(Ok(named))) if at == named => at,
+                _ => return Err(self.stale()),
+            }
+        } else {
+            match found {
+                Some(Ok(at)) => at,
+                Some(Err(why)) => {
+                    // The ids it may name are those of the listing the caller has only when the two are the same.
+                    let same = self.table.is_some_and(|old| old.hash == fresh.hash);
+                    let reason = if same {
+                        Reason::Refused
+                    } else {
+                        Reason::Changed
+                    };
+                    return Err(self.stop(reason, why));
+                }
+                None => return Err(self.stale()),
+            }
+        };
+        if fresh.targets[at].node.flags.disabled {
             return Err(self.stop(Reason::Refused, "The control is disabled"));
         }
         if &self.device.window()? != window {
             return Err(self.stale());
         }
-        Ok((index, fresh.centres[at]))
+        let line = &fresh.lines[at];
+        let line = line.split_once(' ').map_or("", |(_, line)| line);
+        let line = line.rsplit_once(" @").map_or(line, |(line, _)| line);
+        self.tapped = Some(match line.char_indices().nth(TAPPED_MAX) {
+            Some((cut, _)) => format!("{}…", &line[..cut]),
+            None => line.to_owned(),
+        });
+        Ok(fresh.centres[at])
     }
 }
 
@@ -733,13 +795,17 @@ impl<R: Run> Env for Session<'_, R> {
         };
         let ms = obs.took.as_millis();
         match &obs.look {
-            Look::Read(table) => trace.push(
-                "look",
-                &format!("{} elements in {ms} ms", table.lines.len()),
-            ),
+            // A wait's views that show what the one before did are not told.
+            Look::Read(table) if !matches!(&self.last, Some(Obs { look: Look::Read(last), .. }) if last.hash == table.hash) =>
+            {
+                trace.push(
+                    "look",
+                    &format!("{} elements in {ms} ms", table.lines.len()),
+                );
+            }
             Look::Refused(why) => trace.push("refused", why),
             Look::Failed(why) => trace.push("look failed", why),
-            Look::Skipped => {}
+            Look::Read(_) | Look::Skipped => {}
         }
         if let Mode::Wait { baseline, .. } = &mut self.mode
             && baseline.is_none()
@@ -755,18 +821,16 @@ impl<R: Run> Env for Session<'_, R> {
             Step::Idle => return Ok(()),
             Step::Do(act) => act,
             Step::Element(_) | Step::Showing(_) => {
-                let (index, (x, y)) = self.listed(&step)?;
-                if let Step::Showing(text) = step {
-                    trace.push("found", &format!("{text:?} is e{}", index + 1));
-                }
+                let (x, y) = self.listed(&step)?;
                 Act::Tap { x, y }
             }
             Step::At(x, y) => {
-                let (x, y) = self.units()?.to_native((x, y));
+                let (x, y) = self.on_screen((x, y))?.to_native((x, y));
                 Act::Tap { x, y }
             }
             Step::Swipe(from, to, ms) => {
-                let units = self.units()?;
+                self.on_screen(from)?;
+                let units = self.on_screen(to)?;
                 Act::Swipe {
                     from: units.to_native(from),
                     to: units.to_native(to),
@@ -800,6 +864,7 @@ impl<R: Run> Env for Session<'_, R> {
         // A text not on a page that has loaded and stays the same will not come by waiting.
         if let Mode::Wait {
             target: true,
+            gone: false,
             still,
             ..
         } = &mut self.mode
@@ -820,16 +885,16 @@ impl<R: Run> Env for Session<'_, R> {
                 _ => *still = None,
             }
         }
+        // What came in front may not be worked: the steps left are not taken.
+        if let Err(Problem::Refused(why)) = self.policy.may_act(&after.window) {
+            let why = match self.steps - self.done {
+                0 => why,
+                _ => format!("after {} of {} steps ran: {why}", self.done, self.steps),
+            };
+            return Verdict::Stop(Reason::Guard, why);
+        }
         match &self.mode {
             Mode::Act(expect) => {
-                // What the action brought in front may not be worked: the steps left are not taken.
-                if let Err(Problem::Refused(why)) = self.policy.may_act(&after.window) {
-                    let why = match self.steps - self.done {
-                        0 => why,
-                        _ => format!("after {} of {} steps ran: {why}", self.done, self.steps),
-                    };
-                    return Verdict::Stop(Reason::Guard, why);
-                }
                 if after.window.shade() && !before.window.shade() {
                     return Verdict::Stop(
                         Reason::Changed,
@@ -921,7 +986,8 @@ struct Facts<'a> {
     screen: Option<(u32, u32)>,
     /// Whether this view differs from the one before.
     changed: bool,
-    elements: Known<&'a [String]>,
+    /// How many elements have ids that can be used, listed now or by an earlier request.
+    elements: Known<usize>,
     #[serde(skip_serializing_if = "is_zero")]
     left_out: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1033,7 +1099,7 @@ impl<R: Run> Phone<R> {
     }
 
     fn single(&mut self, command: &str, args: &Args) -> Reply {
-        if (args.text("element").is_some() || command == "tap" && args.text("text").is_some())
+        if args.text("element").is_some()
             && self.elements.value().is_none()
             && self
                 .screen
@@ -1041,7 +1107,7 @@ impl<R: Run> Phone<R> {
                 .is_some_and(screen::Screen::release_after_request)
         {
             return Reply::refused(
-                "With screen_idle_ms=0, controls expire after every request. Use look and the action in one steps request, or set a positive idle time.",
+                "With screen_idle_ms=0, element ids expire after every request. Tap by text, or set a positive idle time.",
             );
         }
         // Reads only what the recorder kept: nothing on the screen is read or worked.
@@ -1055,13 +1121,6 @@ impl<R: Run> Phone<R> {
             && let Some(why) = args.text("package").and_then(|p| policy.launch_refused(p))
         {
             return Reply::refused(why);
-        }
-        // Chrome about to open: its new tab is recorded from its start.
-        if command == "launch"
-            && args.text("package") == Some(page::CHROME)
-            && let Some(net) = &self.net
-        {
-            net.expect();
         }
         let mut woken = Trace::new();
         let woke = if self.wake {
@@ -1195,7 +1254,7 @@ impl<R: Run> Phone<R> {
     /// Tells the recorder what was last seen: Chrome in front and readable keeps it on.
     fn saw(&self) {
         if let (Some(net), Some(window)) = (&self.net, &self.window) {
-            net.saw(page::readable(window));
+            net.saw(page::readable(window) && self.policy.may_act(window).is_ok());
         }
     }
 
@@ -1207,7 +1266,7 @@ impl<R: Run> Phone<R> {
         let Some(net) = self.net.as_ref() else {
             return Reply::refused("Chrome's traffic is not recorded here");
         };
-        let state = net.state();
+        let (state, under_way) = (net.state(), net.under_way());
         let now = net::now();
         let mut store = net.store();
         if let Some(id) = args.int("id") {
@@ -1241,10 +1300,14 @@ impl<R: Run> Phone<R> {
         let shown = &matching[matching.len().saturating_sub(limit)..];
         let view: Vec<String> = shown.iter().map(|s| net::line(s, now)).collect();
         let facts = serde_json::json!({"listed": shown.len(), "matching": matching.len(), "kept": kept.len(),
-            "recording": state});
+            "under_way": under_way, "recording": state});
+        let more = match under_way {
+            0 => String::new(),
+            n => format!("; {n} not ended yet"),
+        };
         Reply::new(
             Reason::Done,
-            format!("{} of {} requests kept", shown.len(), kept.len()),
+            format!("{} of {} requests kept{more}", shown.len(), kept.len()),
         )
         .view(view.join("\n"))
         .facts(&facts)
@@ -1254,25 +1317,13 @@ impl<R: Run> Phone<R> {
         let specs = screen_commands();
         let mut planned = Vec::new();
         let mut inputs = args.objects("steps");
-        // A step whose elements no later step reads answers without them: the look is skipped, not the wait for
-        // the screen or the guard. One whose elements the next step reads looks, whatever it asked. The last step
-        // always looks, for the reply.
-        for i in 1..inputs.len() {
-            let (before, after) = inputs.split_at_mut(i);
-            let (this, next) = (&mut before[i - 1], &after[0]);
-            let cmd = |step: &Map<String, Value>, name: &str| {
-                step.get("cmd").and_then(Value::as_str) == Some(name)
-            };
-            let reads = cmd(next, "tap")
-                && (next.contains_key("element") || next.contains_key("text"))
-                || cmd(next, "type") && next.contains_key("element");
-            if reads {
-                this.remove("no_look");
-            } else if ["tap", "swipe", "type", "key", "launch"]
-                .iter()
-                .any(|c| cmd(this, c))
-            {
-                this.entry("no_look").or_insert(Value::Bool(true));
+        // The view of an act that is not the last is not told, and a tap by text reads the screen itself: its look is
+        // skipped, not the wait for the screen or the guard. Typing keeps its own, which tells whether a field had focus.
+        let last = inputs.len().saturating_sub(1);
+        for step in &mut inputs[..last] {
+            let cmd = step.get("cmd").and_then(Value::as_str).unwrap_or_default();
+            if ["tap", "swipe", "key", "launch"].contains(&cmd) {
+                step.insert("no_look".into(), Value::Bool(true));
             }
         }
         for (i, mut input) in inputs.into_iter().enumerate() {
@@ -1283,10 +1334,25 @@ impl<R: Run> Phone<R> {
             let Some(spec) = specs.iter().find(|s| s.name == name) else {
                 return Err(format!("step {}: no command {name:?}", i + 1));
             };
+            // The caller has seen no listing but the one before the run.
+            if i > 0 && input.contains_key("element") {
+                return Err(format!(
+                    "step {}: an element id works only in the first step: tap by text",
+                    i + 1
+                ));
+            }
             match spec.check(input) {
                 Ok(step) => planned.push((name, step)),
                 Err(why) => return Err(format!("step {}: {why}", i + 1)),
             }
+        }
+        if planned
+            .iter()
+            .filter(|(name, _)| name == "screenshot")
+            .count()
+            > MEDIA_MAX
+        {
+            return Err(format!("a reply carries at most {MEDIA_MAX} screenshots"));
         }
         Ok(planned)
     }
@@ -1303,6 +1369,8 @@ impl<R: Run> Phone<R> {
         let mut trace = Trace::new();
         let mut media = Vec::new();
         let mut last: Option<Reply> = None;
+        let mut views = String::new();
+        let before = self.last.clone();
         let mut ran = 0;
         for (i, (name, step)) in planned.iter().enumerate() {
             if Instant::now() >= deadline {
@@ -1330,6 +1398,15 @@ impl<R: Run> Phone<R> {
             );
             media.append(&mut reply.media);
             let done = reply.reason() == Reason::Done;
+            // What was asked for only to be read is kept; the last step's view follows.
+            if done && i + 1 < total && matches!(name.as_str(), "look" | "net") {
+                let view = if views.len() + reply.view.len() > STEPS_VIEWS_MAX {
+                    "left out: too much for one reply"
+                } else {
+                    reply.view.trim_end()
+                };
+                let _ = writeln!(views, "--- step {ran}, {name}\n{view}\n---");
+            }
             last = Some(reply);
             if !done {
                 break;
@@ -1363,8 +1440,11 @@ impl<R: Run> Phone<R> {
         } else {
             Reply::new(reason, detail)
         };
-        reply.view = last.view;
+        reply.view = views + &last.view;
         reply.facts = last.facts;
+        if let (Some(changed), Some(now)) = (reply.facts.get_mut("changed"), &self.last) {
+            *changed = Value::Bool(before.is_none_or(|before| now.changed_from(&before)));
+        }
         reply.facts.insert(
             "steps".to_owned(),
             serde_json::json!({"ran": ran, "of": total}),
@@ -1426,8 +1506,14 @@ impl<R: Run> Phone<R> {
         let mut trace = Trace::new();
         let carried = self.last.as_ref().and_then(|s| s.elements);
         let mode = match setup.mode {
-            Mode::Wait { target, since, .. } => Mode::Wait {
+            Mode::Wait {
                 target,
+                gone,
+                since,
+                ..
+            } => Mode::Wait {
+                target,
+                gone,
                 baseline: self.last.clone(),
                 since,
                 quiet: None,
@@ -1447,6 +1533,7 @@ impl<R: Run> Phone<R> {
             steps: setup.steps.unwrap_or(0),
             done: 0,
             acted: false,
+            tapped: None,
             stopped: None,
             submission: std::mem::take(&mut self.submission),
             last: None,
@@ -1462,6 +1549,10 @@ impl<R: Run> Phone<R> {
         };
         let mut outcome = bounded::run(&mut session, &mut trace, bounds, plan);
         let (ran, total) = (session.done, session.steps);
+        let done = match &session.tapped {
+            Some(tapped) => format!("{done} {tapped}"),
+            None => done.to_owned(),
+        };
         if capture && outcome.reason == Reason::Done {
             self.submission = session.submission;
         }
@@ -1483,7 +1574,7 @@ impl<R: Run> Phone<R> {
             outcome.last.as_ref().map(|o| &o.look),
             Some(Look::Failed(why)) if why == UNSETTLED
         );
-        let mut reply = self.finish(outcome, trace, done, ran, total, setup.reads);
+        let mut reply = self.finish(outcome, trace, &done, ran, total, setup.reads);
         if unsettled {
             self.show_unsettled(policy, &mut reply);
         } else if self.device.settled == Some(false) {
@@ -1536,9 +1627,12 @@ impl<R: Run> Phone<R> {
             _ => outcome.detail,
         };
         let mut refused = reason == Reason::Refused && ran == 0;
-        if reason == Reason::Refused && ran > 0 {
-            reason = Reason::Guard;
+        if ran > 0 && matches!(reason, Reason::Refused | Reason::Error) {
+            // What was done is said here too: a caller may see no more of an error.
             detail = format!("after {ran} of {total} steps ran: {detail}");
+            if reason == Reason::Refused {
+                reason = Reason::Guard;
+            }
         }
         if reason == Reason::Error && !reads {
             self.elements = Known::Unknown;
@@ -1614,24 +1708,29 @@ impl<R: Run> Phone<R> {
         reply.view(view).facts(&facts).trace(trace)
     }
 
+    /// The title of the window in focus, when it is not an app's activity and the policy lets it be read.
+    fn titled(&self) -> Option<&str> {
+        let window = self.window.as_ref()?;
+        let title = window.focus.as_deref().filter(|t| !t.contains('/'))?;
+        self.policy.may_act(window).is_ok().then_some(title)
+    }
+
     fn facts<'a>(&'a self, changed: bool, look_failed: Option<&'a str>) -> Facts<'a> {
         let window = self.window.as_ref();
         let elements = match &self.elements {
             Known::Seen { value, at } => Known::Seen {
-                value: value.lines.as_slice(),
+                value: value.lines.len(),
                 at: *at,
             },
             Known::Remembered { value, at } => Known::Remembered {
-                value: value.lines.as_slice(),
+                value: value.lines.len(),
                 at: *at,
             },
             Known::Unknown => Known::Unknown,
         };
         Facts {
             foreground: &self.foreground,
-            window: window
-                .and_then(|w| w.focus.as_deref())
-                .filter(|focus| !focus.contains('/')),
+            window: self.titled(),
             locked: window.is_some_and(|w| w.locked),
             screen: window.map(|w| Units::new(w.size).size()),
             changed,
@@ -1647,11 +1746,14 @@ impl<R: Run> Phone<R> {
         let mut view = String::new();
         if let Some(window) = &self.window {
             view.push_str(foreground(window).as_deref().unwrap_or("nothing in front"));
-            if let Some(focus) = window.focus.as_deref().filter(|f| !f.contains('/')) {
+            if let Some(focus) = self.titled() {
                 let _ = write!(view, ", window {focus}");
             }
             if window.locked {
                 view.push_str(", locked");
+            }
+            if window.surfaces.iter().any(|s| s.title == "InputMethod") {
+                view.push_str(", keyboard up");
             }
             let (w, h) = Units::new(window.size).size();
             let _ = writeln!(view, ", screen {w}x{h}");
@@ -1663,6 +1765,9 @@ impl<R: Run> Phone<R> {
             }
             if table.left_out > 0 {
                 let _ = writeln!(view, "({} more elements left out)", table.left_out);
+            }
+            if let Some(why) = table.incomplete {
+                let _ = writeln!(view, "(not all of the screen is listed: {why})");
             }
         }
         if let Some(why) = look_failed {
@@ -1818,10 +1923,8 @@ impl<R: Run> Phone<R> {
             _ => return Reply::refused("give one of element, text, or both x and y"),
         };
         let done = match &step {
-            Step::Element(id) => format!("tapped {id}"),
-            Step::Showing(text) => format!("tapped {text:?}"),
             Step::At(x, y) => format!("tapped {x},{y}"),
-            _ => String::new(),
+            _ => "tapped".to_owned(),
         };
         self.action(policy, args, vec![step], Expect::Same, SETTLE_MS, &done)
     }
@@ -1850,8 +1953,26 @@ impl<R: Run> Phone<R> {
         if args.flag("submit") {
             steps.push(Step::Do(Act::Key(Key::Enter)));
         }
-        let done = format!("typed {} characters", text.len());
-        self.action(policy, args, steps, Expect::Same, SETTLE_MS, &done)
+        let after = if args.text("element").is_some() {
+            " after tapping"
+        } else {
+            ""
+        };
+        let done = format!("typed {} characters{after}", text.len());
+        let mut reply = self.action(policy, args, steps, Expect::Same, SETTLE_MS, &done);
+        // Enter may close the field; typing alone leaves it focused, when there was one.
+        if reply.reason() == Reason::Done
+            && !args.flag("submit")
+            && let Known::Seen { value: table, .. } = &self.elements
+            && table.unseen().is_none()
+            && !table.targets.iter().any(|t| t.node.flags.focused)
+        {
+            reply
+                .stopped
+                .detail
+                .push_str(", but no element listed has focus: it may have gone nowhere");
+        }
+        reply
     }
 
     fn key(&mut self, policy: &Policy, args: &Args) -> Reply {
@@ -1903,6 +2024,12 @@ impl<R: Run> Phone<R> {
                 },
             ),
         };
+        // Chrome about to open: its new tab is recorded from its start.
+        if package == page::CHROME
+            && let Some(net) = &self.net
+        {
+            net.expect();
+        }
         let step = Step::Do(act);
         let expect = Expect::Package(package.to_owned());
         self.action(policy, args, vec![step], expect, LAUNCH_SETTLE_MS, &done)
@@ -1928,6 +2055,7 @@ impl<R: Run> Phone<R> {
         let setup = Setup {
             mode: Mode::Wait {
                 target,
+                gone: gone.is_some(),
                 baseline: None,
                 since: Instant::now(),
                 quiet: None,
@@ -1959,10 +2087,16 @@ impl<R: Run> Phone<R> {
             (!met).then_some(Step::Idle)
         });
         if reply.reason() == Reason::Bound {
+            // Why the view cannot say that a text is not there, if it cannot.
+            let unseen = match self.elements.value() {
+                _ if reply.facts.contains_key("look_failed") => Some("no elements were read"),
+                None => Some("no elements were read"),
+                Some(table) => table.unseen(),
+            };
             reply.stopped.detail = match (args.text("text"), args.text("gone")) {
                 (Some(t), _) if reply.stopped.detail == PAGE_STILL_SAYS => {
                     format!(
-                        "{t:?} is not on the screen, and {PAGE_STILL_SAYS}: scroll, or look for it elsewhere"
+                        "{t:?} was not seen, and {PAGE_STILL_SAYS}: scroll, or look for it elsewhere"
                     )
                 }
                 (Some(t), _) => format!("{t:?} did not show in {ms} ms"),
@@ -1970,12 +2104,8 @@ impl<R: Run> Phone<R> {
                     format!("{g:?} was still on the screen at the last observation")
                 }
                 (_, Some(g)) => {
-                    let why = self
-                        .elements
-                        .value()
-                        .and_then(|table| table.incomplete)
-                        .unwrap_or("the view was incomplete or still loading");
-                    format!("Could not confirm {g:?} disappeared. {why}.")
+                    let why = unseen.unwrap_or("the page was still loading");
+                    format!("Could not confirm that {g:?} is gone: {why}.")
                 }
                 // The fast reader heard the screen the whole time, but what is in front and the elements stayed the same.
                 _ if reply
@@ -1991,6 +2121,12 @@ impl<R: Run> Phone<R> {
                 }
                 _ => format!("nothing changed in {ms} ms"),
             };
+            if let (Some(_), Some(why)) = (args.text("text"), unseen) {
+                let _ = write!(
+                    reply.stopped.detail,
+                    " (not all of the screen was read: {why})"
+                );
+            }
         }
         reply
     }
@@ -2000,7 +2136,7 @@ fn clamp(n: u64) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-/// Why `text` cannot be typed, if it cannot: `input text` takes printable ASCII, and reads `%s` as a space.
+/// Why `text` cannot be typed, if it cannot: the virtual keyboard has keys for printable ASCII only.
 fn typeable(text: &str) -> Result<(), String> {
     if text.is_empty() || text.chars().count() > TEXT_MAX {
         return Err(format!("text is 1 to {TEXT_MAX} characters"));
@@ -2009,9 +2145,6 @@ fn typeable(text: &str) -> Result<(), String> {
         return Err(format!(
             "{c:?} cannot be typed: only printable ASCII can, without newlines (use key enter)"
         ));
-    }
-    if text.contains("%s") {
-        return Err("%s cannot be typed: Android reads it as a space".to_owned());
     }
     Ok(())
 }
@@ -2035,19 +2168,22 @@ fn valid_url(url: &str) -> bool {
 }
 
 /// The fields every action takes, after its own.
-fn then(spec: Spec, settle: &'static str) -> Spec {
+fn then(spec: Spec) -> Spec {
     spec.field(Field::flag(
         "no_look",
         "Answer with what is in front only, without listing the elements (saves a tenth to a third of a second).",
     ))
-    .field(Field::int("settle_ms", settle, 0, SETTLE_MAX_MS))
+    .field(Field::int(
+        "settle_ms",
+        "A fixed wait before looking, in ms, in place of waiting for the screen to answer.",
+        0,
+        SETTLE_MAX_MS,
+    ))
 }
 
 fn unit(name: &'static str, about: &'static str) -> Field {
     Field::int(name, about, 0, u64::from(MAX_EDGE))
 }
-
-const SETTLE: &str = "A fixed wait after acting before looking, in ms. Without it the screen is waited for: until it answers the act and goes quiet, at most 1.5 s (3 s for launch).";
 
 /// The commands a step may be: all but `steps`, which runs them.
 fn screen_commands() -> Vec<Spec> {
@@ -2068,37 +2204,34 @@ fn screen_commands() -> Vec<Spec> {
         then(
             Spec::new(
                 "tap",
-                "Tap an element of the last look, by its id or the text it shows, or a point; then look. Stops changed when another app comes in front.",
+                "Tap an element, by its id in the last look or the text it shows, or a point; then look. Stops changed when another app comes in front.",
             )
             .field(Field::line("element", "An element id from the last look, such as e12.", 2, 8))
-            .field(Field::line("text", "Instead of an element: the element of the last look that shows this text (case ignored), whole, else within it; of several, the one that can be tapped. None, or several still, is refused.", 1, FIND_MAX))
+            .field(Field::line("text", "Instead of an id: the element that shows this text (case ignored), whole, else within it; of several, the one that can be tapped. None, or several still, is refused, and one that is not as the last look listed it is not tapped.", 1, FIND_MAX))
             .field(unit("x", "Across, in screen units."))
             .field(unit("y", "Down, in screen units."))
             .operand("element"),
-            SETTLE,
         ),
         then(
             Spec::new(
                 "swipe",
-                "Swipe between two points in screen units, to scroll or drag; then look.",
+                "Swipe between two points in screen units, to scroll or drag; then look. From a point to itself with ms 800, it holds what is there.",
             )
             .field(unit("from_x", "Where it starts, across.").required())
             .field(unit("from_y", "Where it starts, down.").required())
             .field(unit("to_x", "Where it ends, across.").required())
             .field(unit("to_y", "Where it ends, down.").required())
             .field(Field::int("ms", "How long the swipe takes (default 300).", 1, SWIPE_MAX_MS)),
-            SETTLE,
         ),
         then(
             Spec::new(
                 "type",
                 "Type printable ASCII into the focused field, or into an element tapped first; then look. Each step checks what is in front before it runs.",
             )
-            .field(Field::line("text", "The text: printable ASCII, without %s.", 1, TEXT_MAX).required())
+            .field(Field::line("text", "The text: printable ASCII.", 1, TEXT_MAX).required())
             .field(Field::line("element", "An element id to tap first.", 2, 8))
             .field(Field::flag("submit", "Press enter after."))
             .operand("text"),
-            SETTLE,
         ),
         then(
             Spec::new(
@@ -2107,7 +2240,6 @@ fn screen_commands() -> Vec<Spec> {
             )
             .field(Field::choice("key", "The key.", &Key::NAMES).required())
             .operand("key"),
-            SETTLE,
         ),
         then(
             Spec::new(
@@ -2118,7 +2250,6 @@ fn screen_commands() -> Vec<Spec> {
             .field(Field::flag("fresh", "Open it at its start screen: its task is cleared first, so it does not reopen on the page it was left on. Its data stays."))
             .field(Field::line("url", "Instead: open this http or https address in the app, as a link from another app would (a browser opens it in a tab).", 8, URL_MAX))
             .operand("package"),
-            "A fixed wait after launching before looking, in ms. Without it the app is waited for: until it is in front and its screen goes quiet, at most 3 s.",
         ),
         Spec::new(
             "wait",
@@ -2130,7 +2261,7 @@ fn screen_commands() -> Vec<Spec> {
         .field(Field::int("timeout_ms", "Longest to wait (default 5000).", 1, WAIT_MAX_MS)),
         Spec::new(
             "net",
-            "Chrome's network traffic, raw: every request and response of the tab in front, recorded while Chrome is in front, with their headers, cookies, post data and bodies. Without id: the latest requests, oldest first, one a line, as `n17 GET 200 fetch 42 B 3 s ago <address>`. With id: that request and its response in full. A tab is recorded from when it comes in front, and a tab opened by a launch from its first request, the page's own answer and body included.",
+            "Chrome's network traffic, raw: every request and response of the tab in front, recorded while Chrome is in front, with their headers, cookies, post data and bodies. Without id: the latest requests, oldest first, one a line, as `n17 GET 200 fetch 42 B 3 s ago <address>`. With id: that request and its response in full. A tab is recorded from when it comes in front. Frames of other sites and workers are not, and a tab opened by launch may lack its page's own request.",
         )
         .field(Field::int("id", "A request to show in full: 17 for n17.", 1, 1 << 53))
         .field(Field::line("url_has", "List only requests whose address contains this (case ignored).", 1, FIND_MAX))
@@ -2197,7 +2328,7 @@ impl Harness for Phone {
         let mut commands = screen_commands();
         let steps = Spec::new(
             "steps",
-            "Run up to 12 of the other commands in turn, each as its own request would run (the policy, the guard, the wait for the screen), and stop at the first that does not end done: an app that left, a text that did not show, a refusal. Answers with a trace line per step run, the last step's view, and any screenshot taken. For a sequence you can foresee: tap by text, since ids come only from a look.",
+            "Run up to 12 of the other commands in turn, each as its own request would run (the policy, the guard, the wait for the screen), and stop at the first that does not end done: an app that left, a text that did not show, a refusal. Answers with a trace line per step run, what each look and net showed, the last step's view, and any screenshot taken. For a sequence you can foresee: tap by text, since an element id works only in the first step.",
         )
         .field(
             Field::objects(

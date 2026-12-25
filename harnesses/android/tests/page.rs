@@ -77,3 +77,50 @@ fn exhausted_text_or_element_budgets_are_reported() {
         assert_eq!(result["truncated"], true);
     }
 }
+
+#[test]
+fn a_form_s_fields_carry_their_labels_and_states_and_never_a_password() {
+    let result = read_page(
+        r#"<label>Name <input value="Sam" placeholder="As on the card"></label>
+        <label for="p">Password</label><input id="p" type="password" value="hunter2">
+        <label>Country <select size="2"><option selected>Japan<option>Peru</select></label>
+        <label><input type="checkbox" checked> Remember me</label>
+        <label for="p" style="display:block">Too short</label>
+        <fieldset disabled><button>Send</button></fieldset><p>One<br>two</p>
+        <script>document.querySelector('input').focus()</script>"#,
+    );
+    let items: Vec<_> = result["i"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| serde_json::json!([i[0], i[1], i[3], i[4]]))
+        .collect();
+    for item in [
+        serde_json::json!(["edit", "Sam", "Name · As on the card", ["focused"]]),
+        serde_json::json!(["edit", "", "Password", ["password"]]),
+        serde_json::json!(["button", "Japan", "Country", []]),
+        serde_json::json!(["check", "Remember me", "", ["checked"]]),
+        serde_json::json!(["button", "Send", "", ["disabled"]]),
+        serde_json::json!(["text", "One two", "", []]),
+        serde_json::json!(["text", "Too short", "", []]),
+    ] {
+        assert!(items.contains(&item), "{item} is not in {items:?}");
+    }
+    assert_eq!(items.len(), 7, "a label is listed once: {items:?}");
+}
+
+#[test]
+fn of_a_text_taller_than_the_view_only_the_part_in_view_is_listed() {
+    let result = read_page(
+        r"<pre></pre><script>
+        document.querySelector('pre').textContent = Array.from({length:2000}, (_,i) => 'Line ' + i).join('\n');
+        scrollTo(0, document.body.scrollHeight / 2);
+    </script>",
+    );
+    let text = result["i"][0][1].as_str().unwrap();
+    assert!(text.contains("Line 1000"), "{text}");
+    assert!(
+        !text.contains("Line 0 ") && !text.contains("Line 1999"),
+        "{text}"
+    );
+}

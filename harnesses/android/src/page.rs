@@ -37,9 +37,8 @@ const FIT_PX: f64 = 12.0;
 /// How far, in pixels, from the top and bottom of Chrome's view an item is kept: what is nearer is cut off, so a tap
 /// on it never lands on the status bar or a bar of Chrome's, where it would be lost or do something else.
 const EDGE_PX: u32 = 16;
-/// The most items of a page taken, and the longest text of one.
+/// The most items of a page taken. [`SCRIPT`] bounds their text.
 const ITEMS_MAX: usize = 150;
-const TEXT_MAX: usize = 300;
 
 /// A connection to the socket, its waits bounded.
 pub trait Stream: Read + Write {
@@ -111,7 +110,8 @@ pub struct Item {
     hint: String,
     /// Its box in CSS pixels from the visual viewport's top left: x, y, width, height.
     rect: [f64; 4],
-    checked: bool,
+    /// Its state, as the words a look shows: `checked`, `focused`, `disabled`, `password`, `invalid`.
+    states: Vec<String>,
 }
 
 /// What a page shows.
@@ -120,6 +120,8 @@ pub struct Page {
     /// The visual viewport's size, in CSS pixels.
     width: f64,
     height: f64,
+    /// Its height without the keyboard, which covers the rest.
+    full: f64,
     items: Vec<Item>,
     truncated: bool,
 }
@@ -426,10 +428,8 @@ fn parse(value: &Value) -> Result<Page, String> {
         .take(ITEMS_MAX)
         .filter_map(|item| {
             let field = |i: usize| item.get(i);
-            let text = |i: usize| {
-                let s = field(i).and_then(Value::as_str).unwrap_or_default();
-                s.chars().take(TEXT_MAX).collect::<String>()
-            };
+            let word = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+            let text = |i: usize| field(i).map(word).unwrap_or_default();
             let rect = field(2)?.as_array()?;
             let n = |i: usize| rect.get(i).and_then(Value::as_f64);
             Some(Item {
@@ -437,13 +437,14 @@ fn parse(value: &Value) -> Result<Page, String> {
                 text: text(1),
                 hint: text(3),
                 rect: [n(0)?, n(1)?, n(2)?, n(3)?],
-                checked: field(4).and_then(Value::as_bool).unwrap_or(false),
+                states: field(4)?.as_array()?.iter().map(word).collect(),
             })
         })
         .collect();
     Ok(Page {
         width,
         height,
+        full: number("f").unwrap_or(height).max(height),
         items,
         truncated: value["truncated"] == true
             || value["i"].as_array().is_none_or(|i| i.len() > ITEMS_MAX),
@@ -458,8 +459,8 @@ pub fn readable(window: &Window) -> bool {
 }
 
 /// Where Chrome shows the page, among `nodes`: its view of the page (a `WebView`, or the layout a screen reader
-/// calls "Web View" when Chrome builds no tree of the page), less its toolbar above and its bar below, which it draws
-/// over the view.
+/// calls "Web View" when Chrome builds no tree of the page), less its toolbar, above or below, and its bar below, which
+/// it draws over the view.
 fn page_area(nodes: &[Node]) -> Option<Rect> {
     let web = nodes.iter().find(|n| {
         n.package == CHROME
@@ -474,13 +475,19 @@ fn page_area(nodes: &[Node]) -> Option<Rect> {
             .find(|n| n.id == id && n.bounds.height > 0)
             .map(|n| n.bounds)
     };
-    let top = edge("com.android.chrome:id/toolbar")
+    let toolbar = edge("com.android.chrome:id/toolbar");
+    let below = toolbar.filter(|bar| bar.y > top + web.bounds.height / 2);
+    let top = toolbar
+        .filter(|_| below.is_none())
         .map(|bar| bar.y + bar.height)
         .filter(|&y| y > top && y < bottom)
         .unwrap_or(top);
-    let bottom = edge("com.android.chrome:id/bottom_bar_container")
+    let bottom = [below, edge("com.android.chrome:id/bottom_bar_container")]
+        .into_iter()
+        .flatten()
         .map(|bar| bar.y)
         .filter(|&y| y > top && y < bottom)
+        .min()
         .unwrap_or(bottom);
     Some(Rect::of(web.bounds.x, top, web.bounds.width, bottom - top))
 }
@@ -494,17 +501,23 @@ fn address(nodes: &[Node]) -> Option<&str> {
 }
 
 /// `page`'s items as elements inside `web`, where Chrome shows the page, in screen pixels; none when the page's size
-/// does not fit there, as while its toolbar slides away.
+/// does not fit there, as while its toolbar slides away. The keyboard covers the page from below, and Chrome's view may
+/// go on under it.
 fn place(page: &Page, web: Rect) -> Result<Vec<Node>, String> {
     let scale = f64::from(web.width) / page.width;
-    if (page.height * scale - f64::from(web.height)).abs() > FIT_PX {
-        return Err("the page's size does not fit Chrome's view of it".into());
+    let (seen, full) = (page.height * scale, page.full * scale);
+    if !(seen - FIT_PX..=full + FIT_PX).contains(&f64::from(web.height)) {
+        return Err(format!(
+            "the page's size does not fit Chrome's view of it: {seen:.0} px high, {full:.0} without the keyboard, in {} \
+             from y {}",
+            web.height, web.y
+        ));
     }
     // Items are kept clear of the view's top and bottom edges, so a tap on one never lands on the status bar or a
     // bar of Chrome's beside them, but on the page.
     let (top, bottom) = (
         f64::from(web.y + EDGE_PX),
-        f64::from((web.y + web.height).saturating_sub(EDGE_PX)),
+        f64::from(web.y) + seen.min(f64::from(web.height)) - f64::from(EDGE_PX),
     );
     let right = f64::from(web.x + web.width);
     let nodes = page.items.iter().filter_map(|item| {
@@ -526,39 +539,24 @@ fn place(page: &Page, web: Rect) -> Result<Vec<Node>, String> {
             reason = "each is clamped to the view and at least 0, and `as` saturates"
         )]
         let bounds = Rect::of(x1 as u32, y1 as u32, (x2 - x1) as u32, (y2 - y1) as u32);
-        let (class, flags) = match item.kind.as_str() {
-            "text" => ("android.widget.TextView", Flags::default()),
-            "link" => (
-                "link",
-                Flags {
-                    clickable: true,
-                    ..Flags::default()
-                },
-            ),
-            "button" => (
-                "android.widget.Button",
-                Flags {
-                    clickable: true,
-                    ..Flags::default()
-                },
-            ),
-            "edit" => (
-                "android.widget.EditText",
-                Flags {
-                    clickable: true,
-                    ..Flags::default()
-                },
-            ),
-            "check" => (
-                "android.widget.CheckBox",
-                Flags {
-                    clickable: true,
-                    checkable: true,
-                    checked: item.checked,
-                    ..Flags::default()
-                },
-            ),
+        let class = match item.kind.as_str() {
+            "text" => "android.widget.TextView",
+            "link" => "link",
+            "button" => "android.widget.Button",
+            "edit" => "android.widget.EditText",
+            "check" => "android.widget.CheckBox",
             _ => return None,
+        };
+        let is = |state: &str| item.states.iter().any(|s| s == state);
+        let flags = Flags {
+            clickable: item.kind != "text",
+            checkable: item.kind == "check",
+            checked: is("checked"),
+            disabled: is("disabled"),
+            focused: is("focused"),
+            password: is("password"),
+            invalid: is("invalid"),
+            ..Flags::default()
         };
         Some(Node {
             class: class.into(),
@@ -593,7 +591,15 @@ pub fn elements(
         return Ok((Vec::new(), true));
     };
     let page = pages.read(address(nodes), Instant::now() + BUDGET)?;
-    Ok((place(&page, area)?, page.truncated))
+    // Chrome's view goes on behind Android's navigation bar. The page ends above it, until it is scrolled and Chrome
+    // gives it that strip too: its size tells which.
+    let above = window
+        .navigation_top
+        .and_then(|y| y.checked_sub(area.y))
+        .map_or(area.height, |height| height.min(area.height));
+    let above = Rect::of(area.x, area.y, area.width, above);
+    let placed = place(&page, above).or_else(|_| place(&page, area))?;
+    Ok((placed, page.truncated))
 }
 
 /// A Chrome that answers on a socket in memory, for tests: its tabs, the page its script reads, and every message
@@ -906,16 +912,16 @@ mod tests {
     #[test]
     fn a_page_is_read_from_the_first_tab_and_placed_in_chrome_s_view() {
         let items = json!([
-            ["text", "Rust is a language", [16, 100, 440, 60], "", false],
-            ["link", "Rust (fungus)", [100, 200, 80, 20], "", false],
-            ["edit", "", [0, 0, 480, 40], "Search", false],
-            ["text", "below the view", [0, 900, 100, 20], "", false],
+            ["text", "Rust is a language", [16, 100, 440, 60], "", []],
+            ["link", "Rust (fungus)", [100, 200, 80, 20], "", []],
+            ["edit", "", [0, 0, 480, 40], "Search", []],
+            ["text", "below the view", [0, 900, 100, 20], "", []],
             [
                 "sprite",
                 "unknown kinds are left out",
                 [0, 0, 10, 10],
                 "",
-                false
+                []
             ],
         ]);
         let (chrome, mut pages) = with_tabs(
@@ -957,15 +963,9 @@ mod tests {
         // Scrolled with the toolbar away, the view starts right under the status bar: a link cut to a sliver there,
         // tapped at its middle, would land on the status bar.
         let items = json!([
-            ["link", "a sliver at the top", [100, 0, 80, 2], "", false],
-            ["link", "half shown at the top", [200, 0, 80, 20], "", false],
-            [
-                "link",
-                "a sliver at the bottom",
-                [100, 837, 80, 3],
-                "",
-                false
-            ],
+            ["link", "a sliver at the top", [100, 0, 80, 2], "", []],
+            ["link", "half shown at the top", [200, 0, 80, 20], "", []],
+            ["link", "a sliver at the bottom", [100, 837, 80, 3], "", []],
         ]);
         let page = parse(&fake::page(items)).unwrap();
         let web = Rect::of(0, 113, 1440, 2520);
@@ -977,6 +977,89 @@ mod tests {
             y >= web.y + EDGE_PX && nodes[0].bounds.y >= web.y + EDGE_PX,
             "{y}"
         );
+    }
+
+    #[test]
+    fn a_page_is_placed_above_the_keyboard_that_covers_the_rest_of_it() {
+        let mut page = fake::page(json!([
+            ["edit", "Sam", [0, 100, 480, 40], "Name", ["focused"]],
+            ["button", "cut by the keyboard", [0, 480, 480, 20], "", []],
+        ]));
+        page["h"] = json!(500);
+        page["f"] = json!(840);
+        let page = parse(&page).unwrap();
+        // Chrome's view goes on under the keyboard, or ends at it, or at the bar of suggestions over it.
+        for height in [2520, 1650, 1500] {
+            let nodes = place(&page, Rect::of(0, 300, 1440, height)).unwrap();
+            assert!(nodes[0].flags.focused);
+            assert_eq!(nodes[0].bounds.centre(), (720, 660));
+            assert_eq!(
+                nodes[1].bounds.y + nodes[1].bounds.height,
+                1800 - EDGE_PX,
+                "a tap lands on no key"
+            );
+        }
+        for height in [2600, 1400] {
+            assert!(place(&page, Rect::of(0, 300, 1440, height)).is_err());
+        }
+    }
+
+    #[test]
+    fn the_page_is_what_chrome_s_bars_leave_of_its_view_wherever_its_toolbar_is() {
+        let node = |id: &str, description: &str, y, height| Node {
+            id: id.into(),
+            description: description.into(),
+            package: CHROME.into(),
+            bounds: Rect::of(0, y, 1440, height),
+            ..Node::default()
+        };
+        let area = |y| {
+            let web = node("", "Web View", 100, 2800);
+            page_area(&[web, node("com.android.chrome:id/toolbar", "", y, 200)])
+        };
+        assert_eq!(area(100), Some(Rect::of(0, 300, 1440, 2600)));
+        assert_eq!(area(2700), Some(Rect::of(0, 100, 1440, 2600)));
+    }
+
+    #[test]
+    fn a_page_ends_above_android_s_navigation_bar_until_it_is_scrolled() {
+        // As measured on a Note10 with Android 16.
+        let view = Node {
+            description: "Web View".into(),
+            package: CHROME.into(),
+            bounds: Rect::of(0, 113, 1440, 2927),
+            ..Node::default()
+        };
+        let toolbar = Node {
+            id: "com.android.chrome:id/toolbar".into(),
+            bounds: Rect::of(0, 113, 1440, 168),
+            ..Node::default()
+        };
+        let window = Window {
+            activity: Some(format!("{CHROME}/.Main")),
+            focus_package: Some(CHROME.into()),
+            navigation_top: Some(2968),
+            ..Window::default()
+        };
+        let centre = |nodes: &[Node], height: f64| {
+            let mut page = fake::page(json!([[
+                "edit",
+                "",
+                [16, 158.24, 241.67, 25.67],
+                "Email",
+                []
+            ]]));
+            page["h"] = json!(height);
+            let (_, mut pages) = with_tabs(&[("T1", "https://example.org/")], page);
+            let (placed, _) = elements(&mut pages, nodes, &window)?;
+            Ok::<_, String>(placed[0].bounds.centre())
+        };
+        let shown = [view, toolbar];
+        assert_eq!(centre(&shown, 895.67), Ok((410, 793)));
+        // Scrolled, the toolbar and the strip behind the navigation bar are the page's.
+        assert_eq!(centre(&shown[..1], 975.67), Ok((410, 625)));
+        // Between the two they still move.
+        assert!(centre(&shown[..1], 960.0).is_err());
     }
 
     #[test]

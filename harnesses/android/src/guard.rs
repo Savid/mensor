@@ -131,7 +131,7 @@ impl Policy {
         seen: Option<&Window>,
     ) -> Result<(), Problem> {
         if self.open() {
-            return Ok(device.act(act)?);
+            return device.act(act);
         }
         match act {
             Act::Key(key) if key.leaves() => {}
@@ -148,7 +148,7 @@ impl Policy {
                 self.may_act(&window)?;
             }
         }
-        Ok(device.act(act)?)
+        device.act(act)
     }
 }
 

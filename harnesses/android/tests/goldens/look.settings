@@ -19,20 +19,7 @@ e12 view "Text 20" @371,1521 click
   "elements": {
     "at": 0,
     "source": "seen",
-    "value": [
-      "e1 view \"Text 1\" @371,138 click",
-      "e2 scrollview #main_content_scrollable_container @371,871 scroll",
-      "e3 view \"Text 2 · Text 3\" @371,295 click",
-      "e4 view \"Text 4 · Text 5\" @371,433 click",
-      "e5 view \"Text 6 · Text 7\" @371,596 click",
-      "e6 view \"Text 8 · Text 9\" @371,733 click",
-      "e7 view \"Text 10 · Text 11\" @371,871 click",
-      "e8 view \"Text 12 · Text 13\" @371,1009 click",
-      "e9 view \"Text 14 · Text 15\" @371,1147 click",
-      "e10 view \"Text 16 · Text 17\" @371,1284 click",
-      "e11 view \"Text 18 · Text 19\" @371,1447 click",
-      "e12 view \"Text 20\" @371,1521 click"
-    ]
+    "value": 12
   },
   "foreground": {
     "at": 0,

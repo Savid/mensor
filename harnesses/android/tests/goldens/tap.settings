@@ -1,4 +1,4 @@
-done: tapped e3
+done: tapped view "Text 2 · Text 3"
 --- view
 com.android.settings/.SubSettings, screen 743x1568
 e1 button "Text 21" @371,206 click
@@ -9,10 +9,7 @@ e2 button "Text 22" @371,309 click
   "elements": {
     "at": 0,
     "source": "seen",
-    "value": [
-      "e1 button \"Text 21\" @371,206 click",
-      "e2 button \"Text 22\" @371,309 click"
-    ]
+    "value": 2
   },
   "foreground": {
     "at": 0,

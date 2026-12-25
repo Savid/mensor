@@ -1,5 +1,4 @@
-//! `setup.sh` under `sh`, with fake `settings`, `pm`, `cmd`, `dumpsys`, `getprop`, `sleep` and `id` that keep the
-//! phone's state in files. `android13` in the state makes `pm art` unknown, as before Android 14.
+//! `setup.sh` under `sh`, with fake `settings`, `cmd`, `getprop`, `sleep` and `id` that keep the phone's state in files.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -15,27 +14,9 @@ case $1 in get) cat "$STATE/$3" 2>/dev/null || echo null ;;
 put) [ -e "$STATE/read-only" ] && exit 1; echo "$4" >"$STATE/$3" ;; esac"#,
     ),
     (
-        "pm",
-        r#"echo "pm $*" >>"$STATE/log"
-case $1 in path) echo "package:/data/app/$2/base.apk" ;;
-art) [ -e "$STATE/android13" ] && { echo "Unknown command: art"; exit 255; }
-echo "  [$3]"; echo "    arm64: [status=$(cat "$STATE/$3" 2>/dev/null || echo speed-profile)] [reason=install] [primary-abi]" ;; esac"#,
-    ),
-    (
-        "dumpsys",
-        r#"[ -e "$STATE/android13" ] && [ ! -e "$STATE/no-dexopt" ] || exit 0
-echo "Dexopt state:"
-for p in com.example.other com.android.chrome com.android.settings; do
-  echo "  [$p]"; echo "    path: /data/app/$p/base.apk"
-  echo "      arm64: [status=$(cat "$STATE/$p" 2>/dev/null || echo speed-profile)] [reason=install]"
-done"#,
-    ),
-    (
         "cmd",
         r#"echo "cmd $*" >>"$STATE/log"
 case "$1 $2" in
-"package compile") [ -e "$STATE/broken" ] && { echo "Failure: dexopt"; exit 0; }
-  case $3 in --reset) rm -f "$STATE/$4" ;; *) echo "$4" >"$STATE/$6" ;; esac; echo Success ;;
 "wifi force-low-latency-mode") [ -e "$STATE/no-wifi" ] && { echo "Can't find service: wifi"; exit 20; }
   [ -e "$STATE/wifi-fails" ] && { echo "Command execution failed"; exit 0; }
   echo "$3" >"$STATE/wifi" ;;
@@ -143,15 +124,12 @@ fn setup_changes_only_what_is_not_already_fast() {
     let phone = Phone::new();
     phone.set("window_animation_scale", "1.0");
     phone.set("transition_animation_scale", "0.0");
-    phone.set("com.android.settings", "speed");
 
     assert_eq!(
         phone.run(&[], &[]),
         ok("window_animation_scale: 1.0 -> 0\n\
-            animator_duration_scale: null -> 0\n\
-            com.android.chrome: speed-profile -> speed\n")
+            animator_duration_scale: null -> 0\n")
     );
-    assert_eq!(phone.calls("cmd package compile"), 1);
     assert_eq!(phone.state("wifi"), "enabled");
 }
 
@@ -159,59 +137,12 @@ fn setup_changes_only_what_is_not_already_fast() {
 fn setup_run_again_changes_nothing() {
     let phone = Phone::new();
     assert_eq!(phone.run(&[], &[]).0, 0);
-    let compiles = phone.calls("cmd package compile");
-
     assert_eq!(phone.run(&[], &[]), ok(""));
-    assert_eq!(phone.calls("cmd package compile"), compiles);
-}
-
-#[test]
-fn setup_on_android_13_reads_and_resets_filters_through_dumpsys() {
-    let phone = Phone::new();
-    phone.set("android13", "");
-    phone.set("com.example.other", "speed");
-    phone.set("com.android.settings", "speed");
-
-    let (code, out, _) = phone.run(&[], &[]);
-    assert!(
-        code == 0
-            && out.ends_with(
-                "animator_duration_scale: null -> 0\ncom.android.chrome: speed-profile -> speed\n"
-            ),
-        "{out}"
-    );
-
-    let (code, out, _) = phone.run(&["--revert"], &[]);
-    assert_eq!(code, 0);
-    assert!(
-        out.contains("com.android.chrome: speed -> speed-profile\n")
-            && out.contains("com.android.settings: speed -> speed-profile\n"),
-        "{out}"
-    );
-    assert_eq!(phone.calls("cmd package compile --reset"), 0);
-}
-
-#[test]
-fn setup_that_cannot_read_a_compiler_filter_compiles_nothing_and_fails() {
-    let phone = Phone::new();
-    phone.set("android13", "");
-    phone.set("no-dexopt", "");
-
-    for args in [&[][..], &["--revert"]] {
-        let (code, _, err) = phone.run(args, &[]);
-        assert_eq!(code, 1, "{args:?}");
-        assert!(
-            err.contains("com.android.chrome: compiler filter not read"),
-            "{err}"
-        );
-    }
-    assert_eq!(phone.calls("cmd package compile"), 0);
 }
 
 #[test]
 fn setup_reports_each_failed_step_and_exits_1() {
     let phone = Phone::new();
-    phone.set("broken", "");
     phone.set("read-only", "");
     phone.set("no-wifi", "");
 
@@ -219,11 +150,9 @@ fn setup_reports_each_failed_step_and_exits_1() {
     assert_eq!(code, 1);
     assert!(
         err.contains("animator_duration_scale not set")
-            && err.contains("com.android.chrome not compiled with speed: Failure")
             && err.contains("wifi low-latency mode not enabled: Can't find service"),
         "{err}"
     );
-    assert_ne!(phone.state("com.android.chrome"), "speed");
 
     fs::remove_file(phone.0.path().join("state/no-wifi")).unwrap();
     phone.set("wifi-fails", "");
@@ -281,18 +210,10 @@ fn boot_again_rewrites_only_a_stale_or_loose_hook() {
 #[test]
 fn revert_resets_what_setup_made_fast_and_removes_the_hook() {
     let phone = Phone::new();
-    phone.set("com.android.settings", "verify");
     assert_eq!(phone.run(&["--boot"], &[]).0, 0);
-    phone.set("com.android.settings", "verify");
 
     let (code, out, _) = phone.run(&["--revert"], &[]);
-    assert_eq!((code, out.lines().count()), (0, 5), "{out}");
-    assert!(
-        out.contains("com.android.chrome: speed -> speed-profile\n"),
-        "{out}"
-    );
-    assert_eq!(phone.calls("cmd package compile --reset"), 1);
-    assert_eq!(phone.state("com.android.settings"), "verify");
+    assert_eq!((code, out.lines().count()), (0, 4), "{out}");
     assert_eq!(phone.state("animator_duration_scale"), "1");
     assert_eq!(phone.state("wifi"), "disabled");
     assert!(!phone.hook().exists() && !phone.copy().exists());

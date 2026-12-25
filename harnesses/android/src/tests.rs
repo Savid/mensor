@@ -301,10 +301,12 @@ fn ids_do_not_outlive_an_action_or_a_change_of_front() {
     let tap = call(&mut phone, "tap", &["e1"]);
     assert_eq!(tap.reason(), Reason::Refused);
     assert!(tap.stopped.detail.contains("look first"));
-    // Another hand moved the screen since the look.
+    // Another hand moved the screen since the look: a wait that lists nothing does not list what was there.
     let mut phone = self::phone();
     call(&mut phone, "look", &[]);
     device(&mut phone).now = "sub";
+    let wait = call(&mut phone, "wait", &["--no_look"]);
+    assert!(!wait.view.contains("Text 1"), "{}", wait.view);
     let tap = call(&mut phone, "tap", &["e1"]);
     assert_eq!(tap.reason(), Reason::Changed);
     assert_eq!(tap.facts["input_sent"], false);
@@ -518,6 +520,20 @@ fn a_tap_by_text_takes_the_one_element_showing_it_or_refuses() {
     );
     let (none, acts) = tap("Text 99");
     assert_eq!((none.reason(), acts), (Reason::Refused, 0));
+    // What came on the screen since the look is found, and what is on neither is told with what is there now.
+    let mut phone = self::phone();
+    guarded(&mut phone, "look", &[]);
+    device(&mut phone).now = "sub";
+    let gone = guarded(&mut phone, "tap", &["--text", "Text 99"]);
+    assert_eq!(gone.reason(), Reason::Changed);
+    assert!(gone.view.contains("Text 21"), "{}", gone.view);
+    device(&mut phone).now = "settings";
+    let came = guarded(&mut phone, "tap", &["--settle_ms", "0", "--text", "Text 5"]);
+    assert_eq!(came.reason(), Reason::Done, "{}", came.stopped.detail);
+    assert_eq!(
+        came.stopped.detail, "tapped view \"Text 4 · Text 5\"",
+        "what was tapped is said, not what was asked for"
+    );
     // Of several, the one that can be tapped.
     let mut nodes = vec![tree::Node::default(); 2];
     for node in &mut nodes {
@@ -555,13 +571,16 @@ fn steps_run_in_turn_and_stop_at_the_first_not_done() {
     let events: Vec<&str> = reply.trace.iter().map(|e| e.event.as_str()).collect();
     assert_eq!(events, ["1 look", "2 tap", "3 wait", "4 key"]);
     assert_eq!(device(&mut phone).acts().len(), 2);
-    // The last step's view: back in Settings, its elements listed.
-    assert!(
-        reply.view.starts_with("com.android.settings/.Settings"),
+    // What the look showed, then the last step's view.
+    assert_eq!(
+        reply.view.matches("e1 view \"Text 1\"").count(),
+        2,
         "{}",
         reply.view
     );
     assert_eq!(reply.facts["steps"], json!({"ran": 4, "of": 4}));
+    // Changed is said of the whole run, which ends where it began.
+    assert_eq!(steps(&mut phone, &all).facts["changed"], false);
     // A text that does not show ends the run there: back is not pressed.
     let mut phone = self::phone();
     let mut short = all.clone();
@@ -606,6 +625,17 @@ fn every_step_is_checked_before_any_runs_and_each_under_the_policy() {
     let spec = specs.iter().find(|s| s.name == "steps").unwrap();
     let widened = json!({"steps": [{"cmd": "look", "allow": [CHAT]}]});
     assert!(spec.check(widened.as_object().unwrap().clone()).is_err());
+    // An id would be of a listing its caller has not seen.
+    let reply = steps(
+        &mut phone,
+        &json!([{"cmd": "look"}, {"cmd": "tap", "element": "e1"}]),
+    );
+    assert_eq!(reply.reason(), Reason::Refused);
+    assert!(device(&mut phone).acts().is_empty());
+    // More images than a reply carries would lose the reply, and what was done with it.
+    let shots = json!([{"cmd": "screenshot"}, {"cmd": "screenshot"}, {"cmd": "screenshot"},
+        {"cmd": "screenshot"}, {"cmd": "screenshot"}]);
+    assert_eq!(steps(&mut phone, &shots).reason(), Reason::Refused);
     // Each step goes through the policy: a denied launch after a look is refused, and nothing is pressed.
     let reply = steps(
         &mut phone,
@@ -624,9 +654,39 @@ fn every_step_is_checked_before_any_runs_and_each_under_the_policy() {
 }
 
 #[test]
+fn a_point_past_the_screen_is_refused_not_moved_to_its_edge() {
+    let mut phone = phone();
+    let past = [
+        "--from_x", "9", "--from_y", "9", "--to_x", "744", "--to_y", "9",
+    ];
+    for (command, args) in [("tap", &["--x", "744", "--y", "9"][..]), ("swipe", &past)] {
+        let reply = call(&mut phone, command, args);
+        assert_eq!(reply.reason(), Reason::Refused);
+        assert!(
+            reply.stopped.detail.contains("743x1568"),
+            "{}",
+            reply.stopped.detail
+        );
+    }
+    assert!(device(&mut phone).acts().is_empty());
+}
+
+#[test]
+fn typing_with_no_field_in_focus_says_so() {
+    let mut phone = phone();
+    let reply = call(&mut phone, "type", &["words"]);
+    assert_eq!(reply.reason(), Reason::Done);
+    assert!(
+        reply.stopped.detail.contains("no element listed has focus"),
+        "{}",
+        reply.stopped.detail
+    );
+}
+
+#[test]
 fn only_what_input_text_can_type_is_typed() {
     let mut phone = phone();
-    for text in ["50%s off", "naïve", "two\tthings"] {
+    for text in ["naïve", "two\tthings"] {
         let reply = call(&mut phone, "type", &[text]);
         assert_eq!(reply.reason(), Reason::Refused, "{text}");
     }
@@ -944,7 +1004,14 @@ fn without_wake_a_sleeping_screen_is_left_alone() {
 #[test]
 fn the_keyguard_is_read_from_dumpsys_window_policy() {
     let text = "    KeyguardServiceDelegate\n      showing=true\n      secure=false\n      screenState=SCREEN_STATE_OFF\n      interactiveState=INTERACTIVE_STATE_SLEEP\n      KeyguardStateMonitor\n        mIsShowing=true\n        mSimSecure=true\n    Looper state:\n";
-    let lock = device::Lock::parse(text).unwrap();
+    let trust = |locked: u8| {
+        move || {
+            Ok(format!(
+                "Trust manager state:\n User \"x (current)\" (id=11, flags=0x10): trustState=TRUSTED, deviceLocked=0\n User \"Work\" (id=10, flags=0x1030) (profile with unified challenge): deviceLocked=1\n User \"Owner\" (id=0, flags=0x4c13) (current): trustState=UNTRUSTED, trustManaged=0, deviceLocked={locked}, strongAuthRequired=0x0\n"
+            ))
+        }
+    };
+    let lock = device::Lock::parse(text, || panic!("told by the keyguard")).unwrap();
     assert_eq!(
         lock,
         device::Lock {
@@ -954,7 +1021,14 @@ fn the_keyguard_is_read_from_dumpsys_window_policy() {
         },
         "a SIM PIN makes it secure"
     );
-    assert!(device::Lock::parse("nothing here").is_err());
+    assert!(device::Lock::parse("nothing here", trust(0)).is_err());
+    // Android 17's says nothing of secure: the current user's lock tells.
+    let text = "    KeyguardServiceDelegate\n      showing=true\n      occluded=false\n      trusted=false\n      simSecure=false\n      interactiveState=INTERACTIVE_STATE_AWAKE\n    Looper state:\n";
+    for locked in [0, 1] {
+        let lock = device::Lock::parse(text, trust(locked)).unwrap();
+        assert_eq!(lock.secure, locked == 1);
+    }
+    assert!(device::Lock::parse(text, || Ok(String::new())).is_err());
 }
 
 #[test]
@@ -1242,7 +1316,7 @@ fn a_launch_with_a_url_opens_it_in_that_app_only_and_only_an_http_address() {
 }
 
 #[test]
-fn steps_look_only_where_a_later_step_reads_the_elements() {
+fn steps_read_the_elements_only_to_tap_one_and_at_the_end() {
     let mut phone = phone();
     guarded(
         &mut phone,
@@ -1271,8 +1345,8 @@ fn steps_look_only_where_a_later_step_reads_the_elements() {
         .filter(|r| r.starts_with("uiautomator dump"))
         .count();
     assert_eq!(
-        dumps, 3,
-        "the swipe's look, the tap's target check, and the final look"
+        dumps, 2,
+        "the tap's own read of its target, and the final look"
     );
     assert!(!reply.view.is_empty());
 }
@@ -1651,7 +1725,7 @@ fn chrome_with_a_page() -> Phone<fake::Phone> {
         let mut state = fake_chrome.0.borrow_mut();
         state.tabs = vec![("T1".into(), "https://example.org/wiki".into())];
         state.page = json!({"v": "visible", "w": 480, "h": 839.67, "i": json!([
-            ["text", "Rust is a language", [16, 100, 440, 60], "", false],
+            ["text", "Rust is a language", [16, 100, 440, 60], "", []],
         ])});
     }
     let with = |node: &str| {
@@ -1705,6 +1779,15 @@ fn a_wait_for_a_text_a_loaded_page_does_not_show_ends_once_the_page_is_still() {
 }
 
 #[test]
+fn a_wait_for_a_text_to_go_runs_to_its_time_on_a_still_page() {
+    let mut phone = chrome_with_a_page();
+    let started = Instant::now();
+    let args = ["--gone", "Rust is a language", "--timeout_ms", "2000"];
+    assert_eq!(call(&mut phone, "wait", &args).reason(), Reason::Bound);
+    assert!(started.elapsed() > Duration::from_millis(1800));
+}
+
+#[test]
 fn a_wait_for_a_text_runs_to_its_time_while_the_page_loads() {
     let mut phone = chrome_with_a_page();
     device(&mut phone).now = "loading";
@@ -1751,8 +1834,8 @@ fn a_look_in_chrome_lists_the_page_and_a_tap_by_text_finds_it() {
         let mut state = fake_chrome.0.borrow_mut();
         state.tabs = vec![("T1".into(), "https://example.org/wiki".into())];
         state.page = json!({"v": "visible", "w": 480, "h": 839.67, "i": json!([
-            ["text", long, [16, 100, 440, 60], "", false],
-            ["link", "Rust (fungus)", [100, 200, 80, 20], "", false],
+            ["text", long, [16, 100, 440, 60], "", []],
+            ["link", "Rust (fungus)", [100, 200, 80, 20], "", []],
         ])});
     }
     let mut phone = Phone::with(fake::Phone::new(
@@ -1824,13 +1907,13 @@ fn net_shows_what_was_recorded_while_chrome_was_in_front_and_runs_as_a_step() {
     );
     assert_eq!(ran.reason(), Reason::Done, "{}", ran.stopped.detail);
     assert!(ran.view.starts_with("n1 GET"), "{}", ran.view);
-    let denied = call_in(
-        &mut phone,
-        r#"{"deny": ["com.android.chrome"]}"#,
-        "net",
-        &[],
-    );
-    assert_eq!(denied.reason(), Reason::Refused);
+    // Denied, Chrome's traffic is not told, nor recorded once a look has met it.
+    let deny = r#"{"deny": ["com.android.chrome"]}"#;
+    for command in ["net", "look"] {
+        let denied = call_in(&mut phone, deny, command, &[]);
+        assert_eq!(denied.reason(), Reason::Refused);
+    }
+    assert!(!net.on());
 }
 
 #[test]
@@ -1855,6 +1938,21 @@ fn typing_stops_when_a_tap_navigates_within_the_same_package() {
     let reply = guarded(&mut phone, "type", &["--element", "e3", "--submit", "Text"]);
     assert_eq!(reply.reason(), Reason::Changed);
     assert_eq!(device(&mut phone).acts().len(), 1);
+}
+
+#[test]
+fn an_error_after_an_act_says_the_act_was_done() {
+    let mut phone = phone();
+    let size = |s: &Screen| s.window.replace("cur=1440x3040", "cur=?");
+    let broken = size(&device(&mut phone).screens[1].1);
+    device(&mut phone).screens[1].1.window = broken;
+    let reply = call(&mut phone, "tap", &["--x", "1", "--y", "1"]);
+    assert_eq!(reply.reason(), Reason::Error);
+    assert!(
+        reply.stopped.detail.starts_with("after 1 of 1 steps ran: "),
+        "{}",
+        reply.stopped.detail
+    );
 }
 
 #[test]
@@ -2094,6 +2192,24 @@ fn the_fallback_hides_an_unmarked_editable_value_and_its_children() {
 }
 
 #[test]
+fn a_wait_that_reads_no_elements_is_under_the_policy_too() {
+    let mut phone = phone();
+    device(&mut phone).now = "chat";
+    let wait = guarded(&mut phone, "wait", &["--no_look", "--timeout_ms", "2000"]);
+    assert_eq!(wait.reason(), Reason::Guard, "{}", wait.stopped.detail);
+}
+
+#[test]
+fn a_tap_by_text_needs_no_listing() {
+    // Nor in a session whose listing goes with each request's lock.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut phone = phone();
+    phone.screen = Some(screen::Screen::new(&tmp.path().join("display"), Duration::ZERO).unwrap());
+    let reply = guarded(&mut phone, "tap", &["--settle_ms", "0", "--text", "Text 1"]);
+    assert_eq!(reply.reason(), Reason::Done, "{}", reply.stopped.detail);
+}
+
+#[test]
 fn an_expired_listing_does_not_suggest_another_standalone_look() {
     let mut phone = phone();
     let tmp = tempfile::tempdir().unwrap();
@@ -2174,7 +2290,10 @@ fn missing_chrome_page_bounds_do_not_prove_text_is_gone() {
     let args = ["--gone", "Rust", "--timeout_ms", "20"];
     let wait = call(&mut phone, "wait", &args);
     assert_eq!(wait.reason(), Reason::Bound);
-    assert_eq!(wait.facts["incomplete"], "Chrome page scan incomplete");
+    assert_eq!(
+        wait.facts["incomplete"],
+        "a frame, a shadow tree or too much on the page"
+    );
     phone.device.pages = None;
     native_chrome_read(&mut phone);
     assert_eq!(call(&mut phone, "wait", &args).reason(), Reason::Done);
@@ -2187,7 +2306,7 @@ fn a_partial_chrome_page_can_confirm_presence_but_not_absence() {
     {
         let mut state = chrome.0.borrow_mut();
         state.tabs = vec![("T1".into(), "https://example.org/".into())];
-        state.page = page::fake::page(json!([["text", "Visible", [10, 100, 50, 20], "", false]]));
+        state.page = page::fake::page(json!([["text", "Visible", [10, 100, 50, 20], "", []]]));
         state.page["truncated"] = json!(true);
     }
     phone.device.pages = Some(page::Pages::new(Box::new(chrome)));
@@ -2203,7 +2322,10 @@ fn a_partial_chrome_page_can_confirm_presence_but_not_absence() {
         &["--gone", "Embedded", "--timeout_ms", "20"],
     );
     assert_eq!(wait.reason(), Reason::Bound);
-    assert_eq!(wait.facts["incomplete"], "Chrome page scan incomplete");
+    assert_eq!(
+        wait.facts["incomplete"],
+        "a frame, a shadow tree or too much on the page"
+    );
 }
 
 #[test]

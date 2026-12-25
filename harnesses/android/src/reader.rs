@@ -40,8 +40,8 @@ pub const FIRST_MS: u64 = 450;
 const MAX_JPEG: usize = 8 * 1024 * 1024;
 /// How long the helper may take to start and connect.
 const START_MS: u64 = 8000;
-/// How long a read may take beyond its wait.
-const READ_MS: u64 = 5000;
+/// How long an answer may take beyond its wait: longer than the 5 s Android holds a key for a window to take it.
+const READ_MS: u64 = 7000;
 /// The most XML one read may give.
 const MAX_XML: usize = 16 * 1024 * 1024;
 
@@ -123,7 +123,7 @@ pub trait Reader: Send {
         let _ = (quiet_ms, max_ms);
         Err(Failed::Lost("this reader cannot wait".to_owned()))
     }
-    /// What `dumpsys NAME ARGS` writes, from the service's own dump: `window` and `activity` only.
+    /// What `dumpsys NAME ARGS` writes, from the service's own dump: `window` and `trust` only.
     fn dump_service(&mut self, name: &str, args: &[&str]) -> Result<String, Failed> {
         let _ = (name, args);
         Err(Failed::Lost("this reader dumps no service".to_owned()))
@@ -420,7 +420,7 @@ impl Reader for Helper {
 
     fn dump_service(&mut self, name: &str, args: &[&str]) -> Result<String, Failed> {
         let word = |w: &str| !w.is_empty() && !w.contains(char::is_whitespace);
-        if !matches!(name, "window" | "activity") || !args.iter().all(|a| word(a)) {
+        if !matches!(name, "window" | "trust") || !args.iter().all(|a| word(a)) {
             return Err(Failed::Said(format!("no dump of {name} {args:?}")));
         }
         let mut request = format!("dump-service {name}");
@@ -495,7 +495,7 @@ fn next(out: &mut impl BufRead) -> Result<Option<Said>, String> {
             Said::Text(String::from_utf8_lossy(&text).into_owned())
         }
         (Some("settled"), Some(rest)) => match numbers(rest, line)?[..] {
-            [settled, _age] => Said::Settled(settled == 1),
+            [settled] => Said::Settled(settled == 1),
             _ => return Err(format!("the reader wrote {line:?}")),
         },
         (Some("jpeg"), Some(rest)) => {
@@ -511,7 +511,7 @@ fn next(out: &mut impl BufRead) -> Result<Option<Said>, String> {
             })
         }
         (Some("ok"), Some(rest)) => {
-            let [settled, _age, bytes] = numbers(rest, line)?[..] else {
+            let [settled, bytes] = numbers(rest, line)?[..] else {
                 return Err(format!("the reader wrote {line:?}"));
             };
             let xml = body(out, bytes, MAX_XML)?;
@@ -563,7 +563,7 @@ mod tests {
     fn the_helper_s_lines_are_read() {
         let xml = "<hierarchy><node text=\"a\"/></hierarchy>";
         let text = format!(
-            "ready\nok\nok 1 420 {}\n{xml}err no window is active\n",
+            "ready\nok\nok 1 {}\n{xml}err no window is active\n",
             xml.len()
         );
         assert_eq!(
@@ -582,7 +582,7 @@ mod tests {
 
     #[test]
     fn the_helper_s_other_answers_are_read() {
-        let text = "settled 1 20\nsettled 0 3\njpeg 2 1 3\nabctext 5\nhello";
+        let text = "settled 1\nsettled 0\njpeg 2 1 3\nabctext 5\nhello";
         assert_eq!(
             said(text.as_bytes()),
             vec![
@@ -597,7 +597,7 @@ mod tests {
             ]
         );
         assert!(next(&mut &b"jpeg 2 1 99999999999\n"[..]).is_err());
-        assert!(next(&mut &b"settled 1\n"[..]).is_err());
+        assert!(next(&mut &b"settled 1 2\n"[..]).is_err());
     }
 
     /// A helper that works the screen: each request answered as the real one would, and each line written to
@@ -608,7 +608,7 @@ while read -r what rest; do
   echo "$what $rest" >> "$LOG"
   case "$what" in
     tap|swipe|key|text|mark) echo ok ;;
-    settle) echo "settled 1 150" ;;
+    settle) echo "settled 1" ;;
     dump-service) printf 'text 2\nhi' ;;
     shot) set -- $rest; printf 'jpeg %s %s 2\nAB' "$1" "$2" ;;
     *) echo "err unknown request" ;;
@@ -663,7 +663,7 @@ done
 
     #[test]
     fn a_dump_that_has_not_settled_says_so() {
-        let text = "ok 0 12 2\n<>";
+        let text = "ok 0 2\n<>";
         assert_eq!(
             said(text.as_bytes()),
             vec![Said::Dump(Dump {
@@ -676,9 +676,9 @@ done
     #[test]
     fn garbage_and_a_cut_dump_are_errors() {
         assert!(next(&mut &b"hello\n"[..]).is_err());
-        assert!(next(&mut &b"ok 1 2\n"[..]).is_err());
-        assert!(next(&mut &b"ok 1 2 10\nshort"[..]).is_err());
-        assert!(next(&mut &b"ok 1 2 999999999999\n"[..]).is_err());
+        assert!(next(&mut &b"ok 1\n"[..]).is_err());
+        assert!(next(&mut &b"ok 1 10\nshort"[..]).is_err());
+        assert!(next(&mut &b"ok 1 999999999999\n"[..]).is_err());
     }
 
     /// A helper in a shell script: ready, then each `dump` answered with one element whose text says how many
@@ -692,7 +692,7 @@ while read -r what all quiet max; do
     dump)
       xml="<hierarchy><node text=\"read $n\" package=\"com.android.settings\" bounds=\"[0,0][10,10]\"/></hierarchy>"
       if [ "$all" = 1 ]; then s=0; else s=1; fi
-      printf 'ok %s 5 %s\n%s' "$s" "${#xml}" "$xml" ;;
+      printf 'ok %s %s\n%s' "$s" "${#xml}" "$xml" ;;
     *) echo "err unknown request" ;;
   esac
 done
@@ -732,7 +732,7 @@ done
     #[test]
     fn a_helper_that_ended_is_started_again() {
         let mut helper = fake(
-            "echo ready; read -r line; xml='<hierarchy/>'; printf 'ok 1 0 %s\\n%s' ${#xml} \"$xml\"; exit 0",
+            "echo ready; read -r line; xml='<hierarchy/>'; printf 'ok 1 %s\\n%s' ${#xml} \"$xml\"; exit 0",
         );
         assert!(helper.dump(false).is_ok());
         // It exited after one read; the next read starts it again.
