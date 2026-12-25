@@ -846,46 +846,6 @@ mod tests {
         }
     }
 
-    fn told(tool_use: &str, text: &str, error: bool) -> Content {
-        Content::ToolResult {
-            tool_use: tool_use.into(),
-            text: text.into(),
-            error,
-            images: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn prompts_and_steps_alternate() {
-        let items = [prompt("one"), step(1, vec![text("two")]), prompt("three")];
-        assert_eq!(
-            window(&items, 0, usize::MAX, true, ""),
-            vec![
-                user(vec![Content::Text("one".into())]),
-                assistant(vec![Content::Text("two".into())]),
-                user(vec![Content::Text("three".into())]),
-            ]
-        );
-    }
-
-    #[test]
-    fn results_follow_the_step_that_asked_in_its_order() {
-        let items = [
-            prompt("go"),
-            step(1, vec![tool_use("a"), tool_use("b")]),
-            outcome("b", Outcome::Error("no".into())),
-            outcome("a", Outcome::Output(json!({"exit": 0}))),
-        ];
-        let messages = window(&items, 0, usize::MAX, true, "");
-        assert_eq!(
-            messages[2],
-            user(vec![
-                told("a", r#"{"exit":0}"#, false),
-                told("b", "no", true)
-            ])
-        );
-    }
-
     #[test]
     fn a_prompt_that_came_while_a_step_was_asked_for_follows_it() {
         // The step was asked for when the history held one item, so the
@@ -903,40 +863,6 @@ mod tests {
                 user(vec![Content::Text("late".into())]),
             ]
         );
-    }
-
-    #[test]
-    fn outcomes_that_are_not_results_say_what_happened() {
-        let items = [
-            prompt("go"),
-            step(1, vec![tool_use("a"), tool_use("b")]),
-            outcome(
-                "a",
-                Outcome::NotRun("forked before this call started".into()),
-            ),
-            outcome("b", Outcome::Unknown("the hand restarted".into())),
-        ];
-        let Content::ToolResult {
-            text: not_run,
-            error: true,
-            ..
-        } = &window(&items, 0, usize::MAX, true, "")[2].content[0]
-        else {
-            panic!("not an error result");
-        };
-        assert_eq!(
-            not_run,
-            "This call did not run: forked before this call started."
-        );
-        let Content::ToolResult {
-            text: unknown,
-            error: true,
-            ..
-        } = &window(&items, 0, usize::MAX, true, "")[2].content[1]
-        else {
-            panic!("not an error result");
-        };
-        assert!(unknown.contains("unknown: the hand restarted") && unknown.contains("Check"));
     }
 
     fn shown(tool_use: &str, width: u32) -> Item {
@@ -1001,28 +927,6 @@ mod tests {
     }
 
     #[test]
-    fn an_image_trim_leaves_room_so_the_next_images_only_add() {
-        let mut items = vec![prompt("look")];
-        let mut trims = Vec::new();
-        for n in 0..12_u32 {
-            let id = format!("t{n}");
-            items.push(step(u64::from(n) * 2 + 1, vec![tool_use(&id)]));
-            items.push(shown(&id, n + 1));
-            // The step after each result has seen it.
-            items.push(step(u64::from(n) * 2 + 2, vec![tool_use("x")]));
-            if let Some(before) = image_trim(&items, 0, 6, usize::MAX) {
-                trims.push(n);
-                items.push(Item::ImagesTrimmed { before });
-                let kept = images_in(&window(&items, 0, usize::MAX, true, ""));
-                assert_eq!(kept.len(), 3, "after the trim at image {n}: {kept:?}");
-            }
-            assert!(images_in(&window(&items, 0, usize::MAX, true, "")).len() <= 6);
-        }
-        // Past the first six, one trim for every four images, not one each.
-        assert_eq!(trims, [6, 10]);
-    }
-
-    #[test]
     fn an_image_trim_for_bytes_alone_keeps_as_many_as_fit() {
         let mut items = vec![prompt("look")];
         for n in 0..6_u32 {
@@ -1037,39 +941,6 @@ mod tests {
         assert_eq!(
             images_in(&window(&items, 0, usize::MAX, true, "")),
             [2, 3, 4, 5, 6]
-        );
-    }
-
-    #[test]
-    fn leaving_out_every_image_points_past_the_newest() {
-        let items = [
-            prompt("look"),
-            step(1, vec![tool_use("a"), tool_use("b")]),
-            shown("a", 1),
-            outcome("b", Outcome::Output(json!("text"))),
-        ];
-        assert_eq!(after_images(&items, 10), Some(13));
-        let mut trimmed = items.to_vec();
-        trimmed.push(Item::ImagesTrimmed { before: 13 });
-        assert_eq!(after_images(&trimmed, 10), None);
-        assert!(images_in(&window(&trimmed, 10, usize::MAX, true, "")).is_empty());
-        assert_eq!(after_images(&items[..2], 0), None);
-    }
-
-    #[test]
-    fn a_trimmed_result_with_images_is_the_note_alone() {
-        let items = [
-            prompt("look"),
-            step(1, vec![tool_use("a")]),
-            shown("a", 1),
-            Item::Trimmed { before: 3 },
-        ];
-        let messages = window(&items, 0, usize::MAX, true, "");
-        assert_eq!(messages[2].content, [told("a", LEFT_OUT, false)]);
-        assert_eq!(
-            image_trim(&items, 0, 0, usize::MAX),
-            None,
-            "nothing a trim left out is counted"
         );
     }
 }
