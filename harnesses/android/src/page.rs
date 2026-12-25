@@ -120,6 +120,8 @@ pub struct Page {
     /// The visual viewport's size, in CSS pixels.
     width: f64,
     height: f64,
+    /// Its height without the keyboard, which covers the rest.
+    full: f64,
     items: Vec<Item>,
     truncated: bool,
 }
@@ -442,6 +444,7 @@ fn parse(value: &Value) -> Result<Page, String> {
     Ok(Page {
         width,
         height,
+        full: number("f").unwrap_or(height).max(height),
         items,
         truncated: value["truncated"] == true
             || value["i"].as_array().is_none_or(|i| i.len() > ITEMS_MAX),
@@ -456,8 +459,8 @@ pub fn readable(window: &Window) -> bool {
 }
 
 /// Where Chrome shows the page, among `nodes`: its view of the page (a `WebView`, or the layout a screen reader
-/// calls "Web View" when Chrome builds no tree of the page), less its toolbar above and its bar below, which it draws
-/// over the view.
+/// calls "Web View" when Chrome builds no tree of the page), less its toolbar, above or below, and its bar below, which
+/// it draws over the view.
 fn page_area(nodes: &[Node]) -> Option<Rect> {
     let web = nodes.iter().find(|n| {
         n.package == CHROME
@@ -472,13 +475,19 @@ fn page_area(nodes: &[Node]) -> Option<Rect> {
             .find(|n| n.id == id && n.bounds.height > 0)
             .map(|n| n.bounds)
     };
-    let top = edge("com.android.chrome:id/toolbar")
+    let toolbar = edge("com.android.chrome:id/toolbar");
+    let below = toolbar.filter(|bar| bar.y > top + web.bounds.height / 2);
+    let top = toolbar
+        .filter(|_| below.is_none())
         .map(|bar| bar.y + bar.height)
         .filter(|&y| y > top && y < bottom)
         .unwrap_or(top);
-    let bottom = edge("com.android.chrome:id/bottom_bar_container")
+    let bottom = [below, edge("com.android.chrome:id/bottom_bar_container")]
+        .into_iter()
+        .flatten()
         .map(|bar| bar.y)
         .filter(|&y| y > top && y < bottom)
+        .min()
         .unwrap_or(bottom);
     Some(Rect::of(web.bounds.x, top, web.bounds.width, bottom - top))
 }
@@ -492,17 +501,19 @@ fn address(nodes: &[Node]) -> Option<&str> {
 }
 
 /// `page`'s items as elements inside `web`, where Chrome shows the page, in screen pixels; none when the page's size
-/// does not fit there, as while its toolbar slides away.
+/// does not fit there, as while its toolbar slides away. The keyboard covers the page from below, and Chrome's view may
+/// go on under it.
 fn place(page: &Page, web: Rect) -> Result<Vec<Node>, String> {
     let scale = f64::from(web.width) / page.width;
-    if (page.height * scale - f64::from(web.height)).abs() > FIT_PX {
+    let (seen, full) = (page.height * scale, page.full * scale);
+    if !(seen - FIT_PX..=full + FIT_PX).contains(&f64::from(web.height)) {
         return Err("the page's size does not fit Chrome's view of it".into());
     }
     // Items are kept clear of the view's top and bottom edges, so a tap on one never lands on the status bar or a
     // bar of Chrome's beside them, but on the page.
     let (top, bottom) = (
         f64::from(web.y + EDGE_PX),
-        f64::from((web.y + web.height).saturating_sub(EDGE_PX)),
+        f64::from(web.y) + seen.min(f64::from(web.height)) - f64::from(EDGE_PX),
     );
     let right = f64::from(web.x + web.width);
     let nodes = page.items.iter().filter_map(|item| {
@@ -954,6 +965,48 @@ mod tests {
             y >= web.y + EDGE_PX && nodes[0].bounds.y >= web.y + EDGE_PX,
             "{y}"
         );
+    }
+
+    #[test]
+    fn a_page_is_placed_above_the_keyboard_that_covers_the_rest_of_it() {
+        let mut page = fake::page(json!([
+            ["edit", "Sam", [0, 100, 480, 40], "Name", ["focused"]],
+            ["button", "cut by the keyboard", [0, 480, 480, 20], "", []],
+        ]));
+        page["h"] = json!(500);
+        page["f"] = json!(840);
+        let page = parse(&page).unwrap();
+        // Chrome's view goes on under the keyboard, or ends at it, or at the bar of suggestions over it.
+        for height in [2520, 1650, 1500] {
+            let nodes = place(&page, Rect::of(0, 300, 1440, height)).unwrap();
+            assert!(nodes[0].flags.focused);
+            assert_eq!(nodes[0].bounds.centre(), (720, 660));
+            assert_eq!(
+                nodes[1].bounds.y + nodes[1].bounds.height,
+                1800 - EDGE_PX,
+                "a tap lands on no key"
+            );
+        }
+        for height in [2600, 1400] {
+            assert!(place(&page, Rect::of(0, 300, 1440, height)).is_err());
+        }
+    }
+
+    #[test]
+    fn the_page_is_what_chrome_s_bars_leave_of_its_view_wherever_its_toolbar_is() {
+        let node = |id: &str, description: &str, y, height| Node {
+            id: id.into(),
+            description: description.into(),
+            package: CHROME.into(),
+            bounds: Rect::of(0, y, 1440, height),
+            ..Node::default()
+        };
+        let area = |y| {
+            let web = node("", "Web View", 100, 2800);
+            page_area(&[web, node("com.android.chrome:id/toolbar", "", y, 200)])
+        };
+        assert_eq!(area(100), Some(Rect::of(0, 300, 1440, 2600)));
+        assert_eq!(area(2700), Some(Rect::of(0, 100, 1440, 2600)));
     }
 
     #[test]

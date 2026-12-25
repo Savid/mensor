@@ -7,7 +7,8 @@
   const vv = window.visualViewport;
   const left = vv ? vv.offsetLeft : 0, top = vv ? vv.offsetTop : 0;
   const width = vv ? vv.width : innerWidth, height = vv ? vv.height : innerHeight;
-  const out = { v: document.visibilityState, w: width, h: height, i: [] };
+  // `f` is the height without the keyboard, which covers part of the page and leaves its layout alone.
+  const out = { v: document.visibilityState, w: width, h: height, f: width * innerHeight / innerWidth, i: [] };
   if (out.v !== 'visible' || !document.body) return { ...out, truncated: true };
   const CONTROL = 'a[href],button,input,textarea,select,summary,[role=button],[role=link],[role=tab],' +
     '[role=menuitem],[role=checkbox],[role=radio],[role=switch],[role=searchbox],[role=textbox],[role=combobox],' +
