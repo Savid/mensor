@@ -27,6 +27,22 @@ class X11:
         self.seen = {}
         self.atoms = {}
         self.captured_size = None
+    def _claim(self, *keys):
+        """Leave word on the server of what this session holds or is about to press."""
+        from Xlib import Xatom
+        # Keycodes stop at 255. Buttons are counted from there.
+        codes = {*keys, *self.held.values(), *(256 + self._buttons[name] for name in self.buttons)}
+        self.root.change_property(self._atom("_MENSOR_PRESSED"), Xatom.CARDINAL, 32, sorted(codes))
+
+    def _release_leftovers(self):
+        # The server keeps an XTEST key or button down after its client has died. Release what
+        # a dead session said it was pressing and nothing else: a person may hold the rest.
+        from Xlib import X, Xatom
+        left = self._property(self.root, "_MENSOR_PRESSED", Xatom.CARDINAL, 256)
+        for code in left:
+            self._send(X.KeyRelease if code < 256 else X.ButtonRelease, code % 256)
+        if left:
+            self._claim()
 
     def _size(self):
         geom = self.root.get_geometry()
@@ -62,6 +78,8 @@ class X11:
         return out.getvalue()
 
     def _check_input(self):
+        if not self.held and not self.buttons:
+            self._release_leftovers()
         # Do not combine our events with someone else's held keys/buttons.
         keys = self.d.query_keymap()
         for code in self.held.values():
@@ -70,7 +88,7 @@ class X11:
         for name in self.buttons:
             buttons &= ~(1 << (self._buttons[name] - 1))
         if any(keys) or buttons:
-            raise RuntimeError("X11 input in use")
+            raise RuntimeError("a key or button is held down by someone else")
 
     def _send(self, event, detail=0, **position):
         from Xlib.ext import xtest
@@ -103,11 +121,13 @@ class X11:
             self._check_input()
             if name in self.buttons:
                 raise RuntimeError("button already pressed")
-            self._send(X.ButtonPress, code)
             self.buttons.add(name)
+            self._claim()
+            self._send(X.ButtonPress, code)
         elif name in self.buttons:
             self._send(X.ButtonRelease, code)
             self.buttons.remove(name)
+            self._claim()
 
     def scroll(self, dx, dy):
         from Xlib import X
@@ -138,19 +158,29 @@ class X11:
             symbol = ord(name) if len(name) == 1 and ord(name) <= 255 else XK.string_to_keysym(name)
             mapping = self.d.keysym_to_keycodes(symbol) if symbol else ()
             for code, level in mapping:
-                if level == 0 or (level == 1 and shifted):
+                if level < 2:
+                    if level and not shifted:
+                        # The key alone would send another symbol, as "equal" for "plus".
+                        planned.update(self._resolve_keys(["Shift_L"]))
+                        shifted = True
                     if code in self.held.values() or code in planned.values():
                         raise ValueError("duplicate key in chord")
                     planned[name] = code
                     shifted |= name in ("Shift_L", "Shift_R")
                     break
             else:
-                raise ValueError("keysym unavailable in X11 layout or missing explicit Shift")
+                raise ValueError(f"key {name!r} is not on this keyboard, use an XKB name such as Return, Page_Down or F5")
         return planned
+
+    def _check_layout(self):
+        # Keycodes are looked up in the first layout. Under another they type other letters.
+        if self.root.query_pointer().mask >> 13 & 3:
+            raise ValueError("another keyboard layout is active, switch to the first one")
 
     def _press(self, name, code):
         from Xlib import X
         self.held[name] = code
+        self._claim()
         self._send(X.KeyPress, code)
 
     def key(self, name, pressed):
@@ -162,6 +192,7 @@ class X11:
             # Always release the original keycode, even after a layout change.
             self._send(X.KeyRelease, self.held[name])
             del self.held[name]
+            self._claim()
 
     def _atom(self, name):
         if name not in self.atoms:
@@ -199,13 +230,14 @@ class X11:
     def _kind(self, window):
         from Xlib import Xatom
 
+        # A window that names no type is a normal one, says the EWMH.
         types = self._property(window, "_NET_WM_WINDOW_TYPE", Xatom.ATOM, 16)
         if self._property(window, "WM_TRANSIENT_FOR", Xatom.WINDOW, 1):
             return "dialog"
         for kind in ("normal", "dialog", "dock", "desktop"):
             if types and types[0] == self._atom("_NET_WM_WINDOW_TYPE_" + kind.upper()):
                 return kind
-        return "other"
+        return "other" if types else "normal"
 
     def _can_close(self, window):
         from Xlib import Xatom
@@ -238,7 +270,7 @@ class X11:
     def _text(raw):
         if not isinstance(raw, bytes):
             return ""
-        return "".join(c if c.isprintable() else " " for c in raw.decode("utf-8", "replace"))[:200]
+        return "".join(c if c.isprintable() else " " for c in raw.decode("utf-8", "replace"))[:256]
 
     def _describe(self, window, active):
         from Xlib import X, Xatom
@@ -291,6 +323,25 @@ class X11:
                 pass
         return dict(id="", app="", title="", pid=None)
 
+    def layers(self):
+        """Every window on the screen, top first, with its bounds. A menu is one too."""
+        from Xlib import X, error
+        result = []
+        for window in reversed(self.root.query_tree().children[-512:]):
+            try:
+                if window.get_attributes().map_state == X.IsViewable:
+                    g = window.get_geometry()
+                    result.append((window.id, g.x, g.y, g.x + g.width, g.y + g.height))
+            except (error.BadWindow, error.BadDrawable):
+                continue
+        return result
+
+    @staticmethod
+    def same_layers(before, now, points):
+        def top(layers, x, y):
+            return next((w for w, left, up, right, down in layers if left <= x < right and up <= y < down), None)
+        return all(top(before, x, y) == top(now, x, y) for x, y in points)
+
     def client_bounds(self, foreground):
         """Return the client rectangle in root coordinates if entirely on screen."""
         from Xlib import error
@@ -333,7 +384,7 @@ class X11:
         from Xlib.ext import xtest
 
         if not text or not all(" " <= char <= "~" for char in text):
-            raise ValueError("X11 insert needs a single printable ASCII line")
+            raise ValueError("X11 insert takes one line of printable ASCII, for other text use type on an editable control")
         if not self.xtest:
             raise RuntimeError("XTEST extension unavailable")
         # Resolve the complete line before sending anything. Never modify
@@ -347,13 +398,14 @@ class X11:
                 if symbol and symbol not in codes:
                     codes[symbol] = (code, shifted)
         if any(ord(char) not in codes for char in text) or XK.XK_Shift_L not in codes:
-            raise ValueError("line contains a character unavailable on this X11 keyboard")
+            raise ValueError("a character of this line is not on the keyboard layout, use type on an editable control")
         shift = codes[XK.XK_Shift_L][0]
 
         def check(continuing=False):
             self._check_input()
             # Mod2 is normally Num Lock. Do not depend on other locked
             # modifiers or groups for producing literal characters.
+            self._check_layout()
             if self.root.query_pointer().mask & ~X.Mod2Mask:
                 raise ValueError("X11 modifiers active, check the keyboard")
             if validate:
@@ -371,6 +423,7 @@ class X11:
             for start in range(0, len(text), 32):
                 if start:
                     check(continuing=True)
+                self._claim(shift, *(codes[ord(char)][0] for char in text[start:start + 32]))
                 for char in text[start:start + 32]:
                     code, shifted = codes[ord(char)]
                     if shifted:
@@ -379,6 +432,7 @@ class X11:
                     xtest.fake_input(self.d, X.KeyRelease, code)
                     if shifted:
                         xtest.fake_input(self.d, X.KeyRelease, shift)
+                self._claim()
                 self.d.sync()
             if submit:
                 time.sleep(.04)
@@ -394,6 +448,7 @@ class X11:
     def chord(self, keys, *, target):
         if not target:
             raise ValueError("no focused X11 client, check state")
+        self._check_layout()
         planned = self._resolve_keys(keys)
         started = False
         try:

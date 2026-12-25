@@ -44,7 +44,6 @@ final class Desktop {
     var lastFront: Window?
     var readOnly: Bool { policy["read_only"] as? Bool == true }
     var images: Bool { policy["no_images"] as? Bool != true }
-    var auto: Bool { policy["auto_observe"] as? Bool == true }
 
     init(_ policy: Object) { self.policy = policy }
 
@@ -139,7 +138,7 @@ final class Desktop {
         } while true
         let facts = try state()
         var result = reply(facts, "bound", "No matching desktop change or accessible label")
-        if auto, images, ContinuousClock.now < requestDeadline, CGPreflightScreenCaptureAccess(), let shot = try? await snapshot([:], facts) {
+        if images, ContinuousClock.now < requestDeadline, CGPreflightScreenCaptureAccess(), let shot = try? await snapshot([:], facts) {
             result["facts"] = shot["facts"]
             result["image"] = shot["image"]
         }
@@ -148,12 +147,19 @@ final class Desktop {
 
     func focus(_ args: Object) async throws -> Object {
         guard let id = args["window"] as? String, let target = listed.first(where: { $0.id == id }),
-              try windows().filter({ $0.pid == target.pid }) == [target],
               let app = NSRunningApplication(processIdentifier: target.pid) else {
-            throw Refusal("Need a current, single-window app from state")
+            throw Refusal("Need a current window ID from state")
+        }
+        let siblings = try windows().filter { $0.pid == target.pid }
+        guard siblings.contains(target) else { throw Refusal("Window changed. Check state.") }
+        // Activating an app brings back the window it had in front, so raise this one first.
+        if siblings.count > 1 {
+            guard let window = target.accessible(until: requestDeadline),
+                  AXUIElementPerformAction(window, kAXRaiseAction as CFString) == .success else {
+                throw Refusal("Cannot tell this window from the app's others. Click it in a screenshot.")
+            }
         }
         reset()
-        _ = try windows()
         guard app.activate(options: []) else { throw Refusal("App declined focus") }
         var result = await after(["sent": "focus"])
         if (try? current()) != target {
@@ -235,7 +241,7 @@ final class Desktop {
             _ = try windows()
             _ = try await workspace.openApplication(at: app, configuration: config)
         }
-        if auto, let expected = facts["app"] as? String {
+        if let expected = facts["app"] as? String {
             // LaunchServices can return before the first window is on screen.
             let end = ContinuousClock.now + .milliseconds(900)
             while (try? current())?.app != expected && ContinuousClock.now < end {
@@ -246,7 +252,6 @@ final class Desktop {
     }
 
     func after(_ sent: Object, destination: URL? = nil) async -> Object {
-        guard auto else { return reply(sent) }
         func expired(_ facts: Object) -> Object {
             var result = facts
             if images { result["capture_skipped"] = "deadline" }
@@ -283,6 +288,10 @@ final class Desktop {
         guard .now < requestDeadline else { return expired(facts) }
         if images && CGPreflightScreenCaptureAccess() {
             if let result = try? await snapshot([:], facts) { return result }
+            // A window opened or took focus during the capture.
+            await events.next(since: events.revision, until: min(requestDeadline, .now + .milliseconds(150)))
+            if let current = try? state() { facts.merge(current) { _, new in new } }
+            if let result = try? await snapshot([:], facts) { return result }
             facts["capture_failed"] = true
         }
         return reply(facts)
@@ -298,19 +307,16 @@ final class Desktop {
         guard (policy["allow"] as? [String] ?? []).isEmpty else {
             throw Refusal("AT-SPI application restrictions are unavailable on macOS")
         }
-        for key in ["target_checks", "terminal_text"] where policy[key] as? Bool == true {
-            throw Refusal("\(key) is unavailable on macOS")
-        }
         // Reject policy violations before touching AppKit, observers or the display.
         if cmd == "screenshot" && !images { throw Refusal("Images disabled") }
-        if readOnly && !["status", "apps", "state", "windows", "look", "browser_state", "wait", "screenshot"].contains(cmd) {
+        if readOnly && !["status", "apps", "state", "look", "browser_state", "wait", "screenshot"].contains(cmd) {
             throw Refusal("Read-only session")
         }
         expiry?.cancel()
-        let inspect = ["state", "windows", "look", "browser_state", "wait", "screenshot"].contains(cmd)
+        let inspect = ["state", "look", "browser_state", "wait", "screenshot"].contains(cmd)
         let action = !readOnly && !["status", "apps"].contains(cmd)
-        let watching = cmd == "wait" || (auto && (inspect || action)) || (action && cmd == "close")
-        if watching { await events.start(visual: images && auto, until: requestDeadline) }
+        let watching = inspect || action
+        if watching { await events.start(visual: images, until: requestDeadline) }
         beforeInput = events.revision
         defer {
             if fresh && cmd == "status" { stopObserving() }
@@ -319,7 +325,7 @@ final class Desktop {
         do {
             let initial = inspect || action ? try surface() : nil
             if let panel = initial?.panel { return await guarded(panel) }
-            let prior = action && !inspect && auto ? initial.map(view) : nil
+            let prior = action && !inspect ? initial.map(view) : nil
             let oldFrame = prior == nil ? nil : frame
             var answer = try await perform(cmd, args)
             if initial != nil, let latest = try? surface() {
@@ -347,9 +353,14 @@ final class Desktop {
         }
     }
 
+    // NSScreen keeps the count from when the helper started.
+    private func activeDisplays() -> Int {
+        var count: UInt32 = 0
+        return CGGetActiveDisplayList(0, nil, &count) == .success ? Int(count) : 0
+    }
+
     private func armExpiry() {
-        if !auto { events.stop() }
-        let idle = policy["screen_idle_ms"] as? Int ?? 15000
+        let idle = policy["screen_idle_ms"] as? Int ?? 60000
         expiry = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(idle)) } catch { return }
             guard !Task.isCancelled else { return }
@@ -370,8 +381,8 @@ final class Desktop {
             let capture = images && CGPreflightScreenCaptureAccess()
             return reply(["backend": "macos", "read_only": readOnly, "accessibility": AXIsProcessTrusted(),
                           "capture": capture, "input": !readOnly && capture && AXIsProcessTrusted() && CGPreflightPostEventAccess(),
-                          "displays": NSScreen.screens.count])
-        case "state", "windows": return reply(try state())
+                          "displays": activeDisplays()])
+        case "state": return reply(try state())
         case "wait": return try await waitFor(args)
         case "look": return reply(try look())
         case "browser_state": return try await readBrowser()
