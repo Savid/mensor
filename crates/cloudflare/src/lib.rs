@@ -27,7 +27,7 @@ mod sql;
 mod web;
 
 use serde::Serialize;
-use worker::{Context, Env, Request, Response, Result, event};
+use worker::{Context, Date, Env, Request, Response, Result, event};
 
 use mensor_api::{Access, Problem, Token};
 
@@ -47,9 +47,10 @@ async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response
         given.insert(name, request.headers().get(name)?);
     }
     given.insert("host", url.host_str().map(str::to_owned));
-    match Access::of_request(token.as_ref(), |name| given.get(name)?.as_deref()) {
+    let now = Date::now().as_millis() / 1000;
+    match Access::of_request(token.as_ref(), now, |name| given.get(name)?.as_deref()) {
         Ok(Access::Host) => {}
-        Ok(Access::Root(_)) => {
+        Ok(Access::Root { .. }) => {
             return problem(&Problem::new(401, "this host takes no token for one mind"));
         }
         Err(refused) => return problem(&refused),

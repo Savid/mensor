@@ -11,7 +11,7 @@ use mensor_mind::{
     AllThinking, MAX_IMAGE_BYTES, MIN_IMAGE_BYTES, MemoryStore, MindSettings, MindTool, NoMindTool,
     Settings, Store, Trim,
 };
-use mensor_mind_host::{Config, Host, Model, Provider, Token};
+use mensor_mind_host::{Config, Host, Model, Provider, Token, TokenName};
 use mensor_model::ToolImages;
 use mensor_store_sqlite::SqliteStore;
 use tokio::net::TcpListener;
@@ -25,6 +25,11 @@ pub struct Hosting {
     /// Port 0 takes a free one, which the log names.
     #[arg(long, default_value = "127.0.0.1:7878")]
     listen: SocketAddr,
+    /// A comma list of the tokens `mensor token` made that this host no
+    /// longer takes, each by its name: the first two of its parts, such as
+    /// `m.3fa9c21b`. Keep each here until it has expired.
+    #[arg(long, value_delimiter = ',')]
+    revoked: Vec<TokenName>,
     /// The `SQLite` file that keeps every history. `MENSOR_POSTGRES` names a
     /// Postgres database instead. Without either, nothing outlives this
     /// process.
@@ -220,7 +225,9 @@ fn tools(said: &str) -> Result<Tools, String> {
 
 /// Opens a host over its store and model, and the address it serves on.
 pub async fn open(hosting: Hosting) -> Result<(Host, TcpListener), String> {
-    let token = token().and_then(Token::new);
+    let token = token()
+        .and_then(Token::new)
+        .map(|token| token.revoking(hosting.revoked.iter().cloned()));
     if token.is_none() && !hosting.listen.ip().is_loopback() {
         return Err(format!(
             "{} is not loopback: set {TOKEN} so that only its holders reach this host",

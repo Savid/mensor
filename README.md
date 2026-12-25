@@ -231,6 +231,7 @@ model's `cancel` of a call in the background, cancels what runs.
 | `--model` | `claude-opus-5-5` | The model. A `messages:`, `chat:` or `responses:` prefix names its API; without one, Messages if a Claude key is set, else Chat. `--models a,responses:b` adds others a mind may be made with, or a [child](#the-minds-own-tools) given, on any API. |
 | `--effort` | the model's | For `--model` and the models behind its API: `low`, `medium`, `high`, `xhigh` or `max` for Claude. |
 | `--system-file` | none | The system prompt. |
+| `--revoked` | none | A comma list of [tokens](docs/security.md#revoking-one) this host no longer takes, by name, such as `m.3fa9c21b`. |
 | `--max-tokens` | `16000` | Caps one Messages reply, reasoning included: that API needs a cap. Chat and Responses are sent none, so a server's own limit applies. |
 | `--compact-at` | `150000` | Tokens before the mind summarises the conversation and carries on, unless a [trim](#making-a-mind) is enough. `0` never does. |
 | `--trim-keep`, `--trim-at` | none | The [trim](#making-a-mind) of a mind made without one: `--trim-keep` results stay whole, from `--trim-at` tokens, or `--compact-at`'s. See [Long conversations](#long-conversations). |
@@ -343,8 +344,9 @@ as `--trim-keep 8`.
   `fork` (with `parent` and `inherited`, 0 for a spawn's child) or `from`
   (with `from`).
 - With `MENSOR_TOKEN`, send `Authorization: Bearer <token>`; `mensor token
-  --mind m` makes one for `m` and its children alone. See
-  [docs/security.md](docs/security.md).
+  --mind m` makes one for `m` and its children alone, with `--expires 12h`
+  one that ends by itself, and `--revoked` takes one back. See
+  [docs/security.md](docs/security.md#tokens).
 
 ### Making a mind
 

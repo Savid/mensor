@@ -110,10 +110,40 @@ can prompt them. A token for `m`:
   finds a hand's token cannot remove the record of what it did;
 - gets 403 for any other mind, and a hand that uses it for one is closed
   with 4005. `GET /v1/minds` lists only `m`'s, and `PUT` may make a mind `from` only one it reaches;
-- is stored nowhere: a new `MENSOR_TOKEN` ends them all;
+- is stored nowhere: a new `MENSOR_TOKEN` ends them all, and one ends by
+  itself or is revoked, as below;
 - separates only hands run as another user or machine: a hand of the
   host's user can read its store;
 - belongs outside a hand's directory, where the model reads.
+
+### Expiry
+
+`mensor token --mind m --expires 12h` makes a token that ends by itself. The
+time is a number and `s`, `m`, `h` or `d`, from now. Without it a token
+never expires.
+
+A token that has expired gets 401. What it opened ends then too: an event
+stream, and a hand's connection, closed with 1008. The hand dials again, gets
+401 and ends, with the commands it runs and its clones, so give a hand
+that is to stay a token that lasts, or none that expires.
+
+### Revoking one
+
+Every token has a name, its first two parts, such as `m.3fa9c21b`. `mensor
+token` tells it on standard error, and it is no secret. Start the host again
+with the names of those it is to take no longer:
+
+```bash
+mensor serve --revoked m.3fa9c21b,n.07d1e4aa
+```
+
+Each then gets 401, and its hands end as above. Every other token is good as
+before: its hands dial again, and each mind carries on from the store, so
+**without `--store` or Postgres the minds are lost**. A model's reply under
+way is asked for again.
+
+The host keeps no list of its own. Leave a name out, and that token is good
+again, so keep each until its token has expired, or for good if it does not.
 
 ## Deleted text
 

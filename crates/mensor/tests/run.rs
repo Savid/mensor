@@ -325,39 +325,68 @@ async fn the_host_alone_hides_its_environment_from_its_users_other_processes() {
     }
 }
 
-#[test]
-fn mensor_token_prints_a_token_for_one_mind_made_from_the_hosts() {
-    let token = |mind: &str, vars: &[(&str, &str)]| {
-        Command::new(env!("CARGO_BIN_EXE_mensor"))
-            .args(["token", "--mind", mind])
-            .env_clear()
-            .envs(vars.iter().copied())
-            .output()
-            .unwrap()
-    };
+/// What `mensor token` does, given `args` and `vars` alone.
+fn token(args: &[&str], vars: &[(&str, &str)]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_mensor"))
+        .arg("token")
+        .args(args)
+        .env_clear()
+        .envs(vars.iter().copied())
+        .output()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_host_takes_the_tokens_mensor_token_makes_but_for_those_revoked() {
     let host = [("MENSOR_TOKEN", "fake-host-token")];
+    let made = |args: &[&str]| {
+        let made = token(&[&["--mind", "m"], args].concat(), &host);
+        assert!(made.status.success(), "{made:?}");
+        let token = String::from_utf8(made.stdout).unwrap().trim().to_owned();
+        let name = token.split('.').take(2).collect::<Vec<_>>().join(".");
+        let told = String::from_utf8(made.stderr).unwrap();
+        assert!(told.ends_with(&format!(" {name}\n")), "{told}");
+        (token, name)
+    };
+    let (kept, _) = made(&["--expires", "1h"]);
+    let (revoked, name) = made(&[]);
+    let (other, other_name) = made(&[]);
 
-    let made = token("m", &host);
-    assert!(made.status.success());
-    let expected = mensor_mind_host::mind_token(
-        &mensor_mind_host::Token::new("fake-host-token").unwrap(),
-        &mensor_protocol::Name::new("m").unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        String::from_utf8(made.stdout).unwrap(),
-        format!("{expected}\n")
+    let listen = listen();
+    let names = format!("{name},{other_name}");
+    let _running = spawn(
+        env!("CARGO_BIN_EXE_mensor-mind"),
+        &["--listen", &listen, "--revoked", &names],
+        &[("ANTHROPIC_API_KEY", "fake-model-key"), host[0]],
     );
+    let (client, minds) = (client(), format!("http://{listen}/v1/minds"));
+    until("the host serves", async || {
+        get(&client, &minds, Some(&kept)).await.is_some()
+    })
+    .await;
+    for token in [&revoked, &other] {
+        assert_eq!(get(&client, &minds, Some(token)).await, None);
+    }
+}
 
-    for without in [token("m", &[]), token("m", &[("MENSOR_TOKEN", "")])] {
+#[test]
+fn mensor_token_makes_none_without_the_hosts_or_for_a_child_or_no_time() {
+    let host = [("MENSOR_TOKEN", "fake-host-token")];
+    for vars in [&[][..], &[("MENSOR_TOKEN", "")]] {
+        let without = token(&["--mind", "m"], vars);
         assert!(!without.status.success());
         let told = String::from_utf8(without.stderr).unwrap();
         assert!(told.contains("MENSOR_TOKEN holds no host token"), "{told}");
     }
-
-    let child = token("m.d3342iuj", &host);
-    assert!(!child.status.success());
-    assert!(child.stdout.is_empty());
+    let mut refused = vec![vec!["--mind", "m.d3342iuj"]];
+    for time in ["0d", "12", "h", "1w", "-1h", "1.5h", ""] {
+        refused.push(vec!["--mind", "m", "--expires", time]);
+    }
+    for args in refused {
+        let refused = token(&args, &host);
+        assert!(!refused.status.success(), "{args:?}");
+        assert!(refused.stdout.is_empty(), "{args:?}");
+    }
 }
 
 /// What `mensor serve` says as it refuses to start, given only `vars` and

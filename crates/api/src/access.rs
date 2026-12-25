@@ -2,14 +2,18 @@
 //! one mind, or, for a host with no token, whoever asks from its own
 //! machine.
 //!
-//! A token for a mind is its root name, a `.`, and the HMAC-SHA256 of that
-//! name keyed with the host's token, in lowercase hex. It reaches that mind
-//! and its children, whose names start with the root and a `.`: the minds a
-//! hand of it may clone into. A host keeps no record of the tokens it has
-//! made: it checks one by making it again, so a new host token ends every
-//! token made from the old one.
+//! A token for a mind is its [name](TokenName), when it expires if it does,
+//! in seconds since 1970, and the HMAC-SHA256 of all that before it, keyed
+//! with the host's token, in lowercase hex: `m.3fa9c21b.1798300000.9c1e…`.
+//! It reaches that mind and its children, whose names start with the root
+//! and a `.`: the minds a hand of it may clone into. A host keeps no record
+//! of the tokens it has made: it checks one by its HMAC, so a new host token
+//! ends every token made from the old one, and it is [told](Token::revoking)
+//! the names of those it no longer takes.
 
+use std::collections::BTreeSet;
 use std::fmt::{self, Write};
+use std::str::FromStr;
 
 use hmac::{Hmac, Mac};
 use mensor_protocol::{NOT_LOCAL, Name};
@@ -21,13 +25,27 @@ use crate::Problem;
 /// or as the key of one made for a mind. It is never empty, and it shows as
 /// `..` when debugged.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Token(String);
+pub struct Token {
+    secret: String,
+    revoked: BTreeSet<TokenName>,
+}
 
 impl Token {
     /// `token`, unless it is empty.
     pub fn new(token: impl Into<String>) -> Option<Self> {
-        let token = token.into();
-        (!token.is_empty()).then_some(Self(token))
+        let secret = token.into();
+        (!secret.is_empty()).then_some(Self {
+            secret,
+            revoked: BTreeSet::new(),
+        })
+    }
+
+    /// The same token, for a host that no longer takes those made from it
+    /// that have these names.
+    #[must_use]
+    pub fn revoking(mut self, names: impl IntoIterator<Item = TokenName>) -> Self {
+        self.revoked.extend(names);
+        self
     }
 }
 
@@ -43,7 +61,7 @@ impl fmt::Debug for Token {
 fn authorized(token: &Token, authorization: Option<&str>) -> bool {
     let given = authorization.and_then(|value| value.strip_prefix("Bearer "));
     given.is_some_and(|given| {
-        let (given, token) = (Sha256::digest(given), Sha256::digest(&token.0));
+        let (given, token) = (Sha256::digest(given), Sha256::digest(&token.secret));
         given
             .iter()
             .zip(token.iter())
@@ -57,38 +75,48 @@ fn authorized(token: &Token, authorization: Option<&str>) -> bool {
 pub enum Access {
     /// Every mind: the request holds the host's token, or the host has none.
     Host,
-    /// The mind of this root name and its children, and no other.
-    Root(Name),
+    /// One mind and its children, and no other.
+    Root {
+        /// The mind's name.
+        root: Name,
+        /// When the token expires, in seconds since 1970, if it does.
+        until: Option<u64>,
+    },
 }
 
 impl Access {
     /// What a request with `authorization`, its `Authorization` header,
-    /// reaches on a host whose token is `token`: nothing, unless it carries
-    /// that token or one made from it as a bearer token.
-    pub fn of(token: &Token, authorization: Option<&str>) -> Option<Self> {
+    /// reaches at `now`, in seconds since 1970, on a host whose token is
+    /// `token`: nothing, unless it carries that token or one made from it as
+    /// a bearer token. The error says why.
+    fn of(token: &Token, authorization: Option<&str>, now: u64) -> Result<Self, &'static str> {
         if authorized(token, authorization) {
-            return Some(Self::Host);
+            return Ok(Self::Host);
         }
-        let given = authorization?.strip_prefix("Bearer ")?;
-        let (root, mac) = given.split_once('.')?;
-        let root = Name::new(root).ok().filter(Name::is_root)?;
-        let mac = unhex(mac)?;
-        let mut expected = keyed(token);
-        expected.update(root.as_str().as_bytes());
-        expected.verify_slice(&mac).ok()?;
-        Some(Self::Root(root))
+        let (name, until) = made_from(token, authorization).ok_or(NO_TOKEN)?;
+        if token.revoked.contains(&name) {
+            return Err("this token was revoked");
+        }
+        if until.is_some_and(|until| until <= now) {
+            return Err("this token has expired");
+        }
+        let root = name.root;
+        Ok(Self::Root { root, until })
     }
 
     /// What a request with these headers, each found by its lowercase name,
-    /// reaches on a host whose token is `token`, or the problem it is
-    /// refused with. A host with no token serves only its own machine.
+    /// reaches at `now`, in seconds since 1970, on a host whose token is
+    /// `token`, or the problem it is refused with. A host with no token
+    /// serves only its own machine.
     pub fn of_request<'a>(
         token: Option<&Token>,
+        now: u64,
         header: impl Fn(&str) -> Option<&'a str>,
     ) -> Result<Self, Problem> {
         match token {
-            Some(token) => Self::of(token, header("authorization"))
-                .ok_or_else(|| Problem::new(401, "this host requires its bearer token")),
+            Some(token) => {
+                Self::of(token, header("authorization"), now).map_err(|why| Problem::new(401, why))
+            }
             None if local(header("host"), header("origin"))
                 && !cross_site(header("sec-fetch-site")) =>
             {
@@ -102,7 +130,16 @@ impl Access {
     pub fn reaches(&self, name: &Name) -> bool {
         match self {
             Self::Host => true,
-            Self::Root(root) => name.root() == root.as_str(),
+            Self::Root { root, .. } => name.root() == root.as_str(),
+        }
+    }
+
+    /// When it ends, in seconds since 1970, if it does: a connection that
+    /// is still open then is closed.
+    pub fn until(&self) -> Option<u64> {
+        match self {
+            Self::Host => None,
+            Self::Root { until, .. } => *until,
         }
     }
 
@@ -121,24 +158,91 @@ impl Access {
 )]
 pub struct NotRoot(pub Name);
 
-/// A token that reaches the mind `root` and its children, made from the
-/// host's token. A hand given it in place of the host's joins only those
-/// minds, and a client given it asks only about them.
-pub fn mind_token(host: &Token, root: &Name) -> Result<String, NotRoot> {
-    if !root.is_root() {
-        return Err(NotRoot(root.clone()));
-    }
-    let mut mac = keyed(host);
-    mac.update(root.as_str().as_bytes());
-    let mut token = format!("{root}.");
-    for byte in mac.finalize().into_bytes() {
-        let _ = write!(token, "{byte:02x}");
-    }
-    Ok(token)
+/// The name of a token made for a mind, which is no secret: the mind's, a
+/// `.`, and a number that tells it from the mind's other tokens, in eight
+/// lowercase hex digits. A token starts with it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TokenName {
+    root: Name,
+    id: u32,
 }
 
-fn keyed(host: &Token) -> Hmac<Sha256> {
-    Hmac::new_from_slice(host.0.as_bytes()).expect("HMAC takes a key of any length")
+impl TokenName {
+    /// The name of a token for the mind `root`. `id` is random.
+    pub fn new(root: Name, id: u32) -> Result<Self, NotRoot> {
+        if !root.is_root() {
+            return Err(NotRoot(root));
+        }
+        Ok(Self { root, id })
+    }
+}
+
+impl fmt::Display for TokenName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{:08x}", self.root, self.id)
+    }
+}
+
+/// Why some text names no token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a token's name is its first two parts, such as m.3fa9c21b")]
+pub struct NoTokenName;
+
+impl FromStr for TokenName {
+    type Err = NoTokenName;
+
+    /// Reads a name, or that of a whole token.
+    fn from_str(said: &str) -> Result<Self, NoTokenName> {
+        let mut parts = said.split('.');
+        let (Some(root), Some(id)) = (parts.next(), parts.next()) else {
+            return Err(NoTokenName);
+        };
+        let root = Name::new(root).map_err(|_| NoTokenName)?;
+        let id = unhex(id).and_then(|id| id.try_into().ok());
+        let id = u32::from_be_bytes(id.ok_or(NoTokenName)?);
+        Self::new(root, id).map_err(|_| NoTokenName)
+    }
+}
+
+/// The token `name`, made from the host's token, which reaches its mind and
+/// that mind's children, until `until`, in seconds since 1970, or for good. A
+/// hand given it in place of the host's joins only those minds, and a client
+/// given it asks only about them.
+pub fn mind_token(host: &Token, name: &TokenName, until: Option<u64>) -> String {
+    let mut token = name.to_string();
+    if let Some(until) = until {
+        let _ = write!(token, ".{until}");
+    }
+    let mac = keyed(host, &token).finalize().into_bytes();
+    token.push('.');
+    for byte in mac {
+        let _ = write!(token, "{byte:02x}");
+    }
+    token
+}
+
+/// What a request that carries no token made from the host's is told.
+const NO_TOKEN: &str = "this host requires its bearer token";
+
+/// The name of the token made from `host` that `authorization` carries, and
+/// when it expires.
+fn made_from(host: &Token, authorization: Option<&str>) -> Option<(TokenName, Option<u64>)> {
+    let given = authorization?.strip_prefix("Bearer ")?;
+    let (said, mac) = given.rsplit_once('.')?;
+    keyed(host, said).verify_slice(&unhex(mac)?).ok()?;
+    let until = match said.split('.').nth(2) {
+        Some(until) => Some(until.parse().ok()?),
+        None => None,
+    };
+    Some((said.parse().ok()?, until))
+}
+
+/// The HMAC of `said`, keyed with the host's token.
+fn keyed(host: &Token, said: &str) -> Hmac<Sha256> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(host.secret.as_bytes())
+        .expect("HMAC takes a key of any length");
+    mac.update(said.as_bytes());
+    mac
 }
 
 /// The bytes that lowercase hex spells, if it spells a whole number of them.
@@ -260,20 +364,22 @@ mod tests {
         assert!(!authorized(&host, Some(&format!("Bearer {guess}"))));
     }
 
+    /// A token for `mind`, made from `s3cret`.
+    fn made(mind: &str, until: Option<u64>) -> String {
+        let name = TokenName::new(name(mind), 0x3fa9_c21b).unwrap();
+        mind_token(&token("s3cret"), &name, until)
+    }
+
     #[test]
     fn the_hosts_token_reaches_every_mind() {
-        let access = Access::of(&token("s3cret"), Some(&bearer("s3cret"))).unwrap();
+        let access = Access::of(&token("s3cret"), Some(&bearer("s3cret")), 0).unwrap();
         assert_eq!(access, Access::Host);
         assert!(access.reaches(&name("anything.at.all")));
     }
 
     #[test]
     fn a_minds_token_reaches_it_and_its_children_only() {
-        let made = mind_token(&token("s3cret"), &name("m")).unwrap();
-        assert!(made.starts_with("m."));
-        assert_eq!(made.len(), "m.".len() + 64);
-        let access = Access::of(&token("s3cret"), Some(&bearer(&made))).unwrap();
-        assert_eq!(access, Access::Root(name("m")));
+        let access = Access::of(&token("s3cret"), Some(&bearer(&made("m", None))), 0).unwrap();
         assert!(access.reaches(&name("m")));
         assert!(access.reaches(&name("m.d3342iuj")));
         assert!(access.reaches(&name("m.d3342iuj.ckj6ldqi")));
@@ -285,37 +391,83 @@ mod tests {
     #[test]
     fn a_token_made_from_another_host_token_or_changed_reaches_nothing() {
         let host = token("s3cret");
-        let made = mind_token(&host, &name("m")).unwrap();
-        assert_eq!(Access::of(&token("other"), Some(&bearer(&made))), None);
-
-        let as_another = made.replacen("m.", "n.", 1);
-        assert_eq!(Access::of(&host, Some(&bearer(&as_another))), None);
-        let mut flipped = made.clone();
-        let last = if flipped.ends_with('0') { "1" } else { "0" };
-        flipped.replace_range(flipped.len() - 1.., last);
-        assert_eq!(Access::of(&host, Some(&bearer(&flipped))), None);
-
-        for given in [
-            made.to_uppercase(),
-            format!("{made}0"),
-            "m".into(),
-            "m.".into(),
-            "m.zz".into(),
-            ".".into(),
-            String::new(),
-        ] {
-            assert_eq!(Access::of(&host, Some(&bearer(&given))), None, "{given}");
+        let reaches = |host: &Token, given: &str| Access::of(host, Some(&bearer(given)), 0);
+        for made in [made("m", None), made("m", Some(100))] {
+            assert!(reaches(&host, &made).is_ok(), "{made}");
+            assert_eq!(reaches(&token("other"), &made), Err(NO_TOKEN));
+            let mut flipped = made.clone();
+            let last = if flipped.ends_with('0') { "1" } else { "0" };
+            flipped.replace_range(flipped.len() - 1.., last);
+            let (said, mac) = made.rsplit_once('.').unwrap();
+            for changed in [
+                flipped,
+                made.replacen("m.", "n.", 1),
+                made.replacen("3fa9c21b", "3fa9c21c", 1),
+                format!("{said}.900.{mac}"),
+                format!("m.3fa9c21b.900.{mac}"),
+                made.to_uppercase(),
+                format!("{made}0"),
+                format!("{said}."),
+                said.into(),
+                mac.into(),
+            ] {
+                assert_eq!(reaches(&host, &changed), Err(NO_TOKEN), "{changed}");
+            }
         }
-        assert_eq!(Access::of(&host, Some(&made)), None);
-        assert_eq!(Access::of(&host, None), None);
+        // Without its expiry, one that expires is no token for good.
+        let expires = made("m", Some(100));
+        let forever = expires.replacen(".100.", ".", 1);
+        assert_eq!(reaches(&host, &forever), Err(NO_TOKEN));
+        for given in ["", ".", "m", "m."] {
+            assert_eq!(reaches(&host, given), Err(NO_TOKEN), "{given}");
+        }
+        assert_eq!(Access::of(&host, Some(&expires), 0), Err(NO_TOKEN));
+        assert_eq!(Access::of(&host, None, 0), Err(NO_TOKEN));
+    }
+
+    #[test]
+    fn a_token_that_expires_reaches_its_mind_until_then() {
+        let made = bearer(&made("m", Some(100)));
+        let at = |now| Access::of(&token("s3cret"), Some(&made), now);
+        assert_eq!(at(99).unwrap().until(), Some(100));
+        assert_eq!(at(100), Err("this token has expired"));
+    }
+
+    #[test]
+    fn a_revoked_token_reaches_nothing_and_the_minds_others_still_do() {
+        let revoked = made("m", None);
+        // By its name, or the whole of it.
+        for named in ["m.3fa9c21b", &revoked] {
+            let host = token("s3cret").revoking([named.parse().unwrap()]);
+            let reaches = |given: &str| Access::of(&host, Some(&bearer(given)), 0);
+            assert_eq!(reaches(&revoked), Err("this token was revoked"));
+            assert_eq!(
+                reaches(&made("m", Some(100))),
+                Err("this token was revoked")
+            );
+            assert!(reaches(&made("n", None)).is_ok());
+            let other = TokenName::new(name("m"), 1).unwrap();
+            assert!(reaches(&mind_token(&host, &other, None)).is_ok());
+            assert_eq!(reaches("s3cret"), Ok(Access::Host));
+        }
+        for no_name in [
+            "",
+            "m",
+            "m.",
+            "m.3fa9",
+            "m.3FA9C21B",
+            "m.d3342iuj",
+            ".3fa9c21b",
+        ] {
+            assert!(no_name.parse::<TokenName>().is_err(), "{no_name}");
+        }
     }
 
     #[test]
     fn a_token_is_made_only_for_a_mind_that_starts_from_nothing() {
-        let host = token("s3cret");
-        assert!(mind_token(&host, &name("m.d3342iuj")).is_err());
+        assert!(TokenName::new(name("m.d3342iuj"), 1).is_err());
         let long = name(&"x".repeat(Name::ROOT_MAX_LEN + 1));
-        assert!(mind_token(&host, &long).is_err());
+        assert!(TokenName::new(long, 1).is_err());
     }
 
     #[test]
@@ -369,7 +521,7 @@ mod tests {
                     .find(|(held, _)| *held == name)
                     .map(|(_, v)| *v)
             };
-            Access::of_request(token, header).map_err(|problem| problem.status)
+            Access::of_request(token, 0, header).map_err(|problem| problem.status)
         };
         let page = ("sec-fetch-site", "cross-site");
         assert_eq!(asked(None, &[("host", "localhost")]), Ok(Access::Host));

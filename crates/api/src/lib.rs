@@ -10,7 +10,7 @@
 
 pub mod access;
 
-pub use access::{Access, NotRoot, Token, mind_token};
+pub use access::{Access, NoTokenName, NotRoot, Token, TokenName, mind_token};
 
 use mensor_mind::{
     Background, Image, Item, MadeFrom, MindRecord, MindSettings, Outcome, Report, Retrying, State,

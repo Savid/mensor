@@ -6,7 +6,7 @@ mod common;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mensor::hand::{Does, Hands};
 use mensor::local::Local;
@@ -20,7 +20,7 @@ use mensor_mind::{
     ModelRequest, Origin, Outcome, Role, Settings, State, Stop, Store, StoreError, Trim, Usage,
 };
 use mensor_mind_host::{
-    Config, Host, HostError, MindStatus, Model, Prompted, Scripted, Token, mind_token,
+    Config, Host, HostError, MindStatus, Model, Prompted, Scripted, Token, TokenName, mind_token,
 };
 use mensor_protocol::{Hello, NOT_LOCAL, Name, Refusal};
 use mensor_store_sqlite::SqliteStore;
@@ -946,7 +946,7 @@ async fn a_host_with_a_token_serves_only_those_who_hold_it() {
 
     let (_stranger, refused) = server.hand_with(fresh("x", "a1"), dir.path(), Some("wrong"));
     let error = ended(refused).await.unwrap_err();
-    assert!(matches!(error, Error::Unauthorized), "{error}");
+    assert!(matches!(error, Error::Unauthorized(_)), "{error}");
     assert!(server.host.minds().await.unwrap().is_empty());
 
     let (_hand, _task) = server.hand_with(fresh("m", "a1"), dir.path(), Some("secret"));
@@ -972,6 +972,12 @@ fn host_token() -> Token {
     Token::new("fake-host-token").unwrap()
 }
 
+/// A token for `m` made from it, good until `until`.
+fn m_token(until: Option<u64>) -> String {
+    let named = TokenName::new(name("m"), 1).unwrap();
+    mind_token(&host_token(), &named, until)
+}
+
 /// A host whose token is `fake-host-token`.
 async fn guarded() -> Server {
     let config = Config {
@@ -985,7 +991,7 @@ async fn guarded() -> Server {
 async fn a_minds_token_reaches_only_it_and_its_children() {
     let server = guarded().await;
     let dir = tempfile::tempdir().unwrap();
-    let token = mind_token(&host_token(), &name("m")).unwrap();
+    let token = m_token(None);
     let (_n, _task) = server.hand_with(fresh("n", "a1"), dir.path(), Some("fake-host-token"));
     server.settled("n").await;
     let (_m, _task) = server.hand_with(fresh("m", "a1"), dir.path(), Some(&token));
@@ -1042,6 +1048,29 @@ async fn a_minds_token_reaches_only_it_and_its_children() {
 }
 
 #[tokio::test]
+async fn what_is_open_when_a_token_expires_ends() {
+    let server = guarded().await;
+    let dir = tempfile::tempdir().unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let token = m_token(Some(now.as_secs() + 2));
+    let (_hand, joined) = server.hand_with(fresh("m", "a1"), dir.path(), Some(&token));
+    server.settled("m").await;
+    let events = client()
+        .get(server.api("/minds/m/events"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(events.status(), 200);
+
+    let error = ended(joined).await.unwrap_err();
+    assert!(error.to_string().contains("has expired"), "{error}");
+    let told = timeout(Duration::from_secs(5), events.text()).await;
+    assert!(told.unwrap().unwrap().contains("attached"));
+    assert!(server.status("m").await.unwrap().hands.is_empty());
+}
+
+#[tokio::test]
 async fn a_fork_child_joins_with_its_parents_token_and_is_made_with_its_settings() {
     let model = Arc::new(Scripted::new());
     let haiku = "claude-haiku-5-5".to_owned();
@@ -1063,7 +1092,7 @@ async fn a_fork_child_joins_with_its_parents_token_and_is_made_with_its_settings
     let root = tempfile::tempdir().unwrap();
     let (dir, clones) = (root.path().join("work"), root.path().join("clones"));
     std::fs::create_dir(&dir).unwrap();
-    let token = mind_token(&host_token(), &name("m")).unwrap();
+    let token = m_token(None);
     let dial = WebSocket::new(server.attach()).token(Some(token));
     let does = Does::new(&dir, Some(clones), &["commands", "files", "clone"]);
     let hands = Hands::new(dial, does);
@@ -2599,13 +2628,8 @@ async fn a_body_the_api_cannot_read_is_a_problem() {
 #[tokio::test]
 async fn a_minds_token_makes_and_ends_only_minds_it_reaches_and_deletes_none() {
     let host_token = "fake-host-token";
-    let token = Token::new(host_token).unwrap();
-    let config = Config {
-        token: Some(token.clone()),
-        ..Config::default()
-    };
-    let server = Server::start(config).await;
-    let m_token = mind_token(&token, &name("m")).unwrap();
+    let server = guarded().await;
+    let m_token = m_token(None);
     let http = client();
     let as_m = |request: reqwest::RequestBuilder| request.bearer_auth(&m_token).send();
     let made = as_m(http.put(server.api("/minds/m")).json(&json!({}))).await;

@@ -157,7 +157,8 @@ impl Dial for WebSocket {
                 Ok(Err(tungstenite::Error::Http(response)))
                     if response.status() == StatusCode::UNAUTHORIZED =>
                 {
-                    return Err(DialError::Fail(Error::Unauthorized));
+                    let said = response.body().as_deref().map(said).unwrap_or_default();
+                    return Err(DialError::Fail(Error::Unauthorized(said)));
                 }
                 Ok(Err(tungstenite::Error::Http(response)))
                     if response.status() == StatusCode::FORBIDDEN =>

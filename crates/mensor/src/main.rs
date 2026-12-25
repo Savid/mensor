@@ -1,13 +1,14 @@
 //! Run a mind's host, a hand that dials one, or both in one process.
 
 use std::process::ExitCode;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use mensor::hand::{Does, Hand, Hands};
 use mensor::host::{Hosting, open};
 use mensor::local::Local;
 use mensor::stopped;
-use mensor_mind_host::mind_token;
+use mensor_mind_host::{TokenName, mind_token};
 use mensor_protocol::Name;
 
 #[derive(Parser)]
@@ -38,8 +39,10 @@ enum Command {
     /// `MENSOR_TOKEN`.
     ///
     /// It reaches that mind and its children, and no other: give it to
-    /// their hands in place of the host's. A host with a new token refuses
-    /// every token made from the old one.
+    /// their hands in place of the host's. Its name, the first two of its
+    /// parts, is told on standard error: `mensor serve --revoked` takes it
+    /// back by that. A host with a new token refuses every token made from
+    /// the old one.
     Token(Token),
 }
 
@@ -49,6 +52,28 @@ struct Token {
     /// reached too.
     #[arg(long)]
     mind: Name,
+    /// How long the token is good for: a number and `s`, `m`, `h` or `d`,
+    /// such as `12h` or `30d`. It never expires unless this is given.
+    #[arg(long, value_parser = lasting)]
+    expires: Option<Duration>,
+}
+
+/// A time from a second up, as a number and its unit.
+fn lasting(said: &str) -> Result<Duration, String> {
+    let unit = |unit: char| match unit {
+        's' => Some(1),
+        'm' => Some(60),
+        'h' => Some(60 * 60),
+        'd' => Some(24 * 60 * 60),
+        _ => None,
+    };
+    let seconds = said.char_indices().last().and_then(|(at, last)| {
+        let number: u32 = said[..at].parse().ok()?;
+        (number > 0).then_some(u64::from(number) * unit(last)?)
+    });
+    seconds
+        .map(Duration::from_secs)
+        .ok_or_else(|| format!("{said} is not a time such as 12h or 30d"))
 }
 
 #[derive(Args)]
@@ -76,13 +101,26 @@ fn main() -> ExitCode {
     }))
 }
 
-/// Prints the token: that is what it is asked for.
+/// Prints the token: that is what it is asked for. Its name, which is no
+/// secret, goes to standard error.
 fn token(token: &Token) -> Result<(), String> {
     let host = mensor::token()
         .and_then(mensor_mind_host::Token::new)
         .ok_or_else(|| format!("{} holds no host token to make one from", mensor::TOKEN))?;
-    let made = mind_token(&host, &token.mind).map_err(|error| error.to_string())?;
-    println!("{made}");
+    let mut id = [0; 4];
+    getrandom::fill(&mut id).map_err(|error| format!("no random name could be made: {error}"))?;
+    let name = TokenName::new(token.mind.clone(), u32::from_be_bytes(id))
+        .map_err(|error| error.to_string())?;
+    let until = match token.expires {
+        Some(lasts) => {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH);
+            let now = now.map_err(|error| format!("the clock is before 1970: {error}"))?;
+            Some((now + lasts).as_secs())
+        }
+        None => None,
+    };
+    eprintln!("mensor: this token's name is {name}");
+    println!("{}", mind_token(&host, &name, until));
     Ok(())
 }
 

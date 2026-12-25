@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, FromRequest, FromRequestParts, Path, RawQuery, Request, State};
@@ -22,7 +23,7 @@ use mensor_mind::{Item, MindSettings, StoreError};
 use mensor_protocol::{FromHand, Hello, MAX_FRAME_BYTES, Name, Refusal};
 use serde::de::DeserializeOwned;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use crate::host::{Host, HostError, Rejected};
 use crate::task::{Outgoing, Told, stopped};
@@ -92,12 +93,30 @@ impl IntoResponse for HostError {
 /// ([`Access::of_request`]).
 async fn guard(State(host): State<Host>, mut request: Request, next: Next) -> Response {
     let header = |name: &str| request.headers().get(name)?.to_str().ok();
-    match Access::of_request(host.config().token.as_ref(), header) {
+    match Access::of_request(host.config().token.as_ref(), now(), header) {
         Ok(access) => {
             request.extensions_mut().insert(access);
             next.run(request).await
         }
         Err(refused) => refused_with(&refused),
+    }
+}
+
+/// Now, in seconds since 1970, as a token's expiry is told.
+fn now() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.unwrap_or_default().as_secs()
+}
+
+/// Resolves once what `access` reaches is over: never, for a token that does
+/// not expire. The clock may be set meanwhile, so it is read again each
+/// hour.
+async fn over(access: Access) {
+    let Some(until) = access.until() else {
+        return std::future::pending().await;
+    };
+    while let Some(left) = until.checked_sub(now()).filter(|left| *left > 0) {
+        sleep(Duration::from_secs(left.min(3600))).await;
     }
 }
 
@@ -333,8 +352,10 @@ async fn read(host: &Host, name: &Name, from: u64) -> Result<Vec<Item>, HostErro
 /// was answered or given up once it has told an item that may have ended
 /// it: it never tells text after the items that ended its request. The
 /// step holds what the text said, and a request given up is in no step.
+/// They end when the request's token expires.
 async fn events(
     State(host): State<Host>,
+    Extension(access): Extension<Access>,
     Reached(name): Reached,
     RawQuery(query): RawQuery,
 ) -> Result<Response, HostError> {
@@ -385,7 +406,7 @@ async fn events(
             }
         },
     );
-    Ok(sse(events).into_response())
+    Ok(sse(events.take_until(Box::pin(over(access)))).into_response())
 }
 
 fn sse(
@@ -433,6 +454,8 @@ async fn serve(host: Host, mut socket: WebSocket, access: Access) {
 
     let idle = host.config().idle_timeout;
     let mut stopping = host.stopping();
+    let over = over(access);
+    tokio::pin!(over);
     let (mut sink, mut frames) = socket.split();
     let mut heard = Instant::now();
     // What ends the connection, unless the hand has gone. A hand that takes
@@ -440,6 +463,8 @@ async fn serve(host: Host, mut socket: WebSocket, access: Access) {
     let last = loop {
         tokio::select! {
             () = stopped(&mut stopping) => break Some((1001, "the host stopped")),
+            // Dialling again tells the hand so.
+            () = &mut over => break Some((1008, "this hand's token has expired")),
             out = connection.next() => match out {
                 Some(Outgoing::Message(message)) => {
                     let sent = timeout(idle, sink.send(Message::Text(message.encode().into())));
@@ -507,7 +532,6 @@ async fn close(mut socket: WebSocket, code: u16, reason: &'static str) {
 mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
 
     use mensor_mind::{
         Block, MemoryStore, MindRecord, ModelReply, ModelRequest, Origin, State as MindState, Stop,
@@ -588,9 +612,14 @@ mod tests {
 
         // A follower that reads nothing of its events until the turn is
         // over: everything told meanwhile waits for it.
-        let response = events(State(host.clone()), Reached(name.clone()), RawQuery(None))
-            .await
-            .unwrap();
+        let response = events(
+            State(host.clone()),
+            Extension(Access::Host),
+            Reached(name.clone()),
+            RawQuery(None),
+        )
+        .await
+        .unwrap();
         host.prompt(&name, None, "first".into()).await.unwrap();
         for _ in 0..400 {
             if model.wrote_first.load(Ordering::SeqCst) {
