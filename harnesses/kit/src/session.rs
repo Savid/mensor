@@ -258,6 +258,8 @@ pub(crate) fn processes() -> impl Iterator<Item = Process> {
             session: next()?,
         })
     })
+    // One that is being reaped is of no group, for which Linux says -1.
+    .filter(|process| process.group >= 0)
 }
 
 /// Kills each of `found` with its whole process group, so that none starts another meanwhile. One in this process's own
