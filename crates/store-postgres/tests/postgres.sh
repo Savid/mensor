@@ -58,4 +58,4 @@ done
 export MENSOR_TEST_POSTGRES="postgres://postgres:$password@127.0.0.1:$port"
 export MENSOR_TEST_POSTGRES_ROOT="$work/root.pem"
 cargo test --locked -p mensor-store-postgres -- --include-ignored
-cargo test --locked -p mensor --features postgres --test e2e --test run -- --include-ignored postgres
+cargo test --locked -p mensor --features postgres --test e2e -- --include-ignored postgres

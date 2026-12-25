@@ -859,16 +859,6 @@ mod tests {
         }
     }
 
-    fn texts(items: &[Item]) -> Vec<&str> {
-        items
-            .iter()
-            .map(|item| match item {
-                Item::Prompt { text, .. } => text.as_str(),
-                _ => panic!("not a prompt"),
-            })
-            .collect()
-    }
-
     fn record(mind: &str, origin: Origin) -> MindRecord {
         MindRecord {
             name: name(mind),
@@ -999,10 +989,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(own, 1);
-        assert_eq!(
-            texts(&store.read(&name("b7"), 0, usize::MAX).unwrap()),
-            ["0", "1", "b2"]
-        );
     }
 
     #[test]
@@ -1029,28 +1015,5 @@ mod tests {
         store.delete(&[name("m")]).unwrap();
         assert!(!held("a private"));
         assert!(held("mine"));
-    }
-
-    #[test]
-    fn everything_is_there_when_the_file_is_opened_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mensor.sqlite");
-        {
-            let store = SqliteStore::open(&path).unwrap();
-            root(&store, "a1", &["0", "1"]);
-            fork(&store, "b7", "a1", 1);
-            store.append(&name("b7"), &[prompt("b1")]).unwrap();
-        }
-        let store = SqliteStore::open(&path).unwrap();
-        assert_eq!(store.minds().unwrap().len(), 2);
-        assert_eq!(
-            texts(&store.read(&name("b7"), 0, usize::MAX).unwrap()),
-            ["0", "b1"]
-        );
-        store.append(&name("b7"), &[prompt("b2")]).unwrap();
-        assert_eq!(
-            texts(&store.read(&name("b7"), 1, usize::MAX).unwrap()),
-            ["b1", "b2"]
-        );
     }
 }

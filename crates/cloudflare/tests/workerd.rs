@@ -614,16 +614,7 @@ async fn the_api_is_the_one_a_server_has() {
     }
     let (before, _step) = read.split_once("id: 4\n").unwrap();
     let (_prompt, between) = before.split_once("id: 3\n").expect(&read);
-    let written: String = between
-        .split("event: writing\ndata: ")
-        .skip(1)
-        .map(|event| {
-            let data = event.lines().next().unwrap();
-            let writing: Value = serde_json::from_str(data).unwrap();
-            writing["text"].as_str().unwrap().to_owned()
-        })
-        .collect();
-    assert_eq!(written, "Hello again.", "{read}");
+    assert_eq!(written(between), "Hello again.", "{read}");
     assert!(between.contains("data: {\"at\":0,"), "{read}");
 }
 
