@@ -154,10 +154,9 @@ What it needs:
    ```
 
 2. Optional, `setup.sh` for speed: animations off, since each action waits for the screen to go quiet (pages then see
-   `prefers-reduced-motion`); Chrome and Settings compiled with `speed`; and Wi-Fi low-latency mode, at some battery
-   cost. It prints what it changed, and exits 1 if a step failed. A reboot drops the Wi-Fi mode and an app update drops
-   `speed`: `--boot` adds a `service.d` hook that runs a root-only copy after every boot. `--revert` resets rather than
-   restores: animations to 1, the apps to how they were installed, low latency off, the hook gone.
+   `prefers-reduced-motion`), and Wi-Fi low-latency mode, at some battery cost. It prints what it changed, and exits 1
+   if a step failed. A reboot drops the Wi-Fi mode: `--boot` adds a `service.d` hook that runs a root-only copy after
+   every boot. `--revert` resets rather than restores: animations to 1, low latency off, the hook gone.
 
    ```sh
    adb push harnesses/android/setup.sh /data/local/tmp/
