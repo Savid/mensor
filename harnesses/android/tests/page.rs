@@ -6,7 +6,7 @@ fn read_page(fragment: &str) -> serde_json::Value {
     let page = dir.path().join("rows.html");
     let reader = include_str!("../src/page.js");
     let html = format!(
-        "<!doctype html><body>{fragment}<script>
+        "<!doctype html><meta charset=utf-8><body>{fragment}<script>
       const result = {reader};
       document.body.textContent = JSON.stringify(result);
     </script></body>"

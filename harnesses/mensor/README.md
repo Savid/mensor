@@ -143,10 +143,10 @@ however it ends.
 - **`stop`** asks every hand to end the same way, and then the host, within the 5 s the kit's `stop` waits: a hand
   that has not ended within 3 s is killed with SIGKILL, and the host 1 s after. Beside the host, the harness sessions of
   hands that died are stopped, and one that could not be made sure of is named.
-- **A `stop` during a request**, as when the hand that called it ends mid-`mind_ask`, cannot be served, since the
-  daemon serves one request at a time. Past `stop --timeout`, the kit kills the daemon with SIGKILL, and then everything
-  it started, before `stop` returns: the host, every hand, and their commands and harness sessions, those of a hand that
-  had died before and those in a session of their own (`setsid`) too.
+- **A `stop` during a request**, as when the hand that called it ends mid-`mind_ask`, ends a wait for a mind
+  within 2 s. Any other request, such as a `mind_make`, it waits for. Past `stop --timeout`, the kit kills the daemon
+  with SIGKILL, and then everything it started, before `stop` returns: the host, every hand, and their commands and
+  harness sessions, those of a hand that had died before and those in a session of their own (`setsid`) too.
 - **A daemon killed alone**, as by the system, likewise takes all of them with it.
 - **What nothing here ends**: this whole deployment, when the hand that runs this harness is killed with SIGKILL, until
   that hand runs again, calls this harness and ends, or the session directory is removed. A supervisor that owns every

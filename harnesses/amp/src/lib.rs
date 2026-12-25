@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use harness_kit::{Args, Field, Harness, Known, Reason, Reply, Sessions, Spec, Trace};
+use harness_kit::{Args, Field, Harness, Known, Reason, Reply, Sessions, Spec, Trace, caller};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -220,8 +220,21 @@ and the threads it started run on unless `recursive`.",
                 !args.flag("queue"),
             ),
             "thread_halt" => self.halt(thread, args.flag("recursive")),
-            "thread_wait" => self.wait(args),
-            "thread_read" => self.read(thread, args),
+            "thread_wait" | "thread_read" => {
+                let before = self.ledger.threads.clone();
+                let reply = if command == "thread_wait" {
+                    self.wait(args)
+                } else {
+                    self.read(thread, args)
+                };
+                // What nobody is told is told by the next wait.
+                if caller::gone() {
+                    self.ledger.threads = before;
+                    self.dirty = true;
+                    let _ = self.save_if_changed();
+                }
+                reply
+            }
             "threads" => self.list(),
             other => Reply::refused(format!("no command {other:?}")),
         }
@@ -896,7 +909,7 @@ again with the same key, which finds it, or starts it from {} s on",
             let mut late = false;
             let mut limited = None;
             let mut fatal = None;
-            for &at in &targets {
+            for &at in targets.iter().take_while(|_| !caller::wait(Duration::ZERO)) {
                 match self.look(at, chars, until) {
                     Ok(look) => {
                         if look.external {
@@ -978,7 +991,9 @@ again with the same key, which finds it, or starts it from {} s on",
                     Duration::from_secs(5)
                 }
             };
-            std::thread::sleep(pause.min(left));
+            if caller::wait(pause.min(left)) {
+                return self.answer(&targets, &[], &external, since, trace);
+            }
         }
     }
 
@@ -1012,7 +1027,12 @@ again with the same key, which finds it, or starts it from {} s on",
             seen.push(fact);
         }
         let (reason, detail) = if stops.is_empty() {
-            (Reason::Bound, "no thread settled in time")
+            let why = if caller::wait(Duration::ZERO) {
+                "the wait was cut short, as its caller has gone or a stop waits; no thread has settled"
+            } else {
+                "no thread settled in time"
+            };
+            (Reason::Bound, why)
         } else if let Some((at, look)) = stops.iter().find(|(_, look)| look.changed) {
             (
                 Reason::Changed,

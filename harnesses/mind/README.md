@@ -33,7 +33,8 @@ MIND_TOKEN=… mensor hand --mind boss --hand minds \
 
 `MIND_TOKEN` goes to `curl` on its standard input, not in its arguments. A host without a token needs none. A
 session keeps the one it started with: to give another, start its hand again, or without a hand, `stop` it. It
-serves one call at a time: a wait holds its session until it ends, even when its caller has given up on it.
+serves one call at a time. A wait ends within 2 s once its caller has gone, and the next one gives the answer; it
+ends for a `stop` too.
 
 ## Commands
 

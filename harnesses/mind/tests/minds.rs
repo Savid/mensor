@@ -4,6 +4,7 @@
 mod fake;
 
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use fake::{Fake, Trouble};
@@ -327,6 +328,40 @@ fn meanwhile(fake: &Fake, change: impl FnOnce() + Send, wait: impl FnOnce() -> V
         });
         wait()
     })
+}
+
+#[test]
+fn a_wait_ends_once_its_caller_has_gone_and_the_next_gives_the_answer() {
+    let fake = Fake::start(&["main"]);
+    let dir = tempfile::tempdir().unwrap();
+    let policy = json!({"url": fake.url, "default_mind": "main"}).to_string();
+    let command = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mind-harness"));
+        command
+            .arg("--dir")
+            .arg(dir.path().join("s"))
+            .args(["--policy", &policy])
+            .args(args)
+            .stdout(Stdio::piped());
+        command
+    };
+    let mut ask = command(&["mind_ask", "sum it up"]).spawn().unwrap();
+    let followed = |r: &fake::Request| r.path.ends_with("/events");
+    while !fake.state().requests.iter().any(followed) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ask.kill().unwrap();
+    ask.wait().unwrap();
+    fake.use_tool("main");
+    let began = Instant::now();
+    let bound = command(&["mind_wait", "--timeout_ms", "1000"]).output();
+    assert_eq!(bound.unwrap().status.code(), Some(2));
+    assert!(began.elapsed() < Duration::from_secs(10));
+    fake.say("main", "Summed up.");
+    let next = command(&["mind_wait"]).output().unwrap();
+    let next = String::from_utf8(next.stdout).unwrap();
+    assert!(next.contains("Summed up."), "{next}");
+    assert!(command(&["stop"]).status().unwrap().success());
 }
 
 #[test]
