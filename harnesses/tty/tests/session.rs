@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -207,7 +208,7 @@ fn a_refusal_leaves_the_last_output_to_be_told() {
     let s = Session::new("refused-end");
     s.start_bash();
     s.call(&["send", "--quiet_ms", "10", "sleep 0.3; seq 100; exit 3\\r"]);
-    std::thread::sleep(std::time::Duration::from_millis(700));
+    std::thread::sleep(Duration::from_millis(700));
     let (code, _) = s.call(&["run", "ls"]);
     assert_eq!(code, 64);
     let (_, r) = s.call(&["wait"]);
@@ -316,10 +317,10 @@ fn a_program_runs_on_while_no_request_does() {
     let (_, r) = s.call(&["run", "--timeout_ms", "100", &line]);
     assert_eq!(reason(&r), "bound", "{r}");
     // More than a terminal holds: the program would stop there if no one read it.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while !made.exists() {
         assert!(std::time::Instant::now() < deadline, "it stopped");
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(20));
     }
     let (_, r) = s.call(&["wait", "--ready"]);
     assert_eq!(detail(&r), "exit 0", "{r}");
@@ -401,7 +402,7 @@ fn wait_for_text_and_for_quiet() {
     let at_prompt = "the shell is at its prompt".to_owned();
     assert_eq!((code, detail(&r)), (0, at_prompt), "{r}");
     s.call(&["send", "--quiet_ms", "10", "sleep 0.3; echo LATE\\r"]);
-    std::thread::sleep(std::time::Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(600));
     let (_, r) = s.call(&["wait"]);
     assert_eq!(reason(&r), "changed", "{r}");
     assert!(view(&r).contains("LATE\n"), "{r}");
@@ -412,7 +413,7 @@ fn wait_for_text_and_for_quiet() {
         "10",
         "sleep 0.3; echo NEE''DLE; seq 60\\r",
     ]);
-    std::thread::sleep(std::time::Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(600));
     let (_, r) = s.call(&["wait", "--text", "NEEDLE"]);
     assert_eq!(reason(&r), "done", "{r}");
     // The command that was to write the text ends without it.
@@ -437,7 +438,7 @@ fn wait_for_text_and_for_quiet() {
     s.call(&["wait", "--ready"]);
     // A program that has ended still shows its text.
     s.call(&["send", "--quiet_ms", "10", "sleep 0.3; echo B''YE; exit\\r"]);
-    std::thread::sleep(std::time::Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(600));
     let (_, r) = s.call(&["wait", "--text", "BYE"]);
     assert_eq!(reason(&r), "done", "{r}");
     let (_, r) = s.call(&["wait", "--text", "NEVER"]);
@@ -457,7 +458,7 @@ fn keys_a_program_does_not_read_are_given_up_on_in_time() {
     let (code, r) = cut.expect("the terminal took every key");
     assert_eq!((code, reason(&r)), (2, "bound"), "{r}");
     assert!(detail(&r).contains("were not sent"), "{r}");
-    assert!(began.elapsed() < std::time::Duration::from_secs(5));
+    assert!(began.elapsed() < Duration::from_secs(5));
 }
 
 #[test]
@@ -472,7 +473,7 @@ fn output_that_never_stops_holds_up_nothing_else() {
         (code, detail(&r)),
         (0, "\"noise\" is on the screen".to_owned())
     );
-    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert!(started.elapsed() < Duration::from_secs(3));
 }
 
 #[test]
@@ -487,7 +488,7 @@ fn a_guard_sees_a_prompt_that_wrapped_and_one_that_is_open_already() {
     let started = std::time::Instant::now();
     let (_, r) = s.call(&["wait", "--guard", "overwrite"]);
     assert_eq!(reason(&r), "guard", "{r}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert!(started.elapsed() < Duration::from_secs(3));
 }
 
 #[test]
@@ -507,7 +508,7 @@ fn run_adds_nothing_to_keys_typed_ahead_of_the_prompt() {
     s.start_bash();
     s.call(&["send", "--quiet_ms", "10", "sleep 0.3\\r"]);
     s.call(&["send", "--quiet_ms", "10", "ls"]);
-    std::thread::sleep(std::time::Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(600));
     let (code, r) = s.call(&["run", "echo hi"]);
     assert_eq!(code, 64, "{r}");
     s.call(&["send", "\\x03"]);
@@ -762,7 +763,7 @@ fn start_jobs(s: &Session) -> Vec<String> {
 }
 
 fn assert_ended(pids: &[String]) {
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(200));
     for pid in pids {
         let alive = std::fs::read_to_string(Path::new("/proc").join(pid).join("stat"))
             .is_ok_and(|stat| !stat.contains(") Z "));
@@ -782,23 +783,43 @@ fn stop_ends_the_whole_session_and_is_idempotent() {
 }
 
 #[test]
-fn stop_during_a_command_ends_the_whole_session_too() {
+fn stop_during_a_command_ends_both_and_tells_what_it_wrote() {
     let s = Session::new("stop-busy");
     let pids = start_jobs(&s);
     std::thread::scope(|scope| {
-        scope.spawn(|| {
-            Command::new(BIN)
-                .arg("--dir")
-                .arg(s.root.join("s"))
-                .args(["run", "sleep", "100"])
-                .output()
-        });
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let (code, r) = s.call(&["stop", "--timeout", "200"]);
+        let run = scope.spawn(|| s.call(&["run", "echo halfway; sleep 100"]));
+        std::thread::sleep(Duration::from_millis(300));
+        let (code, r) = s.call(&["stop"]);
         assert_eq!(code, 0, "{r}");
-        assert!(detail(&r).starts_with("killed"), "{r}");
+        assert!(detail(&r).starts_with("stopped"), "{r}");
+        let (code, r) = run.join().unwrap();
+        assert_eq!(code, 2, "{r}");
+        assert!(detail(&r).contains("cut short"), "{r}");
+        assert!(view(&r).contains("\nhalfway"), "{r}");
     });
     assert_ended(&pids);
+}
+
+#[test]
+fn a_command_whose_caller_has_gone_runs_on_and_the_next_wait_tells_of_it() {
+    let s = Session::new("gone");
+    s.start_bash();
+    let line = "echo halfway; sleep 5; (exit 3)";
+    let mut run = Command::new(BIN)
+        .arg("--dir")
+        .arg(s.root.join("s"))
+        .args(["run", line])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    run.kill().unwrap();
+    run.wait().unwrap();
+    let began = Instant::now();
+    let (_, r) = s.call(&["wait", "--text", "halfway"]);
+    assert!(began.elapsed() < Duration::from_secs(4), "{r}");
+    assert!(view(&r).contains("\nhalfway"), "{r}");
+    let (_, r) = s.call(&["wait", "--ready"]);
+    assert_eq!(detail(&r), "exit 3", "{r}");
 }
 
 #[test]
@@ -809,7 +830,7 @@ fn a_flood_of_output_is_bounded_and_leaves_the_session_working() {
     let (code, r) = s.call(&["run", "--timeout_ms", "1000", "yes"]);
     assert_eq!((code, reason(&r)), (2, "bound"), "{r}");
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(3),
+        started.elapsed() < Duration::from_secs(3),
         "{:?}",
         started.elapsed()
     );
@@ -819,7 +840,7 @@ fn a_flood_of_output_is_bounded_and_leaves_the_session_working() {
     let (code, r) = s.call(&["look"]);
     assert_eq!(code, 0, "{r}");
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(3),
+        started.elapsed() < Duration::from_secs(3),
         "{:?}",
         started.elapsed()
     );

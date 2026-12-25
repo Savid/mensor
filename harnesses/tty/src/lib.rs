@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use harness_kit::{
     ACTION_MAX_MS, Args, Bounds, Env, Field, Harness, Known, Outcome, Reason, Reply, Sessions,
-    Spec, Trace, Verdict, bounded,
+    Spec, Trace, Verdict, bounded, caller,
 };
 use serde::Serialize;
 
@@ -67,6 +67,8 @@ const ROWS_DEFAULT: u64 = 30;
 const COLS_DEFAULT: u64 = 100;
 /// How the detail begins when a program did not read all the keys.
 const CUT: &str = "the program took";
+/// The detail of an action that waited, when whoever asked no longer does.
+const OVER: &str = "the wait was cut short, as its caller has gone or a stop waits";
 /// Bytes read from the terminal at a time.
 const READ_CHUNK: usize = 16 * 1024;
 
@@ -382,6 +384,12 @@ impl Session<'_> {
         Ok(false)
     }
 
+    /// Whether the action only waits by now, and nobody waits for it any more.
+    fn abandoned(&self) -> bool {
+        matches!(self.mode, Mode::Wait(_) | Mode::Command { started: true })
+            && caller::wait(Duration::ZERO)
+    }
+
     fn at(&self) -> u64 {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
@@ -465,7 +473,7 @@ impl Session<'_> {
         let waits = matches!(self.mode, Mode::Wait(_));
         let mut burst = None;
         let mut rest = REST;
-        loop {
+        while !self.abandoned() {
             let look = wait_until.min(Instant::now() + rest);
             match self.p.pty.read(self.buf, look)? {
                 Got::Bytes(n) => {
@@ -503,6 +511,7 @@ impl Session<'_> {
                 Got::Exited => return Ok(()),
             }
         }
+        Ok(())
     }
 }
 
@@ -642,6 +651,9 @@ impl Env for Session<'_> {
         if target.is_some_and(|t| t.any()) && self.p.phase == Phase::Prompt {
             return Verdict::Stop(Reason::Done, "the shell is at its prompt".to_owned());
         }
+        if self.abandoned() {
+            return Verdict::Stop(Reason::Bound, OVER.to_owned());
+        }
         Verdict::Same
     }
 }
@@ -701,6 +713,12 @@ fn bracketed(text: &str) -> Vec<u8> {
     format!("\x1b[200~{}\x1b[201~", as_typed(text)).into_bytes()
 }
 
+/// Whether an action ran out of time.
+fn ran_out(reply: &Reply) -> bool {
+    let detail = &reply.stopped.detail;
+    reply.reason() == Reason::Bound && !detail.starts_with(CUT) && detail != OVER
+}
+
 /// Says in a reply that is done that the program may not be, when it is not seen to wait.
 fn tell_working(program: Option<&Program>, reply: &mut Reply) {
     if reply.reason() == Reason::Done
@@ -718,6 +736,10 @@ fn tell_working(program: Option<&Program>, reply: &mut Reply) {
 impl Tty {
     /// A reply with what the program wrote and no reply showed yet, or the whole screen when asked for.
     fn reply(&mut self, reason: Reason, detail: impl Into<String>, whole: bool) -> Reply {
+        // What nobody is told is told by the next reply.
+        if caller::gone() {
+            return Reply::new(reason, detail);
+        }
         let trace = std::mem::take(&mut self.trace);
         let Some(p) = self.program.as_mut() else {
             let none = NoProgram { running: false };
@@ -742,10 +764,12 @@ impl Tty {
             cwd: &p.cwd,
             title: &p.title,
         };
-        Reply::new(reason, detail)
+        let reply = Reply::new(reason, detail)
             .view(view)
             .facts(&facts)
-            .trace(trace)
+            .trace(trace);
+        self.age();
+        reply
     }
 
     /// Takes the program back from whoever read its output since the last request.
@@ -755,7 +779,7 @@ impl Tty {
         }
     }
 
-    /// Ages what earlier actions saw, so each fact's source says whether this action saw it.
+    /// Ages what was told, so each fact's source says whether it is news.
     fn age(&mut self) {
         if let Some(p) = self.program.as_mut() {
             p.last_exit = std::mem::take(&mut p.last_exit).aged();
@@ -1015,7 +1039,7 @@ impl Tty {
                 None => (!obs.quiet).then_some(Step::Idle),
             },
         );
-        if reply.reason() == Reason::Bound && !reply.stopped.detail.starts_with(CUT) {
+        if ran_out(&reply) {
             reply.stopped.detail = match left {
                 0 => format!("{sent}; output has not gone quiet"),
                 _ => format!(
@@ -1108,7 +1132,7 @@ impl Tty {
         let mut reply = self.act(mode, Guards::new(args.texts("guard")), deadline, "", |_| {
             Some(keys.take().map_or(Step::Idle, Step::Keys))
         });
-        if reply.reason() == Reason::Bound && !reply.stopped.detail.starts_with(CUT) {
+        if ran_out(&reply) {
             reply.stopped.detail = match keys {
                 Some(_) => "ran out of time; nothing was typed".to_owned(),
                 None => format!("the command still runs after {timeout} ms"),
@@ -1144,7 +1168,7 @@ impl Tty {
             "quiet",
             |obs| (!obs.quiet).then_some(Step::Idle),
         );
-        if reply.reason() == Reason::Bound
+        if ran_out(&reply)
             && let Some(text) = text.filter(|text| self.shown.contains(text))
         {
             reply.stopped.detail = format!(
@@ -1245,7 +1269,6 @@ included. The next command begins with no program.";
 
     fn handle(&mut self, command: &str, args: &Args) -> Reply {
         self.take_back();
-        self.age();
         // What a refusal took in and did not tell is still to be told.
         if self.trace.events().is_empty() {
             self.trace = Trace::new();

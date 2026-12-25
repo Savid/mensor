@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use std::io::Read;
 use std::time::{Duration, Instant};
 
-use harness_kit::{Args, Field, Known, Reason, Reply, Spec};
+use harness_kit::{Args, Field, Known, Reason, Reply, Spec, caller};
 use serde_json::{Value, json};
 
 use api::{Api, Events, Failure, RETRY_DELAY, Retrying, Status};
@@ -53,8 +53,7 @@ pub fn commands(minds: &'static str, mind: impl Fn() -> Field) -> Vec<Spec> {
             "mind_ask",
             "Give a mind a prompt and wait for the turn it starts to end, as `mind_wait` does. Given mid-turn, \
 the prompt joins the turn under way, whose answer may then cover the prompt before it too. Calls run one at a \
-time: to have several minds work at once, give each its prompt with `timeout_ms` 0, then `mind_wait` for each. A call cut \
-short keeps this session busy until its `timeout_ms`.",
+time: to have several minds work at once, give each its prompt with `timeout_ms` 0, then `mind_wait` for each.",
         )
         .field(Field::text("text", "The prompt, as you would put it to a person.", 1, 20_000).required())
         .field(mind())
@@ -69,7 +68,7 @@ short keeps this session busy until its `timeout_ms`.",
             "Wait for a mind's turn to end, and give what it said: the turn of the last prompt this session gave \
 it, or else of the last prompt in its history. It ends when the mind rests, pauses, fails, needs a hand or ends, or \
 at `timeout_ms`. Once the answer to this session's prompt was given and calls run in the mind's background, it waits for \
-what one that returns has the mind say. A prompt that the mind may not have had is given again first. A call cut short keeps this session busy until its `timeout_ms`.",
+what one that returns has the mind say. A prompt that the mind may not have had is given again first.",
         )
         .field(mind())
         .field(timeout("How long to wait, in ms; 90000 if not given.", LEAST_WAIT_MS))
@@ -365,9 +364,7 @@ impl Client {
                     asked.unsure = None;
                     return Some(self.follow(mind, None, until, chars));
                 }
-                Err((failure, _)) if failure.retriable() && left(until) > RETRY_DELAY => {
-                    std::thread::sleep(RETRY_DELAY);
-                }
+                Err((failure, _)) if again(&failure, until) => {}
                 Err((failure @ Failure::Status(404, _), _)) => {
                     return Some(self.broken(mind, &failure));
                 }
@@ -392,9 +389,7 @@ impl Client {
             match self.api.mind(mind, until) {
                 Ok(status) => break status,
                 // The host may be back in a moment.
-                Err(failure) if failure.retriable() && left(until) > RETRY_DELAY => {
-                    std::thread::sleep(RETRY_DELAY);
-                }
+                Err(failure) if again(&failure, until) => {}
                 Err(failure) => return self.broken(mind, &failure),
             }
         };
@@ -437,7 +432,7 @@ impl Client {
                     waiting = true;
                     // The stream itself ends at `until`.
                     lost |= left(until) > RETRY_DELAY;
-                    std::thread::sleep(RETRY_DELAY.min(left(until)));
+                    caller::wait(RETRY_DELAY.min(left(until)));
                 }
                 Err(failure) => return self.broken(mind, &failure),
             }
@@ -475,12 +470,16 @@ impl Client {
                 .facts(&json!({"mind": self.fact(&status)}));
             }
         };
-        if let (Some(asked), Some((at, _))) = (self.asked.get_mut(mind), &turn.end) {
-            asked.told = Some(*at);
-        }
         let silent = lost.then(|| heard.elapsed());
         let mut reply = self.answer(mind, &turn, &status, silent, reason, chars);
-        if let (Some(asked), Some(prompt)) = (self.asked.get_mut(mind), turn.prompt)
+        // What nobody is told is told by the next wait.
+        let Some(asked) = self.asked.get_mut(mind).filter(|_| !caller::gone()) else {
+            return reply;
+        };
+        if let Some((at, _)) = turn.end {
+            asked.told = Some(at);
+        }
+        if let Some(prompt) = turn.prompt
             && let Some(owed) = asked.owed.take().filter(|owed| *owed < prompt)
         {
             let _ = write!(
@@ -546,6 +545,9 @@ impl Client {
         chars: usize,
     ) -> Reply {
         let detail = match reason {
+            Reason::Bound if caller::wait(Duration::ZERO) => {
+                "the wait was cut short, as its caller has gone or a stop waits".to_owned()
+            }
             Reason::Bound if silent.is_some() => {
                 format!("the host stopped answering before {mind}'s turn was over")
             }
@@ -1112,6 +1114,11 @@ pub fn named(name: &str) -> Result<String, String> {
 /// How long a wait may take.
 fn wait_of(args: &Args) -> Duration {
     Duration::from_millis(args.int("timeout_ms").unwrap_or(WAIT_MS).max(LEAST_WAIT_MS))
+}
+
+/// Whether to ask again after `failure`, once it has waited to: not when nobody waits for the answer any more.
+fn again(failure: &Failure, until: Instant) -> bool {
+    failure.retriable() && left(until) > RETRY_DELAY && !caller::wait(RETRY_DELAY)
 }
 
 /// The time left until `until`.

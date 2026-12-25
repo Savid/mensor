@@ -4,6 +4,7 @@
 mod fake;
 
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use amp_harness::Amp;
@@ -574,6 +575,38 @@ fn a_wait_and_a_read_hold_their_time_against_a_slow_amp() {
             began.elapsed()
         );
     }
+}
+
+#[test]
+fn an_answer_that_a_waits_caller_did_not_stay_for_is_the_next_waits() {
+    let fake = Fake::start();
+    let dir = Dir::new("gone");
+    let policy = json!({"api": fake.url, "sandbox": "isolated"}).to_string();
+    let command = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_amp-harness"));
+        command
+            .env("AMP_API_KEY", KEY)
+            .arg("--dir")
+            .arg(dir.0.join("s"))
+            .args(["--policy", &policy])
+            .args(args)
+            .stdout(Stdio::piped());
+        command
+    };
+    let start = command(&["thread_start", "--project", "acme/web", "--key", "k", "go"]).output();
+    assert!(start.unwrap().status.success());
+    let thread = fake.state().threads[0].id.clone();
+    fake.answer(&thread, "Fixed it.");
+    // It goes while the harness asks for the state that settles the thread.
+    fake.state().delay = Some(("GET /metadata", Duration::from_secs(1)));
+    let mut wait = command(&["thread_wait"]).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    wait.kill().unwrap();
+    wait.wait().unwrap();
+    let next = command(&["thread_wait"]).output().unwrap();
+    let next = String::from_utf8(next.stdout).unwrap();
+    assert!(next.contains("Fixed it."), "{next}");
+    assert!(command(&["stop"]).status().unwrap().success());
 }
 
 #[test]

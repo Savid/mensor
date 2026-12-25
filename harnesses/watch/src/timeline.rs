@@ -4,14 +4,11 @@
 //! Each source keeps its own newest lines, up to `KEPT_MAX` bytes, so one that floods pushes out only its own.
 
 use std::collections::{HashMap, VecDeque};
-use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harness_kit::caller;
-use rustix::event::{PollFd, PollFlags, poll};
-use rustix::io::Errno;
 use rustix::process::Pid;
 
 use crate::digest::Digest;
@@ -410,16 +407,11 @@ impl Timeline {
 
     /// Runs `wait`, waking it once its caller has gone or a `stop` waits.
     pub(crate) fn attended<T>(&self, wait: impl FnOnce() -> T) -> std::io::Result<T> {
-        let Some(caller) = caller::fd() else {
-            return Ok(wait());
-        };
         // Its other end closes once the wait has ended.
         let (ended, waiting) = std::io::pipe()?;
         std::thread::scope(|scope| {
             let attend = || {
-                let mut fds = [&caller as &dyn AsFd, &ended]
-                    .map(|fd| PollFd::from_borrowed_fd(fd.as_fd(), PollFlags::IN));
-                while matches!(poll(&mut fds, None), Err(Errno::INTR)) {}
+                caller::wait_or(&ended);
                 // With the state, so that it does not come between a wait's look and its sleep.
                 let state = self.lock();
                 self.changed.notify_all();

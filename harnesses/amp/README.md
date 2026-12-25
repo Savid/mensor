@@ -153,7 +153,8 @@ Every thread is `private` and carries the label `mk-<hash of its project and key
   a timestamp does the harness compare the report to the start of the POST, allowing 2 s for clock differences.
   An approval stops a wait once with the last words or tool call and the approval URL.
   A failure before delivery also stops a wait once. `thread_wait` looks every 2 s for 20 s, then every 5 s,
-  and rides out three rounds in a row that Amp does not answer, backing off.
+  and rides out three rounds in a row that Amp does not answer, backing off. It ends once its caller has gone, and the
+  next one tells what it would have, or once a `stop` waits.
 - **Answers** are the text blocks of the agent's last message with text after the one sent. Amp keeps only a
   message's `messageID`, `messageVersion` and `createdAt` stable, so `role` and `content` are read leniently. Past
   `chars`, an answer keeps its first quarter and its end, and says how much was cut.

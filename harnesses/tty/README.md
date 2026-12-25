@@ -114,6 +114,9 @@ on, and reach a program that asked for their application form in that form. `uni
 character takes. A program on the alternate screen, as a full-screen one is, leaves the main screen as it was, and what
 scrolls off its own is in no reply.
 
+A `run` or `wait` ends within 2 s once its caller has gone, or for a `stop`. The command runs on, and the next reply
+shows what it wrote.
+
 The program's exit is waited for on a pidfd (Linux 5.3 and later), with a short bounded retry on older kernels.
 `stop` sends SIGHUP to the program's process group, then SIGKILL to what is left, so background jobs end with it, and so
 does what has moved to a session of its own (`setsid`, a daemon).
