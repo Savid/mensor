@@ -90,7 +90,7 @@ struct Envelope<'a, P> {
     session_id: Option<&'a str>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Incoming {
     id: Option<u64>,
@@ -275,8 +275,20 @@ impl Client {
 
     /// Takes one message from the browser.
     pub(crate) fn receive(&self, bytes: &[u8]) {
-        let Ok(incoming) = serde_json::from_slice::<Incoming>(bytes) else {
-            return;
+        let read = serde_json::from_slice::<Incoming>(bytes)
+            .or_else(|_| serde_json::from_slice(&whole_characters(bytes)));
+        let incoming = match (read, id_of(bytes)) {
+            (Ok(incoming), _) => incoming,
+            // Whoever asked is told, not left to wait.
+            (Err(why), Some(id)) => Incoming {
+                id: Some(id),
+                error: Some(Failure {
+                    message: format!("the answer could not be read: {why}"),
+                    data: None,
+                }),
+                ..Incoming::default()
+            },
+            (Err(_), None) => return,
         };
         if let Some(id) = incoming.id {
             let Some(tell) = lock(&self.inner.waiting).remove(&id) else {
@@ -362,12 +374,7 @@ impl Framer {
         if self.over {
             self.buffer.clear();
         } else if self.buffer.len() > MAX_MESSAGE {
-            // An answer begins with its request's id.
-            let id = std::str::from_utf8(self.buffer.get(..32).unwrap_or_default())
-                .ok()
-                .and_then(|start| start.strip_prefix("{\"id\":")?.split(',').next())
-                .and_then(|id| id.parse::<u64>().ok());
-            if let Some(id) = id {
+            if let Some(id) = id_of(&self.buffer) {
                 let error =
                     json!({"id": id, "error": {"message": "the answer is too large to read"}});
                 each(error.to_string().as_bytes());
@@ -376,6 +383,40 @@ impl Framer {
             self.buffer = Vec::new();
         }
     }
+}
+
+/// The id of the request `answer` is to, which it begins with.
+fn id_of(answer: &[u8]) -> Option<u64> {
+    let digits = answer.strip_prefix(b"{\"id\":")?;
+    let end = digits.iter().position(|byte| !byte.is_ascii_digit())?;
+    std::str::from_utf8(&digits[..end]).ok()?.parse().ok()
+}
+
+/// `json` with each half of a character that stands alone made U+FFFD. A page's script may cut a string inside an emoji,
+/// and the browser writes the half that is left as an escape no string here can hold.
+fn whole_characters(json: &[u8]) -> Vec<u8> {
+    let unit = |at: usize| {
+        let digits = json.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    };
+    let mut out = Vec::with_capacity(json.len());
+    let mut at = 0;
+    while at < json.len() {
+        let long = match (unit(at), unit(at + 6)) {
+            (Some(0xd800..=0xdbff), Some(0xdc00..=0xdfff)) => 12,
+            (Some(0xd800..=0xdfff), _) => {
+                out.extend_from_slice(b"\\ufffd");
+                at += 6;
+                continue;
+            }
+            _ if json[at] == b'\\' => 2,
+            _ => 1,
+        };
+        let end = json.len().min(at + long);
+        out.extend_from_slice(&json[at..end]);
+        at = end;
+    }
+    out
 }
 
 /// Carries CDP over a pipe: each request from `requests` is written to `to` with its NUL, and every message read
@@ -521,6 +562,28 @@ mod tests {
         let started = Instant::now();
         assert!(events.next(later(30)).is_none());
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn an_answer_with_half_a_character_is_read_and_one_too_deep_is_an_error() {
+        let (client, requests, _all) = client();
+        let ask = |answer: &str| {
+            let events = client.subscribe();
+            let id = client.send_into(None, &Enable {}, &events).unwrap();
+            requests.recv().unwrap();
+            client.receive(format!("{{\"id\":{id},\"result\":{answer}}}").as_bytes());
+            match events.next(later(5)) {
+                Some(Got::Answer(_, answer)) => answer,
+                other => panic!("{other:?}"),
+            }
+        };
+        // The backslash before the last `u` is itself escaped.
+        assert_eq!(
+            ask(r#""\ud83d… \ud83d\ude00 \ude00\ud83d\n \\ud83d""#),
+            Ok(json!("\u{fffd}… 😀 \u{fffd}\u{fffd}\n \\ud83d"))
+        );
+        let deep = format!("{}{}", "[".repeat(500), "]".repeat(500));
+        assert!(ask(&deep).unwrap_err().contains("could not be read"));
     }
 
     #[test]

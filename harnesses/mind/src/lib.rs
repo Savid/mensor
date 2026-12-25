@@ -60,8 +60,8 @@ one and wait for its answer, read its history and interrupt it.";
     }
 
     // Every session acts on the same host and its minds.
-    fn sessions(_: &Args) -> Sessions {
-        Sessions::Shared
+    fn sessions(_: &Args) -> Result<Sessions, String> {
+        Ok(Sessions::Shared)
     }
 
     fn open(_: &Path, policy: &Args) -> Result<Minds, String> {
@@ -80,11 +80,13 @@ one and wait for its answer, read its history and interrupt it.";
                 Err(why) => Reply::refused(why),
             }
         };
-        // The token is this harness's MIND_TOKEN: say how a hand gives it.
-        if reply.stopped.detail == NO_TOKEN {
-            "the host wants a token, and no MIND_TOKEN was given (a hand passes it with \
-`--harness-env NAME=MIND_TOKEN`)"
-                .clone_into(&mut reply.stopped.detail);
+        // The token is this harness's MIND_TOKEN, and a daemon keeps the one it started with: say how to give another.
+        let why = &mut reply.stopped.detail;
+        if why == NO_TOKEN || why.starts_with("the token ") {
+            why.push_str(
+                "; a session keeps the MIND_TOKEN it started with: to give another, start its hand again with it \
+(`--harness-env NAME=MIND_TOKEN`), or without a hand, `stop` the session",
+            );
         }
         reply
     }

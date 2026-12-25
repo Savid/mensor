@@ -9,11 +9,11 @@ minds-client: it never links `crates/`. Every limit is the owner's policy: a req
 refused with nothing done unless the policy names them. Nothing that costs money or reaches the machine comes from a
 request.
 
-The host's token is made in the daemon's memory after it closes itself (`undumpable` in `src/lib.rs`), and is never
+The host's token is made in the daemon's memory, which harness-kit closes to other processes, and is never
 written to a file, an argument or a log. Every process it starts loses the environment's credentials (`cleared` in
 `src/deployment.rs`) and is given only what is set there. The host and hands are started through `setpriv --pdeathsig
-TERM` (`orphan_proof`), so they end with the daemon however it ends; the host stays in the daemon's process group, and
-each hand leads its own, so a SIGKILL of that group never stops a hand before its harnesses' sessions.
+TERM` (`orphan_proof`), so they are asked to end when the daemon does, and harness-kit's keeper kills what is left of
+them and of all they started.
 
 The watch socket is the one thing served beside the kit's request loop: on threads of its own, each read and write
 with a deadline, forwarding only the reads `asked` allows. It never returns, logs or writes the token.

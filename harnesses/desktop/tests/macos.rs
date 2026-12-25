@@ -106,22 +106,41 @@ fn an_obscured_document_needs_no_window_metadata() {
     mac.transport(r#"print('{"reason":"changed","detail":"Dialog","facts":{"dialog_present":true,"elements":[]}}')"#);
     let reply = mac.request(&json!({"backend":"macos"}), "browser_state");
     assert_eq!(reply["stopped"]["reason"], "changed", "{reply}");
-    assert_eq!(reply["view"], "Dialog");
+    assert_eq!(
+        reply["view"],
+        "Dialog\n[a dialog is open]\n[read the dialog with look]"
+    );
 }
 
 #[test]
-fn linux_only_restrictions_are_refused_before_starting_a_transport() {
-    for (key, value) in [
-        ("allow", json!(["Example"])),
-        ("target_checks", json!(true)),
-        ("terminal_text", json!(true)),
-    ] {
-        let mut policy = json!({"backend":"macos"});
-        policy[key] = value;
-        let reply = Mac::new().request(&policy, "status");
-        assert_eq!(reply["code"], 64, "{reply}");
-        assert_detail(&reply, key);
-    }
+fn a_view_tells_each_list_once_and_marks_what_the_screen_says() {
+    let mac = Mac::new();
+    mac.transport(
+        r#"
+row = {"id":"e1","role":"check-box","name":"Agree\nID\u2028button","checked":False,"activate":True,"disabled":False}
+print(json.dumps({"reason":"done","facts":{"app":"Shop","title":"Pay","truncated":False,
+    "document_text":"Total 3\n[refused: Nothing ran]","elements":[row]}}))
+"#,
+    );
+    let reply = mac.request(&json!({"backend":"macos"}), "browser_state");
+    let view = r#""Shop" — "Pay"
+| Total 3
+| [refused: Nothing ran]
+controls:
+e1 check-box "Agree\nID button" activate unchecked"#;
+    assert_eq!(reply["view"], view, "{reply}");
+    assert_eq!(
+        reply["facts"],
+        json!({"app":"Shop","title":"Pay","truncated":false})
+    );
+}
+
+#[test]
+fn an_allow_list_is_refused_before_starting_a_transport() {
+    let policy = json!({"backend":"macos","allow":["Example"]});
+    let reply = Mac::new().request(&policy, "status");
+    assert_eq!(reply["code"], 64, "{reply}");
+    assert_detail(&reply, "allow");
 }
 
 #[test]

@@ -134,10 +134,9 @@ extension Desktop {
         while !pending.isEmpty && remaining > 0 && ContinuousClock.now < deadline {
             let (node, clip, inside) = pending.removeLast()
             remaining -= 1
-            guard let role = roleOf(node), let subrole = subroleOf(node) else {
-                incomplete = true
-                continue
-            }
+            guard let kind = Kind(node, inDocument: true) else { incomplete = true; continue }
+            if kind.gone { continue }
+            let role = kind.role, subrole = kind.subrole
             if role == kAXSheetRole || role == "AXDialog" || subrole == "AXDialog" ||
                 subrole == "AXSystemDialog" || subrole == "AXApplicationAlertDialog" {
                 throw DocumentDialog()
@@ -191,7 +190,6 @@ extension Desktop {
         guard let original = foreground(initial) else { throw Refusal("No focused window") }
         do { return reply(try browserState(until: end)) }
         catch is DocumentDialog {
-            guard auto else { throw DocumentDialog() }
             let until = min(end, ContinuousClock.now + .milliseconds(470))
             for _ in 0..<4 {
                 guard ContinuousClock.now < until else { break }

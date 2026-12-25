@@ -29,8 +29,8 @@ die with it. Still open:
 Who does what is fixed. mensor discovers a harness's commands, supplies
 its configuration, sends requests and asks its sessions to stop.
 harness-kit owns the daemon: it creates it, knows its identity, holds its
-lock, ends it and cleans up after it, and kills only a daemon whose
-identity it can check. Each harness owns its environment, and enforces
+lock, ends it with everything it started, `setsid` or not, and cleans up
+after it, and kills only a daemon whose identity it can check. Each harness owns its environment, and enforces
 its policy in it. mensor never looks for a daemon or signals one.
 
 A harness runs as the hand's user, in the hand's directory, with a cleared

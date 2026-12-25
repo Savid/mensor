@@ -4,8 +4,7 @@
   - text: Fruit
   - textbox "Fruit" [r3]
   - button "Search" [r15]
-- navigation
-  - link "About this page" [r18] -> http://127.0.0.1:8765/about
+- navigation > link "About this page" [r18] -> /about
 - list
   - listitem: Apple
   - listitem: Pear

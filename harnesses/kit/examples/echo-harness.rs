@@ -3,9 +3,13 @@
 
 #![forbid(unsafe_code)]
 
+use std::os::unix::process::CommandExt as _;
 use std::path::Path;
+use std::time::Duration;
 
-use harness_kit::{Args, Field, Harness, Known, Reason, Reply, Sessions, Spec, Trace};
+use harness_kit::{
+    ACTION_MAX_MS, Args, Field, Harness, Known, Reason, Reply, Sessions, Spec, Trace, caller,
+};
 use serde::Serialize;
 
 struct Echo {
@@ -39,6 +43,9 @@ impl Harness for Echo {
     const ABOUT: &'static str = "Says back what it is told.";
     const STOPS: &'static str = "End the session: what was said is forgotten.";
 
+    // For the kit's tests only, which make it.
+    const SCRATCH: &'static [&'static str] = &["scratch"];
+
     fn commands() -> Vec<Spec> {
         let mut commands = vec![
             Spec::new("look", "Show what was said last."),
@@ -46,8 +53,11 @@ impl Harness for Echo {
                 .field(Field::line("text", "What to say.", 1, 200).required())
                 .field(Field::int("times", "How many times, 1 to 5.", 1, 5))
                 .operand("text"),
+            Spec::new("wait", "Say nothing for `ms`.")
+                .field(Field::int("ms", "How long, in ms.", 0, ACTION_MAX_MS).required()),
         ];
-        // For the kit's tests only: a command that never returns, so `stop` has a wedged daemon to kill.
+        // For the kit's tests only: a command that never returns, so `stop` has a wedged daemon to kill, after it has
+        // run the variable's value as a script.
         if std::env::var_os("ECHO_HARNESS_HANG").is_some() {
             commands.push(Spec::new("hang", "Never return (tests only)."));
         }
@@ -64,8 +74,8 @@ impl Harness for Echo {
     }
 
     // Each daemon keeps its own lines; two sessions never touch each other.
-    fn sessions(_: &Args) -> Sessions {
-        Sessions::Independent
+    fn sessions(_: &Args) -> Result<Sessions, String> {
+        Ok(Sessions::Independent)
     }
 
     fn open(_: &Path, policy: &Args) -> Result<Echo, String> {
@@ -73,6 +83,8 @@ impl Harness for Echo {
         if std::env::var_os("ECHO_HARNESS_FAIL_OPEN").is_some() {
             return Err("told not to open".to_owned());
         }
+        // In the log: standard output is not the client's.
+        println!("open");
         Ok(Echo {
             said: Known::Unknown,
             count: 0,
@@ -89,9 +101,29 @@ impl Harness for Echo {
         self.said = std::mem::take(&mut self.said).aged();
         match command {
             "look" => self.reply(Reason::Done, "", trace),
-            "hang" => loop {
-                std::thread::sleep(std::time::Duration::from_hours(1));
-            },
+            "hang" => {
+                let _ = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(std::env::var_os("ECHO_HARNESS_HANG").unwrap_or_default())
+                    .process_group(0)
+                    .status();
+                loop {
+                    std::thread::sleep(Duration::from_hours(1));
+                }
+            }
+            "wait" => {
+                let most = Duration::from_millis(args.int("ms").unwrap_or_default());
+                // Nobody waits any more, or a `stop` does: the session is not held for the rest of it.
+                if caller::wait(most) {
+                    let why = if caller::gone() {
+                        "the caller has gone"
+                    } else {
+                        "a stop waits"
+                    };
+                    return self.reply(Reason::Changed, why, trace);
+                }
+                self.reply(Reason::Done, "", trace)
+            }
             "say" => {
                 let text = args.text("text").unwrap_or_default().to_owned();
                 let barred = text

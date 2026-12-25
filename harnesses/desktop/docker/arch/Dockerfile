@@ -4,7 +4,6 @@ RUN sed -i 's/^#*ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf &
       dbus at-spi2-core python-gobject python-pillow python-xlib gtk4 mesa ttf-dejavu \
       xorg-server-xvfb xorg-xauth xorg-xdpyinfo xterm gnome-text-editor firefox \
       xfce4-session xfce4-panel xfce4-settings xfwm4 xfdesktop thunar xfce4-terminal \
-      mate-session-manager mate-panel mate-settings-daemon marco caja mate-terminal mate-themes \
       gnome-shell gnome-backgrounds pipewire pipewire-pulse wireplumber gst-plugin-pipewire \
       gstreamer gst-plugins-base gst-plugins-good \
       sway swaybg foot grim wtype jq xorg-xwayland && \

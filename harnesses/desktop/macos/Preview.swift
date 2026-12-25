@@ -24,8 +24,8 @@ final class Preview: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Send
     @MainActor func start() async throws {
         guard CGPreflightScreenCaptureAccess() else { throw Refusal("Screen Recording required") }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard content.displays.count == 1, let display = content.displays.first else {
-            throw Refusal("One active display required")
+        guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) else {
+            throw Refusal("No main display")
         }
         try Task.checkCancellation()
         let config = SCStreamConfiguration()

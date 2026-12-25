@@ -102,8 +102,10 @@ has joined. Made the same way before, its hand is started again if it has stoppe
             )),
         ];
         all.extend(minds_client::commands(
-            "List the minds here, with their state, hands and length, the hands this session started, the \
-templates and models `mind_make` may use, and this session's watch socket if the policy has one.",
+            "List the minds here that have not ended, with their state, hands and length, the hands this session \
+started, what `mind_make` may use, and this session's watch socket if the policy has one. `max_minds` counts those made \
+and not ended; `max_forks` is how many children each may ever make, ended ones included. An idle mind may have answered, \
+failed or been interrupted: `mind_wait` says which for your last prompt, and `mind_read` shows what came after.",
             mind,
         ));
         all.push(
@@ -123,10 +125,9 @@ templates and models `mind_make` may use, and this session's watch socket if the
     // Each daemon starts a host of its own, in a folder of its own, and serves a watch socket of its own; but two
     // sessions' hands act on the same thing when a template's harness does. Each harness is asked once for each policy
     // it runs under, all by one deadline.
-    fn sessions(policy: &Args) -> Sessions {
-        let Ok(policy) = Policy::read(policy, Path::new(".")) else {
-            return Sessions::Shared;
-        };
+    fn sessions(policy: &Args) -> Result<Sessions, String> {
+        let policy = Policy::read(policy, Path::new("."))?;
+        policy.check()?;
         let until = Instant::now() + deployment::SCHEMA;
         let mut asked = Vec::new();
         for harness in policy.hands.iter().flat_map(|h| &h.harnesses) {
@@ -134,31 +135,19 @@ templates and models `mind_make` may use, and this session's watch socket if the
             if asked.contains(&probe) && !harness.share {
                 continue;
             }
-            if deployment::shared(harness, until) {
-                return Sessions::Shared;
+            if deployment::shared(harness, until)? {
+                return Ok(Sessions::Shared);
             }
             asked.push(probe);
         }
-        Sessions::Independent
+        Ok(Sessions::Independent)
     }
 
     fn open(dir: &Path, policy: &Args) -> Result<Mensor, String> {
-        undumpable()?;
         let cwd =
             std::env::current_dir().map_err(|e| format!("cannot tell where this runs: {e}"))?;
         let policy = Policy::read(policy, &cwd)?;
-        // The facts name these paths, and a path that is not UTF-8 cannot be said in JSON.
-        for path in [Some(&cwd), policy.dir.as_ref(), policy.watch.as_ref()]
-            .into_iter()
-            .flatten()
-        {
-            if path.to_str().is_none() {
-                return Err(format!(
-                    "{} is not a UTF-8 path, so no reply could name it",
-                    path.display()
-                ));
-            }
-        }
+        policy.check()?;
         let id = random(8)?;
         let hands_base = policy.dir.clone().unwrap_or(cwd);
         let watch = (policy.watch.as_deref())
@@ -187,6 +176,9 @@ templates and models `mind_make` may use, and this session's watch socket if the
                     return Reply::refused("no mind is made yet: `mind_make` makes one");
                 };
                 match named(args.text("mind").unwrap_or_default()) {
+                    Ok(mind) if matches!(command, "mind_ask" | "mind_wait") => {
+                        deployment.wait(command, &mind, args)
+                    }
                     Ok(mind) => deployment.client.handle(command, &mind, args),
                     Err(why) => Reply::refused(why),
                 }
@@ -279,19 +271,7 @@ impl Mensor {
                     )));
                 }
             }
-            None => {
-                let minds = deployment
-                    .client
-                    .api()
-                    .minds(until)
-                    .map_err(|f| Problem::failed(&f))?;
-                let roots = minds.iter().filter(|m| !m.name.contains('.')).count();
-                if roots as u64 >= self.policy.max_minds {
-                    return Err(Problem::refused(format!(
-                        "the deployment holds {roots} mind(s), as many as the policy allows: `mind_end` one first"
-                    )));
-                }
-            }
+            None => room(deployment, self.policy.max_minds, until)?,
         }
         let hands_dir = hands_dir(&self.hands_base, &mut self.hands_dir)?;
         let settings =
@@ -300,6 +280,10 @@ impl Mensor {
             let problem = Problem::failed(&failure);
             // One the host did not answer may have been made all the same.
             return Err(match failure {
+                Failure::Status(409, _) if made.is_some() => Problem::refused(format!(
+                    "{name} was made with another prompt or model: give the same to start its hand again, or name \
+another mind"
+                )),
                 Failure::Status(..) => problem,
                 _ if made.is_some() => problem,
                 _ => deployment.abandon(&name, problem),
@@ -322,19 +306,24 @@ impl Mensor {
             .map(|(_, hand, _)| hand.dir.clone())
             .unwrap_or_default();
         let again = if made.is_some() { " again" } else { "" };
-        Ok(Reply::new(Reason::Done, "")
+        let mut reply = Reply::new(Reason::Done, "")
             .view(format!(
-                "{name} is made{again}: it asks {}, and its hand {} has joined, working in {}",
+                "{name} is made{again}: it asks {}, and its hand {} has joined, working in {}{}",
                 model.name,
                 template.name,
-                dir.display()
+                dir.display(),
+                template.unset()
             ))
             .facts(&json!({
                 "mind": deployment.client.fact(&status),
                 "model": model.name,
                 "hand": template.name,
                 "dir": dir,
-            })))
+            }));
+        if let Some(watch) = &self.watch {
+            reply.facts.insert("watch".to_owned(), json!(watch.path()));
+        }
+        Ok(reply)
     }
 
     /// `mind_end`: the mind, which the host ends with its descendants, then its hand; and a wait, to `ENDING`, until
@@ -359,7 +348,11 @@ impl Mensor {
         let (mut seen, mut ending) = (Vec::new(), Vec::new());
         let failed = loop {
             match api.minds(until) {
-                Ok(minds) => ending = descendants(&minds, &name, &seen),
+                Ok(minds) => {
+                    ending = (descendants(&minds, &name, &seen).iter())
+                        .map(|m| m.name.clone())
+                        .collect();
+                }
                 Err(failure) => break Some(failure.describe()),
             }
             for mind in &ending {
@@ -381,7 +374,7 @@ impl Mensor {
         };
         let (died, left) = stopped.unwrap_or_default();
         if died {
-            view.push_str("; its hand had died: a command it ran may still run, until `stop`");
+            view.push_str("; its hand died, or had to be killed: a command it ran may still run, until `stop`");
         } else if stopped_here {
             view.push_str("; its hand has stopped");
         }
@@ -432,8 +425,9 @@ impl Mensor {
             if !runs {
                 let _ = write!(
                     reply.view,
-                    "\n{mind}'s hand {} has stopped: `mind_make` starts it again",
-                    hand.template
+                    "\n{mind}'s hand {} has stopped: {}",
+                    hand.template,
+                    again(mind)
                 );
             }
             hands.push(
@@ -447,25 +441,22 @@ impl Mensor {
 
 /// The minds among `minds` that `mind` forked or spawned, and theirs: for a root, every mind named after it; for a
 /// child, those whose parent is it, one of them, or one `seen` before, so that one whose parent has ended is found too.
-fn descendants(minds: &[Status], mind: &str, seen: &[String]) -> Vec<String> {
+fn descendants<'a>(minds: &'a [Status], mind: &str, seen: &[String]) -> Vec<&'a Status> {
     if !mind.contains('.') {
         let prefix = format!("{mind}.");
         return (minds.iter())
             .filter(|m| m.name.starts_with(&prefix))
-            .map(|m| m.name.clone())
             .collect();
     }
-    let mut found: Vec<String> = Vec::new();
+    let mut found: Vec<&Status> = Vec::new();
     loop {
-        let more: Vec<String> = minds
-            .iter()
-            .filter(|m| !found.contains(&m.name))
+        let more: Vec<&Status> = (minds.iter())
+            .filter(|m| !found.iter().any(|f| f.name == m.name))
             .filter(|m| {
-                m.parent
-                    .as_deref()
-                    .is_some_and(|p| p == mind || found.iter().chain(seen).any(|f| f == p))
+                m.parent.as_deref().is_some_and(|p| {
+                    p == mind || found.iter().any(|f| f.name == p) || seen.iter().any(|s| s == p)
+                })
             })
-            .map(|m| m.name.clone())
             .collect();
         if more.is_empty() {
             return found;
@@ -485,14 +476,28 @@ fn fits(template: &Template, hands_dir: &Path, name: &str) -> Result<(), Problem
     }
 }
 
-/// The name, template and model `mind_make` asks for, if the policy can run and allows them.
+/// How the hand of `root`, which has stopped, is started again.
+fn again(root: &str) -> String {
+    format!("`mind_make` with {root}'s name, prompt, template and model starts it again")
+}
+
+/// Whether the deployment has room for another mind.
+fn room(deployment: &Deployment, max_minds: u64, until: Instant) -> Result<(), Problem> {
+    let minds = (deployment.client.api().minds(until)).map_err(|f| Problem::failed(&f))?;
+    let roots = minds.iter().filter(|m| !m.name.contains('.')).count();
+    if roots as u64 >= max_minds {
+        return Err(Problem::refused(format!(
+            "the deployment holds {roots} mind(s), as many as the policy allows: `mind_end` one first"
+        )));
+    }
+    Ok(())
+}
+
+/// The name, template and model `mind_make` asks for, if the policy allows them.
 fn allowed<'a>(
     policy: &'a Policy,
     args: &Args,
 ) -> Result<(String, &'a Template, &'a Model), Problem> {
-    policy
-        .check()
-        .map_err(|why| Problem::refused(format!("the policy cannot run: {why}")))?;
     let name = root(args.text("name").unwrap_or_default()).map_err(Problem::refused)?;
     let asked = args.text("template").unwrap_or_default();
     let Some(template) = policy.hand(asked) else {
@@ -513,7 +518,7 @@ fn allowed<'a>(
     Ok((name, template, model))
 }
 
-/// The templates and models the policy allows, for the caller: a line for the view, and facts.
+/// The templates, models and numbers of minds the policy allows, for the caller: a line for the view, and facts.
 fn offered(policy: &Policy) -> (String, serde_json::Map<String, Value>) {
     let templates: Vec<String> = policy
         .hands
@@ -546,6 +551,8 @@ fn offered(policy: &Policy) -> (String, serde_json::Map<String, Value>) {
         .collect();
     facts.insert("templates".to_owned(), Value::Array(described));
     facts.insert("models".to_owned(), json!(models));
+    facts.insert("max_minds".to_owned(), json!(policy.max_minds));
+    facts.insert("max_forks".to_owned(), json!(policy.max_forks));
     (line, facts)
 }
 
@@ -596,20 +603,6 @@ fn listed(names: &[&str]) -> String {
     } else {
         names.join(", ")
     }
-}
-
-/// Keeps this user's other processes, the commands of the hands that call this harness among them, from reading this
-/// daemon's memory, where the host's token is.
-#[cfg(target_os = "linux")]
-fn undumpable() -> Result<(), String> {
-    use rustix::process::{DumpableBehavior, set_dumpable_behavior};
-    set_dumpable_behavior(DumpableBehavior::NotDumpable)
-        .map_err(|e| format!("cannot close this process to its user's other processes: {e}"))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn undumpable() -> Result<(), String> {
-    Ok(())
 }
 
 /// `bytes` random bytes as hex, from the system's random source.

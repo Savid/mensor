@@ -47,7 +47,9 @@ The harness names no caller, and depends on nothing that calls it.
 | `request JSON` | Send one request object, as `schema` describes it. |
 | `schema` | Print every command's input as JSON Schema with its bounds, the policy's, what sessions share, the reply's shape and the exit codes. Starts no daemon. |
 | `stop [--timeout MS]` | End the session and its daemon; see Lifecycle. Exit 0 once no daemon remains, including when none was running (`no daemon is running`); 1 when it cannot make sure. |
-| `serve` | Run the daemon in the foreground. The client starts it on demand. |
+| `serve` | Run the daemon in the foreground, as `daemon`, a child of this process. The client starts it on demand; see Lifecycle. |
+
+No harness command is named `request`, `schema`, `stop`, `serve` or `daemon`.
 
 - `--dir D` is the session directory (default `.<harness>`). It is created mode 0700, and holds `sock` (0600),
   `sock.lock`, `lock`, `daemon.json` (0600) and `log`: a harness that keeps files there names them otherwise.
@@ -57,7 +59,8 @@ The harness names no caller, and depends on nothing that calls it.
 - A command line that asks for nothing the harness has exits 64 with nothing done, and says why and how it is used on
   standard error; with `--json`, it prints that refusal as a reply too.
 - A command's fields are `--name value`; a list repeats its option; a flag takes no value. One field may be the
-  command's operand: after the first operand, every argument is an operand, so operands may start with `-`.
+  command's operand: after the first operand, every argument is an operand, so operands may start with `-`. One of the
+  command's own options there is refused, as it is more likely out of place; `--` before the operands lets it through.
 
 ## Policy
 
@@ -67,7 +70,8 @@ Policy values come from the caller's configuration, once, when the daemon starts
   JSON Schema object, every field bounded and none required, since `{}` is a policy too. A harness with no policy has
   no `"policy"`.
 - A daemon started on demand gets the client's `--policy`, checked against that schema, and keeps it for its life.
-  Started without one, its policy is `{}`.
+  Started without one, its policy is `{}`. It is given on standard input, since any user can read a process's
+  arguments: a policy that holds a password comes from a `@FILE`.
 - The client gives the same `--policy` on every call, and sends it in the request as `"policy"`. A daemon running
   with another refuses the request (64, `the daemon runs with another policy; stop it first`). Without `--policy`,
   a client takes whatever policy the daemon runs with. `stop` goes through with any policy, valid or not.
@@ -82,6 +86,10 @@ is given (or `{}`):
 | `independent` | Each daemon makes its own environment, such as a terminal or a browser with a fresh profile. Two sessions cannot interfere. |
 | `shared` | The daemon drives something that exists once, such as a screen, a device or a persistent profile. Two sessions at once act on the same thing. |
 
+A harness that finds that no session can run under the policy, such as one naming a program that is not there, says so
+instead: `schema` then exits 64 with the reason. Only
+`schema` asks it, so a harness refuses such a policy as it opens too, where it can tell.
+
 It describes the mechanism, not a caller. A caller does not run two `shared` sessions at once unless it means to. A
 harness that does not say is `shared`.
 
@@ -90,47 +98,80 @@ harness that does not say is `shared`.
 The kit creates, identifies, locks, stops, kills and cleans up daemons; a caller only runs `stop` and trusts its exit
 code. A session directory belongs to one caller, and stopping it ends whatever daemon runs there.
 
-- **Start.** A client that finds no daemon takes `lock`, checks again, and starts `<harness> --dir <real path> [--policy
-  P] serve`. The daemon calls `setsid`, so it leads its own session and process group with no controlling terminal,
-  and everything it starts is in that group unless it moves itself out. It has 10 s from there to `ready`, the harness's
-  `open` included. Its environment and working directory are those of the client that started it, for its life: a later
-  client's reach it in no way.
-- **Identity.** Once it holds `sock.lock`, the daemon writes `daemon.json`, mode 0600, created exclusively (a stale one
-  is removed first; holding the lock proves no daemon owns it): `{"pid", "start", "nonce"}`. `start` is the
-  process's start time in clock ticks since boot (`/proc/<pid>/stat` field 22), `nonce` 128 random bits it keeps in
-  memory. On exit it removes `sock` and the record only if the nonce is still its own.
+- **Start.** A client that finds no daemon takes `lock`, checks again, and starts `<harness> --dir <real path>
+  [--policy @/dev/stdin] serve`, the keeper, which takes `sock.lock` and starts the daemon. Each leads a session and
+  process group of its own, with no controlling terminal. The daemon has 10 s from there to `ready`, the harness's
+  `open` included; when it fails, the client says why. Its environment and working directory are those of the client
+  that started it, for its life: a later client's reach it in no way.
+- **Keeper.** However the daemon ends, by `stop`, a crash or a SIGKILL, everything it started ends with it, in whatever
+  process group or session: the keeper is the subreaper (`PR_SET_CHILD_SUBREAPER`) of it all, kills what is left with
+  SIGKILL, and holds `sock.lock` until nothing is. Then it removes `sock`, the record and the folders the harness says
+  end with the session (`Harness::SCRATCH`), such as a temporary profile. After a daemon that failed or was killed it
+  waits 500 ms before it kills: a program that must undo something, such as a key held down, asks for a signal at its
+  parent's death (`PR_SET_PDEATHSIG`) and does it then. A session inside this one, which has a keeper
+  of its own, is given 2 s to do the same. A harness whose `stop` leaves something running on purpose, such as an
+  application opened for a person, says so (`Harness::LEAVES`), and then only a daemon that fails or is killed takes
+  that with it.
+- **Without its keeper.** A daemon whose keeper is killed, by any signal, ends as when its directory is removed. What it
+  started carries the record's nonce in its environment, as `HARNESS_SESSION`: the daemon, or if it was killed too the
+  next `stop` or start, kills every process that does. One that has cleared its environment is not found.
+- **What cannot be killed**, such as another user's process, is given 4 s, and is then in the record, as `left`. `stop`
+  names it and exits 1 until it has gone, whatever daemon has run there since. One that `/proc` does not show
+  (`hidepid`) cannot be named or told to have gone: the keeper stays until it has, and until then `stop` exits 1 and
+  no other daemon starts there.
+- **Identity.** Once its keeper holds `sock.lock`, the daemon writes `daemon.json`, mode 0600, created exclusively (a
+  stale one is removed first; holding the lock proves no daemon owns it): `{"pid", "start", "nonce", "keeper", "left"}`.
+  `start` is the process's start time in clock ticks since boot (`/proc/<pid>/stat` field 22), `nonce` 128 random bits,
+  `keeper` its keeper's pid.
+- **Environment.** The kit closes every process of the harness's own to its user's others as it starts
+  (`PR_SET_DUMPABLE`): they cannot read its environment, where a key may be, or its memory, or trace it. That is the
+  first thing the program does, so one that watches for it can still read it in the moment before, and hold its memory
+  open from then on. Only the kernel closes that gap: install the binary so that its user may run it but not read it
+  (owned by root, mode 0711). What a harness runs is not closed, and has the daemon's environment unless the harness
+  clears it. Root still reads it all.
 - **Stop.** A harness says what its `stop` ends and what it leaves, as the command's description. `stop [--timeout MS]`,
   5000 by default, at most 600000, with any policy:
-  1. Asks the daemon over the socket, and waits until no one holds `sock.lock` and the recorded process is gone.
-  2. Past the deadline, kills each session a child of the daemon leads, such as a terminal's, then the daemon's process
-     group (or the daemon alone, if it leads none), with `SIGKILL`. It does so only when the record's pid still runs
-     with the record's start time, so a reused pid is never killed; otherwise `stop` says why and exits 1.
+  1. Asks the daemon over the socket, once it has one if it is starting, and waits until no one holds `sock.lock` and
+     the recorded process is gone: then nothing it started runs either. A stopped keeper is sent SIGCONT.
+  2. Past the deadline, kills the daemon with `SIGKILL`, and waits 5 s for its keeper to end the rest. It does so only
+     when the record's pid still runs with the record's start time, so a reused pid is never killed. When something is
+     still there, `stop` says why and exits 1.
   3. Under `lock`, removes `sock`, `sock.lock` and `daemon.json` once no daemon holds the lock. `lock` and `log`
      stay: removing a lock file others may be waiting on would let two clients start two daemons.
 
   The reply is the daemon's own `stop` reply, `killed: …` or `no daemon is running`, all exit 0; exit 1 carries the
   reason in `detail`. A client waiting on the killed daemon gets an error (1).
 
-  The daemon serves one request at a time, so a `stop` during an action waits for it, and past the deadline kills: the
-  harness then does not end its environment itself, and what it started in a session or a group of its own must end
-  with the daemon.
+  The daemon serves one request at a time, so a `stop` during an action waits for it, unless the action asks whether
+  one waits (see Daemon), and past the deadline kills: the harness then does not end its environment itself.
 - **Directory removed.** A daemon whose session directory is removed ends itself, since no `stop` can find it: it takes
   no more requests and ends the session as on `stop`, and is killed the same way when an action holds it for 5 s more.
-- **Signals without `unsafe`.** `setsid`, `getpgid` and `kill` come from `rustix` (see Engineering), not from a `kill`
-  binary, whose options differ between toybox, busybox and util-linux.
+- **Signals without `unsafe`.** `setsid`, `prctl`, `wait` and `kill` come from `rustix` (see Engineering), not from a
+  `kill` binary, whose options differ between toybox, busybox and util-linux.
 
 ## Daemon
 
-One daemon per session directory. It owns the environment and all memory, blocks in `accept`, and serves one request
-line and one reply line per connection, in order. The request loop has no timers. An action may take 600 s at most, and
-a client that leaves before the reply does not stop it. A shared resource lease may have a one-shot expiry to release
-the resource when its holder goes idle. A harness may also serve a read-only side socket its policy names, on threads of
-its own, so that its environment can be watched while a request runs. A side socket never changes the environment or the
-daemon's memory, takes no policy or command, and serves nothing a command could not read; it sends the daemon's secrets
-only to the environment the daemon started. It is mode 0600 and ends with the daemon. Only errors go to the log. A panic
-in a command becomes an `error` reply; the daemon serves on. The client starts it detached, in its own session and
-process group (see Lifecycle), and waits for its `ready` line; when that does not come, it exits 1 with what the daemon
-logged.
+One daemon per session directory. It owns the environment and all memory, and serves one request line and one reply
+line per connection, in order. The request loop has no timers. An action may take 600 s at most. A shared resource
+lease may have a one-shot expiry to release the resource when its holder goes idle. A harness may also serve a
+read-only side socket its policy names, on threads of its own, so that its environment can be watched while a request
+runs. A side socket never changes the environment or the daemon's memory, takes no policy or command, and serves
+nothing a command could not read; it sends the daemon's secrets only to the environment the daemon started. It is mode
+0600 and ends with the daemon. Only errors go to the log. A panic in a command becomes an `error` reply; the daemon
+serves on. The client starts it detached, in its own session and process group (see Lifecycle), and waits for its
+`ready` line; when that does not come, it exits 1 with what the daemon logged.
+
+### A caller that has gone
+
+A caller has gone once it has closed its connection; one that only writes no more has not. A request whose caller has
+gone before its turn, or that a `stop` overtakes, is not begun. One under way is not stopped: only the harness knows
+what may be cut short. `caller::wait` sleeps until its caller has gone or a `stop` waits, and `caller::fd` is a
+descriptor to poll beside others for the same.
+
+- An action that only waits ends then. One that changes something ends where it leaves no half of it.
+- A reply nobody takes is lost, as the kit keeps none. So an action that hands something out once, such as an answer
+  that the next request will not repeat, asks `caller::gone` last, and if its caller has gone keeps it for the next. A
+  caller that a `stop` overtakes is still there, and gets it. It hands out no more than a reply holds.
 
 ## Request
 
@@ -140,9 +181,10 @@ before the harness sees it. Unknown fields, missing required fields, wrong types
 with nothing done. The specification is the schema: what `schema` prints and what the check enforces come from one
 value, so they cannot drift.
 
-Every input is bounded: integers by minimum and maximum, strings by length, lists by length and each item's length.
-A string's length counts characters (Unicode scalar values), as JSON Schema's `minLength` and `maxLength` do, not
-bytes; the whole request line is bounded in bytes, at 64 KiB.
+An integer may be written `2000.0`, as JSON Schema allows. Every input is bounded: integers by minimum and maximum,
+strings by length, lists by length and each item's length. A string's length counts characters (Unicode scalar
+values), as JSON Schema's `minLength` and `maxLength` do, not bytes; the whole request line is bounded in bytes, at 64
+KiB.
 
 ## Reply
 
@@ -171,7 +213,7 @@ The client exits 6 when it cannot print a reply, and 1 when it cannot reach a da
 - `trace` holds at most 200 events of at most 400 bytes of text each. Past them the oldest go, and a first `dropped`
   event counts those.
 - `media` holds at most 4 images, each `image/png`, `image/jpeg` or `image/webp` and at most 4 MiB of standard
-  base64.
+  base64. Of more, the last 4 are kept; `detail` says how many were left out, and why.
 - The reply line, newline included, is at most 17 MiB: the media at their bound and 1 MiB for the rest. The
   client reads no further, and exits 1 with an error that says the reply was too long.
 - `facts` is an object. A fact whose source matters is a `Known`: `{"source": "seen", "value": …, "at": …}`,
@@ -183,11 +225,11 @@ The client exits 6 when it cannot print a reply, and 1 when it cannot reach a da
 - Rust 2024, the toolchain pinned in `rust-toolchain.toml`, and the workspace's lints, pedantic clippy included.
   `#![forbid(unsafe_code)]`, but for tty-harness's one reviewed exception. No `unwrap` or `expect`
   outside tests.
-- Dependencies: std, serde and serde_json, and in the kit `rustix`: `process`, for `setsid`, `getpgid` and `kill`
-  without `unsafe`, and `fs`, for the inotify that tells a daemon its directory is gone. A harness that needs another
-  crate lists it in its README with the reason (`tty-harness`: `rustix`, for the pseudo-terminal, and `libc`, for its
-  one `unsafe`: resetting the signals a program inherits).
-- No async runtime or periodic idle wakeups. Block in `accept` and wait on file descriptors with a deadline.
+- Dependencies: std, serde and serde_json, and in the kit `rustix`, without `unsafe`: `process` and `thread`, for the
+  keeper and `stop`, `event`, to tell that a caller has gone, and `fs`, for the inotify that tells a daemon its
+  directory is gone. A harness that needs another crate lists it in its README with the reason (`tty-harness`:
+  `rustix`, for the pseudo-terminal, and `libc`, for its one `unsafe`: resetting the signals a program inherits).
+- No async runtime or periodic idle wakeups. Wait on file descriptors with a deadline.
   Within a request, a backend without change notifications may make bounded probes until the requested
   condition is met or its deadline expires. Measure time on the monotonic clock.
 - Fixed buffers, reused across requests. No cache grows without bound. A side socket's readers are capped in number,
@@ -205,4 +247,5 @@ The client exits 6 when it cannot print a reply, and 1 when it cannot reach a da
   reply's shape and codes, that `stop` exits 0, leaves no socket, lock or record and is idempotent, and that a request
   with another policy is refused.
 - The kit's own tests wedge a daemon (the echo example's `hang`, offered only with `ECHO_HARNESS_HANG` set) and
-  check that `stop` kills it within its timeout, and never kills a pid whose start time is not the record's.
+  check that `stop` ends it within its timeout with everything it started, as a SIGKILL of the daemon does, and never
+  kills a pid whose start time is not the record's.

@@ -2243,8 +2243,8 @@ impl Harness for Phone {
     }
 
     // A device has one screen, whatever the policy: two daemons on one phone tap, type and launch over each other.
-    fn sessions(_: &Args) -> Sessions {
-        Sessions::Shared
+    fn sessions(_: &Args) -> Result<Sessions, String> {
+        Ok(Sessions::Shared)
     }
 
     fn open(dir: &Path, policy: &Args) -> Result<Phone, String> {

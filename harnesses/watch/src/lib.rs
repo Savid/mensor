@@ -480,8 +480,8 @@ in one timeline, and waits for the first line that matters.";
     }
 
     // Each daemon runs commands of its own.
-    fn sessions(_: &Args) -> Sessions {
-        Sessions::Independent
+    fn sessions(_: &Args) -> Result<Sessions, String> {
+        Ok(Sessions::Independent)
     }
 
     fn open(_: &Path, policy: &Args) -> Result<Watch, String> {
