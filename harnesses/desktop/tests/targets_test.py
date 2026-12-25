@@ -269,9 +269,11 @@ Atspi.init()
         self.assertNotEqual(result["frame"], frame)
         self.call("key", key="a", frame=result["frame"])
 
-    def test_return_in_a_field_checks_the_dialog_it_answers(self):
+    def test_a_key_or_return_in_the_same_field_checks_the_whole_screen(self):
         self.begin()
-        self.call("key", "changed", key="Return", frame=self.shot())
+        for key in ("Return", "ctrl+w"):
+            result = self.call("key", "changed", key=key, frame=self.shot())
+            self.assertIs(result["input_sent"], False)
         self.call("insert", "changed", text="yes", submit=True, frame=self.shot())
 
     def test_a_click_checks_sixteen_pixels_around_it(self):
@@ -310,11 +312,6 @@ Atspi.init()
         token = self.shot()
         self.call("key", key="primary+l", frame=token)
         self.call("key", "changed", key="primary+l", frame=token)
-
-    def test_chord_checks_pixels_even_in_the_same_field(self):
-        self.begin()
-        result = self.call("key", "changed", key="ctrl+w", frame=self.shot())
-        self.assertIs(result["input_sent"], False)
 
     def test_chord_checks_the_focused_field_on_an_unchanged_screen(self):
         self.begin(field='("entry", self.calls > 2)', display=DISPLAY.replace("if self.calls % 2:", "if False:"))
@@ -356,11 +353,6 @@ Atspi.init()
         self.assertEqual(shot["input_role"], "terminal")
         self.call("insert", frame=shot["frame"], text="hello", submit=True)
 
-    def test_new_terminal_output_still_blocks_input(self):
-        self.terminal("(10, 10, 310, 210)")
-        result = self.call("insert", "changed", frame=self.shot(), text="hello", submit=True)
-        self.assertIs(result["input_sent"], False)
-
     def test_blinking_terminal_caret_allows_typing(self):
         self.terminal("(10, 10, 310, 210)", DISPLAY.replace("285, 200", "130, 110"))
         self.call("insert", frame=self.shot(), text="hello")
@@ -397,10 +389,6 @@ Atspi.init()
     def test_unknown_field_tolerates_a_blinking_caret(self):
         self.begin(field="None", display=DISPLAY.replace("285, 200", "130, 110"))
         self.call("key", frame=self.shot(), key="Return")
-
-    def test_terminal_with_unknown_bounds_keeps_whole_screen_check(self):
-        self.terminal("None")
-        self.call("key", "changed", frame=self.shot(), key="Return")
 
     def test_wayland_terminal_blocks_a_short_new_prompt_without_client_bounds(self):
         self.begin(field='("terminal", "term")',

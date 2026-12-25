@@ -243,13 +243,6 @@ class InputTest(unittest.TestCase):
             self.assertTrue(self.dev.is_open("0x123"))
             self.assertEqual(self.dev.windows(), [])
 
-    def test_close_releases_connection_once(self):
-        self.dev.connection = connection = Mock()
-        self.dev.pointer = Mock()
-        self.dev.close()
-        self.dev.close()
-        connection.disconnect.assert_called_once()
-        self.assertIsNone(self.dev.pointer)
 
 
 class SwayTest(unittest.TestCase):

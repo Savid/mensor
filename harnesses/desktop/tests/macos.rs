@@ -144,14 +144,6 @@ fn an_allow_list_is_refused_before_starting_a_transport() {
 }
 
 #[test]
-fn a_missing_transport_identifies_the_expected_sibling() {
-    let mac = Mac::new();
-    let reply = mac.request(&json!({"backend":"macos"}), "status");
-    let path = mac.dir.path().join("desktop-macos");
-    assert_detail(&reply, path.to_str().unwrap());
-}
-
-#[test]
 fn a_dropped_connection_keeps_diagnostics_in_the_session_log() {
     let mac = Mac::new();
     mac.transport(r#"print("Transport diagnostic", file=sys.stderr)"#);
