@@ -7,8 +7,8 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -81,31 +81,13 @@ fn find(name: &str) -> Option<PathBuf> {
         .find(|p| runs(p))
 }
 
-/// Whether `setpriv` and `setsid` are util-linux's: others, such as busybox's, lack what is needed here.
-static ABLE: OnceLock<()> = OnceLock::new();
-
 /// Why no source can be started with `program`, if so.
 pub(crate) fn unknown(program: &str) -> Option<String> {
     if find(program).is_none() {
         return Some(format!("there is no program {program:?} to run"));
     }
-    let able = || {
-        let mut command = Command::new("setpriv");
-        command.args(["--pdeathsig", "KILL", "--", "setsid", "--", "true"]);
-        let command = command.stdin(Stdio::null()).stdout(Stdio::null());
-        command
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    };
-    // Only that they are there is remembered: they may be installed yet.
-    if ABLE.get().is_none() {
-        if !able() {
-            return Some("a source needs the setpriv and setsid programs of util-linux".to_owned());
-        }
-        let _ = ABLE.set(());
-    }
-    None
+    (find("setsid").is_none())
+        .then(|| "a source needs the setsid program, of util-linux or busybox".to_owned())
 }
 
 /// Kills the command `pid`, which is not reaped, and every process in its session.
@@ -233,9 +215,8 @@ impl Drop for Running {
 impl Running {
     /// Starts `argv` with no input, and its output and errors in one pipe, so they keep their order.
     ///
-    /// It leads a session of its own, through the `setsid` program: harness-kit's `stop` kills the sessions a wedged
-    /// daemon's children lead. Through `setpriv` it is killed when the thread that started it ends, as when the daemon
-    /// is killed. Safe Rust has no other way to do either.
+    /// It leads a session of its own, by which all it starts is found when it is ended, through the `setsid` program: safe
+    /// Rust has no other way.
     pub(crate) fn start(argv: &[String]) -> Result<Running, String> {
         let (program, rest) = argv.split_first().ok_or("no command to start")?;
         if let Some(why) = unknown(program) {
@@ -244,8 +225,8 @@ impl Running {
         let pipe = |e: std::io::Error| format!("cannot make a pipe: {e}");
         let (out, end) = std::io::pipe().map_err(pipe)?;
         ioctl_fionbio(&out, true).map_err(|e| pipe(e.into()))?;
-        let mut child = Command::new("setpriv")
-            .args(["--pdeathsig", "KILL", "--", "setsid", "--", program])
+        let mut child = Command::new("setsid")
+            .args(["--", program])
             .args(rest)
             .stdin(Stdio::null())
             .stdout(end.try_clone().map_err(pipe)?)

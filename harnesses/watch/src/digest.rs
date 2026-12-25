@@ -38,7 +38,7 @@ pub(crate) struct Kind {
 }
 
 /// The lines that are the same but for their numbers: a kind for each combination of what may be statuses.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Shape {
     /// The numbers, by place, that have been something no status is, such as a duration's. They tell no kinds apart.
     plain: Vec<bool>,
@@ -71,7 +71,7 @@ impl Rest {
 }
 
 /// Every kind of line one source has printed, as far as they were looked at.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Digest {
     /// By the hash of their shape, which is as long as a line.
     shapes: HashMap<u64, Shape>,

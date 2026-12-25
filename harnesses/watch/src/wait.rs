@@ -8,13 +8,15 @@ use std::fmt::Write as _;
 use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
-use harness_kit::{Args, Reason, Reply};
+use harness_kit::{Args, Reason, Reply, caller};
 use regex_lite::Regex;
 use serde::Serialize;
 
 use crate::digest::{self, Id, Told};
 use crate::process::Exit;
-use crate::timeline::{Entry, Mode, News, Run, SHOWN_MAX, Source, State, Timeline, What, clock};
+use crate::timeline::{
+    Entry, Mode, News, Run, SHOWN_MAX, Source, State, Timeline, What, clock, over,
+};
 use crate::{ANSWER_MAX, TIMEOUT_MS, WAIT_MAX_MS, pattern, status, when};
 
 /// Up to this many entries that a wait passed are told as they are. Of more, this many kinds are, at most, and of those
@@ -173,7 +175,7 @@ impl Wanted {
     /// Takes what became of the source since a wait last told, without the failures that are ignored. What a probe says
     /// of it, if a reply shows all of that, is not new to a later wait.
     fn take_news(&self, source: &mut Source) -> Option<News> {
-        let mut news = source.news.take()?;
+        let mut news = source.take_news()?;
         news.failed.retain(|e| !self.ignores(&source.name, e));
         let answer = Arc::clone(&source.answer);
         if crate::said(&answer.lines).len() <= ANSWER_MAX {
@@ -418,7 +420,7 @@ fn pass(state: &mut State, wanted: &Wanted, passed: &mut Passed, upto: u64) -> (
             .collect();
         if let Some(pattern) = wanted.matched(&source.name, &entry, |given| told.contains(&given)) {
             if source.news.as_ref().is_some_and(|news| news.last.n == n) {
-                source.news = None;
+                source.take_news();
             }
             return hit(source, entry, Why::Pattern(pattern));
         }
@@ -487,7 +489,7 @@ fn pass_over(state: &mut State, wanted: &Wanted) -> View {
 }
 
 /// Why nothing can come any more, if so: every source it looks at has ended.
-fn over(state: &mut State, wanted: &Wanted) -> Option<String> {
+fn no_more(state: &mut State, wanted: &Wanted) -> Option<String> {
     let mut sources = state.sources.iter_mut().filter(|s| wanted.reads(&s.name));
     let mut ends = Vec::new();
     if sources.any(|s| s.run != Run::Over) {
@@ -495,7 +497,7 @@ fn over(state: &mut State, wanted: &Wanted) -> Option<String> {
     }
     for source in state.sources.iter_mut().filter(|s| wanted.reads(&s.name)) {
         ends.push(format!("{} {}", source.name, ended(source)));
-        source.news = None;
+        source.take_news();
     }
     Some(format!("nothing left to wait for: {}", ends.join(", ")))
 }
@@ -567,6 +569,11 @@ fn look<'a>(
                 state,
             );
         }
+        if over() {
+            let detail =
+                "the wait was cut short, as its caller has gone or a stop waits".to_owned();
+            return (stop(Reason::Bound, detail), state);
+        }
         let now = timeline.now();
         if !all {
             if now >= wanted.until + CATCH_UP_MS {
@@ -582,7 +589,7 @@ fn look<'a>(
             return (stop(Reason::Changed, detail), state);
         }
         if !wanted.catching_up
-            && let Some(why) = over(&mut state, wanted)
+            && let Some(why) = no_more(&mut state, wanted)
         {
             return (stop(Reason::Ended, why), state);
         }
@@ -676,6 +683,11 @@ pub(crate) fn became(source: &str, news: &News) -> String {
 }
 
 pub(crate) fn wait(timeline: &Timeline, args: &Args) -> Reply {
+    let reply = timeline.attended(|| attended(timeline, args));
+    reply.unwrap_or_else(|e| Reply::error(format!("cannot wait: {e}")))
+}
+
+fn attended(timeline: &Timeline, args: &Args) -> Reply {
     let mut state = timeline.lock();
     if state.sources.is_empty() {
         return Reply::refused("there is no source to wait for; add one");
@@ -684,6 +696,7 @@ pub(crate) fn wait(timeline: &Timeline, args: &Args) -> Reply {
         Ok(wanted) => wanted,
         Err(why) => return Reply::refused(why),
     };
+    let before = state.before();
     let mut view = if args.flag("from_now") {
         pass_over(&mut state, &wanted)
     } else {
@@ -738,7 +751,7 @@ pub(crate) fn wait(timeline: &Timeline, args: &Args) -> Reply {
     }
     let _ = write!(view.text, "sources at {}, {}:", when(now), clock());
     let mut others = 0;
-    for source in &mut state.sources {
+    for source in &state.sources {
         let read = wanted.reads(&source.name);
         let failed = !source.probed() && matches!(source.run, Run::On(..));
         let fine = failed || source.exit.is_none_or(|(e, _)| e.ok());
@@ -746,9 +759,6 @@ pub(crate) fn wait(timeline: &Timeline, args: &Args) -> Reply {
             let _ = write!(view.text, "\n  {}: {}", source.name, status(source, now));
         } else {
             others += 1;
-        }
-        if read {
-            source.mark();
         }
     }
     if others > 0 {
@@ -768,7 +778,17 @@ pub(crate) fn wait(timeline: &Timeline, args: &Args) -> Reply {
         }),
         unread: state.sources.iter().map(|s| s.after(s.seen).count()).sum(),
     };
-    Reply::new(reason, detail).view(view.text).facts(&facts)
+    let reply = Reply::new(reason, detail).view(view.text).facts(&facts);
+    // What nobody was told is told by the next wait.
+    if caller::gone() {
+        state.restore(before);
+    } else {
+        state.told();
+        for source in state.sources.iter_mut().filter(|s| wanted.reads(&s.name)) {
+            source.mark();
+        }
+    }
+    reply
 }
 
 /// Waits for what follows the hit, until its source is quiet.
@@ -780,7 +800,7 @@ fn follows<'a>(
     let until = hit.entry.at + FOLLOWING_MS;
     while let Some(source) = state.find(&hit.source) {
         let quiet = source.last.unwrap_or_default().max(hit.entry.at) + QUIET_MS;
-        if source.run == Run::Over || timeline.now() >= quiet.min(until) {
+        if source.run == Run::Over || timeline.now() >= quiet.min(until) || over() {
             break;
         }
         state = timeline.wait(state, quiet.min(until));

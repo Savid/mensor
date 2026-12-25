@@ -4,10 +4,14 @@
 //! Each source keeps its own newest lines, up to `KEPT_MAX` bytes, so one that floods pushes out only its own.
 
 use std::collections::{HashMap, VecDeque};
+use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use harness_kit::caller;
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::io::Errno;
 use rustix::process::Pid;
 
 use crate::digest::Digest;
@@ -65,6 +69,21 @@ pub(crate) struct Entry {
     pub(crate) text: String,
 }
 
+/// What a wait changes of the timeline, as it was before: the entries shown, and of each source what was passed.
+pub(crate) struct Before {
+    shown: VecDeque<(u64, String)>,
+    sources: Vec<Passed>,
+}
+
+struct Passed {
+    seen: u64,
+    kinds: Digest,
+    lost: u64,
+    gone: u64,
+    /// How many of its entries had been passed.
+    entries: usize,
+}
+
 /// Where a source's command is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Run {
@@ -88,6 +107,29 @@ pub(crate) struct News {
     pub(crate) failed: Vec<Entry>,
     /// How many changes there were.
     pub(crate) count: u64,
+}
+
+impl News {
+    /// What became of a source as `last` tells, which was for the worse if `failed`.
+    fn of(last: Entry, failed: bool) -> News {
+        News {
+            n: last.n,
+            failed: failed.then(|| last.clone()).into_iter().collect(),
+            last,
+            count: 1,
+        }
+    }
+
+    /// This, and then `later`.
+    fn and(mut self, later: News) -> News {
+        for failed in later.failed {
+            self.failed.retain(|f| f.text != failed.text);
+            self.failed.push(failed);
+        }
+        self.last = later.last;
+        self.count += later.count;
+        self
+    }
 }
 
 /// What a source had come to when a wait last told of it.
@@ -116,6 +158,8 @@ pub(crate) struct Source {
     /// Since when a probe has succeeded, or failed, without a break.
     pub(crate) since: u64,
     pub(crate) news: Option<News>,
+    /// The news the present wait has taken to tell.
+    taken: Option<News>,
     /// The caller asked for its end, so it is not started again.
     ending: bool,
     pub(crate) entries: VecDeque<Entry>,
@@ -167,6 +211,23 @@ impl Source {
         self.lines - self.marked.lines
     }
 
+    /// Takes its news, for a wait to tell.
+    pub(crate) fn take_news(&mut self) -> Option<News> {
+        let news = self.news.take()?;
+        self.taken = both(self.taken.take(), Some(news.clone()));
+        Some(news)
+    }
+
+    /// Makes what a wait changed of it as it was before. What came since is unread too.
+    fn restore(&mut self, before: Passed) {
+        self.seen = before.seen;
+        self.kinds = before.kinds;
+        // Of the entries that went meanwhile, those passed before went first.
+        let went = self.gone - before.gone;
+        self.lost = before.lost + went.saturating_sub(before.entries as u64);
+        self.news = both(self.taken.take(), self.news.take());
+    }
+
     /// Marks it told of: what a wait says of it is since the last one.
     pub(crate) fn mark(&mut self) {
         (self.lost, self.uncompared) = (0, 0);
@@ -208,6 +269,36 @@ impl State {
         self.sources.iter_mut().find(|s| s.name == name)
     }
 
+    /// What a wait is about to change.
+    pub(crate) fn before(&self) -> Before {
+        let sources = self.sources.iter().map(|s| Passed {
+            seen: s.seen,
+            kinds: s.kinds.clone(),
+            lost: s.lost,
+            gone: s.gone,
+            entries: s.entries.partition_point(|e| e.n <= s.seen),
+        });
+        Before {
+            shown: self.shown.clone(),
+            sources: sources.collect(),
+        }
+    }
+
+    /// Undoes what a wait changed, as nobody took its reply. No source came or went in it.
+    pub(crate) fn restore(&mut self, before: Before) {
+        self.shown = before.shown;
+        for (source, before) in self.sources.iter_mut().zip(before.sources) {
+            source.restore(before);
+        }
+    }
+
+    /// Settles that a wait told the news it took.
+    pub(crate) fn told(&mut self) {
+        for source in &mut self.sources {
+            source.taken = None;
+        }
+    }
+
     /// Adds entries of `name` that came at `at`, of the run of a probe that began at `run`, if they are of one.
     fn push(
         &mut self,
@@ -234,11 +325,24 @@ impl State {
     }
 }
 
+/// News, and then later news.
+fn both(news: Option<News>, later: Option<News>) -> Option<News> {
+    match (news, later) {
+        (Some(news), Some(later)) => Some(news.and(later)),
+        (news, later) => news.or(later),
+    }
+}
+
 /// The time of day, in UTC.
 pub(crate) fn clock() -> String {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     let s = since.unwrap_or_default().as_secs() % 86_400;
     format!("{:02}:{:02}:{:02} UTC", s / 3600, s / 60 % 60, s % 60)
+}
+
+/// Whether a wait's caller has gone, or a `stop` waits, so that it ends.
+pub(crate) fn over() -> bool {
+    caller::wait(Duration::ZERO)
 }
 
 /// The timeline, as the daemon and the sources' threads share it.
@@ -304,6 +408,30 @@ impl Timeline {
         self.wait_for_change(state, Duration::from_millis(left))
     }
 
+    /// Runs `wait`, waking it once its caller has gone or a `stop` waits.
+    pub(crate) fn attended<T>(&self, wait: impl FnOnce() -> T) -> std::io::Result<T> {
+        let Some(caller) = caller::fd() else {
+            return Ok(wait());
+        };
+        // Its other end closes once the wait has ended.
+        let (ended, waiting) = std::io::pipe()?;
+        std::thread::scope(|scope| {
+            let attend = || {
+                let mut fds = [&caller as &dyn AsFd, &ended]
+                    .map(|fd| PollFd::from_borrowed_fd(fd.as_fd(), PollFlags::IN));
+                while matches!(poll(&mut fds, None), Err(Errno::INTR)) {}
+                // With the state, so that it does not come between a wait's look and its sleep.
+                let state = self.lock();
+                self.changed.notify_all();
+                drop(state);
+            };
+            std::thread::Builder::new().spawn_scoped(scope, attend)?;
+            let done = wait();
+            drop(waiting);
+            Ok(done)
+        })
+    }
+
     /// Waits until all that the sources have printed by now is in the timeline, and that they exited, or `until`. What
     /// a probe prints counts once its run has ended.
     pub(crate) fn settle<'a>(
@@ -324,7 +452,7 @@ impl Timeline {
                 exits || !out.taken() && out.passed() < *soon
             })
         };
-        while outs.iter().any(|out| pending(&state, out)) && self.now() < until {
+        while outs.iter().any(|out| pending(&state, out)) && self.now() < until && !over() {
             state = self.wait_for_change(state, TURN);
         }
         state
@@ -371,6 +499,7 @@ impl Timeline {
             uncompared: 0,
             since: now,
             news: None,
+            taken: None,
             ending: false,
             entries: VecDeque::new(),
             bytes: 0,
@@ -415,37 +544,37 @@ impl Timeline {
         Ok((pid, unread))
     }
 
-    /// Ends the sources `names`: SIGTERM to each one's process group, and SIGKILL to what is left of its session after a
-    /// grace. The names of those that had to be killed, and of those still there.
-    pub(crate) fn end(&self, names: &[String]) -> (Vec<String>, Vec<String>) {
-        let signal = |how: &dyn Fn(&Out, Pid)| {
-            let mut state = self.lock();
-            for source in state.sources.iter_mut().filter(|s| names.contains(&s.name)) {
-                source.ending = true;
-                // It is not reaped while it is `On` or `Left`, so the pid is still its own.
-                if let (Run::On(pid, _) | Run::Left(pid), Some(out)) = (source.run, &source.out) {
-                    how(out, pid);
-                }
+    /// Asks the sources `names` to end, with a SIGTERM to each one's process group, and waits a grace: the names of those
+    /// that have not.
+    pub(crate) fn ask(&self, names: &[String]) -> Vec<String> {
+        self.signal(names, GRACE, |out, _| out.terminate())
+    }
+
+    /// Kills the sources `names`, with everything in their sessions: the names of those still there.
+    pub(crate) fn kill(&self, names: &[String]) -> Vec<String> {
+        self.signal(names, KILL_GRACE, |_, pid| kill(pid))
+    }
+
+    /// Ends the sources `names` as `how` does, and waits for `grace` at most: the names of those still there.
+    fn signal(&self, names: &[String], grace: Duration, how: impl Fn(&Out, Pid)) -> Vec<String> {
+        let mut state = self.lock();
+        for source in state.sources.iter_mut().filter(|s| names.contains(&s.name)) {
+            source.ending = true;
+            // It is not reaped while it is `On` or `Left`, so the pid is still its own.
+            if let (Run::On(pid, _) | Run::Left(pid), Some(out)) = (source.run, &source.out) {
+                how(out, pid);
             }
-            drop(state);
-            self.changed.notify_all();
-        };
+        }
+        drop(state);
+        self.changed.notify_all();
         let on = |state: &State| -> Vec<String> {
             let on = state.sources.iter().filter(|s| s.run != Run::Over);
             on.map(|s| s.name.clone())
                 .filter(|name| names.contains(name))
                 .collect()
         };
-        let over = |state: &mut State| on(state).is_empty();
-        signal(&|out, _| out.terminate());
-        if self.wait_for(Instant::now() + GRACE, over) {
-            return (Vec::new(), Vec::new());
-        }
-        let killed = on(&self.lock());
-        signal(&|_, pid| kill(pid));
-        self.wait_for(Instant::now() + KILL_GRACE, over);
-        let left = on(&self.lock());
-        (killed, left)
+        self.wait_for(Instant::now() + grace, |state| on(state).is_empty());
+        on(&self.lock())
     }
 
     /// Forgets the source `name` and its lines.
@@ -659,18 +788,7 @@ impl Follower {
             let Some(last) = source.entries.back().filter(|_| news).cloned() else {
                 return;
             };
-            let news = source.news.get_or_insert_with(|| News {
-                n: last.n,
-                last: last.clone(),
-                failed: Vec::new(),
-                count: 0,
-            });
-            news.count += 1;
-            if !exit.ok() {
-                news.failed.retain(|f| f.text != last.text);
-                news.failed.push(last.clone());
-            }
-            news.last = last;
+            source.news = both(source.news.take(), Some(News::of(last, !exit.ok())));
         };
         self.record(change, began, entries);
     }

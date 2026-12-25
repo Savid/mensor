@@ -3,7 +3,7 @@
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use harness_kit::{Harness, Reply};
@@ -17,7 +17,13 @@ struct Session(Watch);
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.0.stop();
+        // Without a daemon nothing else kills what does not mind a SIGTERM.
+        let sources = self.run("sources", json!({})).facts["sources"].clone();
+        let names = sources.as_array().into_iter().flatten().map(|s| &s["name"]);
+        let names: Vec<&Value> = names.collect();
+        if !names.is_empty() {
+            self.run("drop", json!({"names": names}));
+        }
     }
 }
 
@@ -990,35 +996,57 @@ fn binary(dir: &Path, args: &[&str]) -> Command {
     command
 }
 
-#[test]
-fn a_stop_during_a_wait_leaves_nothing_running() {
-    let dir = tempfile::tempdir().unwrap();
-    let add = binary(dir.path(), &["add", "--name", "a", "sleep", &nap(4)]).output();
-    assert!(add.unwrap().status.success());
-    let mut waiting = binary(dir.path(), &["wait"]).spawn().unwrap();
-    eventually("the source", || runs(&nap(4)));
-    let stop = binary(dir.path(), &["stop", "--timeout", "200"])
-        .output()
-        .unwrap();
-    assert!(stop.status.success(), "{stop:?}");
-    assert!(!runs(&nap(4)));
-    let _ = waiting.wait();
+/// Starts a wait of a minute as another process, and leaves it time to begin.
+fn waiting(dir: &Path, args: &[&str]) -> Child {
+    let args = [&["--json", "wait"], args].concat();
+    let waiting = binary(dir, &args).stdout(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    waiting
+}
+
+fn output(command: &mut Command) -> String {
+    String::from_utf8(command.output().unwrap().stdout).unwrap()
 }
 
 #[test]
-fn a_source_dies_with_its_daemon() {
+fn a_stop_during_a_wait_ends_both_and_leaves_a_source_its_time() {
     let dir = tempfile::tempdir().unwrap();
-    let add = binary(dir.path(), &["add", "--name", "a", "sleep", &nap(5)]).output();
+    let bye = dir.path().join("bye");
+    let script = format!(
+        "trap 'echo > {}; exit' TERM\necho up\nwhile :; do sleep 0.1; done",
+        bye.display()
+    );
+    let add = binary(dir.path(), &["add", "--name", "a", "sh", "-c", &script]).output();
     assert!(add.unwrap().status.success());
-    eventually("the source", || runs(&nap(5)));
-    let record = std::fs::read_to_string(dir.path().join("s/daemon.json")).unwrap();
-    let record: Value = serde_json::from_str(&record).unwrap();
-    let kill = Command::new("kill")
-        .arg("-9")
-        .arg(record["pid"].to_string())
-        .status();
-    assert!(kill.unwrap().success());
-    eventually("its end", || !runs(&nap(5)));
+    let waiting = waiting(dir.path(), &["--match", "a=never"]);
+    let stop = output(&mut binary(dir.path(), &["stop"]));
+    assert!(stop.contains("ended 1 sources"), "{stop}");
+    assert!(bye.exists());
+    // Its caller is still there, and is told what it passed.
+    let waited = waiting.wait_with_output().unwrap();
+    let waited = String::from_utf8(waited.stdout).unwrap();
+    assert!(
+        waited.contains("cut short") && waited.contains("a: up"),
+        "{waited}"
+    );
+}
+
+#[test]
+fn a_wait_whose_caller_has_gone_ends_and_has_told_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, script) in [("api", "echo odd; exec sleep 50"), ("job", "exit 0")] {
+        let add = binary(dir.path(), &["add", "--name", name, "sh", "-c", script]).output();
+        assert!(add.unwrap().status.success());
+    }
+    let mut waiting = waiting(dir.path(), &["--match", "api=never"]);
+    waiting.kill().unwrap();
+    waiting.wait().unwrap();
+    let began = Instant::now();
+    let next = output(&mut binary(dir.path(), &["--json", "wait", "--new"]));
+    assert!(began.elapsed() < Duration::from_secs(20));
+    assert!(next.contains("api printed a new kind of line"), "{next}");
+    assert!(next.contains("job exited 0 at"), "{next}");
+    output(&mut binary(dir.path(), &["stop"]));
 }
 
 #[test]

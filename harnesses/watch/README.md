@@ -32,15 +32,12 @@ mensor hand --mind main --hand watch --dir app --capabilities '' \
   --harness-policy watch='{"allow": ["kubectl logs -f deploy/web", "kubectl get pods"]}'
 ```
 
-A hand that ends stops its sources. One that is killed cannot: they run on, probes included, under the policy and the
-environment they had, until its session is stopped with `watch-harness --dir <clones>/.state/<ID>/watch stop`. The hand
-that comes next stops them only if it has used the session. A systemd service with its default `KillMode` ends them with
-the hand. Look into a session by hand only while its daemon runs: any other command than `stop` starts one, with the
-environment, directory and policy of your shell, and the mind's next command goes to it.
-
-In a container, run the hand under an init that reaps, such as `docker run --init`'s. What a source leaves behind when
-it is killed, as `sleep` in `sleep 60 | cat`, is otherwise a zombie until the container ends, and a probe can fill the
-process table with them.
+A hand that ends stops its sources, and all they started. One that is killed cannot: they run on, probes included, under
+the policy and the environment they had, and so does a `wait` that is under way, until its session is stopped with
+`watch-harness --dir <clones>/.state/<ID>/watch stop`. The hand that comes next stops them only if it has used the
+session. A systemd service with its default `KillMode` ends them with the hand. Look into a session by hand only while
+its daemon runs: any other command than `stop` starts one, with the environment, directory and policy of your shell, and
+the mind's next command goes to it.
 
 ## Commands
 
@@ -81,11 +78,13 @@ follower is only as good as its command: `kubectl logs -f -l app=web` never look
 
 A source is ended with a SIGTERM to its process group, and a SIGKILL 2 s later to every process left in its session.
 What a command leaves running when it exits by itself is ended the same way; the source has ended when its command has.
-The reply of `add`, `drop` and `stop` says which sources had to be killed, and what became of one that no wait has told.
+The reply of `add`, `drop` and `stop` says which sources had to be killed, and that of `add` and `drop` what became of
+one that no wait has told.
 
-Some processes outlive their source. One that made a session of its own (`setsid`, a daemon) does, and so does a
-container: `docker run` only asks for it, and leaves it running when it is killed itself. What runs as another user, as
-through `sudo`, cannot be killed, which the reply says, and does not end with a daemon that is killed.
+A process that made a session of its own (`setsid`, a daemon) outlives its source, and ends with the harness's session,
+however that ends: by `stop`, or because the daemon was killed. A container outlives both: `docker run` only asks for
+it, and leaves it running when it is killed itself. What runs as another user, as through `sudo`, cannot be killed: the
+reply of `drop` names it, and `stop` exits 1 until it has gone.
 
 ## Waiting
 
@@ -200,13 +199,8 @@ does not limit how many sources there are or how often a probe runs.
 `schema` reports `"sessions": "independent"`: each daemon runs commands of its own. A session serves one call at a time,
 so what is followed cannot be read during a wait: wait in shorter stretches, or follow it in a second session too.
 
-Three limits are harness-kit's:
-
-- A `wait` holds its session until it ends, even when its caller has given up on it. What it passed is then in no reply,
-  though `read` still shows it, and a later wait that finds nothing says where the last match was.
-- `stop` cannot interrupt a `wait`: it kills the daemon after its timeout. The sources end with their daemon however it
-  ends, but when it is killed, what they started in turn may be left running.
-- An argument of `add` holds no newline or tab. Put a script of several lines in a file.
+A `wait` ends once its caller has gone, and has then passed nothing: the next one tells its lines, and what became of a
+source meanwhile. It ends for a `stop` too, and its reply says that it was cut short.
 
 ## Build and verify
 
@@ -215,9 +209,8 @@ make build-harnesses                         # target/harness/watch-harness, bui
 cargo test -p watch-harness                  # over real sh commands, and the conformance check
 ```
 
-It needs Linux 5.3 or later, and util-linux's `setpriv` and `setsid`, which small images lack: they are in the package
-`util-linux`, and on Alpine in `setpriv` and `util-linux-misc`. The binary runs where the C library is as new as where
-it was built. For anywhere else build it with `--target x86_64-unknown-linux-musl`, which needs no library. Besides the
-kit's dependencies it uses `regex-lite` for the patterns, which looks at some 300,000 lines a second, where `regex` is
-faster and would more than double the binary; and `rustix`, to wait on a command's output and exit at once and to signal
-its process group without `unsafe`.
+It needs Linux 5.3 or later, and the `setsid` program, of util-linux or busybox. The binary runs where the C library is
+as new as where it was built. For anywhere else build it with `--target x86_64-unknown-linux-musl`, which needs no
+library. Besides the kit's dependencies it uses `regex-lite` for the patterns, which looks at some 300,000 lines a
+second, where `regex` is faster and would more than double the binary; and `rustix`, to wait on a command's output and
+exit at once and to signal its process group without `unsafe`.

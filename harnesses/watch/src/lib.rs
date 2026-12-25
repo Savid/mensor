@@ -150,6 +150,15 @@ fn untold(state: &State, names: &[String]) -> String {
     text
 }
 
+/// Which sources had to be killed, in words.
+fn killed(names: &[String]) -> String {
+    if names.is_empty() {
+        return String::new();
+    }
+    let (grace, names) = (process::GRACE.as_secs(), names.join(", "));
+    format!("; not ended {grace} s after a SIGTERM, and so killed: {names}")
+}
+
 /// What the sources `names` left that cannot be killed.
 fn stuck(state: &State, names: &[String]) -> String {
     let mut text = String::new();
@@ -215,6 +224,9 @@ impl Watch {
                 "the policy does not allow this command; it allows: {}",
                 allow.join(", ")
             ));
+        }
+        if argv.iter().any(|arg| arg.contains('\0')) {
+            return Reply::refused("an argument holds a NUL, which none can");
         }
         if let Some(why) = argv.first().and_then(|program| process::unknown(program)) {
             return Reply::error(format!("{why}; nothing was started or ended"));
@@ -368,7 +380,8 @@ impl Watch {
         let mut view = format!("at {}, {}:", when(now), clock());
         for s in &state.sources {
             let _ = write!(view, "\n  {}: {}: ", s.name, status(s, now));
-            digest::cut(&mut view, &s.argv.join(" "));
+            let command = s.argv.join(" ").replace(char::is_control, " ");
+            digest::cut(&mut view, &command);
         }
         let facts: Vec<SourceFacts<'_>> = (state.sources.iter())
             .map(|s| SourceFacts {
@@ -414,15 +427,13 @@ impl Watch {
 
     /// Ends sources: which of them had to be killed, in words, and the names of those that did not end even so.
     fn end(&self, names: &[String]) -> (String, Vec<String>) {
-        let (killed, left) = self.timeline.end(names);
-        let how = if killed.is_empty() {
-            String::new()
+        let late = self.timeline.ask(names);
+        let left = if late.is_empty() {
+            Vec::new()
         } else {
-            let grace = process::GRACE.as_secs();
-            let killed = killed.join(", ");
-            format!("; not ended {grace} s after a SIGTERM, and so killed: {killed}")
+            self.timeline.kill(&late)
         };
-        (how, left)
+        (killed(&late), left)
     }
 }
 
@@ -440,7 +451,7 @@ in one timeline, and waits for the first line that matters.";
                 "Start a command as a source and return at once: a service, a log follower, a build, or with every_ms a probe. Its output and errors go into the timeline from then on, between calls too. Give each log a source of its own, so that its lines carry its name: tail -F of several files does not say which. Adding a name again ends the one that runs and starts this in its place. It runs without a shell or a terminal, where the session's first command was run: give sh -c 'cd app && exec …' for more, and python -u or stdbuf -oL to a program that holds its output back when it writes to a pipe.",
             )
             .field(Field::line("name", "What to call the source: ASCII letters, digits, '.', '_' and '-'.", 1, NAME_MAX).required())
-            .field(Field::texts("argv", "The command and its arguments.", ARGV_MAX, (0, ARG_MAX)).required())
+            .field(Field::argv("argv", "The command and its arguments.", ARGV_MAX, (0, ARG_MAX)).required())
             .field(Field::flag("restart", "Start it again 1 s after it exits, as a log follower that loses its connection needs. Its exit then stops no wait; the gap is told. If it begins again at its start, lines come twice: give it the option that begins at the end."))
             .field(Field::int("every_ms", "Make it a probe: a short command run again this often, such as curl -fsS URL. Only what a run prints that the run before did not is kept. It fails when it does not exit 0, or runs longer than 10 s and than this, or cannot start; a wait stops when it begins to fail, or to succeed.", EVERY_MIN_MS, EVERY_MAX_MS))
             .operand("argv"),
@@ -525,14 +536,8 @@ in one timeline, and waits for the first line that matters.";
         let names: Vec<String> = (self.timeline.lock().sources.iter())
             .map(|s| s.name.clone())
             .collect();
-        let (how, left) = self.end(&names);
-        let stuck = stuck(&self.timeline.lock(), &names);
-        if left.is_empty() && stuck.is_empty() {
-            Reply::new(Reason::Done, format!("ended {} sources{how}", names.len()))
-        } else if left.is_empty() {
-            Reply::error(format!("ended {} sources{how}{stuck}", names.len()))
-        } else {
-            Reply::error(format!("{} did not end when killed", left.join(", ")))
-        }
+        // The kit kills what is left once this is answered.
+        let how = killed(&self.timeline.ask(&names));
+        Reply::new(Reason::Done, format!("ended {} sources{how}", names.len()))
     }
 }
