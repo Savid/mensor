@@ -22,6 +22,8 @@ rustix = { workspace = true, features = ["std", "event", "fs", "process", "pty",
 # signal(2) between fork and exec, which rustix offers only as unstable runtime API.
 libc = "0.2.191"
 serde.workspace = true
+# How many columns a character takes.
+unicode-width = { version = "0.2", default-features = false }
 serde_json.workspace = true
 
 [lints]

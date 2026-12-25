@@ -45,6 +45,18 @@ pub fn unescape(keys: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// `keys` with the arrows, Home and End as a program that asked for them in application form expects them: `ESC O` in
+/// place of `ESC [`. A terminal's own keys follow what the program asked for, too.
+pub fn application(keys: &[u8]) -> Vec<u8> {
+    let mut out = keys.to_vec();
+    for at in 2..out.len() {
+        if let [0x1b, bracket @ b'[', b'A'..=b'D' | b'F' | b'H'] = &mut out[at - 2..=at] {
+            *bracket = b'O';
+        }
+    }
+    out
+}
+
 /// Writes `bytes` in escape syntax: the inverse of `unescape` for printable text and the named controls.
 pub fn escape(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
@@ -82,6 +94,10 @@ mod tests {
         assert_eq!(
             unescape("\\e:q\\x21\\\\é").unwrap(),
             "\x1b:q!\\é".as_bytes()
+        );
+        assert_eq!(
+            application(b"\x1b[A\x1b[H\x1b[5~\x1b[1;5A[B"),
+            b"\x1bOA\x1bOH\x1b[5~\x1b[1;5A[B"
         );
         assert!(unescape("a\\q").unwrap_err().contains("byte 1"));
         assert!(unescape("\\x4").is_err());

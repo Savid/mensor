@@ -69,6 +69,13 @@ host's own. Models behind chat and responses share one url, and those behind mes
         0,
         MOST_FORKS,
     ))
+    .field(Field::int(
+        "compact_at",
+        "The tokens a mind's conversation may hold before it is summed up (`--compact-at`): the smallest context of \
+`models`, less room for the results of one step, up to 96 KiB, and a reply. mensor's own if not given.",
+        1000,
+        10_000_000,
+    ))
     .field(Field::line(
         "mind_tools",
         "The minds' own tools, a comma list as `--mind-tools` takes it; mensor's own if not given, empty for none.",
@@ -136,6 +143,7 @@ pub(crate) struct Policy {
     pub(crate) hands: Vec<Template>,
     pub(crate) max_minds: u64,
     pub(crate) max_forks: u64,
+    pub(crate) compact_at: Option<u64>,
     pub(crate) mind_tools: Option<String>,
     /// Where the hands' directories go, if the policy says.
     pub(crate) dir: Option<PathBuf>,
@@ -162,6 +170,20 @@ impl Template {
     pub(crate) fn env(&self) -> impl Iterator<Item = &str> {
         let every = self.harnesses.iter().flat_map(|h| &h.env);
         every.map(String::as_str)
+    }
+
+    /// Those of them that are not set here, told for the end of a reply: `mensor hand` passes on the rest, and says
+    /// nothing of these.
+    pub(crate) fn unset(&self) -> String {
+        let mut unset: Vec<&str> = self.env().collect();
+        unset.retain(|name| std::env::var_os(name).is_none());
+        if unset.is_empty() {
+            return String::new();
+        }
+        format!(
+            "; not set here, so its harnesses go without: {}",
+            unset.join(", ")
+        )
     }
 }
 
@@ -202,6 +224,7 @@ impl Policy {
             hands: policy.objects("hands").iter().map(template).collect(),
             max_minds: policy.int("max_minds").unwrap_or(MAX_MINDS),
             max_forks: policy.int("max_forks").unwrap_or(0),
+            compact_at: policy.int("compact_at"),
             mind_tools: policy.text("mind_tools").map(str::to_owned),
             dir: policy.text("dir").map(|d| cwd.join(d)),
             watch,
@@ -209,7 +232,7 @@ impl Policy {
     }
 
     /// Why `mensor serve` and `mensor hand` could not run as the policy says, if they could not: a model or hand named
-    /// twice, or an API at two places.
+    /// twice, a url that is none, or an API at two places.
     pub(crate) fn check(&self) -> Result<(), String> {
         let models = &self.models;
         for (i, model) in models.iter().enumerate() {
@@ -217,6 +240,15 @@ impl Policy {
                 return Err(format!(
                     "the model {:?} has a comma or spaces around it",
                     model.name
+                ));
+            }
+            if !["http://", "https://"]
+                .iter()
+                .any(|scheme| model.url.to_ascii_lowercase().starts_with(scheme))
+            {
+                return Err(format!(
+                    "the model {}'s url {} starts with neither http:// nor https://",
+                    model.name, model.url
                 ));
             }
             if models[..i].iter().any(|m| m.name == model.name) {
