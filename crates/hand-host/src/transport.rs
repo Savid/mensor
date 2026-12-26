@@ -4,7 +4,7 @@ use std::sync::Once;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use mensor_protocol::{FromHand, FromMind, Hello, MAX_FRAME_BYTES, NOT_LOCAL, Refusal};
+use mensor_protocol::{FromHand, FromMind, Hello, MAX_FRAME_BYTES, NOT_LOCAL, Name, Refusal};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -24,8 +24,8 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// dials a host over the network. A host in the same process hands the hand
 /// a transport that passes messages in memory.
 pub trait Dial: Send + Sync {
-    /// Opens a connection and says `hello` on it.
-    fn dial(&self, hello: Hello) -> BoxFuture<'_, Result<Box<dyn Link>, DialError>>;
+    /// Opens a connection to the mind `mind` and says `hello` on it.
+    fn dial(&self, mind: Name, hello: Hello) -> BoxFuture<'_, Result<Box<dyn Link>, DialError>>;
 }
 
 /// One connection to a mind. Dropping it ends the connection.
@@ -87,7 +87,7 @@ pub struct WebSocket {
 }
 
 impl WebSocket {
-    /// A dialler for `url`, such as `ws://127.0.0.1:7878/v1/attach`. A
+    /// A dialler for the host at `url`, such as `ws://127.0.0.1:7878`. A
     /// `wss://` address is dialled over TLS, trusting the system's roots.
     pub fn new(url: impl Into<String>) -> Self {
         Self {
@@ -140,14 +140,13 @@ fn tls() {
 }
 
 impl Dial for WebSocket {
-    fn dial(&self, hello: Hello) -> BoxFuture<'_, Result<Box<dyn Link>, DialError>> {
+    fn dial(&self, mind: Name, hello: Hello) -> BoxFuture<'_, Result<Box<dyn Link>, DialError>> {
         Box::pin(async move {
             tls();
             let unusable =
                 |error: &dyn std::fmt::Display| DialError::Fail(Error::Config(error.to_string()));
-            let mut request = self
-                .url
-                .as_str()
+            let host = self.url.trim_end_matches('/');
+            let mut request = format!("{host}/v1/minds/{mind}/attach")
                 .into_client_request()
                 .map_err(|error| unusable(&error))?;
             if let Some(token) = &self.token {

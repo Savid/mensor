@@ -4,7 +4,7 @@
 //! every history in a [`Store`](mensor_mind::Store), runs one task for each
 //! mind that is awake, asks a [`Model`], and serves two things over HTTP:
 //!
-//! - **Attach**, at `GET /v1/attach`: a WebSocket a hand dials, naming its
+//! - **Attach**, at `GET /v1/minds/{name}/attach`: a WebSocket a hand dials, naming its
 //!   mind and itself. A mind the host does not know is started, unless its
 //!   name is a fork child's, which is not made yet.
 //! - **The API**, under `/v1/minds`: list minds, prompt one under a key,

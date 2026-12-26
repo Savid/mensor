@@ -81,7 +81,7 @@ impl Server {
     }
 
     fn attach(&self) -> String {
-        format!("ws://{}/v1/attach", self.address)
+        format!("ws://{}", self.address)
     }
 
     fn api(&self, path: &str) -> String {
@@ -183,9 +183,9 @@ struct Watched {
 }
 
 impl Dial for Watched {
-    fn dial(&self, hello: Hello) -> BoxFuture<'_, Result<Box<dyn Link>, DialError>> {
+    fn dial(&self, mind: Name, hello: Hello) -> BoxFuture<'_, Result<Box<dyn Link>, DialError>> {
         lock(&self.hellos).push(hello.clone());
-        self.dial.dial(hello)
+        self.dial.dial(mind, hello)
     }
 }
 
@@ -1002,7 +1002,7 @@ async fn a_minds_token_reaches_only_it_and_its_children() {
         let (_hand, refused) = server.hand_with(fresh(mind, "b2"), dir.path(), Some(&token));
         let error = ended(refused).await.unwrap_err();
         assert!(
-            matches!(error, Error::Refused(Refusal::Forbidden)),
+            matches!(&error, Error::Forbidden(said) if said.contains("does not reach")),
             "{error}"
         );
     }
@@ -1186,7 +1186,7 @@ async fn upgraded(server: &Server, host: &str, origin: Option<&str>) -> String {
     let mut stream = TcpStream::connect(server.address).await.unwrap();
     let origin = origin.map(|origin| format!("Origin: {origin}\r\n"));
     let request = format!(
-        "GET /v1/attach HTTP/1.1\r\nHost: {host}\r\n{}Connection: Upgrade\r\nUpgrade: websocket\r\n\
+        "GET /v1/minds/m/attach HTTP/1.1\r\nHost: {host}\r\n{}Connection: Upgrade\r\nUpgrade: websocket\r\n\
          Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
         origin.unwrap_or_default()
     );
@@ -1259,7 +1259,7 @@ async fn a_hand_turned_away_says_why() {
     let dir = tempfile::tempdir().unwrap();
     let dialled = async |status: u16, body: String| {
         let address = answering(status, body).await;
-        let dial = WebSocket::new(format!("ws://{address}/v1/attach")).token(Some("s3cret".into()));
+        let dial = WebSocket::new(format!("ws://{address}")).token(Some("s3cret".into()));
         let (_hand, task) = hand_through(dial, fresh("m", "a1"), dir.path());
         ended(task).await.unwrap_err()
     };

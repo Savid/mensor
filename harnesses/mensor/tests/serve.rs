@@ -579,7 +579,7 @@ fn a_mind_makes_a_mind_through_a_hand_that_runs_the_harness() {
     running.0.push(start(&[
         "hand",
         "--url",
-        &format!("ws://{listen}/v1/attach"),
+        &format!("ws://{listen}"),
         "--mind",
         "chief",
         "--hand",

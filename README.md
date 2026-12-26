@@ -248,7 +248,7 @@ model's `cancel` of a call in the background, cancels what runs.
 
 | `hand` and `run` | Default | |
 | --- | --- | --- |
-| `--url` | `ws://127.0.0.1:7878/v1/attach` | Where the host is. `hand` only. |
+| `--url` | `ws://127.0.0.1:7878` | The host: `mensor serve`, or [a worker](docs/cloudflare.md) on Cloudflare. `hand` only. |
 | `--mind`, `--hand` | | Its mind and its name in it. `run` uses `--mind main` and the hand `local`. |
 | `--dir` | `.` | Where commands run. |
 | `--clones` | `<dir>.clones` | Where clones are copied. A process starts a hand on every copy there for its mind, so each needs its own, and a second is refused once the folder is there: when the first has cloned, or runs a harness. |
@@ -336,7 +336,7 @@ as `--trim-keep 8`.
 | `GET /v1/minds/{m}/events?after=` | The same as server-sent events, live, plus `writing` events that stream each reply. A reply's text comes before the step that holds it, and no text comes after the items that ended its request. Resume with `after` as the last id plus one. |
 | `GET /v1/minds/{m}/media/{at}/{i}` | The bytes of image `i` of the outcome at index `at`. Its `ETag` is its `sha256`: a private cache may keep it, and asks with `If-None-Match` each time, which a 304 answers. A history and its events describe each image (`mediaType`, `width`, `height`, `bytes`, `sha256`) and never carry it. |
 | `DELETE /v1/tokens/{t}` | Revokes the token `mensor token` made that has the name `t`, such as `m.3fa9c21b`: 204. What it opened ends. Only the host's own token may, else 403. See [docs/security.md](docs/security.md#revoking-one). |
-| `GET /v1/attach` | The WebSocket hands dial. |
+| `GET /v1/minds/{m}/attach` | The WebSocket `m`'s hands dial. |
 
 - `state` is `idle`, `thinking`, `working`, `waiting` (for a hand named in
   `waiting`, or for its first), `retrying` (its model failed in a way that

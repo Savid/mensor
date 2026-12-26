@@ -7,8 +7,8 @@ results it holds.
 
 ## Transport
 
-- A hand dials `GET /v1/attach` on the host as a WebSocket, one message per
-  text frame. In the mind's own process or object, the same messages pass
+- A hand dials `GET /v1/minds/{m}/attach` on the host as a WebSocket, `m` the
+  mind it joins, one message per text frame. In the mind's own process or object, the same messages pass
   in memory.
 - With a token, the upgrade needs `Authorization: Bearer <token>`, or gets
   401. Without one, the host answers only a loopback `Host`, and a loopback
@@ -33,7 +33,7 @@ results it holds.
 
 | `hello` field | |
 | --- | --- |
-| `mind`, `hand` | The mind it joins, and its name there: 1 to 64 ASCII letters, digits, `-`, `_` or `.`, starting with a letter or digit. |
+| `hand` | Its name in the mind: 1 to 64 ASCII letters, digits, `-`, `_` or `.`, starting with a letter or digit. |
 | `boot` | Random per hand process. A new one says the hand remembers no earlier call. |
 | `lastId` | The highest call id it has read, or 0. The mind numbers its next call above it, so it is no higher than 2^53 - 1, or than a call this mind made. |
 | `running` | The ids of the calls still running. |
@@ -41,7 +41,7 @@ results it holds.
 | `capabilities` | What it can do, below. A later hello's capabilities replace the earlier ones from the mind's next step. |
 
 ```json
-{"type":"hello","mind":"m","hand":"dice","boot":"9f3c2a…","lastId":0,"running":[],"held":[],
+{"type":"hello","hand":"dice","boot":"9f3c2a…","lastId":0,"running":[],"held":[],
  "capabilities":[{"name":"dice","operations":[{"name":"roll","description":"Roll dice.",
    "input":{"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]}}]}]}
 {"type":"call","id":43,"capability":"dice","operation":"roll","input":{"count":3}}
@@ -170,10 +170,10 @@ as new.
 | --- | --- | --- |
 | 4000 | It broke the protocol: no hello in 10 s, a second hello, a `refused`, an `input` with `hand`, an unknown message, or a message that is not the JSON shown here. That includes a result with neither `output` nor `error` (`{"id"}` alone), and one with `output` beside an `error` that is not `null` | ends |
 | 4001 | Its mind is a fork's child not made yet | dials again, for up to 2 minutes |
-| 4002 | A newer connection has this mind and hand | ends |
+| 4002 | A newer connection has this mind and hand, or the hand is named `local`, which a mind on Cloudflare has of its own | ends |
 | 4003 | Its mind released it, or ended, deleted since or not: no hand of its name joins it again | ends |
 | 4004 | A new mind's name is over 55 bytes | ends |
-| 4005 | Its token was made for another mind | ends |
 
-A connection whose token expires or is revoked is closed with 1008. The hand dials again,
+A hand whose token is for another mind gets 403 as it dials, which ends it. A
+connection whose token expires or is revoked is closed with 1008. The hand dials again,
 as after any other code, and gets 401, which ends it.

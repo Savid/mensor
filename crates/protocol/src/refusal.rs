@@ -17,20 +17,16 @@ pub enum Refusal {
     /// no `.` and is at most [`Name::ROOT_MAX_LEN`](crate::Name::ROOT_MAX_LEN)
     /// bytes.
     Name,
-    /// The hand's token is for another mind: a token made for one mind
-    /// reaches only that mind and its children.
-    Forbidden,
 }
 
 impl Refusal {
     /// Every refusal.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::Protocol,
         Self::UnknownMind,
         Self::Replaced,
         Self::Released,
         Self::Name,
-        Self::Forbidden,
     ];
 
     /// The WebSocket close code.
@@ -41,7 +37,6 @@ impl Refusal {
             Self::Replaced => 4002,
             Self::Released => 4003,
             Self::Name => 4004,
-            Self::Forbidden => 4005,
         }
     }
 
@@ -53,7 +48,6 @@ impl Refusal {
             Self::Replaced => "a newer connection has this mind and hand",
             Self::Released => "the mind released this hand, or has ended",
             Self::Name => "a new mind's name has no '.' and is at most 55 bytes",
-            Self::Forbidden => "this hand's token does not reach that mind",
         }
     }
 
@@ -90,8 +84,7 @@ mod tests {
                 (4001, false),
                 (4002, true),
                 (4003, true),
-                (4004, true),
-                (4005, true)
+                (4004, true)
             ]
         );
     }

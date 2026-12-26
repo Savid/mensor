@@ -150,7 +150,7 @@ fn host(dir: &Path) -> (Running, u16) {
         "--model",
         "chat:fake",
     ]));
-    let attach = format!("ws://127.0.0.1:{host}/v1/attach");
+    let attach = format!("ws://127.0.0.1:{host}");
     let hand = dir.join("hand");
     running.0.push(start(&[
         "hand",

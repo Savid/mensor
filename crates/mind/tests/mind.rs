@@ -243,7 +243,6 @@ fn hello(boot: &str) -> Hello {
 /// A hand of the mind `m` that runs commands.
 fn hand(hand: &str, boot: &str) -> Hello {
     Hello {
-        mind: name("m"),
         hand: name(hand),
         boot: boot.into(),
         last_id: 0,
@@ -2599,10 +2598,7 @@ fn a_mind_made_from_a_switched_history_asks_what_it_is_made_with() {
             Mind::load(name("r2"), 0, history.clone(), settings.clone()),
             history,
         );
-        made.attach(&Hello {
-            mind: name("r2"),
-            ..hand("a1", "boot-restored")
-        });
+        made.attach(&hand("a1", "boot-restored"));
         made.prompt("go on");
         assert_eq!(asks(&made).0, Some(made_with.model.as_str()));
     }
@@ -3718,10 +3714,7 @@ fn a_child_does_not_count_the_clone_it_was_forked_onto() {
     host.result_from("a1-2", id, Reply::Output(json!({})));
 
     let mut child = loaded_child(&host, 0, settings());
-    child.attach(&Hello {
-        mind: child.mind.name().clone(),
-        ..cloning("a1-2", "boot-d")
-    });
+    child.attach(&cloning("a1-2", "boot-d"));
     child.reply(vec![own("tu_3", "clone_hand", json!({}))]);
     clone_call(&mut child, "a1-2");
 }
@@ -3982,7 +3975,7 @@ fn a_child_works_once_its_clone_says_hello() {
     assert_eq!(child.asked(), 0);
 
     // The clone is a new process in the child: its boot is new.
-    child.attach(&clone_of_a1(&child));
+    child.attach(&clone_of_a1());
     assert_eq!(child.asked(), 1);
     // b2 stayed with the parent, and is refused here.
     assert_eq!(
@@ -4032,7 +4025,7 @@ fn a_spawned_child_is_asked_with_its_prompt_alone_yet_keeps_its_kin_and_share() 
     assert_eq!(child.mind.waiting(), [name("a1")]);
     child.attach(&Hello {
         last_id: id,
-        ..clone_of_a1(&child)
+        ..clone_of_a1()
     });
     let told = notes(&child);
     assert_eq!(told.len(), 3, "{told:?}");
@@ -4548,10 +4541,7 @@ fn a_mind_tells_only_its_parent_and_children_and_waits_only_for_children() {
     let (mut host, _) = forked();
     // A child whose hand cannot clone still has kin to tell.
     let mut plain = child_of(&host, 0);
-    plain.attach(&Hello {
-        mind: host.forks[0].name.clone(),
-        ..hand("a1", "boot-clone")
-    });
+    plain.attach(&hand("a1", "boot-clone"));
     plain.reply(vec![text("Done.")]);
     plain.prompt("anything else?");
     assert_eq!(shown(&plain), ["bash", "tell", "wait"]);
@@ -4785,7 +4775,6 @@ fn a_summary_carries_a_minds_kin() {
         settings.clone(),
     );
     let outputs = child.mind.attach(&Hello {
-        mind: child.mind.name().clone(),
         last_id: id,
         held: vec![held(id, json!("a.txt"))],
         ..cloning("a1", "boot-clone")
@@ -4840,16 +4829,13 @@ fn loaded_child(host: &Host, at: usize, settings: Settings) -> Host {
 /// The same, with its clone of `a1` said hello.
 fn child_of(host: &Host, at: usize) -> Host {
     let mut child = loaded_child(host, at, Settings::default());
-    child.attach(&clone_of_a1(&child));
+    child.attach(&clone_of_a1());
     child
 }
 
-/// The hello of the clone of `a1` made for `child`.
-fn clone_of_a1(child: &Host) -> Hello {
-    Hello {
-        mind: child.mind.name().clone(),
-        ..cloning("a1", "boot-clone")
-    }
+/// The hello of the clone of `a1` made for a child.
+fn clone_of_a1() -> Hello {
+    cloning("a1", "boot-clone")
 }
 
 #[test]
@@ -5289,7 +5275,6 @@ fn loaded_from(
 fn made_from(host: &Host, at: usize, hand: &str) -> (Vec<Item>, Host) {
     let (own, mut made) = loaded_from(&host.stored, at, hand, 0, &Settings::default());
     made.attach(&Hello {
-        mind: name("r2"),
         ..self::hand(hand, "boot-restored")
     });
     (own, made)
@@ -5405,10 +5390,7 @@ fn a_mind_made_from_another_keeps_its_reasoning_only_on_the_same_model_and_syste
             ..Settings::default()
         };
         let (_, mut made) = loaded_from(&host.stored, at, "a1", 1, &settings);
-        made.attach(&Hello {
-            mind: name("r2"),
-            ..hello("boot-restored")
-        });
+        made.attach(&hello("boot-restored"));
         reasons(&made)
     };
     assert_eq!(made(MindSettings::default()), ["why ls"]);
@@ -5507,7 +5489,6 @@ fn a_mind_made_from_another_numbers_its_calls_above_every_one_the_other_made() {
     // hand is restored from after call 3, so it has read all three.
     let (_, mut made) = loaded_from(&host.stored, at, "a1", 3, &Settings::default());
     made.attach(&Hello {
-        mind: name("r2"),
         last_id: 3,
         ..hand("a1", "boot-later")
     });
@@ -5557,16 +5538,12 @@ fn a_hand_that_says_hello_to_a_mind_made_from_another_as_the_same_process_is_set
 
     // The same process, which never read it: it is sent again.
     let (_, mut made) = loaded_from(&host.stored, at, "a1", 1, &Settings::default());
-    made.attach(&Hello {
-        mind: name("r2"),
-        ..hello("boot-1")
-    });
+    made.attach(&hello("boot-1"));
     assert_eq!(made.sent(), [call(1, "ls")]);
 
     // The same process, still running it: it is waited for.
     let (_, mut made) = loaded_from(&host.stored, at, "a1", 1, &Settings::default());
     made.attach(&Hello {
-        mind: name("r2"),
         last_id: 1,
         running: vec![1],
         ..hello("boot-1")
@@ -5599,10 +5576,7 @@ fn a_clone_in_flight_when_a_mind_is_made_from_another_is_the_others() {
     assert!(!first.iter().any(|item| matches!(item, Item::Forked { .. })));
 
     // The restored hand never read the clone: nothing is sent again.
-    made.attach(&Hello {
-        mind: name("r2"),
-        ..cloning("a1", "boot-a")
-    });
+    made.attach(&cloning("a1", "boot-a"));
     assert!(made.sent().is_empty());
     // A result for it, after all, makes no child and no kin.
     made.result_from("a1", id, Reply::Output(json!({})));
@@ -5628,10 +5602,7 @@ fn a_clone_in_flight_when_a_mind_is_made_from_another_is_the_others() {
             ..
         }
     ));
-    made.attach(&Hello {
-        mind: name("r2"),
-        ..cloning("a1", "boot-a")
-    });
+    made.attach(&cloning("a1", "boot-a"));
     made.result_from("a1", id, Reply::Output(json!({})));
     assert_eq!(made.mind.connected(), [name("a1")]);
     assert!(
@@ -5671,10 +5642,7 @@ fn the_hand_a_mind_made_from_another_keeps_is_not_a_clone_it_made() {
         ),
         history,
     );
-    made.attach(&Hello {
-        mind: name("r2"),
-        ..cloning("a1-2", "boot-restored")
-    });
+    made.attach(&cloning("a1-2", "boot-restored"));
     made.prompt("another");
     made.reply(vec![own("tu_2", "clone_hand", json!({"hand": "a1-2"}))]);
     assert!(
@@ -5706,10 +5674,7 @@ fn a_mind_made_from_a_child_is_no_kin_of_anyone() {
         Mind::load(name("r2"), 0, stored.clone(), Settings::default()),
         stored,
     );
-    made.attach(&Hello {
-        mind: name("r2"),
-        ..cloning("a1", "boot-restored")
-    });
+    made.attach(&cloning("a1", "boot-restored"));
     made.prompt("go on");
     made.reply(vec![own(
         "tu_t",
@@ -7787,7 +7752,7 @@ fn a_forks_child_starts_with_a_wake_budget_of_its_own() {
     let (id, _) = clone_call(&mut host, "a1");
     host.result_from("a1", id, Reply::Output(json!({})));
     let mut child = loaded_child(&host, 0, settings);
-    child.attach(&clone_of_a1(&child));
+    child.attach(&clone_of_a1());
     child.reply(vec![in_background("tu_c", "sleep 5")]);
     let id = (child.sent().iter())
         .find_map(|message| match message {
@@ -7926,10 +7891,7 @@ fn a_mind_made_between_a_call_in_the_background_and_its_outcome_carries_on() {
         })
         .unwrap();
     let (_, mut made) = loaded_from(&host.stored, call + 1, "a1", 1, &backgrounding());
-    made.attach(&Hello {
-        mind: name("r2"),
-        ..hand("a1", "boot-restored")
-    });
+    made.attach(&hand("a1", "boot-restored"));
     made.prompt("carry on");
     assert!(made.asked() > 0);
 
@@ -7948,10 +7910,7 @@ fn a_mind_made_from_another_wakes_for_no_call_it_left() {
     host.reply(vec![own("tu_1", "background", input)]);
     host.reply(vec![text("watching")]);
     let (_, mut made) = loaded_from(&host.stored, host.stored.len(), "a1", 1, &backgrounding());
-    made.attach(&Hello {
-        mind: name("r2"),
-        ..hand("a1", "boot-restored")
-    });
+    made.attach(&hand("a1", "boot-restored"));
     assert_eq!(made.asked(), 0);
 }
 

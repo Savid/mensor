@@ -285,7 +285,7 @@ impl Driver {
     /// says it still runs, so its result must follow.
     async fn dial(&mut self, hello: Hello) -> Result<Result<Box<dyn Link>, DialError>, Closed> {
         let dial = Arc::clone(&self.config.dial);
-        let dialling = dial.dial(hello);
+        let dialling = dial.dial(self.core.mind().clone(), hello);
         tokio::pin!(dialling);
         loop {
             tokio::select! {
@@ -450,7 +450,7 @@ mod tests {
     struct Silent;
 
     impl Dial for Silent {
-        fn dial(&self, _: Hello) -> BoxFuture<'_, Result<Box<dyn Link>, DialError>> {
+        fn dial(&self, _: Name, _: Hello) -> BoxFuture<'_, Result<Box<dyn Link>, DialError>> {
             Box::pin(std::future::pending())
         }
     }
@@ -469,7 +469,7 @@ mod tests {
     }
 
     impl Dial for Arc<Mind> {
-        fn dial(&self, hello: Hello) -> BoxFuture<'_, Result<Box<dyn Link>, DialError>> {
+        fn dial(&self, _: Name, hello: Hello) -> BoxFuture<'_, Result<Box<dyn Link>, DialError>> {
             Box::pin(async move {
                 let (link, incoming) = mpsc::unbounded_channel();
                 self.dials.send((hello, link)).unwrap();
