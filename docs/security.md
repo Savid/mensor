@@ -193,8 +193,8 @@ reads it again. What is left on the disk depends on the store:
 - **Postgres. The text stays in the database's files** until a vacuum, and
   what is stored after it, have written over it, and in its write-ahead log
   and archives for as long as those are kept.
-- **Cloudflare.** The deleted rows are overwritten with zeros. **What they had
-  replaced is not**: a file's earlier text, or a long prompt `key`, may stay
+- **Cloudflare.** The deleted texts are overwritten with zeros. **A prompt's
+  `key`, a file's path and what a file held before are not**: they may stay
   whole in the unused part of the object's database, for as long as the worker
   has it. And all of it can be got back for 30 days: whoever may edit the
   worker can
