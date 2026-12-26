@@ -72,6 +72,7 @@ struct Model {
     script: Arc<Mutex<VecDeque<Scripted>>>,
     requests: Arc<Mutex<Vec<(HeaderMap, Value)>>>,
     slow: Arc<AtomicUsize>,
+    given_up: Arc<AtomicUsize>,
 }
 
 impl Model {
@@ -206,6 +207,14 @@ fn streamed(answer: &Value) -> String {
 
 /// A page that is asked for and never arrives.
 async fn slow(State(model): State<Model>) -> &'static str {
+    /// Counts the page given up as its request is dropped.
+    struct GivenUp(Arc<AtomicUsize>);
+    impl Drop for GivenUp {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let _given_up = GivenUp(model.given_up);
     model.slow.fetch_add(1, Ordering::SeqCst);
     std::future::pending().await
 }
@@ -972,6 +981,10 @@ async fn an_interrupt_ends_the_turn_and_frees_the_object_at_once() {
     assert_eq!(mind["state"], "idle");
     let items = worker.history("a1").await;
     assert_eq!(outcome(&items, "tu_1")["error"], "cancelled");
+    eventually("the request is given up", || async {
+        model.given_up.load(Ordering::SeqCst) == 1
+    })
+    .await;
     // The model is not asked what to do about a call the user stopped.
     assert_eq!(model.asked(), 3);
 

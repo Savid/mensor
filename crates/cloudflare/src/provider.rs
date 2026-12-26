@@ -203,9 +203,9 @@ async fn send(
 }
 
 /// Aborts its request when dropped: a request given up, whose future is
-/// dropped unfinished, is not left for the model to answer. Aborting one
-/// that has ended does nothing.
-struct Aborts(Option<AbortController>);
+/// dropped unfinished, is not left to go on. Aborting one that has ended does
+/// nothing.
+pub(crate) struct Aborts(pub(crate) Option<AbortController>);
 
 impl Drop for Aborts {
     fn drop(&mut self) {

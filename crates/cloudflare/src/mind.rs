@@ -474,7 +474,9 @@ impl Mind {
     /// it or is set to.
     async fn wake(&self, object: &Shared) -> Result<()> {
         if object.borrow().has_work() && !self.working.get() && !self.armed.replace(true) {
-            self.state.storage().set_alarm(Duration::ZERO).await?;
+            let set = self.state.storage().set_alarm(Duration::ZERO).await;
+            // Tried again when the mind is next asked anything.
+            set.inspect_err(|_| self.armed.set(false))?;
         }
         Ok(())
     }
