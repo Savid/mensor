@@ -97,9 +97,9 @@ pub enum Error {
     /// The host turned the hand away, and dialling again would not help.
     #[error("the mind's host refused this hand: {}", .0.reason())]
     Refused(Refusal),
-    /// The host did not accept the hand's token.
-    #[error("the mind's host did not accept this hand's token")]
-    Unauthorized,
+    /// The host did not accept the hand's token, and why.
+    #[error("the mind's host did not accept this hand's token: {0}")]
+    Unauthorized(String),
     /// The host has no token, so it serves only its own machine, and the
     /// hand dialled it by an address that is not one of the machine's own.
     #[error(

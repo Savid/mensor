@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use mensor_api::{Made, MindStatus, PAGE, Prompted, Token};
+use mensor_api::{Access, Made, MindStatus, PAGE, Prompted, Token, TokenName};
 use mensor_mind::{
     Conflict, Item, MadeFrom, Mind, MindRecord, MindSettings, NoHand, NotOffered, Offered, Origin,
     Report, Settings, State, Store, StoreError, Switch, Unbranched, descent, in_force, offers,
@@ -86,6 +86,8 @@ pub(crate) struct Inner {
     /// The settings minds were made with, by their digest, so that minds
     /// made the same way share one.
     shared: std::sync::Mutex<HashMap<String, Weak<MindSettings>>>,
+    /// The tokens it takes no longer, those the store keeps.
+    revoked: watch::Sender<BTreeSet<TokenName>>,
     /// Whether the host has stopped: every mind's task and hand's
     /// connection ends once it has.
     pub(crate) stopped: watch::Sender<bool>,
@@ -265,8 +267,10 @@ impl Host {
             })
             .collect();
         let listed = Arc::clone(&store);
-        let minds: BTreeMap<Name, Slot> = blocking(move || listed.minds())
-            .await?
+        let (minds, revoked) = blocking(move || Ok((listed.minds()?, listed.revoked()?))).await?;
+        let revoked: Result<_, _> = revoked.iter().map(|token| token.parse()).collect();
+        let revoked = revoked.map_err(|error| StoreError::Backend(format!("{error}")))?;
+        let minds: BTreeMap<Name, Slot> = minds
             .into_iter()
             .map(|record| {
                 let slot = Slot {
@@ -295,6 +299,7 @@ impl Host {
             links: AtomicU64::new(1),
             waits: std::sync::Mutex::default(),
             shared: std::sync::Mutex::new(shared),
+            revoked: watch::Sender::new(revoked),
             stopped: watch::Sender::new(false),
         };
         let host = Self {
@@ -380,6 +385,42 @@ impl Host {
     /// Whether the host has stopped, to wait on.
     pub(crate) fn stopping(&self) -> watch::Receiver<bool> {
         self.inner.stopped.subscribe()
+    }
+
+    /// Takes `token` no longer: what it opened ends at once, and so it stays
+    /// for as long as the store is kept. When the store fails, only until the
+    /// host stops: revoke it again.
+    ///
+    /// What the token asked before is done, or never will be, once this
+    /// returns: each mind it reaches has answered what is asked after it.
+    pub async fn revoke(&self, token: TokenName) -> Result<(), HostError> {
+        let kept = token.to_string();
+        tracing::info!(token = %kept, "a token was revoked");
+        let access = Access::Root {
+            token: token.clone(),
+            until: None,
+        };
+        self.inner.revoked.send_modify(|revoked| {
+            revoked.insert(token);
+        });
+        let store = Arc::clone(&self.inner.store);
+        let stored = blocking(move || store.revoke(&kept)).await;
+        let awake: Vec<Known> = {
+            let minds = self.inner.minds.lock().await;
+            let reached = minds.iter().filter(|(name, _)| access.reaches(name));
+            let awake = reached.filter(|(_, slot)| slot.awake.is_some());
+            awake.map(|(_, slot)| Known::of(slot)).collect()
+        };
+        for mind in awake {
+            // One that stopped does nothing more either.
+            let _ = self.read(mind).await;
+        }
+        stored.map_err(HostError::Store)
+    }
+
+    /// The tokens it takes no longer, to look at and to wait on.
+    pub(crate) fn revoked(&self) -> watch::Receiver<BTreeSet<TokenName>> {
+        self.inner.revoked.subscribe()
     }
 
     /// How many minds are awake: in memory, each with a task. Every other
@@ -1119,6 +1160,8 @@ const _: () = assert!(matches!(log::STATIC_MAX_LEVEL, log::LevelFilter::Off));
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt as _;
+
     use super::*;
 
     /// A model behind Claude's Messages API, which is never asked here.
@@ -1208,6 +1251,21 @@ mod tests {
             );
         }
         assert!(host.mind(&name("d")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn what_a_mind_was_asked_before_a_token_was_revoked_is_done_once_it_is() {
+        let host = offering(Arc::default()).await;
+        let m = name("m");
+        host.make(&m, MindSettings::default(), None).await.unwrap();
+        host.prompt(&m, None, "go on".into()).await.unwrap();
+        for _ in 0..50 {
+            // Asked, by one that hangs up at once.
+            let answer = host.prompt(&m, None, "go on".into()).now_or_never();
+            assert!(answer.is_none());
+        }
+        host.revoke("m.3fa9c21b".parse().unwrap()).await.unwrap();
+        assert_eq!(host.history(&m, 0).unwrap().len(), 51);
     }
 
     #[tokio::test]

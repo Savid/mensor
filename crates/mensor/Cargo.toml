@@ -26,6 +26,7 @@ postgres = ["dep:mensor-store-postgres"]
 
 [dependencies]
 clap.workspace = true
+getrandom.workspace = true
 mensor-hand.workspace = true
 mensor-hand-host.workspace = true
 mensor-mind.workspace = true

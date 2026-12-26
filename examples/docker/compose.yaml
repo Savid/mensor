@@ -2,7 +2,8 @@
 # in a container of its own. Only the host holds the model's credential and
 # the host's token, and only the hands run the model's commands. Each mind's
 # hands hold a token made for that mind, which reaches it and its children
-# alone.
+# alone. A hand's files are in a volume of its own: a container is made anew
+# when its token changes.
 name: mensor
 
 # The image built from the repo's Dockerfile, or a release's tagged as
@@ -28,18 +29,24 @@ services:
     command: hand --url ws://host:7878/v1/attach --mind m --hand a1 --dir work
     environment:
       MENSOR_TOKEN: ${MENSOR_M_TOKEN:?set MENSOR_M_TOKEN to a token for m}
+    volumes: [a1:/home/mensor]
 
   b2:
     <<: *mensor
     command: hand --url ws://host:7878/v1/attach --mind m --hand b2 --dir work
     environment:
       MENSOR_TOKEN: ${MENSOR_M_TOKEN:?set MENSOR_M_TOKEN to a token for m}
+    volumes: [b2:/home/mensor]
 
   c3:
     <<: *mensor
     command: hand --url ws://host:7878/v1/attach --mind n --hand c3 --dir work
     environment:
       MENSOR_TOKEN: ${MENSOR_N_TOKEN:?set MENSOR_N_TOKEN to a token for n}
+    volumes: [c3:/home/mensor]
 
 volumes:
   store:
+  a1:
+  b2:
+  c3:

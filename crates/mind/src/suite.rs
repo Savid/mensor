@@ -40,6 +40,7 @@ macro_rules! store_suite {
             deleted_minds_leave_their_names_ended_and_touch_no_other,
             a_delete_that_is_refused_deletes_nothing,
             a_mind_read_as_it_is_deleted_is_always_an_ended_one,
+            a_revoked_token_is_kept_once,
         );
     };
     (@each $attributes:tt $make:expr; $($test:ident),* $(,)?) => {
@@ -1007,4 +1008,19 @@ fn fork(store: &dyn Store, mind: &str, parent: &str, inherited: u64) {
         inherited,
     };
     store.create(&record(mind, origin), &[]).unwrap();
+}
+
+/// The names of revoked tokens, each kept once however often it is revoked.
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "a test: panicking is how it fails"
+)]
+pub fn a_revoked_token_is_kept_once(store: &dyn Store) {
+    assert!(store.revoked().unwrap().is_empty());
+    for token in ["m.3fa9c21b", "n.00000001", "m.3fa9c21b"] {
+        store.revoke(token).unwrap();
+    }
+    let mut revoked = store.revoked().unwrap();
+    revoked.sort_unstable();
+    assert_eq!(revoked, ["m.3fa9c21b", "n.00000001"]);
 }

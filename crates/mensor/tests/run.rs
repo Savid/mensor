@@ -5,7 +5,7 @@ mod common;
 
 use std::process::Command;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{Running, spawn};
 use mensor_mind::{Item, MindRecord, MindSettings, Store};
@@ -325,37 +325,77 @@ async fn the_host_alone_hides_its_environment_from_its_users_other_processes() {
     }
 }
 
-#[test]
-fn mensor_token_prints_a_token_for_one_mind_made_from_the_hosts() {
-    let token = |mind: &str, vars: &[(&str, &str)]| {
-        Command::new(env!("CARGO_BIN_EXE_mensor"))
-            .args(["token", "--mind", mind])
-            .env_clear()
-            .envs(vars.iter().copied())
-            .output()
-            .unwrap()
-    };
+/// What `mensor token` does, given `args` and `vars` alone.
+fn token(args: &[&str], vars: &[(&str, &str)]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_mensor"))
+        .arg("token")
+        .args(args)
+        .env_clear()
+        .envs(vars.iter().copied())
+        .output()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_host_takes_the_tokens_mensor_token_makes_until_they_are_revoked_for_good() {
     let host = [("MENSOR_TOKEN", "fake-host-token")];
+    let made = |args: &[&str]| {
+        let made = token(&[&["--mind", "m"], args].concat(), &host);
+        assert!(made.status.success(), "{made:?}");
+        let token = String::from_utf8(made.stdout).unwrap().trim().to_owned();
+        let name = token.split('.').take(2).collect::<Vec<_>>().join(".");
+        let told = String::from_utf8(made.stderr).unwrap();
+        assert!(told.ends_with(&format!(" {name}\n")), "{told}");
+        (token, name)
+    };
+    let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let before = now().as_secs();
+    let (kept, _) = made(&["--expires", "2h"]);
+    let expires: u64 = kept.split('.').nth(2).unwrap().parse().unwrap();
+    assert!((before + 7200..=now().as_secs() + 7200).contains(&expires));
+    let (revoked, name) = made(&[]);
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("mensor.sqlite");
+    let client = client();
+    let serve = async || {
+        let listen = listen();
+        let args = ["--listen", &listen, "--store", store.to_str().unwrap()];
+        let vars = [("ANTHROPIC_API_KEY", "fake-model-key"), host[0]];
+        let running = spawn(env!("CARGO_BIN_EXE_mensor-mind"), &args, &vars);
+        let minds = format!("http://{listen}/v1/minds");
+        until("the host serves", async || {
+            get(&client, &minds, Some(&kept)).await.is_some()
+        })
+        .await;
+        (running, listen, minds)
+    };
+    let (running, listen, minds) = serve().await;
+    assert!(get(&client, &minds, Some(&revoked)).await.is_some());
+    let revoke = async |by: &str| {
+        let url = format!("http://{listen}/v1/tokens/{name}");
+        let asked = client.delete(url).bearer_auth(by).send().await;
+        asked.unwrap().status()
+    };
+    assert_eq!(revoke(&revoked).await, 403);
+    assert_eq!(revoke("fake-host-token").await, 204);
+    assert_eq!(get(&client, &minds, Some(&revoked)).await, None);
+    assert!(get(&client, &minds, Some(&kept)).await.is_some());
 
-    let made = token("m", &host);
-    assert!(made.status.success());
-    let expected = mensor_mind_host::mind_token(
-        &mensor_mind_host::Token::new("fake-host-token").unwrap(),
-        &mensor_protocol::Name::new("m").unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        String::from_utf8(made.stdout).unwrap(),
-        format!("{expected}\n")
-    );
+    drop(running);
+    let (_running, _, minds) = serve().await;
+    assert_eq!(get(&client, &minds, Some(&revoked)).await, None);
+}
 
-    for without in [token("m", &[]), token("m", &[("MENSOR_TOKEN", "")])] {
+#[test]
+fn mensor_token_makes_none_without_the_hosts_or_for_a_child() {
+    let host = [("MENSOR_TOKEN", "fake-host-token")];
+    for vars in [&[][..], &[("MENSOR_TOKEN", "")]] {
+        let without = token(&["--mind", "m"], vars);
         assert!(!without.status.success());
         let told = String::from_utf8(without.stderr).unwrap();
         assert!(told.contains("MENSOR_TOKEN holds no host token"), "{told}");
     }
-
-    let child = token("m.d3342iuj", &host);
+    let child = token(&["--mind", "m.d3342iuj"], &host);
     assert!(!child.status.success());
     assert!(child.stdout.is_empty());
 }

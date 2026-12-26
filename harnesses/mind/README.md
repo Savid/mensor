@@ -20,8 +20,9 @@ mind-harness stop
 ```
 
 A mind drives another through a hand that runs this harness. The hand runs it with a cleared environment, so the
-token is passed by name. Whoever runs the host asked makes it there, with `mensor token --mind main`. Give the hand no
-other capability, and the mind no shell on another hand that runs as the same user: either could read the token, which
+token is passed by name. Whoever runs the host asked makes it there, with `mensor token --mind main`, and keeps the
+name that tells, to revoke it by: the host's log has only the names of tokens hands dial with. Give the hand no other
+capability, and the mind no shell on another hand that runs as the same user: either could read the token, which
 can also end the mind asked.
 
 ```sh
@@ -48,7 +49,7 @@ ends for a `stop` too.
 | `stop` | | done: the daemon ends; the minds carry on |
 
 `mind` may be left out when the policy names a `default_mind`. Exit codes: 0 done, 2 changed or bound, 3 ended,
-1 error, 64 refused (a name that is not a mind's, no token where the host wants one, a token that is wrong or does
+1 error, 64 refused (a name that is not a mind's, no token where the host wants one, a token the host refuses or that does
 not reach the mind, no such mind, a prompt refused with 409, as when the mind ended first).
 
 A prompt is refused only when the mind does not have it. When no answer said whether it does, the error says that it

@@ -527,7 +527,7 @@ fn a_hosts_refusals_and_failures_are_told_apart() {
         told(Trouble::Status(401, "who".into())),
         (
             "refused".into(),
-            format!("the token is wrong: the host refused it (401){another}")
+            format!("the token is refused (401): who{another}")
         )
     );
     assert_eq!(
@@ -597,7 +597,7 @@ fn a_prompt_is_refused_only_when_the_mind_does_not_have_it() {
     assert_eq!(reason(&waited), "error", "{waited}");
     assert!(
         detail(&waited).starts_with(
-            "the token is wrong: the host refused it (401); main has the prompt: `mind_wait` for its answer, and do \
+            "the token is refused (401): who; main has the prompt: `mind_wait` for its answer, and do \
 not ask again"
         ),
         "{waited}"

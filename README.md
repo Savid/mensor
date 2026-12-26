@@ -335,6 +335,7 @@ as `--trim-keep 8`.
 | `GET /v1/minds/{m}/history?after=` | Up to 512 items from index `after`, and the next cursor. |
 | `GET /v1/minds/{m}/events?after=` | The same as server-sent events, live, plus `writing` events that stream each reply. A reply's text comes before the step that holds it, and no text comes after the items that ended its request. Resume with `after` as the last id plus one. |
 | `GET /v1/minds/{m}/media/{at}/{i}` | The bytes of image `i` of the outcome at index `at`. Its `ETag` is its `sha256`: a private cache may keep it, and asks with `If-None-Match` each time, which a 304 answers. A history and its events describe each image (`mediaType`, `width`, `height`, `bytes`, `sha256`) and never carry it. |
+| `DELETE /v1/tokens/{t}` | Revokes the token `mensor token` made that has the name `t`, such as `m.3fa9c21b`: 204. What it opened ends. Only the host's own token may, else 403. See [docs/security.md](docs/security.md#revoking-one). |
 | `GET /v1/attach` | The WebSocket hands dial. |
 
 - `state` is `idle`, `thinking`, `working`, `waiting` (for a hand named in
@@ -343,8 +344,9 @@ as `--trim-keep 8`.
   `fork` (with `parent` and `inherited`, 0 for a spawn's child) or `from`
   (with `from`).
 - With `MENSOR_TOKEN`, send `Authorization: Bearer <token>`; `mensor token
-  --mind m` makes one for `m` and its children alone. See
-  [docs/security.md](docs/security.md).
+  --mind m` makes one for `m` and its children alone, with `--expires 12h`
+  one that ends by itself. See
+  [docs/security.md](docs/security.md#tokens).
 
 ### Making a mind
 

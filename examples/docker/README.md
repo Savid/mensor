@@ -41,8 +41,20 @@ auth "$MENSOR_N_TOKEN" | curl -s $api -H @-                                     
 auth "$MENSOR_N_TOKEN" | curl -s -o /dev/null -w '%{http_code}\n' $api/m -H @-   # 403
 ```
 
-Histories live in the volume `store`; a hand's directory and clones live in
-its container. Each container runs mensor as PID 1 with no init, on
+To change a token, make a new one, have `up` make the containers of the hands
+that hold it anew, on the files they had, and revoke the old one by its name,
+its first two parts. If it leaked, revoke it first: that ends what its hands
+run.
+
+```bash
+old="$(echo "$MENSOR_M_TOKEN" | cut -d. -f1,2)"
+export MENSOR_M_TOKEN="$(docker run --rm -e MENSOR_TOKEN mensor-example token --mind m)"
+docker compose up -d
+auth "$MENSOR_TOKEN" | curl -X DELETE 127.0.0.1:7878/v1/tokens/$old -H @-
+```
+
+Histories live in the volume `store`, and each hand's directory and clones in
+a volume named for the hand. Each container runs mensor as PID 1 with no init, on
 purpose: an init would hold the token in its environment, where commands
 could read it. So a job a command leaves running, once it exits, stays a
 zombie until its hand ends.
@@ -54,7 +66,7 @@ and keeps the histories there. The image has `postgres` unless built with
 `--build-arg FEATURES=`.
 
 ```bash
-docker compose down
+docker compose down -v   # with the minds, tokens revoked and files there were
 export COMPOSE_FILE=examples/docker/compose.yaml:examples/docker/compose.postgres.yaml
 export MENSOR_DB_PASSWORD="$(openssl rand -hex 24)"
 docker compose up -d

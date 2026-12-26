@@ -93,7 +93,8 @@ and `clone_hand` for it, and two minds do not drive it at once, unless
 
 With `MENSOR_TOKEN` set, every request needs `Authorization: Bearer <token>`,
 and a hand sends its own `MENSOR_TOKEN`. The host's reaches every mind;
-give a mind's hands one for it alone:
+give a mind's hands one for it alone, or each hand its own, to revoke
+one without the others:
 
 ```bash
 hand_token="$(mensor token --mind m)"   # MENSOR_TOKEN holds the host's
@@ -106,14 +107,72 @@ can prompt them. A token for `m`:
 - reaches `m` and all its children: it can prompt and interrupt them,
   release their hands, read their histories, end them, and connect as any
   of their hands, replacing it;
-- deletes none of them: only the host's own does, so that a command that
-  finds a hand's token cannot remove the record of what it did;
+- deletes none of them, and revokes no token: only the host's own does, so
+  that a command that finds a hand's token cannot remove the record of what
+  it did, or shut the other hands out;
 - gets 403 for any other mind, and a hand that uses it for one is closed
   with 4005. `GET /v1/minds` lists only `m`'s, and `PUT` may make a mind `from` only one it reaches;
-- is stored nowhere: a new `MENSOR_TOKEN` ends them all;
+- is stored nowhere: a new `MENSOR_TOKEN` ends them all, and one ends by
+  itself or is revoked, as below;
 - separates only hands run as another user or machine: a hand of the
   host's user can read its store;
 - belongs outside a hand's directory, where the model reads.
+
+### Expiry
+
+`mensor token --mind m --expires 12h` makes a token that ends by itself. The
+time is a number and `s`, `m`, `h` or `d`, from now. Without it a token
+never expires.
+
+### Revoking one
+
+Every token has a name, its first two parts, such as `m.3fa9c21b`. `mensor
+token` tells it on standard error, the host logs it for each hand that dials
+with one, and it is no secret. Revoke the token by it, with the host's own:
+
+```bash
+printf 'authorization: Bearer %s\n' "$MENSOR_TOKEN" |
+  curl -X DELETE https://mensor.example/v1/tokens/m.3fa9c21b -H @-
+```
+
+It is refused at once, and the 204 comes when nothing it asked is still to be
+done. A request under way gets 401, though what it asked may have been done.
+Every other token, and all that runs, is left as it was.
+
+- A name no token has gets 204 too, as the host keeps no list of those it
+  made: check that the token now gets 401.
+- After a 500 the token is over, but the store has not kept that, and it is
+  good again when the host next starts: ask again.
+- The name is kept in the store. With another store, one put back from a
+  backup, or none (`--store` or Postgres), the token is good again: set a new
+  `MENSOR_TOKEN` with it.
+
+If the token leaked, search the host's log for its name. Whoever had it may
+have joined hands of their own, which the mind still counts on: `release`
+each you do not know. They may also have joined as one of yours, which ended
+then: start that one again.
+
+### When a token ends
+
+One that has expired or was revoked gets 401. What it opened ends then too:
+an event stream, and a hand's connection, closed with 1008. The hand dials
+again, gets 401 and ends, and so does all it runs: its commands, its clones
+and its harnesses' sessions. A hand that cannot reach its host runs on until
+it can. So give a hand that is to stay a token that outlasts it, or one made
+without `--expires`.
+
+Start the hand as before with a new token, and it carries on: it takes up its
+clones' copies, and the calls it had not answered are unknown to its mind.
+Its harnesses start afresh, so a terminal, or every mind of a mensor-harness,
+is gone. Until it is back, its mind waits for it, or `release` lets it go and
+uses its name up.
+
+To change a token that is still good, lose nothing by the order:
+
+1. Make the new token.
+2. Wait until the mind and its children are `idle`, with no `background`.
+3. Stop the hand, and once its process has ended, start it with the new one.
+4. Revoke the old one.
 
 ## Deleted text
 

@@ -20,7 +20,7 @@ target/release/mensor serve
 - Reach Postgres itself, or a pooler in session mode: transaction mode
   breaks the lock below.
 - It must be UTF8. On its first start the host creates its tables
-  (`minds`, `settings`, `items`, `hold`) in the role's current schema, so
+  (`minds`, `settings`, `items`, `revoked`, `hold`) in the role's current schema, so
   the role needs to create tables there. The schema must hold no others:
   to share a database, `CREATE SCHEMA mensor` and add
   `?options=-c%20search_path%3Dmensor` to the URL.
@@ -47,4 +47,5 @@ The host holds its schema with an advisory lock, so a second is refused.
   A write lost before its commit is retried on the new connection; one lost
   during its commit may have been stored, so it fails instead.
 - A reconnecting host takes the lock before it writes. If another took the
-  schema meanwhile, it writes nothing more and must be restarted.
+  schema meanwhile, it writes nothing more and must be restarted. Until then
+  it still serves reads, to tokens revoked at the other host too: stop it.

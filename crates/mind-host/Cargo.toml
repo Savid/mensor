@@ -24,5 +24,9 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tracing.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "test-util"] }
+tokio-tungstenite.workspace = true
+
 [lints]
 workspace = true
