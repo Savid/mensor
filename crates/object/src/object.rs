@@ -389,7 +389,9 @@ impl<S: Storage> Object<S> {
     /// own too, and what the host is doing ends unheard. A mind that has ended
     /// is left as it is.
     pub fn end(&mut self) -> Result<(), StorageError> {
-        let outputs = self.mind.end();
+        let mut outputs = self.mind.end();
+        // Stored as one, so that no mind is left that lives on without its hands.
+        outputs.sort_by_key(|output| !matches!(output, Output::Append(_)));
         self.perform(outputs)
     }
 

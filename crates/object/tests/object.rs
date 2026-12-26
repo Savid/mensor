@@ -7,13 +7,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use mensor_hand::{Capabilities, FileSystem, Files, FsFuture};
+use mensor_hand::{Capabilities, Core, FileSystem, Files, FsFuture};
 use mensor_mind::{
     Block, Content, Item, MindSettings, ModelError, ModelReply, ModelRequest, Outcome, Settings,
     State, Stop, Usage,
 };
 use mensor_object::{
-    LOCAL, MAX_OUTPUT, MemoryStorage, Model, Object, Outgoing, PromptError, Work, rows, step,
+    LOCAL, MAX_OUTPUT, MemoryStorage, Model, Object, Outgoing, PromptError, Storage, StorageError,
+    Stored, Work, rows, step,
 };
 use mensor_protocol::{
     CallResult, CapabilityDecl, FromMind, Hello, Name, OperationDecl, Refusal, Reply,
@@ -846,19 +847,24 @@ fn a_mind_keeps_what_it_was_made_with_over_what_its_host_says() {
     assert_eq!(asked(&mut object), own("second"));
 }
 
+/// The hello of a hand that dials in, which can do nothing.
+fn phone() -> Hello {
+    Hello {
+        hand: Name::new("phone").unwrap(),
+        boot: "p".into(),
+        last_id: 0,
+        running: Vec::new(),
+        held: Vec::new(),
+        capabilities: Vec::new(),
+    }
+}
+
 #[test]
 fn a_mind_that_ends_lets_its_hands_go_and_does_nothing_more() {
     // The host is running a call as the mind ends, or has it still to take.
     for taken in [true, false] {
         let host = Host::new();
-        let hello = Hello {
-            hand: Name::new("phone").unwrap(),
-            boot: "p".into(),
-            last_id: 0,
-            running: Vec::new(),
-            held: Vec::new(),
-            capabilities: Vec::new(),
-        };
+        let hello = phone();
         let joined = host.object.borrow_mut().attach(hello.clone()).unwrap();
         assert_eq!(joined, Ok(()));
         let write = json!({"path": "a", "content": "x"});
@@ -878,8 +884,8 @@ fn a_mind_that_ends_lets_its_hands_go_and_does_nothing_more() {
         let ended = host.storage.stored().items;
         assert_eq!(ended.last(), Some(&Item::Ended));
         if let Some(Work::Call(call)) = call {
-            let wrote = Reply::Output(json!("wrote it"));
-            host.object.borrow_mut().finished(call.id, wrote).unwrap();
+            let late = Reply::Output(json!("wrote it"));
+            host.object.borrow_mut().finished(call.id, late).unwrap();
         }
 
         let host = host.reopened();
@@ -893,6 +899,59 @@ fn a_mind_that_ends_lets_its_hands_go_and_does_nothing_more() {
         assert!(!host.object.borrow().has_work());
         assert_eq!(host.storage.stored().items, ended);
     }
+}
+
+/// A storage that takes no append which holds the mind's end.
+struct Endless(MemoryStorage);
+
+impl Storage for Endless {
+    fn load(&mut self) -> Result<Stored, StorageError> {
+        self.0.load()
+    }
+
+    fn start(&mut self, hand: &Core, made: &MindSettings) -> Result<(), StorageError> {
+        self.0.start(hand, made)
+    }
+
+    fn clear(&mut self, hand: &Core) -> Result<(), StorageError> {
+        self.0.clear(hand)
+    }
+
+    fn append(&mut self, items: &[Item]) -> Result<(), StorageError> {
+        if items.contains(&Item::Ended) {
+            return Err(StorageError("full".into()));
+        }
+        self.0.append(items)
+    }
+
+    fn keep(&mut self, hand: &Core) -> Result<(), StorageError> {
+        self.0.keep(hand)
+    }
+
+    fn read(&self, from: u64, limit: usize) -> Result<Vec<Item>, StorageError> {
+        self.0.read(from, limit)
+    }
+
+    fn item(&self, at: u64) -> Result<Option<Item>, StorageError> {
+        self.0.item(at)
+    }
+
+    fn prompt(&self, key: &str) -> Result<Option<String>, StorageError> {
+        self.0.prompt(key)
+    }
+}
+
+#[test]
+fn an_end_that_cannot_be_stored_leaves_the_mind_its_hands() {
+    let host = Host::new();
+    let joined = host.object.borrow_mut().attach(phone()).unwrap();
+    assert_eq!(joined, Ok(()));
+    let before = host.storage.stored().items;
+    let storage = Endless(host.storage.clone());
+    let declared = host.capabilities.declare();
+    let opened = Object::open(declared, &[], Settings::default(), storage);
+    assert!(opened.unwrap().unwrap().end().is_err());
+    assert_eq!(host.storage.stored().items, before);
 }
 
 #[test]
