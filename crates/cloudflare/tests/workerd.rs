@@ -271,6 +271,7 @@ impl Worker {
             .args(["--var", "MENSOR_FALLBACKS:off"])
             .args(["--var", "MENSOR_COMPACT_AT:1000"])
             .args(["--var", "MENSOR_RECOVERY_MS:500"])
+            .args(["--var", "MENSOR_IDLE_MS:3000"])
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -1020,6 +1021,17 @@ async fn a_hand_elsewhere_works_while_the_object_sleeps() {
     let image = worker.http.get(image).bearer_auth(TOKEN).send().await;
     let same = image.unwrap().bytes().await.unwrap() == picture(3);
     assert!(same, "an image is served as it was sent");
+
+    // One that pinged, and then vanished, is found gone.
+    let mut laptop = Hand::join(&worker, "a1", "laptop", TOKEN).await;
+    laptop.0.send(Message::text("ping")).await.unwrap();
+    let pong = laptop.0.next().await.unwrap().unwrap();
+    assert_eq!(pong, Message::text("pong"));
+    let hands = async || worker.get("a1", "").await.1["hands"].clone();
+    assert_eq!(hands().await, json!(["laptop", "local", "phone"]));
+    sleep(Duration::from_secs(4)).await;
+    assert_eq!(hands().await, json!(["local", "phone"]));
+    assert_eq!(laptop.hear().await, Err(1001));
 
     // A newer connection of the hand takes the older one's place, and a hand
     // let go does not come back.

@@ -302,8 +302,8 @@ impl Driver {
 
     /// Carries one connection until it ends.
     async fn serve(&mut self, mut link: Box<dyn Link>) -> Closed {
-        let mut ping =
-            tokio::time::interval_at(Instant::now() + self.config.ping, self.config.ping);
+        // The first at once: a host may go by the last, and so needs one.
+        let mut ping = tokio::time::interval(self.config.ping);
         loop {
             tokio::select! {
                 incoming = link.receive() => match incoming {

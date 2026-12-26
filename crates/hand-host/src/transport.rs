@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use mensor_protocol::{
-    DETAIL, FromHand, FromMind, Hello, MAX_FRAME_BYTES, NOT_LOCAL, Name, Refusal,
+    DETAIL, FromHand, FromMind, Hello, MAX_FRAME_BYTES, NOT_LOCAL, Name, PING, PONG, Refusal,
 };
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout};
@@ -238,6 +238,7 @@ impl Link for Socket {
                 let frame = self.socket.next().await;
                 self.heard = Instant::now();
                 match frame {
+                    Some(Ok(Message::Text(text))) if text.as_str() == PONG => {}
                     Some(Ok(Message::Text(text))) => {
                         return match FromMind::decode(text.as_str()) {
                             Ok(message) => Incoming::Message(message),
@@ -267,7 +268,7 @@ impl Link for Socket {
             if self.heard.elapsed() > SILENT {
                 return Err(Gone);
             }
-            self.put(Message::Ping(Vec::new().into())).await
+            self.put(Message::text(PING)).await
         })
     }
 

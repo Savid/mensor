@@ -16,14 +16,17 @@ use mensor_api::{
 use mensor_hand::{Capabilities, Files};
 use mensor_mind::{MindRecord, MindSettings, Settings, Trim};
 use mensor_object::{Object, Outgoing, PromptError, Storage, StorageError, step};
-use mensor_protocol::{CallId, CallResult, FromHand, Hello, MAX_FRAME_BYTES, Name, Refusal};
+use mensor_protocol::{
+    CallId, CallResult, FromHand, Hello, MAX_FRAME_BYTES, Name, PING, PONG, Refusal,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 // The object's attribute expands to code that names this crate.
-use worker::wasm_bindgen;
+use worker::wasm_bindgen::{self, JsCast, JsValue};
 use worker::{
     Date, Delay, DurableObject, Env, Request, Response, Result, State, WebSocket,
-    WebSocketIncomingMessage, WebSocketPair, console_error, console_log, durable_object, js_sys,
+    WebSocketIncomingMessage, WebSocketPair, WebSocketRequestResponsePair, console_error,
+    console_log, durable_object, js_sys,
 };
 
 use crate::api::{self, Route};
@@ -53,6 +56,10 @@ const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
 /// The most bytes of a request's body, as `mensor serve` takes.
 const MAX_BODY: usize = 2 * 1024 * 1024;
+
+/// How long a hand that pings may say nothing before its connection is ended,
+/// as on `mensor serve`. `MENSOR_IDLE_MS` sets another.
+const IDLE: Duration = Duration::from_mins(1);
 
 /// How a connection ends whose token does. Dialling again tells the hand why.
 const OVER: (u16, &str) = (1008, "this hand's token is no longer good");
@@ -94,6 +101,11 @@ impl DurableObject for Mind {
         if let Err(error) = sql::prepare(&storage.sql()) {
             console_error!("the object's tables could not be made: {error}");
         }
+        // Answered with the object out of memory too, and not billed.
+        match WebSocketRequestResponsePair::new(PING, PONG) {
+            Ok(pair) => state.set_websocket_auto_response(&pair),
+            Err(error) => console_error!("pings are not answered: {error:?}"),
+        }
         let capabilities = Capabilities::new()
             .with(Files::new(SqlFiles::new(storage.sql())))
             .with(Web::default());
@@ -122,6 +134,7 @@ impl DurableObject for Mind {
         if let Err(ended) = self.good(&access) {
             return problem(&ended);
         }
+        self.end_what_is_over();
         let served = match route {
             Route::Prompt(name) => self.prompt(name, &access, request).await,
             Route::Interrupt(name) => self.interrupt(&name).await,
@@ -331,10 +344,11 @@ impl Mind {
         settings
     }
 
-    fn recovery(&self) -> Duration {
-        let set = self.env.var("MENSOR_RECOVERY_MS").ok();
+    /// The time `var` sets in milliseconds, or else `unset`.
+    fn time(&self, var: &str, unset: Duration) -> Duration {
+        let set = self.env.var(var).ok();
         set.and_then(|millis| millis.to_string().parse().ok())
-            .map_or(RECOVERY, Duration::from_millis)
+            .map_or(unset, Duration::from_millis)
     }
 
     /// The mind stored here, if one has started.
@@ -454,15 +468,38 @@ impl Mind {
         Ok(Response::empty()?.with_status(204))
     }
 
-    /// Ends the connections and event streams whose token has ended.
+    /// Ends the connections and event streams whose token has ended, and the
+    /// connections of hands that went quiet: the platform finds one whose
+    /// machine vanished long after. It is looked for whenever the mind is asked
+    /// anything, so that nothing wakes the object to look.
     fn end_what_is_over(&self) {
+        let idle = self.time("MENSOR_IDLE_MS", IDLE);
         for socket in self.state.get_websockets() {
-            if Link::of(&socket).is_some_and(|link| self.good(&link.access).is_err()) {
+            let Some(link) = Link::of(&socket) else {
+                continue;
+            };
+            if self.good(&link.access).is_err() {
                 self.hang_up(&socket, OVER);
+            } else if self.quiet_for(&socket).is_some_and(|quiet| quiet > idle) {
+                self.hang_up(&socket, (1001, "nothing was heard from this hand"));
             }
         }
         let mut watchers = self.watchers.borrow_mut();
         watchers.retain(|watcher| self.good(&watcher.access).is_ok());
+    }
+
+    /// How long ago the platform last answered a ping on `socket`. None for a
+    /// hand that never sent one, which it cannot tell from one that is there.
+    fn quiet_for(&self, socket: &WebSocket) -> Option<Duration> {
+        let state = self.state.as_raw();
+        let name = JsValue::from_str("getWebSocketAutoResponseTimestamp");
+        let last = js_sys::Reflect::get(state, &name).ok()?;
+        let last = last.dyn_into::<js_sys::Function>().ok()?;
+        let socket: &worker::web_sys::WebSocket = socket.as_ref();
+        let last = last.call1(state, socket).ok()?;
+        let last = last.dyn_into::<js_sys::Date>().ok()?.get_time();
+        let now = js_sys::Date::now();
+        Some(Duration::try_from_secs_f64((now - last) / 1000.0).unwrap_or_default())
     }
 
     /// Ends what is over within a second of when it is, for as long as this is
@@ -884,7 +921,10 @@ impl Mind {
             }
         }
         self.working.set(true);
-        if let Err(error) = self.arm(Some(self.recovery())).await {
+        if let Err(error) = self
+            .arm(Some(self.time("MENSOR_RECOVERY_MS", RECOVERY)))
+            .await
+        {
             self.working.set(false);
             return Err(error.into());
         }

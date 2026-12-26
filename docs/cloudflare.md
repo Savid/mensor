@@ -4,8 +4,10 @@
 Durable Object holding its history, a hand of its own, `local`, and that
 hand's files in the object's SQLite. The two pass
 [the protocol](protocol.md)'s messages in memory. Other hands dial in from
-where they run, with any harness: a phone, a laptop, or
-[a mensor of its own](../harnesses/mensor).
+where they run, with any harness: a phone, a laptop,
+[a mensor of its own](../harnesses/mensor), or
+[the minds of one you run](../harnesses/mind) at home, which need no address the
+worker can reach.
 
 A prompt wakes the object, and it sleeps when it has nothing to do, **while a
 hand works for it too**. Cloudflare keeps the hand's connection meanwhile and
@@ -79,6 +81,7 @@ system has elsewhere, or not at all:
 | `MENSOR_MAX_RETRIES` | `10` | How many times in a row the mind asks a busy or unreachable model again, as a host's `--max-retries`. |
 | `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` | the API's | Another address for the API. |
 | `MENSOR_RECOVERY_MS` | `30000` | How soon an object stopped mid-work is woken. |
+| `MENSOR_IDLE_MS` | `60000` | How long a hand that pings may be silent before it is dropped. |
 
 ## The API
 
@@ -143,11 +146,12 @@ Its own hand, `local`, has:
 - A mind sends its model at most 8 MB of images, in base64: past that it
   leaves the older out, and all of them when one result alone is more. An
   object has 128 MB of memory, or less, as it may share it with others.
-- **A hand whose machine vanished is listed as connected long after**, where
-  `mensor serve` drops it in a minute: a phone in airplane mode still was after
-  15 minutes. As on any host, a call it was running holds the turn until the
-  hand is back, and a prompt or an interrupt waits too. It was back, with its
-  result, about 10 s after its network. `release` lets go of one that is not
+- A hand whose machine vanished is dropped after a minute, as by `mensor serve`,
+  once the mind is next asked anything: nothing wakes it to look. A hand of
+  your own that does not send the text `ping` is listed until Cloudflare drops
+  its connection, which took a phone in airplane mode over 15 minutes.
+- As on any host, a call that hand was running holds the turn until it is back,
+  and a prompt or an interrupt waits too. `release` lets go of one that is not
   coming, and uses its name up.
 - Following `events` keeps a mind awake, and billed, for as long as the stream
   is open.

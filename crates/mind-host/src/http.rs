@@ -20,7 +20,7 @@ use mensor_api::{
     PromptReply, ReleaseBody, SwitchBody, TokenName, TrimBody, Writing, media_place,
 };
 use mensor_mind::{Item, MindSettings, StoreError};
-use mensor_protocol::{FromHand, Hello, MAX_FRAME_BYTES, Name, Refusal};
+use mensor_protocol::{FromHand, Hello, MAX_FRAME_BYTES, Name, PING, PONG, Refusal};
 use serde::de::DeserializeOwned;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -530,6 +530,12 @@ async fn serve(host: Host, mut socket: WebSocket, access: Access, mind: Name) {
             frame = timeout_at(heard + idle, frames.next()) => {
                 heard = Instant::now();
                 match frame {
+                    Ok(Some(Ok(Message::Text(text)))) if text.as_str() == PING => {
+                        let sent = timeout(idle, sink.send(Message::Text(PONG.into()))).await;
+                        if !matches!(sent, Ok(Ok(()))) {
+                            break None;
+                        }
+                    }
                     Ok(Some(Ok(Message::Text(text)))) => match FromHand::decode(&text) {
                         Ok(message) => {
                             if !connection.send(message) {
@@ -699,6 +705,10 @@ mod tests {
             "running":[],"held":[],"capabilities":[]}"#;
         let hello = tungstenite::Message::Text(hello.into());
         joined.send(hello).await.unwrap();
+        let ping = tungstenite::Message::Text(PING.into());
+        joined.send(ping).await.unwrap();
+        let answer = joined.next().await.unwrap().unwrap();
+        assert_eq!(answer, tungstenite::Message::Text(PONG.into()));
         while host.mind(&Name::new("m").unwrap()).await.is_err() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

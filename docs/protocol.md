@@ -17,10 +17,12 @@ results it holds.
 - A message is a JSON object with a `type`, its fields camelCase. Unknown
   fields are ignored.
 - The hand sends `hello` within 10 s, and the mind sends nothing until it
-  has settled it. The hand sends a WebSocket ping every 20 s, and either end
-  drops a connection that has been silent for 60 s. A newer connection for a
-  mind and hand replaces the older. On Cloudflare the platform keeps the
-  connections, and [neither time is kept](cloudflare.md#limits).
+  has settled it. A newer connection for a mind and hand replaces the older.
+- The hand sends the text `ping` once connected and every 20 s, beside its
+  messages, and the host answers `pong`. Either end drops a connection that has
+  been silent for 60 s. A WebSocket ping does as well, but on Cloudflare, where
+  the mind does not see it: a hand that sends no other is
+  [listed long after it vanished](cloudflare.md#limits).
 
 ## Messages
 
