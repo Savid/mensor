@@ -63,6 +63,9 @@ const SCHEMA: &str = "
                        'branched', 'ended', 'call', 'returned');
     -- Hashed: a key may be longer than an ordered index takes.
     CREATE INDEX keys ON items USING hash (key) WHERE key IS NOT NULL;
+    CREATE TABLE revoked (
+        token text PRIMARY KEY -- the name of a token the host takes no longer
+    );
     CREATE TABLE hold (
         taken bigint NOT NULL -- one more each time a host takes the schema
     );
@@ -152,6 +155,8 @@ const KNOWN: &str = lineage_rows!(
 
 const SETTINGS: &str = "SELECT digest, settings::text FROM settings";
 const MINDS: &str = "SELECT record::text, settings FROM minds ORDER BY made";
+const REVOKE: &str = "INSERT INTO revoked (token) VALUES ($1) ON CONFLICT DO NOTHING";
+const REVOKED: &str = "SELECT token FROM revoked";
 const LIVE: &str = "SELECT name FROM minds WHERE NOT EXISTS (SELECT 1 FROM items \
      WHERE items.mind = minds.name AND items.kind = 'ended') ORDER BY made";
 const RECORD: &str = "SELECT minds.record::text, settings.settings::text FROM minds \
@@ -234,7 +239,7 @@ fn prepare(session: &mut Session) -> Result<(), StoreError> {
         .iter()
         .map(|row| row.get(0))
         .collect();
-    let ours = ["hold", "items", "minds", "settings"];
+    let ours = ["hold", "items", "minds", "revoked", "settings"];
     let mut sorted: Vec<&str> = tables.iter().map(String::as_str).collect();
     sorted.sort_unstable();
     if sorted.is_empty() {
@@ -675,6 +680,23 @@ impl Store for PostgresStore {
                     Ok(MindRecord { settings, ..record })
                 })
                 .collect()
+        })
+    }
+
+    fn revoke(&self, token: &str) -> Result<(), StoreError> {
+        let token = token.to_owned();
+        self.writer.run(move |session| {
+            let statement = session.statement(REVOKE)?;
+            session.with(|client| client.execute(&statement, &[&token]))?;
+            Ok(())
+        })
+    }
+
+    fn revoked(&self) -> Result<Vec<String>, StoreError> {
+        self.reader.run(|session| {
+            let statement = session.statement(REVOKED)?;
+            let rows = session.with(|client| client.query(&statement, &[]))?;
+            Ok(rows.iter().map(|row| row.get(0)).collect())
         })
     }
 }

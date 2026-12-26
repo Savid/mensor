@@ -17,7 +17,7 @@ use futures_util::stream::{self, Stream};
 use futures_util::{SinkExt, StreamExt};
 use mensor_api::{
     Access, History, Listed, MEDIA_HEADERS, MakeBody, MindStatus, PAGE, Problem, PromptBody,
-    PromptReply, ReleaseBody, SwitchBody, TrimBody, Writing, media_place,
+    PromptReply, ReleaseBody, RevokeBody, SwitchBody, TokenName, TrimBody, Writing, media_place,
 };
 use mensor_mind::{Item, MindSettings, StoreError};
 use mensor_protocol::{FromHand, Hello, MAX_FRAME_BYTES, Name, Refusal};
@@ -33,6 +33,7 @@ impl Host {
     pub fn router(&self) -> Router {
         Router::new()
             .route("/v1/attach", get(attach))
+            .route("/v1/tokens/revoke", post(revoke))
             .route("/v1/minds", get(minds))
             .route("/v1/minds/{name}", get(mind).put(make).delete(delete))
             .route("/v1/minds/{name}/prompt", post(prompt))
@@ -93,7 +94,8 @@ impl IntoResponse for HostError {
 /// ([`Access::of_request`]).
 async fn guard(State(host): State<Host>, mut request: Request, next: Next) -> Response {
     let header = |name: &str| request.headers().get(name)?.to_str().ok();
-    match Access::of_request(host.config().token.as_ref(), now(), header) {
+    let revoked = |token: &TokenName| host.is_revoked(token);
+    match Access::of_request(host.config().token.as_ref(), now(), revoked, header) {
         Ok(access) => {
             request.extensions_mut().insert(access);
             next.run(request).await
@@ -112,11 +114,23 @@ fn now() -> u64 {
     since.map_or(u64::MAX, |since| since.as_secs())
 }
 
-/// Resolves once what `access` reaches is over by the clock `now`: never, for
-/// a token that does not expire. The clock may be set, or the machine sleep,
-/// which a timer does not count, so it is read again each minute.
-async fn over(access: Access, now: impl Fn() -> u64) {
-    let Some(until) = access.until() else {
+/// Resolves once the token `access` came by has expired or is revoked, which
+/// ends all it opened: never, for the host's own.
+async fn over(host: Host, access: Access) {
+    tokio::select! {
+        () = expired(&access, now) => {}
+        () = host.revoking(&access) => {}
+    }
+}
+
+/// Resolves once `access` has expired by the clock `now`: never, if it does
+/// not. The clock may be set, or the machine sleep, which a timer does not
+/// count, so it is read again each minute.
+async fn expired(access: &Access, now: impl Fn() -> u64) {
+    let Access::Root {
+        until: Some(until), ..
+    } = *access
+    else {
         return std::future::pending().await;
     };
     while let Some(left) = until.checked_sub(now()).filter(|left| *left > 0) {
@@ -127,21 +141,21 @@ async fn over(access: Access, now: impl Fn() -> u64) {
 /// A request's JSON body. One that cannot be read as it, for a missing
 /// content type, malformed JSON or a field it does not have, is refused
 /// with a 400 problem, as every other refusal is a problem. One still to come
-/// when the request's token expires is refused with 401, with nothing done.
+/// when the request's token ends is refused with 401, with nothing done.
 struct Body<T>(T);
 
-impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
+impl<T: DeserializeOwned> FromRequest<Host> for Body<T> {
     type Rejection = Response;
 
-    async fn from_request(request: Request, state: &S) -> Result<Self, Response> {
+    async fn from_request(request: Request, host: &Host) -> Result<Self, Response> {
         let access = request.extensions().get().cloned();
         let read = tokio::select! {
             biased;
-            () = over(access.unwrap_or(Access::Host), now) => {
-                let detail = "the token expired before the request had all come";
+            () = over(host.clone(), access.unwrap_or(Access::Host)) => {
+                let detail = "the token ended before the request had all come";
                 return Err(problem(StatusCode::UNAUTHORIZED, detail));
             }
-            read = Json::<T>::from_request(request, state) => read,
+            read = Json::<T>::from_request(request, host) => read,
         };
         match read {
             Ok(Json(body)) => Ok(Self(body)),
@@ -232,11 +246,24 @@ async fn delete(
     Extension(access): Extension<Access>,
     Reached(name): Reached,
 ) -> Result<Response, HostError> {
-    if !access.may_delete() {
+    if !access.is_host() {
         let detail = "only the host's own token deletes a mind";
         return Ok(problem(StatusCode::FORBIDDEN, detail));
     }
     Ok(Json(host.delete(&name).await?).into_response())
+}
+
+async fn revoke(
+    State(host): State<Host>,
+    Extension(access): Extension<Access>,
+    Body(body): Body<RevokeBody>,
+) -> Result<Response, HostError> {
+    if !access.is_host() {
+        let detail = "only the host's own token revokes one";
+        return Ok(problem(StatusCode::FORBIDDEN, detail));
+    }
+    host.revoke(body.token).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn prompt(
@@ -366,7 +393,7 @@ async fn read(host: &Host, name: &Name, from: u64) -> Result<Vec<Item>, HostErro
 /// was answered or given up once it has told an item that may have ended
 /// it: it never tells text after the items that ended its request. The
 /// step holds what the text said, and a request given up is in no step.
-/// They end when the request's token expires.
+/// They end when the request's token does.
 async fn events(
     State(host): State<Host>,
     Extension(access): Extension<Access>,
@@ -378,6 +405,7 @@ async fn events(
         Err(refused) => return Ok(refused_with(&refused)),
     };
     let told = host.follow(&name).await?;
+    let told_by = host.clone();
     // The history is read once at the start, and again whenever it grew.
     let state = (host, name, after, VecDeque::new(), told, true);
     let events = stream::unfold(
@@ -420,7 +448,7 @@ async fn events(
             }
         },
     );
-    Ok(sse(events.take_until(over(access, now))).into_response())
+    Ok(sse(events.take_until(over(told_by, access))).into_response())
 }
 
 fn sse(
@@ -440,18 +468,18 @@ async fn attach(
         .on_upgrade(move |socket| serve(host, socket, access))
 }
 
-/// How a connection ends whose token expires. Dialling again tells the hand so.
-const EXPIRED: (u16, &str) = (1008, "this hand's token has expired");
+/// How a connection ends whose token does. Dialling again tells the hand why.
+const OVER: (u16, &str) = (1008, "this hand's token is no longer good");
 
 /// Serves one hand's connection: reads its `hello`, joins it to the mind it
 /// names if its token reaches that mind, then carries messages both ways
 /// until either end is gone.
 async fn serve(host: Host, mut socket: WebSocket, access: Access) {
-    let over = over(access.clone(), now);
+    let over = over(host.clone(), access.clone());
     tokio::pin!(over);
     let said = tokio::select! {
         biased;
-        () = &mut over => return close(socket, EXPIRED.0, EXPIRED.1).await,
+        () = &mut over => return close(socket, OVER.0, OVER.1).await,
         said = timeout(host.config().hello_timeout, hello(&mut socket)) => said,
     };
     let hello = match said {
@@ -488,7 +516,7 @@ async fn serve(host: Host, mut socket: WebSocket, access: Access) {
     let last = loop {
         tokio::select! {
             () = stopped(&mut stopping) => break Some((1001, "the host stopped")),
-            () = &mut over => break Some(EXPIRED),
+            () = &mut over => break Some(OVER),
             out = connection.next() => match out {
                 Some(Outgoing::Message(message)) => {
                     let sent = timeout(idle, sink.send(Message::Text(message.encode().into())));
@@ -496,7 +524,7 @@ async fn serve(host: Host, mut socket: WebSocket, access: Access) {
                         sent = sent => if !matches!(sent, Ok(Ok(()))) {
                             break None;
                         },
-                        () = &mut over => break Some(EXPIRED),
+                        () = &mut over => break Some(OVER),
                     }
                 }
                 Some(Outgoing::Close(refusal)) => break Some((refusal.code(), refusal.reason())),
@@ -608,14 +636,15 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn what_a_token_opened_ends_when_it_expires() {
+    /// Opens all that a token good until `until` can leave open, and sees it
+    /// end once `end` is done.
+    async fn all_it_opened_ends(until: Option<u64>, end: impl AsyncFnOnce(Host)) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest as _};
 
         let secret = mensor_api::Token::new("fake-host-token").unwrap();
         let named = "m.3fa9c21b".parse().unwrap();
-        let bearer = mensor_api::mind_token(&secret, &named, Some(now() + 2));
+        let bearer = mensor_api::mind_token(&secret, &named, until);
         let bearer = format!("Bearer {bearer}");
         let config = Config {
             token: Some(secret),
@@ -663,12 +692,30 @@ mod tests {
             Some(Ok(tungstenite::Message::Close(Some(frame)))) => u16::from(frame.code),
             other => panic!("not closed: {other:?}"),
         };
-        let ended = async { tokio::join!(closed(joined), closed(silent), events, prompt) };
-        let (joined, silent, events, prompt) =
-            timeout(Duration::from_secs(10), ended).await.unwrap();
+        // The requests are sent as they are first polled.
+        let end = async {
+            sleep(Duration::from_millis(100)).await;
+            end(host).await;
+        };
+        let all = async { tokio::join!(closed(joined), closed(silent), events, prompt, end) };
+        let (joined, silent, events, prompt, ()) =
+            timeout(Duration::from_secs(10), all).await.unwrap();
         assert_eq!((joined, silent), (1008, 1008));
         assert!(events.starts_with("HTTP/1.1 200"), "{events}");
         assert!(prompt.starts_with("HTTP/1.1 401"), "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn what_a_token_opened_ends_when_it_expires() {
+        all_it_opened_ends(Some(now() + 2), async |_| ()).await;
+    }
+
+    #[tokio::test]
+    async fn what_a_token_opened_ends_when_it_is_revoked() {
+        let revoke = async |host: Host| {
+            host.revoke("m.3fa9c21b".parse().unwrap()).await.unwrap();
+        };
+        all_it_opened_ends(None, revoke).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -679,13 +726,13 @@ mod tests {
             token: "m.3fa9c21b".parse().unwrap(),
             until: Some(12 * 3600),
         };
-        over(access.clone(), clock).await;
+        expired(&access, clock).await;
         assert_eq!(began.elapsed(), Duration::from_hours(12));
 
         // Set back an hour, and then on by two as it waits.
         set.set(set.get().wrapping_sub(3600));
         let clock = || began.elapsed().as_secs().wrapping_add(set.get());
-        let over = over(access, clock);
+        let over = expired(&access, clock);
         tokio::pin!(over);
         assert!(timeout(Duration::from_mins(10), &mut over).await.is_err());
         set.set(3600);

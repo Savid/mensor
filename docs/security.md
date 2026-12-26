@@ -107,8 +107,9 @@ can prompt them. A token for `m`:
 - reaches `m` and all its children: it can prompt and interrupt them,
   release their hands, read their histories, end them, and connect as any
   of their hands, replacing it;
-- deletes none of them: only the host's own does, so that a command that
-  finds a hand's token cannot remove the record of what it did;
+- deletes none of them, and revokes no token: only the host's own does, so
+  that a command that finds a hand's token cannot remove the record of what
+  it did, or shut the other hands out;
 - gets 403 for any other mind, and a hand that uses it for one is closed
   with 4005. `GET /v1/minds` lists only `m`'s, and `PUT` may make a mind `from` only one it reaches;
 - is stored nowhere: a new `MENSOR_TOKEN` ends them all, and one ends by
@@ -123,38 +124,42 @@ can prompt them. A token for `m`:
 time is a number and `s`, `m`, `h` or `d`, from now. Without it a token
 never expires.
 
-A token that has expired gets 401. What it opened ends then too: an event
-stream, and a hand's connection, closed with 1008. The hand dials again, gets
-401 and ends, and so does all it runs: its commands, its clones and its
-harnesses' sessions. So give a hand that is to stay a token that outlasts
-it, or one made without `--expires`.
-
-To bring the hand back, start it as before with a new token: it takes up its
-clones' copies, and its mind records each call it had not answered as
-unknown, one it had done but not yet told of included. Do it while the mind
-is idle: a second hand of the same name replaces the first, and ends what it
-runs. Until then a mind that waits for a call on the hand goes on waiting,
-prompted or not. `POST /v1/minds/{m}/release` lets the hand go instead, and
-its name is then used up.
-
 ### Revoking one
 
 Every token has a name, its first two parts, such as `m.3fa9c21b`. `mensor
 token` tells it on standard error, the host logs it for each hand that dials
-with one, and it is no secret. Start the host again
-with the names of those it is to take no longer:
+with one, and it is no secret. Revoke the token by its name, or give it
+whole, with the host's own:
 
 ```bash
-mensor serve --revoked m.3fa9c21b,n.07d1e4aa
+printf 'authorization: Bearer %s\n' "$MENSOR_TOKEN" |
+  curl -X POST https://mensor.example/v1/tokens/revoke -H @- \
+  -H 'content-type: application/json' -d '{"token": "m.3fa9c21b"}'
 ```
 
-Each then gets 401, and its hands end as above. Every other token is good as
-before: mensor's hands dial again, and each mind carries on from the store,
-so **without `--store` or Postgres the minds are lost**. A model's reply
-under way is asked for again, and paid for twice.
+It is over at once, and for good: the host keeps the name in its store.
+Every other token, and all that runs, is left as it was. A host that keeps its
+histories in memory forgets the name with them when it stops, and the token
+is good again: for such a host use one that expires, or a new `MENSOR_TOKEN`.
 
-The host keeps no list of its own. Leave a name out, and that token is good
-again, so keep each until its token has expired, or for good if it does not.
+### When a token ends
+
+One that has expired or was revoked gets 401. What it opened ends then too:
+an event stream, and a hand's connection, closed with 1008. The hand dials
+again, gets 401 and ends, and so does all it runs: its commands, its clones
+and its harnesses' sessions. So give a hand that is to stay a token that
+outlasts it, or one made without `--expires`. A hand that cannot reach its
+host runs on until it can.
+
+To bring the hand back, start it as before with a new token: it takes up its
+clones' copies, and its mind records each call it had not answered as
+unknown, one it had done but not yet told of included. To change a token
+before it ends, do it while the mind is idle: a second hand of the same name
+replaces the first, and ends what it runs.
+
+Until it is back, a mind that waits for a call on the hand goes on waiting,
+prompted or not. `POST /v1/minds/{m}/release` lets the hand go instead, and
+its name is then used up.
 
 ## Deleted text
 

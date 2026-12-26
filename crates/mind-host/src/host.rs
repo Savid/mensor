@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use mensor_api::{Made, MindStatus, PAGE, Prompted, Token};
+use mensor_api::{Access, Made, MindStatus, PAGE, Prompted, Token, TokenName};
 use mensor_mind::{
     Conflict, Item, MadeFrom, Mind, MindRecord, MindSettings, NoHand, NotOffered, Offered, Origin,
     Report, Settings, State, Store, StoreError, Switch, Unbranched, descent, in_force, offers,
@@ -86,6 +86,8 @@ pub(crate) struct Inner {
     /// The settings minds were made with, by their digest, so that minds
     /// made the same way share one.
     shared: std::sync::Mutex<HashMap<String, Weak<MindSettings>>>,
+    /// The tokens it takes no longer, those the store keeps.
+    revoked: watch::Sender<BTreeSet<TokenName>>,
     /// Whether the host has stopped: every mind's task and hand's
     /// connection ends once it has.
     pub(crate) stopped: watch::Sender<bool>,
@@ -265,8 +267,10 @@ impl Host {
             })
             .collect();
         let listed = Arc::clone(&store);
-        let minds: BTreeMap<Name, Slot> = blocking(move || listed.minds())
-            .await?
+        let (minds, revoked) = blocking(move || Ok((listed.minds()?, listed.revoked()?))).await?;
+        let revoked: Result<_, _> = revoked.iter().map(|token| token.parse()).collect();
+        let revoked = revoked.map_err(|error| StoreError::Backend(format!("{error}")))?;
+        let minds: BTreeMap<Name, Slot> = minds
             .into_iter()
             .map(|record| {
                 let slot = Slot {
@@ -295,6 +299,7 @@ impl Host {
             links: AtomicU64::new(1),
             waits: std::sync::Mutex::default(),
             shared: std::sync::Mutex::new(shared),
+            revoked: watch::Sender::new(revoked),
             stopped: watch::Sender::new(false),
         };
         let host = Self {
@@ -380,6 +385,38 @@ impl Host {
     /// Whether the host has stopped, to wait on.
     pub(crate) fn stopping(&self) -> watch::Receiver<bool> {
         self.inner.stopped.subscribe()
+    }
+
+    /// Takes `token` no longer: what it opened ends at once, and so it stays
+    /// for as long as the store is kept. When the store fails, only until the
+    /// host stops: revoke it again.
+    pub async fn revoke(&self, token: TokenName) -> Result<(), HostError> {
+        let kept = token.to_string();
+        tracing::info!(token = %kept, "a token was revoked");
+        self.inner.revoked.send_modify(|revoked| {
+            revoked.insert(token);
+        });
+        let store = Arc::clone(&self.inner.store);
+        blocking(move || store.revoke(&kept))
+            .await
+            .map_err(HostError::Store)
+    }
+
+    /// Whether `token` was revoked.
+    pub(crate) fn is_revoked(&self, token: &TokenName) -> bool {
+        self.inner.revoked.borrow().contains(token)
+    }
+
+    /// Resolves once the token `access` came by is revoked: never, for the
+    /// host's own.
+    pub(crate) async fn revoking(&self, access: &Access) {
+        if let Access::Root { token, .. } = access {
+            let mut revoked = self.inner.revoked.subscribe();
+            if revoked.wait_for(|all| all.contains(token)).await.is_ok() {
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
     }
 
     /// How many minds are awake: in memory, each with a task. Every other

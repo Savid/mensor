@@ -300,6 +300,13 @@ pub trait Store: Send + Sync {
 
     /// Every mind, parents before their forks.
     fn minds(&self) -> Result<Vec<MindRecord>, StoreError>;
+
+    /// Keeps `token`, the name of a token the host takes no longer. One kept
+    /// already is kept once.
+    fn revoke(&self, token: &str) -> Result<(), StoreError>;
+
+    /// Every name [`revoke`](Store::revoke) was given, in no order.
+    fn revoked(&self) -> Result<Vec<String>, StoreError>;
 }
 
 /// The index a mind starts from in the history `items`: the one its last
@@ -337,6 +344,8 @@ pub struct MemoryStore {
 struct Minds {
     by_name: BTreeMap<Name, Entry>,
     order: Vec<Name>,
+    /// The names of the tokens revoked.
+    revoked: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -550,6 +559,15 @@ impl Store for MemoryStore {
             .iter()
             .map(|name| minds.by_name[name].record.clone())
             .collect())
+    }
+
+    fn revoke(&self, token: &str) -> Result<(), StoreError> {
+        self.lock().revoked.insert(token.to_owned());
+        Ok(())
+    }
+
+    fn revoked(&self) -> Result<Vec<String>, StoreError> {
+        Ok(self.lock().revoked.iter().cloned().collect())
     }
 }
 

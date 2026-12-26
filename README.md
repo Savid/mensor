@@ -231,7 +231,6 @@ model's `cancel` of a call in the background, cancels what runs.
 | `--model` | `claude-opus-5-5` | The model. A `messages:`, `chat:` or `responses:` prefix names its API; without one, Messages if a Claude key is set, else Chat. `--models a,responses:b` adds others a mind may be made with, or a [child](#the-minds-own-tools) given, on any API. |
 | `--effort` | the model's | For `--model` and the models behind its API: `low`, `medium`, `high`, `xhigh` or `max` for Claude. |
 | `--system-file` | none | The system prompt. |
-| `--revoked` | none | A comma list of [tokens](docs/security.md#revoking-one) this host no longer takes, by name, such as `m.3fa9c21b`. |
 | `--max-tokens` | `16000` | Caps one Messages reply, reasoning included: that API needs a cap. Chat and Responses are sent none, so a server's own limit applies. |
 | `--compact-at` | `150000` | Tokens before the mind summarises the conversation and carries on, unless a [trim](#making-a-mind) is enough. `0` never does. |
 | `--trim-keep`, `--trim-at` | none | The [trim](#making-a-mind) of a mind made without one: `--trim-keep` results stay whole, from `--trim-at` tokens, or `--compact-at`'s. See [Long conversations](#long-conversations). |
@@ -336,6 +335,7 @@ as `--trim-keep 8`.
 | `GET /v1/minds/{m}/history?after=` | Up to 512 items from index `after`, and the next cursor. |
 | `GET /v1/minds/{m}/events?after=` | The same as server-sent events, live, plus `writing` events that stream each reply. A reply's text comes before the step that holds it, and no text comes after the items that ended its request. Resume with `after` as the last id plus one. |
 | `GET /v1/minds/{m}/media/{at}/{i}` | The bytes of image `i` of the outcome at index `at`. Its `ETag` is its `sha256`: a private cache may keep it, and asks with `If-None-Match` each time, which a 304 answers. A history and its events describe each image (`mediaType`, `width`, `height`, `bytes`, `sha256`) and never carry it. |
+| `POST /v1/tokens/revoke` | `{"token"}`: takes a [token](docs/security.md#revoking-one) `mensor token` made no longer, by its name, such as `m.3fa9c21b`: 204. Only the host's own token may, else 403. |
 | `GET /v1/attach` | The WebSocket hands dial. |
 
 - `state` is `idle`, `thinking`, `working`, `waiting` (for a hand named in
@@ -345,7 +345,7 @@ as `--trim-keep 8`.
   (with `from`).
 - With `MENSOR_TOKEN`, send `Authorization: Bearer <token>`; `mensor token
   --mind m` makes one for `m` and its children alone, with `--expires 12h`
-  one that ends by itself, and `mensor serve --revoked` takes one back. See
+  one that ends by itself. See
   [docs/security.md](docs/security.md#tokens).
 
 ### Making a mind

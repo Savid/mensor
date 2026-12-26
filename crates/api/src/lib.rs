@@ -218,6 +218,15 @@ pub struct ReleaseBody {
     pub hand: Name,
 }
 
+/// The body of `POST /v1/tokens/revoke`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeBody {
+    /// The token to take no longer, by its name or as a whole. It is never in
+    /// the request's path, which a proxy may log.
+    pub token: TokenName,
+}
+
 /// The most items one answer to `GET /v1/minds/{name}/history` holds. A
 /// reader carries on from the answer's `next` until an answer holds none.
 pub const PAGE: usize = 512;

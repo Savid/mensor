@@ -1958,6 +1958,14 @@ impl Store for StopsAfterFork {
     fn minds(&self) -> Result<Vec<MindRecord>, StoreError> {
         self.inner.minds()
     }
+
+    fn revoke(&self, token: &str) -> Result<(), StoreError> {
+        self.inner.revoke(token)
+    }
+
+    fn revoked(&self) -> Result<Vec<String>, StoreError> {
+        self.inner.revoked()
+    }
 }
 
 #[tokio::test]

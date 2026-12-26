@@ -40,7 +40,7 @@ enum Command {
     ///
     /// It reaches that mind and its children, and no other: give it to
     /// their hands in place of the host's. Its name, the first two of its
-    /// parts, is told on standard error: `mensor serve --revoked` takes it
+    /// parts, is told on standard error: `POST /v1/tokens/revoke` takes it
     /// back by that. A host with a new token refuses every token made from
     /// the old one.
     Token(Token),

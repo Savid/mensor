@@ -69,6 +69,9 @@ const SCHEMA: &str = "
         item TEXT NOT NULL,
         PRIMARY KEY (mind, at)
     ) STRICT, WITHOUT ROWID;
+    CREATE TABLE revoked (
+        token TEXT PRIMARY KEY -- the name of a token the host takes no longer
+    ) STRICT, WITHOUT ROWID;
     CREATE INDEX summaries ON items (mind, at) WHERE kind = 'summary';
     CREATE INDEX knowing ON items (mind, at)
         WHERE kind IN ('summary', 'attached', 'cloned', 'released', 'forked', 'parted',
@@ -192,11 +195,11 @@ impl SqliteStore {
         )?;
         let ours = count(
             "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' \
-             AND name IN ('minds', 'settings', 'items')",
+             AND name IN ('minds', 'settings', 'items', 'revoked')",
         )?;
         if tables == 0 {
             connection.execute_batch(SCHEMA).map_err(backend)?;
-        } else if (tables, ours) != (3, 3) {
+        } else if (tables, ours) != (4, 4) {
             return Err(StoreError::Backend(
                 "the file holds tables this store does not: start from a new file".into(),
             ));
@@ -817,6 +820,22 @@ impl Store for SqliteStore {
                 with_settings(&record, settings)
             })
             .collect()
+    }
+
+    fn revoke(&self, token: &str) -> Result<(), StoreError> {
+        self.lock()
+            .execute("INSERT OR IGNORE INTO revoked (token) VALUES (?1)", [token])
+            .map(|_| ())
+            .map_err(backend)
+    }
+
+    fn revoked(&self) -> Result<Vec<String>, StoreError> {
+        let connection = self.reading();
+        let mut select = connection
+            .prepare("SELECT token FROM revoked")
+            .map_err(backend)?;
+        let rows = select.query_map([], |row| row.get(0)).map_err(backend)?;
+        rows.collect::<Result<_, _>>().map_err(backend)
     }
 }
 

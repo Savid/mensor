@@ -41,12 +41,12 @@ auth "$MENSOR_N_TOKEN" | curl -s $api -H @-                                     
 auth "$MENSOR_N_TOKEN" | curl -s -o /dev/null -w '%{http_code}\n' $api/m -H @-   # 403
 ```
 
-To take a token back, name it, by its first two parts, and make new ones
-for its hands: `up` starts the host again, and each hand whose token
-changed, on the files it had.
+To change a token, revoke the old one and make a new one: `up` makes the
+containers of the hands that held it anew, on the files they had.
 
 ```bash
-export MENSOR_REVOKED="$(echo "$MENSOR_M_TOKEN" | cut -d. -f1,2)"   # a comma list, to keep
+auth "$MENSOR_TOKEN" | curl -X POST 127.0.0.1:7878/v1/tokens/revoke -H @- -H 'content-type: application/json' \
+  -d "{\"token\": \"$(echo "$MENSOR_M_TOKEN" | cut -d. -f1,2)\"}"
 export MENSOR_M_TOKEN="$(docker run --rm -e MENSOR_TOKEN mensor-example token --mind m)"
 docker compose up -d
 ```

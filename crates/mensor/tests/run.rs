@@ -337,7 +337,7 @@ fn token(args: &[&str], vars: &[(&str, &str)]) -> std::process::Output {
 }
 
 #[tokio::test]
-async fn a_host_takes_the_tokens_mensor_token_makes_but_for_those_revoked() {
+async fn a_host_takes_the_tokens_mensor_token_makes_until_they_are_revoked_for_good() {
     let host = [("MENSOR_TOKEN", "fake-host-token")];
     let made = |args: &[&str]| {
         let made = token(&[&["--mind", "m"], args].concat(), &host);
@@ -361,25 +361,40 @@ async fn a_host_takes_the_tokens_mensor_token_makes_but_for_those_revoked() {
         let lasts = before + seconds..=now().as_secs() + seconds;
         assert!(lasts.contains(&expires), "{time}: {made}");
     }
+
     let (kept, _) = made(&["--expires", "1h"]);
     let (revoked, name) = made(&[]);
-    let (other, other_name) = made(&[]);
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("mensor.sqlite");
+    let client = client();
+    let serve = async || {
+        let listen = listen();
+        let args = ["--listen", &listen, "--store", store.to_str().unwrap()];
+        let vars = [("ANTHROPIC_API_KEY", "fake-model-key"), host[0]];
+        let running = spawn(env!("CARGO_BIN_EXE_mensor-mind"), &args, &vars);
+        let minds = format!("http://{listen}/v1/minds");
+        until("the host serves", async || {
+            get(&client, &minds, Some(&kept)).await.is_some()
+        })
+        .await;
+        (running, listen, minds)
+    };
+    let (running, listen, minds) = serve().await;
+    assert!(get(&client, &minds, Some(&revoked)).await.is_some());
+    let revoke = async |by: &str| {
+        let url = format!("http://{listen}/v1/tokens/revoke");
+        let asked = client.post(url).bearer_auth(by);
+        let asked = asked.json(&json!({"token": name})).send().await;
+        asked.unwrap().status()
+    };
+    assert_eq!(revoke(&revoked).await, 403);
+    assert_eq!(revoke("fake-host-token").await, 204);
+    assert_eq!(get(&client, &minds, Some(&revoked)).await, None);
+    assert!(get(&client, &minds, Some(&kept)).await.is_some());
 
-    let listen = listen();
-    let names = format!("{name}, {other_name},");
-    let _running = spawn(
-        env!("CARGO_BIN_EXE_mensor-mind"),
-        &["--listen", &listen, "--revoked", &names],
-        &[("ANTHROPIC_API_KEY", "fake-model-key"), host[0]],
-    );
-    let (client, minds) = (client(), format!("http://{listen}/v1/minds"));
-    until("the host serves", async || {
-        get(&client, &minds, Some(&kept)).await.is_some()
-    })
-    .await;
-    for token in [&revoked, &other] {
-        assert_eq!(get(&client, &minds, Some(token)).await, None);
-    }
+    drop(running);
+    let (_running, _, minds) = serve().await;
+    assert_eq!(get(&client, &minds, Some(&revoked)).await, None);
 }
 
 #[test]
@@ -414,19 +429,6 @@ fn refused(args: &[&str], vars: &[(&str, &str)]) -> String {
         .unwrap();
     assert!(!ran.status.success(), "it started");
     String::from_utf8(ran.stderr).unwrap()
-}
-
-#[test]
-fn a_host_refuses_a_revoked_token_it_cannot_read_without_showing_it_and_any_with_no_token() {
-    let host = [
-        ("MENSOR_TOKEN", "fake-host-token"),
-        ("ANTHROPIC_API_KEY", "k"),
-    ];
-    let said = refused(&["--revoked", "m.3fa9c21b, Bearer m.s3cret"], &host);
-    assert!(said.contains("--revoked: a token's name is"), "{said}");
-    assert!(!said.contains("s3cret"), "{said}");
-    let said = refused(&["--revoked", "m.3fa9c21b"], &host[1..]);
-    assert!(said.contains("MENSOR_TOKEN is not set"), "{said}");
 }
 
 /// A Postgres URL nothing answers at, with a password it must never show.

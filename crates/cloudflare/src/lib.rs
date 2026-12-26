@@ -48,7 +48,12 @@ async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response
     }
     given.insert("host", url.host_str().map(str::to_owned));
     let now = Date::now().as_millis() / 1000;
-    match Access::of_request(token.as_ref(), now, |name| given.get(name)?.as_deref()) {
+    match Access::of_request(
+        token.as_ref(),
+        now,
+        |_| false,
+        |name| given.get(name)?.as_deref(),
+    ) {
         Ok(Access::Host) => {}
         Ok(Access::Root { .. }) => {
             return problem(&Problem::new(401, "this host takes no token for one mind"));

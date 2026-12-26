@@ -175,5 +175,5 @@ as new.
 | 4004 | A new mind's name is over 55 bytes | ends |
 | 4005 | Its token was made for another mind | ends |
 
-A connection whose token expires is closed with 1008. The hand dials again,
+A connection whose token expires or is revoked is closed with 1008. The hand dials again,
 as after any other code, and gets 401, which ends it.
