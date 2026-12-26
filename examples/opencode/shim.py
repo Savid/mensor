@@ -59,7 +59,8 @@ async def listen(socket):
         if message["type"] == "call":
             print(f"call {message['id']}: {message['operation']} {json.dumps(message['input'])[:100]}")
             await calls.put(message)
-    print("the mind closed the connection:", socket.close_code)
+    print("the mind closed the connection:", socket.close_code, flush=True)
+    os._exit(1)  # opencode sees its request end
 
 
 @web.middleware

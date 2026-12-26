@@ -41,8 +41,18 @@ auth "$MENSOR_N_TOKEN" | curl -s $api -H @-                                     
 auth "$MENSOR_N_TOKEN" | curl -s -o /dev/null -w '%{http_code}\n' $api/m -H @-   # 403
 ```
 
-Histories live in the volume `store`; a hand's directory and clones live in
-its container. Each container runs mensor as PID 1 with no init, on
+To take a token back, name it, by its first two parts, and make new ones
+for its hands: `up` starts the host again, and each hand whose token
+changed, on the files it had.
+
+```bash
+export MENSOR_REVOKED="$(echo "$MENSOR_M_TOKEN" | cut -d. -f1,2)"   # a comma list, to keep
+export MENSOR_M_TOKEN="$(docker run --rm -e MENSOR_TOKEN mensor-example token --mind m)"
+docker compose up -d
+```
+
+Histories live in the volume `store`, and each hand's directory and clones in
+a volume named for the hand. Each container runs mensor as PID 1 with no init, on
 purpose: an init would hold the token in its environment, where commands
 could read it. So a job a command leaves running, once it exits, stays a
 zombie until its hand ends.

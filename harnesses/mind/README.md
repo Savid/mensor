@@ -48,7 +48,7 @@ ends for a `stop` too.
 | `stop` | | done: the daemon ends; the minds carry on |
 
 `mind` may be left out when the policy names a `default_mind`. Exit codes: 0 done, 2 changed or bound, 3 ended,
-1 error, 64 refused (a name that is not a mind's, no token where the host wants one, a token that is wrong or does
+1 error, 64 refused (a name that is not a mind's, no token where the host wants one, a token the host refuses or that does
 not reach the mind, no such mind, a prompt refused with 409, as when the mind ended first).
 
 A prompt is refused only when the mind does not have it. When no answer said whether it does, the error says that it

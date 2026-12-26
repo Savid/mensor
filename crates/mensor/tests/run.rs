@@ -5,7 +5,7 @@ mod common;
 
 use std::process::Command;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{Running, spawn};
 use mensor_mind::{Item, MindRecord, MindSettings, Store};
@@ -348,12 +348,25 @@ async fn a_host_takes_the_tokens_mensor_token_makes_but_for_those_revoked() {
         assert!(told.ends_with(&format!(" {name}\n")), "{told}");
         (token, name)
     };
+    let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    for (time, seconds) in [
+        ("90s", 90),
+        ("2m", 120),
+        ("12h", 43_200),
+        ("30d", 2_592_000),
+    ] {
+        let before = now().as_secs();
+        let (made, _) = made(&["--expires", time]);
+        let expires: u64 = made.split('.').nth(2).unwrap().parse().unwrap();
+        let lasts = before + seconds..=now().as_secs() + seconds;
+        assert!(lasts.contains(&expires), "{time}: {made}");
+    }
     let (kept, _) = made(&["--expires", "1h"]);
     let (revoked, name) = made(&[]);
     let (other, other_name) = made(&[]);
 
     let listen = listen();
-    let names = format!("{name},{other_name}");
+    let names = format!("{name}, {other_name},");
     let _running = spawn(
         env!("CARGO_BIN_EXE_mensor-mind"),
         &["--listen", &listen, "--revoked", &names],
@@ -401,6 +414,19 @@ fn refused(args: &[&str], vars: &[(&str, &str)]) -> String {
         .unwrap();
     assert!(!ran.status.success(), "it started");
     String::from_utf8(ran.stderr).unwrap()
+}
+
+#[test]
+fn a_host_refuses_a_revoked_token_it_cannot_read_without_showing_it_and_any_with_no_token() {
+    let host = [
+        ("MENSOR_TOKEN", "fake-host-token"),
+        ("ANTHROPIC_API_KEY", "k"),
+    ];
+    let said = refused(&["--revoked", "m.3fa9c21b, Bearer m.s3cret"], &host);
+    assert!(said.contains("--revoked: a token's name is"), "{said}");
+    assert!(!said.contains("s3cret"), "{said}");
+    let said = refused(&["--revoked", "m.3fa9c21b"], &host[1..]);
+    assert!(said.contains("MENSOR_TOKEN is not set"), "{said}");
 }
 
 /// A Postgres URL nothing answers at, with a password it must never show.

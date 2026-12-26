@@ -93,7 +93,8 @@ and `clone_hand` for it, and two minds do not drive it at once, unless
 
 With `MENSOR_TOKEN` set, every request needs `Authorization: Bearer <token>`,
 and a hand sends its own `MENSOR_TOKEN`. The host's reaches every mind;
-give a mind's hands one for it alone:
+give a mind's hands one for it alone, or each hand its own, to revoke
+one without the others:
 
 ```bash
 hand_token="$(mensor token --mind m)"   # MENSOR_TOKEN holds the host's
@@ -124,13 +125,23 @@ never expires.
 
 A token that has expired gets 401. What it opened ends then too: an event
 stream, and a hand's connection, closed with 1008. The hand dials again, gets
-401 and ends, with the commands it runs and its clones, so give a hand
-that is to stay a token that lasts, or none that expires.
+401 and ends, and so does all it runs: its commands, its clones and its
+harnesses' sessions. So give a hand that is to stay a token that outlasts
+it, or one made without `--expires`.
+
+To bring the hand back, start it as before with a new token: it takes up its
+clones' copies, and its mind records each call it had not answered as
+unknown, one it had done but not yet told of included. Do it while the mind
+is idle: a second hand of the same name replaces the first, and ends what it
+runs. Until then a mind that waits for a call on the hand goes on waiting,
+prompted or not. `POST /v1/minds/{m}/release` lets the hand go instead, and
+its name is then used up.
 
 ### Revoking one
 
 Every token has a name, its first two parts, such as `m.3fa9c21b`. `mensor
-token` tells it on standard error, and it is no secret. Start the host again
+token` tells it on standard error, the host logs it for each hand that dials
+with one, and it is no secret. Start the host again
 with the names of those it is to take no longer:
 
 ```bash
@@ -138,9 +149,9 @@ mensor serve --revoked m.3fa9c21b,n.07d1e4aa
 ```
 
 Each then gets 401, and its hands end as above. Every other token is good as
-before: its hands dial again, and each mind carries on from the store, so
-**without `--store` or Postgres the minds are lost**. A model's reply under
-way is asked for again.
+before: mensor's hands dial again, and each mind carries on from the store,
+so **without `--store` or Postgres the minds are lost**. A model's reply
+under way is asked for again, and paid for twice.
 
 The host keeps no list of its own. Leave a name out, and that token is good
 again, so keep each until its token has expired, or for good if it does not.

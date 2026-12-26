@@ -345,7 +345,7 @@ as `--trim-keep 8`.
   (with `from`).
 - With `MENSOR_TOKEN`, send `Authorization: Bearer <token>`; `mensor token
   --mind m` makes one for `m` and its children alone, with `--expires 12h`
-  one that ends by itself, and `--revoked` takes one back. See
+  one that ends by itself, and `mensor serve --revoked` takes one back. See
   [docs/security.md](docs/security.md#tokens).
 
 ### Making a mind

@@ -61,7 +61,7 @@ impl Failure {
             Failure::Exited => "the host has exited".to_owned(),
             Failure::Unreached(why) => format!("the host was not reached: {why}"),
             Failure::Garbled(why) => format!("the host's answer was {why}"),
-            Failure::Status(401, _) => "the token is wrong: the host refused it (401)".to_owned(),
+            Failure::Status(401, why) => format!("the token is refused (401): {why}"),
             Failure::Status(403, _) => "the token does not reach that mind (403)".to_owned(),
             Failure::Status(404, why) => format!("no such mind (404: {why})"),
             Failure::Status(code, why) => format!("the host answered {code}: {why}"),

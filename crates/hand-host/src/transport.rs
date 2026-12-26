@@ -116,10 +116,17 @@ impl std::fmt::Debug for WebSocket {
 
 /// The start of what a refusal's body says, on one line. A host's problem
 /// holds its `detail` word for word, since none needs escaping in JSON; a
-/// proxy's says what it says.
-fn said(body: &[u8]) -> String {
-    let text = String::from_utf8_lossy(body);
+/// proxy's says what it says, but for the hand's own `token`, which it may
+/// have been sent back.
+fn said(body: Option<&[u8]>, token: Option<&str>) -> String {
+    let mut text = String::from_utf8_lossy(body.unwrap_or_default()).into_owned();
+    if let Some(token) = token {
+        text = text.replace(token, "..");
+    }
     let words: Vec<&str> = text.split_whitespace().collect();
+    if words.is_empty() {
+        return "no reason given".into();
+    }
     words.join(" ").chars().take(200).collect()
 }
 
@@ -157,17 +164,15 @@ impl Dial for WebSocket {
                 Ok(Err(tungstenite::Error::Http(response)))
                     if response.status() == StatusCode::UNAUTHORIZED =>
                 {
-                    let said = response.body().as_deref().map(said).unwrap_or_default();
+                    let said = said(response.body().as_deref(), self.token.as_deref());
                     return Err(DialError::Fail(Error::Unauthorized(said)));
                 }
                 Ok(Err(tungstenite::Error::Http(response)))
                     if response.status() == StatusCode::FORBIDDEN =>
                 {
-                    let said = response.body().as_deref().map(said).unwrap_or_default();
+                    let said = said(response.body().as_deref(), self.token.as_deref());
                     return Err(DialError::Fail(if said.contains(NOT_LOCAL) {
                         Error::NotLocal
-                    } else if said.is_empty() {
-                        Error::Forbidden("no reason given".into())
                     } else {
                         Error::Forbidden(said)
                     }));

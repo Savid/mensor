@@ -77,8 +77,8 @@ pub enum Access {
     Host,
     /// One mind and its children, and no other.
     Root {
-        /// The mind's name.
-        root: Name,
+        /// The token's name, which holds the mind's.
+        token: TokenName,
         /// When the token expires, in seconds since 1970, if it does.
         until: Option<u64>,
     },
@@ -89,19 +89,18 @@ impl Access {
     /// reaches at `now`, in seconds since 1970, on a host whose token is
     /// `token`: nothing, unless it carries that token or one made from it as
     /// a bearer token. The error says why.
-    fn of(token: &Token, authorization: Option<&str>, now: u64) -> Result<Self, &'static str> {
+    fn of(token: &Token, authorization: Option<&str>, now: u64) -> Result<Self, String> {
         if authorized(token, authorization) {
             return Ok(Self::Host);
         }
         let (name, until) = made_from(token, authorization).ok_or(NO_TOKEN)?;
         if token.revoked.contains(&name) {
-            return Err("this token was revoked");
+            return Err(format!("the token {name} was revoked"));
         }
         if until.is_some_and(|until| until <= now) {
-            return Err("this token has expired");
+            return Err(format!("the token {name} has expired"));
         }
-        let root = name.root;
-        Ok(Self::Root { root, until })
+        Ok(Self::Root { token: name, until })
     }
 
     /// What a request with these headers, each found by its lowercase name,
@@ -130,7 +129,7 @@ impl Access {
     pub fn reaches(&self, name: &Name) -> bool {
         match self {
             Self::Host => true,
-            Self::Root { root, .. } => name.root() == root.as_str(),
+            Self::Root { token, .. } => name.root() == token.root.as_str(),
         }
     }
 
@@ -394,7 +393,7 @@ mod tests {
         let reaches = |host: &Token, given: &str| Access::of(host, Some(&bearer(given)), 0);
         for made in [made("m", None), made("m", Some(100))] {
             assert!(reaches(&host, &made).is_ok(), "{made}");
-            assert_eq!(reaches(&token("other"), &made), Err(NO_TOKEN));
+            assert_eq!(reaches(&token("other"), &made), Err(NO_TOKEN.into()));
             let mut flipped = made.clone();
             let last = if flipped.ends_with('0') { "1" } else { "0" };
             flipped.replace_range(flipped.len() - 1.., last);
@@ -407,22 +406,28 @@ mod tests {
                 format!("m.3fa9c21b.900.{mac}"),
                 made.to_uppercase(),
                 format!("{made}0"),
+                made[..made.len() - 2].into(),
                 format!("{said}."),
                 said.into(),
                 mac.into(),
             ] {
-                assert_eq!(reaches(&host, &changed), Err(NO_TOKEN), "{changed}");
+                assert_eq!(reaches(&host, &changed), Err(NO_TOKEN.into()), "{changed}");
             }
         }
         // Without its expiry, one that expires is no token for good.
         let expires = made("m", Some(100));
         let forever = expires.replacen(".100.", ".", 1);
-        assert_eq!(reaches(&host, &forever), Err(NO_TOKEN));
-        for given in ["", ".", "m", "m."] {
-            assert_eq!(reaches(&host, given), Err(NO_TOKEN), "{given}");
+        assert_eq!(reaches(&host, &forever), Err(NO_TOKEN.into()));
+        // One that names itself by nothing but its mind, as they once did.
+        let mut nameless = "m.".to_owned();
+        for byte in keyed(&host, "m").finalize().into_bytes() {
+            let _ = write!(nameless, "{byte:02x}");
         }
-        assert_eq!(Access::of(&host, Some(&expires), 0), Err(NO_TOKEN));
-        assert_eq!(Access::of(&host, None, 0), Err(NO_TOKEN));
+        for given in ["", ".", "m", "m.", &nameless] {
+            assert_eq!(reaches(&host, given), Err(NO_TOKEN.into()), "{given}");
+        }
+        assert_eq!(Access::of(&host, Some(&expires), 0), Err(NO_TOKEN.into()));
+        assert_eq!(Access::of(&host, None, 0), Err(NO_TOKEN.into()));
     }
 
     #[test]
@@ -430,7 +435,7 @@ mod tests {
         let made = bearer(&made("m", Some(100)));
         let at = |now| Access::of(&token("s3cret"), Some(&made), now);
         assert_eq!(at(99).unwrap().until(), Some(100));
-        assert_eq!(at(100), Err("this token has expired"));
+        assert_eq!(at(100), Err("the token m.3fa9c21b has expired".into()));
     }
 
     #[test]
@@ -440,10 +445,13 @@ mod tests {
         for named in ["m.3fa9c21b", &revoked] {
             let host = token("s3cret").revoking([named.parse().unwrap()]);
             let reaches = |given: &str| Access::of(&host, Some(&bearer(given)), 0);
-            assert_eq!(reaches(&revoked), Err("this token was revoked"));
+            assert_eq!(
+                reaches(&revoked),
+                Err("the token m.3fa9c21b was revoked".into())
+            );
             assert_eq!(
                 reaches(&made("m", Some(100))),
-                Err("this token was revoked")
+                Err("the token m.3fa9c21b was revoked".into())
             );
             assert!(reaches(&made("n", None)).is_ok());
             let other = TokenName::new(name("m"), 1).unwrap();

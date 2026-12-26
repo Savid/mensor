@@ -11,7 +11,7 @@ use mensor_mind::{
     AllThinking, MAX_IMAGE_BYTES, MIN_IMAGE_BYTES, MemoryStore, MindSettings, MindTool, NoMindTool,
     Settings, Store, Trim,
 };
-use mensor_mind_host::{Config, Host, Model, Provider, Token, TokenName};
+use mensor_mind_host::{Config, Host, Model, NoTokenName, Provider, Token, TokenName};
 use mensor_model::ToolImages;
 use mensor_store_sqlite::SqliteStore;
 use tokio::net::TcpListener;
@@ -28,8 +28,10 @@ pub struct Hosting {
     /// A comma list of the tokens `mensor token` made that this host no
     /// longer takes, each by its name: the first two of its parts, such as
     /// `m.3fa9c21b`. Keep each here until it has expired.
-    #[arg(long, value_delimiter = ',')]
-    revoked: Vec<TokenName>,
+    // Read in `open`: clap shows a value it refuses, and a whole token may be
+    // given for its name.
+    #[arg(long, default_value = "", hide_default_value = true)]
+    revoked: String,
     /// The `SQLite` file that keeps every history. `MENSOR_POSTGRES` names a
     /// Postgres database instead. Without either, nothing outlives this
     /// process.
@@ -193,6 +195,15 @@ fn model_name(said: &str) -> Result<String, String> {
     Ok(said.to_owned())
 }
 
+/// The names of tokens given, split at commas. None is none of them.
+fn names(said: &str) -> Result<Vec<TokenName>, NoTokenName> {
+    let names = said.split(',').map(str::trim);
+    names
+        .filter(|name| !name.is_empty())
+        .map(str::parse)
+        .collect()
+}
+
 /// Some of the mind's own tools.
 #[derive(Clone, Debug)]
 struct Tools(Vec<MindTool>);
@@ -225,9 +236,14 @@ fn tools(said: &str) -> Result<Tools, String> {
 
 /// Opens a host over its store and model, and the address it serves on.
 pub async fn open(hosting: Hosting) -> Result<(Host, TcpListener), String> {
-    let token = token()
-        .and_then(Token::new)
-        .map(|token| token.revoking(hosting.revoked.iter().cloned()));
+    let revoked = names(&hosting.revoked).map_err(|error| format!("--revoked: {error}"))?;
+    let token = token().and_then(Token::new);
+    if token.is_none() && !revoked.is_empty() {
+        return Err(format!(
+            "--revoked names tokens, but {TOKEN} is not set: this host would take anyone"
+        ));
+    }
+    let token = token.map(|token| token.revoking(revoked));
     if token.is_none() && !hosting.listen.ip().is_loopback() {
         return Err(format!(
             "{} is not loopback: set {TOKEN} so that only its holders reach this host",
