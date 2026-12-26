@@ -395,11 +395,12 @@ impl Mind {
     }
 
     /// Has the index hold `name` before its mind starts, so that none runs
-    /// unlisted. Others may be served meanwhile: whether the token of who asks
-    /// is good is looked at again after.
-    async fn indexed(&self, name: &Name) -> std::result::Result<(), Unserved> {
+    /// unlisted. Others may be served meanwhile, and start the mind or end the
+    /// token `access` came by, which is refused then.
+    async fn indexed(&self, name: &Name, access: &Access) -> std::result::Result<(), Unserved> {
         if self.open()?.is_none() {
             index::add(&self.env, name).await?;
+            self.good(access)?;
         }
         Ok(())
     }
@@ -614,8 +615,7 @@ impl Mind {
             close(&server, refused(Refusal::Name));
             return Ok(Response::from_websocket(client)?);
         }
-        self.indexed(&name).await?;
-        self.good(access)?;
+        self.indexed(&name, access).await?;
         self.state.accept_web_socket(&server);
         server.serialize_attachment(Link {
             mind: name,
@@ -826,9 +826,10 @@ impl Mind {
         access: &Access,
         request: Request,
     ) -> std::result::Result<Response, Unserved> {
-        self.nameable(&name).await?;
+        nameable(&name)?;
         let shape = "a prompt is JSON with a text, and may have a key";
         let body: PromptBody = self.body(request, access, shape).await?;
+        self.indexed(&name, access).await?;
         let object = self.start(name)?;
         let prompted = object.borrow_mut().prompt(body.key, body.text);
         let existing = match prompted {
@@ -850,17 +851,6 @@ impl Mind {
         Ok(json(status.status(), &PromptReply { status })?)
     }
 
-    /// Has `name` be that of a mind that is here or may start.
-    async fn nameable(&self, name: &Name) -> std::result::Result<(), Unserved> {
-        // An object's mind starts from nothing, so it has a root name.
-        if !name.is_root() {
-            let detail =
-                "a mind that starts from nothing has no '.' in its name, and at most 55 bytes";
-            return Err(Problem::new(400, detail).into());
-        }
-        self.indexed(name).await
-    }
-
     /// Makes a mind with settings of its own, as `mensor serve` does but from no
     /// other's history, which another object has.
     async fn make(
@@ -869,7 +859,7 @@ impl Mind {
         access: &Access,
         request: Request,
     ) -> std::result::Result<Response, Unserved> {
-        self.nameable(&name).await?;
+        nameable(&name)?;
         let shape = "a mind is made with JSON that may have a model, effort, system and trim";
         let body: MakeBody = self.body(request, access, shape).await?;
         if body.from.is_some() {
@@ -877,19 +867,7 @@ impl Mind {
             return Err(Problem::new(501, detail).into());
         }
         let asked = body.settings();
-        let made = if let Some(object) = self.open()? {
-            let object = object.borrow();
-            // One that was deleted left its name, used up.
-            let default = *object.record().settings == MindSettings::default();
-            if default && object.read(0, 1)? == [Item::Ended] {
-                return Err(Problem::new(409, Conflict::Ended(name).to_string()).into());
-            }
-            if *object.record().settings != asked {
-                let detail = format!("a mind named {name} was made with other settings");
-                return Err(Problem::new(409, detail).into());
-            }
-            Made::Existing
-        } else {
+        if self.open()?.is_none() {
             let settings = self.settings();
             let model = asked.model.as_deref().or(settings.own.model.as_deref());
             offers(
@@ -898,6 +876,20 @@ impl Mind {
                 asked.effort.as_deref(),
             )
             .map_err(|refused| Problem::new(400, refused.to_string()))?;
+            self.indexed(&name, access).await?;
+        }
+        let made = if let Some(object) = self.open()? {
+            let object = object.borrow();
+            // One that was deleted left its name, used up.
+            if object.read(0, 1)? == [Item::Ended] {
+                return Err(Problem::new(409, Conflict::Ended(name).to_string()).into());
+            }
+            if *object.record().settings != asked {
+                let detail = format!("a mind named {name} was made with other settings");
+                return Err(Problem::new(409, detail).into());
+            }
+            Made::Existing
+        } else {
             self.start_with(name.clone(), asked)?;
             Made::Made
         };
@@ -1163,6 +1155,16 @@ async fn follow<S: Storage>(
             }
         }
     }
+}
+
+/// Refuses `name` when no mind may have it that starts from nothing, as an
+/// object's does: it is no root's.
+fn nameable(name: &Name) -> std::result::Result<(), Problem> {
+    if name.is_root() {
+        return Ok(());
+    }
+    let detail = "a mind that starts from nothing has no '.' in its name, and at most 55 bytes";
+    Err(Problem::new(400, detail))
 }
 
 /// A string no other hand has. It marks one hand's memory, and guards

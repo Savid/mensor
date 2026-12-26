@@ -469,10 +469,7 @@ impl<S: Storage> Object<S> {
                     refused = self.deliver(message, &mut cancelled)?;
                 }
                 // The mind ended, and what its own hand was to do goes undone.
-                Output::Close { hand, .. } if hand.as_str() == LOCAL => {
-                    self.mind.detach(&hand);
-                    self.work.clear();
-                }
+                Output::Close { hand, .. } if hand.as_str() == LOCAL => self.work.clear(),
                 Output::Close { hand, refusal } => {
                     self.store(&mut items)?;
                     self.outgoing.push((hand, Outgoing::Close(refusal)));

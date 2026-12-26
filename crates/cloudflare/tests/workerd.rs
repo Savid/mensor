@@ -4,7 +4,7 @@
 //! These tests need Node, and the worker built by `make build-cloudflare`.
 //! `make test-cloudflare` does both. They are ignored otherwise.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -281,7 +281,7 @@ impl Worker {
             .args(["--var", "MENSOR_COMPACT_AT:1000"])
             .args(["--var", "MENSOR_RECOVERY_MS:500"])
             .args(["--var", "MENSOR_IDLE_MS:3000"])
-            .args(["--var", "MENSOR_MODELS:claude-haiku-5-5"])
+            .args(["--var", "MENSOR_MODELS:claude-haiku-5-5,responses:gpt-6.2"])
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -518,6 +518,38 @@ fn config(directory: &Path) -> PathBuf {
     let path = directory.join("wrangler.toml");
     std::fs::write(&path, config).unwrap();
     path
+}
+
+/// How many rows each table that has any holds in the database of `mind`'s
+/// object, which a worker over `directory` keeps.
+fn rows(directory: &Path, mind: &str) -> BTreeMap<String, i64> {
+    let minds = directory.join("state/v3/do/mensor-Mind");
+    let files = std::fs::read_dir(minds).unwrap();
+    for file in files.map(|file| file.unwrap().path()) {
+        if file.extension().is_none_or(|kind| kind != "sqlite") {
+            continue;
+        }
+        let database = rusqlite::Connection::open(file).unwrap();
+        // A name that starts with '_' is one of the platform's own.
+        let listed =
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND substr(name, 1, 1) <> '_'";
+        let mut listed = database.prepare(listed).unwrap();
+        let tables = listed.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        let tables: Vec<String> = tables.map(Result::unwrap).collect();
+        if !tables.iter().any(|table| table == "hand") {
+            continue;
+        }
+        let one = |query: String| database.query_row(&query, [], |row| row.get::<_, i64>(0));
+        let own = format!("SELECT count(*) FROM hand WHERE core LIKE '%\"{mind}\"%'");
+        if one(own).unwrap() == 1 {
+            let counted = tables.into_iter().map(|table| {
+                let count = one(format!("SELECT count(*) FROM {table}")).unwrap();
+                (table, count)
+            });
+            return counted.filter(|(_, count)| *count > 0).collect();
+        }
+    }
+    panic!("no object is that of {mind}");
 }
 
 async fn free_port() -> u16 {
@@ -1197,108 +1229,154 @@ async fn a_token_expires_as_the_mind_works_or_waits_for_its_model() {
     drop(vanished);
 }
 
+/// The names of the minds a list holds.
+fn names(minds: &Value) -> Vec<&str> {
+    let minds = minds.as_array().unwrap().iter();
+    minds.map(|mind| mind["name"].as_str().unwrap()).collect()
+}
+
+/// The model, effort and system prompt of a request to the model.
+fn asked((_, request): (HeaderMap, Value)) -> [Value; 3] {
+    let effort = request["output_config"]["effort"].clone();
+    [request["model"].clone(), effort, request["system"].clone()]
+}
+
+/// A mind's own token, `id` its last part.
+fn token_of(mind: &str, id: &str) -> String {
+    let secret = mensor_api::Token::new(TOKEN).unwrap();
+    mensor_api::mind_token(&secret, &format!("{mind}.{id}").parse().unwrap(), None)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Node and the built worker: run `make test-cloudflare`"]
-async fn minds_are_made_listed_ended_and_deleted() {
+async fn minds_are_made_with_settings_of_their_own_and_listed() {
     let directory = tempfile::tempdir().unwrap();
     let (model, model_url) = Model::serve().await;
     let mut worker = Worker::start(directory.path(), &model_url).await;
-    let nothing = json!({});
 
-    // A mind is made once, with settings of its own that the worker offers.
-    let judge = json!({"model": "claude-haiku-5-5", "effort": "low", "system": "Be a judge."});
-    let made = |status: StatusCode, mind: Value| (status.as_u16(), mind["model"].clone());
-    let put = async |mind: &str, body: &Value| {
-        let (status, mind) = worker
-            .ask("PUT", &format!("minds/{mind}"), TOKEN, body)
-            .await;
-        made(status, mind)
+    // A mind is made once, of what the worker offers.
+    let put = async |mind: &str, body: Value| {
+        let path = format!("minds/{mind}");
+        worker.ask("PUT", &path, TOKEN, &body).await.0.as_u16()
     };
-    assert_eq!(put("judge", &judge).await, (201, json!("claude-haiku-5-5")));
-    assert_eq!(put("judge", &judge).await, (200, json!("claude-haiku-5-5")));
-    assert_eq!(put("judge", &nothing).await.0, 409);
-    assert_eq!(put("x", &json!({"model": "gpt-6.2"})).await.0, 400);
-    assert_eq!(put("x", &json!({"effort": "none"})).await.0, 400);
-    assert_eq!(put("x", &json!({"color": "red"})).await.0, 400);
+    let judge = json!({"model": "claude-haiku-5-5", "effort": "low", "system": "Be a judge."});
+    assert_eq!(put("judge", judge.clone()).await, 201);
+    assert_eq!(put("judge", judge).await, 200);
+    assert_eq!(put("judge", json!({})).await, 409);
+    assert_eq!(put("x", json!({"model": "gpt-5"})).await, 400);
+    assert_eq!(put("x", json!({"effort": "none"})).await, 400);
+    assert_eq!(put("x", json!({"color": "red"})).await, 400);
     let from = json!({"from": {"mind": "judge", "at": 1, "hand": "local"}});
-    assert_eq!(put("x", &from).await.0, 501);
+    assert_eq!(put("x", from).await, 501);
 
+    // It asks as it was made to, and one that a prompt started as the worker says.
     model.then(text("Guilty.")).then(text("Hello."));
     worker.prompt("judge", json!({"text": "Well?"})).await;
     eventually("the judge rests", || worker.idle("judge")).await;
     worker.prompt("a1", json!({"text": "Say hello."})).await;
     eventually("the other rests", || worker.idle("a1")).await;
-    let asked = |index: usize| {
-        let (_, request) = model.request(index);
-        let effort = request["output_config"]["effort"].clone();
-        (request["model"].clone(), effort, request["system"].clone())
-    };
-    let own = (
-        json!("claude-haiku-5-5"),
-        json!("low"),
-        json!("Be a judge."),
-    );
-    assert_eq!(asked(0), own);
-    assert_eq!(asked(1).2, "Be brief.");
+    let own = ["claude-haiku-5-5", "low", "Be a judge."];
+    assert_eq!(asked(model.request(0)), own);
+    assert_eq!(asked(model.request(1))[2], "Be brief.");
+    // A model behind another API is asked there, for which no key is set.
+    assert_eq!(put("gpt", json!({"model": "gpt-6.2"})).await, 201);
+    worker.prompt("gpt", json!({"text": "Say hello."})).await;
+    eventually("the third rests", || worker.idle("gpt")).await;
+    let report = worker.get("gpt", "").await.1["report"].to_string();
+    assert!(report.contains("set OPENAI_API_KEY"), "{report}");
 
-    // Each is listed to whoever reaches it, and one that never started is not.
-    let secret = mensor_api::Token::new(TOKEN).unwrap();
-    let token = mensor_api::mind_token(&secret, &"judge.00000001".parse().unwrap(), None);
-    let names = |minds: &Value| -> Vec<String> {
-        let minds = minds.as_array().unwrap().iter();
-        minds
-            .map(|mind| mind["name"].as_str().unwrap().to_owned())
-            .collect()
-    };
-    let (_, listed) = worker.ask("GET", "minds", TOKEN, &nothing).await;
-    assert_eq!(names(&listed), ["a1", "judge"]);
+    // Each is listed to whoever reaches it, one that its first hand started too.
+    let _phone = Hand::join(&worker, "well", "phone", TOKEN).await;
+    let all = ["a1", "gpt", "judge", "well"];
+    let list = async |token: &str| worker.ask("GET", "minds", token, &json!({})).await;
+    let (_, listed) = list(TOKEN).await;
+    assert_eq!(names(&listed), all);
     assert_eq!(
-        listed[1],
+        listed[2],
         json!({"name": "judge", "origin": "root", "model": "claude-haiku-5-5", "effort": "low",
                "state": "idle", "hands": ["local"], "waiting": [], "watching": [],
                "background": [], "held": 0, "length": 3})
     );
-    let (_, listed) = worker.ask("GET", "minds", &token, &nothing).await;
-    assert_eq!(names(&listed), ["judge"]);
+    let token = token_of("judge", "00000001");
+    assert_eq!(names(&list(&token).await.1), ["judge"]);
+    let revoke = format!("{}/v1/tokens/judge.00000001", worker.url);
+    let revoke = worker.http.delete(revoke).bearer_auth(TOKEN);
+    revoke.send().await.unwrap();
+    assert_eq!(list(&token).await.0, StatusCode::UNAUTHORIZED);
 
     // All of it outlives the runtime.
     worker.kill();
     let worker = Worker::start(directory.path(), &model_url).await;
-    let ask = async |method: &str, path: &str| worker.ask(method, path, TOKEN, &nothing).await;
-    assert_eq!(names(&ask("GET", "minds").await.1), ["a1", "judge"]);
-
-    // Ended mid-turn, a mind lets its hand go, stops asking its model, takes no
-    // prompt and is listed no more.
-    let mut phone = Hand::join(&worker, "judge", "phone", &token).await;
-    model.then_hold();
+    let (_, listed) = worker.ask("GET", "minds", TOKEN, &json!({})).await;
+    assert_eq!(names(&listed), all);
+    model.then(text("Still guilty."));
     worker.prompt("judge", json!({"text": "And now?"})).await;
-    eventually("the model is asked", || async { model.asked() == 3 }).await;
-    assert_eq!(asked(2), own);
-    assert_eq!(ask("DELETE", "minds/judge").await.0, StatusCode::CONFLICT);
-    let (status, ended) = worker
-        .ask("POST", "minds/judge/end", &token, &nothing)
-        .await;
+    eventually("the judge rests again", || worker.idle("judge")).await;
+    assert_eq!(asked(model.request(2)), own);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Node and the built worker: run `make test-cloudflare`"]
+async fn a_mind_that_ends_does_nothing_more_and_is_deleted_whole() {
+    let directory = tempfile::tempdir().unwrap();
+    let (model, model_url) = Model::serve().await;
+    let worker = Worker::start(directory.path(), &model_url).await;
+    let ask = async |method: &str, path: &str| {
+        let (status, answer) = worker.ask(method, path, TOKEN, &json!({})).await;
+        (status.as_u16(), answer)
+    };
+    assert_eq!(ask("PUT", "minds/b2").await.0, 201);
+
+    // It has a file, and images that take more than one row.
+    let token = token_of("a1", "00000001");
+    let mut phone = Hand::join(&worker, "a1", "phone", &token).await;
+    let note = json!({"path": "note.txt", "content": "Hush."});
+    model
+        .then(uses("tu_1", "write", &note))
+        .then(uses("tu_2", "look", &json!({})))
+        .then_hold();
+    worker.prompt("a1", json!({"text": "Look."})).await;
+    let call = phone.hear().await.unwrap();
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let media = [1, 2].map(|of| {
+        json!({"mediaType": "image/png", "width": 512, "height": 512,
+               "data": encode(&picture(of))})
+    });
+    let seen = json!({"type": "result", "id": call["id"], "output": "seen", "media": media});
+    phone.say(&seen).await;
+    assert_eq!(phone.hear().await.unwrap()["type"], "ack");
+    eventually("the model is asked", || async {
+        worker.get("a1", "").await.1["state"] == "thinking"
+    })
+    .await;
+
+    // Ended as its model is asked, it lets its hand go, takes no prompt and is
+    // listed no more.
+    assert_eq!(ask("DELETE", "minds/a1").await.0, 409);
+    let (status, ended) = worker.ask("POST", "minds/a1/end", &token, &json!({})).await;
     assert_eq!((status, &ended["state"]), (StatusCode::OK, &json!("ended")));
     assert_eq!(ended["hands"], json!([]));
     assert_eq!(phone.hear().await, Err(4003));
-    let (status, _) = worker.prompt("judge", json!({"text": "Still?"})).await;
+    let (status, _) = worker.prompt("a1", json!({"text": "Go on."})).await;
     assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(names(&ask("GET", "minds").await.1), ["a1"]);
-    assert_eq!(ask("POST", "minds/judge/end").await.0, StatusCode::OK);
+    assert_eq!(names(&ask("GET", "minds").await.1), ["b2"]);
+    assert_eq!(ask("POST", "minds/a1/end").await.0, 200);
 
     // Deleted, by the worker's own token alone, it leaves its name, used up.
-    let events = worker.http.get(worker.mind("judge", "/events"));
+    let before = rows(directory.path(), "a1");
+    assert!(before["parts"] > 0 && before["files"] == 1, "{before:?}");
+    let events = worker.http.get(worker.mind("a1", "/events"));
     let events = events.bearer_auth(TOKEN).send().await.unwrap();
-    let refused = worker.ask("DELETE", "minds/judge", &token, &nothing).await;
+    let refused = worker.ask("DELETE", "minds/a1", &token, &json!({})).await;
     assert_eq!(refused.0, StatusCode::FORBIDDEN);
-    let (status, left) = ask("DELETE", "minds/judge").await;
-    assert_eq!((status, &left["length"]), (StatusCode::OK, &json!(1)));
-    assert_eq!(left.get("system"), None);
+    assert_eq!(ask("DELETE", "minds/a1").await.0, 200);
     let told = timeout(Duration::from_secs(20), events.text()).await;
     assert!(told.is_ok(), "its event stream ends");
-    assert_eq!(kinds(&worker.history("judge").await), ["ended"]);
-    assert_eq!(ask("PUT", "minds/judge").await.0, StatusCode::CONFLICT);
-    let mut back = Hand::greet(&worker, "judge", "phone", TOKEN).await;
+    assert_eq!(kinds(&worker.history("a1").await), ["ended"]);
+    let left = BTreeMap::from(["hand", "items"].map(|table| (table.to_owned(), 1)));
+    assert_eq!(rows(directory.path(), "a1"), left);
+    assert_eq!(ask("PUT", "minds/a1").await.0, 409);
+    let mut back = Hand::greet(&worker, "a1", "phone", TOKEN).await;
     assert_eq!(back.hear().await, Err(4003));
-    assert_eq!(ask("DELETE", "minds/nobody").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(ask("DELETE", "minds/nobody").await.0, 404);
 }

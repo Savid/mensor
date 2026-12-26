@@ -74,7 +74,7 @@ system has elsewhere, or not at all:
 | `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY` | none | The model's credential, a secret. The API is picked as for [a host's `--model`](../README.md#configuration). |
 | `MENSOR_TOKEN` | none | The bearer token every request needs, a secret. Without it only a loopback `Host` is answered, so a deployed worker refuses every request. |
 | `MENSOR_MODEL` | `claude-opus-5-5` | The model a mind asks, unless it was made with its own. |
-| `MENSOR_MODELS` | none | A comma list of more models a mind may be [made](../README.md#making-a-mind) with, each named as `MENSOR_MODEL` is. |
+| `MENSOR_MODELS` | none | A comma list of more models a mind may be [made](../README.md#making-a-mind) with, each named as `MENSOR_MODEL` is. One whose credential is not set is offered, and its turns fail saying so. |
 | `MENSOR_EFFORT`, `MENSOR_SYSTEM` | none | The effort, for `MENSOR_MODEL` and the models behind its API, and the system prompt, of a mind made without its own. |
 | `MENSOR_FALLBACKS` | on | `off` turns off the API's fallback model for a request Claude declines. |
 | `MENSOR_COMPACT_AT` | `150000` | Tokens before the mind summarises; `0` never does. |
@@ -86,9 +86,10 @@ system has elsewhere, or not at all:
 
 ## The API
 
-[A host's](../README.md#api), but for `model` and `trim`. A mind is made with
-`PUT`, or with the worker's settings by the first prompt or hand to its name,
-and `GET` is 404 until then:
+[A host's](../README.md#api), but for `model` and `trim`. The first prompt or
+hand to a name starts its mind with the worker's settings, and `GET` is 404
+until then. `PUT` first to give it its own, here with `MENSOR_MODELS` set to
+`claude-haiku-5-5`:
 
 ```bash
 curl -X PUT https://mensor.example.workers.dev/v1/minds/judge \

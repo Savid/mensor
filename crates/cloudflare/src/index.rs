@@ -9,8 +9,8 @@
 use mensor_protocol::Name;
 use worker::wasm_bindgen;
 use worker::{
-    DurableObject, Env, Method, Request, Response, Result, SqlStorageValue, State, Stub,
-    console_error, durable_object,
+    DurableObject, Env, Method, Request, Response, Result, SqlStorageValue, State, console_error,
+    durable_object,
 };
 
 /// The binding of the index, as `wrangler.toml` names it, and the one object of
@@ -56,13 +56,10 @@ impl DurableObject for Index {
     }
 }
 
-fn index(env: &Env) -> Result<Stub> {
-    env.durable_object(INDEX)?.get_by_name("index")
-}
-
 async fn ask(env: &Env, method: Method, path: &str) -> Result<Response> {
     let request = Request::new(&format!("https://index/{path}"), method)?;
-    let response = index(env)?.fetch_with_request(request).await?;
+    let index = env.durable_object(INDEX)?.get_by_name("index")?;
+    let response = index.fetch_with_request(request).await?;
     if response.status_code() == 200 {
         return Ok(response);
     }

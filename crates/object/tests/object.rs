@@ -848,53 +848,51 @@ fn a_mind_keeps_what_it_was_made_with_over_what_its_host_says() {
 
 #[test]
 fn a_mind_that_ends_lets_its_hands_go_and_does_nothing_more() {
-    let host = Host::new();
-    let hello = Hello {
-        hand: Name::new("phone").unwrap(),
-        boot: "p".into(),
-        last_id: 0,
-        running: Vec::new(),
-        held: Vec::new(),
-        capabilities: Vec::new(),
-    };
-    host.object
-        .borrow_mut()
-        .attach(hello.clone())
-        .unwrap()
-        .unwrap();
-    let write = |id: &str| uses(id, "write", json!({"path": id, "content": "x"}));
-    host.model.then(vec![write("tu_1"), write("tu_2")]);
-    host.prompt("Write two files.");
-    assert!(now(step(&host.object, &host.capabilities, &host.model)).unwrap());
-    // The host is running the first call as the mind ends, and has the second
-    // still to take.
-    let Some(Work::Call(first)) = host.object.borrow_mut().take() else {
-        panic!("the first call is not run");
-    };
-    host.object.borrow_mut().outgoing();
-    host.object.borrow_mut().end().unwrap();
-    let phone = hello.hand.clone();
-    assert_eq!(
-        host.object.borrow_mut().outgoing(),
-        [(phone, Outgoing::Close(Refusal::Released))]
-    );
-    let ended = host.storage.stored().items;
-    assert_eq!(ended.last(), Some(&Item::Ended));
+    // The host is running a call as the mind ends, or has it still to take.
+    for taken in [true, false] {
+        let host = Host::new();
+        let hello = Hello {
+            hand: Name::new("phone").unwrap(),
+            boot: "p".into(),
+            last_id: 0,
+            running: Vec::new(),
+            held: Vec::new(),
+            capabilities: Vec::new(),
+        };
+        let joined = host.object.borrow_mut().attach(hello.clone()).unwrap();
+        assert_eq!(joined, Ok(()));
+        let write = json!({"path": "a", "content": "x"});
+        host.model.then(vec![uses("tu_1", "write", write)]);
+        host.prompt("Write a file.");
+        assert!(now(step(&host.object, &host.capabilities, &host.model)).unwrap());
+        assert!(host.object.borrow().has_work());
+        let call = taken.then(|| host.object.borrow_mut().take()).flatten();
+        host.object.borrow_mut().outgoing();
+        host.object.borrow_mut().end().unwrap();
+        let phone = hello.hand.clone();
+        assert_eq!(
+            host.object.borrow_mut().outgoing(),
+            [(phone, Outgoing::Close(Refusal::Released))]
+        );
+        assert!(!host.object.borrow().has_work());
+        let ended = host.storage.stored().items;
+        assert_eq!(ended.last(), Some(&Item::Ended));
+        if let Some(Work::Call(call)) = call {
+            let wrote = Reply::Output(json!("wrote it"));
+            host.object.borrow_mut().finished(call.id, wrote).unwrap();
+        }
 
-    host.object
-        .borrow_mut()
-        .finished(first.id, Reply::Output(json!("wrote it")))
-        .unwrap();
-    let host = host.reopened();
-    assert!(!host.object.borrow().has_work());
-    assert_eq!(host.state(), State::Ended);
-    assert_eq!(host.object.borrow().connected(), []);
-    let prompted = host.object.borrow_mut().prompt(None, "Go on.".into());
-    assert!(matches!(prompted, Err(PromptError::Conflict(_))));
-    let joined = host.object.borrow_mut().attach(hello.clone()).unwrap();
-    assert_eq!(joined, Err(Refusal::Released));
-    host.object.borrow_mut().end().unwrap();
-    assert_eq!(host.storage.stored().items, ended);
+        let host = host.reopened();
+        assert_eq!(host.state(), State::Ended);
+        assert_eq!(host.object.borrow().connected(), []);
+        let prompted = host.object.borrow_mut().prompt(None, "Go on.".into());
+        assert!(matches!(prompted, Err(PromptError::Conflict(_))));
+        let joined = host.object.borrow_mut().attach(hello).unwrap();
+        assert_eq!(joined, Err(Refusal::Released));
+        host.object.borrow_mut().end().unwrap();
+        assert!(!host.object.borrow().has_work());
+        assert_eq!(host.storage.stored().items, ended);
+    }
 }
 
 #[test]

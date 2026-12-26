@@ -41,7 +41,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::Serialize;
 use serde_json::Value;
-use worker::{Context, Date, Env, Request, RequestInit, Response, Result, event};
+use worker::{Context, Date, Env, Request, RequestInit, Response, Result, console_error, event};
 
 use mensor_api::{Access, Problem, Token};
 use mensor_protocol::{DETAIL, Name};
@@ -81,7 +81,8 @@ const ASKED_AT_ONCE: usize = 32;
 /// Every mind that `request`, which has `access`, reaches and that has not
 /// ended, as `mensor serve` lists them: what the object of each says of it, but
 /// for its system prompt and its last turn's report. Each object is asked with
-/// the request's own token, as it alone knows whether that was revoked.
+/// the request's own token, as it alone knows whether that was revoked. One
+/// whose history cannot be read is left out, and logged.
 async fn list(env: &Env, access: &Access, request: &Request) -> Result<Response> {
     let names = match access {
         Access::Host => index::names(env).await?,
@@ -95,7 +96,7 @@ async fn list(env: &Env, access: &Access, request: &Request) -> Result<Response>
         let asked = Request::new_with_init(url.as_str(), &init)?;
         let mut answer = reach(env, &name, asked).await?;
         if answer.status_code() != 200 {
-            return Ok(Err(answer));
+            return Ok(Err((name, answer)));
         }
         answer.json::<Value>().await.map(Ok)
     });
@@ -113,8 +114,15 @@ async fn list(env: &Env, access: &Access, request: &Request) -> Result<Response>
                 }
             }
             // It has a name in the index, and did not start.
-            Err(answer) if answer.status_code() == 404 => {}
-            Err(answer) => return Ok(answer),
+            Err((_, answer)) if answer.status_code() == 404 => {}
+            // A mind's own token, revoked.
+            Err((_, answer)) if !access.is_host() => return Ok(answer),
+            Err((name, answer)) => {
+                console_error!(
+                    "the mind {name} is not listed: it answered {}",
+                    answer.status_code()
+                );
+            }
         }
     }
     json(200, &minds)

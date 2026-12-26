@@ -17,9 +17,9 @@ over `crates/object`, its only host, and the hands that dial in. See
   that is set.
 - A name joins the index (`src/index.rs`) before its mind starts
   (`Mind::indexed`), and leaves once the mind has ended. The index says which
-  objects to ask, never what a mind is doing: a list asks each. Asking the index
-  lets other requests in, so do it before a request's body is read, after which
-  its token is looked at again, or look at it again yourself.
+  objects to ask, never what a mind is doing: a list asks each. Ask it last, once
+  nothing else can refuse the request, as a name stays until its mind ends. That
+  lets other requests in: look again after it at whether the mind has started.
 - A workerd test (`tests/workerd.rs`) starts the worker with `--var` values
   made for it, in an environment cleared down to `PATH`, `HOME` and
   `VOLTA_HOME`, with `CI` and `WRANGLER_SEND_METRICS` set, beside a scripted
