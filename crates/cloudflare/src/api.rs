@@ -6,9 +6,17 @@ use mensor_api::{Access, Listed, Problem, TokenName, Writing, media_place};
 use mensor_mind::Item;
 use mensor_protocol::Name;
 
-/// What a request asks of one mind's object.
+/// What a request asks: of one mind's object, all but the first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Route {
+    /// `GET /v1/minds`
+    List,
+    /// `PUT /v1/minds/{name}`
+    Make(Name),
+    /// `POST /v1/minds/{name}/end`
+    End(Name),
+    /// `DELETE /v1/minds/{name}`
+    Delete(Name),
     /// `POST /v1/minds/{name}/prompt`
     Prompt(Name),
     /// `POST /v1/minds/{name}/interrupt`
@@ -30,29 +38,36 @@ pub(crate) enum Route {
 }
 
 impl Route {
-    /// The mind asked about.
-    pub(crate) fn name(&self) -> &Name {
+    /// The mind asked about, if it is one.
+    pub(crate) fn name(&self) -> Option<&Name> {
         match self {
-            Self::Prompt(name)
+            Self::List => None,
+            Self::Make(name)
+            | Self::End(name)
+            | Self::Delete(name)
+            | Self::Prompt(name)
             | Self::Interrupt(name)
             | Self::Status(name)
             | Self::History(name)
             | Self::Events(name)
             | Self::Media(name, _)
             | Self::Attach(name)
-            | Self::Release(name) => name,
-            Self::Revoke(token) => token.mind(),
+            | Self::Release(name) => Some(name),
+            Self::Revoke(token) => Some(token.mind()),
         }
     }
 
     /// Whether `access` reaches what is asked, or the problem it is refused with.
     pub(crate) fn allows(&self, access: &Access) -> Result<(), Problem> {
-        let why = match self {
-            Self::Revoke(_) if !access.is_host() => {
+        let why = match (self, self.name()) {
+            (Self::Revoke(_), _) if !access.is_host() => {
                 "only the host's own token revokes one".to_owned()
             }
-            _ if !access.reaches(self.name()) => {
-                format!("this token does not reach the mind {}", self.name())
+            (Self::Delete(_), _) if !access.is_host() => {
+                "only the host's own token deletes a mind".to_owned()
+            }
+            (_, Some(name)) if !access.reaches(name) => {
+                format!("this token does not reach the mind {name}")
             }
             _ => return Ok(()),
         };
@@ -63,17 +78,12 @@ impl Route {
 /// Reads a request's method and path.
 pub(crate) fn route(method: &str, path: &str) -> Result<Route, Problem> {
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let untaken = || Problem::new(405, format!("{path} takes no {method}"));
     let (name, rest) = match parts[..] {
-        ["v1", "minds"] => {
-            return Err(Problem::new(
-                501,
-                "each mind is an object of its own, and none of them lists the others",
-            ));
-        }
+        ["v1", "minds"] if method == "GET" => return Ok(Route::List),
         ["v1", "minds", name, ref rest @ ..] => (name, rest),
-        ["v1", "tokens", _] if method != "DELETE" => {
-            return Err(Problem::new(405, format!("{path} takes DELETE")));
-        }
+        ["v1", "minds"] => return Err(untaken()),
+        ["v1", "tokens", _] if method != "DELETE" => return Err(untaken()),
         ["v1", "tokens", token] => {
             let token = token.parse::<TokenName>();
             return token
@@ -84,7 +94,10 @@ pub(crate) fn route(method: &str, path: &str) -> Result<Route, Problem> {
     };
     let name = Name::new(name).map_err(|error| Problem::new(404, error.to_string()))?;
     let (allowed, route) = match rest {
+        [] if method == "PUT" => ("PUT", Route::Make(name)),
+        [] if method == "DELETE" => ("DELETE", Route::Delete(name)),
         [] => ("GET", Route::Status(name)),
+        ["end"] => ("POST", Route::End(name)),
         ["prompt"] => ("POST", Route::Prompt(name)),
         ["interrupt"] => ("POST", Route::Interrupt(name)),
         ["history"] => ("GET", Route::History(name)),
@@ -97,7 +110,7 @@ pub(crate) fn route(method: &str, path: &str) -> Result<Route, Problem> {
     if method == allowed {
         Ok(route)
     } else {
-        Err(Problem::new(405, format!("{path} takes {allowed}")))
+        Err(untaken())
     }
 }
 
@@ -121,7 +134,7 @@ mod tests {
     #[test]
     fn what_is_not_served_says_why() {
         let status = |method, path| route(method, path).unwrap_err().status;
-        assert_eq!(status("GET", "/v1/minds"), 501);
+        assert_eq!(status("DELETE", "/v1/minds"), 405);
         assert_eq!(status("GET", "/"), 404);
         assert_eq!(status("GET", "/v1/minds/a1/files"), 404);
         assert_eq!(status("GET", "/v1/minds/not a name"), 404);

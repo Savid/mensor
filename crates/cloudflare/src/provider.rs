@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use futures_util::future::{Either, select};
-use mensor_mind::{ModelError, ModelReply, ModelRequest};
+use mensor_mind::{ModelError, ModelReply, ModelRequest, Offered};
 use mensor_model::{Answer, Api, Config, Exchange, Next};
 use mensor_object::Model;
 use worker::wasm_bindgen::JsValue;
@@ -21,44 +21,73 @@ use worker::{
 /// runs.
 pub(crate) const TIMEOUT: Duration = Duration::from_mins(4);
 
-/// A model behind an HTTP API, or the reason it cannot be asked.
+/// A model the worker offers: its name, and how it is asked, or the reason it
+/// cannot be.
+type Offer = (String, Result<Config, ModelError>);
+
+/// The models the worker offers, each behind an HTTP API, its own first.
 pub(crate) struct Provider<W> {
-    config: Result<Config, ModelError>,
+    offers: Vec<Offer>,
     /// Told the text of a reply as the model writes it: the `seen` of the
     /// request it answers, how many bytes of the text came before, and the
     /// next piece.
     wrote: W,
 }
 
-/// The model the object asks, as `MENSOR_MODEL` names it, with its API if
-/// it says one: Claude Opus 5.5 unless set.
-fn named(env: &Env) -> String {
-    env.var("MENSOR_MODEL")
-        .map_or_else(|_| "claude-opus-5-5".into(), |model| model.to_string())
-}
-
-/// The model the object asks, without its API.
-pub(crate) fn model(env: &Env) -> String {
-    Api::named(&named(env)).1.to_owned()
-}
-
-impl<W: Fn(u64, u64, &str)> Provider<W> {
-    /// The model the object's variables and secrets describe.
-    pub(crate) fn from_env(env: &Env, wrote: W) -> Self {
-        let var = |name: &str| env.var(name).ok().map(|value| value.to_string());
-        let config = Config::from_vars(&named(env), var).map(|mut config| {
-            config.effort = var("MENSOR_EFFORT").filter(|effort| !effort.is_empty());
+/// The models `var` describes: `MENSOR_MODEL`, Claude Opus 5.5 unless set, and
+/// the comma list `MENSOR_MODELS`, each with its API if it says one. As
+/// `mensor serve --effort` does, `MENSOR_EFFORT` goes to the first and to those
+/// behind its API.
+fn offers(var: impl Fn(&str) -> Option<String>) -> Vec<Offer> {
+    let own = var("MENSOR_MODEL").unwrap_or_else(|| "claude-opus-5-5".into());
+    let more = var("MENSOR_MODELS").unwrap_or_default();
+    let more = more.split(',').map(str::trim);
+    let more = more.filter(|named| !named.is_empty());
+    let effort = var("MENSOR_EFFORT").filter(|effort| !effort.is_empty());
+    let mut offers: Vec<Offer> = Vec::new();
+    for named in std::iter::once(own.as_str()).chain(more) {
+        let config = Config::from_vars(named, &var).map(|mut config| {
+            let own = offers.first().map(|(_, own)| own.as_ref());
+            if own.is_none_or(|own| own.is_ok_and(|own| own.api == config.api)) {
+                config.effort.clone_from(&effort);
+            }
             config.fallbacks = var("MENSOR_FALLBACKS").as_deref() != Some("off");
             config.timeout = TIMEOUT;
             config
         });
-        Self { config, wrote }
+        offers.push((Api::named(named).1.to_owned(), config));
+    }
+    offers
+}
+
+fn var(env: &Env) -> impl Fn(&str) -> Option<String> {
+    |name| env.var(name).ok().map(|value| value.to_string())
+}
+
+/// The models a mind may be made with, the worker's own first.
+pub(crate) fn offered(env: &Env) -> Vec<Offered> {
+    let offers = offers(var(env)).into_iter();
+    let offered = offers.map(|(name, config)| Offered {
+        name,
+        efforts: config.ok().and_then(|config| config.api.efforts()),
+    });
+    offered.collect()
+}
+
+impl<W: Fn(u64, u64, &str)> Provider<W> {
+    /// The models the object's variables and secrets describe.
+    pub(crate) fn from_env(env: &Env, wrote: W) -> Self {
+        let offers = offers(var(env));
+        Self { offers, wrote }
     }
 }
 
 impl<W: Fn(u64, u64, &str)> Model for Provider<W> {
     async fn ask(&self, request: &ModelRequest) -> Result<ModelReply, ModelError> {
-        let config = self.config.as_ref().map_err(Clone::clone)?;
+        let asked = request.model.as_deref();
+        let offer = self.offers.iter().find(|(name, _)| asked == Some(name));
+        let (_, config) = offer.unwrap_or(&self.offers[0]);
+        let config = config.as_ref().map_err(Clone::clone)?;
         let mut exchange = Exchange::new(config, request);
         // A summary is no reply, so nobody is told it is being written.
         let mut wrote = |at: u64, text: &str| {
@@ -164,5 +193,32 @@ impl Drop for Aborts {
         if let Some(controller) = self.0.take() {
             controller.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_workers_effort_goes_to_the_models_behind_its_own_api() {
+        let var = |name: &str| {
+            let value = match name {
+                "ANTHROPIC_API_KEY" | "OPENAI_API_KEY" => "key",
+                "MENSOR_MODELS" => "claude-haiku-5-5, responses:gpt-6.2",
+                "MENSOR_EFFORT" => "max",
+                _ => return None,
+            };
+            Some(value.to_owned())
+        };
+        let offers = offers(var).into_iter();
+        let offers = offers.map(|(name, config)| (name, config.unwrap().effort));
+        let max = Some("max".to_owned());
+        let expected = [
+            ("claude-opus-5-5".to_owned(), max.clone()),
+            ("claude-haiku-5-5".to_owned(), max),
+            ("gpt-6.2".to_owned(), None),
+        ];
+        assert_eq!(offers.collect::<Vec<_>>(), expected);
     }
 }

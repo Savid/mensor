@@ -16,7 +16,9 @@
 //! use std::cell::RefCell;
 //!
 //! use mensor_hand::Capabilities;
-//! use mensor_mind::{Block, ModelError, ModelReply, ModelRequest, Settings, Stop, Usage};
+//! use mensor_mind::{
+//!     Block, MindSettings, ModelError, ModelReply, ModelRequest, Settings, Stop, Usage,
+//! };
 //! use mensor_object::{MemoryStorage, Model, Object, step};
 //! use mensor_protocol::Name;
 //!
@@ -34,7 +36,8 @@
 //! let name = Name::new("a1")?;
 //! let storage = MemoryStorage::new();
 //! let settings = Settings::default();
-//! let object = Object::start(name, "boot-1".into(), capabilities.declare(), settings, storage)?;
+//! let (boot, made) = ("boot-1".into(), MindSettings::default());
+//! let object = Object::start(name, boot, made, capabilities.declare(), settings, storage)?;
 //! let object = RefCell::new(object);
 //!
 //! object.borrow_mut().prompt(None, "hi".into())?;

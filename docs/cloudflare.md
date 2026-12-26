@@ -73,8 +73,9 @@ system has elsewhere, or not at all:
 | --- | --- | --- |
 | `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY` | none | The model's credential, a secret. The API is picked as for [a host's `--model`](../README.md#configuration). |
 | `MENSOR_TOKEN` | none | The bearer token every request needs, a secret. Without it only a loopback `Host` is answered, so a deployed worker refuses every request. |
-| `MENSOR_MODEL` | `claude-opus-5-5` | The model every mind asks. |
-| `MENSOR_EFFORT`, `MENSOR_SYSTEM` | none | Its effort and system prompt. |
+| `MENSOR_MODEL` | `claude-opus-5-5` | The model a mind asks, unless it was made with its own. |
+| `MENSOR_MODELS` | none | A comma list of more models a mind may be [made](../README.md#making-a-mind) with, each named as `MENSOR_MODEL` is. |
+| `MENSOR_EFFORT`, `MENSOR_SYSTEM` | none | The effort, for `MENSOR_MODEL` and the models behind its API, and the system prompt, of a mind made without its own. |
 | `MENSOR_FALLBACKS` | on | `off` turns off the API's fallback model for a request Claude declines. |
 | `MENSOR_COMPACT_AT` | `150000` | Tokens before the mind summarises; `0` never does. |
 | `MENSOR_TRIM_KEEP`, `MENSOR_TRIM_AT` | none | The mind's trim, as a host's `--trim-keep` and `--trim-at`. |
@@ -85,13 +86,26 @@ system has elsewhere, or not at all:
 
 ## The API
 
-A host's `prompt`, `interrupt`, `release`, `attach`, `GET /v1/minds/{m}`,
-`history`, `events` and `media`, one mind at a time, and
-`DELETE /v1/tokens/{t}`. A prompt's `key` makes retries safe. The first
-prompt or hand to a name starts its mind, and `GET` is 404 until then. There
-is no `PUT`, `end`, `model`, `trim`, `DELETE` of a mind or `GET /v1/minds`:
-every mind has the worker's settings, and each object knows only itself. A
-mind is offered none of its own tools: it does not fork, run calls in the
+[A host's](../README.md#api), but for `model` and `trim`. A mind is made with
+`PUT`, or with the worker's settings by the first prompt or hand to its name,
+and `GET` is 404 until then:
+
+```bash
+curl -X PUT https://mensor.example.workers.dev/v1/minds/judge \
+  -H "Authorization: Bearer $MENSOR_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"model": "claude-haiku-5-5", "system": "You are a judge."}'
+```
+
+- **It is not made `from` another's history,** which is in another object: 501.
+- **`GET /v1/minds` asks each mind that has not ended,** and so wakes it: one
+  more object holds their names, as Cloudflare lists no objects. It may ask
+  1,000 minds on Cloudflare's free plan and
+  [10,000 on the paid one](https://developers.cloudflare.com/workers/platform/limits/#subrequests),
+  and fails past that.
+- **A deleted mind's text can be restored for 30 days,** by whoever can deploy
+  the worker: [Deleted text](security.md#deleted-text).
+
+A mind is offered none of its own tools: it does not fork, run calls in the
 background or have kin to talk to. A hand's
 [mensor-harness](../harnesses/mensor) gives it other minds.
 
@@ -155,7 +169,6 @@ Its own hand, `local`, has:
   coming, and uses its name up.
 - Following `events` keeps a mind awake, and billed, for as long as the stream
   is open.
-- A mind cannot be deleted, nor its text: only the whole worker can.
 - A connection that says no hello is not closed for it, but costs nothing.
 - The tests run on workerd, Cloudflare's runtime, not on its network. The
   phone's checks above were made there, on a rooted Note10.

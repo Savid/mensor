@@ -1,12 +1,13 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use mensor_hand::{Capabilities, Core, Effect, Limits};
 use mensor_mind::{
-    Conflict, Item, Mind, ModelError, ModelReply, ModelRequest, NoHand, Output, Settings, State,
-    Status,
+    Conflict, Item, Mind, MindRecord, MindSettings, ModelError, ModelReply, ModelRequest, NoHand,
+    Output, Settings, State, Status,
 };
 use mensor_protocol::{
     Call, CallId, CallResult, CapabilityDecl, FromHand, FromMind, Hello, Name, Refusal, Reply,
@@ -16,6 +17,23 @@ use crate::{Storage, StorageError, Stored};
 
 /// The name of the hand an object holds.
 pub const LOCAL: &str = "local";
+
+/// The record of a mind named `name` and made with `made`.
+fn recorded(name: &Name, made: MindSettings) -> MindRecord {
+    MindRecord {
+        settings: Arc::new(made),
+        ..MindRecord::root(name.clone())
+    }
+}
+
+/// What the mind of `record` is told: a host's `settings`, with each of its own
+/// over the host's.
+fn told(settings: Settings, record: &MindRecord) -> Settings {
+    Settings {
+        own: MindSettings::clone(&record.settings).or(&settings.own),
+        ..settings
+    }
+}
 
 fn local() -> Name {
     Name::new(LOCAL).expect("local is a name")
@@ -94,6 +112,7 @@ pub enum PromptError {
 #[derive(Debug)]
 pub struct Object<S> {
     mind: Mind,
+    record: MindRecord,
     hand: Core,
     declared: Vec<CapabilityDecl>,
     storage: S,
@@ -115,7 +134,7 @@ impl<S: Storage> Object<S> {
     /// An object that is opened again is the same hand, with everything it
     /// remembered. Calls it was running when it stopped are lost, and the
     /// mind is told so. `declared` is what the hand can do now, and
-    /// `settings` what the mind is told. `connected` are the hands that dialled
+    /// `settings` what a mind is told but for what it was made with. `connected` are the hands that dialled
     /// in whose connections stayed open since the object was last in memory,
     /// and carried all it gave its host for them, each with the `last_id` of
     /// its hello.
@@ -125,43 +144,55 @@ impl<S: Storage> Object<S> {
         settings: Settings,
         mut storage: S,
     ) -> Result<Option<Self>, StorageError> {
-        let Stored { from, items, hand } = storage.load()?;
+        let Stored {
+            from,
+            items,
+            hand,
+            made,
+        } = storage.load()?;
         let Some(mut hand) = hand else {
             return Ok(None);
         };
         if !hand.interrupted().is_empty() {
             storage.keep(&hand)?;
         }
-        let mut mind = Mind::load(hand.mind().clone(), from, items, settings);
+        let record = recorded(hand.mind(), made);
+        let settings = told(settings, &record);
+        let mut mind = Mind::load(record.name.clone(), from, items, settings);
         for (hand, last_id) in connected {
             mind.resume(hand, *last_id);
         }
-        Self::settled(mind, hand, declared, storage).map(Some)
+        Self::settled(mind, record, hand, declared, storage).map(Some)
     }
 
-    /// Starts an object named `name` in `storage`, which holds none. `boot`
-    /// gives a random string.
+    /// Starts an object named `name` in `storage`, which holds none, its mind made
+    /// with `made`: each setting it leaves out is that of `settings`, as
+    /// [`open`](Self::open) is given it. `boot` is a random string.
     pub fn start(
         name: Name,
         boot: String,
+        made: MindSettings,
         declared: Vec<CapabilityDecl>,
         settings: Settings,
         mut storage: S,
     ) -> Result<Self, StorageError> {
         let hand = Core::new(name.clone(), local(), boot, Limits::default());
-        storage.keep(&hand)?;
-        let mind = Mind::new(name, settings);
-        Self::settled(mind, hand, declared, storage)
+        storage.start(&hand, &made)?;
+        let record = recorded(&name, made);
+        let mind = Mind::new(name, told(settings, &record));
+        Self::settled(mind, record, hand, declared, storage)
     }
 
     fn settled(
         mind: Mind,
+        record: MindRecord,
         hand: Core,
         declared: Vec<CapabilityDecl>,
         storage: S,
     ) -> Result<Self, StorageError> {
         let mut object = Self {
             mind,
+            record,
             hand,
             declared,
             storage,
@@ -177,7 +208,12 @@ impl<S: Storage> Object<S> {
 
     /// The mind's name.
     pub fn name(&self) -> &Name {
-        self.hand.mind()
+        &self.record.name
+    }
+
+    /// The mind, and the settings it was made with.
+    pub fn record(&self) -> &MindRecord {
+        &self.record
     }
 
     /// How many items the history holds.
@@ -349,6 +385,27 @@ impl<S: Storage> Object<S> {
         self.perform(outputs)
     }
 
+    /// Ends the mind, as [`Mind::end`] does: every hand is let go, the object's
+    /// own too, and what the host is doing ends unheard. A mind that has ended
+    /// is left as it is.
+    pub fn end(&mut self) -> Result<(), StorageError> {
+        let outputs = self.mind.end();
+        self.perform(outputs)
+    }
+
+    /// Deletes a mind that has ended, all but its name, which nothing takes
+    /// again: `false`, with nothing deleted, when it has not ended. The storage
+    /// then holds an ended mind of one item, and the host lets this object go
+    /// and [opens](Self::open) that one. `boot` is a new random string.
+    pub fn delete(&mut self, boot: String) -> Result<bool, StorageError> {
+        if self.state() != State::Ended {
+            return Ok(false);
+        }
+        let hand = Core::new(self.name().clone(), local(), boot, Limits::default());
+        self.storage.clear(&hand)?;
+        Ok(true)
+    }
+
     /// Takes the next piece of work. The host does it and reports how it
     /// ended. Work a host takes and never reports is settled when the object
     /// is next opened.
@@ -386,7 +443,7 @@ impl<S: Storage> Object<S> {
     }
 
     /// The hand says hello, and the mind settles every call it waits on.
-    /// The object's own hand is never released, so it is never refused.
+    /// The object's own hand is refused only by a mind that has ended.
     fn settle(&mut self) -> Result<(), StorageError> {
         let hello = self.hand.hello(self.declared.clone());
         let outputs = self.mind.attach(&hello).unwrap_or_default();
@@ -410,6 +467,11 @@ impl<S: Storage> Object<S> {
                 Output::Send { message, .. } => {
                     self.store(&mut items)?;
                     refused = self.deliver(message, &mut cancelled)?;
+                }
+                // The mind ended, and what its own hand was to do goes undone.
+                Output::Close { hand, .. } if hand.as_str() == LOCAL => {
+                    self.mind.detach(&hand);
+                    self.work.clear();
                 }
                 Output::Close { hand, refusal } => {
                     self.store(&mut items)?;

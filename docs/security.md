@@ -193,14 +193,15 @@ reads it again. What is left on the disk depends on the store:
 - **Postgres. The text stays in the database's files** until a vacuum, and
   what is stored after it, have written over it, and in its write-ahead log
   and archives for as long as those are kept.
+- **Cloudflare.** The object keeps the mind's name, and which of its tokens
+  were revoked. **The text can be restored for 30 days**, by code that whoever
+  can deploy the worker puts there, as Cloudflare keeps
+  [each object's past](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api).
 
-On Cloudflare there is no `DELETE`: a mind's text, and the images its hands
-returned, stay for as long as the worker's objects do.
-
-To remove the rest and shrink the files, rewrite them after the delete. For
-SQLite, stop the host and run `sqlite3 FILE VACUUM`. For Postgres, run
-`VACUUM FULL items, minds, settings`, which stops the host's reads and
-writes until it is done.
+To remove the rest from a host's disk and shrink the files, rewrite them after
+the delete. For SQLite, stop the host and run `sqlite3 FILE VACUUM`. For
+Postgres, run `VACUUM FULL items, minds, settings`, which stops the host's
+reads and writes until it is done.
 
 Neither reaches backups, snapshots, replicas, or what a disk keeps of blocks
 it has freed. Nor does a delete reach what a hand's commands wrote where

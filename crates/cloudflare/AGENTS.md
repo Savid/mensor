@@ -15,6 +15,11 @@ over `crates/object`, its only host, and the hands that dial in. See
 - The one alarm is for the mind's work, its wait for a model and the first
   token to expire: set it through `arm`, or `arm_for`, which never puts off one
   that is set.
+- A name joins the index (`src/index.rs`) before its mind starts
+  (`Mind::indexed`), and leaves once the mind has ended. The index says which
+  objects to ask, never what a mind is doing: a list asks each. Asking the index
+  lets other requests in, so do it before a request's body is read, after which
+  its token is looked at again, or look at it again yourself.
 - A workerd test (`tests/workerd.rs`) starts the worker with `--var` values
   made for it, in an environment cleared down to `PATH`, `HOME` and
   `VOLTA_HOME`, with `CI` and `WRANGLER_SEND_METRICS` set, beside a scripted
