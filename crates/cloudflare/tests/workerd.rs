@@ -10,7 +10,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
@@ -30,6 +30,10 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 /// The wrangler that runs the worker. `WRANGLER` names another.
 const WRANGLER: &str = "wrangler@4.160.1";
+
+/// Downloads wrangler before any test runs it: npx downloading it twice at once
+/// writes over the files of one that is already running, which then dies.
+static DOWNLOADED: Once = Once::new();
 
 /// The token the worker under test requires.
 const TOKEN: &str = "token-for-tests";
@@ -219,6 +223,7 @@ struct Worker {
     process: Child,
     url: String,
     http: Client,
+    log: PathBuf,
 }
 
 impl Worker {
@@ -237,14 +242,11 @@ impl Worker {
                 return worker;
             };
             let exited = worker.process.try_wait().ok().flatten();
-            let written = std::fs::read_to_string(directory.join("wrangler.log"));
-            let written = written.unwrap_or_default();
-            let from = written.len().saturating_sub(1500);
-            let said = written.get(from..).unwrap_or(&written);
             eprintln!(
                 "a worker at {} did not start (exited: {exited:?}), and last answered: \
-                 {answered}\nwrangler wrote:\n{said}",
-                worker.url
+                 {answered}\nwrangler wrote:\n{}",
+                worker.url,
+                worker.written()
             );
             worker.kill();
             assert!(Instant::now() < deadline, "the worker did not start");
@@ -255,7 +257,14 @@ impl Worker {
         let port = free_port().await;
         let inspector = free_port().await;
         let wrangler = std::env::var("WRANGLER").unwrap_or_else(|_| WRANGLER.into());
-        let log = std::fs::File::create(directory.join("wrangler.log")).unwrap();
+        DOWNLOADED.call_once(|| {
+            let mut npx = Command::new("npx");
+            npx.args(["--yes", &wrangler, "--version"]);
+            let output = npx.output().expect("npx runs: these tests need Node");
+            assert!(output.status.success(), "wrangler is there: {output:?}");
+        });
+        let path = directory.join("wrangler.log");
+        let log = std::fs::File::create(&path).unwrap();
         let mut command = Command::new("npx");
         command
             .args(["--yes", &wrangler, "dev", "--config"])
@@ -293,9 +302,18 @@ impl Worker {
             http: {
                 // A client built with TLS in it needs its cryptography chosen.
                 let _ = rustls::crypto::ring::default_provider().install_default();
-                Client::new()
+                let client = Client::builder().read_timeout(Duration::from_secs(20));
+                client.build().unwrap()
             },
+            log: path,
         }
+    }
+
+    /// The end of what wrangler wrote.
+    fn written(&self) -> String {
+        let written = std::fs::read_to_string(&self.log).unwrap_or_default();
+        let from = written.len().saturating_sub(1500);
+        written.get(from..).unwrap_or(&written).to_owned()
     }
 
     /// Waits until the worker is up, or says what it last answered.
@@ -394,7 +412,7 @@ impl Hand {
         let mut request = url.into_client_request().unwrap();
         let bearer = format!("Bearer {token}").parse().unwrap();
         request.headers_mut().insert("authorization", bearer);
-        match tokio_tungstenite::connect_async(request).await {
+        match soon(Box::pin(tokio_tungstenite::connect_async(request))).await {
             Ok((socket, _)) => Ok(Self(socket)),
             Err(tungstenite::Error::Http(refused)) => Err(refused.status()),
             Err(error) => panic!("{error}"),
@@ -433,12 +451,15 @@ impl Hand {
                 }
             }
         };
-        timeout(Duration::from_secs(20), heard).await.unwrap()
+        soon(heard).await
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("wrangler wrote:\n{}", self.written());
+        }
         self.kill();
     }
 }
@@ -478,6 +499,12 @@ fn config(directory: &Path) -> PathBuf {
 async fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     listener.local_addr().unwrap().port()
+}
+
+/// What `awaited` comes to, which the runtime does not keep a test waiting for.
+async fn soon<T>(awaited: impl Future<Output = T>) -> T {
+    let within = timeout(Duration::from_secs(20), awaited);
+    within.await.expect("the runtime answers within 20 s")
 }
 
 async fn eventually<F, Fut>(what: &str, mut check: F)
@@ -1025,7 +1052,7 @@ async fn a_hand_elsewhere_works_while_the_object_sleeps() {
     // One that pinged, and then vanished, is found gone.
     let mut laptop = Hand::join(&worker, "a1", "laptop", TOKEN).await;
     laptop.0.send(Message::text("ping")).await.unwrap();
-    let pong = laptop.0.next().await.unwrap().unwrap();
+    let pong = soon(laptop.0.next()).await.unwrap().unwrap();
     assert_eq!(pong, Message::text("pong"));
     let hands = async || worker.get("a1", "").await.1["hands"].clone();
     assert_eq!(hands().await, json!(["laptop", "local", "phone"]));
@@ -1087,7 +1114,11 @@ async fn a_minds_token_opens_that_mind_alone_until_it_ends() {
 
     // A revoked token stays so, and the hand that was left dials again.
     worker.kill();
-    assert!(stays.0.next().await.is_none_or(|heard| heard.is_err()));
+    assert!(
+        soon(stays.0.next())
+            .await
+            .is_none_or(|heard| heard.is_err())
+    );
     let worker = Worker::start(directory.path(), &model_url).await;
     let refused = worker.http.get(worker.mind("a1", "/attach"));
     let refused = refused.bearer_auth(&revoked).send().await.unwrap();
