@@ -1099,10 +1099,24 @@ async fn a_token_expires_as_the_mind_works_or_waits_for_its_model() {
     };
 
     // The model is asked and does not answer, so no alarm comes.
-    model.then_hold();
+    model.then_hold().then_hold();
     worker.prompt("a1", json!({"text": "Think."})).await;
     eventually("the model is asked", || async { model.asked() == 1 }).await;
-    let mut hand = Hand::join(&worker, "a1", "brief", &brief("a1.00000001")).await;
+    let token = brief("a1.00000001");
+    let mut hand = Hand::join(&worker, "a1", "brief", &token).await;
+    let get = |rest: &str| worker.http.get(worker.mind("a1", rest)).bearer_auth(&token);
+    let events = get("/events").send().await.unwrap();
+    while get("").send().await.unwrap().status() == StatusCode::OK {
+        sleep(Duration::from_millis(5)).await;
+    }
+    // Its stream is told nothing from then on.
+    worker.prompt("a1", json!({"text": "Too late."})).await;
+    let told = timeout(Duration::from_secs(20), events.text()).await;
+    let told = told.unwrap().unwrap();
+    assert!(
+        told.contains("Think.") && !told.contains("Too late."),
+        "{told}"
+    );
     assert_eq!(hand.hear().await, Err(1008));
 
     // A hand that vanished never answers the close. Its mind waits for a model
@@ -1111,7 +1125,7 @@ async fn a_token_expires_as_the_mind_works_or_waits_for_its_model() {
     model.push(Scripted::Busy("600"));
     worker.prompt("b2", json!({"text": "Think."})).await;
     sleep(Duration::from_secs(6)).await;
-    assert_eq!(model.asked(), 2, "once for each mind");
+    assert_eq!(model.asked(), 3, "once for each prompt");
     assert_eq!(worker.get("b2", "").await.1["hands"], json!(["local"]));
     drop(vanished);
 }

@@ -1,7 +1,7 @@
 //! One mind and its hands as one Durable Object.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -408,10 +408,14 @@ impl Mind {
         }
     }
 
-    /// Tells everyone following the mind, and forgets those who have gone.
+    /// Tells everyone following the mind, and forgets those who have gone or
+    /// whose token has expired, which nothing else may have seen yet.
     fn tell(&self, told: &Told) {
         let mut watchers = self.watchers.borrow_mut();
-        watchers.retain(|watcher| watcher.told.unbounded_send(told.clone()).is_ok());
+        watchers.retain(|watcher| {
+            watcher.access.good(now(), &BTreeSet::new()).is_ok()
+                && watcher.told.unbounded_send(told.clone()).is_ok()
+        });
     }
 
     /// Tells everyone following the mind the text its model has written
