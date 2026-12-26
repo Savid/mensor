@@ -96,10 +96,11 @@ impl<S: Storage> Object<S> {
     /// mind is told so. `declared` is what the hand can do now, and
     /// `settings` what the mind is told. `connected` are the hands that dialled
     /// in whose connections stayed open since the object was last in memory,
-    /// and carried all it gave its host for them.
+    /// and carried all it gave its host for them, each with the `last_id` of
+    /// its hello.
     pub fn open(
         declared: Vec<CapabilityDecl>,
-        connected: &[Name],
+        connected: &[(Name, CallId)],
         settings: Settings,
         mut storage: S,
     ) -> Result<Option<Self>, StorageError> {
@@ -111,8 +112,8 @@ impl<S: Storage> Object<S> {
             storage.keep(&hand)?;
         }
         let mut mind = Mind::load(hand.mind().clone(), from, items, settings);
-        for hand in connected {
-            mind.resume(hand);
+        for (hand, last_id) in connected {
+            mind.resume(hand, *last_id);
         }
         Self::settled(mind, hand, declared, storage).map(Some)
     }
@@ -163,10 +164,16 @@ impl<S: Storage> Object<S> {
         self.mind.length()
     }
 
-    /// The history from index `from`, `limit` items of it at the most. It
-    /// is read from the storage: the object holds only its end.
+    /// The history from index `from`, `limit` items of it at the most, its
+    /// images without their data, which [`item`](Self::item) gives. It is read
+    /// from the storage: the object holds only its end.
     pub fn read(&self, from: u64, limit: usize) -> Result<Vec<Item>, StorageError> {
         self.storage.read(from, limit)
+    }
+
+    /// The item of the history at index `at`, whole, if it has one.
+    pub fn item(&self, at: u64) -> Result<Option<Item>, StorageError> {
+        self.storage.item(at)
     }
 
     /// What the mind is doing.

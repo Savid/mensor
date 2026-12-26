@@ -133,7 +133,7 @@ impl Host {
 
     /// Opens what `storage` holds, with `connected` hands connected still, or
     /// starts it.
-    fn over(storage: MemoryStorage, files: Rows, boots: u32, connected: &[Name]) -> Self {
+    fn over(storage: MemoryStorage, files: Rows, boots: u32, connected: &[(Name, u64)]) -> Self {
         let capabilities = Capabilities::new().with(Files::new(files.clone()));
         // As the worker gives it: none of the mind's own tools.
         let settings = Settings {
@@ -175,7 +175,7 @@ impl Host {
 
     /// As [`reopened`](Self::reopened), but the connections of these hands
     /// stayed open.
-    fn reopened_with(self, connected: &[Name]) -> Self {
+    fn reopened_with(self, connected: &[(Name, u64)]) -> Self {
         Self::over(self.storage, self.files, self.boots + 1, connected)
     }
 
@@ -714,7 +714,7 @@ fn a_hand_connected_while_the_object_was_out_of_memory_answers_the_call_it_was_s
         "nothing to stay awake for"
     );
 
-    let host = host.reopened_with(&[laptop(0).hand]);
+    let host = host.reopened_with(&[(laptop(0).hand, 0)]);
     assert_eq!(host.state(), State::Working);
     assert_eq!(sent(&host), (vec![], vec![]), "the call is not sent twice");
 
@@ -730,18 +730,30 @@ fn a_hand_connected_while_the_object_was_out_of_memory_answers_the_call_it_was_s
 }
 
 #[test]
-fn a_hand_whose_connection_ended_is_sent_only_what_it_never_read() {
-    for (read, again) in [(0, vec![1]), (1, vec![])] {
-        let host = running_on_the_laptop().reopened();
-        assert_eq!(host.state(), State::Waiting);
-        assert_eq!(host.object.borrow().status().waiting, [laptop(0).hand]);
+fn a_hand_whose_connection_ended_is_waited_for_and_sent_the_call_it_never_read() {
+    let host = running_on_the_laptop().reopened();
+    assert_eq!(host.state(), State::Waiting);
+    assert_eq!(host.object.borrow().status().waiting, [laptop(0).hand]);
+    let joined = host.object.borrow_mut().attach(&laptop(0));
+    assert_eq!(joined, Ok(Ok(())));
+    assert_eq!(sent(&host), (vec![1], vec![]));
+}
 
-        let joined = host.object.borrow_mut().attach(&laptop(read));
-        assert_eq!(joined, Ok(Ok(())));
-        assert_eq!(sent(&host), (again, vec![]));
-        finish(&host, 1);
-        assert_eq!(sent(&host), (vec![], vec![1]));
-    }
+#[test]
+fn a_hand_that_read_calls_of_an_earlier_mind_is_sent_only_later_ones() {
+    // A mind of this name was deleted, and the hand kept running.
+    let read = Hello {
+        last_id: 41,
+        running: Vec::new(),
+        ..laptop(0)
+    };
+    let host = Host::new();
+    assert_eq!(host.object.borrow_mut().attach(&read), Ok(Ok(())));
+    let host = host.reopened_with(&[(read.hand, 41)]);
+    host.model.then(vec![uses("tu_1", "bash", json!({}))]);
+    host.prompt("Run it.");
+    host.run();
+    assert_eq!(sent(&host), (vec![42], vec![]));
 }
 
 #[test]

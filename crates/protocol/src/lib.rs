@@ -34,6 +34,10 @@ pub use name::{InvalidName, Name};
 pub use refusal::Refusal;
 pub use settle::{Plan, Settled, settle};
 
+/// The response header that says why a dial was refused, as the answer's body
+/// does. The body may come after the headers, when a hand reads no more.
+pub const DETAIL: &str = "mensor-detail";
+
 /// The `detail` of the problem a host with no token answers 403 with, to a
 /// request, an attach included, that does not come from its own machine.
 /// A hand tells it from any other 403 by it.

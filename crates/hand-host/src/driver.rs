@@ -220,10 +220,11 @@ impl Driver {
                 Ok(link) => {
                     tracing::info!(%mind, %hand, "connected to the mind's host");
                     failing = None;
+                    let since = Instant::now();
                     let ended = self.serve(link).await;
-                    // A connection the host ends with a refusal was never
-                    // taken: the backoff goes on.
-                    if !matches!(ended, Closed::Refused(_)) {
+                    // One that ended at once, refused or as its mind failed,
+                    // was never of use: the backoff goes on.
+                    if since.elapsed() > self.config.backoff.max {
                         attempt = 0;
                     }
                     ended
@@ -551,6 +552,31 @@ mod tests {
             matches!(&result, Ok(Some(FromHand::Result(result))) if result.id == 1),
             "{result:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hand_whose_connections_end_at_once_dials_less_and_less() {
+        let (dials, mut dialled) = mpsc::unbounded_channel();
+        let (sent, _heard) = mpsc::unbounded_channel();
+        let mind = Arc::new(Mind {
+            answers: tokio::sync::Semaphore::new(1000),
+            dials,
+            sent,
+        });
+        let name = |name| Name::new(name).unwrap();
+        let core = Core::new(name("m"), name("a1"), "boot", Limits::default());
+        let (_hand, task) = start(core, Config::new(mind, Capabilities::new()));
+        // Its mind takes each connection, and drops it.
+        let mut count = 0;
+        let counting = async {
+            while dialled.recv().await.is_some() {
+                count += 1;
+            }
+        };
+        let minute = tokio::time::timeout(Duration::from_mins(1), counting);
+        assert!(minute.await.is_err());
+        assert!((10..40).contains(&count), "{count} dials in a minute");
+        task.abort();
     }
 
     #[tokio::test]

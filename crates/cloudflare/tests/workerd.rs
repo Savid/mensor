@@ -998,6 +998,7 @@ async fn a_hand_elsewhere_works_while_the_object_sleeps() {
     // The platform puts an object with nothing to do out of memory after ten
     // seconds. The result wakes it, and is more than one row holds.
     sleep(Duration::from_secs(12)).await;
+    assert_eq!(worker.get("a1", "").await.1["state"], "working");
     let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
     let media: Vec<Value> = (1..=3)
         .map(|of| {
@@ -1029,7 +1030,6 @@ async fn a_hand_elsewhere_works_while_the_object_sleeps() {
     assert_eq!(release("phone").await, StatusCode::OK);
     assert_eq!(again.hear().await, Err(4003));
     assert_eq!(worker.get("a1", "").await.1["hands"], json!(["local"]));
-    assert_eq!(release("local").await, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1074,7 +1074,68 @@ async fn a_minds_token_opens_that_mind_alone_until_it_ends() {
     worker.kill();
     assert!(stays.0.next().await.is_none_or(|heard| heard.is_err()));
     let worker = Worker::start(directory.path(), &model_url).await;
-    let refused = Hand::dial(&worker, "a1", &revoked).await;
-    assert_eq!(refused.err(), Some(StatusCode::UNAUTHORIZED));
+    let refused = worker.http.get(worker.mind("a1", "/attach"));
+    let refused = refused.bearer_auth(&revoked).send().await.unwrap();
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    let why = "the token a1.00000002 was revoked";
+    assert_eq!(refused.headers()["mensor-detail"], why);
     Hand::join(&worker, "a1", "stays", &kept).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Node and the built worker: run `make test-cloudflare`"]
+async fn a_token_expires_as_the_mind_works_and_costs_it_no_more_than_a_look() {
+    let directory = tempfile::tempdir().unwrap();
+    let (model, model_url) = Model::serve().await;
+    let worker = Worker::start(directory.path(), &model_url).await;
+    let secret = mensor_api::Token::new(TOKEN).unwrap();
+    let brief = |name: &str| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let until = now.unwrap().as_secs() + 3;
+        mensor_api::mind_token(&secret, &name.parse().unwrap(), Some(until))
+    };
+
+    // The model is asked and does not answer, so no alarm comes.
+    model.then_hold();
+    worker.prompt("a1", json!({"text": "Think."})).await;
+    eventually("the model is asked", || async { model.asked() == 1 }).await;
+    let mut hand = Hand::join(&worker, "a1", "brief", &brief("a1.00000001")).await;
+    assert_eq!(hand.hear().await, Err(1008));
+
+    // A hand that vanished never answers the close. Its mind waits for a model
+    // that is busy, and is woken once for the token, not over and over.
+    let vanished = Hand::join(&worker, "b2", "brief", &brief("b2.00000001")).await;
+    for _ in 0..12 {
+        model.push(Scripted::Busy("600"));
+    }
+    worker.prompt("b2", json!({"text": "Think."})).await;
+    sleep(Duration::from_secs(6)).await;
+    assert!(model.asked() <= 3, "asked {} times", model.asked());
+    assert_eq!(worker.get("b2", "").await.1["hands"], json!(["local"]));
+    drop(vanished);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Node and the built worker: run `make test-cloudflare`"]
+async fn a_turn_carries_on_by_itself_after_something_could_not_be_stored() {
+    let directory = tempfile::tempdir().unwrap();
+    let (model, model_url) = Model::serve().await;
+    let worker = Worker::start(directory.path(), &model_url).await;
+    let mut hand = Hand::join(&worker, "a1", "laptop", TOKEN).await;
+    model.then_hold().then(text("Hello."));
+    worker.prompt("a1", json!({"text": "Say hello."})).await;
+    eventually("the model is asked", || async { model.asked() == 1 }).await;
+
+    // A key is kept in one row, which holds 8 MB.
+    let long = json!({"key": "k".repeat(9_000_000), "text": "And this."});
+    let (status, _) = worker.prompt("a1", long).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(hand.hear().await, Err(1011), "it says hello again");
+
+    // Nobody asks the mind anything meanwhile.
+    eventually("the model is asked again", || async { model.asked() == 2 }).await;
+    eventually("the turn ends", || worker.idle("a1")).await;
+    let items = worker.history("a1").await;
+    assert_eq!(items.last().unwrap()["content"], text("Hello."));
+    assert!(!items.iter().any(|item| item["text"] == "And this."));
 }

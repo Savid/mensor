@@ -35,6 +35,7 @@ use serde::Serialize;
 use worker::{Context, Date, Env, Request, Response, Result, event};
 
 use mensor_api::{Access, Problem, Token};
+use mensor_protocol::DETAIL;
 
 /// The binding of the mind objects, as `wrangler.toml` names it.
 const MINDS: &str = "MINDS";
@@ -89,8 +90,9 @@ fn json<T: Serialize>(status: u16, body: &T) -> Result<Response> {
 /// A refusal, as RFC 9457 problem details.
 fn problem(refused: &Problem) -> Result<Response> {
     let mut response = json(refused.status, refused)?;
-    response
-        .headers_mut()
-        .set("content-type", Problem::CONTENT_TYPE)?;
+    let headers = response.headers_mut();
+    headers.set("content-type", Problem::CONTENT_TYPE)?;
+    // A detail that no header may hold is in the body alone.
+    let _ = headers.set(DETAIL, &refused.detail);
     Ok(response)
 }

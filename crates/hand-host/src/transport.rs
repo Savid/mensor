@@ -4,11 +4,13 @@ use std::sync::Once;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use mensor_protocol::{FromHand, FromMind, Hello, MAX_FRAME_BYTES, NOT_LOCAL, Name, Refusal};
+use mensor_protocol::{
+    DETAIL, FromHand, FromMind, Hello, MAX_FRAME_BYTES, NOT_LOCAL, Name, Refusal,
+};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
+use tokio_tungstenite::tungstenite::http::{HeaderValue, Response, StatusCode};
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{self};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
@@ -114,12 +116,14 @@ impl std::fmt::Debug for WebSocket {
     }
 }
 
-/// The start of what a refusal's body says, on one line. A host's problem
-/// holds its `detail` word for word, since none needs escaping in JSON; a
-/// proxy's says what it says, but for the hand's own `token`, which it may
-/// have been sent back.
-fn said(body: Option<&[u8]>, token: Option<&str>) -> String {
-    let mut text = String::from_utf8_lossy(body.unwrap_or_default()).into_owned();
+/// The start of why a dial was refused, on one line: what the host's
+/// [`DETAIL`] says, or else the body. A host's problem holds its `detail` word
+/// for word, since none needs escaping in JSON; a proxy's says what it says,
+/// but for the hand's own `token`, which it may have been sent back.
+fn said(refused: &Response<Option<Vec<u8>>>, token: Option<&str>) -> String {
+    let detail = refused.headers().get(DETAIL).map(HeaderValue::as_bytes);
+    let said = detail.or(refused.body().as_deref());
+    let mut text = String::from_utf8_lossy(said.unwrap_or_default()).into_owned();
     if let Some(token) = token {
         text = text.replace(token, "..");
     }
@@ -145,8 +149,12 @@ impl Dial for WebSocket {
             tls();
             let unusable =
                 |error: &dyn std::fmt::Display| DialError::Fail(Error::Config(error.to_string()));
-            let host = self.url.trim_end_matches('/');
-            let mut request = format!("{host}/v1/minds/{mind}/attach")
+            // Its API's address, `http://` or `https://`, names the host as well.
+            let url = self.url.trim_end_matches('/');
+            let http = url.strip_prefix("http").map(|rest| format!("ws{rest}"));
+            let url = http.as_deref().unwrap_or(url);
+            let path = format!("/v1/minds/{mind}/attach");
+            let mut request = format!("{url}{path}")
                 .into_client_request()
                 .map_err(|error| unusable(&error))?;
             if let Some(token) = &self.token {
@@ -163,13 +171,13 @@ impl Dial for WebSocket {
                 Ok(Err(tungstenite::Error::Http(response)))
                     if response.status() == StatusCode::UNAUTHORIZED =>
                 {
-                    let said = said(response.body().as_deref(), self.token.as_deref());
+                    let said = said(&response, self.token.as_deref());
                     return Err(DialError::Fail(Error::Unauthorized(said)));
                 }
                 Ok(Err(tungstenite::Error::Http(response)))
                     if response.status() == StatusCode::FORBIDDEN =>
                 {
-                    let said = said(response.body().as_deref(), self.token.as_deref());
+                    let said = said(&response, self.token.as_deref());
                     return Err(DialError::Fail(if said.contains(NOT_LOCAL) {
                         Error::NotLocal
                     } else {
@@ -177,6 +185,12 @@ impl Dial for WebSocket {
                     }));
                 }
                 Ok(Err(tungstenite::Error::Url(error))) => return Err(unusable(&error)),
+                Ok(Err(tungstenite::Error::Http(response))) => {
+                    let (status, said) =
+                        (response.status(), said(&response, self.token.as_deref()));
+                    let reason = format!("{status} from {url}{path}: {said}");
+                    return Err(DialError::Retry(reason));
+                }
                 Ok(Err(error)) => return Err(DialError::Retry(error.to_string())),
                 Err(_) => return Err(DialError::Retry("the dial timed out".into())),
             };
@@ -234,6 +248,10 @@ impl Link for Socket {
                         };
                     }
                     Some(Ok(Message::Close(frame))) => {
+                        if let Some(frame) = &frame {
+                            let code = u16::from(frame.code);
+                            tracing::info!(code, reason = %frame.reason, "the mind's host closed the connection");
+                        }
                         let refusal = frame.and_then(|frame| Refusal::from_code(frame.code.into()));
                         return refusal.map_or(Incoming::Closed, Incoming::Refused);
                     }

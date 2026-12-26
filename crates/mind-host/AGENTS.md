@@ -34,8 +34,7 @@ client.
   detaches. A task that rests relies on being the only holder.
 - `guard` (`src/http.rs`) decides what a request reaches, with
   `mensor_api::Access`. A route that names a mind takes the name through
-  `Reached`, never a bare `Path`, and attach checks the hello's mind before
-  `Host::connect`. What a request opened and leaves open, as attach and
+  `Reached`, never a bare `Path`. What a request opened and leaves open, as attach and
   `events` do, ends when its token expires or is revoked: it
   selects on `over`, as `guard` does for each request it lets in. A revoked
   token is refused before the store has kept it, and `Host::revoke` returns

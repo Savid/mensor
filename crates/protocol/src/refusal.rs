@@ -9,7 +9,8 @@ pub enum Refusal {
     Protocol,
     /// The hand names a fork child that is not made yet.
     UnknownMind,
-    /// A newer connection for the same mind and hand took this one's place.
+    /// A newer connection for the same mind and hand took this one's place, or
+    /// the name is of a hand the mind always has.
     Replaced,
     /// The mind released this hand, or has ended and takes none.
     Released,
@@ -45,7 +46,7 @@ impl Refusal {
         match self {
             Self::Protocol => "not a message of the protocol",
             Self::UnknownMind => "no mind of that name yet",
-            Self::Replaced => "a newer connection has this mind and hand",
+            Self::Replaced => "another hand of this name is connected to the mind",
             Self::Released => "the mind released this hand, or has ended",
             Self::Name => "a new mind's name has no '.' and is at most 55 bytes",
         }

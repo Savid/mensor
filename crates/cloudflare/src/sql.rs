@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use mensor_api::TokenName;
 use mensor_hand::{Core, FileSystem, FsFuture};
 use mensor_mind::Item;
-use mensor_object::{Storage, StorageError, Stored, rows};
+use mensor_object::{Storage, StorageError, Stored, rows, tail};
 use worker::{
     Date, SqlStorage, SqlStorageValue, State,
     js_sys::{Function, Reflect},
@@ -189,11 +189,11 @@ impl<D: Database> SqlStore<D> {
     ) -> Result<Vec<Item>, StorageError> {
         let query = format!("SELECT item, at, parts FROM items {chosen}");
         let rows = self.db.run(&query, bindings).map_err(StorageError)?;
-        rows.into_iter().map(|row| self.item(row)).collect()
+        rows.into_iter().map(|row| self.whole(row)).collect()
     }
 
     /// The item of a row, with its other parts.
-    fn item(&self, row: Vec<SqlStorageValue>) -> Result<Item, StorageError> {
+    fn whole(&self, row: Vec<SqlStorageValue>) -> Result<Item, StorageError> {
         let mut row = row.into_iter();
         let mut written = text(row.next()).map_err(StorageError)?;
         if let (Some(at), Some(SqlStorageValue::Integer(1..))) = (row.next(), row.next()) {
@@ -225,7 +225,7 @@ impl<D: Database> Storage for SqlStore<D> {
             Some(Item::Summary { from, .. }) => *from,
             _ => 0,
         };
-        let items = self.read(from, usize::MAX)?;
+        let items = tail(self, from)?;
 
         let hand = self
             .db
@@ -289,12 +289,19 @@ impl<D: Database> Storage for SqlStore<D> {
     }
 
     fn read(&self, from: u64, limit: usize) -> Result<Vec<Item>, StorageError> {
-        let from = i64::try_from(from).unwrap_or(i64::MAX);
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        self.items(
-            "WHERE at >= ? ORDER BY at LIMIT ?",
-            vec![from.into(), limit.into()],
-        )
+        let length = u64::try_from(self.length).unwrap_or(0);
+        // One at a time, so that one item's images at the most are in memory.
+        let read = (from..length).take(limit).map(|at| {
+            let mut item = self.item(at)?;
+            item.iter_mut().for_each(Item::shed_image_data);
+            Ok(item)
+        });
+        read.filter_map(Result::transpose).collect()
+    }
+
+    fn item(&self, at: u64) -> Result<Option<Item>, StorageError> {
+        let at = i64::try_from(at).unwrap_or(i64::MAX);
+        Ok(self.items("WHERE at = ?", vec![at.into()])?.pop())
     }
 
     fn prompt(&self, key: &str) -> Result<Option<String>, StorageError> {
@@ -404,29 +411,41 @@ impl FileSystem for SqlFiles {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::collections::BTreeMap;
 
     use super::*;
 
-    /// The places of the items kept, and the longest an item may be, as a
+    /// The items kept, by their places, and the longest an item may be, as a
     /// Durable Object's `SQLite` refuses a value over 8 MB.
     struct Fake {
-        items: RefCell<Vec<i64>>,
+        items: RefCell<BTreeMap<i64, String>>,
         largest: usize,
     }
 
     impl Database for Fake {
         fn run(
             &self,
-            _query: &str,
+            query: &str,
             bindings: Vec<SqlStorageValue>,
         ) -> Result<Vec<Vec<SqlStorageValue>>, String> {
+            let mut items = self.items.borrow_mut();
             match (bindings.first(), bindings.last()) {
                 (_, Some(SqlStorageValue::String(item))) if item.len() > self.largest => {
                     Err("string or blob too big: SQLITE_TOOBIG".into())
                 }
-                (Some(SqlStorageValue::Integer(at)), _) => {
-                    self.items.borrow_mut().push(*at);
+                (Some(SqlStorageValue::Integer(at)), Some(SqlStorageValue::String(item))) => {
+                    items.insert(*at, item.clone());
                     Ok(Vec::new())
+                }
+                (Some(SqlStorageValue::Integer(at)), _) => {
+                    let found = items.get(at).cloned().into_iter();
+                    Ok(found
+                        .map(|item| vec![item.into(), (*at).into(), 0_i64.into()])
+                        .collect())
+                }
+                _ if query.starts_with("SELECT MAX(at)") => {
+                    let last = items.last_key_value();
+                    Ok(vec![last.map(|(at, _)| (*at).into()).into_iter().collect()])
                 }
                 _ => Ok(Vec::new()),
             }
@@ -460,10 +479,41 @@ mod tests {
         });
         let failed = store.append(&[ended("tu_1".into()), ended("x".repeat(200))]);
         assert!(failed.is_err());
-        assert_eq!(*store.db.items.borrow(), Vec::<i64>::new());
+        assert!(store.db.items.borrow().is_empty());
         // The next append takes the place the failed one did not.
         store.append(&[ended("tu_1".into())]).unwrap();
-        assert_eq!(*store.db.items.borrow(), [0]);
+        assert!(store.db.items.borrow().keys().eq(&[0]));
+    }
+
+    #[test]
+    fn a_history_is_loaded_with_the_images_its_window_shows_alone() {
+        let shown = |call: u64| Item::Outcome {
+            tool_use: format!("tu_{call}"),
+            call: Some(call),
+            outcome: mensor_mind::Outcome::Shown {
+                output: "seen".into(),
+                media: vec![mensor_mind::Image {
+                    bytes: 3,
+                    sha256: "of it".into(),
+                    media: mensor_protocol::Media {
+                        media_type: "image/png".into(),
+                        width: 1,
+                        height: 1,
+                        data: "QUFB".into(),
+                    },
+                }],
+            },
+        };
+        let trimmed = Item::ImagesTrimmed { before: 1 };
+        let mut store = SqlStore::new(Fake {
+            items: RefCell::default(),
+            largest: 1000,
+        });
+        store
+            .append(&[shown(1), shown(2), trimmed.clone()])
+            .unwrap();
+        let loaded = [shown(1).without_image_data(), shown(2), trimmed];
+        assert_eq!(store.load().unwrap().items, loaded);
     }
     #[test]
     fn an_item_too_long_for_a_row_is_cut_between_characters() {

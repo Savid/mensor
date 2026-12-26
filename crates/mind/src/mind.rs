@@ -1202,10 +1202,13 @@ impl Mind {
 
     /// The connection of `hand` outlived the mind in its host's memory: it
     /// is open still, and carried all the mind sent, so the hand says no hello.
-    /// Said of a mind just [loaded](Self::load), before anything else.
-    pub fn resume(&mut self, hand: &Name) {
+    /// `last_id` is the last call it said it had read when it did, which the
+    /// next call is numbered above. Said of a mind just [loaded](Self::load),
+    /// before anything else.
+    pub fn resume(&mut self, hand: &Name, last_id: CallId) {
+        self.read = self.read.max(last_id);
         if let Some(known) = self.hands.get_mut(hand) {
-            known.attached = known.released.is_none();
+            known.attached = true;
         }
     }
 

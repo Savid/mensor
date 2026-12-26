@@ -194,6 +194,9 @@ reads it again. What is left on the disk depends on the store:
   what is stored after it, have written over it, and in its write-ahead log
   and archives for as long as those are kept.
 
+On Cloudflare there is no `DELETE`: a mind's text, and the images its hands
+returned, stay for as long as the worker's objects do.
+
 To remove the rest and shrink the files, rewrite them after the delete. For
 SQLite, stop the host and run `sqlite3 FILE VACUUM`. For Postgres, run
 `VACUUM FULL items, minds, settings`, which stops the host's reads and

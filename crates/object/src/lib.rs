@@ -57,4 +57,4 @@ pub mod rows;
 mod storage;
 
 pub use object::{LOCAL, Model, Object, Outgoing, PromptError, Work, step};
-pub use storage::{MemoryStorage, Storage, StorageError, Stored};
+pub use storage::{MemoryStorage, Storage, StorageError, Stored, tail};

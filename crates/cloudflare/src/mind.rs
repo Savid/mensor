@@ -1,11 +1,12 @@
 //! One mind and its hands as one Durable Object.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use futures_channel::oneshot;
 use futures_util::future::{Either, select};
 use futures_util::{StreamExt, stream};
 use mensor_api::{
@@ -15,13 +16,13 @@ use mensor_api::{
 use mensor_hand::{Capabilities, Files};
 use mensor_mind::{MindRecord, MindSettings, Settings, Trim};
 use mensor_object::{Object, Outgoing, PromptError, Storage, StorageError, step};
-use mensor_protocol::{FromHand, Hello, MAX_FRAME_BYTES, Name, Refusal};
+use mensor_protocol::{CallId, CallResult, FromHand, Hello, MAX_FRAME_BYTES, Name, Refusal};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 // The object's attribute expands to code that names this crate.
 use worker::wasm_bindgen;
 use worker::{
-    Date, DurableObject, Env, Request, Response, Result, State, WebSocket,
+    Date, Delay, DurableObject, Env, Request, Response, Result, State, WebSocket,
     WebSocketIncomingMessage, WebSocketPair, console_error, console_log, durable_object, js_sys,
 };
 
@@ -78,9 +79,8 @@ pub(crate) struct Mind {
     /// Whether this object has set an alarm that is still to fire, so that
     /// it need not set another.
     armed: Cell<bool>,
-    /// Those following the mind, each told what happens in its order, until
-    /// the token it came by ends.
-    watchers: RefCell<Vec<(Access, UnboundedSender<Told>)>>,
+    /// Those following the mind, each until the token it came by ends.
+    watchers: RefCell<Vec<Watcher>>,
     /// Tells the alarm that is working to give up what it waits for.
     stopper: RefCell<Option<UnboundedSender<()>>>,
 }
@@ -145,33 +145,30 @@ impl DurableObject for Mind {
         let Some(link) = Link::of(&socket) else {
             return Ok(());
         };
-        if self.good(&link.access()).is_err() {
+        if self.good(&link.access).is_err() {
             self.hang_up(&socket, OVER);
             return Ok(());
         }
         let message = match &message {
-            WebSocketIncomingMessage::String(text) if text.len() <= MAX_FRAME_BYTES => {
-                FromHand::decode(text).ok()
+            WebSocketIncomingMessage::String(text) if text.len() > MAX_FRAME_BYTES => {
+                self.hang_up(&socket, (1009, "the message is too long"));
+                return Ok(());
             }
-            _ => None,
+            WebSocketIncomingMessage::String(text) => FromHand::decode(text).ok(),
+            WebSocketIncomingMessage::Binary(_) => None,
         };
         let heard = match (link.hand.clone(), message) {
             (None, Some(FromHand::Hello(hello))) => self.joins(&socket, link, &hello).await,
             (Some(hand), Some(FromHand::Result(result))) => {
-                let object = self.known(&link.mind)?;
-                let stored = object.borrow_mut().result(&hand, result);
-                match stored {
-                    Ok(()) => self.after(&object).await.map_err(Unserved::from),
-                    Err(error) => Err(error.into()),
-                }
+                self.answered(&link.mind, &hand, result).await
             }
             _ => {
                 self.hang_up(&socket, refused(Refusal::Protocol));
                 Ok(())
             }
         };
-        if let Err(Unserved::Problem(failed)) = &heard {
-            console_error!("what a hand said was not taken: {}", failed.detail);
+        // Said again once the hand has dialled again.
+        if heard.is_err() {
             self.forget();
         }
         heard.map_err(Into::into)
@@ -184,12 +181,12 @@ impl DurableObject for Mind {
         _reason: String,
         _clean: bool,
     ) -> Result<()> {
-        self.gone(&socket);
+        self.left(&socket);
         Ok(())
     }
 
     async fn websocket_error(&self, socket: WebSocket, _error: worker::Error) -> Result<()> {
-        self.gone(&socket);
+        self.left(&socket);
         Ok(())
     }
 
@@ -216,41 +213,31 @@ struct Link {
     /// The hand, once it has said hello, until its connection ends or another
     /// takes its place.
     hand: Option<Name>,
-    /// The name of the mind's token it came by, and when that expires. None is
-    /// the host's own.
-    token: Option<(String, Option<u64>)>,
+    /// The last call it said it had read then.
+    last_id: CallId,
+    /// What it came by.
+    access: Access,
 }
 
 impl Link {
-    fn new(mind: Name, access: &Access) -> Self {
-        let token = match access {
-            Access::Host => None,
-            Access::Root { token, until } => Some((token.to_string(), *until)),
-        };
-        Self {
-            mind,
-            hand: None,
-            token,
-        }
-    }
-
-    /// What `socket` keeps: nothing, if it is no hand's.
+    /// What `socket` keeps: nothing, once it was closed here.
     fn of(socket: &WebSocket) -> Option<Self> {
         socket.deserialize_attachment().ok().flatten()
     }
-
-    fn access(&self) -> Access {
-        let token = self.token.as_ref();
-        let named = token.and_then(|(name, until)| Some((name.parse().ok()?, *until)));
-        named.map_or(Access::Host, |(token, until)| Access::Root { token, until })
-    }
 }
 
-/// Ends a connection, which is no hand's from now on.
+/// Someone following the mind.
+struct Watcher {
+    access: Access,
+    told: UnboundedSender<Told>,
+    /// Ends the stream as it is dropped, whatever is still to be sent.
+    _open: oneshot::Sender<()>,
+}
+
+/// Ends a connection. The platform names it among those open until the hand
+/// answers, which one that vanished never does: it keeps nothing from now on.
 fn close(socket: &WebSocket, (code, reason): (u16, &str)) {
-    if let Some(link) = Link::of(socket) {
-        let _ = socket.serialize_attachment(Link { hand: None, ..link });
-    }
+    let _ = socket.serialize_attachment(None::<Link>);
     let _ = socket.close(Some(code), Some(reason));
 }
 
@@ -354,7 +341,9 @@ impl Mind {
         }
         let sockets = self.state.get_websockets();
         let links = sockets.iter().filter_map(Link::of);
-        let connected: Vec<Name> = links.filter_map(|link| link.hand).collect();
+        let connected: Vec<(Name, CallId)> = links
+            .filter_map(|link| Some((link.hand?, link.last_id)))
+            .collect();
         let declared = self.capabilities.declare();
         let opened = Object::open(declared, &connected, self.settings(), self.store())?;
         Ok(opened.map(|object| self.hold(object)))
@@ -379,10 +368,12 @@ impl Mind {
     /// Lets go of the mind in memory after its storage failed, so the next
     /// request reads what was really stored. Those following it are cut
     /// off, and follow again from their cursors. So are its hands, which may
-    /// not have been sent what was stored: each says hello again.
+    /// not have been sent what was stored: each says hello again. A wake that
+    /// is working stops, and the next does the work of what was stored.
     fn forget(&self) {
         self.object.replace(None);
         self.watchers.borrow_mut().clear();
+        self.stop_waiting();
         for socket in self.state.get_websockets() {
             self.hang_up(&socket, (1011, "the mind failed"));
         }
@@ -401,12 +392,23 @@ impl Mind {
         self.tell(&Told::Grew);
     }
 
+    /// Whether `object` is the mind in memory still, not one let go of.
+    fn holds(&self, object: &Shared) -> bool {
+        let held = self.object.borrow();
+        held.as_ref().is_some_and(|held| Rc::ptr_eq(held, object))
+    }
+
+    /// Has a wake that is working stop waiting for what it waits for.
+    fn stop_waiting(&self) {
+        if let Some(stopper) = &*self.stopper.borrow() {
+            let _ = stopper.unbounded_send(());
+        }
+    }
+
     /// Tells everyone following the mind, and forgets those who have gone.
     fn tell(&self, told: &Told) {
-        self.watchers.borrow_mut().retain(|(access, watcher)| {
-            access.good(now(), &BTreeSet::new()).is_ok()
-                && watcher.unbounded_send(told.clone()).is_ok()
-        });
+        let mut watchers = self.watchers.borrow_mut();
+        watchers.retain(|watcher| watcher.told.unbounded_send(told.clone()).is_ok());
     }
 
     /// Tells everyone following the mind the text its model has written
@@ -448,12 +450,23 @@ impl Mind {
     /// Ends the connections and event streams whose token has ended.
     fn end_what_is_over(&self) {
         for socket in self.state.get_websockets() {
-            if Link::of(&socket).is_some_and(|link| self.good(&link.access()).is_err()) {
+            if Link::of(&socket).is_some_and(|link| self.good(&link.access).is_err()) {
                 self.hang_up(&socket, OVER);
             }
         }
         let mut watchers = self.watchers.borrow_mut();
-        watchers.retain(|(access, _)| self.good(access).is_ok());
+        watchers.retain(|watcher| self.good(&watcher.access).is_ok());
+    }
+
+    /// Ends what is over within a second of when it is, for as long as this is
+    /// awaited: the alarm does not come while a wake is working.
+    async fn keep_ending(&self) -> std::convert::Infallible {
+        loop {
+            Delay::from(Duration::from_secs(1)).await;
+            if self.next_expiry().is_some_and(|until| until <= now()) {
+                self.end_what_is_over();
+            }
+        }
     }
 
     /// Sets the alarm for the end of `wait`, or of the first token to expire of
@@ -473,8 +486,8 @@ impl Mind {
         let sockets = self.state.get_websockets();
         let links = sockets.iter().filter_map(Link::of);
         let watchers = self.watchers.borrow();
-        let watching = watchers.iter().map(|(access, _)| access.clone());
-        let opened = links.map(|link| link.access()).chain(watching);
+        let watching = watchers.iter().map(|watcher| watcher.access.clone());
+        let opened = links.map(|link| link.access).chain(watching);
         let expires = opened.filter_map(|access| match access {
             Access::Root { until, .. } => until,
             Access::Host => None,
@@ -513,8 +526,19 @@ impl Mind {
             return Err(Problem::new(426, "a hand dials with a WebSocket").into());
         }
         let WebSocketPair { client, server } = WebSocketPair::new()?;
+        // Its mind would start from nothing, so it has a root name.
+        if !name.is_root() {
+            server.accept()?;
+            close(&server, refused(Refusal::Name));
+            return Ok(Response::from_websocket(client)?);
+        }
         self.state.accept_web_socket(&server);
-        server.serialize_attachment(Link::new(name, access))?;
+        server.serialize_attachment(Link {
+            mind: name,
+            hand: None,
+            last_id: 0,
+            access: access.clone(),
+        })?;
         self.arm_for(access).await?;
         Ok(Response::from_websocket(client)?)
     }
@@ -527,10 +551,6 @@ impl Mind {
         link: Link,
         hello: &Hello,
     ) -> std::result::Result<(), Unserved> {
-        if !link.mind.is_root() {
-            self.hang_up(socket, refused(Refusal::Name));
-            return Ok(());
-        }
         let object = self.start(link.mind.clone())?;
         let joined = object.borrow_mut().attach(hello)?;
         if let Err(refusal) = joined {
@@ -540,9 +560,30 @@ impl Mind {
         if let Some((older, _)) = self.link_of(&hello.hand) {
             close(&older, refused(Refusal::Replaced));
         }
-        let hand = Some(hello.hand.clone());
-        socket.serialize_attachment(Link { hand, ..link })?;
-        console_log!("the hand {} joined", hello.hand);
+        let by = match &link.access {
+            Access::Host => "the worker's own".to_owned(),
+            Access::Root { token, .. } => token.to_string(),
+        };
+        let (hand, mind) = (&hello.hand, &link.mind);
+        console_log!("the hand {hand} joined {mind} with the token {by}");
+        socket.serialize_attachment(Link {
+            hand: Some(hello.hand.clone()),
+            last_id: hello.last_id,
+            ..link
+        })?;
+        Ok(self.after(&object).await?)
+    }
+
+    /// Takes a result from `hand`.
+    async fn answered(
+        &self,
+        mind: &Name,
+        hand: &Name,
+        result: CallResult,
+    ) -> std::result::Result<(), Unserved> {
+        let object = self.known(mind)?;
+        let stored = object.borrow_mut().result(hand, result);
+        stored?;
         Ok(self.after(&object).await?)
     }
 
@@ -558,8 +599,27 @@ impl Mind {
 
     /// Ends a connection and tells the mind its hand is gone.
     fn hang_up(&self, socket: &WebSocket, why: (u16, &str)) {
+        if let Some(Link { mind, hand, .. }) = Link::of(socket) {
+            let hand = hand.map_or("a hand yet to say hello".into(), |hand| {
+                format!("the hand {hand}")
+            });
+            console_log!("{hand} of {mind} was closed: {} {}", why.0, why.1);
+        }
         self.gone(socket);
         close(socket, why);
+    }
+
+    /// The connection of a hand ended from its side, or was cut.
+    fn left(&self, socket: &WebSocket) {
+        if let Some(Link {
+            mind,
+            hand: Some(hand),
+            ..
+        }) = Link::of(socket)
+        {
+            console_log!("the hand {hand} of {mind} is gone");
+        }
+        self.gone(socket);
     }
 
     /// Tells the mind that the hand of `socket`, if it is still a hand's, is
@@ -578,10 +638,8 @@ impl Mind {
     async fn after(&self, object: &Shared) -> Result<()> {
         self.send(object);
         // The wake stops waiting for a request the mind gave up, and goes on.
-        if object.borrow().abandoned()
-            && let Some(stopper) = &*self.stopper.borrow()
-        {
-            let _ = stopper.unbounded_send(());
+        if object.borrow().abandoned() {
+            self.stop_waiting();
         }
         self.publish();
         self.wake(object).await
@@ -597,7 +655,7 @@ impl Mind {
             };
             match outgoing {
                 Outgoing::Close(refusal) => self.hang_up(&socket, refused(refusal)),
-                Outgoing::Message(_) if self.good(&link.access()).is_err() => {
+                Outgoing::Message(_) if self.good(&link.access).is_err() => {
                     self.hang_up(&socket, OVER);
                 }
                 Outgoing::Message(message) => {
@@ -654,9 +712,9 @@ impl Mind {
         place: (u64, usize),
         request: &Request,
     ) -> std::result::Result<Response, Unserved> {
-        let items = self.known(name)?.borrow().read(place.0, 1)?;
+        let item = self.known(name)?.borrow().item(place.0)?;
         let if_none_match = request.headers().get("if-none-match")?;
-        let served = mensor_api::image(items.first(), place, if_none_match.as_deref())?;
+        let served = mensor_api::image(item.as_ref(), place, if_none_match.as_deref())?;
         let mut response = match served.bytes {
             Some(bytes) => Response::from_bytes(bytes)?,
             None => Response::empty()?.with_status(304),
@@ -713,9 +771,7 @@ impl Mind {
             self.forget();
             return Err(error.into());
         }
-        if let Some(stopper) = &*self.stopper.borrow() {
-            let _ = stopper.unbounded_send(());
-        }
+        self.stop_waiting();
         self.after(&object).await?;
         self.status(name).await
     }
@@ -768,11 +824,16 @@ impl Mind {
         let object = self.known(name)?;
         self.wake(&object).await?;
         self.arm_for(&access).await?;
-        let (watcher, told) = unbounded();
-        self.watchers.borrow_mut().push((access, watcher));
+        let (sender, told) = unbounded();
+        let (open, ended) = oneshot::channel();
+        self.watchers.borrow_mut().push(Watcher {
+            access,
+            told: sender,
+            _open: open,
+        });
 
         let events = stream::unfold((object, after, told, true, VecDeque::new()), follow);
-        let mut response = Response::from_stream(events)?;
+        let mut response = Response::from_stream(events.take_until(ended))?;
         let headers = response.headers_mut();
         headers.set("content-type", "text/event-stream")?;
         headers.set("cache-control", "no-store")?;
@@ -817,6 +878,10 @@ impl Mind {
         let began = Date::now().as_millis();
         let mut steps = 0;
         let more = loop {
+            // Its storage failed, and what is in memory is not what is stored.
+            if !self.holds(&object) {
+                break Ok(true);
+            }
             let spent = Duration::from_millis(Date::now().as_millis().saturating_sub(began));
             if steps == STEPS_PER_WAKE || spent > WAKE {
                 break Ok(object.borrow().has_work());
@@ -825,12 +890,17 @@ impl Mind {
             // this wake's to stop.
             while stop_signals.try_recv().is_ok() {}
             let stepping = std::pin::pin!(step(&object, &self.capabilities, &model));
-            let stepped = match select(stepping, stop_signals.next()).await {
-                Either::Left((stepped, _)) => stepped,
+            let ending = std::pin::pin!(self.keep_ending());
+            let stepping = select(stepping, ending);
+            // A stop comes first: work on a mind that was let go of is not to be
+            // stored, though it ended at the same time.
+            let stepped = match select(stop_signals.next(), stepping).await {
                 // The turn was interrupted, or a prompt gave up the request:
                 // the object has answered for this work itself, so the wake
                 // stops waiting for it.
-                Either::Right(_) => Ok(true),
+                Either::Left(_) => Ok(true),
+                Either::Right((Either::Left((stepped, _)), _)) => stepped,
+                Either::Right((Either::Right((never, _)), _)) => match never {},
             };
             match stepped {
                 Ok(true) => {

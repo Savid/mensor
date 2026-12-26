@@ -12,13 +12,15 @@ results it holds.
   in memory.
 - With a token, the upgrade needs `Authorization: Bearer <token>`, or gets
   401. Without one, the host answers only a loopback `Host`, and a loopback
-  `Origin` if one is sent, else 403.
+  `Origin` if one is sent, else 403. A refusal says why in its body, and on
+  Cloudflare in the header `mensor-detail` too.
 - A message is a JSON object with a `type`, its fields camelCase. Unknown
   fields are ignored.
 - The hand sends `hello` within 10 s, and the mind sends nothing until it
   has settled it. The hand sends a WebSocket ping every 20 s, and either end
   drops a connection that has been silent for 60 s. A newer connection for a
-  mind and hand replaces the older.
+  mind and hand replaces the older. On Cloudflare the platform keeps the
+  connections, and [neither time is kept](cloudflare.md#limits).
 
 ## Messages
 
@@ -172,7 +174,7 @@ as new.
 | 4001 | Its mind is a fork's child not made yet | dials again, for up to 2 minutes |
 | 4002 | A newer connection has this mind and hand, or the hand is named `local`, which a mind on Cloudflare has of its own | ends |
 | 4003 | Its mind released it, or ended, deleted since or not: no hand of its name joins it again | ends |
-| 4004 | A new mind's name is over 55 bytes | ends |
+| 4004 | A new mind's name is over 55 bytes, or has a `.` where no mind forks, as on Cloudflare | ends |
 
 A hand whose token is for another mind gets 403 as it dials, which ends it. A
 connection whose token expires or is revoked is closed with 1008. The hand dials again,

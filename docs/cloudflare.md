@@ -137,12 +137,16 @@ Its own hand, `local`, has:
 - A file is at most 8 MB, a row. A result may be as large as a hand sends.
 - A mind sends its model at most 8 MB of images, in base64: past that it
   leaves the older out, and all of them when one result alone is more. An
-  object has 128 MB of memory.
+  object has 128 MB of memory, or less, as it may share it with others.
 - A hand whose machine vanished counts as connected until Cloudflare finds
-  its connection dead. It dials again under its name when it is back, or
-  `release` lets it go.
+  its connection dead. **Its call holds the mind meanwhile**: a prompt or an
+  interrupt waits too. It dials again under its name when it is back, or
+  `release` lets it go at once and uses the name up.
 - Following `events` keeps a mind awake, and billed, for as long as the stream
   is open.
+- A mind cannot be deleted, nor its text: only the whole worker can.
+- A token that expires as the mind waits for a busy model has it asked again
+  sooner, once.
 - A connection that says no hello is not closed for it, but costs nothing.
 - All of this is tested on workerd, Cloudflare's runtime, and not on its
   network.

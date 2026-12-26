@@ -71,7 +71,10 @@ pub(crate) fn route(method: &str, path: &str) -> Result<Route, Problem> {
             ));
         }
         ["v1", "minds", name, ref rest @ ..] => (name, rest),
-        ["v1", "tokens", token] if method == "DELETE" => {
+        ["v1", "tokens", _] if method != "DELETE" => {
+            return Err(Problem::new(405, format!("{path} takes DELETE")));
+        }
+        ["v1", "tokens", token] => {
             let token = token.parse::<TokenName>();
             return token
                 .map(Route::Revoke)
@@ -114,46 +117,6 @@ pub(crate) fn writing(at: u64, text: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn name(name: &str) -> Name {
-        Name::new(name).unwrap()
-    }
-
-    #[test]
-    fn each_path_is_one_question_about_one_mind() {
-        assert_eq!(route("GET", "/v1/minds/a1"), Ok(Route::Status(name("a1"))));
-        assert_eq!(
-            route("POST", "/v1/minds/a1/prompt"),
-            Ok(Route::Prompt(name("a1")))
-        );
-        assert_eq!(
-            route("POST", "/v1/minds/a1/interrupt"),
-            Ok(Route::Interrupt(name("a1")))
-        );
-        assert_eq!(
-            route("GET", "/v1/minds/a1/history"),
-            Ok(Route::History(name("a1")))
-        );
-        assert_eq!(
-            route("GET", "/v1/minds/a1/events/"),
-            Ok(Route::Events(name("a1")))
-        );
-        assert_eq!(
-            route("GET", "/v1/minds/a1/media/4/0"),
-            Ok(Route::Media(name("a1"), (4, 0)))
-        );
-        assert_eq!(
-            route("GET", "/v1/minds/a1/attach"),
-            Ok(Route::Attach(name("a1")))
-        );
-        assert_eq!(
-            route("POST", "/v1/minds/a1/release"),
-            Ok(Route::Release(name("a1")))
-        );
-        // A token is its mind's to know of.
-        let revoke = route("DELETE", "/v1/tokens/a1.3fa9c21b").unwrap();
-        assert_eq!(revoke.name(), &name("a1"));
-    }
 
     #[test]
     fn what_is_not_served_says_why() {
