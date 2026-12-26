@@ -319,17 +319,19 @@ impl Worker {
     /// Waits until the worker is up, or says what it last answered.
     ///
     /// Wrangler's port answers before the worker behind it does, and a port
-    /// may be answered by something else altogether. The worker is up once
-    /// it refuses a request in its own words.
+    /// may be answered by something else altogether, another test's worker
+    /// too. This one is up once its own wrangler says that it has the port, and
+    /// a request is refused in the worker's own words.
     async fn up(&mut self, within: Duration) -> Result<(), String> {
         let deadline = Instant::now() + within;
+        let ready = format!("Ready on {}", self.url);
         loop {
             let answered = match self.http.get(self.mind("a1", "")).send().await {
                 Ok(response) => {
                     let kind = response.headers().get("content-type").cloned();
                     let ours =
                         |kind: &reqwest::header::HeaderValue| kind == "application/problem+json";
-                    if kind.as_ref().is_some_and(ours) {
+                    if kind.as_ref().is_some_and(ours) && self.written().contains(&ready) {
                         return Ok(());
                     }
                     let status = response.status();
