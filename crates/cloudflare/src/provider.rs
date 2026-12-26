@@ -37,7 +37,8 @@ pub(crate) struct Provider<W> {
 /// The models `var` describes: `MENSOR_MODEL`, Claude Opus 5.5 unless set, and
 /// the comma list `MENSOR_MODELS`, each with its API if it says one. As
 /// `mensor serve --effort` does, `MENSOR_EFFORT` goes to the first and to those
-/// behind its API.
+/// behind its API. What that host refuses to start with is why a model cannot be
+/// asked here: an effort its API does not take, or a name that is there twice.
 fn offers(var: impl Fn(&str) -> Option<String>) -> Vec<Offer> {
     let own = var("MENSOR_MODEL").unwrap_or_else(|| "claude-opus-5-5".into());
     let more = var("MENSOR_MODELS").unwrap_or_default();
@@ -46,16 +47,27 @@ fn offers(var: impl Fn(&str) -> Option<String>) -> Vec<Offer> {
     let effort = var("MENSOR_EFFORT").filter(|effort| !effort.is_empty());
     let mut offers: Vec<Offer> = Vec::new();
     for named in std::iter::once(own.as_str()).chain(more) {
-        let config = Config::from_vars(named, &var).map(|mut config| {
+        let name = Api::named(named).1;
+        if let Some((_, twice)) = offers.iter_mut().find(|(other, _)| other == name) {
+            *twice = Err(ModelError::new(format!("{name} is offered twice")));
+            continue;
+        }
+        let config = Config::from_vars(named, &var).and_then(|mut config| {
             let own = offers.first().map(|(_, own)| own.as_ref());
             if own.is_none_or(|own| own.is_ok_and(|own| own.api == config.api)) {
                 config.effort.clone_from(&effort);
             }
+            let taken = config.api.efforts().zip(config.effort.as_deref());
+            if let Some((taken, effort)) = taken.filter(|(taken, effort)| !taken.contains(effort)) {
+                let taken = taken.join(", ");
+                let why = format!("MENSOR_EFFORT {effort} is not one its API takes: {taken}");
+                return Err(ModelError::new(why));
+            }
             config.fallbacks = var("MENSOR_FALLBACKS").as_deref() != Some("off");
             config.timeout = TIMEOUT;
-            config
+            Ok(config)
         });
-        offers.push((Api::named(named).1.to_owned(), config));
+        offers.push((name.to_owned(), config));
     }
     offers
 }
@@ -207,25 +219,43 @@ impl Drop for Aborts {
 mod tests {
     use super::*;
 
+    /// Each model offered, with its effort or why it cannot be asked.
+    fn offered(models: &str, effort: &str) -> Vec<(String, Result<Option<String>, String>)> {
+        let offers = offers(|name| match name {
+            "ANTHROPIC_API_KEY" | "OPENAI_API_KEY" => Some("key".into()),
+            "MENSOR_MODELS" => Some(models.into()),
+            "MENSOR_EFFORT" => Some(effort.into()),
+            _ => None,
+        });
+        let offers = offers.into_iter().map(|(name, config)| {
+            let effort = config.map(|config| config.effort);
+            (name, effort.map_err(|error| error.to_string()))
+        });
+        offers.collect()
+    }
+
     #[test]
     fn the_workers_effort_goes_to_the_models_behind_its_own_api() {
-        let var = |name: &str| {
-            let value = match name {
-                "ANTHROPIC_API_KEY" | "OPENAI_API_KEY" => "key",
-                "MENSOR_MODELS" => "claude-haiku-5-5, responses:gpt-6.2",
-                "MENSOR_EFFORT" => "max",
-                _ => return None,
-            };
-            Some(value.to_owned())
-        };
-        let offers = offers(var).into_iter();
-        let offers = offers.map(|(name, config)| (name, config.unwrap().effort));
-        let max = Some("max".to_owned());
+        let offered = offered("claude-haiku-5-5, responses:gpt-6.2", "max");
+        let max = Ok(Some("max".to_owned()));
         let expected = [
             ("claude-opus-5-5".to_owned(), max.clone()),
             ("claude-haiku-5-5".to_owned(), max),
-            ("gpt-6.2".to_owned(), None),
+            ("gpt-6.2".to_owned(), Ok(None)),
         ];
-        assert_eq!(offers.collect::<Vec<_>>(), expected);
+        assert_eq!(offered, expected);
+    }
+
+    #[test]
+    fn a_model_a_host_would_not_start_with_is_not_asked() {
+        let twice = offered("messages:shared,responses:shared", "");
+        assert_eq!(twice.len(), 2);
+        assert_eq!(twice[1].1, Err("shared is offered twice".into()));
+        let [own, other] = &offered("responses:gpt-6.2", "none")[..] else {
+            panic!("two are offered");
+        };
+        let why = "MENSOR_EFFORT none is not one its API takes: low, medium, high, xhigh, max";
+        assert_eq!(own.1, Err(why.into()));
+        assert_eq!(other.1, Ok(None));
     }
 }

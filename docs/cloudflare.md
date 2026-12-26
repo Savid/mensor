@@ -74,7 +74,7 @@ system has elsewhere, or not at all:
 | `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY` | none | The model's credential, a secret. The API is picked as for [a host's `--model`](../README.md#configuration). |
 | `MENSOR_TOKEN` | none | The bearer token every request needs, a secret. Without it only a loopback `Host` is answered, so a deployed worker refuses every request. |
 | `MENSOR_MODEL` | `claude-opus-5-5` | The model a mind asks, unless it was made with its own. |
-| `MENSOR_MODELS` | none | A comma list of more models a mind may be [made](../README.md#making-a-mind) with, each named as `MENSOR_MODEL` is. One whose credential is not set is refused. |
+| `MENSOR_MODELS` | none | A comma list of more models a mind may be [made](../README.md#making-a-mind) with, each named as `MENSOR_MODEL` is. A mind is not made on one whose credential is not set, or that is there twice. |
 | `MENSOR_EFFORT`, `MENSOR_SYSTEM` | none | The effort, for `MENSOR_MODEL` and the models behind its API, and the system prompt, of a mind made without its own. |
 | `MENSOR_FALLBACKS` | on | `off` turns off the API's fallback model for a request Claude declines. |
 | `MENSOR_COMPACT_AT` | `150000` | Tokens before the mind summarises; `0` never does. |
