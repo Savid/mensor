@@ -94,7 +94,9 @@ async fn list(env: &Env, access: &Access, request: &Request) -> Result<Response>
         let mut init = RequestInit::new();
         init.with_headers(request.headers().clone());
         let asked = Request::new_with_init(url.as_str(), &init)?;
-        let mut answer = reach(env, &name, asked).await?;
+        let answer = reach(env, &name, asked).await;
+        let mut answer =
+            answer.map_err(|error| format!("the mind {name} could not be asked: {error}"))?;
         if answer.status_code() != 200 {
             return Ok(Err((name, answer)));
         }

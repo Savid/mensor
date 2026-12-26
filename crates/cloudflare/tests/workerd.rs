@@ -281,6 +281,8 @@ impl Worker {
             .args(["--var", "MENSOR_COMPACT_AT:1000"])
             .args(["--var", "MENSOR_RECOVERY_MS:500"])
             .args(["--var", "MENSOR_IDLE_MS:3000"])
+            .args(["--var", "OPENAI_API_KEY:key-for-tests"])
+            .args(["--var", &format!("OPENAI_BASE_URL:{model}/openai")])
             .args(["--var", "MENSOR_MODELS:claude-haiku-5-5,responses:gpt-6.2"])
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
@@ -520,36 +522,36 @@ fn config(directory: &Path) -> PathBuf {
     path
 }
 
-/// How many rows each table that has any holds in the database of `mind`'s
-/// object, which a worker over `directory` keeps.
-fn rows(directory: &Path, mind: &str) -> BTreeMap<String, i64> {
-    let minds = directory.join("state/v3/do/mensor-Mind");
-    let files = std::fs::read_dir(minds).unwrap();
-    for file in files.map(|file| file.unwrap().path()) {
-        if file.extension().is_none_or(|kind| kind != "sqlite") {
-            continue;
-        }
+/// The database of `mind`'s object, which a worker over `directory` keeps.
+fn database(directory: &Path, mind: &str) -> rusqlite::Connection {
+    let files = std::fs::read_dir(directory.join("state/v3/do/mensor-Mind")).unwrap();
+    let files = files.map(|file| file.unwrap().path());
+    let mut found = files.filter(|file| file.extension().is_some_and(|kind| kind == "sqlite"));
+    let own = format!("SELECT count(*) FROM hand WHERE core LIKE '%\"{mind}\"%'");
+    let found = found.find_map(|file| {
         let database = rusqlite::Connection::open(file).unwrap();
-        // A name that starts with '_' is one of the platform's own.
-        let listed =
-            "SELECT name FROM sqlite_schema WHERE type = 'table' AND substr(name, 1, 1) <> '_'";
-        let mut listed = database.prepare(listed).unwrap();
-        let tables = listed.query_map([], |row| row.get::<_, String>(0)).unwrap();
-        let tables: Vec<String> = tables.map(Result::unwrap).collect();
-        if !tables.iter().any(|table| table == "hand") {
-            continue;
-        }
-        let one = |query: String| database.query_row(&query, [], |row| row.get::<_, i64>(0));
-        let own = format!("SELECT count(*) FROM hand WHERE core LIKE '%\"{mind}\"%'");
-        if one(own).unwrap() == 1 {
-            let counted = tables.into_iter().map(|table| {
-                let count = one(format!("SELECT count(*) FROM {table}")).unwrap();
-                (table, count)
-            });
-            return counted.filter(|(_, count)| *count > 0).collect();
-        }
-    }
-    panic!("no object is that of {mind}");
+        // One of the files is the platform's own, and has no such table.
+        let owned = database.query_row(&own, [], |row| row.get::<_, i64>(0));
+        (owned == Ok(1)).then_some(database)
+    });
+    found.unwrap_or_else(|| panic!("no object is that of {mind}"))
+}
+
+/// How many rows each table that has any holds in it.
+fn rows(directory: &Path, mind: &str) -> BTreeMap<String, i64> {
+    let database = database(directory, mind);
+    // A name that starts with '_' is one of the platform's own.
+    let listed =
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND substr(name, 1, 1) <> '_'";
+    let mut listed = database.prepare(listed).unwrap();
+    let tables = listed.query_map([], |row| row.get::<_, String>(0)).unwrap();
+    let counted = tables.map(|table| {
+        let table = table.unwrap();
+        let count = format!("SELECT count(*) FROM {table}");
+        let count = database.query_row(&count, [], |row| row.get(0));
+        (table, count.unwrap())
+    });
+    counted.filter(|(_, count)| *count > 0).collect()
 }
 
 async fn free_port() -> u16 {
@@ -1278,12 +1280,12 @@ async fn minds_are_made_with_settings_of_their_own_and_listed() {
     let own = ["claude-haiku-5-5", "low", "Be a judge."];
     assert_eq!(asked(model.request(0)), own);
     assert_eq!(asked(model.request(1))[2], "Be brief.");
-    // A model behind another API is asked there, for which no key is set.
+    // A model behind another API is asked there, where nothing answers here.
     assert_eq!(put("gpt", json!({"model": "gpt-6.2"})).await, 201);
     worker.prompt("gpt", json!({"text": "Say hello."})).await;
     eventually("the third rests", || worker.idle("gpt")).await;
     let report = worker.get("gpt", "").await.1["report"].to_string();
-    assert!(report.contains("set OPENAI_API_KEY"), "{report}");
+    assert!(report.contains("failed") && model.asked() == 2, "{report}");
 
     // Each is listed to whoever reaches it, one that its first hand started too.
     let _phone = Hand::join(&worker, "well", "phone", TOKEN).await;
@@ -1379,4 +1381,15 @@ async fn a_mind_that_ends_does_nothing_more_and_is_deleted_whole() {
     let mut back = Hand::greet(&worker, "a1", "phone", TOKEN).await;
     assert_eq!(back.hear().await, Err(4003));
     assert_eq!(ask("DELETE", "minds/nobody").await.0, 404);
+
+    // Nor are its images in what the database no longer uses.
+    drop(worker);
+    let database = database(directory.path(), "a1");
+    let folded = database.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    folded.unwrap();
+    let file = std::fs::read(database.path().unwrap()).unwrap();
+    let image = encode(&picture(1)[1000..2000]);
+    assert!(file.len() > image.len());
+    let image = &image.as_bytes()[..100];
+    assert!(!file.windows(100).any(|bytes| bytes == image));
 }

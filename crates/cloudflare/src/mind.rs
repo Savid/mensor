@@ -870,12 +870,12 @@ impl Mind {
         if self.open()?.is_none() {
             let settings = self.settings();
             let model = asked.model.as_deref().or(settings.own.model.as_deref());
-            offers(
-                &settings.models,
-                model.unwrap_or_default(),
-                asked.effort.as_deref(),
-            )
-            .map_err(|refused| Problem::new(400, refused.to_string()))?;
+            let model = model.unwrap_or_default();
+            offers(&settings.models, model, asked.effort.as_deref())
+                .map_err(|refused| Problem::new(400, refused.to_string()))?;
+            if let Some(error) = provider::unaskable(&self.env, model) {
+                return Err(Problem::new(400, error.to_string()).into());
+            }
             self.indexed(&name, access).await?;
         }
         let made = if let Some(object) = self.open()? {

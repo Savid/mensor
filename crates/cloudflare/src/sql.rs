@@ -242,6 +242,16 @@ fn written<T: Serialize>(kept: &T) -> Result<String, StorageError> {
         .map_err(|error| StorageError(format!("what was to be stored is not JSON: {error}")))
 }
 
+/// The tables that hold what a mind was told or did, each with the column that
+/// does.
+const TEXTS: [(&str, &str); 5] = [
+    ("items", "item"),
+    ("parts", "item"),
+    ("files", "content"),
+    ("made", "settings"),
+    ("hand", "core"),
+];
+
 /// Replaces what the hand remembers.
 const KEEP: &str = "INSERT INTO hand (id, core) VALUES (0, ?) \
                     ON CONFLICT (id) DO UPDATE SET core = excluded.core";
@@ -287,7 +297,10 @@ impl<D: Database> Storage for SqlStore<D> {
         let (hand, ended) = (written(hand)?, written(&Item::Ended)?);
         let now = self.db.now();
         let mut write = || -> Result<(), String> {
-            for table in ["items", "parts", "files", "made"] {
+            for (table, text) in TEXTS {
+                // Nothing may be stored here again that would write over it.
+                let zeros = format!("UPDATE {table} SET {text} = zeroblob(octet_length({text}))");
+                self.db.run(&zeros, Vec::new())?;
                 self.db.run(&format!("DELETE FROM {table}"), Vec::new())?;
             }
             let query = "INSERT INTO items (at, time, kind, parts, item) VALUES (0, ?, ?, 0, ?)";

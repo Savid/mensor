@@ -74,6 +74,13 @@ pub(crate) fn offered(env: &Env) -> Vec<Offered> {
     offered.collect()
 }
 
+/// Why `model`, one of those offered, cannot be asked, such as for want of a
+/// credential.
+pub(crate) fn unaskable(env: &Env, model: &str) -> Option<ModelError> {
+    let offer = offers(var(env)).into_iter().find(|(name, _)| name == model);
+    offer.and_then(|(_, config)| config.err())
+}
+
 impl<W: Fn(u64, u64, &str)> Provider<W> {
     /// The models the object's variables and secrets describe.
     pub(crate) fn from_env(env: &Env, wrote: W) -> Self {

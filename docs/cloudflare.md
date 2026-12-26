@@ -74,7 +74,7 @@ system has elsewhere, or not at all:
 | `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY` | none | The model's credential, a secret. The API is picked as for [a host's `--model`](../README.md#configuration). |
 | `MENSOR_TOKEN` | none | The bearer token every request needs, a secret. Without it only a loopback `Host` is answered, so a deployed worker refuses every request. |
 | `MENSOR_MODEL` | `claude-opus-5-5` | The model a mind asks, unless it was made with its own. |
-| `MENSOR_MODELS` | none | A comma list of more models a mind may be [made](../README.md#making-a-mind) with, each named as `MENSOR_MODEL` is. One whose credential is not set is offered, and its turns fail saying so. |
+| `MENSOR_MODELS` | none | A comma list of more models a mind may be [made](../README.md#making-a-mind) with, each named as `MENSOR_MODEL` is. One whose credential is not set is refused. |
 | `MENSOR_EFFORT`, `MENSOR_SYSTEM` | none | The effort, for `MENSOR_MODEL` and the models behind its API, and the system prompt, of a mind made without its own. |
 | `MENSOR_FALLBACKS` | on | `off` turns off the API's fallback model for a request Claude declines. |
 | `MENSOR_COMPACT_AT` | `150000` | Tokens before the mind summarises; `0` never does. |
@@ -99,11 +99,10 @@ curl -X PUT https://mensor.example.workers.dev/v1/minds/judge \
 
 - **It is not made `from` another's history,** which is in another object: 501.
 - **`GET /v1/minds` asks each mind that has not ended,** and so wakes it: one
-  more object holds their names, as Cloudflare lists no objects. It may ask
-  1,000 minds on Cloudflare's free plan and
-  [10,000 on the paid one](https://developers.cloudflare.com/workers/platform/limits/#subrequests),
-  and fails past that.
-- **A deleted mind's text can be restored for 30 days,** by whoever can deploy
+  more object holds their names, as Cloudflare lists no objects. It fails past
+  [10,000 minds](https://developers.cloudflare.com/workers/platform/limits/#subrequests),
+  and past 1,000 or fewer on the free plan.
+- **A deleted mind's text can be got back for 30 days,** by whoever may edit
   the worker: [Deleted text](security.md#deleted-text).
 
 A mind is offered none of its own tools: it does not fork, run calls in the
@@ -160,7 +159,11 @@ Its own hand, `local`, has:
   sends, and 1 MiB of output beside them: one with more is an error that says so.
 - A mind sends its model at most 8 MB of images, in base64: past that it
   leaves the older out, and all of them when one result alone is more. An
-  object has 128 MB of memory, or less, as it may share it with others.
+  object has 128 MB of memory, or less, as it may share it with others: a list
+  has each mind load what it shows its model, so ask seldom for one of minds
+  that see many images.
+- Deleting a mind takes about 7 s of CPU for each GB it stored, and Cloudflare
+  stops a request at 30 s unless `limits.cpu_ms` in `wrangler.toml` says more.
 - A hand whose machine vanished is dropped after a minute, as by `mensor serve`,
   once the mind is next asked anything: nothing wakes it to look. A hand of
   your own that does not send the text `ping` is listed until Cloudflare drops

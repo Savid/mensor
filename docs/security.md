@@ -193,10 +193,12 @@ reads it again. What is left on the disk depends on the store:
 - **Postgres. The text stays in the database's files** until a vacuum, and
   what is stored after it, have written over it, and in its write-ahead log
   and archives for as long as those are kept.
-- **Cloudflare.** The object keeps the mind's name, and which of its tokens
-  were revoked. **The text can be restored for 30 days**, by code that whoever
-  can deploy the worker puts there, as Cloudflare keeps
-  [each object's past](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api).
+- **Cloudflare.** The deleted rows are overwritten with zeros, and scraps of
+  short ones may stay, as with SQLite. **All of it can be got back for 30
+  days**: whoever may edit the worker can
+  [export](https://developers.cloudflare.com/durable-objects/observability/export-database/)
+  or [restore](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api)
+  an object's database as it was at any time in them.
 
 To remove the rest from a host's disk and shrink the files, rewrite them after
 the delete. For SQLite, stop the host and run `sqlite3 FILE VACUUM`. For
