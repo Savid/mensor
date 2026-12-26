@@ -147,7 +147,7 @@ Its own hand, `local`, has:
   `mensor serve` drops it in a minute: a phone in airplane mode still was after
   15 minutes. As on any host, a call it was running holds the turn until the
   hand is back, and a prompt or an interrupt waits too. It was back, with its
-  result, within 10 s of its network. `release` lets go of one that is not
+  result, about 10 s after its network. `release` lets go of one that is not
   coming, and uses its name up.
 - Following `events` keeps a mind awake, and billed, for as long as the stream
   is open.
