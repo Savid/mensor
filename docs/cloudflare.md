@@ -62,7 +62,8 @@ system has elsewhere, or not at all:
 - `SSL_CERT_DIR=/system/etc/security/cacerts` in its environment, to trust the
   phone's certificates;
 - an `/etc/resolv.conf` that names a DNS server, such as `nameserver 1.1.1.1`,
-  to look the worker up.
+  to look the worker up. With root, a bind mount in the hand's own mount
+  namespace gives it one, and changes nothing else on the phone.
 
 ## Configuration
 
@@ -129,7 +130,10 @@ Its own hand, `local`, has:
   its pings, and keeps with it the hand's name and token. Waking, the object
   loads the mind from its history and takes the hands still connected to be
   so. A connection that is cut, as a stopped object's are, is dialled again,
-  and the hand's hello settles what it was sent.
+  and the hand's hello settles what it was sent. A deploy leaves the
+  connection of a mind that sleeps within
+  [five minutes](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/);
+  an `immediate` one cuts it.
 - **A token's end wakes it,** to close what the token opened.
 
 ## Limits
@@ -139,13 +143,15 @@ Its own hand, `local`, has:
 - A mind sends its model at most 8 MB of images, in base64: past that it
   leaves the older out, and all of them when one result alone is more. An
   object has 128 MB of memory, or less, as it may share it with others.
-- A hand whose machine vanished counts as connected until Cloudflare finds
-  its connection dead. **Its call holds the mind meanwhile**: a prompt or an
-  interrupt waits too. It dials again under its name when it is back, or
-  `release` lets it go at once and uses the name up.
+- **A hand whose machine vanished is listed as connected long after**, where
+  `mensor serve` drops it in a minute: a phone in airplane mode still was after
+  15 minutes. As on any host, a call it was running holds the turn until the
+  hand is back, and a prompt or an interrupt waits too. It was back, with its
+  result, within 10 s of its network. `release` lets go of one that is not
+  coming, and uses its name up.
 - Following `events` keeps a mind awake, and billed, for as long as the stream
   is open.
 - A mind cannot be deleted, nor its text: only the whole worker can.
 - A connection that says no hello is not closed for it, but costs nothing.
-- All of this is tested on workerd, Cloudflare's runtime, and not on its
-  network.
+- The tests run on workerd, Cloudflare's runtime, not on its network. The
+  phone's checks above were made there, on a rooted Note10.
