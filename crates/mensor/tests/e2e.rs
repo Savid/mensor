@@ -1048,6 +1048,25 @@ async fn a_minds_token_reaches_only_it_and_its_children() {
 }
 
 #[tokio::test]
+async fn a_token_whose_revoking_was_not_stored_is_refused_all_the_same() {
+    let store = Arc::new(StopsAfterFork::default());
+    store
+        .broken
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let config = Config {
+        token: Some(host_token()),
+        ..Config::default()
+    };
+    let server = Server::asking(Arc::new(Scripted::new()), store, config, loopback()).await;
+    let http = client();
+    let revoked = http.delete(server.api("/tokens/m.00000001"));
+    let revoked = revoked.bearer_auth("fake-host-token").send().await;
+    assert_eq!(revoked.unwrap().status(), 500);
+    let listed = http.get(server.api("/minds")).bearer_auth(m_token());
+    assert_eq!(listed.send().await.unwrap().status(), 401);
+}
+
+#[tokio::test]
 async fn a_fork_child_joins_with_its_parents_token_and_is_made_with_its_settings() {
     let model = Arc::new(Scripted::new());
     let haiku = "claude-haiku-5-5".to_owned();
@@ -1217,8 +1236,8 @@ async fn a_host_without_a_token_serves_only_its_own_machine() {
     assert!(server.host.minds().await.unwrap().is_empty());
 }
 
-/// The address of something that answers every request 403, with `body`.
-async fn forbidding(body: String) -> std::net::SocketAddr {
+/// The address of something that answers every request `status`, with `body`.
+async fn answering(status: u16, body: String) -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -1226,7 +1245,7 @@ async fn forbidding(body: String) -> std::net::SocketAddr {
             let mut asked = vec![0; 1024];
             let _ = stream.read(&mut asked).await;
             let answer = format!(
-                "HTTP/1.1 403 Forbidden\r\ncontent-length: {}\r\n\r\n{body}",
+                "HTTP/1.1 {status} No\r\ncontent-length: {}\r\n\r\n{body}",
                 body.len()
             );
             let _ = stream.write_all(answer.as_bytes()).await;
@@ -1236,28 +1255,35 @@ async fn forbidding(body: String) -> std::net::SocketAddr {
 }
 
 #[tokio::test]
-async fn a_hand_turned_away_by_a_host_that_serves_only_its_machine_says_why() {
+async fn a_hand_turned_away_says_why() {
     let dir = tempfile::tempdir().unwrap();
-    let dialled = async |body: String| {
-        let address = forbidding(body).await;
-        let dial = WebSocket::new(format!("ws://{address}/v1/attach"));
+    let dialled = async |status: u16, body: String| {
+        let address = answering(status, body).await;
+        let dial = WebSocket::new(format!("ws://{address}/v1/attach")).token(Some("s3cret".into()));
         let (_hand, task) = hand_through(dial, fresh("m", "a1"), dir.path());
         ended(task).await.unwrap_err()
     };
 
     let host = json!({"status": 403, "detail": NOT_LOCAL}).to_string();
-    let error = dialled(host).await;
+    let error = dialled(403, host).await;
     assert!(matches!(error, Error::NotLocal), "{error}");
 
     // Anything else that answers 403, such as a proxy, is told as it said.
-    let error = dialled(r#"{"status":403,"detail":"blocked by policy"}"#.into()).await;
+    let error = dialled(403, r#"{"status":403,"detail":"blocked by policy"}"#.into()).await;
     assert!(
         matches!(&error, Error::Forbidden(said) if said.contains("blocked by policy")),
         "{error}"
     );
-    let error = dialled("<html>Forbidden</html>".into()).await;
+    let error = dialled(403, "<html>Forbidden</html>".into()).await;
     assert!(
         matches!(&error, Error::Forbidden(said) if said == "<html>Forbidden</html>"),
+        "{error}"
+    );
+
+    // Not the hand's own token, which a proxy may send back.
+    let error = dialled(401, "no use for Bearer s3cret".into()).await;
+    assert!(
+        matches!(&error, Error::Unauthorized(said) if said == "no use for Bearer .."),
         "{error}"
     );
 }
@@ -1960,6 +1986,9 @@ impl Store for StopsAfterFork {
     }
 
     fn revoke(&self, token: &str) -> Result<(), StoreError> {
+        if self.broken.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(StoreError::Backend("the disk went away".into()));
+        }
         self.inner.revoke(token)
     }
 

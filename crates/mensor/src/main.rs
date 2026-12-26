@@ -40,8 +40,8 @@ enum Command {
     ///
     /// It reaches that mind and its children, and no other: give it to
     /// their hands in place of the host's. Its name, the first two of its
-    /// parts, is told on standard error: `POST /v1/tokens/revoke` takes it
-    /// back by that. A host with a new token refuses every token made from
+    /// parts, is told on standard error: `DELETE /v1/tokens/{name}` takes
+    /// it back. A host with a new token refuses every token made from
     /// the old one.
     Token(Token),
 }
@@ -145,6 +145,26 @@ async fn run(run: Run) -> Result<(), String> {
         () = stopped() => {
             hands.stop();
             hands.ended().await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_time_is_a_number_and_its_unit() {
+        for (said, seconds) in [
+            ("90s", 90),
+            ("2m", 120),
+            ("12h", 43_200),
+            ("30d", 2_592_000),
+        ] {
+            assert_eq!(lasting(said), Ok(Duration::from_secs(seconds)), "{said}");
+        }
+        for said in ["0d", "12", "h", "1w", "-1h", "1.5h", ""] {
+            assert!(lasting(said).is_err(), "{said}");
         }
     }
 }

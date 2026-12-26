@@ -37,7 +37,9 @@ client.
   `Reached`, never a bare `Path`, and attach checks the hello's mind before
   `Host::connect`. What a request opened and leaves open, as attach and
   `events` do, ends when its token expires or is revoked: it
-  selects on `over`. A revoked token is refused before the store has kept it.
+  selects on `over`, as `guard` does for each request it lets in. A revoked
+  token is refused before the store has kept it, and `Host::revoke` returns
+  only once each mind has done what was queued for it before.
 - `Host::stop` ends the host as an exiting process would: each mind's task
   between commands, each hand's WebSocket with 1001. A task that lives as
   long as a mind or a connection selects on `stopped` (`src/task.rs`), so

@@ -390,33 +390,37 @@ impl Host {
     /// Takes `token` no longer: what it opened ends at once, and so it stays
     /// for as long as the store is kept. When the store fails, only until the
     /// host stops: revoke it again.
+    ///
+    /// What the token asked before is done, or never will be, once this
+    /// returns: each mind it reaches has answered what is asked after it.
     pub async fn revoke(&self, token: TokenName) -> Result<(), HostError> {
         let kept = token.to_string();
         tracing::info!(token = %kept, "a token was revoked");
+        let access = Access::Root {
+            token: token.clone(),
+            until: None,
+        };
         self.inner.revoked.send_modify(|revoked| {
             revoked.insert(token);
         });
         let store = Arc::clone(&self.inner.store);
-        blocking(move || store.revoke(&kept))
-            .await
-            .map_err(HostError::Store)
-    }
-
-    /// Whether `token` was revoked.
-    pub(crate) fn is_revoked(&self, token: &TokenName) -> bool {
-        self.inner.revoked.borrow().contains(token)
-    }
-
-    /// Resolves once the token `access` came by is revoked: never, for the
-    /// host's own.
-    pub(crate) async fn revoking(&self, access: &Access) {
-        if let Access::Root { token, .. } = access {
-            let mut revoked = self.inner.revoked.subscribe();
-            if revoked.wait_for(|all| all.contains(token)).await.is_ok() {
-                return;
-            }
+        let stored = blocking(move || store.revoke(&kept)).await;
+        let awake: Vec<Known> = {
+            let minds = self.inner.minds.lock().await;
+            let reached = minds.iter().filter(|(name, _)| access.reaches(name));
+            let awake = reached.filter(|(_, slot)| slot.awake.is_some());
+            awake.map(|(_, slot)| Known::of(slot)).collect()
+        };
+        for mind in awake {
+            // One that stopped does nothing more either.
+            let _ = self.read(mind).await;
         }
-        std::future::pending::<()>().await;
+        stored.map_err(HostError::Store)
+    }
+
+    /// The tokens it takes no longer, to look at and to wait on.
+    pub(crate) fn revoked(&self) -> watch::Receiver<BTreeSet<TokenName>> {
+        self.inner.revoked.subscribe()
     }
 
     /// How many minds are awake: in memory, each with a task. Every other
@@ -1156,6 +1160,8 @@ const _: () = assert!(matches!(log::STATIC_MAX_LEVEL, log::LevelFilter::Off));
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt as _;
+
     use super::*;
 
     /// A model behind Claude's Messages API, which is never asked here.
@@ -1245,6 +1251,21 @@ mod tests {
             );
         }
         assert!(host.mind(&name("d")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn what_a_mind_was_asked_before_a_token_was_revoked_is_done_once_it_is() {
+        let host = offering(Arc::default()).await;
+        let m = name("m");
+        host.make(&m, MindSettings::default(), None).await.unwrap();
+        host.prompt(&m, None, "go on".into()).await.unwrap();
+        for _ in 0..50 {
+            // Asked, by one that hangs up at once.
+            let answer = host.prompt(&m, None, "go on".into()).now_or_never();
+            assert!(answer.is_none());
+        }
+        host.revoke("m.3fa9c21b".parse().unwrap()).await.unwrap();
+        assert_eq!(host.history(&m, 0).unwrap().len(), 51);
     }
 
     #[tokio::test]

@@ -20,8 +20,9 @@ mind-harness stop
 ```
 
 A mind drives another through a hand that runs this harness. The hand runs it with a cleared environment, so the
-token is passed by name. Whoever runs the host asked makes it there, with `mensor token --mind main`. Give the hand no
-other capability, and the mind no shell on another hand that runs as the same user: either could read the token, which
+token is passed by name. Whoever runs the host asked makes it there, with `mensor token --mind main`, and keeps the
+name that tells, to revoke it by: the host's log has only the names of tokens hands dial with. Give the hand no other
+capability, and the mind no shell on another hand that runs as the same user: either could read the token, which
 can also end the mind asked.
 
 ```sh

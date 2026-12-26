@@ -41,14 +41,16 @@ auth "$MENSOR_N_TOKEN" | curl -s $api -H @-                                     
 auth "$MENSOR_N_TOKEN" | curl -s -o /dev/null -w '%{http_code}\n' $api/m -H @-   # 403
 ```
 
-To change a token, revoke the old one and make a new one: `up` makes the
-containers of the hands that held it anew, on the files they had.
+To change a token, make a new one, have `up` make the containers of the hands
+that hold it anew, on the files they had, and revoke the old one by its name,
+its first two parts. If it leaked, revoke it first: that ends what its hands
+run.
 
 ```bash
-auth "$MENSOR_TOKEN" | curl -X POST 127.0.0.1:7878/v1/tokens/revoke -H @- -H 'content-type: application/json' \
-  -d "{\"token\": \"$(echo "$MENSOR_M_TOKEN" | cut -d. -f1,2)\"}"
+old="$(echo "$MENSOR_M_TOKEN" | cut -d. -f1,2)"
 export MENSOR_M_TOKEN="$(docker run --rm -e MENSOR_TOKEN mensor-example token --mind m)"
 docker compose up -d
+auth "$MENSOR_TOKEN" | curl -X DELETE 127.0.0.1:7878/v1/tokens/$old -H @-
 ```
 
 Histories live in the volume `store`, and each hand's directory and clones in
@@ -64,7 +66,7 @@ and keeps the histories there. The image has `postgres` unless built with
 `--build-arg FEATURES=`.
 
 ```bash
-docker compose down
+docker compose down -v   # with the minds, tokens revoked and files there were
 export COMPOSE_FILE=examples/docker/compose.yaml:examples/docker/compose.postgres.yaml
 export MENSOR_DB_PASSWORD="$(openssl rand -hex 24)"
 docker compose up -d

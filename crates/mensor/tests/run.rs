@@ -349,20 +349,10 @@ async fn a_host_takes_the_tokens_mensor_token_makes_until_they_are_revoked_for_g
         (token, name)
     };
     let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    for (time, seconds) in [
-        ("90s", 90),
-        ("2m", 120),
-        ("12h", 43_200),
-        ("30d", 2_592_000),
-    ] {
-        let before = now().as_secs();
-        let (made, _) = made(&["--expires", time]);
-        let expires: u64 = made.split('.').nth(2).unwrap().parse().unwrap();
-        let lasts = before + seconds..=now().as_secs() + seconds;
-        assert!(lasts.contains(&expires), "{time}: {made}");
-    }
-
-    let (kept, _) = made(&["--expires", "1h"]);
+    let before = now().as_secs();
+    let (kept, _) = made(&["--expires", "2h"]);
+    let expires: u64 = kept.split('.').nth(2).unwrap().parse().unwrap();
+    assert!((before + 7200..=now().as_secs() + 7200).contains(&expires));
     let (revoked, name) = made(&[]);
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("mensor.sqlite");
@@ -382,9 +372,8 @@ async fn a_host_takes_the_tokens_mensor_token_makes_until_they_are_revoked_for_g
     let (running, listen, minds) = serve().await;
     assert!(get(&client, &minds, Some(&revoked)).await.is_some());
     let revoke = async |by: &str| {
-        let url = format!("http://{listen}/v1/tokens/revoke");
-        let asked = client.post(url).bearer_auth(by);
-        let asked = asked.json(&json!({"token": name})).send().await;
+        let url = format!("http://{listen}/v1/tokens/{name}");
+        let asked = client.delete(url).bearer_auth(by).send().await;
         asked.unwrap().status()
     };
     assert_eq!(revoke(&revoked).await, 403);
@@ -398,7 +387,7 @@ async fn a_host_takes_the_tokens_mensor_token_makes_until_they_are_revoked_for_g
 }
 
 #[test]
-fn mensor_token_makes_none_without_the_hosts_or_for_a_child_or_no_time() {
+fn mensor_token_makes_none_without_the_hosts_or_for_a_child() {
     let host = [("MENSOR_TOKEN", "fake-host-token")];
     for vars in [&[][..], &[("MENSOR_TOKEN", "")]] {
         let without = token(&["--mind", "m"], vars);
@@ -406,15 +395,9 @@ fn mensor_token_makes_none_without_the_hosts_or_for_a_child_or_no_time() {
         let told = String::from_utf8(without.stderr).unwrap();
         assert!(told.contains("MENSOR_TOKEN holds no host token"), "{told}");
     }
-    let mut refused = vec![vec!["--mind", "m.d3342iuj"]];
-    for time in ["0d", "12", "h", "1w", "-1h", "1.5h", ""] {
-        refused.push(vec!["--mind", "m", "--expires", time]);
-    }
-    for args in refused {
-        let refused = token(&args, &host);
-        assert!(!refused.status.success(), "{args:?}");
-        assert!(refused.stdout.is_empty(), "{args:?}");
-    }
+    let child = token(&["--mind", "m.d3342iuj"], &host);
+    assert!(!child.status.success());
+    assert!(child.stdout.is_empty());
 }
 
 /// What `mensor serve` says as it refuses to start, given only `vars` and

@@ -47,4 +47,5 @@ The host holds its schema with an advisory lock, so a second is refused.
   A write lost before its commit is retried on the new connection; one lost
   during its commit may have been stored, so it fails instead.
 - A reconnecting host takes the lock before it writes. If another took the
-  schema meanwhile, it writes nothing more and must be restarted.
+  schema meanwhile, it writes nothing more and must be restarted. Until then
+  it still serves reads, to tokens revoked at the other host too: stop it.
