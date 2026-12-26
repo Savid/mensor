@@ -1,5 +1,6 @@
-//! The object's `SQLite` database: its history, what its own hand remembers,
-//! that hand's files, and the tokens of its mind that were revoked.
+//! The object's `SQLite` database: its history, the settings its mind was made
+//! with, what its own hand remembers, that hand's files, and the tokens of its
+//! mind that were revoked.
 //!
 //! The database's writes are synchronous, and the platform commits every
 //! write made between two awaits together. So an item and the work it
@@ -11,8 +12,10 @@ use std::collections::BTreeSet;
 
 use mensor_api::TokenName;
 use mensor_hand::{Core, FileSystem, FsFuture};
-use mensor_mind::Item;
+use mensor_mind::{Item, MindSettings};
 use mensor_object::{Storage, StorageError, Stored, rows, tail};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use worker::{
     Date, SqlStorage, SqlStorageValue, State,
     js_sys::{Function, Reflect},
@@ -35,6 +38,7 @@ CREATE TABLE IF NOT EXISTS parts (
 CREATE INDEX IF NOT EXISTS summaries ON items (at) WHERE kind = 'summary';
 CREATE INDEX IF NOT EXISTS keys ON items (key) WHERE key IS NOT NULL;
 CREATE TABLE IF NOT EXISTS hand (id INTEGER PRIMARY KEY CHECK (id = 0), core TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS made (id INTEGER PRIMARY KEY CHECK (id = 0), settings TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS revoked (token TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, content BLOB NOT NULL);
 ";
@@ -212,10 +216,45 @@ impl<D: Database> SqlStore<D> {
                 written += &text(part.into_iter().next()).map_err(StorageError)?;
             }
         }
-        serde_json::from_str(&written)
-            .map_err(|error| StorageError(format!("a stored item is not one: {error}")))
+        parsed(&written, "item")
+    }
+
+    /// The JSON the one row of `query` holds, if it has a row.
+    fn kept<T: DeserializeOwned>(&self, query: &str) -> Result<Option<T>, StorageError> {
+        let rows = self.db.run(query, Vec::new()).map_err(StorageError)?;
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let written = text(row.into_iter().next()).map_err(StorageError)?;
+        parsed(&written, "row").map(Some)
     }
 }
+
+/// What `written` holds as JSON, which is a stored `what`.
+fn parsed<T: DeserializeOwned>(written: &str, what: &str) -> Result<T, StorageError> {
+    serde_json::from_str(written)
+        .map_err(|error| StorageError(format!("a stored {what} is not one: {error}")))
+}
+
+/// `kept` as JSON.
+fn written<T: Serialize>(kept: &T) -> Result<String, StorageError> {
+    serde_json::to_string(kept)
+        .map_err(|error| StorageError(format!("what was to be stored is not JSON: {error}")))
+}
+
+/// The tables that hold what a mind was told or did, each with the column that
+/// does.
+const TEXTS: [(&str, &str); 5] = [
+    ("items", "item"),
+    ("parts", "item"),
+    ("files", "content"),
+    ("made", "settings"),
+    ("hand", "core"),
+];
+
+/// Replaces what the hand remembers.
+const KEEP: &str = "INSERT INTO hand (id, core) VALUES (0, ?) \
+                    ON CONFLICT (id) DO UPDATE SET core = excluded.core";
 
 impl<D: Database> Storage for SqlStore<D> {
     fn load(&mut self) -> Result<Stored, StorageError> {
@@ -236,32 +275,49 @@ impl<D: Database> Storage for SqlStore<D> {
             _ => 0,
         };
         let items = tail(self, from)?;
+        Ok(Stored {
+            from,
+            items,
+            hand: self.kept("SELECT core FROM hand")?,
+            made: self.kept("SELECT settings FROM made")?.unwrap_or_default(),
+        })
+    }
 
-        let hand = self
-            .db
-            .run("SELECT core FROM hand", Vec::new())
-            .map_err(StorageError)?
-            .into_iter()
-            .next();
-        let hand = match hand {
-            Some(row) => {
-                let core = text(row.into_iter().next()).map_err(StorageError)?;
-                let core: Core = serde_json::from_str(&core).map_err(|error| {
-                    StorageError(format!("the stored hand is not one: {error}"))
-                })?;
-                Some(core)
-            }
-            None => None,
+    fn start(&mut self, hand: &Core, made: &MindSettings) -> Result<(), StorageError> {
+        let (hand, made) = (written(hand)?, written(made)?);
+        let mut write = || -> Result<(), String> {
+            self.db.run(KEEP, vec![hand.clone().into()])?;
+            let query = "INSERT INTO made (id, settings) VALUES (0, ?)";
+            self.db.run(query, vec![made.clone().into()]).map(drop)
         };
-        Ok(Stored { from, items, hand })
+        self.db.atomically(&mut write).map_err(StorageError)
+    }
+
+    fn clear(&mut self, hand: &Core) -> Result<(), StorageError> {
+        let (hand, ended) = (written(hand)?, written(&Item::Ended)?);
+        let now = self.db.now();
+        let mut write = || -> Result<(), String> {
+            for (table, text) in TEXTS {
+                // Nothing may be stored here again that would write over it.
+                let zeros = format!("UPDATE {table} SET {text} = zeroblob(octet_length({text}))");
+                self.db.run(&zeros, Vec::new())?;
+                self.db.run(&format!("DELETE FROM {table}"), Vec::new())?;
+            }
+            let query = "INSERT INTO items (at, time, kind, parts, item) VALUES (0, ?, ?, 0, ?)";
+            let item = vec![now.into(), Item::Ended.kind().into(), ended.clone().into()];
+            self.db.run(query, item)?;
+            self.db.run(KEEP, vec![hand.clone().into()]).map(drop)
+        };
+        self.db.atomically(&mut write).map_err(StorageError)?;
+        self.length = 1;
+        Ok(())
     }
 
     fn append(&mut self, items: &[Item]) -> Result<(), StorageError> {
         let now = self.db.now();
         let mut rows = Vec::with_capacity(items.len());
         for (at, item) in (self.length..).zip(items) {
-            let written = serde_json::to_string(item)
-                .map_err(|error| StorageError(format!("an item could not be written: {error}")))?;
+            let written = written(item)?;
             let key = item.key().map_or(SqlStorageValue::Null, Into::into);
             rows.push((at, item.kind(), key, written));
         }
@@ -323,16 +379,8 @@ impl<D: Database> Storage for SqlStore<D> {
     }
 
     fn keep(&mut self, hand: &Core) -> Result<(), StorageError> {
-        let written = serde_json::to_string(hand)
-            .map_err(|error| StorageError(format!("the hand could not be written: {error}")))?;
-        self.db
-            .run(
-                "INSERT INTO hand (id, core) VALUES (0, ?) \
-                 ON CONFLICT (id) DO UPDATE SET core = excluded.core",
-                vec![written.into()],
-            )
-            .map(drop)
-            .map_err(StorageError)
+        let kept = self.db.run(KEEP, vec![written(hand)?.into()]);
+        kept.map(drop).map_err(StorageError)
     }
 }
 

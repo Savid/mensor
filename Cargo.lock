@@ -1101,6 +1101,7 @@ dependencies = [
  "mensor-object",
  "mensor-protocol",
  "reqwest",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",

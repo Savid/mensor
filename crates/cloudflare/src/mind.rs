@@ -10,11 +10,11 @@ use futures_channel::oneshot;
 use futures_util::future::{Either, select};
 use futures_util::{StreamExt, stream};
 use mensor_api::{
-    Access, History, MEDIA_HEADERS, MindStatus, PAGE, Problem, PromptBody, PromptReply, Prompted,
-    ReleaseBody, TokenName,
+    Access, History, MEDIA_HEADERS, Made, MakeBody, MindStatus, PAGE, Problem, PromptBody,
+    PromptReply, Prompted, ReleaseBody, TokenName,
 };
 use mensor_hand::{Capabilities, Files};
-use mensor_mind::{MindRecord, MindSettings, Settings, Trim};
+use mensor_mind::{Conflict, Item, MindSettings, Settings, Trim, offers};
 use mensor_object::{Object, Outgoing, PromptError, Storage, StorageError, step};
 use mensor_protocol::{
     CallId, CallResult, FromHand, Hello, MAX_FRAME_BYTES, Name, PING, PONG, Refusal,
@@ -33,7 +33,7 @@ use crate::api::{self, Route};
 use crate::provider::{self, Provider};
 use crate::sql::{self, ObjectSql, SqlFiles, SqlStore};
 use crate::web::Web;
-use crate::{access, json, now, problem};
+use crate::{access, index, json, now, problem};
 
 /// How long after an object starts work it is woken again if that work
 /// never ended, because the object was stopped under it. `MENSOR_RECOVERY_MS`
@@ -136,6 +136,11 @@ impl DurableObject for Mind {
         }
         self.end_what_is_over();
         let served = match route {
+            // The worker asks each mind for its status instead.
+            Route::List => Err(Problem::new(404, "a mind lists no others").into()),
+            Route::Make(name) => self.make(name, &access, request).await,
+            Route::End(name) => self.end(&name).await,
+            Route::Delete(name) => self.delete(&name).await,
             Route::Prompt(name) => self.prompt(name, &access, request).await,
             Route::Interrupt(name) => self.interrupt(&name).await,
             Route::Status(name) => self.status(&name).await,
@@ -313,7 +318,8 @@ impl Mind {
         SqlStore::new(ObjectSql::new(&self.state))
     }
 
-    /// What the mind is told: the model it asks, `MENSOR_SYSTEM`,
+    /// What a mind is told but for what it was made with: the model it asks,
+    /// and the others it may be made with, `MENSOR_SYSTEM`,
     /// `MENSOR_COMPACT_AT` in tokens, where 0 never sums a conversation up,
     /// `MENSOR_TRIM_KEEP` and `MENSOR_TRIM_AT`, its trim, and
     /// `MENSOR_MAX_RETRIES`, how many times in a row it asks a model that
@@ -321,13 +327,15 @@ impl Mind {
     /// It is offered none of its own tools: it has no kin to talk to.
     fn settings(&self) -> Settings {
         let var = |name: &str| self.env.var(name).ok().map(|value| value.to_string());
+        let models = provider::offered(&self.env);
         let mut settings = Settings {
             own: MindSettings {
-                model: Some(provider::model(&self.env)),
+                model: models.first().map(|own| own.name.clone()),
                 system: var("MENSOR_SYSTEM").filter(|system| !system.is_empty()),
                 ..MindSettings::default()
             },
             tools: Vec::new(),
+            models,
             max_image_bytes: MAX_IMAGE_BYTES,
             ..Settings::default()
         };
@@ -366,14 +374,35 @@ impl Mind {
         Ok(opened.map(|object| self.hold(object)))
     }
 
-    /// The mind stored here, or a new one named `name`.
+    /// The mind stored here, or a new one named `name`, which the index
+    /// [has](Self::indexed).
     fn start(&self, name: Name) -> std::result::Result<Shared, StorageError> {
-        if let Some(object) = self.open()? {
-            return Ok(object);
+        match self.open()? {
+            Some(object) => Ok(object),
+            None => self.start_with(name, MindSettings::default()),
         }
-        let declared = self.capabilities.declare();
-        let object = Object::start(name, boot(), declared, self.settings(), self.store())?;
+    }
+
+    /// A new mind named `name`, made with `made`.
+    fn start_with(
+        &self,
+        name: Name,
+        made: MindSettings,
+    ) -> std::result::Result<Shared, StorageError> {
+        let (declared, settings) = (self.capabilities.declare(), self.settings());
+        let object = Object::start(name, boot(), made, declared, settings, self.store())?;
         Ok(self.hold(object))
+    }
+
+    /// Has the index hold `name` before its mind starts, so that none runs
+    /// unlisted. Others may be served meanwhile, and start the mind or end the
+    /// token `access` came by, which is refused then.
+    async fn indexed(&self, name: &Name, access: &Access) -> std::result::Result<(), Unserved> {
+        if self.open()?.is_none() {
+            index::add(&self.env, name).await?;
+            self.good(access)?;
+        }
+        Ok(())
     }
 
     fn hold(&self, object: Object<SqlStore<ObjectSql>>) -> Shared {
@@ -445,7 +474,9 @@ impl Mind {
     /// it or is set to.
     async fn wake(&self, object: &Shared) -> Result<()> {
         if object.borrow().has_work() && !self.working.get() && !self.armed.replace(true) {
-            self.state.storage().set_alarm(Duration::ZERO).await?;
+            let set = self.state.storage().set_alarm(Duration::ZERO).await;
+            // Tried again when the mind is next asked anything.
+            set.inspect_err(|_| self.armed.set(false))?;
         }
         Ok(())
     }
@@ -586,6 +617,7 @@ impl Mind {
             close(&server, refused(Refusal::Name));
             return Ok(Response::from_websocket(client)?);
         }
+        self.indexed(&name, access).await?;
         self.state.accept_web_socket(&server);
         server.serialize_attachment(Link {
             mind: name,
@@ -796,14 +828,10 @@ impl Mind {
         access: &Access,
         request: Request,
     ) -> std::result::Result<Response, Unserved> {
+        nameable(&name)?;
         let shape = "a prompt is JSON with a text, and may have a key";
         let body: PromptBody = self.body(request, access, shape).await?;
-        // An object's mind starts from nothing, so it has a root name.
-        if !name.is_root() {
-            let detail =
-                "a mind that starts from nothing has no '.' in its name, and at most 55 bytes";
-            return Err(Problem::new(400, detail).into());
-        }
+        self.indexed(&name, access).await?;
         let object = self.start(name)?;
         let prompted = object.borrow_mut().prompt(body.key, body.text);
         let existing = match prompted {
@@ -823,6 +851,82 @@ impl Mind {
             Prompted::Accepted
         };
         Ok(json(status.status(), &PromptReply { status })?)
+    }
+
+    /// Makes a mind with settings of its own, as `mensor serve` does but from no
+    /// other's history, which another object has.
+    async fn make(
+        &self,
+        name: Name,
+        access: &Access,
+        request: Request,
+    ) -> std::result::Result<Response, Unserved> {
+        nameable(&name)?;
+        let shape = "a mind is made with JSON that may have a model, effort, system and trim";
+        let body: MakeBody = self.body(request, access, shape).await?;
+        if body.from.is_some() {
+            let detail = "a mind here is not made from another's history";
+            return Err(Problem::new(501, detail).into());
+        }
+        let asked = body.settings();
+        if self.open()?.is_none() {
+            let settings = self.settings();
+            let model = asked.model.as_deref().or(settings.own.model.as_deref());
+            let model = model.unwrap_or_default();
+            offers(&settings.models, model, asked.effort.as_deref())
+                .map_err(|refused| Problem::new(400, refused.to_string()))?;
+            if let Some(error) = provider::unaskable(&self.env, model) {
+                return Err(Problem::new(400, error.to_string()).into());
+            }
+            self.indexed(&name, access).await?;
+        }
+        let made = if let Some(object) = self.open()? {
+            let object = object.borrow();
+            // One that was deleted left its name, used up.
+            if object.read(0, 1)? == [Item::Ended] {
+                return Err(Problem::new(409, Conflict::Ended(name).to_string()).into());
+            }
+            if *object.record().settings != asked {
+                let detail = format!("a mind named {name} was made with other settings");
+                return Err(Problem::new(409, detail).into());
+            }
+            Made::Existing
+        } else {
+            self.start_with(name.clone(), asked)?;
+            Made::Made
+        };
+        Ok(self.status(&name).await?.with_status(made.status()))
+    }
+
+    /// Ends the mind, and then takes its name out of the index: one it could
+    /// not be taken out of is listed no more all the same.
+    async fn end(&self, name: &Name) -> std::result::Result<Response, Unserved> {
+        let object = self.known(name)?;
+        let ended = object.borrow_mut().end();
+        if let Err(error) = ended {
+            self.forget();
+            return Err(error.into());
+        }
+        self.stop_waiting();
+        self.after(&object).await?;
+        if let Err(error) = index::remove(&self.env, name).await {
+            console_error!("the mind {name} ended, and is in the index still: {error}");
+        }
+        self.status(name).await
+    }
+
+    /// Deletes a mind that has ended, all but its name. Whoever follows it hears
+    /// no more.
+    async fn delete(&self, name: &Name) -> std::result::Result<Response, Unserved> {
+        let deleted = self.known(name)?.borrow_mut().delete(boot())?;
+        if !deleted {
+            let detail = format!("the mind {name} has not ended: end it first");
+            return Err(Problem::new(409, detail).into());
+        }
+        console_log!("the mind {name} was deleted");
+        self.object.replace(None);
+        self.watchers.borrow_mut().clear();
+        self.status(name).await
     }
 
     /// Stops the mind's turn, and whatever the alarm waits on for it.
@@ -845,7 +949,7 @@ impl Mind {
         let now = object.status();
         // A mind here is never a fork, and is offered none of its own tools.
         let status = MindStatus {
-            mind: MindRecord::root(object.name().clone()),
+            mind: object.record().clone(),
             state: now.state,
             hands: object.connected(),
             waiting: now.waiting,
@@ -1055,6 +1159,16 @@ async fn follow<S: Storage>(
     }
 }
 
+/// Refuses `name` when no mind may have it that starts from nothing, as an
+/// object's does: it is no root's.
+fn nameable(name: &Name) -> std::result::Result<(), Problem> {
+    if name.is_root() {
+        return Ok(());
+    }
+    let detail = "a mind that starts from nothing has no '.' in its name, and at most 55 bytes";
+    Err(Problem::new(400, detail))
+}
+
 /// A string no other hand has. It marks one hand's memory, and guards
 /// nothing, so the platform's ordinary random numbers are enough.
 fn boot() -> String {
@@ -1084,6 +1198,7 @@ mod tests {
         let object = Object::start(
             Name::new("a1").unwrap(),
             "b".into(),
+            MindSettings::default(),
             Vec::new(),
             Settings::default(),
             MemoryStorage::new(),
