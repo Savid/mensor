@@ -18,10 +18,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
+use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
-use tokio::time::sleep;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{sleep, timeout};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::{self, Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 /// The wrangler that runs the worker. `WRANGLER` names another.
 const WRANGLER: &str = "wrangler@4.160.1";
@@ -375,6 +380,59 @@ impl Worker {
     async fn history(&self, mind: &str) -> Vec<Value> {
         let (_, history) = self.get(mind, "/history").await;
         history["items"].as_array().unwrap().clone()
+    }
+}
+
+/// A hand's end of its connection.
+struct Hand(WebSocketStream<MaybeTlsStream<TcpStream>>);
+
+impl Hand {
+    /// Dials `mind` with `token`, or gives the status it is refused with.
+    async fn dial(worker: &Worker, mind: &str, token: &str) -> Result<Self, StatusCode> {
+        let url = worker.mind(mind, "/attach").replacen("http", "ws", 1);
+        let mut request = url.into_client_request().unwrap();
+        let bearer = format!("Bearer {token}").parse().unwrap();
+        request.headers_mut().insert("authorization", bearer);
+        match tokio_tungstenite::connect_async(request).await {
+            Ok((socket, _)) => Ok(Self(socket)),
+            Err(tungstenite::Error::Http(refused)) => Err(refused.status()),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// Joins `mind` as `hand`, which looks at a screen.
+    async fn join(worker: &Worker, mind: &str, hand: &str, token: &str) -> Self {
+        let mut joined = Self::dial(worker, mind, token).await.unwrap();
+        let look = json!({"name": "look", "description": "Looks.", "input": {"type": "object"}});
+        let screen = json!({"name": "screen", "operations": [look]});
+        let hello = json!({"type": "hello", "hand": hand, "boot": hand, "lastId": 0,
+            "capabilities": [screen]});
+        joined.say(&hello).await;
+        eventually("the hand has joined", || async {
+            let (status, mind) = worker.get(mind, "").await;
+            status == StatusCode::OK && mind["hands"].as_array().unwrap().contains(&json!(hand))
+        })
+        .await;
+        joined
+    }
+
+    async fn say(&mut self, message: &Value) {
+        let message = Message::text(message.to_string());
+        self.0.send(message).await.unwrap();
+    }
+
+    /// What it is sent next, or the code its connection is closed with.
+    async fn hear(&mut self) -> Result<Value, u16> {
+        let heard = async {
+            loop {
+                match self.0.next().await.unwrap().unwrap() {
+                    Message::Text(text) => return Ok(serde_json::from_str(&text).unwrap()),
+                    Message::Close(frame) => return Err(frame.unwrap().code.into()),
+                    _ => {}
+                }
+            }
+        };
+        timeout(Duration::from_secs(20), heard).await.unwrap()
     }
 }
 
@@ -909,4 +967,114 @@ async fn an_object_wakes_from_its_last_summary_and_keeps_its_whole_history() {
             .unwrap()
             .contains("We greeted each other.")
     );
+}
+
+/// The bytes of a PNG by its header, and nothing in it but noise: about as
+/// large as one image may be.
+fn picture(of: u8) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    png.extend([0, 0, 2, 0, 0, 0, 2, 0, 8, 2, 0, 0, 0, 0, 0, 0, 0]);
+    png.resize(3_000_000, of);
+    png
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Node and the built worker: run `make test-cloudflare`"]
+async fn a_hand_elsewhere_works_while_the_object_sleeps() {
+    let directory = tempfile::tempdir().unwrap();
+    let (model, model_url) = Model::serve().await;
+    let worker = Worker::start(directory.path(), &model_url).await;
+    // The first hand to dial a mind starts it.
+    let mut phone = Hand::join(&worker, "a1", "phone", TOKEN).await;
+
+    model
+        .then(uses("tu_1", "look", &json!({})))
+        .then(text("I see it."));
+    worker.prompt("a1", json!({"text": "Look."})).await;
+    let call = phone.hear().await.unwrap();
+    assert_eq!((&call["type"], &call["id"]), (&json!("call"), &json!(1)));
+    assert_eq!(worker.get("a1", "").await.1["state"], "working");
+
+    // The platform puts an object with nothing to do out of memory after ten
+    // seconds. The result wakes it, and is more than one row holds.
+    sleep(Duration::from_secs(12)).await;
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let media: Vec<Value> = (1..=3)
+        .map(|of| {
+            json!({"mediaType": "image/png", "width": 512, "height": 512,
+                "data": encode(&picture(of))})
+        })
+        .collect();
+    phone
+        .say(&json!({"type": "result", "id": 1, "output": "seen", "media": media}))
+        .await;
+    assert_eq!(phone.hear().await, Ok(json!({"type": "ack", "ids": [1]})));
+    eventually("the turn ends", || worker.idle("a1")).await;
+    let items = worker.history("a1").await;
+    let at = items.iter().position(|item| item["type"] == "outcome");
+    let image = worker.mind("a1", &format!("/media/{}/2", at.unwrap()));
+    let image = worker.http.get(image).bearer_auth(TOKEN).send().await;
+    let same = image.unwrap().bytes().await.unwrap() == picture(3);
+    assert!(same, "an image is served as it was sent");
+
+    // A newer connection of the hand takes the older one's place, and a hand
+    // let go does not come back.
+    let mut again = Hand::join(&worker, "a1", "phone", TOKEN).await;
+    assert_eq!(phone.hear().await, Err(4002));
+    let release = async |hand: &str| {
+        let sent = worker.http.post(worker.mind("a1", "/release"));
+        let sent = sent.bearer_auth(TOKEN).json(&json!({"hand": hand}));
+        sent.send().await.unwrap().status()
+    };
+    assert_eq!(release("phone").await, StatusCode::OK);
+    assert_eq!(again.hear().await, Err(4003));
+    assert_eq!(worker.get("a1", "").await.1["hands"], json!(["local"]));
+    assert_eq!(release("local").await, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Node and the built worker: run `make test-cloudflare`"]
+async fn a_minds_token_opens_that_mind_alone_until_it_ends() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, model_url) = Model::serve().await;
+    let mut worker = Worker::start(directory.path(), &model_url).await;
+    let secret = mensor_api::Token::new(TOKEN).unwrap();
+    let made = |name: &str, until| mensor_api::mind_token(&secret, &name.parse().unwrap(), until);
+    let (kept, revoked) = (made("a1.00000001", None), made("a1.00000002", None));
+
+    let mut stays = Hand::join(&worker, "a1", "stays", &kept).await;
+    let mut goes = Hand::join(&worker, "a1", "goes", &revoked).await;
+    let elsewhere = Hand::dial(&worker, "b2", &kept).await;
+    assert_eq!(elsewhere.err(), Some(StatusCode::FORBIDDEN));
+    let events = worker.http.get(worker.mind("a1", "/events"));
+    let events = events.bearer_auth(&revoked).send().await.unwrap();
+
+    let revoke = async |by: &str| {
+        let url = format!("{}/v1/tokens/a1.00000002", worker.url);
+        let sent = worker.http.delete(url).bearer_auth(by).send();
+        sent.await.unwrap().status()
+    };
+    assert_eq!(revoke(&kept).await, StatusCode::FORBIDDEN);
+    assert_eq!(revoke(TOKEN).await, StatusCode::NO_CONTENT);
+    assert_eq!(goes.hear().await, Err(1008));
+    let ended = timeout(Duration::from_secs(20), events.text()).await;
+    assert!(ended.is_ok(), "its event stream ends");
+    assert_eq!(
+        worker.get("a1", "").await.1["hands"],
+        json!(["local", "stays"])
+    );
+
+    // One that expires ends what it opened, with nothing else to wake the mind.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let brief = made("a1.00000003", Some(now.unwrap().as_secs() + 3));
+    let mut brief = Hand::join(&worker, "a1", "brief", &brief).await;
+    assert_eq!(brief.hear().await, Err(1008));
+
+    // A revoked token stays so, and the hand that was left dials again.
+    worker.kill();
+    assert!(stays.0.next().await.is_none_or(|heard| heard.is_err()));
+    let worker = Worker::start(directory.path(), &model_url).await;
+    let refused = Hand::dial(&worker, "a1", &revoked).await;
+    assert_eq!(refused.err(), Some(StatusCode::UNAUTHORIZED));
+    Hand::join(&worker, "a1", "stays", &kept).await;
 }

@@ -1,5 +1,6 @@
 # mensor on Cloudflare Workers. Each mind is one Durable Object: its history,
-# its one hand and the hand's files, in the object's own SQLite database.
+# its own hand and that hand's files, in the object's own SQLite database.
+# Other hands dial in.
 name = "mensor"
 main = "build/index.js"
 compatibility_date = "2026-10-01"

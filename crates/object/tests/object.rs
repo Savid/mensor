@@ -12,8 +12,10 @@ use mensor_mind::{
     Block, Content, Item, MindSettings, ModelError, ModelReply, ModelRequest, Outcome, Settings,
     State, Stop, Usage,
 };
-use mensor_object::{MemoryStorage, Model, Object, PromptError, Work, rows, step};
-use mensor_protocol::Name;
+use mensor_object::{LOCAL, MemoryStorage, Model, Object, Outgoing, PromptError, Work, rows, step};
+use mensor_protocol::{
+    CallResult, CapabilityDecl, FromMind, Hello, Name, OperationDecl, Refusal, Reply,
+};
 use serde_json::{Value, json};
 
 /// Runs a future whose every await is ready at once, as all are here.
@@ -126,28 +128,35 @@ impl Host {
     fn new() -> Self {
         let storage = MemoryStorage::new();
         let files = Rows::default();
-        Self::over(storage, files, 1)
+        Self::over(storage, files, 1, &[])
     }
 
-    fn over(storage: MemoryStorage, files: Rows, boots: u32) -> Self {
+    /// Opens what `storage` holds, with `connected` hands connected still, or
+    /// starts it.
+    fn over(storage: MemoryStorage, files: Rows, boots: u32, connected: &[Name]) -> Self {
         let capabilities = Capabilities::new().with(Files::new(files.clone()));
-        let object = Object::start(
-            Name::new("a1").unwrap(),
-            || format!("boot-{boots}"),
-            capabilities.declare(),
-            // As the worker gives it: none of the mind's own tools.
-            Settings {
-                own: MindSettings {
-                    system: Some("Be brief.".into()),
-                    ..MindSettings::default()
-                },
-                compact_at: Some(100),
-                tools: Vec::new(),
-                ..Settings::default()
+        // As the worker gives it: none of the mind's own tools.
+        let settings = Settings {
+            own: MindSettings {
+                system: Some("Be brief.".into()),
+                ..MindSettings::default()
             },
+            compact_at: Some(100),
+            tools: Vec::new(),
+            ..Settings::default()
+        };
+        let declared = capabilities.declare();
+        let opened = Object::open(
+            declared.clone(),
+            connected,
+            settings.clone(),
             storage.clone(),
-        )
-        .unwrap();
+        );
+        let object = opened.unwrap().unwrap_or_else(|| {
+            let name = Name::new("a1").unwrap();
+            let boot = format!("boot-{boots}");
+            Object::start(name, boot, declared, settings, storage.clone()).unwrap()
+        });
         Self {
             storage,
             files,
@@ -159,9 +168,15 @@ impl Host {
     }
 
     /// The object stops where it is, and is opened again over what it
-    /// stored.
+    /// stored. No other hand is connected any more.
     fn reopened(self) -> Self {
-        Self::over(self.storage, self.files, self.boots + 1)
+        self.reopened_with(&[])
+    }
+
+    /// As [`reopened`](Self::reopened), but the connections of these hands
+    /// stayed open.
+    fn reopened_with(self, connected: &[Name]) -> Self {
+        Self::over(self.storage, self.files, self.boots + 1, connected)
     }
 
     fn prompt(&self, text: &str) {
@@ -289,13 +304,13 @@ fn an_object_opened_again_is_the_same_hand_and_stores_nothing_new() {
 #[test]
 fn nothing_opens_where_no_mind_has_started() {
     let storage = MemoryStorage::new();
-    let opened = Object::open(Vec::new(), Settings::default(), storage.clone()).unwrap();
+    let opened = Object::open(Vec::new(), &[], Settings::default(), storage.clone()).unwrap();
     assert!(opened.is_none());
     assert_eq!(storage.stored().items, []);
 
-    let host = Host::over(storage.clone(), Rows::default(), 1);
+    let host = Host::over(storage.clone(), Rows::default(), 1, &[]);
     host.prompt("Say hello.");
-    let opened = Object::open(Vec::new(), Settings::default(), storage)
+    let opened = Object::open(Vec::new(), &[], Settings::default(), storage)
         .unwrap()
         .unwrap();
     assert_eq!(opened.name().as_str(), "a1");
@@ -637,4 +652,108 @@ fn a_conversation_that_grew_too_long_carries_on_from_a_summary() {
         Err(PromptError::Conflict(_))
     ));
     assert_eq!(host.items().len(), 8);
+}
+
+/// What the hand `laptop`, which runs commands, says when it connects, having
+/// read `last_id` and running every call up to it.
+fn laptop(last_id: u64) -> Hello {
+    Hello {
+        hand: Name::new("laptop").unwrap(),
+        boot: "boot-laptop".into(),
+        last_id,
+        running: (1..=last_id).collect(),
+        held: Vec::new(),
+        capabilities: vec![CapabilityDecl {
+            name: "commands".into(),
+            operations: vec![OperationDecl {
+                name: "bash".into(),
+                description: "Runs a command.".into(),
+                input: json!({"type": "object"}),
+            }],
+        }],
+    }
+}
+
+/// A host whose mind has asked `laptop`, which dialled in, to run a command.
+fn running_on_the_laptop() -> Host {
+    let host = Host::new();
+    let joined = host.object.borrow_mut().attach(&laptop(0));
+    assert_eq!(joined, Ok(Ok(())));
+    host.model.then(vec![uses("tu_1", "bash", json!({}))]);
+    host.prompt("Run it.");
+    host.run();
+    host
+}
+
+/// The ids of the calls the object has for `laptop`, and of the results it acks.
+fn sent(host: &Host) -> (Vec<u64>, Vec<u64>) {
+    let (mut calls, mut acks) = (Vec::new(), Vec::new());
+    for (hand, outgoing) in host.object.borrow_mut().outgoing() {
+        assert_eq!(hand.as_str(), "laptop");
+        match outgoing {
+            Outgoing::Message(FromMind::Call(call)) => calls.push(call.id),
+            Outgoing::Message(FromMind::Ack { ids }) => acks.extend(ids),
+            other => panic!("{other:?}"),
+        }
+    }
+    (calls, acks)
+}
+
+fn finish(host: &Host, id: u64) {
+    let reply = Reply::Output(json!("done"));
+    let (hand, result) = (laptop(0).hand, CallResult { id, reply });
+    host.object.borrow_mut().result(&hand, result).unwrap();
+}
+
+#[test]
+fn a_hand_connected_while_the_object_was_out_of_memory_answers_the_call_it_was_sent() {
+    let host = running_on_the_laptop();
+    assert_eq!(sent(&host), (vec![1], vec![]));
+    assert!(
+        !host.object.borrow().has_work(),
+        "nothing to stay awake for"
+    );
+
+    let host = host.reopened_with(&[laptop(0).hand]);
+    assert_eq!(host.state(), State::Working);
+    assert_eq!(sent(&host), (vec![], vec![]), "the call is not sent twice");
+
+    finish(&host, 1);
+    assert_eq!(sent(&host), (vec![], vec![1]));
+    host.model.then(vec![says("Done.")]);
+    host.run();
+    assert_eq!(
+        *outcome(&host.items(), "tu_1"),
+        Outcome::Output(json!("done"))
+    );
+    assert_eq!(host.state(), State::Idle);
+}
+
+#[test]
+fn a_hand_whose_connection_ended_is_sent_only_what_it_never_read() {
+    for (read, again) in [(0, vec![1]), (1, vec![])] {
+        let host = running_on_the_laptop().reopened();
+        assert_eq!(host.state(), State::Waiting);
+        assert_eq!(host.object.borrow().status().waiting, [laptop(0).hand]);
+
+        let joined = host.object.borrow_mut().attach(&laptop(read));
+        assert_eq!(joined, Ok(Ok(())));
+        assert_eq!(sent(&host), (again, vec![]));
+        finish(&host, 1);
+        assert_eq!(sent(&host), (vec![], vec![1]));
+    }
+}
+
+#[test]
+fn no_hand_takes_the_name_of_the_objects_own_or_lets_it_go() {
+    let host = Host::new();
+    let local = Name::new(LOCAL).unwrap();
+    let hello = Hello {
+        hand: local.clone(),
+        ..laptop(0)
+    };
+    let mut object = host.object.borrow_mut();
+    assert_eq!(object.attach(&hello), Ok(Err(Refusal::Replaced)));
+    assert!(object.release(&local).unwrap().is_err());
+    assert_eq!(object.connected(), [local]);
 }

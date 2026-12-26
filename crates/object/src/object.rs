@@ -5,13 +5,16 @@ use std::time::Duration;
 
 use mensor_hand::{Capabilities, Core, Effect, Limits};
 use mensor_mind::{
-    Conflict, Item, Mind, ModelError, ModelReply, ModelRequest, Output, Settings, State, Status,
+    Conflict, Item, Mind, ModelError, ModelReply, ModelRequest, NoHand, Output, Settings, State,
+    Status,
 };
-use mensor_protocol::{Call, CallId, CapabilityDecl, FromHand, FromMind, Name, Reply};
+use mensor_protocol::{
+    Call, CallId, CallResult, CapabilityDecl, FromHand, FromMind, Hello, Name, Refusal, Reply,
+};
 
 use crate::{Storage, StorageError, Stored};
 
-/// The name of an object's one hand.
+/// The name of the hand an object holds.
 pub const LOCAL: &str = "local";
 
 fn local() -> Name {
@@ -39,6 +42,15 @@ pub enum Work {
     Call(Call),
 }
 
+/// What an object has for a hand that dialled in, to send on its connection.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outgoing {
+    /// Send this.
+    Message(FromMind),
+    /// End the connection with this refusal.
+    Close(Refusal),
+}
+
 /// Why a prompt was not taken.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PromptError {
@@ -50,9 +62,14 @@ pub enum PromptError {
     Storage(#[from] StorageError),
 }
 
-/// A mind and its one hand in one place: the mind, what its hand remembers,
-/// and the storage that holds both. The hand is named [`LOCAL`], and the
-/// mind has the object's name.
+/// A mind and a hand in one place: the mind, what its hand remembers, and
+/// the storage that holds both. The hand is named [`LOCAL`], and the mind has
+/// the object's name.
+///
+/// Other hands may [dial in](Object::attach). What the mind sends them waits
+/// in [`Object::outgoing`]: a host takes it after each call that may add to
+/// it. A connection that ended is [told](Object::detach) as it ends, and one
+/// that is open as the object is opened again is named then.
 #[derive(Debug)]
 pub struct Object<S> {
     mind: Mind,
@@ -67,6 +84,7 @@ pub struct Object<S> {
     abandoned: bool,
     /// The failure the mind last said it waits out, and for how long.
     retry: Option<(u64, Duration)>,
+    outgoing: Vec<(Name, Outgoing)>,
 }
 
 impl<S: Storage> Object<S> {
@@ -76,9 +94,12 @@ impl<S: Storage> Object<S> {
     /// An object that is opened again is the same hand, with everything it
     /// remembered. Calls it was running when it stopped are lost, and the
     /// mind is told so. `declared` is what the hand can do now, and
-    /// `settings` what the mind is told.
+    /// `settings` what the mind is told. `connected` are the hands that dialled
+    /// in whose connections stayed open since the object was last in memory,
+    /// and carried all it gave its host for them.
     pub fn open(
         declared: Vec<CapabilityDecl>,
+        connected: &[Name],
         settings: Settings,
         mut storage: S,
     ) -> Result<Option<Self>, StorageError> {
@@ -89,31 +110,25 @@ impl<S: Storage> Object<S> {
         if !hand.interrupted().is_empty() {
             storage.keep(&hand)?;
         }
-        let mind = Mind::load(hand.mind().clone(), from, items, settings);
+        let mut mind = Mind::load(hand.mind().clone(), from, items, settings);
+        for hand in connected {
+            mind.resume(hand);
+        }
         Self::settled(mind, hand, declared, storage).map(Some)
     }
 
-    /// Opens the object stored in `storage`, or starts one named `name`
-    /// there. `boot` is asked for a random string only for a new one.
+    /// Starts an object named `name` in `storage`, which holds none. `boot`
+    /// gives a random string.
     pub fn start(
         name: Name,
-        boot: impl FnOnce() -> String,
+        boot: String,
         declared: Vec<CapabilityDecl>,
         settings: Settings,
         mut storage: S,
     ) -> Result<Self, StorageError> {
-        let Stored { from, items, hand } = storage.load()?;
-        let mut hand = if let Some(hand) = hand {
-            hand
-        } else {
-            let hand = Core::new(name, local(), boot(), Limits::default());
-            storage.keep(&hand)?;
-            hand
-        };
-        if !hand.interrupted().is_empty() {
-            storage.keep(&hand)?;
-        }
-        let mind = Mind::load(hand.mind().clone(), from, items, settings);
+        let hand = Core::new(name.clone(), local(), boot, Limits::default());
+        storage.keep(&hand)?;
+        let mind = Mind::new(name, settings);
         Self::settled(mind, hand, declared, storage)
     }
 
@@ -132,6 +147,7 @@ impl<S: Storage> Object<S> {
             doing: None,
             abandoned: false,
             retry: None,
+            outgoing: Vec::new(),
         };
         object.settle()?;
         Ok(object)
@@ -161,6 +177,52 @@ impl<S: Storage> Object<S> {
     /// What the mind is doing, as its history tells it.
     pub fn status(&self) -> Status {
         self.mind.status_now()
+    }
+
+    /// The hands that are connected, the object's own among them.
+    pub fn connected(&self) -> Vec<Name> {
+        self.mind.connected()
+    }
+
+    /// A hand that dialled in says hello. Refused, its connection ends. One
+    /// under the name of the object's own hand is, as that one is always
+    /// connected.
+    pub fn attach(&mut self, hello: &Hello) -> Result<Result<(), Refusal>, StorageError> {
+        if hello.hand.as_str() == LOCAL {
+            return Ok(Err(Refusal::Replaced));
+        }
+        match self.mind.attach(hello) {
+            Ok(outputs) => self.perform(outputs).map(Ok),
+            Err(refusal) => Ok(Err(refusal)),
+        }
+    }
+
+    /// The connection of a hand that dialled in has ended.
+    pub fn detach(&mut self, hand: &Name) {
+        self.mind.detach(hand);
+    }
+
+    /// Takes a result from a hand that dialled in.
+    pub fn result(&mut self, hand: &Name, result: CallResult) -> Result<(), StorageError> {
+        let outputs = self.mind.result(hand, result);
+        self.perform(outputs)
+    }
+
+    /// Lets a hand that dialled in go, as [`Mind::release`] does.
+    pub fn release(&mut self, hand: &Name) -> Result<Result<(), NoHand>, StorageError> {
+        if hand.as_str() == LOCAL {
+            return Ok(Err(NoHand(hand.clone())));
+        }
+        match self.mind.release(hand) {
+            Ok(outputs) => self.perform(outputs).map(Ok),
+            Err(none) => Ok(Err(none)),
+        }
+    }
+
+    /// Takes what is to be sent to the hands that dialled in, in order. All
+    /// it follows from is stored.
+    pub fn outgoing(&mut self) -> Vec<(Name, Outgoing)> {
+        std::mem::take(&mut self.outgoing)
     }
 
     /// How long the mind waits after its model failed in a way that may
@@ -294,8 +356,7 @@ impl<S: Storage> Object<S> {
     }
 
     /// The hand says hello, and the mind settles every call it waits on.
-    /// The one hand is never released and is within any limit, so it is
-    /// never refused.
+    /// The object's own hand is never released, so it is never refused.
     fn settle(&mut self) -> Result<(), StorageError> {
         let hello = self.hand.hello(self.declared.clone());
         let outputs = self.mind.attach(&hello).unwrap_or_default();
@@ -311,10 +372,18 @@ impl<S: Storage> Object<S> {
         for output in outputs {
             match output {
                 Output::Append(item) => items.push(item),
+                Output::Send { hand, message } if hand.as_str() != LOCAL => {
+                    self.store(&mut items)?;
+                    self.outgoing.push((hand, Outgoing::Message(message)));
+                }
                 Output::Send { .. } if refused => {}
                 Output::Send { message, .. } => {
                     self.store(&mut items)?;
                     refused = self.deliver(message, &mut cancelled)?;
+                }
+                Output::Close { hand, refusal } => {
+                    self.store(&mut items)?;
+                    self.outgoing.push((hand, Outgoing::Close(refusal)));
                 }
                 Output::Ask(request) => {
                     self.store(&mut items)?;
@@ -333,10 +402,9 @@ impl<S: Storage> Object<S> {
                     self.store(&mut items)?;
                     self.retry = Some((at, after));
                 }
-                // The hand cannot clone, so its mind forks nothing, lets no
-                // hand go, and has no parent or children to talk to or end.
-                Output::Close { .. }
-                | Output::Fork(_)
+                // The mind is offered none of its own tools, so it forks nothing,
+                // and has no parent or children to talk to or end.
+                Output::Fork(_)
                 | Output::Tell { .. }
                 | Output::Watch { .. }
                 | Output::Unwatch { .. }

@@ -170,6 +170,13 @@ impl TokenName {
     }
 }
 
+impl TokenName {
+    /// The mind the token is for.
+    pub fn mind(&self) -> &Name {
+        &self.root
+    }
+}
+
 impl fmt::Display for TokenName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{:08x}", self.root, self.id)

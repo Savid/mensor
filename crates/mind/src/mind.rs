@@ -1200,6 +1200,15 @@ impl Mind {
         (self.ended || released).then_some(Refusal::Released)
     }
 
+    /// The connection of `hand` outlived the mind in its host's memory: it
+    /// is open still, and carried all the mind sent, so the hand says no hello.
+    /// Said of a mind just [loaded](Self::load), before anything else.
+    pub fn resume(&mut self, hand: &Name) {
+        if let Some(known) = self.hands.get_mut(hand) {
+            known.attached = known.released.is_none();
+        }
+    }
+
     /// A hand's connection dropped. The mind sends it nothing until it says
     /// hello again.
     pub fn detach(&mut self, hand: &Name) {
