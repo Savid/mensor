@@ -32,6 +32,27 @@ pub trait Model {
     fn ask(&self, request: &ModelRequest) -> impl Future<Output = Result<ModelReply, ModelError>>;
 }
 
+/// The most bytes of output or error, as it is written, an object takes in one
+/// result: what a message holds beside its images. The model is sent it again
+/// at each step, from an object with little memory.
+pub const MAX_OUTPUT: usize = 1024 * 1024;
+
+/// `result`, or one that says it was too long.
+fn bounded(result: CallResult) -> CallResult {
+    let long = match &result.reply {
+        Reply::Output(output) | Reply::Shown { output, .. } => output.to_string().len(),
+        Reply::Error(error) => error.len(),
+    };
+    if long <= MAX_OUTPUT {
+        return result;
+    }
+    let error = format!("the result was {long} bytes, more than the {MAX_OUTPUT} this mind takes");
+    CallResult {
+        reply: Reply::Error(error),
+        ..result
+    }
+}
+
 /// One piece of work an object has for its host.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Work {
@@ -194,11 +215,12 @@ impl<S: Storage> Object<S> {
     /// A hand that dialled in says hello. Refused, its connection ends. One
     /// under the name of the object's own hand is, as that one is always
     /// connected.
-    pub fn attach(&mut self, hello: &Hello) -> Result<Result<(), Refusal>, StorageError> {
+    pub fn attach(&mut self, mut hello: Hello) -> Result<Result<(), Refusal>, StorageError> {
         if hello.hand.as_str() == LOCAL {
             return Ok(Err(Refusal::Replaced));
         }
-        match self.mind.attach(hello) {
+        hello.held = hello.held.into_iter().map(bounded).collect();
+        match self.mind.attach(&hello) {
             Ok(outputs) => self.perform(outputs).map(Ok),
             Err(refusal) => Ok(Err(refusal)),
         }
@@ -209,9 +231,10 @@ impl<S: Storage> Object<S> {
         self.mind.detach(hand);
     }
 
-    /// Takes a result from a hand that dialled in.
+    /// Takes a result from a hand that dialled in. One of over
+    /// [`MAX_OUTPUT`] beside its images is an error that says so.
     pub fn result(&mut self, hand: &Name, result: CallResult) -> Result<(), StorageError> {
-        let outputs = self.mind.result(hand, result);
+        let outputs = self.mind.result(hand, bounded(result));
         self.perform(outputs)
     }
 

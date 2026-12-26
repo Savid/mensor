@@ -639,6 +639,9 @@ async fn the_api_is_the_one_a_server_has() {
         .prompt("a1", json!({"key": "p1", "text": "Something else."}))
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
+    let long = json!({"text": "x".repeat(2 * 1024 * 1024)});
+    let (status, _) = worker.prompt("a1", long).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(model.asked(), 1);
 
     // A history is read from any cursor, at once or as events.
@@ -1084,7 +1087,7 @@ async fn a_minds_token_opens_that_mind_alone_until_it_ends() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Node and the built worker: run `make test-cloudflare`"]
-async fn a_token_expires_as_the_mind_works_and_costs_it_no_more_than_a_look() {
+async fn a_token_expires_as_the_mind_works_or_waits_for_its_model() {
     let directory = tempfile::tempdir().unwrap();
     let (model, model_url) = Model::serve().await;
     let worker = Worker::start(directory.path(), &model_url).await;
@@ -1103,39 +1106,12 @@ async fn a_token_expires_as_the_mind_works_and_costs_it_no_more_than_a_look() {
     assert_eq!(hand.hear().await, Err(1008));
 
     // A hand that vanished never answers the close. Its mind waits for a model
-    // that is busy, and is woken once for the token, not over and over.
+    // that is busy, and no sooner for the token.
     let vanished = Hand::join(&worker, "b2", "brief", &brief("b2.00000001")).await;
-    for _ in 0..12 {
-        model.push(Scripted::Busy("600"));
-    }
+    model.push(Scripted::Busy("600"));
     worker.prompt("b2", json!({"text": "Think."})).await;
     sleep(Duration::from_secs(6)).await;
-    assert!(model.asked() <= 3, "asked {} times", model.asked());
+    assert_eq!(model.asked(), 2, "once for each mind");
     assert_eq!(worker.get("b2", "").await.1["hands"], json!(["local"]));
     drop(vanished);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Node and the built worker: run `make test-cloudflare`"]
-async fn a_turn_carries_on_by_itself_after_something_could_not_be_stored() {
-    let directory = tempfile::tempdir().unwrap();
-    let (model, model_url) = Model::serve().await;
-    let worker = Worker::start(directory.path(), &model_url).await;
-    let mut hand = Hand::join(&worker, "a1", "laptop", TOKEN).await;
-    model.then_hold().then(text("Hello."));
-    worker.prompt("a1", json!({"text": "Say hello."})).await;
-    eventually("the model is asked", || async { model.asked() == 1 }).await;
-
-    // A key is kept in one row, which holds 8 MB.
-    let long = json!({"key": "k".repeat(9_000_000), "text": "And this."});
-    let (status, _) = worker.prompt("a1", long).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(hand.hear().await, Err(1011), "it says hello again");
-
-    // Nobody asks the mind anything meanwhile.
-    eventually("the model is asked again", || async { model.asked() == 2 }).await;
-    eventually("the turn ends", || worker.idle("a1")).await;
-    let items = worker.history("a1").await;
-    assert_eq!(items.last().unwrap()["content"], text("Hello."));
-    assert!(!items.iter().any(|item| item["text"] == "And this."));
 }

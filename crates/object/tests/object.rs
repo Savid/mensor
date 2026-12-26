@@ -12,7 +12,9 @@ use mensor_mind::{
     Block, Content, Item, MindSettings, ModelError, ModelReply, ModelRequest, Outcome, Settings,
     State, Stop, Usage,
 };
-use mensor_object::{LOCAL, MemoryStorage, Model, Object, Outgoing, PromptError, Work, rows, step};
+use mensor_object::{
+    LOCAL, MAX_OUTPUT, MemoryStorage, Model, Object, Outgoing, PromptError, Work, rows, step,
+};
 use mensor_protocol::{
     CallResult, CapabilityDecl, FromMind, Hello, Name, OperationDecl, Refusal, Reply,
 };
@@ -677,7 +679,7 @@ fn laptop(last_id: u64) -> Hello {
 /// A host whose mind has asked `laptop`, which dialled in, to run a command.
 fn running_on_the_laptop() -> Host {
     let host = Host::new();
-    let joined = host.object.borrow_mut().attach(&laptop(0));
+    let joined = host.object.borrow_mut().attach(laptop(0));
     assert_eq!(joined, Ok(Ok(())));
     host.model.then(vec![uses("tu_1", "bash", json!({}))]);
     host.prompt("Run it.");
@@ -734,7 +736,7 @@ fn a_hand_whose_connection_ended_is_waited_for_and_sent_the_call_it_never_read()
     let host = running_on_the_laptop().reopened();
     assert_eq!(host.state(), State::Waiting);
     assert_eq!(host.object.borrow().status().waiting, [laptop(0).hand]);
-    let joined = host.object.borrow_mut().attach(&laptop(0));
+    let joined = host.object.borrow_mut().attach(laptop(0));
     assert_eq!(joined, Ok(Ok(())));
     assert_eq!(sent(&host), (vec![1], vec![]));
 }
@@ -748,12 +750,40 @@ fn a_hand_that_read_calls_of_an_earlier_mind_is_sent_only_later_ones() {
         ..laptop(0)
     };
     let host = Host::new();
-    assert_eq!(host.object.borrow_mut().attach(&read), Ok(Ok(())));
+    assert_eq!(host.object.borrow_mut().attach(read.clone()), Ok(Ok(())));
     let host = host.reopened_with(&[(read.hand, 41)]);
     host.model.then(vec![uses("tu_1", "bash", json!({}))]);
     host.prompt("Run it.");
     host.run();
     assert_eq!(sent(&host), (vec![42], vec![]));
+}
+
+#[test]
+fn a_result_with_too_long_an_output_is_an_error_told_or_held() {
+    let long = CallResult {
+        id: 1,
+        reply: Reply::Output(json!("x".repeat(MAX_OUTPUT))),
+    };
+    let told = running_on_the_laptop();
+    let hand = laptop(0).hand;
+    told.object
+        .borrow_mut()
+        .result(&hand, long.clone())
+        .unwrap();
+    let held = running_on_the_laptop().reopened();
+    let hello = Hello {
+        held: vec![long],
+        running: Vec::new(),
+        ..laptop(1)
+    };
+    assert_eq!(held.object.borrow_mut().attach(hello), Ok(Ok(())));
+    for host in [told, held] {
+        let items = host.items();
+        let Outcome::Error(error) = outcome(&items, "tu_1") else {
+            panic!("the output was taken");
+        };
+        assert!(error.contains("more than the 1048576"), "{error}");
+    }
 }
 
 #[test]
@@ -765,7 +795,7 @@ fn no_hand_takes_the_name_of_the_objects_own_or_lets_it_go() {
         ..laptop(0)
     };
     let mut object = host.object.borrow_mut();
-    assert_eq!(object.attach(&hello), Ok(Err(Refusal::Replaced)));
+    assert_eq!(object.attach(hello), Ok(Err(Refusal::Replaced)));
     assert!(object.release(&local).unwrap().is_err());
     assert_eq!(object.connected(), [local]);
 }

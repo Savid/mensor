@@ -51,6 +51,9 @@ const WAKE: Duration = Duration::from_mins(8);
 /// 128 MB of memory, and a request is written out more than once in it.
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
+/// The most bytes of a request's body, as `mensor serve` takes.
+const MAX_BODY: usize = 2 * 1024 * 1024;
+
 /// How a connection ends whose token does. Dialling again tells the hand why.
 const OVER: (u16, &str) = (1008, "this hand's token is no longer good");
 
@@ -158,7 +161,7 @@ impl DurableObject for Mind {
             WebSocketIncomingMessage::Binary(_) => None,
         };
         let heard = match (link.hand.clone(), message) {
-            (None, Some(FromHand::Hello(hello))) => self.joins(&socket, link, &hello).await,
+            (None, Some(FromHand::Hello(hello))) => self.joins(&socket, link, *hello).await,
             (Some(hand), Some(FromHand::Result(result))) => {
                 self.answered(&link.mind, &hand, result).await
             }
@@ -495,6 +498,16 @@ impl Mind {
         expires.min()
     }
 
+    /// What is left of the mind's `wait` since its model failed.
+    fn left_of(&self, wait: Duration) -> std::result::Result<Duration, StorageError> {
+        let failed = sql::failed_at(&self.state.storage().sql()).map_err(StorageError)?;
+        let over = u64::try_from(failed)
+            .unwrap_or(0)
+            .saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+        let now = Date::now().as_millis();
+        Ok(Duration::from_millis(over.saturating_sub(now)))
+    }
+
     /// Has the alarm come by the time `access` expires, if that is sooner.
     async fn arm_for(&self, access: &Access) -> Result<()> {
         let Access::Root {
@@ -549,26 +562,26 @@ impl Mind {
         &self,
         socket: &WebSocket,
         link: Link,
-        hello: &Hello,
+        hello: Hello,
     ) -> std::result::Result<(), Unserved> {
         let object = self.start(link.mind.clone())?;
+        let (hand, last_id) = (hello.hand.clone(), hello.last_id);
         let joined = object.borrow_mut().attach(hello)?;
         if let Err(refusal) = joined {
             self.hang_up(socket, refused(refusal));
             return Ok(());
         }
-        if let Some((older, _)) = self.link_of(&hello.hand) {
+        if let Some((older, _)) = self.link_of(&hand) {
             close(&older, refused(Refusal::Replaced));
         }
         let by = match &link.access {
             Access::Host => "the worker's own".to_owned(),
             Access::Root { token, .. } => token.to_string(),
         };
-        let (hand, mind) = (&hello.hand, &link.mind);
-        console_log!("the hand {hand} joined {mind} with the token {by}");
+        console_log!("the hand {hand} joined {} with the token {by}", link.mind);
         socket.serialize_attachment(Link {
-            hand: Some(hello.hand.clone()),
-            last_id: hello.last_id,
+            hand: Some(hand),
+            last_id,
             ..link
         })?;
         Ok(self.after(&object).await?)
@@ -676,10 +689,18 @@ impl Mind {
         shape: &str,
     ) -> std::result::Result<T, Problem> {
         // As the native host reads it: `request.json` takes fields it does not know.
-        let body = request.text().await.ok();
+        let unread = || Problem::new(400, shape);
+        let mut chunks = request.stream().map_err(|_| unread())?;
+        let mut body = Vec::new();
+        while let Some(chunk) = chunks.next().await {
+            body.extend(chunk.map_err(|_| unread())?);
+            if body.len() > MAX_BODY {
+                let detail = format!("a body is at most {MAX_BODY} bytes");
+                return Err(Problem::new(400, detail));
+            }
+        }
         self.good(access)?;
-        let body = body.and_then(|body| serde_json::from_str(&body).ok());
-        body.ok_or_else(|| Problem::new(400, shape))
+        serde_json::from_slice(&body).map_err(|_| unread())
     }
 
     /// Lets a hand go, as `mensor serve` does.
@@ -846,21 +867,27 @@ impl Mind {
         let Some(object) = self.open()? else {
             return Ok(self.arm(None).await?);
         };
-        if self.working.replace(true) {
+        if self.working.get() {
             return Ok(());
         }
+        // An alarm may come for a token that expired, before the mind has waited
+        // out its model's failure.
+        let retrying = object.borrow().retrying();
+        if let Some(wait) = retrying {
+            let left = self.left_of(wait)?;
+            if !left.is_zero() {
+                return Ok(self.arm(Some(left)).await?);
+            }
+        }
+        self.working.set(true);
         if let Err(error) = self.arm(Some(self.recovery())).await {
             self.working.set(false);
             return Err(error.into());
         }
         self.armed.set(true);
-        // An alarm that finds the mind waiting after its model failed is
-        // the one that wait set: the wait is over. A recovery alarm, set by
-        // a wake that failed after storing the failure, or one for a token
-        // that expires, ends it early, which costs one request sooner than
-        // asked.
-        let waited = object.borrow().retrying().is_some();
-        if waited && let Err(error) = object.borrow_mut().retry() {
+        if retrying.is_some()
+            && let Err(error) = object.borrow_mut().retry()
+        {
             self.working.set(false);
             self.forget();
             return Err(error.into());

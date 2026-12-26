@@ -85,6 +85,16 @@ pub(crate) fn revoked(sql: &SqlStorage) -> Result<BTreeSet<TokenName>, String> {
     names.collect()
 }
 
+/// When the mind's model last failed, in milliseconds since 1970.
+pub(crate) fn failed_at(sql: &SqlStorage) -> Result<i64, String> {
+    let query = "SELECT time FROM items WHERE kind = 'failed' ORDER BY at DESC LIMIT 1";
+    let row = run(sql, query, Vec::new())?.into_iter().flatten().next();
+    match row {
+        Some(SqlStorageValue::Integer(time)) => Ok(time),
+        _ => Ok(0),
+    }
+}
+
 /// Cuts `written` into parts of at most `most` bytes, each whole characters.
 fn cut(written: &str, most: usize) -> Vec<&str> {
     let mut parts = Vec::new();
