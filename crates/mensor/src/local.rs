@@ -5,7 +5,7 @@
 
 use mensor_hand_host::{BoxFuture, Dial, DialError, Gone, Incoming, Link};
 use mensor_mind_host::{Connection, Host, Outgoing, Rejected};
-use mensor_protocol::{FromHand, Hello};
+use mensor_protocol::{FromHand, Hello, Name};
 
 /// Reaches a [`Host`] in the same process.
 #[derive(Clone)]
@@ -21,9 +21,9 @@ impl Local {
 }
 
 impl Dial for Local {
-    fn dial(&self, hello: Hello) -> BoxFuture<'_, Result<Box<dyn Link>, DialError>> {
+    fn dial(&self, mind: Name, hello: Hello) -> BoxFuture<'_, Result<Box<dyn Link>, DialError>> {
         Box::pin(async move {
-            match self.host.connect(hello).await {
+            match self.host.connect(mind, hello).await {
                 Ok(connection) => Ok(Box::new(Direct(connection)) as Box<dyn Link>),
                 Err(Rejected::Refused(refusal)) => Err(DialError::Refused(refusal)),
                 Err(Rejected::Failed(error)) => Err(DialError::Retry(error)),

@@ -1,12 +1,19 @@
 # A mind as one Durable Object
 
 `crates/cloudflare` runs mensor on Cloudflare Workers. Each mind is one
-Durable Object holding its history, its one hand, `local`, and the hand's
-files in the object's SQLite. Nothing dials in: a prompt wakes the object,
-and it sleeps when the mind is idle. Mind and hand pass
-[the protocol](protocol.md)'s messages in memory.
+Durable Object holding its history, a hand of its own, `local`, and that
+hand's files in the object's SQLite. The two pass
+[the protocol](protocol.md)'s messages in memory. Other hands dial in from
+where they run, with any harness: a phone, a laptop,
+[a mensor of its own](../harnesses/mensor), or
+[the minds of one you run](../harnesses/mind) at home, which need no address the
+worker can reach.
 
-![A request reaches a Worker, which finds the Durable Object named after the mind. Inside, the mind and its hand pass calls in memory, and the history, the hand's memory and its files are tables in the object's SQLite.](images/cloudflare.svg)
+A prompt wakes the object, and it sleeps when it has nothing to do, **while a
+hand works for it too**. Cloudflare keeps the hand's connection meanwhile and
+does not bill the wait: a result wakes the mind.
+
+![A request, or a hand's dial, reaches a Worker, which finds the Durable Object named after the mind. Inside, the mind and its own hand pass calls in memory, and the history, the hand's memory and its files are tables in the object's SQLite.](images/cloudflare.svg)
 
 ## Run it
 
@@ -36,10 +43,36 @@ npx wrangler@4.160.1 secret put MENSOR_TOKEN
 npx wrangler@4.160.1 deploy
 ```
 
+## Connect a hand
+
+Give each hand a token for its mind alone, made with the worker's
+`MENSOR_TOKEN`, and dial the worker:
+
+```bash
+hand_token="$(mensor token --mind m)"   # MENSOR_TOKEN holds the worker's
+MENSOR_TOKEN="$hand_token" mensor hand --mind m --hand laptop --url wss://mensor.example.workers.dev
+```
+
+It is a hand as on any host: its tools join the mind's, a call it was running
+as the connection dropped is settled when it is back, and its token
+[expires or is revoked](security.md#tokens) the same way. The mind's own hand
+has the name `local`, so another of that name is refused.
+
+**On an Android phone**, the release's static `mensor` needs two things the
+system has elsewhere, or not at all:
+
+- `SSL_CERT_DIR=/system/etc/security/cacerts` in its environment, to trust the
+  phone's certificates;
+- an `/etc/resolv.conf` that names a DNS server, such as `nameserver 1.1.1.1`,
+  to look the worker up. With root, a bind mount in the hand's own mount
+  namespace gives it one, and changes nothing else on the phone.
+
+## Configuration
+
 | Variable | Default | |
 | --- | --- | --- |
 | `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY` | none | The model's credential, a secret. The API is picked as for [a host's `--model`](../README.md#configuration). |
-| `MENSOR_TOKEN` | none | The bearer token every request needs, a secret. Without it only a loopback `Host` is answered, so a deployed worker refuses every request. Tokens for one mind are not taken. |
+| `MENSOR_TOKEN` | none | The bearer token every request needs, a secret. Without it only a loopback `Host` is answered, so a deployed worker refuses every request. |
 | `MENSOR_MODEL` | `claude-opus-5-5` | The model every mind asks. |
 | `MENSOR_EFFORT`, `MENSOR_SYSTEM` | none | Its effort and system prompt. |
 | `MENSOR_FALLBACKS` | on | `off` turns off the API's fallback model for a request Claude declines. |
@@ -48,17 +81,21 @@ npx wrangler@4.160.1 deploy
 | `MENSOR_MAX_RETRIES` | `10` | How many times in a row the mind asks a busy or unreachable model again, as a host's `--max-retries`. |
 | `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` | the API's | Another address for the API. |
 | `MENSOR_RECOVERY_MS` | `30000` | How soon an object stopped mid-work is woken. |
+| `MENSOR_IDLE_MS` | `60000` | How long a hand that pings may be silent before it is dropped. |
 
 ## The API
 
-A host's `prompt`, `interrupt`, `GET /v1/minds/{m}`, `history` and
-`events`, one mind at a time. A prompt's `key` makes retries safe. The
-first prompt to a name starts its mind, and `GET` is 404 until then. There
-is no `/v1/attach`, `release`, `PUT`, `end` or `GET /v1/minds`: the one hand
-is inside, every mind has the worker's settings, and each object knows only
-itself. A mind is offered none of its own tools: its hand cannot clone, and
-it has no parent or children. Nor does it run calls in the background,
-which the worker does not wake for.
+A host's `prompt`, `interrupt`, `release`, `attach`, `GET /v1/minds/{m}`,
+`history`, `events` and `media`, one mind at a time, and
+`DELETE /v1/tokens/{t}`. A prompt's `key` makes retries safe. The first
+prompt or hand to a name starts its mind, and `GET` is 404 until then. There
+is no `PUT`, `end`, `model`, `trim`, `DELETE` of a mind or `GET /v1/minds`:
+every mind has the worker's settings, and each object knows only itself. A
+mind is offered none of its own tools: it does not fork, run calls in the
+background or have kin to talk to. A hand's
+[mensor-harness](../harnesses/mensor) gives it other minds.
+
+Its own hand, `local`, has:
 
 | Capability | Tools | Backed by |
 | --- | --- | --- |
@@ -92,7 +129,33 @@ which the worker does not wake for.
 | a `files` call ran | The call and its outcome were stored, or neither and the model is asked again. Unknown if a wake ended between the reply and the call. |
 | a `fetch` call ran | It may have run, so its outcome is unknown and it is not made again. |
 
-A row holds at most 2 MB, so one history item or file is smaller. The
-worker's own hand returns no images, so no outcome here carries one, and
-nothing serves `/media`. Recovery is tested on workerd, not on Cloudflare's
-network.
+- **A hand's connection outlives the object's memory.** The platform answers
+  its pings, and keeps with it the hand's name and token. Waking, the object
+  loads the mind from its history and takes the hands still connected to be
+  so. A connection that is cut, as a stopped object's are, is dialled again,
+  and the hand's hello settles what it was sent. A deploy leaves the
+  connection of a mind that sleeps within
+  [five minutes](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/);
+  an `immediate` one cuts it.
+- **A token's end wakes it,** to close what the token opened.
+
+## Limits
+
+- A file is at most 8 MB, a row. A result may have any images a hand
+  sends, and 1 MiB of output beside them: one with more is an error that says so.
+- A mind sends its model at most 8 MB of images, in base64: past that it
+  leaves the older out, and all of them when one result alone is more. An
+  object has 128 MB of memory, or less, as it may share it with others.
+- A hand whose machine vanished is dropped after a minute, as by `mensor serve`,
+  once the mind is next asked anything: nothing wakes it to look. A hand of
+  your own that does not send the text `ping` is listed until Cloudflare drops
+  its connection, which took a phone in airplane mode over 15 minutes.
+- As on any host, a call that hand was running holds the turn until it is back,
+  and a prompt or an interrupt waits too. `release` lets go of one that is not
+  coming, and uses its name up.
+- Following `events` keeps a mind awake, and billed, for as long as the stream
+  is open.
+- A mind cannot be deleted, nor its text: only the whole worker can.
+- A connection that says no hello is not closed for it, but costs nothing.
+- The tests run on workerd, Cloudflare's runtime, not on its network. The
+  phone's checks above were made there, on a rooted Note10.

@@ -98,7 +98,6 @@ impl Core {
     /// The first message of a connection.
     pub fn hello(&self, capabilities: Vec<CapabilityDecl>) -> Hello {
         Hello {
-            mind: self.mind.clone(),
             hand: self.hand.clone(),
             boot: self.boot.clone(),
             last_id: self.last_id,

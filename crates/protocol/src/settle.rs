@@ -76,7 +76,6 @@ mod tests {
 
     fn hello(boot: &str, last_id: CallId, running: &[CallId], held: &[CallId]) -> Hello {
         Hello {
-            mind: Name::new("m").unwrap(),
             hand: Name::new("a1").unwrap(),
             boot: boot.into(),
             last_id,

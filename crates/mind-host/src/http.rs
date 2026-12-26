@@ -20,7 +20,7 @@ use mensor_api::{
     PromptReply, ReleaseBody, SwitchBody, TokenName, TrimBody, Writing, media_place,
 };
 use mensor_mind::{Item, MindSettings, StoreError};
-use mensor_protocol::{FromHand, Hello, MAX_FRAME_BYTES, Name, Refusal};
+use mensor_protocol::{FromHand, Hello, MAX_FRAME_BYTES, Name, PING, PONG, Refusal};
 use serde::de::DeserializeOwned;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -32,10 +32,10 @@ impl Host {
     /// The attach endpoint and the API as an [`axum`] router.
     pub fn router(&self) -> Router {
         Router::new()
-            .route("/v1/attach", get(attach))
             .route("/v1/tokens/{token}", delete_at(revoke))
             .route("/v1/minds", get(minds))
             .route("/v1/minds/{name}", get(mind).put(make).delete(delete))
+            .route("/v1/minds/{name}/attach", get(attach))
             .route("/v1/minds/{name}/prompt", post(prompt))
             .route("/v1/minds/{name}/interrupt", post(interrupt))
             .route("/v1/minds/{name}/release", post(release))
@@ -455,21 +455,21 @@ fn sse(
 async fn attach(
     State(host): State<Host>,
     Extension(access): Extension<Access>,
+    Reached(mind): Reached,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     upgrade
         .max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| serve(host, socket, access))
+        .on_upgrade(move |socket| serve(host, socket, access, mind))
 }
 
 /// How a connection ends whose token does. Dialling again tells the hand why.
 const OVER: (u16, &str) = (1008, "this hand's token is no longer good");
 
-/// Serves one hand's connection: reads its `hello`, joins it to the mind it
-/// names if its token reaches that mind, then carries messages both ways
-/// until either end is gone.
-async fn serve(host: Host, mut socket: WebSocket, access: Access) {
+/// Serves one connection of a hand of `mind`: reads its `hello`, joins it to
+/// the mind, then carries messages both ways until either end is gone.
+async fn serve(host: Host, mut socket: WebSocket, access: Access, mind: Name) {
     let over = over(host.clone(), access.clone(), now);
     tokio::pin!(over);
     let said = tokio::select! {
@@ -485,19 +485,14 @@ async fn serve(host: Host, mut socket: WebSocket, access: Access) {
             return close(socket, refusal.code(), "no hello in time").await;
         }
     };
-    let (mind, hand) = (hello.mind.clone(), hello.hand.clone());
-    if !access.reaches(&mind) {
-        let refusal = Refusal::Forbidden;
-        tracing::debug!(%mind, %hand, reason = refusal.reason(), "a hand was refused");
-        return close(socket, refusal.code(), refusal.reason()).await;
-    }
+    let hand = hello.hand.clone();
     if let Access::Root { token, .. } = &access {
         tracing::info!(%mind, %hand, %token, "a hand dialled with a mind's token");
     }
     let connected = tokio::select! {
         biased;
         _ = &mut over => return close(socket, OVER.0, OVER.1).await,
-        connected = host.connect(hello) => connected,
+        connected = host.connect(mind.clone(), hello) => connected,
     };
     let mut connection = match connected {
         Ok(connection) => connection,
@@ -535,6 +530,12 @@ async fn serve(host: Host, mut socket: WebSocket, access: Access) {
             frame = timeout_at(heard + idle, frames.next()) => {
                 heard = Instant::now();
                 match frame {
+                    Ok(Some(Ok(Message::Text(text)))) if text.as_str() == PING => {
+                        let sent = timeout(idle, sink.send(Message::Text(PONG.into()))).await;
+                        if !matches!(sent, Ok(Ok(()))) {
+                            break None;
+                        }
+                    }
                     Ok(Some(Ok(Message::Text(text)))) => match FromHand::decode(&text) {
                         Ok(message) => {
                             if !connection.send(message) {
@@ -692,7 +693,7 @@ mod tests {
 
         // A hand that joined, and one still to say hello.
         let dial = async || {
-            let mut request = format!("ws://{at}/v1/attach")
+            let mut request = format!("ws://{at}/v1/minds/m/attach")
                 .into_client_request()
                 .unwrap();
             let headers = request.headers_mut();
@@ -700,10 +701,14 @@ mod tests {
             tokio_tungstenite::connect_async(request).await.unwrap().0
         };
         let (mut joined, silent) = (dial().await, dial().await);
-        let hello = r#"{"type":"hello","mind":"m","hand":"a1","boot":"b","lastId":0,
+        let hello = r#"{"type":"hello","hand":"a1","boot":"b","lastId":0,
             "running":[],"held":[],"capabilities":[]}"#;
         let hello = tungstenite::Message::Text(hello.into());
         joined.send(hello).await.unwrap();
+        let ping = tungstenite::Message::Text(PING.into());
+        joined.send(ping).await.unwrap();
+        let answer = joined.next().await.unwrap().unwrap();
+        assert_eq!(answer, tungstenite::Message::Text(PONG.into()));
         while host.mind(&Name::new("m").unwrap()).await.is_err() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

@@ -395,7 +395,7 @@ or `mind_end` it and make another",
         let token = self.mind_token(mensor, mind, until)?;
         let mut hand = orphan_proof(mensor);
         hand.arg("hand")
-            .args(["--url", &format!("ws://127.0.0.1:{}/v1/attach", self.port)])
+            .args(["--url", &format!("ws://127.0.0.1:{}", self.port)])
             .args(["--mind", mind, "--hand", &template.name])
             .arg("--dir")
             .arg(&dir)

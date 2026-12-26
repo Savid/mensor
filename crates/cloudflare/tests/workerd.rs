@@ -10,7 +10,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
@@ -18,13 +18,22 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
+use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
-use tokio::time::sleep;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{sleep, timeout};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::{self, Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 /// The wrangler that runs the worker. `WRANGLER` names another.
 const WRANGLER: &str = "wrangler@4.160.1";
+
+/// Downloads wrangler before any test runs it: npx downloading it twice at once
+/// writes over the files of one that is already running, which then dies.
+static DOWNLOADED: Once = Once::new();
 
 /// The token the worker under test requires.
 const TOKEN: &str = "token-for-tests";
@@ -214,6 +223,7 @@ struct Worker {
     process: Child,
     url: String,
     http: Client,
+    log: PathBuf,
 }
 
 impl Worker {
@@ -232,14 +242,11 @@ impl Worker {
                 return worker;
             };
             let exited = worker.process.try_wait().ok().flatten();
-            let written = std::fs::read_to_string(directory.join("wrangler.log"));
-            let written = written.unwrap_or_default();
-            let from = written.len().saturating_sub(1500);
-            let said = written.get(from..).unwrap_or(&written);
             eprintln!(
                 "a worker at {} did not start (exited: {exited:?}), and last answered: \
-                 {answered}\nwrangler wrote:\n{said}",
-                worker.url
+                 {answered}\nwrangler wrote:\n{}",
+                worker.url,
+                worker.written()
             );
             worker.kill();
             assert!(Instant::now() < deadline, "the worker did not start");
@@ -250,7 +257,14 @@ impl Worker {
         let port = free_port().await;
         let inspector = free_port().await;
         let wrangler = std::env::var("WRANGLER").unwrap_or_else(|_| WRANGLER.into());
-        let log = std::fs::File::create(directory.join("wrangler.log")).unwrap();
+        DOWNLOADED.call_once(|| {
+            let mut npx = Command::new("npx");
+            npx.args(["--yes", &wrangler, "--version"]);
+            let output = npx.output().expect("npx runs: these tests need Node");
+            assert!(output.status.success(), "wrangler is there: {output:?}");
+        });
+        let path = directory.join("wrangler.log");
+        let log = std::fs::File::create(&path).unwrap();
         let mut command = Command::new("npx");
         command
             .args(["--yes", &wrangler, "dev", "--config"])
@@ -266,6 +280,7 @@ impl Worker {
             .args(["--var", "MENSOR_FALLBACKS:off"])
             .args(["--var", "MENSOR_COMPACT_AT:1000"])
             .args(["--var", "MENSOR_RECOVERY_MS:500"])
+            .args(["--var", "MENSOR_IDLE_MS:3000"])
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -287,25 +302,36 @@ impl Worker {
             http: {
                 // A client built with TLS in it needs its cryptography chosen.
                 let _ = rustls::crypto::ring::default_provider().install_default();
-                Client::new()
+                let client = Client::builder().read_timeout(Duration::from_secs(20));
+                client.build().unwrap()
             },
+            log: path,
         }
+    }
+
+    /// The end of what wrangler wrote.
+    fn written(&self) -> String {
+        let written = std::fs::read_to_string(&self.log).unwrap_or_default();
+        let from = written.len().saturating_sub(1500);
+        written.get(from..).unwrap_or(&written).to_owned()
     }
 
     /// Waits until the worker is up, or says what it last answered.
     ///
     /// Wrangler's port answers before the worker behind it does, and a port
-    /// may be answered by something else altogether. The worker is up once
-    /// it refuses a request in its own words.
+    /// may be answered by something else altogether, another test's worker
+    /// too. This one is up once its own wrangler says that it has the port, and
+    /// a request is refused in the worker's own words.
     async fn up(&mut self, within: Duration) -> Result<(), String> {
         let deadline = Instant::now() + within;
+        let ready = format!("Ready on {}", self.url);
         loop {
             let answered = match self.http.get(self.mind("a1", "")).send().await {
                 Ok(response) => {
                     let kind = response.headers().get("content-type").cloned();
                     let ours =
                         |kind: &reqwest::header::HeaderValue| kind == "application/problem+json";
-                    if kind.as_ref().is_some_and(ours) {
+                    if kind.as_ref().is_some_and(ours) && self.written().contains(&ready) {
                         return Ok(());
                     }
                     let status = response.status();
@@ -378,8 +404,64 @@ impl Worker {
     }
 }
 
+/// A hand's end of its connection.
+struct Hand(WebSocketStream<MaybeTlsStream<TcpStream>>);
+
+impl Hand {
+    /// Dials `mind` with `token`, or gives the status it is refused with.
+    async fn dial(worker: &Worker, mind: &str, token: &str) -> Result<Self, StatusCode> {
+        let url = worker.mind(mind, "/attach").replacen("http", "ws", 1);
+        let mut request = url.into_client_request().unwrap();
+        let bearer = format!("Bearer {token}").parse().unwrap();
+        request.headers_mut().insert("authorization", bearer);
+        match soon(Box::pin(tokio_tungstenite::connect_async(request))).await {
+            Ok((socket, _)) => Ok(Self(socket)),
+            Err(tungstenite::Error::Http(refused)) => Err(refused.status()),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// Joins `mind` as `hand`, which looks at a screen.
+    async fn join(worker: &Worker, mind: &str, hand: &str, token: &str) -> Self {
+        let mut joined = Self::dial(worker, mind, token).await.unwrap();
+        let look = json!({"name": "look", "description": "Looks.", "input": {"type": "object"}});
+        let screen = json!({"name": "screen", "operations": [look]});
+        let hello = json!({"type": "hello", "hand": hand, "boot": hand, "lastId": 0,
+            "capabilities": [screen]});
+        joined.say(&hello).await;
+        eventually("the hand has joined", || async {
+            let (status, mind) = worker.get(mind, "").await;
+            status == StatusCode::OK && mind["hands"].as_array().unwrap().contains(&json!(hand))
+        })
+        .await;
+        joined
+    }
+
+    async fn say(&mut self, message: &Value) {
+        let message = Message::text(message.to_string());
+        self.0.send(message).await.unwrap();
+    }
+
+    /// What it is sent next, or the code its connection is closed with.
+    async fn hear(&mut self) -> Result<Value, u16> {
+        let heard = async {
+            loop {
+                match self.0.next().await.unwrap().unwrap() {
+                    Message::Text(text) => return Ok(serde_json::from_str(&text).unwrap()),
+                    Message::Close(frame) => return Err(frame.unwrap().code.into()),
+                    _ => {}
+                }
+            }
+        };
+        soon(heard).await
+    }
+}
+
 impl Drop for Worker {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("wrangler wrote:\n{}", self.written());
+        }
         self.kill();
     }
 }
@@ -419,6 +501,12 @@ fn config(directory: &Path) -> PathBuf {
 async fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     listener.local_addr().unwrap().port()
+}
+
+/// What `awaited` comes to, which the runtime does not keep a test waiting for.
+async fn soon<T>(awaited: impl Future<Output = T>) -> T {
+    let within = timeout(Duration::from_secs(20), awaited);
+    within.await.expect("the runtime answers within 20 s")
 }
 
 async fn eventually<F, Fut>(what: &str, mut check: F)
@@ -581,6 +669,9 @@ async fn the_api_is_the_one_a_server_has() {
         .prompt("a1", json!({"key": "p1", "text": "Something else."}))
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
+    let long = json!({"text": "x".repeat(2 * 1024 * 1024)});
+    let (status, _) = worker.prompt("a1", long).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(model.asked(), 1);
 
     // A history is read from any cursor, at once or as events.
@@ -909,4 +1000,177 @@ async fn an_object_wakes_from_its_last_summary_and_keeps_its_whole_history() {
             .unwrap()
             .contains("We greeted each other.")
     );
+}
+
+/// The bytes of a PNG by its header, and nothing in it but noise: about as
+/// large as one image may be.
+fn picture(of: u8) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    png.extend([0, 0, 2, 0, 0, 0, 2, 0, 8, 2, 0, 0, 0, 0, 0, 0, 0]);
+    png.resize(3_000_000, of);
+    png
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Node and the built worker: run `make test-cloudflare`"]
+async fn a_hand_elsewhere_works_while_the_object_sleeps() {
+    let directory = tempfile::tempdir().unwrap();
+    let (model, model_url) = Model::serve().await;
+    let worker = Worker::start(directory.path(), &model_url).await;
+    // The first hand to dial a mind starts it.
+    let mut phone = Hand::join(&worker, "a1", "phone", TOKEN).await;
+
+    model
+        .then(uses("tu_1", "look", &json!({})))
+        .then(text("I see it."));
+    worker.prompt("a1", json!({"text": "Look."})).await;
+    let call = phone.hear().await.unwrap();
+    assert_eq!((&call["type"], &call["id"]), (&json!("call"), &json!(1)));
+    assert_eq!(worker.get("a1", "").await.1["state"], "working");
+
+    // The platform puts an object with nothing to do out of memory after ten
+    // seconds. The result wakes it, and is more than one row holds.
+    sleep(Duration::from_secs(12)).await;
+    assert_eq!(worker.get("a1", "").await.1["state"], "working");
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let media: Vec<Value> = (1..=3)
+        .map(|of| {
+            json!({"mediaType": "image/png", "width": 512, "height": 512,
+                "data": encode(&picture(of))})
+        })
+        .collect();
+    phone
+        .say(&json!({"type": "result", "id": 1, "output": "seen", "media": media}))
+        .await;
+    assert_eq!(phone.hear().await, Ok(json!({"type": "ack", "ids": [1]})));
+    eventually("the turn ends", || worker.idle("a1")).await;
+    let items = worker.history("a1").await;
+    let at = items.iter().position(|item| item["type"] == "outcome");
+    let image = worker.mind("a1", &format!("/media/{}/2", at.unwrap()));
+    let image = worker.http.get(image).bearer_auth(TOKEN).send().await;
+    let same = image.unwrap().bytes().await.unwrap() == picture(3);
+    assert!(same, "an image is served as it was sent");
+
+    // One that pinged, and then vanished, is found gone.
+    let mut laptop = Hand::join(&worker, "a1", "laptop", TOKEN).await;
+    laptop.0.send(Message::text("ping")).await.unwrap();
+    let pong = soon(laptop.0.next()).await.unwrap().unwrap();
+    assert_eq!(pong, Message::text("pong"));
+    let hands = async || worker.get("a1", "").await.1["hands"].clone();
+    assert_eq!(hands().await, json!(["laptop", "local", "phone"]));
+    sleep(Duration::from_secs(4)).await;
+    assert_eq!(hands().await, json!(["local", "phone"]));
+    assert_eq!(laptop.hear().await, Err(1001));
+
+    // A newer connection of the hand takes the older one's place, and a hand
+    // let go does not come back.
+    let mut again = Hand::join(&worker, "a1", "phone", TOKEN).await;
+    assert_eq!(phone.hear().await, Err(4002));
+    let release = async |hand: &str| {
+        let sent = worker.http.post(worker.mind("a1", "/release"));
+        let sent = sent.bearer_auth(TOKEN).json(&json!({"hand": hand}));
+        sent.send().await.unwrap().status()
+    };
+    assert_eq!(release("phone").await, StatusCode::OK);
+    assert_eq!(again.hear().await, Err(4003));
+    assert_eq!(worker.get("a1", "").await.1["hands"], json!(["local"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Node and the built worker: run `make test-cloudflare`"]
+async fn a_minds_token_opens_that_mind_alone_until_it_ends() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, model_url) = Model::serve().await;
+    let mut worker = Worker::start(directory.path(), &model_url).await;
+    let secret = mensor_api::Token::new(TOKEN).unwrap();
+    let made = |name: &str, until| mensor_api::mind_token(&secret, &name.parse().unwrap(), until);
+    let (kept, revoked) = (made("a1.00000001", None), made("a1.00000002", None));
+
+    let mut stays = Hand::join(&worker, "a1", "stays", &kept).await;
+    let mut goes = Hand::join(&worker, "a1", "goes", &revoked).await;
+    let elsewhere = Hand::dial(&worker, "b2", &kept).await;
+    assert_eq!(elsewhere.err(), Some(StatusCode::FORBIDDEN));
+    let events = worker.http.get(worker.mind("a1", "/events"));
+    let events = events.bearer_auth(&revoked).send().await.unwrap();
+
+    let revoke = async |by: &str| {
+        let url = format!("{}/v1/tokens/a1.00000002", worker.url);
+        let sent = worker.http.delete(url).bearer_auth(by).send();
+        sent.await.unwrap().status()
+    };
+    assert_eq!(revoke(&kept).await, StatusCode::FORBIDDEN);
+    assert_eq!(revoke(TOKEN).await, StatusCode::NO_CONTENT);
+    assert_eq!(goes.hear().await, Err(1008));
+    let ended = timeout(Duration::from_secs(20), events.text()).await;
+    assert!(ended.is_ok(), "its event stream ends");
+    assert_eq!(
+        worker.get("a1", "").await.1["hands"],
+        json!(["local", "stays"])
+    );
+
+    // One that expires ends what it opened, with nothing else to wake the mind.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let brief = made("a1.00000003", Some(now.unwrap().as_secs() + 3));
+    let mut brief = Hand::join(&worker, "a1", "brief", &brief).await;
+    assert_eq!(brief.hear().await, Err(1008));
+
+    // A revoked token stays so, and the hand that was left dials again.
+    worker.kill();
+    assert!(
+        soon(stays.0.next())
+            .await
+            .is_none_or(|heard| heard.is_err())
+    );
+    let worker = Worker::start(directory.path(), &model_url).await;
+    let refused = worker.http.get(worker.mind("a1", "/attach"));
+    let refused = refused.bearer_auth(&revoked).send().await.unwrap();
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    let why = "the token a1.00000002 was revoked";
+    assert_eq!(refused.headers()["mensor-detail"], why);
+    Hand::join(&worker, "a1", "stays", &kept).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Node and the built worker: run `make test-cloudflare`"]
+async fn a_token_expires_as_the_mind_works_or_waits_for_its_model() {
+    let directory = tempfile::tempdir().unwrap();
+    let (model, model_url) = Model::serve().await;
+    let worker = Worker::start(directory.path(), &model_url).await;
+    let secret = mensor_api::Token::new(TOKEN).unwrap();
+    let brief = |name: &str| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let until = now.unwrap().as_secs() + 3;
+        mensor_api::mind_token(&secret, &name.parse().unwrap(), Some(until))
+    };
+
+    // The model is asked and does not answer, so no alarm comes.
+    model.then_hold().then_hold();
+    worker.prompt("a1", json!({"text": "Think."})).await;
+    eventually("the model is asked", || async { model.asked() == 1 }).await;
+    let token = brief("a1.00000001");
+    let mut hand = Hand::join(&worker, "a1", "brief", &token).await;
+    let get = |rest: &str| worker.http.get(worker.mind("a1", rest)).bearer_auth(&token);
+    let events = get("/events").send().await.unwrap();
+    while get("").send().await.unwrap().status() == StatusCode::OK {
+        sleep(Duration::from_millis(5)).await;
+    }
+    // Its stream is told nothing from then on.
+    worker.prompt("a1", json!({"text": "Too late."})).await;
+    let told = timeout(Duration::from_secs(20), events.text()).await;
+    let told = told.unwrap().unwrap();
+    assert!(
+        told.contains("Think.") && !told.contains("Too late."),
+        "{told}"
+    );
+    assert_eq!(hand.hear().await, Err(1008));
+
+    // A hand that vanished never answers the close. Its mind waits for a model
+    // that is busy, and no sooner for the token.
+    let vanished = Hand::join(&worker, "b2", "brief", &brief("b2.00000001")).await;
+    model.push(Scripted::Busy("600"));
+    worker.prompt("b2", json!({"text": "Think."})).await;
+    sleep(Duration::from_secs(6)).await;
+    assert_eq!(model.asked(), 3, "once for each prompt");
+    assert_eq!(worker.get("b2", "").await.1["hands"], json!(["local"]));
+    drop(vanished);
 }

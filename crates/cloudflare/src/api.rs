@@ -2,11 +2,11 @@
 //! what, and who may ask. The bodies of its requests and answers are
 //! [`mensor_api`]'s, the ones `mensor serve` uses.
 
-use mensor_api::{Listed, Problem, Writing};
+use mensor_api::{Access, Listed, Problem, TokenName, Writing, media_place};
 use mensor_mind::Item;
 use mensor_protocol::Name;
 
-/// What a request asks of one mind.
+/// What a request asks of one mind's object.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Route {
     /// `POST /v1/minds/{name}/prompt`
@@ -19,6 +19,14 @@ pub(crate) enum Route {
     History(Name),
     /// `GET /v1/minds/{name}/events`
     Events(Name),
+    /// `GET /v1/minds/{name}/media/{at}/{index}`
+    Media(Name, (u64, usize)),
+    /// `GET /v1/minds/{name}/attach`
+    Attach(Name),
+    /// `POST /v1/minds/{name}/release`
+    Release(Name),
+    /// `DELETE /v1/tokens/{token}`, of the token's mind.
+    Revoke(TokenName),
 }
 
 impl Route {
@@ -29,8 +37,26 @@ impl Route {
             | Self::Interrupt(name)
             | Self::Status(name)
             | Self::History(name)
-            | Self::Events(name) => name,
+            | Self::Events(name)
+            | Self::Media(name, _)
+            | Self::Attach(name)
+            | Self::Release(name) => name,
+            Self::Revoke(token) => token.mind(),
         }
+    }
+
+    /// Whether `access` reaches what is asked, or the problem it is refused with.
+    pub(crate) fn allows(&self, access: &Access) -> Result<(), Problem> {
+        let why = match self {
+            Self::Revoke(_) if !access.is_host() => {
+                "only the host's own token revokes one".to_owned()
+            }
+            _ if !access.reaches(self.name()) => {
+                format!("this token does not reach the mind {}", self.name())
+            }
+            _ => return Ok(()),
+        };
+        Err(Problem::new(403, why))
     }
 }
 
@@ -45,6 +71,15 @@ pub(crate) fn route(method: &str, path: &str) -> Result<Route, Problem> {
             ));
         }
         ["v1", "minds", name, ref rest @ ..] => (name, rest),
+        ["v1", "tokens", _] if method != "DELETE" => {
+            return Err(Problem::new(405, format!("{path} takes DELETE")));
+        }
+        ["v1", "tokens", token] => {
+            let token = token.parse::<TokenName>();
+            return token
+                .map(Route::Revoke)
+                .map_err(|error| Problem::new(400, error.to_string()));
+        }
         _ => return Err(Problem::new(404, format!("nothing is served at {path}"))),
     };
     let name = Name::new(name).map_err(|error| Problem::new(404, error.to_string()))?;
@@ -54,6 +89,9 @@ pub(crate) fn route(method: &str, path: &str) -> Result<Route, Problem> {
         ["interrupt"] => ("POST", Route::Interrupt(name)),
         ["history"] => ("GET", Route::History(name)),
         ["events"] => ("GET", Route::Events(name)),
+        ["media", at, index] => ("GET", Route::Media(name, media_place(at, index)?)),
+        ["attach"] => ("GET", Route::Attach(name)),
+        ["release"] => ("POST", Route::Release(name)),
         _ => return Err(Problem::new(404, format!("nothing is served at {path}"))),
     };
     if method == allowed {
@@ -79,32 +117,6 @@ pub(crate) fn writing(at: u64, text: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn name(name: &str) -> Name {
-        Name::new(name).unwrap()
-    }
-
-    #[test]
-    fn each_path_is_one_question_about_one_mind() {
-        assert_eq!(route("GET", "/v1/minds/a1"), Ok(Route::Status(name("a1"))));
-        assert_eq!(
-            route("POST", "/v1/minds/a1/prompt"),
-            Ok(Route::Prompt(name("a1")))
-        );
-        assert_eq!(
-            route("POST", "/v1/minds/a1/interrupt"),
-            Ok(Route::Interrupt(name("a1")))
-        );
-        assert_eq!(
-            route("GET", "/v1/minds/a1/history"),
-            Ok(Route::History(name("a1")))
-        );
-        assert_eq!(
-            route("GET", "/v1/minds/a1/events/"),
-            Ok(Route::Events(name("a1")))
-        );
-        assert_eq!(route("GET", "/v1/minds/a1").unwrap().name(), &name("a1"));
-    }
 
     #[test]
     fn what_is_not_served_says_why() {

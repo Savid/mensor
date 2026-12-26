@@ -27,7 +27,7 @@ mind = None  # the WebSocket to the mind
 async def join(tools):
     token = os.environ.get("MENSOR_TOKEN")
     headers = {"Authorization": f"Bearer {token}"} if token else {}
-    socket = await aiohttp.ClientSession().ws_connect(args.url, headers=headers, heartbeat=20)
+    socket = await aiohttp.ClientSession().ws_connect(f"{args.url}/v1/minds/{args.mind}/attach", headers=headers, heartbeat=20)
     operations = [
         {
             "name": tool["function"]["name"],
@@ -39,7 +39,6 @@ async def join(tools):
     ]
     hello = {
         "type": "hello",
-        "mind": args.mind,
         "hand": args.hand,
         "boot": secrets.token_hex(8),
         "lastId": 0,
@@ -120,7 +119,7 @@ async def answer(reply, delta, finish):
 
 
 parser = argparse.ArgumentParser(description="opencode as a hand of a mind: a demo.")
-parser.add_argument("--url", default="ws://127.0.0.1:7878/v1/attach", help="where hands attach")
+parser.add_argument("--url", default="ws://127.0.0.1:7878", help="the mind's host")
 parser.add_argument("--mind", required=True, help="the mind to join")
 parser.add_argument("--hand", required=True, help="this hand's name in its mind")
 args = parser.parse_args()

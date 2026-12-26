@@ -26,21 +26,21 @@ services:
 
   a1:
     <<: *mensor
-    command: hand --url ws://host:7878/v1/attach --mind m --hand a1 --dir work
+    command: hand --url ws://host:7878 --mind m --hand a1 --dir work
     environment:
       MENSOR_TOKEN: ${MENSOR_M_TOKEN:?set MENSOR_M_TOKEN to a token for m}
     volumes: [a1:/home/mensor]
 
   b2:
     <<: *mensor
-    command: hand --url ws://host:7878/v1/attach --mind m --hand b2 --dir work
+    command: hand --url ws://host:7878 --mind m --hand b2 --dir work
     environment:
       MENSOR_TOKEN: ${MENSOR_M_TOKEN:?set MENSOR_M_TOKEN to a token for m}
     volumes: [b2:/home/mensor]
 
   c3:
     <<: *mensor
-    command: hand --url ws://host:7878/v1/attach --mind n --hand c3 --dir work
+    command: hand --url ws://host:7878 --mind n --hand c3 --dir work
     environment:
       MENSOR_TOKEN: ${MENSOR_N_TOKEN:?set MENSOR_N_TOKEN to a token for n}
     volumes: [c3:/home/mensor]

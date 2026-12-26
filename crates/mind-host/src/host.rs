@@ -1084,13 +1084,14 @@ impl Host {
         }
     }
 
-    /// Connects a hand that has said `hello`, over whatever carries it.
+    /// Connects a hand that has said `hello` to the mind `mind`, over
+    /// whatever carries it.
     ///
     /// A mind the host knows takes the hand, or refuses it. A name the host
     /// does not know starts a mind, if it is a root name: one with a `.`
     /// is a fork child not made yet, and the hand is told to dial again.
-    pub async fn connect(&self, hello: Hello) -> Result<Connection, Rejected> {
-        let (mind, hand) = (hello.mind.clone(), hello.hand.clone());
+    pub async fn connect(&self, mind: Name, hello: Hello) -> Result<Connection, Rejected> {
+        let hand = hello.hand.clone();
         let (outbound, outgoing) = mpsc::unbounded_channel();
         let link = Link {
             id: self.inner.links.fetch_add(1, Ordering::Relaxed),
@@ -1558,15 +1559,17 @@ mod tests {
         .await
         .unwrap();
         let connection = host
-            .connect(mensor_protocol::Hello {
-                mind: name("m"),
-                hand: name("a1"),
-                boot: "b".into(),
-                last_id: 0,
-                running: Vec::new(),
-                held: Vec::new(),
-                capabilities: Vec::new(),
-            })
+            .connect(
+                name("m"),
+                mensor_protocol::Hello {
+                    hand: name("a1"),
+                    boot: "b".into(),
+                    last_id: 0,
+                    running: Vec::new(),
+                    held: Vec::new(),
+                    capabilities: Vec::new(),
+                },
+            )
             .await
             .unwrap();
         host.prompt(&name("m"), None, "first".into()).await.unwrap();

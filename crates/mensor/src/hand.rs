@@ -22,8 +22,8 @@ use crate::{CREDENTIALS, stopped, token};
 /// A hand that dials a mind's host.
 #[derive(Args)]
 pub struct Hand {
-    /// Where hands attach on the mind's host.
-    #[arg(long, default_value = "ws://127.0.0.1:7878/v1/attach")]
+    /// The mind's host.
+    #[arg(long, default_value = "ws://127.0.0.1:7878")]
     url: String,
     /// The mind this hand joins. A name its host does not know starts one.
     #[arg(long)]
@@ -1313,7 +1313,7 @@ exit 0
     }
 
     fn hands(does: Does) -> Hands {
-        Hands::new(WebSocket::new("ws://127.0.0.1:9/v1/attach"), does)
+        Hands::new(WebSocket::new("ws://127.0.0.1:9"), does)
     }
 
     fn stops(root: &tempfile::TempDir) -> Vec<String> {

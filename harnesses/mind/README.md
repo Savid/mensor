@@ -89,7 +89,7 @@ A mind's words follow its name at the end of a wait's view. `facts` holds the mi
 
 Verified against `mensor serve`. A host that makes a mind on its first prompt, as `crates/cloudflare` does, answers 404
 for it before: `mind_ask` reads its turn from the start of its history. `crates/cloudflare` lists no minds: `minds`
-fails there with its 501. It takes only the host's own token, not one `mensor token` made.
+fails there with its 501.
 
 ## Build and verify
 

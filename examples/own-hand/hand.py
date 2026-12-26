@@ -54,10 +54,9 @@ async def main(args):
     token = os.environ.get("MENSOR_TOKEN")
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     # websockets pings every 20 s, as the protocol asks.
-    async with connect(args.url, additional_headers=headers) as mind:
+    async with connect(f"{args.url}/v1/minds/{args.mind}/attach", additional_headers=headers) as mind:
         hello = {
             "type": "hello",
-            "mind": args.mind,
             "hand": args.hand,
             "boot": secrets.token_hex(8),
             "lastId": 0,
@@ -84,7 +83,7 @@ async def main(args):
 
 
 parser = argparse.ArgumentParser(description="A hand that rolls dice for a mind.")
-parser.add_argument("--url", default="ws://127.0.0.1:7878/v1/attach", help="where hands attach")
+parser.add_argument("--url", default="ws://127.0.0.1:7878", help="the mind's host")
 parser.add_argument("--mind", required=True, help="the mind to join")
 parser.add_argument("--hand", required=True, help="this hand's name in its mind")
 asyncio.run(main(parser.parse_args()))

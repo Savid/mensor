@@ -1091,6 +1091,7 @@ name = "mensor-cloudflare"
 version = "0.5.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "futures-channel",
  "futures-util",
  "mensor-api",
@@ -1105,6 +1106,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "worker",
 ]
 

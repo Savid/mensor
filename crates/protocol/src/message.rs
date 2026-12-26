@@ -41,14 +41,11 @@ pub enum FromMind {
     },
 }
 
-/// What a hand says about itself when it connects.
+/// What a hand says about itself when it connects. The mind it joins is in
+/// the address it dialled.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Hello {
-    /// The mind this hand joins. A name its host does not know starts a
-    /// mind, unless it is the name of a fork child, which has a `.`: that
-    /// mind is being made, and the hand dials again.
-    pub mind: Name,
     /// The hand's name, unique within its mind.
     pub hand: Name,
     /// Random per hand process. A hand that restarted has a new one, and
@@ -396,11 +393,11 @@ mod tests {
 
     #[test]
     fn a_hello_reads_as_it_is_written() {
-        let text = r#"{"type":"hello","mind":"m","hand":"a1","boot":"9f3c","lastId":41}"#;
+        let text = r#"{"type":"hello","hand":"a1","boot":"9f3c","lastId":41}"#;
         let FromHand::Hello(hello) = FromHand::decode(text).unwrap() else {
             panic!("not a hello");
         };
-        assert_eq!((&hello.mind, &hello.hand), (&name("m"), &name("a1")));
+        assert_eq!(hello.hand, name("a1"));
         assert_eq!(hello.last_id, 41);
         assert!(hello.running.is_empty() && hello.held.is_empty());
         assert_eq!(FromHand::Hello(hello).encode(), text);
@@ -559,7 +556,7 @@ mod media_tests {
             );
         }
         // The same, held in a hello: the hello is read, and the call settles.
-        let hello = json!({"type": "hello", "mind": "m", "hand": "h", "boot": "b",
+        let hello = json!({"type": "hello", "hand": "h", "boot": "b",
             "lastId": 9, "held": [with(&|image| image["width"] = json!(96.0))]});
         let FromHand::Hello(hello) = FromHand::decode(&hello.to_string()).unwrap() else {
             panic!("not a hello");

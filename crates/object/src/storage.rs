@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use mensor_hand::Core;
-use mensor_mind::{Item, prompt_under, tail_from};
+use mensor_mind::{Item, images_shown_from, prompt_under, tail_from};
 
 /// Why an object's storage could not do something.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -15,7 +15,8 @@ pub struct Stored {
     /// The index of the first of `items` in the history.
     pub from: u64,
     /// The end of the history, oldest first: the items from the index its
-    /// last summary names, or all of it when it holds no summary.
+    /// last summary names, or all of it when it holds no summary. An image no
+    /// window shows is without its data: see [`tail`].
     pub items: Vec<Item>,
     /// What the hand remembered, if a hand was ever kept.
     pub hand: Option<Core>,
@@ -40,11 +41,32 @@ pub trait Storage {
     /// Replaces what the hand remembers.
     fn keep(&mut self, hand: &Core) -> Result<(), StorageError>;
 
-    /// The history from index `from`, `limit` items of it at the most.
+    /// The history from index `from`, `limit` items of it at the most, its
+    /// images without their data. A history's images are more than an object has
+    /// memory for, so a storage lets go of each item's as it reads it.
     fn read(&self, from: u64, limit: usize) -> Result<Vec<Item>, StorageError>;
+
+    /// The item at index `at`, whole.
+    fn item(&self, at: u64) -> Result<Option<Item>, StorageError>;
 
     /// The text of the prompt the history holds under `key`.
     fn prompt(&self, key: &str) -> Result<Option<String>, StorageError>;
+}
+
+/// The history in `storage` from index `from`, where [`Stored::items`] starts:
+/// the images its window may show whole, and no other's data.
+pub fn tail(storage: &impl Storage, from: u64) -> Result<Vec<Item>, StorageError> {
+    let mut items = storage.read(from, usize::MAX)?;
+    let shown_from = images_shown_from(from, &items);
+    for (at, item) in (from..).zip(&mut items) {
+        if at >= shown_from
+            && item.has_images()
+            && let Some(whole) = storage.item(at)?
+        {
+            *item = whole;
+        }
+    }
+    Ok(items)
 }
 
 /// A storage in memory, for tests and for trying an object without a
@@ -75,7 +97,7 @@ impl Storage for MemoryStorage {
         drop(stored);
         Ok(Stored {
             from,
-            items: self.read(from, usize::MAX)?,
+            items: tail(self, from)?,
             hand,
         })
     }
@@ -94,7 +116,12 @@ impl Storage for MemoryStorage {
         let stored = self.stored.borrow();
         let from = usize::try_from(from).unwrap_or(usize::MAX);
         let items = stored.items.iter().skip(from).take(limit);
-        Ok(items.cloned().collect())
+        Ok(items.map(Item::without_image_data).collect())
+    }
+
+    fn item(&self, at: u64) -> Result<Option<Item>, StorageError> {
+        let at = usize::try_from(at).unwrap_or(usize::MAX);
+        Ok(self.stored.borrow().items.get(at).cloned())
     }
 
     fn prompt(&self, key: &str) -> Result<Option<String>, StorageError> {

@@ -34,6 +34,17 @@ pub use name::{InvalidName, Name};
 pub use refusal::Refusal;
 pub use settle::{Plan, Settled, settle};
 
+/// What a hand sends, beside its messages, to show that it is there. The host
+/// answers [`PONG`]. Plain text, as Cloudflare answers for a mind that sleeps.
+pub const PING: &str = "ping";
+
+/// The answer to a [`PING`].
+pub const PONG: &str = "pong";
+
+/// The response header that says why a dial was refused, as the answer's body
+/// does. The body may come after the headers, when a hand reads no more.
+pub const DETAIL: &str = "mensor-detail";
+
 /// The `detail` of the problem a host with no token answers 403 with, to a
 /// request, an attach included, that does not come from its own machine.
 /// A hand tells it from any other 403 by it.

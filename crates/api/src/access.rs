@@ -17,6 +17,7 @@ use std::str::FromStr;
 
 use hmac::{Hmac, Mac};
 use mensor_protocol::{NOT_LOCAL, Name};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::Problem;
@@ -57,7 +58,7 @@ fn authorized(token: &Token, authorization: Option<&str>) -> bool {
 }
 
 /// What a request reaches.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Access {
     /// Every mind: the request holds the host's token, or the host has none.
     Host,
@@ -154,7 +155,7 @@ pub struct NotRoot(pub Name);
 /// The name of a token made for a mind, which is no secret: the mind's, a
 /// `.`, and a number that tells it from the mind's other tokens, in eight
 /// lowercase hex digits. A token starts with it.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TokenName {
     root: Name,
     id: u32,
@@ -167,6 +168,11 @@ impl TokenName {
             return Err(NotRoot(root));
         }
         Ok(Self { root, id })
+    }
+
+    /// The mind the token is for.
+    pub fn mind(&self) -> &Name {
+        &self.root
     }
 }
 

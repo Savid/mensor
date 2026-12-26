@@ -1,11 +1,12 @@
-//! A mind and its one hand as one object.
+//! A mind and a hand as one object.
 //!
 //! Some hosts keep a mind and a hand in one place: a serverless object that owns
 //! a small database and is woken to do a piece of work. There is no socket
 //! to speak the protocol over, and no second process to dial in, but the
 //! rules are the ones a server and a remote hand keep. An [`Object`] holds a
 //! [`Mind`](mensor_mind::Mind) and a hand's [`Core`](mensor_hand::Core) and
-//! passes the protocol's messages between them in memory.
+//! passes the protocol's messages between them in memory. Hands elsewhere
+//! may join the mind too, over whatever connections its host keeps.
 //!
 //! The host supplies three things: a [`Storage`] for the history and for
 //! what the hand remembers, a [`Model`], and the hand's capabilities. It
@@ -33,7 +34,7 @@
 //! let name = Name::new("a1")?;
 //! let storage = MemoryStorage::new();
 //! let settings = Settings::default();
-//! let object = Object::start(name, || "boot-1".into(), capabilities.declare(), settings, storage)?;
+//! let object = Object::start(name, "boot-1".into(), capabilities.declare(), settings, storage)?;
 //! let object = RefCell::new(object);
 //!
 //! object.borrow_mut().prompt(None, "hi".into())?;
@@ -55,5 +56,5 @@ mod object;
 pub mod rows;
 mod storage;
 
-pub use object::{LOCAL, Model, Object, PromptError, Work, step};
-pub use storage::{MemoryStorage, Storage, StorageError, Stored};
+pub use object::{LOCAL, MAX_OUTPUT, Model, Object, Outgoing, PromptError, Work, step};
+pub use storage::{MemoryStorage, Storage, StorageError, Stored, tail};

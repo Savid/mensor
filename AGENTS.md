@@ -2,8 +2,8 @@
 
 An agent as a mind with hands, in Rust. `mensor serve` hosts minds,
 `mensor hand` runs a hand that dials one, and `mensor run` does both in one
-process. `crates/cloudflare` runs a mind and its one hand as a Durable
-Object. `README.md` says what a mind and a hand are, and `docs/protocol.md`
+process. `crates/cloudflare` runs a mind and a hand of its own as a Durable
+Object, which other hands dial. `README.md` says what a mind and a hand are, and `docs/protocol.md`
 what they say to each other.
 
 ## Commands

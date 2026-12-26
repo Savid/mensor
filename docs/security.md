@@ -98,7 +98,7 @@ one without the others:
 
 ```bash
 hand_token="$(mensor token --mind m)"   # MENSOR_TOKEN holds the host's
-MENSOR_TOKEN="$hand_token" mensor hand --mind m --hand a1 --url wss://mensor.example/v1/attach
+MENSOR_TOKEN="$hand_token" mensor hand --mind m --hand a1 --url wss://mensor.example
 ```
 
 A token is as strong as a shell on every hand of the minds it reaches: it
@@ -110,8 +110,8 @@ can prompt them. A token for `m`:
 - deletes none of them, and revokes no token: only the host's own does, so
   that a command that finds a hand's token cannot remove the record of what
   it did, or shut the other hands out;
-- gets 403 for any other mind, and a hand that uses it for one is closed
-  with 4005. `GET /v1/minds` lists only `m`'s, and `PUT` may make a mind `from` only one it reaches;
+- gets 403 for any other mind, as does a hand that dials one with it.
+  `GET /v1/minds` lists only `m`'s, and `PUT` may make a mind `from` only one it reaches;
 - is stored nowhere: a new `MENSOR_TOKEN` ends them all, and one ends by
   itself or is revoked, as below;
 - separates only hands run as another user or machine: a hand of the
@@ -193,6 +193,9 @@ reads it again. What is left on the disk depends on the store:
 - **Postgres. The text stays in the database's files** until a vacuum, and
   what is stored after it, have written over it, and in its write-ahead log
   and archives for as long as those are kept.
+
+On Cloudflare there is no `DELETE`: a mind's text, and the images its hands
+returned, stay for as long as the worker's objects do.
 
 To remove the rest and shrink the files, rewrite them after the delete. For
 SQLite, stop the host and run `sqlite3 FILE VACUUM`. For Postgres, run

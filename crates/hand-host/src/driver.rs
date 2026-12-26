@@ -220,10 +220,11 @@ impl Driver {
                 Ok(link) => {
                     tracing::info!(%mind, %hand, "connected to the mind's host");
                     failing = None;
+                    let since = Instant::now();
                     let ended = self.serve(link).await;
-                    // A connection the host ends with a refusal was never
-                    // taken: the backoff goes on.
-                    if !matches!(ended, Closed::Refused(_)) {
+                    // One that ended at once, refused or as its mind failed,
+                    // was never of use: the backoff goes on.
+                    if since.elapsed() > self.config.backoff.max {
                         attempt = 0;
                     }
                     ended
@@ -285,7 +286,7 @@ impl Driver {
     /// says it still runs, so its result must follow.
     async fn dial(&mut self, hello: Hello) -> Result<Result<Box<dyn Link>, DialError>, Closed> {
         let dial = Arc::clone(&self.config.dial);
-        let dialling = dial.dial(hello);
+        let dialling = dial.dial(self.core.mind().clone(), hello);
         tokio::pin!(dialling);
         loop {
             tokio::select! {
@@ -301,8 +302,8 @@ impl Driver {
 
     /// Carries one connection until it ends.
     async fn serve(&mut self, mut link: Box<dyn Link>) -> Closed {
-        let mut ping =
-            tokio::time::interval_at(Instant::now() + self.config.ping, self.config.ping);
+        // The first at once: a host may go by the last, and so needs one.
+        let mut ping = tokio::time::interval(self.config.ping);
         loop {
             tokio::select! {
                 incoming = link.receive() => match incoming {
@@ -450,7 +451,7 @@ mod tests {
     struct Silent;
 
     impl Dial for Silent {
-        fn dial(&self, _: Hello) -> BoxFuture<'_, Result<Box<dyn Link>, DialError>> {
+        fn dial(&self, _: Name, _: Hello) -> BoxFuture<'_, Result<Box<dyn Link>, DialError>> {
             Box::pin(std::future::pending())
         }
     }
@@ -469,7 +470,7 @@ mod tests {
     }
 
     impl Dial for Arc<Mind> {
-        fn dial(&self, hello: Hello) -> BoxFuture<'_, Result<Box<dyn Link>, DialError>> {
+        fn dial(&self, _: Name, hello: Hello) -> BoxFuture<'_, Result<Box<dyn Link>, DialError>> {
             Box::pin(async move {
                 let (link, incoming) = mpsc::unbounded_channel();
                 self.dials.send((hello, link)).unwrap();
@@ -551,6 +552,31 @@ mod tests {
             matches!(&result, Ok(Some(FromHand::Result(result))) if result.id == 1),
             "{result:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hand_whose_connections_end_at_once_dials_less_and_less() {
+        let (dials, mut dialled) = mpsc::unbounded_channel();
+        let (sent, _heard) = mpsc::unbounded_channel();
+        let mind = Arc::new(Mind {
+            answers: tokio::sync::Semaphore::new(1000),
+            dials,
+            sent,
+        });
+        let name = |name| Name::new(name).unwrap();
+        let core = Core::new(name("m"), name("a1"), "boot", Limits::default());
+        let (_hand, task) = start(core, Config::new(mind, Capabilities::new()));
+        // Its mind takes each connection, and drops it.
+        let mut count = 0;
+        let counting = async {
+            while dialled.recv().await.is_some() {
+                count += 1;
+            }
+        };
+        let minute = tokio::time::timeout(Duration::from_mins(1), counting);
+        assert!(minute.await.is_err());
+        assert!((10..40).contains(&count), "{count} dials in a minute");
+        task.abort();
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
-//! The object's `SQLite` database: its history, what its hand remembers, and
-//! its files.
+//! The object's `SQLite` database: its history, what its own hand remembers,
+//! that hand's files, and the tokens of its mind that were revoked.
 //!
 //! The database's writes are synchronous, and the platform commits every
 //! write made between two awaits together. So an item and the work it
@@ -7,9 +7,12 @@
 //! commit does not undo a write when a later one fails, so the rows of one
 //! append are written in a transaction of their own.
 
+use std::collections::BTreeSet;
+
+use mensor_api::TokenName;
 use mensor_hand::{Core, FileSystem, FsFuture};
 use mensor_mind::Item;
-use mensor_object::{Storage, StorageError, Stored, rows};
+use mensor_object::{Storage, StorageError, Stored, rows, tail};
 use worker::{
     Date, SqlStorage, SqlStorageValue, State,
     js_sys::{Function, Reflect},
@@ -18,16 +21,26 @@ use worker::{
 
 /// The tables, made when an object is first constructed. Beside an item
 /// its row holds when it was stored, its type, and the key of a prompt
-/// that has one.
+/// that has one. A row holds 8 MB at the most, and a result as large as a
+/// hand may send is more: an item longer than [`PART`] is cut into parts,
+/// its first in its row and `parts` more of them in their own.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS items (
-    at INTEGER PRIMARY KEY, time INTEGER NOT NULL, kind TEXT NOT NULL, key TEXT, item TEXT NOT NULL
+    at INTEGER PRIMARY KEY, time INTEGER NOT NULL, kind TEXT NOT NULL, key TEXT, item TEXT NOT NULL,
+    parts INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS parts (
+    at INTEGER NOT NULL, part INTEGER NOT NULL, item TEXT NOT NULL, PRIMARY KEY (at, part)
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS summaries ON items (at) WHERE kind = 'summary';
 CREATE INDEX IF NOT EXISTS keys ON items (key) WHERE key IS NOT NULL;
 CREATE TABLE IF NOT EXISTS hand (id INTEGER PRIMARY KEY CHECK (id = 0), core TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS revoked (token TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, content BLOB NOT NULL);
 ";
+
+/// The most bytes of an item one row holds.
+const PART: usize = 4 * 1024 * 1024;
 
 /// Makes the tables.
 pub(crate) fn prepare(sql: &SqlStorage) -> Result<(), String> {
@@ -56,11 +69,43 @@ fn text(value: Option<SqlStorageValue>) -> Result<String, String> {
     }
 }
 
-/// One item, from the first column of a row.
-fn item(row: Vec<SqlStorageValue>) -> Result<Item, StorageError> {
-    let item = text(row.into_iter().next()).map_err(StorageError)?;
-    serde_json::from_str(&item)
-        .map_err(|error| StorageError(format!("a stored item is not one: {error}")))
+/// Keeps the name of a token that is taken no longer.
+pub(crate) fn revoke(sql: &SqlStorage, token: &TokenName) -> Result<(), String> {
+    let query = "INSERT OR IGNORE INTO revoked (token) VALUES (?)";
+    run(sql, query, vec![token.to_string().into()]).map(drop)
+}
+
+/// The names of the tokens taken no longer.
+pub(crate) fn revoked(sql: &SqlStorage) -> Result<BTreeSet<TokenName>, String> {
+    let rows = run(sql, "SELECT token FROM revoked", Vec::new())?;
+    let names = rows.into_iter().map(|row| {
+        let name = text(row.into_iter().next())?;
+        name.parse().map_err(|_| format!("{name} names no token"))
+    });
+    names.collect()
+}
+
+/// When the mind's model last failed, in milliseconds since 1970.
+pub(crate) fn failed_at(sql: &SqlStorage) -> Result<i64, String> {
+    let query = "SELECT time FROM items WHERE kind = 'failed' ORDER BY at DESC LIMIT 1";
+    let row = run(sql, query, Vec::new())?.into_iter().flatten().next();
+    match row {
+        Some(SqlStorageValue::Integer(time)) => Ok(time),
+        _ => Ok(0),
+    }
+}
+
+/// Cuts `written` into parts of at most `most` bytes, each whole characters.
+fn cut(written: &str, most: usize) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut rest = written;
+    while rest.len() > most {
+        let (part, after) = rest.split_at(rest.floor_char_boundary(most));
+        parts.push(part);
+        rest = after;
+    }
+    parts.push(rest);
+    parts
 }
 
 /// What the history is kept in: statements, and transactions of them.
@@ -146,14 +191,29 @@ impl<D: Database> SqlStore<D> {
         Self { db, length: 0 }
     }
 
-    /// The items a query selects.
+    /// The items `chosen` picks, a query's end.
     fn items(
         &self,
-        query: &str,
+        chosen: &str,
         bindings: Vec<SqlStorageValue>,
     ) -> Result<Vec<Item>, StorageError> {
-        let rows = self.db.run(query, bindings).map_err(StorageError)?;
-        rows.into_iter().map(item).collect()
+        let query = format!("SELECT item, at, parts FROM items {chosen}");
+        let rows = self.db.run(&query, bindings).map_err(StorageError)?;
+        rows.into_iter().map(|row| self.whole(row)).collect()
+    }
+
+    /// The item of a row, with its other parts.
+    fn whole(&self, row: Vec<SqlStorageValue>) -> Result<Item, StorageError> {
+        let mut row = row.into_iter();
+        let mut written = text(row.next()).map_err(StorageError)?;
+        if let (Some(at), Some(SqlStorageValue::Integer(1..))) = (row.next(), row.next()) {
+            let query = "SELECT item FROM parts WHERE at = ? ORDER BY part";
+            for part in self.db.run(query, vec![at]).map_err(StorageError)? {
+                written += &text(part.into_iter().next()).map_err(StorageError)?;
+            }
+        }
+        serde_json::from_str(&written)
+            .map_err(|error| StorageError(format!("a stored item is not one: {error}")))
     }
 }
 
@@ -168,14 +228,14 @@ impl<D: Database> Storage for SqlStore<D> {
             _ => 0,
         };
         let summary = self.items(
-            "SELECT item FROM items WHERE kind = 'summary' ORDER BY at DESC LIMIT 1",
+            "WHERE kind = 'summary' ORDER BY at DESC LIMIT 1",
             Vec::new(),
         )?;
         let from = match summary.first() {
             Some(Item::Summary { from, .. }) => *from,
             _ => 0,
         };
-        let items = self.read(from, usize::MAX)?;
+        let items = tail(self, from)?;
 
         let hand = self
             .db
@@ -210,10 +270,26 @@ impl<D: Database> Storage for SqlStore<D> {
         let mut rows = Some(rows);
         let mut write = || -> Result<(), String> {
             for (at, kind, key, written) in rows.take().unwrap_or_default() {
+                let parts = cut(&written, PART);
+                let more = i64::try_from(parts.len() - 1).unwrap_or(i64::MAX);
+                let first = parts[0].to_owned();
                 db.run(
-                    "INSERT INTO items (at, time, kind, key, item) VALUES (?, ?, ?, ?, ?)",
-                    vec![at.into(), now.into(), kind.into(), key, written.into()],
+                    "INSERT INTO items (at, time, kind, key, parts, item) VALUES (?, ?, ?, ?, ?, ?)",
+                    vec![
+                        at.into(),
+                        now.into(),
+                        kind.into(),
+                        key,
+                        more.into(),
+                        first.into(),
+                    ],
                 )?;
+                for (part, item) in (1_i64..).zip(&parts[1..]) {
+                    db.run(
+                        "INSERT INTO parts (at, part, item) VALUES (?, ?, ?)",
+                        vec![at.into(), part.into(), (*item).to_owned().into()],
+                    )?;
+                }
             }
             Ok(())
         };
@@ -223,19 +299,23 @@ impl<D: Database> Storage for SqlStore<D> {
     }
 
     fn read(&self, from: u64, limit: usize) -> Result<Vec<Item>, StorageError> {
-        let from = i64::try_from(from).unwrap_or(i64::MAX);
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        self.items(
-            "SELECT item FROM items WHERE at >= ? ORDER BY at LIMIT ?",
-            vec![from.into(), limit.into()],
-        )
+        let length = u64::try_from(self.length).unwrap_or(0);
+        // One at a time, so that one item's images at the most are in memory.
+        let read = (from..length).take(limit).map(|at| {
+            let mut item = self.item(at)?;
+            item.iter_mut().for_each(Item::shed_image_data);
+            Ok(item)
+        });
+        read.filter_map(Result::transpose).collect()
+    }
+
+    fn item(&self, at: u64) -> Result<Option<Item>, StorageError> {
+        let at = i64::try_from(at).unwrap_or(i64::MAX);
+        Ok(self.items("WHERE at = ?", vec![at.into()])?.pop())
     }
 
     fn prompt(&self, key: &str) -> Result<Option<String>, StorageError> {
-        let found = self.items(
-            "SELECT item FROM items WHERE key = ? LIMIT 1",
-            vec![key.into()],
-        )?;
+        let found = self.items("WHERE key = ? LIMIT 1", vec![key.into()])?;
         Ok(match found.into_iter().next() {
             Some(Item::Prompt { text, .. }) => Some(text),
             _ => None,
@@ -341,29 +421,41 @@ impl FileSystem for SqlFiles {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::collections::BTreeMap;
 
     use super::*;
 
-    /// The places of the items kept, and the longest an item may be, as a
-    /// Durable Object's `SQLite` refuses a value over 2 MB.
+    /// The items kept, by their places, and the longest an item may be, as a
+    /// Durable Object's `SQLite` refuses a value over 8 MB.
     struct Fake {
-        items: RefCell<Vec<i64>>,
+        items: RefCell<BTreeMap<i64, String>>,
         largest: usize,
     }
 
     impl Database for Fake {
         fn run(
             &self,
-            _query: &str,
+            query: &str,
             bindings: Vec<SqlStorageValue>,
         ) -> Result<Vec<Vec<SqlStorageValue>>, String> {
+            let mut items = self.items.borrow_mut();
             match (bindings.first(), bindings.last()) {
                 (_, Some(SqlStorageValue::String(item))) if item.len() > self.largest => {
                     Err("string or blob too big: SQLITE_TOOBIG".into())
                 }
-                (Some(SqlStorageValue::Integer(at)), _) => {
-                    self.items.borrow_mut().push(*at);
+                (Some(SqlStorageValue::Integer(at)), Some(SqlStorageValue::String(item))) => {
+                    items.insert(*at, item.clone());
                     Ok(Vec::new())
+                }
+                (Some(SqlStorageValue::Integer(at)), _) => {
+                    let found = items.get(at).cloned().into_iter();
+                    Ok(found
+                        .map(|item| vec![item.into(), (*at).into(), 0_i64.into()])
+                        .collect())
+                }
+                _ if query.starts_with("SELECT MAX(at)") => {
+                    let last = items.last_key_value();
+                    Ok(vec![last.map(|(at, _)| (*at).into()).into_iter().collect()])
                 }
                 _ => Ok(Vec::new()),
             }
@@ -397,9 +489,47 @@ mod tests {
         });
         let failed = store.append(&[ended("tu_1".into()), ended("x".repeat(200))]);
         assert!(failed.is_err());
-        assert_eq!(*store.db.items.borrow(), Vec::<i64>::new());
+        assert!(store.db.items.borrow().is_empty());
         // The next append takes the place the failed one did not.
         store.append(&[ended("tu_1".into())]).unwrap();
-        assert_eq!(*store.db.items.borrow(), [0]);
+        assert!(store.db.items.borrow().keys().eq(&[0]));
+    }
+
+    #[test]
+    fn a_history_is_loaded_with_the_images_its_window_shows_alone() {
+        let shown = |call: u64| Item::Outcome {
+            tool_use: format!("tu_{call}"),
+            call: Some(call),
+            outcome: mensor_mind::Outcome::Shown {
+                output: "seen".into(),
+                media: vec![mensor_mind::Image {
+                    bytes: 3,
+                    sha256: "of it".into(),
+                    media: mensor_protocol::Media {
+                        media_type: "image/png".into(),
+                        width: 1,
+                        height: 1,
+                        data: "QUFB".into(),
+                    },
+                }],
+            },
+        };
+        let trimmed = Item::ImagesTrimmed { before: 1 };
+        let mut store = SqlStore::new(Fake {
+            items: RefCell::default(),
+            largest: 1000,
+        });
+        store
+            .append(&[shown(1), shown(2), trimmed.clone()])
+            .unwrap();
+        let loaded = [shown(1).without_image_data(), shown(2), trimmed];
+        assert_eq!(store.load().unwrap().items, loaded);
+    }
+    #[test]
+    fn an_item_too_long_for_a_row_is_cut_between_characters() {
+        // Three bytes each, so that no part of four ends between two.
+        assert_eq!(cut("日本語", 4), ["日", "本", "語"]);
+        assert_eq!(cut("four", 4), ["four"]);
+        assert_eq!(cut("", 4), [""]);
     }
 }

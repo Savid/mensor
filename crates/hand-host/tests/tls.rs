@@ -29,7 +29,7 @@ async fn a_tls_dial_that_fails_is_tried_again() {
         boot(),
         Limits::default(),
     );
-    let dial = WebSocket::new(format!("wss://{address}/v1/attach"));
+    let dial = WebSocket::new(format!("wss://{address}"));
     let mut config = Config::new(dial, Capabilities::new());
     config.backoff = Backoff {
         min: Duration::from_millis(5),
