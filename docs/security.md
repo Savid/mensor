@@ -141,8 +141,8 @@ Every other token, and all that runs, is left as it was.
 
 - A name no token has gets 204 too, as the host keeps no list of those it
   made: check that the token now gets 401.
-- After a 500 the token is over, but the store has not kept that, and it is
-  good again when the host next starts: ask again.
+- After a 500, ask again: the store has not kept that the token is over. A
+  host refuses it until it next starts, and on Cloudflare it is still good.
 - The name is kept in the store. With another store, one put back from a
   backup, or none (`--store` or Postgres), the token is good again: set a new
   `MENSOR_TOKEN` with it.
