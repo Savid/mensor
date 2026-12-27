@@ -102,8 +102,9 @@ curl -X PUT https://mensor.example.workers.dev/v1/minds/judge \
   more object holds their names, as Cloudflare lists no objects. It fails past
   [10,000 minds](https://developers.cloudflare.com/workers/platform/limits/#subrequests),
   and past 1,000 or fewer on the free plan.
-- **A deleted mind's text can be got back for 30 days,** by whoever may edit
-  the worker: [Deleted text](security.md#deleted-text).
+- **A deleted mind's text can be got back for 30 days,** and short messages and
+  small images for longer, by whoever may edit the worker:
+  [Deleted text](security.md#deleted-text).
 
 A mind is offered none of its own tools: it does not fork, run calls in the
 background or have kin to talk to. A hand's

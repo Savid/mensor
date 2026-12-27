@@ -299,6 +299,8 @@ impl<D: Database> Storage for SqlStore<D> {
         let mut write = || -> Result<(), String> {
             for (table, text) in TEXTS {
                 // Nothing may be stored here again that would write over it.
+                // Copies of rows SQLite moved stay, up to a page of each: the
+                // platform refuses `secure_delete` and `VACUUM`.
                 let zeros = format!("UPDATE {table} SET {text} = zeroblob(octet_length({text}))");
                 self.db.run(&zeros, Vec::new())?;
                 self.db.run(&format!("DELETE FROM {table}"), Vec::new())?;

@@ -193,11 +193,15 @@ reads it again. What is left on the disk depends on the store:
 - **Postgres. The text stays in the database's files** until a vacuum, and
   what is stored after it, have written over it, and in its write-ahead log
   and archives for as long as those are kept.
-- **Cloudflare.** The deleted texts are overwritten with zeros. **A prompt's
-  `key`, a file's path and what a file held before are not**: they may stay
-  whole in the unused part of the object's database, for as long as the worker
-  has it. And all of it can be got back for 30 days: whoever may edit the
-  worker can
+- **Cloudflare.** The deleted rows are overwritten with zeros, but **whole
+  messages and small images can still be read from the object's database**.
+  SQLite leaves copies of rows it once moved in the unused part of its pages,
+  and Cloudflare allows no statement that clears it. Up to 4 KB may stay of
+  each message, image, file and system prompt: all of a short one, and the
+  start of a longer one, or of each 4 MB of it. A prompt's `key`, a file's path
+  and what a file held before may stay whole at any length. They stay for as
+  long as the worker has the object. And all of it can be got back for 30 days:
+  whoever may edit the worker can
   [export](https://developers.cloudflare.com/durable-objects/observability/export-database/)
   or [restore](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api)
   an object's database as it was at any time in them.
