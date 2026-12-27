@@ -11,6 +11,7 @@ name: mensor
 x-mensor: &mensor
   build: ../..
   image: mensor-example
+  restart: unless-stopped
 
 services:
   host:

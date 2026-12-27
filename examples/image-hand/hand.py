@@ -103,11 +103,11 @@ async def main(args):
                 if call["type"] != "call":
                     continue
                 try:
-                    output, media, drawn = run(call)
+                    output, media, drawn = await asyncio.to_thread(run, call)
                     result = {"type": "result", "id": call["id"], "output": output, "media": media}
                     print(call["id"], "drew", drawn)
-                except (KeyError, ValueError) as error:
-                    result = {"type": "result", "id": call["id"], "error": f"bad call: {error!r}"}
+                except Exception as error:
+                    result = {"type": "result", "id": call["id"], "error": repr(error)}
                     print(call["id"], result["error"])
                 await mind.send(json.dumps(result))
         except ConnectionClosed:

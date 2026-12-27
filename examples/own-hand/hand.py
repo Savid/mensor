@@ -81,10 +81,11 @@ async def main(args):
                 if call["type"] != "call":
                     continue  # an ack or a cancel: a roll keeps nothing and ends at once
                 try:
-                    result = {"type": "result", "id": call["id"], "output": run(call)}
-                except (KeyError, TypeError, ValueError) as error:
-                    result = {"type": "result", "id": call["id"], "error": f"bad call: {error!r}"}
-                print(call["id"], call["input"], "->", result.get("output") or result["error"])
+                    # In a thread, so that a slow call does not hold up the pings.
+                    result = {"type": "result", "id": call["id"], "output": await asyncio.to_thread(run, call)}
+                except Exception as error:  # the model is told, and the hand goes on
+                    result = {"type": "result", "id": call["id"], "error": repr(error)}
+                print(call["id"], call["input"], "->", result.get("output", result.get("error")))
                 await mind.send(json.dumps(result))
         except ConnectionClosed:
             pass

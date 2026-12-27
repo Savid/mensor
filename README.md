@@ -446,7 +446,8 @@ The harnesses are programs of their own, in `harnesses/`, built with
 - [docs/postgres.md](docs/postgres.md): a host on Postgres.
 - [docs/cloudflare.md](docs/cloudflare.md): a mind as one Durable Object. It cannot fork or spawn.
 - [docs/releasing.md](docs/releasing.md): verifying and cutting a release.
-- [examples/](examples): your own hand, hands in containers, opencode as a hand.
+- [examples/](examples): your own hand, one that returns images, hands in
+  containers, opencode as a hand.
 
 ## License
 

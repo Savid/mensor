@@ -14,6 +14,7 @@ from another shell:
 uv run examples/image-hand/hand.py --mind m --hand cards
 curl -s -X POST 127.0.0.1:7878/v1/minds/m/prompt -H 'content-type: application/json' \
   -d '{"text":"Draw a card and tell me its two colours, left then right."}'
+curl -s 127.0.0.1:7878/v1/minds/m   # once it is idle, its report is the answer
 ```
 
 ```

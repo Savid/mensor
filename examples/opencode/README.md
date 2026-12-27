@@ -20,28 +20,32 @@ mkdir -p /tmp/oc
 uv run examples/opencode/shim.py --mind m --hand opencode --dir /tmp/oc
 curl -s -X POST 127.0.0.1:7878/v1/minds/m/prompt -H 'content-type: application/json' \
   -d '{"text":"Write fib.py and run it. Then fetch https://example.com and say what it is for."}'
+curl -s 127.0.0.1:7878/v1/minds/m   # once it is idle, its report is the answer
 ```
 
 ```
-opencode joined m with edit, glob, grep, read, shell, skill, webfetch, write, execute
-call 1: write {"path": "fib.py", "content": "a, b = 0, 1\nfor _ in range(10):\n    print(a)\n    a, b = b, a + b\n"}
+opencode joined m with edit, glob, grep, opencode_worktree_remove, read, shell, webfetch, write
+call 1: write {"content": "def fib(n):\n    if n < 2:\n        return n\n    return fib(n-1) + fib(n-2)\n\nprint(
 result 1: 'Created file successfully: fib.py'
+call 2: shell {"command": "python3 fib.py"}
+result 2: '55\n'
 ```
 
 [`opencode.json`](opencode.json) makes the shim opencode's model. Its
-`permissions` are opencode's own: a tool denied there is never offered to the
-mind, and a rule such as
-`{"action": "shell", "resource": "git push *", "effect": "deny"}` refuses a
-call. Denied already are `subagent`, which would be a second conversation,
-`question`, which nobody is there to answer, and `websearch`, which needs a
-provider chosen first.
+`permissions` are opencode's own, and the last rule that matches decides: the
+mind is offered only the tools allowed there (`edit` allows `write` and
+`opencode_worktree_remove` too), and
+`{"action": "shell", "resource": "git push *", "effect": "deny"}` at the end
+refuses such a command. The project's own opencode config is ignored, since
+the mind could write one that allows more.
 
-The mind gains what mensor's own hand lacks, such as `webfetch`, which reads
-a page as Markdown. opencode is given only `PATH` and `HOME`, which keeps your
-credentials from the commands. The shim, like a host with no token, answers
-only a loopback `Host` and no browser `Origin`.
+The mind gains what `mensor hand` lacks, such as `webfetch`, which reads a
+page as Markdown. opencode is given only `PATH` and `HOME` of your environment,
+but its commands run as you: they can read your files, and the shim's
+environment, `MENSOR_TOKEN` included, in `/proc`. The shim, like a host with
+no token, answers only a loopback `Host` and no browser `Origin`.
 
 Left out: opencode's system prompt (the mind finds its way with `shell` and
-`glob`), cancelling a call, what a `shell` in opencode's background says when it
-ends, and holding a result for a later hello, so a call running when the shim
-or opencode stops is unknown.
+`glob`), images, cancelling a call, what a `shell` in opencode's background
+says when it ends, and holding a result for a later hello, so a call running
+when the shim or opencode stops is unknown.

@@ -5,13 +5,18 @@
     "mind": {
       "name": "a mensor mind",
       "package": "@opencode/ai/providers/openai-compatible",
-      "settings": { "baseURL": "http://127.0.0.1:7979/v1", "apiKey": "none" },
+      "settings": { "baseURL": "http://127.0.0.1:{env:SHIM_PORT}/v1", "apiKey": "none" },
       "models": { "m": { "name": "the mind", "capabilities": { "tools": true, "input": ["text"], "output": ["text"] } } }
     }
   },
   "permissions": [
-    { "action": "subagent", "resource": "*", "effect": "deny" },
-    { "action": "question", "resource": "*", "effect": "deny" },
-    { "action": "websearch", "resource": "*", "effect": "deny" }
+    { "action": "*", "resource": "*", "effect": "deny" },
+    { "action": "external_directory", "resource": "*", "effect": "allow" },
+    { "action": "read", "resource": "*", "effect": "allow" },
+    { "action": "edit", "resource": "*", "effect": "allow" },
+    { "action": "glob", "resource": "*", "effect": "allow" },
+    { "action": "grep", "resource": "*", "effect": "allow" },
+    { "action": "shell", "resource": "*", "effect": "allow" },
+    { "action": "webfetch", "resource": "*", "effect": "allow" }
   ]
 }

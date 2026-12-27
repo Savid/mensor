@@ -44,8 +44,8 @@ auth "$MENSOR_N_TOKEN" | curl -s -o /dev/null -w '%{http_code}\n' $api/m -H @-  
 
 To change a token, make a new one, have `up` make the containers of the hands
 that hold it anew, on the files they had, and revoke the old one by its name,
-its first two parts. If it leaked, revoke it first: that ends what its hands
-run.
+its first two parts. Wait until the mind and its children are `idle`: `up`
+ends what their hands run. If the token leaked, revoke it first instead.
 
 ```bash
 old="$(echo "$MENSOR_M_TOKEN" | cut -d. -f1,2)"
@@ -60,6 +60,10 @@ purpose: an init would hold the token in its environment, where commands
 could read it. So a job a command leaves running, once it exits, stays a
 zombie until its hand ends.
 
+Containers start again after a crash or a reboot. A hand the host refuses,
+as when its token is revoked, does too, and is refused each time, until `up`
+gives it a new token or you stop it.
+
 ## Postgres
 
 [`compose.postgres.yaml`](compose.postgres.yaml) adds a Postgres container
@@ -67,11 +71,14 @@ and keeps the histories there. The image has `postgres` unless built with
 `--build-arg FEATURES=`.
 
 ```bash
-docker compose down -v   # with the minds, tokens revoked and files there were
+docker compose down -v   # deletes the minds, the files and the list of revoked tokens
 export COMPOSE_FILE=examples/docker/compose.yaml:examples/docker/compose.postgres.yaml
 export MENSOR_DB_PASSWORD="$(openssl rand -hex 24)"
 docker compose up -d
 ```
+
+A token you revoked is good again with the new store: if one leaked, make a
+new `MENSOR_TOKEN` and the minds' tokens from it first.
 
 The host reaches it with `sslmode=disable`: it has no certificate, and its
 traffic stays on the compose network. Talk to `m` and `n` as above, then

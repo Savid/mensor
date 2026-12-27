@@ -11,6 +11,7 @@ hand, and prompt its mind from another shell:
 uv run examples/own-hand/hand.py --mind m --hand dice
 curl -s -X POST 127.0.0.1:7878/v1/minds/m/prompt -H 'content-type: application/json' \
   -d '{"text":"Roll 3d6 for strength, then 4d6 and drop the lowest for dexterity."}'
+curl -s 127.0.0.1:7878/v1/minds/m   # once it is idle, its report is the answer
 ```
 
 ```

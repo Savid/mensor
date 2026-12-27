@@ -4,8 +4,8 @@
 # ///
 """opencode as a hand of a mind. A demo: do not run it for real.
 
-The shim starts opencode, which takes it for its model, at
-http://127.0.0.1:7979/v1 as opencode.json says. On opencode's first request
+The shim starts opencode, which takes it for its model, as opencode.json
+says, on a port of this run's own. On opencode's first request
 the shim joins the mind as a hand whose tools are opencode's. It answers each
 request with the next call the mind sends, as a tool call, and passes the tool
 result in opencode's next request back to the mind. When opencode or the
@@ -18,6 +18,7 @@ import json
 import os
 import pathlib
 import secrets
+import signal
 
 import aiohttp
 from aiohttp import web
@@ -52,12 +53,14 @@ async def join():
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     async with (
         aiohttp.ClientSession(headers=headers) as session,
-        session.ws_connect(f"{args.url}/v1/minds/{args.mind}/attach") as mind,
+        session.ws_connect(f"{args.url}/v1/minds/{args.mind}/attach", heartbeat=20) as mind,
     ):
         await mind.send_json(hello)
         print(f"{args.hand} joined {args.mind} with", ", ".join(op["name"] for op in operations))
         pings = asyncio.create_task(ping())
         async for frame in mind:
+            if frame.type != aiohttp.WSMsgType.TEXT:
+                break  # the host went silent
             if frame.data == "pong":
                 continue
             message = json.loads(frame.data)
@@ -133,20 +136,23 @@ async def answer(reply, delta, finish):
 async def main():
     app = web.Application(client_max_size=64 * 2**20, middlewares=[here_only])
     app.router.add_post("/v1/chat/completions", completions)
-    runner = web.AppRunner(app)
+    runner = web.AppRunner(app, handler_cancellation=True)  # a request opencode drops takes no call
     await runner.setup()
-    await web.TCPSite(runner, "127.0.0.1", 7979).start()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
     opencode = await asyncio.create_subprocess_exec(
         *("opencode", "run", "--standalone", "You are a hand."),
         cwd=args.dir,
         stdin=asyncio.subprocess.DEVNULL,
-        # Only these, to keep your credentials from the commands.
+        # Only these, to keep your credentials out of the commands' environment.
         env={
             "PATH": os.environ["PATH"],
             "HOME": os.environ["HOME"],
             "OPENCODE_CONFIG": str(pathlib.Path(__file__).resolve().with_name("opencode.json")),
+            "OPENCODE_DISABLE_PROJECT_CONFIG": "1",  # the mind could write one, and allow itself more
+            "SHIM_PORT": str(runner.addresses[0][1]),
         },
     )
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, opencode.terminate)
     hand = asyncio.create_task(join())
     ended = asyncio.create_task(opencode.wait())
     await asyncio.wait({hand, ended}, return_when=asyncio.FIRST_COMPLETED)
