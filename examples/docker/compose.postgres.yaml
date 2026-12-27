@@ -12,7 +12,7 @@ services:
       postgres: { condition: service_healthy }
 
   postgres:
-    image: postgres:18.1-trixie
+    image: postgres:18.7-trixie
     environment:
       POSTGRES_USER: mensor
       POSTGRES_PASSWORD: ${MENSOR_DB_PASSWORD:?set MENSOR_DB_PASSWORD}

@@ -7,7 +7,8 @@ it drew a card, so to name the colours it has to look. The hand prints what
 it drew, to check the answer against.
 
 Start a host with a model that reads images, as in the
-[quick start](../../README.md#quick-start), then:
+[quick start](../../README.md#quick-start), then the hand, and prompt its mind
+from another shell:
 
 ```bash
 uv run examples/image-hand/hand.py --mind m --hand cards

@@ -11,8 +11,8 @@ hold a token for that mind, which reaches it and its children: see
 can't read it from the hand's process, but a `docker exec` shell has it.
 
 ```bash
-docker build -t mensor-example .
-# or: docker pull ghcr.io/savid/mensor:0.7.0 && docker tag ghcr.io/savid/mensor:0.7.0 mensor-example
+docker pull ghcr.io/savid/mensor:0.7.0 && docker tag ghcr.io/savid/mensor:0.7.0 mensor-example
+# or, from this source: docker build -t mensor-example .
 export COMPOSE_FILE=examples/docker/compose.yaml
 export MENSOR_TOKEN="$(openssl rand -hex 32)"   # the host's: it reaches every mind
 export MENSOR_M_TOKEN="$(docker run --rm -e MENSOR_TOKEN mensor-example token --mind m)"
@@ -36,7 +36,8 @@ auth "$MENSOR_TOKEN" | curl -s -X POST $api/m/prompt -H @- -H 'content-type: app
   -d '{"text":"Write a haiku in b2. Then fork from b2: one child translates it into French, one into German. Wait for both and pick one."}'
 auth "$MENSOR_TOKEN" | curl -s -X POST $api/n/prompt -H @- -H 'content-type: application/json' \
   -d '{"text":"In c3, write a limerick to limerick.txt."}'
-docker compose exec b2 find work work.clones                                       # the fork's clones
+auth "$MENSOR_TOKEN" | curl -sN $api/m/events -H @-                                # follow m; Ctrl-C to stop
+docker compose exec b2 find work work.clones                                       # once it forks, the clones
 auth "$MENSOR_N_TOKEN" | curl -s $api -H @-                                        # n, and no m
 auth "$MENSOR_N_TOKEN" | curl -s -o /dev/null -w '%{http_code}\n' $api/m -H @-   # 403
 ```

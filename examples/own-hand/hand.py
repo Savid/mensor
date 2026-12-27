@@ -50,10 +50,16 @@ def run(call):
     return {"rolls": rolls, "total": sum(rolls)}
 
 
+async def ping(mind):
+    """The protocol's own ping, a text, which a mind on Cloudflare needs."""
+    while True:
+        await mind.send("ping")
+        await asyncio.sleep(20)
+
+
 async def main(args):
     token = os.environ.get("MENSOR_TOKEN")
     headers = {"Authorization": f"Bearer {token}"} if token else {}
-    # websockets pings every 20 s, as the protocol asks.
     async with connect(f"{args.url}/v1/minds/{args.mind}/attach", additional_headers=headers) as mind:
         hello = {
             "type": "hello",
@@ -65,9 +71,12 @@ async def main(args):
             "capabilities": [DICE],
         }
         await mind.send(json.dumps(hello))
+        pings = asyncio.create_task(ping(mind))
         print(f"{args.hand} said hello to {args.mind}")
         try:
             async for frame in mind:
+                if frame == "pong":
+                    continue
                 call = json.loads(frame)
                 if call["type"] != "call":
                     continue  # an ack or a cancel: a roll keeps nothing and ends at once
@@ -79,6 +88,7 @@ async def main(args):
                 await mind.send(json.dumps(result))
         except ConnectionClosed:
             pass
+        pings.cancel()
         print("the connection ended:", mind.close_code, mind.close_reason)
 
 

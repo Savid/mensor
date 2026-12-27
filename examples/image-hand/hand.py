@@ -72,6 +72,13 @@ def run(call):
     return {"drawn": True}, [image], f"{left} | {right}"
 
 
+async def ping(mind):
+    """The protocol's own ping, a text, which a mind on Cloudflare needs."""
+    while True:
+        await mind.send("ping")
+        await asyncio.sleep(20)
+
+
 async def main(args):
     token = os.environ.get("MENSOR_TOKEN")
     headers = {"Authorization": f"Bearer {token}"} if token else {}
@@ -86,9 +93,12 @@ async def main(args):
             "capabilities": [CARDS],
         }
         await mind.send(json.dumps(hello))
+        pings = asyncio.create_task(ping(mind))
         print(f"{args.hand} said hello to {args.mind}")
         try:
             async for frame in mind:
+                if frame == "pong":
+                    continue
                 call = json.loads(frame)
                 if call["type"] != "call":
                     continue
@@ -102,6 +112,7 @@ async def main(args):
                 await mind.send(json.dumps(result))
         except ConnectionClosed:
             pass
+        pings.cancel()
         print("the connection ended:", mind.close_code, mind.close_reason)
 
 
