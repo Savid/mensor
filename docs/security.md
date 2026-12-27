@@ -141,8 +141,8 @@ Every other token, and all that runs, is left as it was.
 
 - A name no token has gets 204 too, as the host keeps no list of those it
   made: check that the token now gets 401.
-- After a 500 the token is over, but the store has not kept that, and it is
-  good again when the host next starts: ask again.
+- After a 500, ask again: the store has not kept that the token is over. A
+  host refuses it until it next starts, and on Cloudflare it is still good.
 - The name is kept in the store. With another store, one put back from a
   backup, or none (`--store` or Postgres), the token is good again: set a new
   `MENSOR_TOKEN` with it.
@@ -193,14 +193,23 @@ reads it again. What is left on the disk depends on the store:
 - **Postgres. The text stays in the database's files** until a vacuum, and
   what is stored after it, have written over it, and in its write-ahead log
   and archives for as long as those are kept.
+- **Cloudflare.** The deleted rows are overwritten with zeros, but **whole
+  messages and small images can still be read from the object's database**.
+  SQLite leaves copies of rows it once moved in the unused part of its pages,
+  and Cloudflare allows no statement that clears it. Up to 4 KB may stay of
+  each message, image, file and system prompt: all of a short one, and the
+  start of a longer one, or of each 4 MB of it. A prompt's `key`, a file's path
+  and what a file held before may stay whole at any length. They stay for as
+  long as the worker has the object. And all of it can be got back for 30 days:
+  whoever may edit the worker can
+  [export](https://developers.cloudflare.com/durable-objects/observability/export-database/)
+  or [restore](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api)
+  an object's database as it was at any time in them.
 
-On Cloudflare there is no `DELETE`: a mind's text, and the images its hands
-returned, stay for as long as the worker's objects do.
-
-To remove the rest and shrink the files, rewrite them after the delete. For
-SQLite, stop the host and run `sqlite3 FILE VACUUM`. For Postgres, run
-`VACUUM FULL items, minds, settings`, which stops the host's reads and
-writes until it is done.
+To remove the rest from a host's disk and shrink the files, rewrite them after
+the delete. For SQLite, stop the host and run `sqlite3 FILE VACUUM`. For
+Postgres, run `VACUUM FULL items, minds, settings`, which stops the host's
+reads and writes until it is done.
 
 Neither reaches backups, snapshots, replicas, or what a disk keeps of blocks
 it has freed. Nor does a delete reach what a hand's commands wrote where

@@ -1,6 +1,6 @@
 # mensor on Cloudflare Workers. Each mind is one Durable Object: its history,
 # its own hand and that hand's files, in the object's own SQLite database.
-# Other hands dial in.
+# Other hands dial in. One more object holds the minds' names.
 name = "mensor"
 main = "build/index.js"
 compatibility_date = "2026-10-01"
@@ -12,18 +12,23 @@ command = "worker-build --release"
 name = "MINDS"
 class_name = "Mind"
 
+[[durable_objects.bindings]]
+name = "INDEX"
+class_name = "Index"
+
 [[migrations]]
 tag = "v1"
-new_sqlite_classes = ["Mind"]
+new_sqlite_classes = ["Mind", "Index"]
 
 [vars]
-# The model every mind asks.
+# The model every mind asks, unless it was made with one of MENSOR_MODELS.
 MENSOR_MODEL = "claude-opus-5-5"
 
 # Secrets, set with `wrangler secret put <NAME>`:
 #   ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN   the model's credential
 #   MENSOR_TOKEN                                the bearer token every request must carry
 # Optional vars: ANTHROPIC_BASE_URL, MENSOR_EFFORT, MENSOR_SYSTEM,
+# MENSOR_MODELS (a comma list of more models a mind may be made with),
 # MENSOR_FALLBACKS ("off" where the API has no fallback model),
 # MENSOR_MAX_RETRIES (retries in a row of a busy or unreachable model: 10),
 # MENSOR_RECOVERY_MS (how soon an object stopped mid-work is woken: 30000) and

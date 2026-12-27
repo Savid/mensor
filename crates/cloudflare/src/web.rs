@@ -13,6 +13,8 @@ use worker::send::SendFuture;
 use worker::wasm_bindgen::JsValue;
 use worker::{AbortController, Delay, Fetch, Headers, Method, Request, RequestInit};
 
+use crate::provider::Aborts;
+
 /// The `fetch` capability. Its one operation is `fetch`.
 ///
 /// It reaches whatever the platform lets a worker reach, which is the
@@ -108,6 +110,9 @@ impl Web {
 
         let controller = AbortController::default();
         let signal = controller.signal();
+        // Ends the request whenever this returns or is dropped: after a timeout, once
+        // enough is read, and when its mind is interrupted or ends.
+        let _aborts = Aborts(Some(controller));
         let url = input.url.clone();
         let answered = std::pin::pin!(async {
             let headers = Headers::new();
@@ -146,13 +151,10 @@ impl Web {
         match select(answered, waited).await {
             Either::Left((Ok(output), _)) => Ok(output),
             Either::Left((Err(error), _)) => Err(format!("{url} could not be fetched: {error}")),
-            Either::Right(((), _)) => {
-                controller.abort();
-                Err(format!(
-                    "{url} did not answer in {} seconds",
-                    self.timeout.as_secs()
-                ))
-            }
+            Either::Right(((), _)) => Err(format!(
+                "{url} did not answer in {} seconds",
+                self.timeout.as_secs()
+            )),
         }
     }
 }

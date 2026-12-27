@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use mensor_hand::Core;
-use mensor_mind::{Item, images_shown_from, prompt_under, tail_from};
+use mensor_mind::{Item, MindSettings, images_shown_from, prompt_under, tail_from};
 
 /// Why an object's storage could not do something.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -18,8 +18,10 @@ pub struct Stored {
     /// last summary names, or all of it when it holds no summary. An image no
     /// window shows is without its data: see [`tail`].
     pub items: Vec<Item>,
-    /// What the hand remembered, if a hand was ever kept.
+    /// What the hand remembered, if a mind was ever started.
     pub hand: Option<Core>,
+    /// The settings the mind was made with.
+    pub made: MindSettings,
 }
 
 /// Where one object keeps its history and what its hand remembers.
@@ -34,6 +36,15 @@ pub struct Stored {
 pub trait Storage {
     /// The end of the history, and what the hand remembers.
     fn load(&mut self) -> Result<Stored, StorageError>;
+
+    /// Keeps the start of a mind, all of it or none: its hand and the settings it
+    /// is made with.
+    fn start(&mut self, hand: &Core, made: &MindSettings) -> Result<(), StorageError>;
+
+    /// Deletes all that is stored but the name of the mind, all of it or none:
+    /// what is left is an ended mind made with nothing, whose one item is
+    /// [`Item::Ended`], and `hand`, which remembers nothing.
+    fn clear(&mut self, hand: &Core) -> Result<(), StorageError>;
 
     /// Adds these items to the end of the history.
     fn append(&mut self, items: &[Item]) -> Result<(), StorageError>;
@@ -93,13 +104,30 @@ impl Storage for MemoryStorage {
     fn load(&mut self) -> Result<Stored, StorageError> {
         let stored = self.stored.borrow();
         let from = tail_from(&stored.items);
-        let hand = stored.hand.clone();
+        let (hand, made) = (stored.hand.clone(), stored.made.clone());
         drop(stored);
         Ok(Stored {
             from,
             items: tail(self, from)?,
             hand,
+            made,
         })
+    }
+
+    fn start(&mut self, hand: &Core, made: &MindSettings) -> Result<(), StorageError> {
+        let mut stored = self.stored.borrow_mut();
+        stored.hand = Some(hand.clone());
+        stored.made = made.clone();
+        Ok(())
+    }
+
+    fn clear(&mut self, hand: &Core) -> Result<(), StorageError> {
+        self.stored.replace(Stored {
+            items: vec![Item::Ended],
+            hand: Some(hand.clone()),
+            ..Stored::default()
+        });
+        Ok(())
     }
 
     fn append(&mut self, items: &[Item]) -> Result<(), StorageError> {
