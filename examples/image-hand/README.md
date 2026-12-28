@@ -7,12 +7,14 @@ it drew a card, so to name the colours it has to look. The hand prints what
 it drew, to check the answer against.
 
 Start a host with a model that reads images, as in the
-[quick start](../../README.md#quick-start), then:
+[quick start](../../README.md#quick-start), then the hand, and prompt its mind
+from another shell:
 
 ```bash
 uv run examples/image-hand/hand.py --mind m --hand cards
 curl -s -X POST 127.0.0.1:7878/v1/minds/m/prompt -H 'content-type: application/json' \
   -d '{"text":"Draw a card and tell me its two colours, left then right."}'
+curl -s 127.0.0.1:7878/v1/minds/m   # once it is idle, its report is the answer
 ```
 
 ```
