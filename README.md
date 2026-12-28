@@ -264,7 +264,7 @@ model's `cancel` of a call in the background, cancels what runs.
 | `MENSOR_TOKEN` | none | The host's bearer token, or a hand's. |
 | `MENSOR_POSTGRES` | none | A Postgres URL, in place of `--store`. |
 | `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` | none | Claude's Messages API. The auth token goes as a plain bearer, for a gateway. `ANTHROPIC_BASE_URL` moves it, without the `/v1`. |
-| `OPENAI_API_KEY` | none | Chat Completions (OpenAI, OpenRouter, most others) and OpenAI's Responses API. `OPENAI_BASE_URL` moves it, `/v1` included. |
+| `OPENAI_API_KEY` | none | Chat Completions (OpenAI, OpenRouter, most others) and OpenAI's Responses API. `OPENAI_BASE_URL` moves it, `/v1` included. Set it to any value, such as `none`, for a server that needs no key. |
 | `MENSOR_LOG` | `info` | The log level, on standard error. |
 
 The Messages API needs Claude 4.6 or later. The model sees at most 96 KiB

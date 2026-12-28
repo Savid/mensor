@@ -56,6 +56,11 @@ Each operation becomes a tool the model can call, its `description` and
 its `input` both required. `input` is a JSON Schema, which must not have a
 `hand` property: the mind adds its own.
 
+The tool is named after the operation, or `<capability>_<operation>` where
+that name is taken. The mind accepts any string for either name and sends it
+to the model's API as it is. Keep to what the APIs allow: ASCII letters,
+digits, `_` and `-`, at most 64 for OpenAI's and 128 for Claude's.
+
 The least a hand can do is the above: a fresh `boot`, `lastId` 0, empty
 lists, and a result for each call. Run again, it has a new boot, so the
 mind records the calls it left unfinished as unknown.
