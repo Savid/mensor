@@ -3411,6 +3411,22 @@ fn releasing_a_dead_hand_settles_its_calls_and_frees_the_turn() {
 }
 
 #[test]
+fn a_use_waiting_for_a_hand_let_go_is_told_only_of_the_hands_left() {
+    let mut host = two_hands();
+    host.mind.detach(&name("b2"));
+    host.prompt("go");
+    host.reply(vec![on("tu_1", "b2", "ls")]);
+    assert_eq!(host.mind.waiting(), [name("b2")]);
+
+    let outputs = host.mind.release(&name("b2")).unwrap();
+    host.perform(outputs);
+    assert_eq!(
+        outcome(&host.stored, "tu_1"),
+        &Outcome::NotRun("there is no hand named b2. These hands can do bash: a1.".into())
+    );
+}
+
+#[test]
 fn the_tools_stay_the_same_as_hands_come_and_go() {
     let mut host = Host::new();
     host.attach(&hand("a1", "boot-a"));

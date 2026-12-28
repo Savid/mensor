@@ -2739,7 +2739,7 @@ impl Mind {
         named: Option<Result<Name, String>>,
         cloners: &[Name],
     ) -> Result<Name, String> {
-        let listed = join(cloners);
+        let able = self.able("be cloned", cloners);
         let hand = match named {
             Some(Ok(hand)) => hand,
             Some(Err(bad)) => {
@@ -2749,12 +2749,10 @@ impl Mind {
                 ));
             }
             None => Self::only_cloner(cloners)
-                .ok_or_else(|| format!("say which hand to clone: {listed}"))?,
+                .ok_or_else(|| format!("say which hand to clone. {able}"))?,
         };
         if !cloners.contains(&hand) {
-            return Err(format!(
-                "{hand} cannot be cloned. These hands can: {listed}."
-            ));
+            return Err(format!("{hand} cannot be cloned. {able}"));
         }
         if !self.is_known(&hand) {
             return Err(format!(
@@ -3057,21 +3055,17 @@ impl Mind {
         holders: &[Name],
         tool: &str,
     ) -> Result<Name, String> {
-        let hand = match named {
-            Some(Ok(hand)) => hand,
-            Some(Err(bad)) => {
-                return Err(format!(
-                    "{bad} is not the name of a hand. These hands can do {tool}: {}.",
-                    join(holders)
-                ));
+        let able = self.able(&format!("do {tool}"), holders);
+        let hand = match (named, holders) {
+            (Some(Ok(hand)), _) => hand,
+            (Some(Err(bad)), _) => {
+                return Err(format!("{bad} is not the name of a hand. {able}"));
             }
-            None => Self::only_hand(holders, tool)?,
+            (None, [only]) => only.clone(),
+            (None, _) => return Err(format!("say which hand runs this. {able}")),
         };
         if !self.is_known(&hand) {
-            return Err(format!(
-                "there is no hand named {hand}. These hands can do {tool}: {}.",
-                join(holders)
-            ));
+            return Err(format!("there is no hand named {hand}. {able}"));
         }
         if !holders.contains(&hand) {
             // Hands that came since may have renamed what it meant.
@@ -3081,23 +3075,24 @@ impl Mind {
             } else {
                 format!(" {hand}'s {tool} is now named {}.", theirs.join(", "))
             };
-            return Err(format!(
-                "{hand} cannot do {tool}. These hands can: {}.{now}",
-                join(holders)
-            ));
+            return Err(format!("{hand} cannot do {tool}. {able}{now}"));
         }
         Ok(hand)
     }
 
-    /// The hand a use of `tool` that names none means: the only one of
-    /// `holders`, the hands that could do it when the step was stored.
-    fn only_hand(holders: &[Name], tool: &str) -> Result<Name, String> {
-        match holders {
-            [only] => Ok(only.clone()),
-            _ => Err(format!(
-                "say which hand runs this. These hands can do {tool}: {}.",
-                join(holders)
-            )),
+    /// The hands that can do `what`, as a tool use that named a wrong one is
+    /// told them: those of `holders`, the hands that could when the step was
+    /// stored, not let go since, or every hand if none is left.
+    fn able(&self, what: &str, holders: &[Name]) -> String {
+        let left: Vec<Name> = holders
+            .iter()
+            .filter(|hand| self.is_known(hand))
+            .cloned()
+            .collect();
+        if left.is_empty() {
+            self.hands_line()
+        } else {
+            format!("These hands can {what}: {}.", join(&left))
         }
     }
 
