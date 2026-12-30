@@ -40,6 +40,8 @@ use crate::session::{Left, Record, SESSION_WAIT};
 const LABEL: &str = "harness";
 /// The command that takes the rest from whoever started it: from standard input, or from a job's folder.
 const HANDED: &str = "handed";
+/// What comes before it, and the session's directory: elsewhere the word is a request's.
+const DIR: &str = "--dir";
 /// The socket in a job's folder.
 const SOCKET: &str = "s";
 /// How long a job may take to come for what it is handed.
@@ -103,7 +105,7 @@ fn shown(args: &Args) -> io::Result<Vec<String>> {
     // The daemon outlives this client's working directory, so it gets the session's real path.
     let dir = args.dir.canonicalize()?.into_os_string().into_string();
     let dir = dir.map_err(|_| io::Error::other("the session directory's path is not UTF-8"))?;
-    Ok(vec!["--dir".to_owned(), dir])
+    Ok(vec![DIR.to_owned(), dir])
 }
 
 /// The daemon's end of the socket to its keeper, and what it was handed there.
@@ -122,8 +124,10 @@ static ORPHAN: OnceLock<Orphan> = OnceLock::new();
 /// it is started for, with the environment, working directory, umask and limits.
 pub(crate) fn enter(args: Vec<String>) -> io::Result<Vec<String>> {
     let handed: Handed = match args.as_slice() {
-        [_, _, command] if command == HANDED => serde_json::from_reader(io::stdin().lock())?,
-        [_, _, command, folder] if command == HANDED => take(Path::new(folder))?,
+        [dir, _, command] if dir == DIR && command == HANDED => {
+            serde_json::from_reader(io::stdin().lock())?
+        }
+        [dir, _, command, folder] if dir == DIR && command == HANDED => take(Path::new(folder))?,
         _ => return Ok(args),
     };
     coalition::set_environment(handed.environment)?;
@@ -541,13 +545,15 @@ pub(crate) fn kill(pid: u32, start: u64) -> io::Result<()> {
 pub fn kill_session(session: Pid) {
     let until = Instant::now() + SESSION_WAIT;
     while Instant::now() < until {
-        let mut left = coalition::processes(None).unwrap_or_default();
-        left.retain(|p| Pid::from_raw(p.pid()).is_some_and(|p| getsid(Some(p)) == Ok(session)));
-        if left.is_empty() {
-            return;
-        }
-        for process in left {
-            let _ = process.kill();
+        // One look that fails says nothing of what is left.
+        if let Ok(mut left) = coalition::processes(None) {
+            left.retain(|p| Pid::from_raw(p.pid()).is_some_and(|p| getsid(Some(p)) == Ok(session)));
+            if left.is_empty() {
+                return;
+            }
+            for process in left {
+                let _ = process.kill();
+            }
         }
         std::thread::sleep(Duration::from_millis(5));
     }

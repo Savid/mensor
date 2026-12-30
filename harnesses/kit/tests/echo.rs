@@ -80,6 +80,19 @@ fn a_request_is_read_from_standard_input() {
 }
 
 #[test]
+fn a_request_may_hold_the_words_that_start_a_daemon() {
+    let dir = session_dir();
+    let run = |args: &[&str]| {
+        let mut run = Command::new(echo());
+        run.current_dir(dir.path()).args(args).stdin(Stdio::null());
+        String::from_utf8_lossy(&run.output().unwrap().stdout).into_owned()
+    };
+    assert_eq!(run(&["say", "left", "handed"]), "left handed\n");
+    assert_eq!(run(&["say", "a", "handed", "down"]), "a handed down\n");
+    assert_eq!(run(&["stop"]), "[done: stopped]\n");
+}
+
+#[test]
 fn the_daemon_keeps_its_startup_policy() {
     let dir = session_dir();
     let d = dir.path().to_string_lossy().into_owned();
