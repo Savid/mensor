@@ -25,7 +25,7 @@ use rustix::process::{
 };
 use serde_json::Value;
 
-use crate::daemon::{Paths, REQUEST_MAX, request, request_object, serve, serving};
+use crate::daemon::{Paths, REQUEST_MAX, dial, request, request_object, serve, serving};
 use crate::reply::{REPLY_MAX, Reason, Reply, UNPRINTED, UNREACHED};
 use crate::session::{self, Record};
 use crate::spec::from_command_line;
@@ -524,7 +524,7 @@ fn asked(args: &Args, request: &Value, deadline: Instant) -> Option<String> {
         let paths = Paths::new(&args.dir);
         let left = || deadline.saturating_duration_since(Instant::now());
         let stream = loop {
-            match UnixStream::connect(&paths.socket) {
+            match dial(&paths) {
                 Ok(stream) => break stream,
                 Err(_) if serving(&paths) && !left().is_zero() => {
                     std::thread::sleep(Duration::from_millis(10));
@@ -570,7 +570,7 @@ fn one_line(text: &str) -> String {
 /// started is being ended, so the client retries with growing pauses instead of starting another.
 fn connect(args: &Args) -> std::io::Result<UnixStream> {
     let paths = Paths::new(&args.dir);
-    match UnixStream::connect(&paths.socket) {
+    match dial(&paths) {
         Err(e) if absent(&e) => {}
         other => return other,
     }
@@ -584,7 +584,7 @@ fn connect(args: &Args) -> std::io::Result<UnixStream> {
     let deadline = Instant::now() + START_TIMEOUT;
     let mut pause = Duration::from_millis(10);
     loop {
-        match UnixStream::connect(&paths.socket) {
+        match dial(&paths) {
             Err(e) if absent(&e) && serving(&paths) => {
                 if Instant::now() + pause >= deadline {
                     return Err(std::io::Error::new(
@@ -603,7 +603,7 @@ fn connect(args: &Args) -> std::io::Result<UnixStream> {
         }
     }
     start(args)?;
-    UnixStream::connect(&paths.socket)
+    dial(&paths)
 }
 
 /// Creates `dir` and any missing parents, a new directory readable by its owner only.

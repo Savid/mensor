@@ -53,6 +53,9 @@ No harness command is named `request`, `schema`, `stop`, `serve` or `daemon`.
 
 - `--dir D` is the session directory (default `.<harness>`). It is created mode 0700, and holds `sock` (0600),
   `sock.lock`, `lock`, `daemon.json` (0600) and `log`: a harness that keeps files there names them otherwise.
+- Where the system refuses a socket file but not others, `sock` is a file that holds the name of an abstract socket.
+  No file mode guards that one, so the client and the daemon each check that the other is the same user. A directory
+  that others can write to is refused there.
 - `--json` prints the reply object. Without it, the client prints `view`, then `[reason: detail]` when there is a
   detail.
 - `--policy` is the startup policy: a JSON object, or `@FILE` holding one. See Policy.
@@ -226,8 +229,8 @@ The client exits 6 when it cannot print a reply, and 1 when it cannot reach a da
   `#![forbid(unsafe_code)]`, but for tty-harness's one reviewed exception. No `unwrap` or `expect`
   outside tests.
 - Dependencies: std, serde and serde_json, and in the kit `rustix`, without `unsafe`: `process` and `thread`, for the
-  keeper and `stop`, `event`, to tell that a caller has gone, and `fs`, for the inotify that tells a daemon its
-  directory is gone. A harness that needs another crate lists it in its README with the reason (`tty-harness`:
+  keeper and `stop`, `event`, to tell that a caller has gone, `fs`, for the inotify that tells a daemon its
+  directory is gone, and `net`, to tell whose process is at the other end of a socket. A harness that needs another crate lists it in its README with the reason (`tty-harness`:
   `rustix`, for the pseudo-terminal, and `libc`, for its one `unsafe`: resetting the signals a program inherits).
 - No async runtime or periodic idle wakeups. Wait on file descriptors with a deadline.
   Within a request, a backend without change notifications may make bounded probes until the requested

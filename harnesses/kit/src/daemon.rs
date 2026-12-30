@@ -8,8 +8,9 @@ use std::fs::{File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -17,10 +18,14 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::inotify;
-use rustix::process::{PidfdFlags, getppid, pidfd_open, set_parent_process_death_signal};
+use rustix::io::Errno;
+use rustix::net::sockopt::socket_peercred;
+use rustix::process::{
+    PidfdFlags, Uid, geteuid, getppid, pidfd_open, set_parent_process_death_signal,
+};
 use serde_json::{Map, Value};
 
-use crate::session::{Record, STOP_TIMEOUT_MS};
+use crate::session::{Record, STOP_TIMEOUT_MS, nonce};
 use crate::spec::Spec;
 use crate::{Args, Harness, Reply, caller, policy, specs};
 
@@ -34,7 +39,7 @@ const QUEUE: usize = 64;
 
 /// The paths of the socket, its lock, the start lock, the daemon's record and the log in a session directory.
 pub struct Paths {
-    /// The daemon's Unix socket.
+    /// The daemon's Unix socket, or a file that holds its abstract name; see `or_abstract`.
     pub socket: PathBuf,
     /// The lock held by the keeper of the daemon that owns the socket, until all the daemon started has ended.
     pub socket_lock: PathBuf,
@@ -109,7 +114,7 @@ pub fn serve<H: Harness>(dir: &Path, policy: Value, ready: &mut dyn Write) -> st
     let mut harness = H::open(dir, &rules.policy_args).map_err(std::io::Error::other)?;
     ready.write_all(b"ready\n").and_then(|()| ready.flush())?;
     let (queue, asked) = sync_channel(QUEUE);
-    std::thread::Builder::new().spawn(move || accept(&listener, &rules, &queue))?;
+    std::thread::Builder::new().spawn(move || accept(&listener, geteuid(), &rules, &queue))?;
     let mut out = Vec::with_capacity(64 * 1024);
     while let Ok(asked) = asked.recv() {
         if answer(asked, &mut harness, &mut out) {
@@ -203,8 +208,12 @@ struct Asked {
 /// How long until a client is accepted again when one could not be, as when no file descriptor is left for it.
 const ACCEPT_AGAIN: Duration = Duration::from_millis(50);
 
-/// Takes each client's request and queues it, until the socket is shut.
-fn accept(listener: &UnixListener, rules: &Rules, queue: &SyncSender<Asked>) {
+/// Takes each client's request and queues it, until the socket is shut. On an abstract socket, only `owner`'s.
+fn accept(listener: &UnixListener, owner: Uid, rules: &Rules, queue: &SyncSender<Asked>) {
+    // Any user can connect to an abstract socket.
+    let has_file = listener
+        .local_addr()
+        .is_ok_and(|address| address.as_pathname().is_some());
     let mut failing = false;
     loop {
         let stream = match listener.accept() {
@@ -220,6 +229,9 @@ fn accept(listener: &UnixListener, rules: &Rules, queue: &SyncSender<Asked>) {
             }
         };
         failing = false;
+        if !has_file && !is(&stream, owner) {
+            continue;
+        }
         let request = match read_line(&stream) {
             // A connection that sends nothing, such as a liveness probe, gets no reply.
             Ok(line) if line.is_empty() => continue,
@@ -425,9 +437,75 @@ fn bind(paths: &Paths) -> std::io::Result<UnixListener> {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    let listener = UnixListener::bind(&paths.socket)?;
-    std::fs::set_permissions(&paths.socket, Permissions::from_mode(0o600))?;
+    or_abstract(paths, UnixListener::bind(&paths.socket))
+}
+
+/// The listener `bound` to the socket file. Where the system refuses that file but not others, as Android does to the
+/// shell user, an abstract socket, whose name is written where the file would be.
+fn or_abstract(
+    paths: &Paths,
+    bound: std::io::Result<UnixListener>,
+) -> std::io::Result<UnixListener> {
+    match bound {
+        Err(e) if e.raw_os_error() == Some(Errno::ACCESS.raw_os_error()) => {}
+        bound => {
+            let listener = bound?;
+            std::fs::set_permissions(&paths.socket, Permissions::from_mode(0o600))?;
+            return Ok(listener);
+        }
+    }
+    // Shared storage refuses the file too, and there others could change what the session keeps.
+    let dir = paths.socket.with_file_name("");
+    let of = dir.metadata()?;
+    if of.uid() != geteuid().as_raw() || of.mode() & 0o022 != 0 {
+        return Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("others can write to {}; use another --dir", dir.display()),
+        ));
+    }
+    let name = format!("harness-{}", nonce());
+    let listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(&name)?)?;
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&paths.socket)?
+        .write_all(name.as_bytes())?;
     Ok(listener)
+}
+
+/// Connects to the daemon's socket.
+pub(crate) fn dial(paths: &Paths) -> std::io::Result<UnixStream> {
+    dial_to(paths, geteuid())
+}
+
+/// Connects to the daemon's socket. One with an abstract name is the daemon's only if `owner` listens on it: once the
+/// daemon has gone, anyone can take the name.
+fn dial_to(paths: &Paths, owner: Uid) -> std::io::Result<UnixStream> {
+    let refused = match UnixStream::connect(&paths.socket) {
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => e,
+        dialled => return dialled,
+    };
+    // Only what is no socket can be read.
+    let Ok(address) = std::fs::read(&paths.socket).and_then(SocketAddr::from_abstract_name) else {
+        return Err(refused);
+    };
+    let stream = UnixStream::connect_addr(&address)?;
+    if is(&stream, owner) {
+        Ok(stream)
+    } else if serving(paths) {
+        Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "it is another user's",
+        ))
+    } else {
+        Err(refused)
+    }
+}
+
+/// Whether `user` is at the other end of `stream`.
+fn is(stream: &UnixStream, user: Uid) -> bool {
+    socket_peercred(stream).is_ok_and(|peer| peer.uid == user)
 }
 
 #[cfg(test)]
@@ -449,6 +527,65 @@ mod tests {
             policy_spec,
             policy,
         }
+    }
+
+    /// What a daemon of `owner`'s that listens on `listener` takes from one client, who sends a `look`.
+    fn taken(listener: UnixListener, mut client: UnixStream, owner: Uid) -> Option<String> {
+        client.write_all(b"{\"cmd\":\"look\"}\n").unwrap();
+        let shut = UnixStream::from(OwnedFd::from(listener.try_clone().unwrap()));
+        let (queue, asked) = sync_channel(QUEUE);
+        let accepting =
+            std::thread::spawn(move || accept(&listener, owner, &rules(json!({})), &queue));
+        // One turned away is hung up on; one taken waits for its reply.
+        client
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let _ = client.read(&mut [0]);
+        shut.shutdown(Shutdown::Both).unwrap();
+        accepting.join().unwrap();
+        asked.try_recv().ok().map(|asked| asked.request.unwrap().0)
+    }
+
+    #[test]
+    fn without_a_socket_file_only_its_own_user_reaches_a_daemon() {
+        let (me, other) = (geteuid(), Uid::from_raw(geteuid().as_raw() ^ 1));
+        let denied = || Err(Errno::ACCESS.into());
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let listener = or_abstract(&paths, denied()).unwrap();
+        let mode = paths.socket.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let kind = |owner| dial_to(&paths, owner).unwrap_err().kind();
+        let held = hold(&paths).unwrap();
+        assert_eq!(kind(other), ErrorKind::PermissionDenied);
+        drop(held);
+        // The daemon has gone and another user has its name: as if none answered.
+        assert_eq!(kind(other), ErrorKind::ConnectionRefused);
+        let again = listener.try_clone().unwrap();
+        assert_eq!(taken(again, dial(&paths).unwrap(), other), None);
+        drop(listener);
+        assert_eq!(kind(me), ErrorKind::ConnectionRefused);
+
+        std::fs::remove_file(&paths.socket).unwrap();
+        let listener = or_abstract(&paths, denied()).unwrap();
+        let client = dial(&paths).unwrap();
+        assert_eq!(taken(listener, client, me).as_deref(), Some("look"));
+
+        // A file's mode guards it instead, so who else gets through, such as root, is served.
+        let listener = bind(&paths).unwrap();
+        let client = dial(&paths).unwrap();
+        assert_eq!(taken(listener, client, other).as_deref(), Some("look"));
+    }
+
+    #[test]
+    fn only_a_refused_file_in_a_private_directory_gives_an_abstract_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        or_abstract(&paths, Err(Errno::PERM.into())).unwrap_err();
+        std::fs::set_permissions(dir.path(), Permissions::from_mode(0o770)).unwrap();
+        let e = or_abstract(&paths, Err(Errno::ACCESS.into())).unwrap_err();
+        assert!(e.to_string().contains("others can write"), "{e}");
+        assert!(!paths.socket.exists());
     }
 
     #[test]

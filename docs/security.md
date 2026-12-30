@@ -50,7 +50,10 @@ the hand's user's, and whoever reaches `sock` drives the harness, within
 its policy. By default it is outside the hand's directory, in
 `<clones>/.state/<ID>/NAME`, where `.state` and each hand's `<ID>` are mode
 0700, so neither a command in the directory nor a clone's copy of it
-reaches the session's socket, lock or log.
+reaches the session's socket, lock or log. Where the system refuses
+socket files, as Android does to the shell user, the socket is an abstract
+one that no directory guards: any process of the hand's user in its network
+namespace can drive the harness, and no other user's can.
 
 A hand owns a session of its own only once it has sent a request through
 it, and ends only the sessions it has driven: a hand pointed with

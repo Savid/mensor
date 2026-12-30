@@ -140,11 +140,14 @@ Leave both files in place. `net` needs no lock.
 What it needs:
 
 - an arm64 phone with Android 12 or later;
-- root through `su`, from Magisk, KernelSU or APatch, granted to Shell: Magisk asks on the phone the first time; in
-  KernelSU or APatch, turn Shell on in the manager's superuser list. The harness also runs as the shell user, from
-  `adb shell`; root keeps its `--dir` out of that user's reach, and is what `setup.sh` needs;
 - USB debugging, for adb;
-- no PIN, pattern or password, if `wake` is to get past the lock screen.
+- no PIN, pattern or password, if `wake` is to get past the lock screen;
+- root, for Chrome's pages, `net` and `setup.sh`. The rest works [without it](#without-root).
+
+### With root
+
+Root is through `su`, from Magisk, KernelSU or APatch, granted to Shell: Magisk asks on the phone the first time; in
+KernelSU or APatch, turn Shell on in the manager's superuser list.
 
 1. Build it (see [Building](#building)), push it, and copy it as root to a place only root can write. It is one file.
 
@@ -172,6 +175,21 @@ What it needs:
 
    Keep `--dir` on `/data`, writable by root only: it holds the socket, the jar that root runs, and `net`'s cookies.
    Keep `light` and `screen_lock` where only you can create them.
+
+### Without root
+
+The harness runs as the shell user, as `adb shell` does:
+
+```sh
+adb push target/aarch64-unknown-linux-musl/harness/android-harness /data/local/tmp/
+adb shell chmod 700 /data/local/tmp/android-harness
+adb shell "cd /data/local/tmp && ./android-harness look"
+```
+
+- Android does not let the shell user connect to Chrome's DevTools socket. A look lists Chrome's own controls and nothing
+  of its page, which only a screenshot shows, and `net` records nothing.
+- Run every command as the shell user, `stop` included: root is another user, and is refused.
+- Whatever else runs as the shell user, by adb or an app such as Shizuku, can drive the session and read its folder.
 
 ## Building
 
