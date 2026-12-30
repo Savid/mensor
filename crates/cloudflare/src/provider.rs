@@ -64,7 +64,6 @@ fn offers(var: impl Fn(&str) -> Option<String>) -> Vec<Offer> {
                 return Err(ModelError::new(why));
             }
             config.fallbacks = var("MENSOR_FALLBACKS").as_deref() != Some("off");
-            config.timeout = TIMEOUT;
             Ok(config)
         });
         offers.push((name.to_owned(), config));
@@ -115,7 +114,7 @@ impl<W: Fn(u64, u64, &str)> Model for Provider<W> {
             }
         };
         loop {
-            let answer = send(&exchange, config.timeout, &mut wrote).await;
+            let answer = send(&exchange, &mut wrote).await;
             match exchange.answered(answer) {
                 Next::Done(done) => return done,
                 Next::Again { wait, why } => {
@@ -128,12 +127,9 @@ impl<W: Fn(u64, u64, &str)> Model for Provider<W> {
 }
 
 /// Sends one request and reads what comes back, a stream of events as it
-/// arrives and anything else whole. It gives up after `timeout`.
-async fn send(
-    exchange: &Exchange<'_>,
-    timeout: Duration,
-    wrote: &mut dyn FnMut(u64, &str),
-) -> Answer {
+/// arrives and anything else whole. It gives up after [`TIMEOUT`], and has
+/// none of [`Config`]'s limits.
+async fn send(exchange: &Exchange<'_>, wrote: &mut dyn FnMut(u64, &str)) -> Answer {
     let post = exchange.post();
     let controller = AbortController::default();
     let signal = controller.signal();
@@ -169,7 +165,13 @@ async fn send(
             let mut broke = None;
             while let Some(bytes) = stream.next().await {
                 match bytes {
-                    Ok(bytes) => reading.read(&bytes, wrote),
+                    Ok(bytes) => {
+                        reading.read(&bytes, wrote);
+                        broke = reading.overlong();
+                        if broke.is_some() {
+                            break;
+                        }
+                    }
                     Err(error) => {
                         broke = Some(error.to_string());
                         break;
@@ -191,13 +193,13 @@ async fn send(
             body,
         })
     });
-    let waited = std::pin::pin!(Delay::from(timeout));
+    let waited = std::pin::pin!(Delay::from(TIMEOUT));
     match select(answered, waited).await {
         Either::Left((Ok(answer), _)) => answer,
         Either::Left((Err(error), _)) => Answer::Unreachable(error.to_string()),
         // The model may be answering still, and the request billed.
         Either::Right(((), _)) => {
-            Answer::BrokeOff(format!("no answer in {} seconds", timeout.as_secs()))
+            Answer::BrokeOff(format!("no answer in {} seconds", TIMEOUT.as_secs()))
         }
     }
 }
