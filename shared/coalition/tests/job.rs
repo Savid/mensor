@@ -172,7 +172,8 @@ fn what_refuses_the_signal_is_told_once_and_removed() {
     let mark = mark(6);
     let job = job(
         jobs.path(),
-        &format!("sudo -n sh -c 'echo up > up; exec sleep {mark}'"),
+        // launchd, which is root, ends the job's own group with its program.
+        &format!("set -m; sudo -n sh -c 'echo up > up; exec sleep {mark}' & wait"),
     )
     .unwrap();
     said(job.folder(), "up");
