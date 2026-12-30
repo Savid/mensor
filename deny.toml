@@ -3,7 +3,7 @@
 [graph]
 all-features = true
 # The targets mensor is built and tested for. A new one is added here.
-targets = ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "wasm32-unknown-unknown", "aarch64-unknown-linux-musl"]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "wasm32-unknown-unknown", "aarch64-unknown-linux-musl", "aarch64-apple-darwin"]
 
 [advisories]
 yanked = "deny"

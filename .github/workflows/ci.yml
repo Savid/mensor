@@ -42,9 +42,9 @@ jobs:
           all='Cargo\.|Makefile|rust-toolchain|\.cargo/|\.github/'
           # A file nobody listed is mensor's, and test-tty drives a real tty.
           needs mensor 'harnesses/(tty|kit)/|(?!harnesses/|docs/|[^/]+\.md$|LICENSE|Dockerfile|\.dockerignore)'
-          needs harnesses "$all|deny\.toml|rustfmt\.toml|harnesses/"
+          needs harnesses "$all|deny\.toml|rustfmt\.toml|harnesses/|shared/"
           needs desktop "$all|harnesses/(desktop|kit)/"
-          needs macos 'harnesses/desktop/macos/.*\.(swift|sh)'
+          needs macos 'harnesses/desktop/macos/.*\.(swift|sh)|rust-toolchain|shared/coalition/|crates/hand-host/(Cargo\.toml|src/capabilities/(commands|capture))|crates/mensor/src/lib\.rs'
           needs android "$all|harnesses/(android|kit)/"
           needs cloudflare "$all|\.node-version|crates/(protocol|mind|hand|model|api|object|cloudflare)/"
           needs postgres "$all|crates/(protocol|mind|mind-host|store-postgres|mensor)/"
@@ -66,6 +66,8 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
       - run: make check-mensor
+      # The one test that needs sudo.
+      - run: cargo test -p mensor-hand-host --lib --locked -- --ignored refuses
 
   # What a change to a harness must pass. The browser's tests need Chrome,
   # whose libraries the runner's image has, and tty's zsh.
@@ -119,21 +121,29 @@ jobs:
       - uses: ./.github/actions/setup-rust
       - run: make test-desktop
 
-  # Compile the Swift helper and test without screen or input permissions.
-  # GitHub is short of Macs, and cancels a job that gets none in 15 minutes:
-  # only a change to the helper waits for one.
+  # The hand's commands, over real launchd jobs, and the Swift helper, without
+  # screen or input permissions. GitHub is short of Macs, and cancels a job
+  # that gets none in 15 minutes: only a change to either waits for one.
   macos:
     needs: changes
     if: contains(needs.changes.outputs.jobs, 'macos')
     runs-on: macos-15
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
-    timeout-minutes: 10
+      CARGO_PROFILE_DEV_DEBUG: 0
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Not setup-rust, whose tools are Linux's.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: make test-macos
+      # The tests that need sudo.
+      - run: cargo test -p coalition -p mensor-hand-host --locked -- --ignored refuses
 
   # The worker, built for wasm and run on workerd under wrangler, with a
   # scripted model beside it. Nothing is deployed and no secret is read.

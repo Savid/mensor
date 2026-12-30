@@ -30,6 +30,7 @@ _PROSE = {"heading", "paragraph", "block-quote", "list-item", "table-cell", "col
 _INLINE = {"static", "link", "label"}
 _CHECKS = {"check-box", "radio-button", "check-menu-item", "radio-menu-item"}
 _CONTROL_LIMIT = 128
+_UNANSWERED = "the application did not answer in time, take a new screenshot"
 
 
 def _rect(node):
@@ -226,6 +227,7 @@ class Accessibility:
         self.headless = headless
         # GNOME Shell's stage keeps FOCUSED while an app owns the seat.
         # Only ACTIVE identifies the foreground top-level on this desktop.
+        # An X11 app stays ACTIVE behind the shell's dialogs, and then there are two.
         self.require_active = "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":")
         self.foreground = foreground
         self.page_text = page_text
@@ -235,6 +237,9 @@ class Accessibility:
         self._browser = False
         self._woken = None
         self._terminal = None
+        self._field = None
+        self.control = None  # What focused_input found with the focus instead of a field.
+        self.missed = None  # Why it found neither, if something kept it from looking.
         self._bus = None
         self._acted = deque(maxlen=256)
 
@@ -365,38 +370,62 @@ class Accessibility:
         # Use only object identities, never read typed values or field labels.
         # Match the compositor PID or the specific active AT-SPI window
         # observed on a private Mutter display.
+        self.control, self.missed = None, _UNANSWERED
         info, root = self._current()
         if window is not None:
             # Only an insert already in progress can follow a title change.
             # Its caller rechecks the title-independent window and field ID.
             if not window or (not continuing and info["window"] != window) or _STATE.ACTIVE not in _states(root):
                 return None
+            if self.require_active and info["app"] == "gnome-shell":
+                # Its search, run dialog and prompts are the person's.
+                self.missed = "GNOME Shell has the keyboard and gets no line, click the application first"
+                return None
         elif not pid or root.get_process_id() != pid:
             return None
-        pending = [root]
-        deadline = time.monotonic() + .12
-        for _ in range(384):
+        # A page can grow too big to walk again in time while it is typed into.
+        pending = [self._field if continuing else root]
+        self._field = control = None
+        whole = True
+        # Where the compositor cannot name the window, a line depends on this search alone.
+        most, seconds = (384, .12) if window is None else (2048, .5)
+        deadline = time.monotonic() + seconds
+        for _ in range(most):
             if not pending or time.monotonic() >= deadline:
                 break
             node = pending.pop()
-            if not node:
+            states = _states(node) if node else {_STATE.DEFUNCT}
+            if states == {_STATE.DEFUNCT}:
+                whole = False  # It went, or did not answer in time.
                 continue
-            states = _states(node)
             if _DEAD & states or _STATE.SHOWING not in states:
                 continue
             if _STATE.FOCUSED in states:
                 role = node.get_role().value_nick
                 if window is not None and role == "password-text":
+                    self.missed = "a password field has the keyboard, which is for a person to fill in"
                     return None
+                control = self._ref("control", node, info["_identity"], role)
                 # A terminal accepts keystrokes but has no replaceable field.
                 self._terminal = node if role == "terminal" else None
                 if _STATE.EDITABLE in states or (role == "terminal" and _STATE.SENSITIVE in states):
+                    self._field = node
+                    self.missed = None
                     return role, self._ref("input", node, info["_identity"], role)
-            count = min(384 - len(pending), node.get_child_count())
+            held = node.get_child_count()
+            count = min(most - len(pending), held)
+            whole = whole and count == held
             for i in reversed(range(count)):
                 if time.monotonic() >= deadline:
-                    return None
+                    whole = False
+                    break
                 pending.append(node.get_child_at_index(i))
+        if pending or not whole:
+            # Another in the part not seen may have the keyboard.
+            self.missed = ("the window has too much in it to find what has the keyboard, "
+                           "use type on an editable control from look")
+        else:
+            self.control, self.missed = control, None
         return None
 
     def terminal_screen(self):

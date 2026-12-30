@@ -141,13 +141,24 @@ pub async fn stopped() {
 }
 
 /// Whether a hangup is to be handled: not one the process was started
-/// ignoring, as `nohup` does, nor where that cannot be told, as off Linux.
+/// ignoring, as `nohup` does, nor where that cannot be told, as off Linux
+/// and macOS.
 fn takes_hangup() -> bool {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let ignored = status
-        .lines()
-        .find_map(|line| line.strip_prefix("SigIgn:"))
-        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok());
-    // Signal n is bit n - 1, and SIGHUP is 1.
-    ignored.is_some_and(|ignored| ignored & 1 == 0)
+    // A child begins with what its parent ignores, and macOS tells it no
+    // other way that is safe to call: one that survives it is ignoring it.
+    #[cfg(target_os = "macos")]
+    return std::process::Command::new("/bin/sh")
+        .args(["-c", "kill -HUP $$"])
+        .status()
+        .is_ok_and(|ended| !ended.success());
+    #[cfg(not(target_os = "macos"))]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let ignored = status
+            .lines()
+            .find_map(|line| line.strip_prefix("SigIgn:"))
+            .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok());
+        // Signal n is bit n - 1, and SIGHUP is 1.
+        ignored.is_some_and(|ignored| ignored & 1 == 0)
+    }
 }

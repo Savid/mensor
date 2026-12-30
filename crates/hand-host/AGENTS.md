@@ -10,7 +10,18 @@ the machine.
 - `Commands` runs each command in a process group of its own, and kills
   every group it started when its last copy is dropped, which is when its
   hand ends. What a command leaves running outlives its call, never its
-  hand.
+  hand. `Commands::end` does the same, waits, and tells what is left: the
+  drop can only log that.
+  - On macOS (`src/capabilities/commands/job.rs`) the hand's commands run in
+    one launchd job of its own, started with the first, and the hand's end
+    kills everything in that job's coalition, `setsid` or not. Should the
+    hand be killed, the job's program does that. The job's first process is
+    the hand's own executable, started again and stopped before its `main`,
+    so that macOS asks for privacy access in its name: never make it bash or
+    another of Apple's programs, which are refused without asking. Nothing
+    secret goes in the job's file or arguments: the environment goes through
+    a pipe. If the coalition cannot be made out, no command runs: never fall
+    back to a process group.
 - `Harness` (`src/capabilities/harness.rs`) offers a harness, a program
   that keeps harness-kit's `HARNESS.md`. The split is fixed: mensor
   discovers the commands, supplies the configuration, sends requests and
