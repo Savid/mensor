@@ -131,7 +131,7 @@ jobs:
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
       CARGO_PROFILE_DEV_DEBUG: 0
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -141,9 +141,20 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      - run: make test-macos
+      - run: make -k test-macos CARGO_TEST_ARGS=--no-fail-fast
+      - name: Repeat the nested session's test
+        if: always()
+        run: |
+          cargo test -p harness-kit --test echo --locked --no-run
+          failed=0
+          for i in $(seq 150); do
+            cargo test -q -p harness-kit --test echo --locked a_session_inside >out.txt 2>&1 \
+              || { failed=$((failed + 1)); grep panicked -A3 out.txt; }
+          done
+          echo "nested: $failed of 150 failed"
       # The tests that need sudo.
-      - run: cargo test -p coalition -p mensor-hand-host -p harness-kit --locked -- --ignored refuses
+      - if: always()
+        run: cargo test -p coalition -p mensor-hand-host -p harness-kit --locked --no-fail-fast -- --ignored refuses
 
   # The worker, built for wasm and run on workerd under wrangler, with a
   # scripted model beside it. Nothing is deployed and no secret is read.
