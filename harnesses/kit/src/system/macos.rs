@@ -319,17 +319,17 @@ pub(crate) fn boot() -> io::Result<String> {
     coalition::boot()
 }
 
-/// What of `left`, or of what it has started since, still runs, in this boot: all that is in the same coalitions.
-pub(crate) fn still(left: Vec<Left>) -> io::Result<Vec<Left>> {
-    if left.is_empty() {
-        return Ok(left);
-    }
+/// What of `left`, or of what it has started since, still runs, in this boot: all that is in the same coalitions. If
+/// that cannot be told, all of it.
+pub(crate) fn still(left: Vec<Left>) -> Vec<Left> {
     let marked = |id| left.iter().any(|one| one.coalition == Some(id));
-    let all = coalition::processes(None)?;
-    Ok((all.iter())
-        .filter(|process| marked(process.coalition()))
-        .map(left_of)
-        .collect())
+    match coalition::processes(None) {
+        Ok(all) if !left.is_empty() => (all.iter())
+            .filter(|process| marked(process.coalition()))
+            .map(left_of)
+            .collect(),
+        _ => left,
+    }
 }
 
 /// Leaves what this daemon, whose keeper is gone, started to run on.
@@ -623,9 +623,10 @@ pub fn kill_session(session: Pid) {
 /// It fails if that cannot be told.
 pub(crate) fn end_marked(record: &Record) -> io::Result<Settled> {
     left_by(if record.pid == std::process::id() {
-        // Without its job, somebody else ends that already.
-        let orphan = ORPHAN.get();
-        orphan.map_or(Ok(false), |orphan| orphan.end_others().map(|()| true))
+        let orphan = ORPHAN.get().ok_or_else(|| {
+            io::Error::other("another process ends the job this daemon is, or its keeper is there")
+        });
+        orphan.and_then(|orphan| orphan.end_others().map(|()| true))
     } else {
         coalition::clear_job(&coalition::jobs()?, &format!("{LABEL}.{}", record.nonce))
     })

@@ -491,7 +491,7 @@ fn stop<H: Harness>(args: &Args, request: &Value) -> i32 {
             return Ok((ended, settled.ended));
         }
         Err(format!(
-            "no daemon is running, but what it started and could not be killed is: {}",
+            "no daemon is running, but what it started, or may have, still runs: {}",
             session::names(&settled.left)
         ))
     });
@@ -598,11 +598,7 @@ fn connect(args: &Args) -> std::io::Result<UnixStream> {
         other => return other,
     }
     private_dir(&args.dir)?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&paths.lock)?;
+    let lock = session::open_lock(&paths.lock)?;
     lock.lock()?;
     let deadline = Instant::now() + START_TIMEOUT;
     let mut pause = Duration::from_millis(10);

@@ -118,24 +118,27 @@ and later keep the same promises by different means.
   harness says end with the session (`Harness::SCRATCH`), such as a temporary profile. After a daemon that failed or was
   killed it waits 500 ms before it kills: a program that must undo something, such as a key held down, does it when its
   pipe to the daemon closes, or on Linux at a signal it asked for (`PR_SET_PDEATHSIG`). A session inside this one, which
-  has a keeper of its own, is given 2 s to do the same. A harness whose `stop` leaves something running on purpose, such
-  as an application opened for a person, says so (`Harness::LEAVES`), and then only a daemon that fails or is killed
-  takes that with it.
+  has a keeper of its own, is given 2 s to do the same; on macOS one inside that is given 1 s, so that the one around it
+  has time left for its own. A harness whose `stop` leaves something running on purpose, such as an application opened
+  for a person, says so (`Harness::LEAVES`), and then only a daemon that fails or is killed takes that with it.
 - **Without its keeper.** A daemon whose keeper is killed, by any signal, ends as when its directory is removed, and
   ends what it started. If it was killed too, the next `stop` or start does. On Linux that is every process that carries
   the record's nonce in its environment, as `HARNESS_SESSION`: one that has cleared its environment is not found.
 - **What cannot be killed**, such as another user's process, is given 4 s, and is then in the record, as `left`. `stop`
   names it and exits 1 until it has gone, whatever daemon has run there since: on macOS what it has started or become
-  since too, on Linux only that process. When it cannot be told what is left, `stop` says why, exits 1 and keeps the
-  record. One that Linux's `/proc` does not show (`hidepid`) cannot be named or told to have gone: the keeper stays
-  until it has, and until then `stop` exits 1 and no other daemon starts there.
+  since too, on Linux only that process. So it does what launchd and the kernel do not show to be the session's, though
+  a record says so, which is not killed. When it cannot be told what is left, `stop` says why, exits 1 and keeps the
+  record. One that cannot be written, as on a full disk, is emptied, so that it cannot be read. One that Linux's `/proc`
+  does not show (`hidepid`) cannot be named or told to have gone: the keeper stays until it has, and until then `stop`
+  exits 1 and no other daemon starts there.
 - **Identity.** Once its keeper holds `sock.lock`, the daemon writes `daemon.json`, mode 0600, whole before it has that
   name (holding the lock proves no daemon owns the one before): `{"pid", "start", "boot", "nonce", "keeper", "left"}`.
   `start` tells the process from another that takes its pid: on Linux its start time in clock ticks since boot
   (`/proc/<pid>/stat` field 22), on macOS the pid's version. `boot` is the kernel's name for this boot, in which alone
   those count (`/proc/sys/kernel/random/boot_id`, `kern.bootsessionuuid`): a record from another names nobody, and
   nothing is killed for it. `nonce` is 128 random bits, `keeper` its keeper's pid. A record that cannot be read, or is
-  longer than 1 MiB, may name what still runs: `stop` and a start say so and fail until it is removed.
+  longer than 1 MiB, may name what still runs: `stop` and a start say so and fail until it is removed. So they do for a
+  file of the kit's that is not a plain file, and for a boot that the system named only then or only now.
 - **Environment.** On Linux the kit closes every process of the harness's own to its user's others as it starts
   (`PR_SET_DUMPABLE`): they cannot read its environment, where a key may be, or its memory, or trace it. That is the
   first thing the program does, so one that watches for it can still read it in the moment before, and hold its memory
@@ -150,7 +153,8 @@ and later keep the same promises by different means.
      when the record is of this boot and its pid still has its `start`, so a reused pid is never killed. When something
      is still there, `stop` says why and exits 1.
   3. Under `lock`, removes `sock`, `sock.lock` and, if nothing is left, `daemon.json` once no daemon holds the lock.
-     `lock` and `log` stay: removing a lock file others may be waiting on would let two clients start two daemons.
+     When a lock stays taken for 5 s and no other daemon runs, whose keeper has done this, `stop` exits 1. `lock` and
+     `log` stay: removing a lock file others may be waiting on would let two clients start two daemons.
 
   The reply is the daemon's own `stop` reply, `killed: …` or `no daemon is running`, all exit 0; exit 1 carries the
   reason in `detail`. A client waiting on the killed daemon gets an error (1).
@@ -168,8 +172,8 @@ and later keep the same promises by different means.
   - The harness's program runs the daemon as its child in the job, so it is twice in `ps`. The daemon leads a process
     group of its own, in launchd's session, which has no terminal. macOS asks about files, the screen or accessibility
     for the harness's program, not for the app that the client ran in.
-  - A session with a keeper that was killed leaves its job in launchd, with nothing running, until a `stop` that finds
-    its record or the next start of any harness.
+  - A session whose keeper was killed, or could not end everything, leaves its job in launchd until a `stop` that finds
+    its record, or the next start of any harness, finds nothing left of it.
   - Not ended: work handed to another service (`open`, `launchctl`, `at`, Docker), and what forks and exits faster than
     processes can be listed.
   - Not known: what a logout does to a session. Stop it first.

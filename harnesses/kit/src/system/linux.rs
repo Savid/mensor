@@ -3,7 +3,7 @@
 //! keeper kills every process left and knows from `wait` when there is none. While the daemon runs, the keeper blocks in
 //! `wait` and reaps the orphans it is given.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read as _, Write as _};
@@ -40,6 +40,9 @@ const SWEEP: Duration = Duration::from_secs(4);
 
 /// What may keep a daemon from starting, for whoever waits.
 pub(crate) const MAY_ASK: &str = "";
+
+/// How often one look lists the processes, at most.
+const LISTS: usize = 8;
 
 /// The name a keeper gives itself.
 const KEEPER: &str = "harness-keeper";
@@ -140,7 +143,7 @@ impl Daemon {
             }
             if began.elapsed() >= SWEEP {
                 let left = descendants().into_iter().filter_map(Process::left);
-                let left = still(left.collect())?;
+                let left = still(left.collect());
                 if !left.is_empty() {
                     return Ok(left);
                 }
@@ -333,11 +336,17 @@ fn stat_text(pid: impl std::fmt::Display) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Every process there is.
+/// Every process there is. They are listed again for those started meanwhile, once each is looked at: one that forks and
+/// exits may be gone by then, and its child is in the next list, which is short.
 fn processes() -> impl Iterator<Item = Process> {
-    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
-    all.filter_map(|entry| {
-        let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+    let mut listed = HashSet::new();
+    let lists = (0..LISTS).map(move |_| {
+        let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+        let pids = all.filter_map(|entry| entry.file_name().to_str()?.parse().ok());
+        pids.filter(|pid: &i32| listed.insert(*pid)).collect()
+    });
+    let new = lists.take_while(|new: &Vec<i32>| !new.is_empty()).flatten();
+    new.filter_map(|pid| {
         let text = stat_text(pid)?;
         // Its name may hold anything, a `)` too.
         let (name, rest) = text.rsplit_once(')')?;
@@ -422,18 +431,21 @@ pub(crate) fn look(pid: u32) -> Found {
     }
 }
 
-/// Names this boot, and no other, or gives nothing where that is hidden.
-#[expect(clippy::unnecessary_wraps, reason = "on macOS it may fail")]
+/// Names this boot, and no other, or gives nothing where that is hidden, as from Android's shell user.
 pub(crate) fn boot() -> io::Result<String> {
-    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id");
-    Ok(boot.unwrap_or_default().trim().to_owned())
+    match std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+        Ok(boot) => Ok(boot.trim().to_owned()),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => {
+            Ok(String::new())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// What of `left` still runs, in this boot. What it started since is not found.
-#[expect(clippy::unnecessary_wraps, reason = "on macOS it may fail")]
-pub(crate) fn still(mut left: Vec<Left>) -> io::Result<Vec<Left>> {
+pub(crate) fn still(mut left: Vec<Left>) -> Vec<Left> {
     left.retain(|one| look(one.pid) == Found::Runs(one.start));
-    Ok(left)
+    left
 }
 
 /// Leaves what this daemon, whose keeper is gone, started to run on.
@@ -454,22 +466,29 @@ pub(crate) fn kill(pid: u32, _start: u64) -> io::Result<()> {
 /// Kills every process with the mark of the session of `record`, whose keeper was killed: whether there was any, and what
 /// is left. One that has cleared its environment is not found.
 ///
-/// It fails if the daemon does not end.
+/// It fails if the daemon does not end, or `/proc` shows no processes. Nothing is left once two looks in a row find
+/// nothing, as one that forks may have left a child the first did not see.
 pub(crate) fn end_marked(record: &Record) -> io::Result<Settled> {
     // The daemon itself does this when it outlives its keeper.
     let mine = record.pid == std::process::id();
     let mark = format!("{MARK}={}", record.nonce);
     let until = Instant::now() + SESSION_WAIT;
     let mut ended = false;
+    let mut empty = 0;
+    if stat(std::process::id()).is_none() {
+        return Err(io::Error::other("/proc does not show what runs"));
+    }
     loop {
         let marked: Vec<Process> = processes().filter(|p| !p.is_me() && p.has(&mark)).collect();
         let runs = !mine && record.alive();
         let late = Instant::now() >= until;
-        if (marked.is_empty() && !runs) || (late && !marked.is_empty()) {
+        let none = marked.is_empty() && !runs;
+        empty = if none { empty + 1 } else { 0 };
+        if empty == 2 || (late && !marked.is_empty()) {
             let left = marked.into_iter().filter_map(Process::left).collect();
             return Ok(Settled { ended, left });
         }
-        if late {
+        if late && !none {
             let why = format!("process {} is still there", record.pid);
             return Err(io::Error::new(ErrorKind::TimedOut, why));
         }

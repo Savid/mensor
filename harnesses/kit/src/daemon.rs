@@ -4,7 +4,7 @@
 //! action (see `caller`), and a third until the session directory is removed, and ends the daemon.
 
 use std::cell::Cell;
-use std::fs::{File, OpenOptions, Permissions};
+use std::fs::{File, OpenOptions, Permissions, TryLockError};
 use std::io::{ErrorKind, PipeReader, PipeWriter, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, poll};
 use serde_json::{Map, Value};
 
-use crate::session::{Record, STOP_TIMEOUT_MS};
+use crate::session::{Record, STOP_TIMEOUT_MS, open, open_lock};
 use crate::spec::Spec;
 use crate::{Args, Harness, Reply, caller, policy, specs_under, system};
 
@@ -408,26 +408,21 @@ pub fn log(message: std::fmt::Arguments) {
 
 /// Whether a daemon's keeper holds the socket's lock: the daemon serves, or what it started has not all ended.
 pub fn serving(paths: &Paths) -> bool {
-    OpenOptions::new()
-        .write(true)
-        .open(&paths.socket_lock)
+    open(&paths.socket_lock, OpenOptions::new().write(true))
         .is_ok_and(|file| file.try_lock().is_err())
 }
 
 /// Takes the socket's lock, for as long as the file returned is open. While another holds it, `AddrInUse`.
 pub(crate) fn hold(paths: &Paths) -> std::io::Result<File> {
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&paths.socket_lock)?;
-    if lock.try_lock().is_err() {
-        return Err(std::io::Error::new(
+    let lock = open_lock(&paths.socket_lock)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(std::io::Error::new(
             ErrorKind::AddrInUse,
             format!("a daemon already answers on {}", paths.socket.display()),
-        ));
+        )),
+        Err(TryLockError::Error(e)) => Err(e),
     }
-    Ok(lock)
 }
 
 /// Binds the listening socket, readable and writable by its owner only, in place of a stale one: the keeper holds the

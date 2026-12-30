@@ -7,13 +7,18 @@
 //! `stop` asks the daemon to end and waits for it and its keeper to go. Past its deadline it kills the daemon, when the
 //! record's pid is still the record's process, so a reused pid is never killed, and the keeper then ends what
 //! the daemon started. A daemon whose session directory is removed ends itself the same way, since no `stop` finds it.
+//!
+//! That nothing is left is said by `settle` alone, under the socket's lock. What it cannot look at is an error, and so is
+//! what it cannot write down: a record says what is left, or cannot be read. The session's files, which any program of
+//! the user may have replaced, are opened by `open` alone, which never waits.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use rustix::fs::OFlags;
 use rustix::process::{Pid, Signal, kill_process};
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +32,7 @@ pub use crate::system::{exit_of, kill_session};
 pub const STOP_TIMEOUT_MS: u64 = 5000;
 /// The longest `stop --timeout` may ask for, in milliseconds.
 pub const STOP_TIMEOUT_MAX_MS: u64 = 600_000;
-/// How long `stop` waits for a killed daemon, and all it started, to be gone.
+/// How long `stop` waits for a killed daemon, and all it started, to be gone, and for others to let go of the locks.
 const KILL_WAIT: Duration = Duration::from_secs(5);
 
 /// The longest record there is, in bytes: room for the names of thousands of processes left.
@@ -93,8 +98,17 @@ impl Record {
     }
 
     /// Writes the record, replacing a stale one: the caller holds the socket's lock, so no daemon owns it. It is there
-    /// whole or not at all.
+    /// whole or not at all. If it cannot be written, as on a full disk, the one that is there is emptied, which takes no
+    /// room: it says too little, and one that cannot be read fails every `stop` and start.
     pub fn write(&self, paths: &Paths) -> std::io::Result<()> {
+        self.replace(paths).inspect_err(|_| {
+            // Whoever called says why it was not written.
+            let old = open(&paths.record, OpenOptions::new().write(true));
+            let _ = old.and_then(|old| old.set_len(0));
+        })
+    }
+
+    fn replace(&self, paths: &Paths) -> io::Result<()> {
         let part = paths.record.with_extension("part");
         match std::fs::remove_file(&part) {
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
@@ -115,7 +129,7 @@ impl Record {
     pub fn read(paths: &Paths) -> std::io::Result<Option<Record>> {
         let read = || {
             let mut text = Vec::new();
-            let file = OpenOptions::new().read(true).open(&paths.record)?;
+            let file = open(&paths.record, OpenOptions::new().read(true))?;
             file.take(RECORD_MAX + 1).read_to_end(&mut text)?;
             if text.len() as u64 > RECORD_MAX {
                 return Err(io::Error::other(format!("longer than {RECORD_MAX} bytes")));
@@ -135,9 +149,16 @@ impl Record {
         }
     }
 
-    /// Whether it was written since the machine started.
-    pub(crate) fn is_of_this_boot(&self) -> bool {
-        system::boot().is_ok_and(|boot| boot == self.boot)
+    /// Whether it was written since the machine started. That the system named its boot then and does not now, or the
+    /// other way round, says nothing.
+    fn is_of_this_boot(&self) -> io::Result<bool> {
+        let boot = system::boot()?;
+        if boot.is_empty() != self.boot.is_empty() {
+            return Err(io::Error::other(
+                "daemon.json may be from before the machine was started, or not",
+            ));
+        }
+        Ok(boot == self.boot)
     }
 
     /// Whether the record in `paths` is still this one: a daemon started since has written its own.
@@ -153,14 +174,14 @@ impl Record {
         }
     }
 
-    /// Whether the process the record names still runs.
+    /// Whether the process the record names still runs, as far as can be told.
     pub fn alive(&self) -> bool {
-        self.is_of_this_boot() && system::look(self.pid) == Found::Runs(self.start)
+        self.is_of_this_boot().unwrap_or(true) && system::look(self.pid) == Found::Runs(self.start)
     }
 
     /// Lets the keeper go on, if something stopped it, as ^Z does to a `serve` in a terminal: it could end nothing.
     pub(crate) fn wake_keeper(&self) {
-        if self.is_of_this_boot()
+        if self.is_of_this_boot().unwrap_or(false)
             && let Some(keeper) = i32::try_from(self.keeper).ok().and_then(Pid::from_raw)
         {
             let _ = kill_process(keeper, Signal::CONT);
@@ -169,7 +190,7 @@ impl Record {
 
     /// Checks that the record names a live process, its own; why not, otherwise.
     pub fn verify(&self) -> Result<(), String> {
-        if !self.is_of_this_boot() {
+        if !self.is_of_this_boot().map_err(|e| e.to_string())? {
             return Err("it is from before the machine was started".to_owned());
         }
         match system::look(self.pid) {
@@ -282,15 +303,14 @@ pub(crate) struct Settled {
 pub(crate) fn settle<H: Harness>(paths: &Paths, dir: &Path) -> io::Result<Settled> {
     let mut settled = Settled::default();
     if let Some(mut last) = Record::read(paths)?
-        && last.is_of_this_boot()
+        && last.is_of_this_boot()?
     {
         // The daemon does this itself when it outlives its keeper.
         if last.pid != std::process::id() {
             let _ = last.kill();
         }
         settled = system::end_marked(&last)?;
-        last.left.append(&mut settled.left);
-        last.left = system::still(last.left)?;
+        last.left = still_or(last.left, settled.left);
         if !last.left.is_empty() {
             last.write(paths)?;
         }
@@ -306,33 +326,80 @@ pub(crate) fn settle<H: Harness>(paths: &Paths, dir: &Path) -> io::Result<Settle
     Ok(settled)
 }
 
+/// What of `before`, which an earlier end left, still runs, and what the last end could not end, `now`.
+pub(crate) fn still_or(before: Vec<Left>, mut now: Vec<Left>) -> Vec<Left> {
+    for left in system::still(before) {
+        if !now.contains(&left) {
+            now.push(left);
+        }
+    }
+    now
+}
+
 /// Ends and removes what a gone daemon left: see [`settle`]. Done under the start lock, so it cannot remove the files of
-/// a daemon another client is starting; skipped if that lock stays taken, or another daemon runs by now.
+/// a daemon another client is starting. If another daemon runs by now, its keeper has done this, and its record says
+/// what was left.
+///
+/// It fails if neither can be made sure of for a while, as whoever holds a lock may be at work on what is left.
 pub(crate) fn clean<H: Harness>(paths: &Paths, dir: &Path) -> io::Result<Settled> {
-    let start = match OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&paths.lock)
-    {
+    let start = match open_lock(&paths.lock) {
         // There is no session directory.
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Settled::default()),
         start => start?,
     };
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while start.try_lock().is_err() {
-        if Instant::now() >= deadline {
-            return Ok(Settled::default());
+    let deadline = Instant::now() + KILL_WAIT;
+    let _held = loop {
+        let held = start.try_lock().map_err(io::Error::from);
+        match held.and_then(|()| hold(paths)) {
+            Ok(held) => break held,
+            Err(e) if !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::AddrInUse) => {
+                return Err(e);
+            }
+            Err(e) if Instant::now() >= deadline => {
+                let why = "another process holds the session's locks";
+                return Err(io::Error::new(e.kind(), why));
+            }
+            Err(_) => {}
+        }
+        if let Some(now) = Record::read(paths)?
+            && now.pid != std::process::id()
+            && now.verify().is_ok()
+        {
+            return Ok(Settled {
+                ended: false,
+                left: system::still(now.left),
+            });
         }
         std::thread::sleep(Duration::from_millis(20));
-    }
-    let Ok(_held) = hold(paths) else {
-        return Ok(Settled::default());
     };
     let settled = settle::<H>(paths, dir)?;
     let _ = std::fs::remove_file(&paths.socket);
     let _ = std::fs::remove_file(&paths.socket_lock);
     Ok(settled)
+}
+
+/// Opens a file of a session's: a plain one, or it fails, and never waits, as for a named pipe's other end.
+pub(crate) fn open(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    let odd = || io::Error::other(format!("{} is no plain file", path.display()));
+    // A socket cannot be opened at all, and a device may act on it.
+    if std::fs::symlink_metadata(path).is_ok_and(|told| !told.is_file()) {
+        return Err(odd());
+    }
+    let flags = OFlags::NONBLOCK | OFlags::NOFOLLOW;
+    let file = options
+        .custom_flags(flags.bits().cast_signed())
+        .open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(odd())
+    }
+}
+
+/// Opens the lock at `path`, which is made if need be.
+pub(crate) fn open_lock(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    open(path, options.create(true).truncate(false).write(true))
 }
 
 /// The names of what is `left`, the first of them if there are many.
@@ -368,6 +435,13 @@ mod tests {
         assert!(earlier.verify().unwrap_err().contains("before the machine"));
         me.write(&paths).unwrap();
         assert_eq!(Record::read(&paths).unwrap(), Some(me.clone()));
+        // One that cannot be replaced says nothing any more.
+        let part = paths.record.with_extension("part");
+        std::fs::create_dir(&part).unwrap();
+        later.write(&paths).unwrap_err();
+        Record::read(&paths).unwrap_err();
+        std::fs::remove_dir(&part).unwrap();
+        me.write(&paths).unwrap();
         std::fs::write(&paths.socket, "").unwrap();
         later.leave(&paths);
         assert!(paths.record.exists() && paths.socket.exists());

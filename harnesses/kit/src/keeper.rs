@@ -11,7 +11,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use crate::Harness;
 use crate::cli::Args;
 use crate::daemon::{Paths, hold, log};
-use crate::session::{Record, clear, names, settle};
+use crate::session::{Record, clear, names, settle, still_or};
 use crate::system;
 
 /// How long a program has to end by itself once a daemon that failed or was killed has gone, as one that holds a
@@ -38,6 +38,9 @@ pub(crate) fn keep<H: Harness>(args: &Args) -> std::io::Result<i32> {
     } else {
         daemon.end(if code == 0 { Duration::ZERO } else { LAST_ACT })
     }?;
+    if !left.is_empty() {
+        log(format_args!("still running: {}", names(&left)));
+    }
     // Where the session's directory is by now, unless it was removed.
     let id = |folder: std::fs::Metadata| (folder.dev(), folder.ino());
     let now = system::path_of(&folder).ok().filter(|dir| {
@@ -53,14 +56,12 @@ pub(crate) fn keep<H: Harness>(args: &Args) -> std::io::Result<i32> {
     };
     clear::<H>(&dir);
     // With what the session before could not end.
-    record.left.extend(left);
-    record.left = system::still(record.left)?;
+    record.left = still_or(record.left, left);
     if record.left.is_empty() {
         record.leave(&paths);
         return Ok(code);
     }
     // The record stays, so that `stop` tells of it.
-    log(format_args!("still running: {}", names(&record.left)));
     record.write(&paths)?;
     Ok(1)
 }
