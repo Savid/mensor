@@ -6,6 +6,7 @@ import runpy
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -17,7 +18,8 @@ if (not Path("/.dockerenv").exists() or os.getenv("WAYLAND_DISPLAY") != "wayland
         or os.getenv("XDG_RUNTIME_DIR") != "/tmp/xdg"):
     raise RuntimeError("run inside the isolated desktop test container")
 
-Wayland = runpy.run_path(str(Path(__file__).resolve().parents[1] / "linux/wayland.py"))["Wayland"]
+MODULE = runpy.run_path(str(Path(__file__).resolve().parents[1] / "linux/wayland.py"))
+Wayland = MODULE["Wayland"]
 PORTAL = "org.freedesktop.portal."
 DESKTOP = "/org/freedesktop/portal/desktop"
 SESSION = DESKTOP + "/session/test"
@@ -46,14 +48,21 @@ def serve(scenario):
             loop.quit()
         elif method.startswith("Notify"):
             reply.return_value(None)
+            if scenario == "stop":  # As the button in the top bar does.
+                bus.emit_signal(sender, SESSION, PORTAL + "Session", "Closed", None)
+                loop.quit()
         else:
+            options = args.unpack()[-1]
+            if "persist_mode" in options:
+                events[-1] += [options["persist_mode"], options.get("restore_token")]
             result = {}
             if method == "CreateSession":
                 result["session_handle"] = V("s", SESSION)
             elif method == "Start":
                 result["devices"] = V("u", 3)
+                result["restore_token"] = V("s", "next")
                 result["streams"] = V("a(ua{sv})", [(node, {"size": V("(ii)", (640, 360))})])
-            token = args.unpack()[-1]["handle_token"]
+            token = options["handle_token"]
             request = DESKTOP + "/request/test/" + token
             reply.return_value(V("(o)", (request,)))
             code = 1 if method == "Start" and scenario == "cancel" else 0
@@ -168,13 +177,43 @@ class WaylandTest(unittest.TestCase):
 
     def test_insert_rejects_unsafe_input_before_typing(self):
         for dev, text, validate in (
-                (Wayland(), "ok", Mock()), (Wayland(private=True, read_only=True), "ok", Mock()),
+                (Wayland(read_only=True), "ok", Mock()), (Wayland(), "ok", None),
+                (Wayland(private=True, read_only=True), "ok", Mock()),
                 (Wayland(private=True), "ok", None), (Wayland(private=True), "ok\n", Mock()),
                 (Wayland(private=True), "ok\t", Mock()), (Wayland(private=True), "oké", Mock())):
             dev.key = Mock()
             with self.assertRaises(ValueError):
                 dev.insert(text, foreground={"window": "w"}, validate=validate)
             dev.key.assert_not_called()
+
+    def keyboard(self, *layouts, caps=b"0"):
+        # Each layout has the shift level of its characters, by key. Key 65 is the space bar.
+        rows = [Mock(keycode=code, group=group, level=level, char=char)
+                for group, layout in enumerate(layouts) for char, (code, level) in layout.items()]
+        rows.append(Mock(keycode=65, group=0, level=0, char=" "))
+        display = Mock()
+        display.map_keycode.side_effect = lambda code: (True, [r for r in rows if r.keycode == code], [])
+        display.map_keyval.side_effect = lambda value: (True, [r for r in rows if r.char == chr(value)])
+        gdk = Mock(unicode_to_keyval=lambda value: value)
+        gdk.Display.open.return_value = display
+        return (patch.dict(MODULE["_need_keys"].__globals__, Gdk=gdk),
+                patch.object(Path, "glob", return_value=[Mock(read_bytes=Mock(return_value=caps + b"\n"))]))
+
+    def test_portal_insert_refuses_what_the_keyboard_cannot_type(self):
+        us, ru, far = {"a": (38, 0), "<": (59, 1)}, {"ф": (38, 0)}, {"a": (38, 0), "<": (52, 3)}
+        for layouts, caps, refusal in (((us,), b"0", None), ((us, us), b"0", None), ((us, ru), b"0", "layout"),
+                                       ((far,), b"0", "layout"), ((us,), b"1", "Caps Lock")):
+            dev = Wayland()
+            dev.key = Mock()
+            gdk, leds = self.keyboard(*layouts, caps=caps)
+            with self.subTest(layouts=layouts, caps=caps), gdk, leds:
+                if refusal is None:
+                    dev.insert("a <", foreground={"window": "w"}, validate=Mock())
+                    self.assertEqual(dev.key.call_count, 6)
+                    continue
+                with self.assertRaisesRegex(ValueError, refusal):
+                    dev.insert("a <", foreground={"window": "w"}, validate=Mock())
+                dev.key.assert_not_called()
 
     def session(self, backend, check, scenario="grant"):
         command = [sys.executable, __file__, "serve", scenario]
@@ -210,6 +249,43 @@ class WaylandTest(unittest.TestCase):
         _, events = self.session(Wayland(read_only=True), check)
         self.assertEqual([e[0] for e in events],
                          ["CreateSession", "SelectSources", "Start", "OpenPipeWireRemote", "Close"])
+
+    def test_portal_insert_types_the_line_and_withholds_return_when_the_field_changes(self):
+        def check(backend):
+            backend.capture()
+            _, leds = self.keyboard()
+            with leds:
+                backend.insert("a", foreground={"window": "w"}, validate=Mock(), submit=True)
+                with self.assertRaisesRegex(RuntimeError, "Return withheld"):
+                    backend.insert("b", foreground={"window": "w"}, submit=True,
+                                   validate=Mock(side_effect=[None, ValueError("focus changed")]))
+        _, events = self.session(Wayland(), check)
+        self.assertEqual(events[5:-1], [["NotifyKeyboardKeysym", key, down]
+                                        for key in (ord("a"), 0xff0d, ord("b")) for down in (1, 0)])
+
+    def test_consent_is_kept_only_on_request_and_until_the_person_stops_the_sharing(self):
+        def look(backend):
+            backend.capture()
+
+        def stopped(backend):
+            backend.capture()
+            self.assertFalse(file.exists())
+            backend.key("a", True)
+
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder, "consent")
+            _, events = self.session(Wayland(), look)
+            self.assertEqual(events[1], ["SelectDevices"])
+            for asked in (None, "next"):
+                _, events = self.session(Wayland(remember=str(file)), look)
+                self.assertEqual(events[1:3], [["SelectDevices", 2, asked], ["SelectSources"]])
+                self.assertEqual((file.read_text(), file.stat().st_mode & 0o777), ("next", 0o600))
+            _, events = self.session(Wayland(read_only=True, remember=str(file)), look)
+            self.assertEqual(events[1], ["SelectSources", 2, "next"])
+            self.session(Wayland(remember=str(file)), stopped, "stop")
+            self.assertFalse(file.exists())
+        with self.assertRaisesRegex(ValueError, "absolute"):
+            Wayland(remember="consent")
 
     def test_portal_input_maps_to_selected_monitor(self):
         def check(backend):

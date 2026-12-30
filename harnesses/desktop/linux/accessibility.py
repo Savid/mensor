@@ -325,6 +325,11 @@ class Accessibility:
                            active=_STATE.ACTIVE in states or
                            (not self.require_active and _STATE.FOCUSED in states))
                 rows.append((row, window))
+        # GNOME Shell's stage says it is active while an application has the keyboard. That
+        # application says so only as long as it has it, not behind a menu or a dialog of the shell's.
+        if any(row["active"] and row["app"] != "gnome-shell" for row, _ in rows):
+            for row, _ in rows:
+                row["active"] = row["active"] and row["app"] != "gnome-shell"
         return rows
 
     @_safe

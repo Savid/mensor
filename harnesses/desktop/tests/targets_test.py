@@ -63,7 +63,7 @@ class Input(unittest.TestCase):
     def look(self, terminal_text=False): raise RuntimeError("no tree")
     def enabled(self): return True
     def terminal_screen(self): return None
-    def focused_input(self, pid):
+    def focused_input(self, pid=None, **window):
         self.calls += 1
         return """ + field + "\n" + extra
         self.send(dict(policy=dict(backend=backend, **policy),
@@ -342,6 +342,23 @@ Atspi.init()
         result = self.call("insert", "changed", frame=self.shot(), text="hello")
         self.assertIs(result["input_sent"], False)
         self.assertIn("frame", result)
+
+    def test_portal_insert_needs_the_window_and_field_of_the_picture(self):
+        # The field is read before and after the picture, just before input, and during it.
+        still = DISPLAY.replace("if self.calls % 2:", "if False:").replace(
+            "def insert(self, text, **kwargs): pass",
+            "def insert(self, text, **kwargs): kwargs['validate'](continuing=True)")
+        for field, window, expect in (('("entry", window["window"])', '"one"', "done"),
+                                      ("None", '"one"', "refused"),
+                                      ('("entry", "first")', "None", "refused"),
+                                      ('("entry", self.calls > 2)', '"one"', "refused"),
+                                      ('("entry", self.calls > 3)', '"one"', "refused"),
+                                      ('("entry", "first")', '"one" if self.calls < 3 else "two"', "refused")):
+            with self.subTest(field=field, window=window):
+                self.begin(backend="wayland", display=still, field=field, extra=f"""
+    def active(self): return ({window}) and dict(window={window}, title="Example", app="example")
+""")
+                self.call("insert", expect, frame=self.shot(), text="hello")
 
     def terminal(self, bounds, display=DISPLAY):
         self.begin(backend="x11", field='("terminal", "term")',

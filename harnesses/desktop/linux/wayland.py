@@ -14,7 +14,8 @@ from pathlib import Path
 import gi
 
 gi.require_version("Gdk", "4.0")
-from gi.repository import Gdk, Gio, GLib
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk
 
 _BUS = "org.freedesktop.portal.Desktop"
 _PATH = "/org/freedesktop/portal/desktop"
@@ -30,6 +31,12 @@ def _call(bus, path, interface, method, signature="", *args):
         _BUS, path, interface, method, _V("(" + signature + ")", args),
         None, Gio.DBusCallFlags.NONE, 3000, None
     ).unpack()
+
+
+def _pump():
+    for _ in range(64):
+        if not GLib.MainContext.default().iteration(False):
+            break
 
 
 def _request(bus, deadline, interface, method, signature, *args, **options):
@@ -71,11 +78,20 @@ def _request(bus, deadline, interface, method, signature, *args, **options):
 
 
 class _Portal:
-    def __init__(self, read_only):
+    def __init__(self, read_only, remember):
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         self.handle = None
         self.subscription = None
         self.closed = False
+        # The token is spent here and kept again only by an orderly end, so when the person
+        # stops the sharing, or anything goes wrong, the next session asks.
+        self.remember, self.token = remember, None
+        grant = {}
+        if remember:
+            grant["persist_mode"] = _V("u", 2)
+            with contextlib.suppress(OSError, UnicodeDecodeError):
+                grant["restore_token"] = _V("s", Path(remember).read_text("ascii").strip())
+                os.unlink(remember)
         # Whose portal this is decides how it reads a position.
         self.mutter, = self.bus.call_sync(
             "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
@@ -94,9 +110,10 @@ class _Portal:
             )
             if not read_only:
                 _request(self.bus, deadline, _REMOTE, "SelectDevices", "o",
-                         self.handle, types=_V("u", 3))
+                         self.handle, types=_V("u", 3), **grant)
             _request(self.bus, deadline, _CAST, "SelectSources", "o",
-                     self.handle, types=_V("u", 1), multiple=_V("b", False))
+                     self.handle, types=_V("u", 1), multiple=_V("b", False),
+                     **(grant if read_only else {}))
             result = _request(self.bus, deadline, owner, "Start", "os",
                               self.handle, "")
             if not read_only and result.get("devices", 0) & 3 != 3:
@@ -106,6 +123,7 @@ class _Portal:
             self.node, properties = result["streams"][0]
             self.logical = properties.get("size")
             self.serial = properties.get("pipewire-serial")
+            self.token = result.get("restore_token")
         except Exception:
             self.close()
             raise
@@ -114,6 +132,12 @@ class _Portal:
         self.closed = True
 
     def close(self):
+        _pump()
+        if self.remember and self.token and not self.closed:
+            with contextlib.suppress(OSError):
+                fd = os.open(self.remember, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with open(fd, "w") as file:
+                    file.write(self.token)
         if self.subscription is not None:
             self.bus.signal_unsubscribe(self.subscription)
             self.subscription = None
@@ -259,6 +283,38 @@ def _need_gstreamer():
             raise RuntimeError(f"missing GStreamer element {element}")
 
 
+def _need_keys(text):
+    # Mutter looks a symbol up in the layout in use. It drops one that is not there, and types
+    # another where the first key with it needs more than Shift or AltGr. Only a focused client is
+    # told which layout is in use, so every one of them has to do.
+    # GDK opens no display before GTK is ready. A new one has the keyboard as it is now.
+    display = Gdk.Display.open(None) if Gtk.init_check() else None
+    if display is None:
+        raise RuntimeError("no Wayland display, pass WAYLAND_DISPLAY from the desktop session")
+
+    @functools.cache
+    def groups(code):
+        found, keys, _ = display.map_keycode(code)
+        return 1 + max(key.group for key in keys) if found else 1
+
+    try:
+        display.sync()  # Until then GDK assumes a US keyboard.
+        for char in sorted(set(text)):
+            _, keys = display.map_keyval(Gdk.unicode_to_keyval(ord(char)))
+            for layout in range(groups(38)):  # The A key of a US keyboard, a letter in all of them.
+                # The space bar is the same in every layout, so it has one group.
+                found = [(key.keycode, key.level) for key in keys or ()
+                         if key.group == layout % groups(key.keycode)]
+                if not found or min(found)[1] > 2:
+                    raise ValueError("a keyboard layout of this session cannot type all of this, "
+                                     "use type on an editable control")
+    finally:
+        display.close()
+    for led in Path("/sys/class/leds").glob("*::capslock/brightness"):
+        if led.read_bytes().strip() != b"0":
+            raise ValueError("Caps Lock is on, so letters would come out wrong")
+
+
 def _private_display():
     if (os.path.exists("/.dockerenv") and os.environ.get("WAYLAND_DISPLAY") == "wayland-test"
             and os.environ.get("XDG_RUNTIME_DIR") == "/tmp/xdg"):
@@ -276,11 +332,14 @@ def _private_display():
 
 
 class Wayland:
-    def __init__(self, private=False, read_only=False):
+    def __init__(self, private=False, read_only=False, remember=None):
         if private and not _private_display():
             raise RuntimeError("private compositor requires an isolated test guest")
+        if remember and not os.path.isabs(remember):
+            raise ValueError("remember_consent takes an absolute path")
         self.private = private
         self.read_only = read_only
+        self.remember = remember
         self.session = None
         self.pixels = None
         self.shown = False
@@ -293,7 +352,7 @@ class Wayland:
         if self.pixels:
             info.update(width=self.pixels[0], height=self.pixels[1])
         if self.session:
-            self._pump()
+            _pump()
             ready = not self.session.closed
             return dict(info, capture=ready, input=ready and not self.read_only,
                         authorization="active" if ready else "closed")
@@ -312,23 +371,18 @@ class Wayland:
         return dict(info, capture=ready, input=ready and not self.read_only,
                     authorization="consent required" if ready else "unavailable")
 
-    @staticmethod
-    def _pump():
-        for _ in range(64):
-            if not GLib.MainContext.default().iteration(False):
-                break
-
     def _active(self, *, connect=False):
         if self.session is None:
             if not connect:
                 raise RuntimeError("take a screenshot before input")
             _need_gstreamer()
             try:
-                self.session = (_Mutter if self.private else _Portal)(self.read_only)
+                self.session = (_Mutter(self.read_only) if self.private
+                                else _Portal(self.read_only, self.remember))
             except (GLib.Error, KeyError, TypeError):
                 raise RuntimeError("Wayland desktop session unavailable") from None
             self.shown = False
-        self._pump()
+        _pump()
         if self.session.closed:
             raise RuntimeError("the screen is no longer shared, release and take a screenshot to ask again")
         return self.session
@@ -423,10 +477,12 @@ class Wayland:
             raise RuntimeError("Wayland chord may be partially sent") from None
 
     def insert(self, text, *, foreground, submit=False, validate=None, deadline=float("inf")):
-        if not self.private or self.read_only or not foreground or not validate:
-            raise ValueError("Mutter insert needs a verified input target")
+        if self.read_only or not foreground or not validate:
+            raise ValueError("insert needs a verified input target")
         if not text or not all(" " <= char <= "~" for char in text):
-            raise ValueError("Mutter insert takes one line of printable ASCII, for other text use type on an editable control")
+            raise ValueError("insert takes one line of printable ASCII, for other text use type on an editable control")
+        if not self.private:
+            _need_keys(text)
 
         def tap(symbol):
             # The press can arrive even when its acknowledgement does not.

@@ -455,9 +455,11 @@ class BrowserTest(unittest.TestCase):
                 patch.object(self.atspi, "get_desktop", return_value=desktop):
             reader = type(self.reader)()
             self.assertEqual(reader.active()["app"], "Firefox")
+            # The stage says it is active too, until a menu of its own takes the keyboard.
             shell.get_state_set.return_value.get_states.return_value.append(self.state.ACTIVE)
-            with self.assertRaises(reader.Transition):
-                reader.active()
+            self.assertEqual(reader.active()["app"], "Firefox")
+            browser.get_state_set.return_value.get_states.return_value.clear()
+            self.assertEqual(reader.active()["app"], "gnome-shell")
 
     def test_compositor_resolves_two_active_providers(self):
         rows = self.foreground((13, "Docs", True), (42, "Docs", True))

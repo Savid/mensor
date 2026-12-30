@@ -66,7 +66,8 @@ def display():
         elif backend == "x11":
             visual = load("x11")["X11"]()
         else:
-            visual = load("wayland")["Wayland"](private=private, read_only=readonly)
+            visual = load("wayland")["Wayland"](private=private, read_only=readonly,
+                                               remember=policy.get("remember_consent"))
     return visual
 
 
@@ -236,9 +237,9 @@ def input_target(foreground, *, continuing=False):
     if not foreground:
         return None
     try:
-        if private:
+        if not managed:
             field = accessibility().focused_input(window=foreground["window"], continuing=continuing)
-        elif managed and foreground.get("pid"):
+        elif foreground.get("pid"):
             field = accessibility().focused_input(foreground["pid"])
         else:
             return None
@@ -254,7 +255,7 @@ def input_target(foreground, *, continuing=False):
 def snapshot(args):
     global frame, last_view
     frame = None
-    before = active() if local_capture else None
+    before = active()
     field = input_target(before)
     # Read before the image, so that a change in between makes the frame stale, not wrong.
     screen = accessibility().terminal_screen() if field and field.role == "terminal" else None
@@ -267,7 +268,7 @@ def snapshot(args):
         raise RuntimeError("cannot verify active compositor window")
     if managed and foreground != before:
         raise ValueError("window changed during screenshot, take another")
-    if private:
+    if not managed:
         # A loading app may still be changing focus. Preserve the screenshot,
         # but never authorize a line from an ambiguous observation.
         if field and (before != foreground or field != input_target(foreground)):
@@ -378,9 +379,7 @@ def raw(cmd, args, insert_deadline):
     elif cmd == "key":
         keys = chord(args["key"])
     elif cmd == "insert":
-        if not local_capture:
-            raise ValueError("insert unavailable on portal Wayland")
-        if private and not field:
+        if not managed and not field:
             raise ValueError("focus a terminal or editable field, then take a fresh screenshot")
     else:
         x, y = point()
@@ -400,7 +399,7 @@ def raw(cmd, args, insert_deadline):
     # Chords can act on the whole document even with an editable field
     # focused, and Return on a dialog's default button. Terminals keep the
     # same widget across shell prompts.
-    if (private or points or not field or field.role == "terminal" or args.get("submit")
+    if (not managed or points or not field or field.role == "terminal" or args.get("submit")
             or cmd == "key" and (len(keys) > 1 or keys == ["Return"])):
         now = pixels()
         if points:
@@ -409,7 +408,7 @@ def raw(cmd, args, insert_deadline):
                 raise TargetChanged("pointer target changed, take a new screenshot")
         elif not unchanged(now, observed, field):
             raise TargetChanged("screen changed, take a new screenshot")
-    if local_capture and not points:
+    if not points:
         check_field(TargetChanged)
         if screen is not None and accessibility().terminal_screen() != screen:
             raise TargetChanged("terminal output changed, take a new screenshot")

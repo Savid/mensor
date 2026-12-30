@@ -101,21 +101,32 @@ The portal asks a person for permission at the first screenshot, and again
 after `release`, `stop` or a change of the monitor's mode. Pick one monitor and
 turn on **Allow Remote Interaction**, which is off to begin with.
 
+Keys go to the window with the focus, even on a monitor that is not shared.
+
+To be asked once, name a file for it in the policy, in a folder that exists:
+`"remember_consent": "/home/me/.local/state/desktop-consent"`. The dialog then
+has **Remember This Selection** ticked. Stopping the sharing from the top bar, a
+crash, or deleting the file between sessions brings the dialog back. A program
+of the same user that takes the file can share the screen without a dialog,
+which GNOME lets such a program do anyway.
+
 ## What each backend can do
 
 | | X11 | Sway, Hyprland | Portal | mutter-test | macOS |
 | --- | --- | --- | --- | --- | --- |
 | Monitors | all | all | the one shared | one | the main one |
-| `insert` | printable ASCII | any text | no | printable ASCII | one line of any text |
+| `insert` | printable ASCII | any text | printable ASCII | printable ASCII | one line of any text |
 | `key` with Shift | yes | not to GTK applications, which ignore `wtype`'s | yes | yes | yes |
 | `focus` | yes | yes | if the application takes it | as portal | yes |
 | `close` | yes | native tiled windows | no | no | yes |
-| Checked before input | window, field | window, field | the pixels only | window, field | window, field |
+| Checked before input | window, field | window, field | window, field, where the application reports them | window, field | window, field |
 | `drag` | yes | yes | yes | yes | no |
 
 `insert` types keys. Where it takes only ASCII, give other text to `type`, on a
 control marked `editable`. X11 types in the first keyboard layout and refuses
-under another.
+under another. The portal refuses if any layout of the session cannot produce a
+character or Caps Lock is on, and needs a field or terminal that the application
+reports.
 
 ## How it works
 
