@@ -6,18 +6,24 @@ import runpy
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
+from collections import namedtuple
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from gi.repository import Gio, GLib
+import gi
+
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib
 
 if (not Path("/.dockerenv").exists() or os.getenv("WAYLAND_DISPLAY") != "wayland-test"
         or os.getenv("XDG_RUNTIME_DIR") != "/tmp/xdg"):
     raise RuntimeError("run inside the isolated desktop test container")
 
-Wayland = runpy.run_path(str(Path(__file__).resolve().parents[1] / "linux/wayland.py"))["Wayland"]
+MODULE = runpy.run_path(str(Path(__file__).resolve().parents[1] / "linux/wayland.py"))
+Wayland = MODULE["Wayland"]
 PORTAL = "org.freedesktop.portal."
 DESKTOP = "/org/freedesktop/portal/desktop"
 SESSION = DESKTOP + "/session/test"
@@ -44,23 +50,35 @@ def serve(scenario):
         elif method == "Close":
             reply.return_value(None)
             loop.quit()
+        elif method == "Delete":  # The person stopped it, so this is the last to come.
+            events[-1] = [method, *args.unpack()]
+            reply.return_value(None)
+            loop.quit()
         elif method.startswith("Notify"):
             reply.return_value(None)
+            if scenario in ("stop", "lock"):  # As the button in the top bar does, and a locked screen.
+                bus.emit_signal(sender, SESSION, PORTAL + "Session", "Closed", None)
+            if scenario == "lock":
+                GLib.timeout_add(300, loop.quit)
         else:
+            options = args.unpack()[-1]
+            if "persist_mode" in options:
+                events[-1] += [options["persist_mode"], options.get("restore_token")]
             result = {}
             if method == "CreateSession":
                 result["session_handle"] = V("s", SESSION)
             elif method == "Start":
                 result["devices"] = V("u", 3)
+                result["restore_token"] = V("s", "next")
                 result["streams"] = V("a(ua{sv})", [(node, {"size": V("(ii)", (640, 360))})])
-            token = args.unpack()[-1]["handle_token"]
+            token = options["handle_token"]
             request = DESKTOP + "/request/test/" + token
             reply.return_value(V("(o)", (request,)))
             code = 1 if method == "Start" and scenario == "cancel" else 0
             bus.emit_signal(sender, request, PORTAL + "Request", "Response",
                             V("(ua{sv})", (code, result)))
 
-    def expose(interface, path, methods, prop=None):
+    def expose(interface, path, methods, prop=None, prefix=PORTAL):
         body = ""
         for name, (inputs, output) in methods.items():
             params = "".join(f'<arg type="{arg}" direction="in"/>' for arg in inputs.split())
@@ -69,7 +87,7 @@ def serve(scenario):
             body += f'<method name="{name}">{params}</method>'
         if prop:
             body += f'<property name="{prop}" type="u" access="read"/>'
-        xml = f'<node><interface name="{PORTAL + interface}">{body}</interface></node>'
+        xml = f'<node><interface name="{prefix + interface}">{body}</interface></node>'
         info = Gio.DBusNodeInfo.new_for_xml(xml).interfaces[0]
         bus.register_object(path, info, dispatch, lambda *unused: V("u", 3))
 
@@ -90,7 +108,10 @@ def serve(scenario):
         "OpenPipeWireRemote": ("o a{sv}", "h"),
     }, "AvailableSourceTypes")
     expose("Session", SESSION, {"Close": ("", "")})
-    Gio.bus_own_name_on_connection(bus, PORTAL + "Desktop", Gio.BusNameOwnerFlags.NONE, None, None)
+    store = "org.freedesktop.impl.portal."
+    expose("PermissionStore", "/org/freedesktop/impl/portal/PermissionStore", {"Delete": ("s s", "")}, prefix=store)
+    for name in (store + "PermissionStore", PORTAL + "Desktop"):
+        Gio.bus_own_name_on_connection(bus, name, Gio.BusNameOwnerFlags.NONE, None, None)
     loop.run()
     bus.flush_sync(None)
     compositor.close()
@@ -113,68 +134,176 @@ class WaylandTest(unittest.TestCase):
 
     def test_session_requires_explicit_capture(self):
         with self.assertRaises(RuntimeError):
-            Wayland().key("a", True)
+            Wayland().button("left", True)
+
+    def device(self, **options):
+        """A backend, and the names of the keys it sends."""
+        dev = Wayland(**{"private": True, **options})
+        sent = []
+        dev._send = lambda event, symbol, down: sent.append((Gdk.keyval_name(symbol), down))
+        return dev, sent
 
     def test_unknown_chord_key_sends_no_modifier(self):
-        dev = Wayland()
-        dev._send = Mock()
+        dev, sent = self.device()
         with self.assertRaisesRegex(ValueError, "unknown key"):
-            dev.chord(["Super_L", "UnknownKey"])
-        dev._send.assert_not_called()
+            dev.chord(["Super_L", "UnknownKey"], Mock())
+        self.assertEqual(sent, [])
 
     def test_chord_error_after_modifier_reports_uncertain_delivery_and_releases_it(self):
-        dev = Wayland()
+        dev = Wayland(private=True)
         dev._send = Mock(side_effect=[None, RuntimeError(), None, None])
         with self.assertRaisesRegex(RuntimeError, "partially sent"):
-            dev.chord(["Control_L", "a"])
+            dev.chord(["Control_L", "a"], Mock())
         first = dev._send.call_args_list[0].args
         dev._send.assert_called_with("KeyboardKeysym", first[1], False)
 
-    def test_insert_sends_the_line_and_one_return(self):
-        dev = Wayland(private=True)
-        dev.key = Mock()
-        dev.insert("Hi -!", foreground={"window": "w"}, validate=Mock(), submit=True)
-        self.assertEqual([call.args for call in dev.key.call_args_list],
-                         [(key, down) for key in [*"Hi -!", "Return"] for down in (True, False)])
+    def test_shift_is_a_key_of_its_own_which_the_compositor_releases_when_the_session_ends(self):
+        dev, sent = self.device()
+        dev.insert("aB!", foreground={"window": "w"}, validate=Mock(), submit=True)
+        tap = lambda *keys: [(key, True) for key in keys] + [(key, False) for key in reversed(keys)]
+        self.assertEqual(sent, tap("a") + tap("Shift_L", "b") + tap("Shift_L", "1") + tap("Return"))
+        sent.clear()
+        dev.chord(["Control_L", "plus"], Mock())
+        self.assertEqual(sent, tap("Control_L", "Shift_L", "equal"))
 
-    def test_insert_checks_before_batches_and_return(self):
-        for text in ("ok", "a" * 33):
-            dev = Wayland(private=True)
-            dev.key = Mock()
+    def test_insert_checks_after_every_batch_and_the_last_character(self):
+        for text, submit, message in (("ok", True, "Return withheld"), ("ok", False, "partially sent"),
+                                      ("a" * 33, True, "Return withheld")):
+            dev, sent = self.device()
             verify = Mock(side_effect=[None, ValueError("focus changed")])
-            with self.assertRaisesRegex(RuntimeError, "Return withheld"):
-                dev.insert(text, foreground={"window": "w"}, validate=verify, submit=True)
-            self.assertEqual([c.args[0] for c in dev.key.call_args_list if c.args[1]], list(text[:32]))
+            with self.subTest(text=text, submit=submit), self.assertRaisesRegex(RuntimeError, message):
+                dev.insert(text, foreground={"window": "w"}, validate=verify, submit=submit)
+            self.assertEqual([key for key, down in sent if down], list(text[:32]))
 
-    def test_insert_allows_retitle_after_first_validated_field_only(self):
-        dev = Wayland(private=True)
-        dev.key = Mock()
+    def test_only_the_last_check_of_a_line_is_for_return(self):
+        dev, sent = self.device()
         verify = Mock()
         dev.insert("x" * 4000, foreground={"window": "w"}, validate=verify, submit=True)
-        self.assertEqual(dev.key.call_count, 8002)
-        self.assertEqual(verify.call_args_list[0].kwargs, {})
-        self.assertEqual(verify.call_count, 126)
-        for call in verify.call_args_list[1:]:
-            self.assertEqual(call.kwargs, {"continuing": True})
+        self.assertEqual(len(sent), 8002)
+        self.assertEqual([call.kwargs for call in verify.call_args_list],
+                         [{}, *[{"continuing": True, "submit": False}] * 124, {"continuing": True, "submit": True}])
 
     def test_insert_deadline_stops_between_pairs_before_return(self):
-        dev = Wayland(private=True)
+        dev, sent = self.device()
         with patch.object(time, "monotonic", return_value=0) as clock:
-            dev.key = Mock(side_effect=lambda *a: setattr(clock, "return_value", 16))
+            dev._send = lambda event, symbol, down: (sent.append(down), setattr(clock, "return_value", 16))
             with self.assertRaisesRegex(RuntimeError, "partially sent, Return withheld"):
                 dev.insert("x" * 4000, foreground={"window": "w"}, validate=Mock(),
                            submit=True, deadline=15)
-        self.assertEqual([c.args for c in dev.key.call_args_list], [("x", True), ("x", False)])
+        self.assertEqual(sent, [True, False])
 
     def test_insert_rejects_unsafe_input_before_typing(self):
-        for dev, text, validate in (
-                (Wayland(), "ok", Mock()), (Wayland(private=True, read_only=True), "ok", Mock()),
-                (Wayland(private=True), "ok", None), (Wayland(private=True), "ok\n", Mock()),
-                (Wayland(private=True), "ok\t", Mock()), (Wayland(private=True), "oké", Mock())):
-            dev.key = Mock()
+        for options, text, validate in (
+                (dict(private=False, read_only=True), "ok", Mock()), (dict(private=False), "ok", None),
+                (dict(read_only=True), "ok", Mock()), ({}, "ok", None),
+                ({}, "ok\n", Mock()), ({}, "ok\t", Mock()), ({}, "oké", Mock())):
+            dev, sent = self.device(**options)
             with self.assertRaises(ValueError):
                 dev.insert(text, foreground={"window": "w"}, validate=validate)
-            dev.key.assert_not_called()
+            self.assertEqual(sent, [])
+
+    def keyboard(self, *layouts, sources=(None, False), caps=(b"0",)):
+        # Each layout has the key and level of its characters. Key 65 is the space bar.
+        Key = namedtuple("Key", "keycode group level value")
+        rows = [Key(code, group, level, ord(char))
+                for group, layout in enumerate(layouts) for char, (code, level) in layout.items()]
+        rows.append(Key(65, 0, 0, ord(" ")))
+        display = Mock()
+        display.map_keycode.side_effect = lambda code: (
+            True, [row for row in rows if row.keycode == code], [row.value for row in rows if row.keycode == code])
+        display.map_keyval.side_effect = lambda value: (True, [row for row in rows if row.value == value])
+        lights = Mock(side_effect=[light + b"\n" for light in caps] + [caps[-1]] * 9)
+        return (patch.object(Gdk.Display, "open", return_value=display),
+                patch.dict(MODULE["_strokes"].__globals__, _sources=lambda: sources),
+                patch.object(Path, "glob", return_value=[Mock(read_bytes=lights)]))
+
+    def test_portal_insert_refuses_what_the_keyboard_cannot_type(self):
+        us = {"a": (38, 0), ",": (59, 0), "<": (59, 1)}
+        ru, moved = {"ф": (38, 0)}, {**us, "<": (94, 0)}
+        bare, deep = {"a": (38, 0), "<": (59, 1)}, {**us, "<": (52, 3)}
+        for layouts, options, refusal in (
+                ((us,), {}, None), ((us, us), {}, None), ((us, ru), {}, "layout"), ((us, moved), {}, "layout"),
+                ((bare,), {}, "layout"), ((deep,), {}, "layout"),
+                # GNOME puts the language's layout after the person's own.
+                ((us, ru), {"sources": (1, False)}, None), ((us, ru), {"sources": (2, False)}, "layout"),
+                ((us,), {"sources": (1, True)}, "input method"), ((us,), {"caps": (b"1",)}, "Caps Lock")):
+            dev, sent = self.device(private=False)
+            display, sources, lights = self.keyboard(*layouts, **options)
+            with self.subTest(layouts=layouts, **options), display, sources, lights:
+                if refusal is None:
+                    dev.insert("a <", foreground={"window": "w"}, validate=Mock())
+                    self.assertEqual([key for key, down in sent if down], ["a", "space", "Shift_L", "comma"])
+                    continue
+                with self.assertRaisesRegex(ValueError, refusal):
+                    dev.insert("a <", foreground={"window": "w"}, validate=Mock())
+                self.assertEqual(sent, [])
+
+    def test_a_shortcut_that_a_layout_lacks_is_refused_and_not_called_sent(self):
+        us, de = ({"a": (38, 0), "w": (25, 0), "z": (code, 0)} for code in (52, 29))
+        ru = {"ф": (38, 0), "ц": (25, 0)}
+        for layouts, key, sends in (((us,), "w", True), ((us, de), "z", True), ((us, ru), "w", False)):
+            dev, sent = self.device(private=False)
+            display, sources, _ = self.keyboard(*layouts)
+            verify = Mock()
+            with self.subTest(layouts=layouts), display, sources:
+                if sends:
+                    dev.chord([key], verify)
+                    self.assertEqual(sent, [(key, True), (key, False)])
+                else:
+                    with self.assertRaisesRegex(ValueError, "layouts"):
+                        dev.chord([key], verify)
+                    self.assertEqual(sent, [])
+
+    def test_the_last_look_comes_after_the_keys_are_known_and_right_before_they_go(self):
+        order = []
+        look = lambda **typing: order.append("look") if not typing else None
+        strokes = MODULE["_strokes"]
+
+        def known(symbols):
+            order.append("strokes")
+            return strokes(symbols)
+
+        for act in (lambda dev: dev.chord(["Control_L", "a"], look),
+                    lambda dev: dev.insert("a", foreground={"window": "w"}, validate=look)):
+            order.clear()
+            dev, _ = self.device()
+            dev._send = lambda *key: order.append("key")
+            with patch.dict(strokes.__globals__, _strokes=known):
+                act(dev)
+            self.assertEqual(order[:3], ["strokes", "look", "key"])
+        dev, sent = self.device()
+        with self.assertRaisesRegex(ValueError, "moved"):
+            dev.chord(["a"], Mock(side_effect=ValueError("moved")))
+        self.assertEqual(sent, [])
+
+    def test_caps_lock_in_the_middle_of_a_line_stops_it(self):
+        dev, sent = self.device(private=False)
+        display, sources, lights = self.keyboard({"a": (38, 0)}, caps=(b"0", b"1"))
+        with display, sources, lights, self.assertRaisesRegex(RuntimeError, "Return withheld"):
+            dev.insert("a" * 40, foreground={"window": "w"}, validate=Mock(), submit=True)
+        self.assertEqual(len(sent), 64)
+
+    def test_the_layouts_in_use_and_an_input_method_are_read_from_the_session(self):
+        sources = MODULE["_sources"]
+
+        def bus(method, *args):
+            Gio.bus_get_sync(Gio.BusType.SESSION, None).call_sync(
+                "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", method,
+                V("(su)" if len(args) == 2 else "(s)", args), None, Gio.DBusCallFlags.NONE, 3000, None)
+
+        settings = Gio.Settings.new("org.gnome.desktop.input-sources")
+        self.assertEqual(sources(), (None, False))
+        for name, kinds, options, expect in (
+                ("org.gnome.Shell", ["xkb"], [], (1, False)),
+                ("org.gnome.Shell", ["xkb"], ["grp:alt_shift_toggle"], (None, False)),
+                ("org.gnome.Shell", ["xkb", "ibus"], [], (2, True)),
+                ("org.fcitx.Fcitx5", ["xkb"], [], (None, True))):
+            settings.set_value("sources", V("a(ss)", [(kind, "us") for kind in kinds]))
+            settings.set_strv("xkb-options", options)
+            bus("RequestName", name, 0)
+            with self.subTest(name=name, kinds=kinds, options=options):
+                self.assertEqual(sources(), expect)
+            bus("ReleaseName", name)
 
     def session(self, backend, check, scenario="grant"):
         command = [sys.executable, __file__, "serve", scenario]
@@ -206,10 +335,102 @@ class WaylandTest(unittest.TestCase):
             self.assertTrue(backend.capture().startswith(b"\x89PNG"))
             self.assertFalse(backend.status()["input"])
             with self.assertRaises(RuntimeError):
-                backend.key("a", True)
+                backend.button("left", True)
         _, events = self.session(Wayland(read_only=True), check)
         self.assertEqual([e[0] for e in events],
                          ["CreateSession", "SelectSources", "Start", "OpenPipeWireRemote", "Close"])
+
+    def test_portal_insert_types_the_line_and_withholds_return_when_the_field_changes(self):
+        def check(backend):
+            backend.capture()
+            with patch.object(Path, "glob", return_value=[]):
+                backend.insert("a", foreground={"window": "w"}, validate=Mock(), submit=True)
+                with self.assertRaisesRegex(RuntimeError, "Return withheld"):
+                    backend.insert("b", foreground={"window": "w"}, submit=True,
+                                   validate=Mock(side_effect=[None, ValueError("focus changed")]))
+        _, events = self.session(Wayland(), check)
+        self.assertEqual(events[5:-1], [["NotifyKeyboardKeysym", key, down]
+                                        for key in (ord("a"), 0xff0d, ord("b")) for down in (1, 0)])
+
+    def test_consent_is_kept_on_request_until_the_person_stops_the_sharing(self):
+        portal = MODULE["_Portal"]
+
+        def look(backend):
+            backend.capture()
+
+        def ended(backend):
+            backend.capture()
+            self.assertTrue(file.exists())
+            backend.button("left", True)
+            deadline = time.monotonic() + 5
+            while backend.status()["authorization"] != "closed":
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder, "consent")
+            _, events = self.session(Wayland(), look)
+            self.assertEqual(events[1], ["SelectDevices"])
+            for asked in (None, "next"):
+                _, events = self.session(Wayland(remember=str(file)), look)
+                self.assertEqual(events[1:3], [["SelectDevices", 2, asked], ["SelectSources"]])
+                self.assertEqual((file.read_text(), file.stat().st_mode & 0o777), ("portal-token next\n", 0o600))
+            _, events = self.session(Wayland(read_only=True, remember=str(file)), look)
+            self.assertEqual(events[1], ["SelectSources", 2, "next"])
+            with patch.object(portal, "_locked", side_effect=[False, True]):
+                self.session(Wayland(remember=str(file)), ended, "lock")
+            self.assertTrue(file.exists())
+            with patch.object(portal, "_locked", return_value=True), self.assertRaisesRegex(RuntimeError, "locked"):
+                Wayland(remember=str(file)).capture()
+            _, events = self.session(Wayland(remember=str(file)), ended, "stop")
+            self.assertEqual(events[-1], ["Delete", "remote-desktop", "next"])
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_a_consent_file_that_is_not_ours_is_left_alone_and_a_failed_save_is_told(self):
+        with tempfile.TemporaryDirectory() as folder:
+            note, pipe, link = (Path(folder, name) for name in ("note", "pipe", "link"))
+            note.write_text("mine")
+            os.mkfifo(pipe)
+            link.symlink_to(note)
+            for path in (note, pipe, link, folder, "consent", Path(folder, "none", "consent")):
+                with self.subTest(path=path), self.assertRaisesRegex(RuntimeError, "remember_consent"):
+                    Wayland(remember=str(path))
+            backend = Wayland(private=True, remember=str(Path(folder, "consent")))
+            self.assertNotIn("consent_error", backend.status())
+            backend.consent.path = str(note)
+            backend.consent.keep("next")
+            self.assertIn("could not be saved", backend.status()["consent_error"])
+            self.assertEqual(note.read_text(), "mine")
+            backend.consent.path = str(Path(folder, "new"))
+            before = set(os.listdir(folder))
+            with patch.object(os, "replace", side_effect=OSError):
+                backend.consent.keep("next")
+            self.assertEqual(set(os.listdir(folder)), before)
+
+    def test_only_a_plain_answer_of_mutters_that_it_shares_forgets_the_permission(self):
+        denied = "GDBus.Error:org.freedesktop.DBus.Error.AccessDenied: Session creation inhibited"
+        for answers, locked in ((["/session", None], False), ([GLib.Error(denied)], True),
+                                ([GLib.Error("Timeout was reached")], None)):
+            portal = object.__new__(MODULE["_Portal"])
+            portal.token, portal.mutter, portal.consent, portal.table = "next", True, Mock(), "remote-desktop"
+            running = V("(b)", (True,))
+
+            def call(name, path, interface, method, *unused, answers=answers):
+                if method == "NameHasOwner":
+                    return running
+                if method == "Delete" or not answers:
+                    return Mock()
+                answer = answers.pop(0)
+                if isinstance(answer, GLib.Error):
+                    raise answer
+                return Mock(unpack=lambda: (answer,))
+
+            portal.bus = Mock(call_sync=call)
+            with self.subTest(locked=locked):
+                with patch.object(portal, "_locked", wraps=portal._locked) as asked:
+                    portal._closed()
+                asked.assert_called_once_with()
+                self.assertEqual(portal.consent.keep.called, locked is False)
 
     def test_portal_input_maps_to_selected_monitor(self):
         def check(backend):
@@ -220,8 +441,7 @@ class WaylandTest(unittest.TestCase):
                 backend.move(1280, 0)
             backend.button("left", True)
             backend.button("left", False)
-            backend.key("a", True)
-            backend.key("a", False)
+            backend.chord(["a"], Mock())
             backend.scroll(0, -1)
         node, events = self.session(Wayland(), check)
         self.assertEqual([e[0] for e in events[:5]],

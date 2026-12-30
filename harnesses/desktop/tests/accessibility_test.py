@@ -387,6 +387,38 @@ class BrowserTest(unittest.TestCase):
         password = self.node("password-text", states=[self.state.FOCUSED, self.state.EDITABLE])
         self.tree = self.node("frame", "", password, states=[self.state.ACTIVE])
         self.assertIsNone(self.reader.focused_input(window="win"))
+        self.assertIsNone(self.reader.control)
+
+    def test_the_control_with_the_keyboard_is_told_only_from_a_whole_tree(self):
+        def tree(*nodes):
+            self.tree = self.node("frame", "", *nodes, states=[self.state.ACTIVE])
+            self.assertIsNone(self.reader.focused_input(window="win"))
+            return self.reader.control
+        yes, no = (self.node("button", name, states=[self.state.FOCUSED]) for name in ("Yes", "No"))
+        told = tree(yes)
+        self.assertTrue(told)
+        self.assertEqual(told, tree(self.node("label"), yes))
+        self.assertNotEqual(told, tree(no))
+        self.assertIsNone(tree(self.node("label")))
+        self.assertIsNone(self.reader.missed)
+        wide = [self.node("label") for _ in range(2100)]
+        self.assertEqual(told, tree(yes, *wide[:400]))
+        silent = self.node("panel")
+        silent.get_state_set.return_value.get_states.return_value = [self.state.DEFUNCT]
+        for others in (wide, [silent], [None]):
+            for nodes in ([yes, *others], [*others, yes]):
+                self.assertIsNone(tree(*nodes))
+                self.assertIn("too much", self.reader.missed)
+
+    def test_a_search_that_fails_forgets_the_control_it_had_found(self):
+        failing = self.node("panel")
+        failing.get_child_count.side_effect = TypeError
+        self.tree = self.node("frame", "", self.node("button", "Yes", states=[self.state.FOCUSED]), failing,
+                              states=[self.state.ACTIVE])
+        with self.assertRaises(RuntimeError):
+            self.reader.focused_input(window="win")
+        self.assertIsNone(self.reader.control)
+        self.assertIn("in time", self.reader.missed)
 
     def test_mutter_retitle_preserves_only_the_same_window_and_field_during_insert(self):
         field = self.node("text", states=[self.state.FOCUSED, self.state.EDITABLE])
@@ -398,9 +430,16 @@ class BrowserTest(unittest.TestCase):
         self.assertEqual(original, self.reader.focused_input(window="win", continuing=True))
         self.window["_identity"] = "different"
         self.assertNotEqual(original, self.reader.focused_input(window="win", continuing=True))
-        self.window["_identity"] = "stable"
-        field.path = "another"
-        self.assertNotEqual(original, self.reader.focused_input(window="win", continuing=True))
+
+    def test_a_line_goes_on_in_a_page_too_big_to_walk_again_until_its_field_loses_the_focus(self):
+        field = self.node("text", states=[self.state.FOCUSED, self.state.EDITABLE])
+        self.tree = self.node("frame", "", field, states=[self.state.ACTIVE])
+        original = self.reader.focused_input(window="win")
+        rest = [self.node("label") for _ in range(400)]
+        self.tree = self.node("frame", "", *rest, field, states=[self.state.ACTIVE])
+        self.assertEqual(original, self.reader.focused_input(window="win", continuing=True))
+        field.get_state_set.return_value.get_states.return_value.remove(self.state.FOCUSED)
+        self.assertIsNone(self.reader.focused_input(window="win", continuing=True))
 
     def terminal(self, offsets):
         terminal = self.node("terminal", "Terminal", states=[self.state.FOCUSED, self.state.VISIBLE])
@@ -455,9 +494,17 @@ class BrowserTest(unittest.TestCase):
                 patch.object(self.atspi, "get_desktop", return_value=desktop):
             reader = type(self.reader)()
             self.assertEqual(reader.active()["app"], "Firefox")
+            # An X11 application says that it is active even behind a dialog of the shell's.
             shell.get_state_set.return_value.get_states.return_value.append(self.state.ACTIVE)
             with self.assertRaises(reader.Transition):
                 reader.active()
+            browser.get_state_set.return_value.get_states.return_value.clear()
+            window = reader.active()
+            self.assertEqual(window["app"], "gnome-shell")
+            prompt = self.node("text", states=[self.state.FOCUSED, self.state.EDITABLE])
+            shell.get_child_count.return_value = 1
+            shell.get_child_at_index.side_effect = [prompt]
+            self.assertIsNone(reader.focused_input(window=window["window"]))
 
     def test_compositor_resolves_two_active_providers(self):
         rows = self.foreground((13, "Docs", True), (42, "Docs", True))

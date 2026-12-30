@@ -60,8 +60,9 @@ that desktop's user can.
    | `mutter-test` | the containers, or a GNOME guest whose SMBIOS product name is `Mensor-GNOME-Lab` | as `wayland` |
    | `macos` | a Mac | [its own README](macos/README.md) |
 
-3. Turn accessibility on in the session, or browsers and Electron show no
-   controls. Start Chromium and Electron after that.
+3. Turn accessibility on in the session, or browsers and Electron applications,
+   such as VS Code, show no controls and do not say that they have the keyboard.
+   Start Chromium and Electron after that. It is off again after a logout.
 
    ```sh
    gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
@@ -98,24 +99,70 @@ On Debian this also takes `python3-cffi-backend`, `pkg-config` and
 [wlr-protocols](https://gitlab.freedesktop.org/wlroots/wlr-protocols) repository.
 
 The portal asks a person for permission at the first screenshot, and again
-after `release`, `stop` or a change of the monitor's mode. Pick one monitor and
-turn on **Allow Remote Interaction**, which is off to begin with.
+after `release`, `stop`, a locked screen or a change of the monitor's mode. Pick
+one monitor and turn on **Allow Remote Interaction**, which is off to begin with.
+
+Keys go to the window with the focus, even on a monitor that is not shared. The
+portal does not say where a window is, so each frame names it, in `focused_app`
+and `focused_title`: check that the picture shows it.
+
+To be asked once, name a file for the permission in the policy, in a folder that
+exists: `"remember_consent": "/home/me/.local/state/desktop-consent"`. The dialog
+then has **Remember This Selection** ticked. The permission is to see the screen
+and to use the pointer and keyboard, and a program of the same user that takes
+the file has it too. It outlasts a locked screen and a crash. The dialog comes
+back once the person stops the sharing from the top bar, which deletes the
+permission, or if a start fails or the file is gone. With `read_only`, a change of
+the monitor's mode, scale or place looks the same as that stop. If the file could
+not be written, `status` and each frame say so in `consent_error`.
 
 ## What each backend can do
 
 | | X11 | Sway, Hyprland | Portal | mutter-test | macOS |
 | --- | --- | --- | --- | --- | --- |
 | Monitors | all | all | the one shared | one | the main one |
-| `insert` | printable ASCII | any text | no | printable ASCII | one line of any text |
+| `insert` | printable ASCII | any text | printable ASCII | printable ASCII | one line of any text |
 | `key` with Shift | yes | not to GTK applications, which ignore `wtype`'s | yes | yes | yes |
 | `focus` | yes | yes | if the application takes it | as portal | yes |
 | `close` | yes | native tiled windows | no | no | yes |
-| Checked before input | window, field | window, field | the pixels only | window, field | window, field |
+| Checked before input | window, field | window, field | window, field, where the application reports them | window, field | window, field |
 | `drag` | yes | yes | yes | yes | no |
 
 `insert` types keys. Where it takes only ASCII, give other text to `type`, on a
 control marked `editable`. X11 types in the first keyboard layout and refuses
 under another.
+
+The portal checks more, before a line, after every 32 characters and before
+Return, so up to 32 can go astray if the focus moves:
+
+- The application reports the field or terminal, which still has the focus. GNOME
+  Shell's own dialogs, search and menus get no line, nor does an X11 application
+  whose title bar GNOME draws.
+- The window has the same title when Return is due, or is a terminal.
+- Every layout the person can switch to types the line with the same keys.
+- Caps Lock is off, on a keyboard with a light for it.
+- No ibus source is among GNOME's input sources, and Fcitx 5 is not running.
+
+A line or a key goes only if the whole screen looks as the picture showed it,
+but for a caret; only `Super_L`, and outside a field `Tab`, `Page_Up`, `Page_Down`
+and `page`, go while something moves. Those four need the same control to have the
+focus. So cover a video or a clock before typing. Clicks and scrolling look only
+at their own place.
+
+A shortcut is refused if a layout the person can switch to lacks its key, as
+`ctrl+w` with a Russian one. A line is refused in a password field, and where a
+window has more than 2048 controls in sight or takes over 0.5 s to search: use
+`type` there, on a control from `look`.
+
+What it cannot tell:
+
+- what the person types meanwhile, and which keys they hold down;
+- that an application claims a focus it has lost;
+- that the focus moved between two windows that accessibility does not read, one of
+  them on a monitor not shared: `focused_app` is null then;
+- that a window takes `Super_L` for itself, such as a virtual machine's.
+
+Only GNOME's portal has been tried.
 
 ## How it works
 
@@ -132,10 +179,12 @@ under another.
   front and under the pointer, that the same field has the keyboard, and that
   the target looks as it did: 16 pixels around a click, the rectangle a drag
   spans, and for Return, a chord, a terminal or an unknown field everything but
-  a caret. A change anywhere else goes unnoticed, such as another question above
+  a caret. The portal and mutter-test do that for nearly every key and line, as
+  above. A change anywhere else goes unnoticed, such as another question above
   the button a click is for. If the target changed, it sends nothing and answers
-  `changed` with `input_sent: false` and a new frame. It cannot make the check
-  and the input one step, so a person at the same desktop can still get between.
+  `changed` with `input_sent: false` and a new frame. Through the portal it
+  answers `refused`: take another screenshot. It cannot make the check and the
+  input one step, so a person at the same desktop can still get between.
 - **Check.** An action reports that it was sent, not that it worked.
   `settling: true` means the screen was still moving. An error that says
   something *may* have been sent means look first: nothing is ever sent twice.
@@ -165,6 +214,7 @@ windows to close, one by one, and stops at the first that does not.
 | `no_images` | No screenshots, so no pointer or keyboard, and no text from terminals or pages. Accessible controls still work. |
 | `allow` | Only these applications, by the name they give AT-SPI. No screenshots, raw input or launches. Not on macOS. |
 | `launch`, `launch_installed` | The desktop files or bundle IDs that `launch` and `navigate` may open, or all in the menu. None by default. |
+| `remember_consent` | Portal only. The file that keeps a person's permission to see and control the screen. Without it each session asks. |
 | `screen_lock` | The lock file sessions on one screen share. Default `$XDG_RUNTIME_DIR/desktop.lock`. |
 | `screen_idle_ms` | How long an idle session keeps the screen, its frames and its IDs. Default 60 s. |
 | `wait_limit_ms` | The longest a `wait` may take. Default 15 s. |
