@@ -166,13 +166,69 @@ fn a_jobs_own_program_ends_what_it_left() {
 }
 
 #[test]
+fn a_program_outlives_its_jobs_first_process_and_ends_what_it_left() {
+    let jobs = tempfile::tempdir().unwrap();
+    let mark = mark(7);
+    let detached = DETACHED.replace("30", &mark);
+    let sleeps = format!("sleep {mark}");
+    let end = jobs.path().join("end");
+    fs::write(&end, END).unwrap();
+    let job = job(
+        jobs.path(),
+        &format!(
+            "echo $PPID > first; {detached}; until [ -e on ]; do sleep 0.02; done; \
+             exec /usr/bin/perl '{}'",
+            end.display()
+        ),
+    )
+    .unwrap();
+    eventually("nothing was left", || running(&sleeps) == 1);
+    let first = said(job.folder(), "first");
+    // As `killall -9` does to an app and to every job of its.
+    let killed = Command::new("/bin/kill").args(["-9", &first]).status();
+    assert!(killed.unwrap().success());
+    eventually("the job lived on", || !job.is_running());
+    assert_eq!(running(&sleeps), 1);
+    fs::write(job.folder().join("on"), "").unwrap();
+    eventually("nothing ended it", || running(&sleeps) == 0);
+}
+
+#[test]
+#[ignore = "it has macOS ask on the screen, where CI's Mac has nobody to mind"]
+fn macos_asks_in_this_programs_name() {
+    let jobs = tempfile::tempdir().unwrap();
+    let job = job(
+        jobs.path(),
+        "/bin/ls \"$HOME/Documents\" > listed 2>&1; echo \"ls $?\" >> listed; sleep 20",
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_secs(8));
+    let listed = fs::read_to_string(job.folder().join("listed")).unwrap_or_default();
+    job.end().unwrap();
+    let log = Command::new("/usr/bin/log")
+        .args(["show", "--last", "1m", "--style", "compact", "--info"])
+        .args(["--predicate", "process == 'tccd'"])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&log.stdout);
+    let own = std::env::current_exe().unwrap().canonicalize().unwrap();
+    let own = own.file_name().unwrap().to_str().unwrap();
+    let told: Vec<_> = log.lines().filter(|line| line.contains(own)).collect();
+    assert!(
+        told.iter().any(|line| line.contains("PROMPTING")),
+        "{listed}\n{}",
+        told.join("\n")
+    );
+}
+
+#[test]
 #[ignore = "it needs sudo without a password, as CI's Mac has"]
 fn what_refuses_the_signal_is_told_once_and_removed() {
     let jobs = tempfile::tempdir().unwrap();
     let mark = mark(6);
     let job = job(
         jobs.path(),
-        // launchd, which is root, ends the job's own group with its program.
+        // launchd, which is root, ends the first process's group with it.
         &format!("set -m; sudo -n sh -c 'echo up > up; exec sleep {mark}' & wait"),
     )
     .unwrap();
@@ -199,7 +255,7 @@ fn an_end_reaches_a_program_that_keeps_forking() {
     let beats_at = beats.to_str().unwrap();
     let job = job(
         jobs.path(),
-        // launchd ends the job's own group with its program, so that stays.
+        // The program stays, so that only the end can stop them.
         &format!("/usr/bin/perl -e '{hops}' '{beats_at}'; sleep 20"),
     )
     .unwrap();

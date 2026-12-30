@@ -140,8 +140,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: make test-macos
-      # The one test that needs sudo.
-      - run: cargo test -p coalition --locked -- --ignored refuses
+      # Those that need sudo, or a screen nobody is at.
+      - run: cargo test -p coalition --locked -- --ignored refuses asks
 
   # The worker, built for wasm and run on workerd under wrangler, with a
   # scripted model beside it. Nothing is deployed and no secret is read.

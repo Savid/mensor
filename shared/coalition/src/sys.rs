@@ -9,7 +9,7 @@
 //! call is looked up as it is needed, so a macOS without it gives an error
 //! and not a program that cannot load.
 
-use std::ffi::{c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io;
 
 const PROC_PIDT_SHORTBSDINFO: c_int = 13;
@@ -142,11 +142,110 @@ pub(crate) fn signal(process: &Process, signal: c_int) -> io::Result<bool> {
     }
 }
 
+/// The first argument that makes a program of this crate's a job's first
+/// process, which runs the rest of its arguments.
+pub(crate) const FIRST: &CStr = c"--coalition-job";
+
+type Initializer = extern "C" fn(c_int, *const *const c_char);
+
+/// Has macOS call [`first`] in every program that links this crate, before
+/// its `main`: such a program needs no code of its own for its jobs, and one
+/// that forgot it would start a second copy of itself.
+#[used]
+#[expect(unsafe_code, reason = "the linker is told where to put it")]
+// SAFETY: the section holds pointers to functions of this type, which are
+// called once each with the program's arguments.
+#[unsafe(link_section = "__DATA,__mod_init_func,mod_init_funcs")]
+static INITIALIZER: Initializer = first;
+
+/// Runs the program named after [`FIRST`], if that is this process's first
+/// argument, and exits when it does. It stays, and is not replaced by the
+/// program, as macOS holds a job's first process responsible for what the
+/// job does: see [`Job`](crate::Job).
+#[expect(unsafe_code, reason = "std promises nothing before main")]
+extern "C" fn first(count: c_int, arguments: *const *const c_char) {
+    if count < 3 {
+        return;
+    }
+    // SAFETY: macOS gives `count` C strings and a null after them, which
+    // live as long as the process. No other thread runs yet, so the child
+    // may do anything, and it only calls what is safe after a fork.
+    unsafe {
+        if CStr::from_ptr(*arguments.add(1)) != FIRST {
+            return;
+        }
+        let program = arguments.add(2);
+        let child = libc::fork();
+        if child == 0 {
+            // launchd ends the first process's group with it, and the
+            // program is to outlive it if it is killed.
+            libc::setpgid(0, 0);
+            libc::execv(*program, program);
+        } else if child > 0 {
+            while libc::waitpid(child, std::ptr::null_mut(), 0) == -1
+                && *libc::__error() == libc::EINTR
+            {}
+        }
+        libc::_exit(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::process::Command;
+    use std::time::Duration;
 
     use super::*;
+
+    /// The process whose privacy access `pid` has.
+    #[expect(unsafe_code, reason = "a private call is found by name")]
+    fn responsible(pid: i32) -> i32 {
+        let name = c"responsibility_get_pid_responsible_for_pid";
+        // SAFETY: the name is a C string, and the function, which every
+        // macOS this crate runs on has, takes a pid and gives one.
+        unsafe {
+            let found = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr());
+            assert!(!found.is_null(), "macOS no longer has it");
+            std::mem::transmute::<*mut c_void, extern "C" fn(i32) -> i32>(found)(pid)
+        }
+    }
+
+    #[test]
+    fn this_program_answers_for_what_its_job_starts() {
+        let jobs = tempfile::tempdir().unwrap();
+        // A program that left its parent, group and session.
+        let detached = "exit if fork; POSIX::setsid(); exit if fork; \
+                        open F, '>', \"$ARGV[0]/part\"; print F $$; close F; \
+                        rename \"$ARGV[0]/part\", \"$ARGV[0]/pid\"; sleep 20";
+        let job = crate::Job::start(jobs.path(), "coalition-test", |folder| {
+            let folder = folder.to_str().unwrap();
+            let run = "/usr/bin/perl -MPOSIX -e \"$1\" \"$2\"; sleep 20";
+            Ok(["/bin/bash", "-c", run, "bash", detached, folder]
+                .map(Into::into)
+                .into())
+        })
+        .unwrap();
+        let mut waits = 0;
+        let pid = loop {
+            if let Ok(pid) = std::fs::read_to_string(job.folder().join("pid")) {
+                break pid.parse().unwrap();
+            }
+            waits += 1;
+            assert!(waits < 1000, "the job never wrote its pid");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let first = responsible(pid);
+        assert_ne!(first, pid);
+        let named = Command::new("/bin/ps")
+            .args(["-o", "comm=", "-p", &first.to_string()])
+            .output()
+            .unwrap();
+        let named = String::from_utf8(named.stdout).unwrap();
+        let own = std::env::current_exe().unwrap().canonicalize().unwrap();
+        assert_eq!(Path::new(named.trim()), own);
+        job.end().unwrap();
+    }
 
     #[test]
     fn a_signal_for_a_pids_earlier_process_reaches_nobody() {

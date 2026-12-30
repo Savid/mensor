@@ -14,7 +14,10 @@ the machine.
   - On macOS (`src/capabilities/commands/job.rs`) the hand's commands run in
     one launchd job of its own, started with the first, and the hand's end
     kills everything in that job's coalition, `setsid` or not. Should the
-    hand be killed, the job's program does that. Nothing
+    hand be killed, the job's program does that. The job's first process is
+    the hand's own executable, started again and stopped before its `main`,
+    so that macOS asks for privacy access in its name: never make it bash or
+    another of Apple's programs, which are refused without asking. Nothing
     secret goes in the job's file or arguments: the environment goes through
     a pipe. If the coalition cannot be made out, no command runs: never fall
     back to a process group.

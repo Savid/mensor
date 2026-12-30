@@ -50,6 +50,12 @@ const GROUP: Duration = Duration::from_secs(1);
 /// A program running as a launchd job of its own, ended with everything it
 /// started by [`Job::end`] or when this is dropped.
 ///
+/// macOS gives a launchd job none of the privacy access of the app that asked
+/// for it, and finds the job's own by its first process. For one of Apple's
+/// programs, such as bash, it refuses without asking, and a grant would be
+/// every job's that runs bash. So the first process is this very program,
+/// which runs the job's as its child: macOS asks in this program's name, once.
+///
 /// Its folder holds its record: a lock held for as long as this lives, and
 /// its coalition and the boot that counts in. [`clear`] ends the jobs whose
 /// lock nobody holds.
@@ -71,6 +77,7 @@ impl Job {
     /// all of a job's file, can be read by any process of the user: a
     /// secret goes through a pipe in the folder instead. The program must do
     /// nothing until it is told to, as the job is only checked once it runs.
+    /// It leads a process group of its own.
     ///
     /// # Errors
     ///
@@ -104,7 +111,12 @@ impl Job {
         lock: File,
         prepare: impl FnOnce(&Path) -> io::Result<Vec<String>>,
     ) -> io::Result<Self> {
-        let program = prepare(folder)?;
+        let own = std::env::current_exe()?.canonicalize()?;
+        let own = own
+            .to_str()
+            .ok_or_else(|| odd("this program's path is not UTF-8"))?;
+        let mut program = vec![own.into(), sys::FIRST.to_string_lossy().into()];
+        program.extend(prepare(folder)?);
         // launchd reads only a file whose name ends so.
         let file = folder.join("job.plist");
         private(&file)?.write_all(plist(label, &program).as_bytes())?;
@@ -154,7 +166,7 @@ impl Job {
         &self.folder
     }
 
-    /// Whether the program launchd started is still running.
+    /// Whether the job's program, and the process that runs it, are there.
     pub fn is_running(&self) -> bool {
         matches!(sys::look(self.keeper.pid), Ok(Some(now)) if now == self.keeper)
     }

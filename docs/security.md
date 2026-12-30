@@ -45,12 +45,15 @@ macOS where it is missing or answers oddly, commands are refused. Not ended:
 - a hand killed after a command killed `bash`, the job's own program, until
   the next hand runs a command.
 
-A command there is launchd's child and not that of Terminal, or whichever
-app holds the hand, so it has none of the privacy access that app was given.
-macOS may ask on behalf of `bash`, or refuse, when a command reads a
-protected folder such as Documents or Desktop, or reaches another device on
-the [local network](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy),
-from which it exempts Terminal's own commands but no launchd agent's.
+A command there has none of the privacy access given to Terminal, as it is
+launchd's child. The job's first process is the program that holds the hand,
+run again, so macOS asks in that program's name, once, when a command first
+reads a protected folder such as Documents or Desktop, or reaches another
+device on the
+[local network](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy).
+The answer counts for every command of that program's hands, and for the
+program itself. macOS knows a program by its signature: one built without a
+signing identity is another program after each build, and is asked for again.
 
 ## Harnesses
 

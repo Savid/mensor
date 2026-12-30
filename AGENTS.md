@@ -135,8 +135,8 @@ CI runs each of them for a change that needs it.
 - No `unsafe`, except glibc's `malloc_trim` in `crates/mensor/src/host.rs`,
   tty-harness's reset of the signals a program inherits in
   `harnesses/tty/src/pty.rs`, and the calls into macOS that find and signal
-  a job's processes in `shared/coalition/src/sys.rs`. Add no other without
-  asking.
+  a job's processes, and run its first, in `shared/coalition/src/sys.rs`.
+  Add no other without asking.
 - Fix a lint rather than suppress it. A suppression is
   `#[expect(<lint>, reason = "why")]` on one item. The lints allowed
   everywhere are in the root `Cargo.toml`.
