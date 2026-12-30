@@ -116,14 +116,21 @@ permission, or if a start fails or the file is gone. With `read_only`, a change 
 the monitor's mode, scale or place looks the same as that stop. If the file could
 not be written, `status` and each frame say so in `consent_error`.
 
-`"video": "/run/user/1000/desktop-video"` in the policy, on `wayland`, makes a
-socket for whoever runs the harness. Who connects gets the shared monitor as raw
-H.264 (Annex B), from a whole picture on: at most 1280 pixels, some 20 pictures
-and 2 Mbit a second, one viewer at a time. It is open to this user only, and with
-`"video_viewer": PID` to that one process. It needs no permission of its own, and
-shows nothing before the first screenshot. It ends when the viewer leaves or the
-monitor is no longer shared. Nothing is stored.
-It takes `openh264enc` (GStreamer's bad plugins) and the `GstVideo` typelib.
+`"video": "/run/user/1000/desktop-video", "video_viewer": PID` in the policy, on
+`wayland`, makes a socket on which that one process gets the shared monitor as raw
+H.264 (Annex B), from a whole picture on: at most 1280 pixels and 15 pictures a
+second, about 2 Mbit when much moves. The pointer is not in it. It needs no
+permission of its own, and nothing is stored.
+
+- **The socket** is there from the first `status` or `screenshot` until `release`,
+  `stop` or the viewer's own end, and is for one session: another that names it is
+  refused while it is in use. After a `release` the viewer connects again.
+- **The video** begins with the first screenshot, and ends when the viewer leaves or
+  the monitor is no longer shared. One picture comes at least every fifth of a second.
+- **Screenshots** meanwhile are the video's own pictures, and never one painted before
+  the request: on a still screen that takes up to a quarter of a second.
+- **It takes** PipeWire 1.6, `openh264enc` (GStreamer's bad plugins), the `GstVideo`
+  typelib, and some 15% of a processor core for a 4K monitor on which text scrolls.
 
 ## What each backend can do
 
@@ -224,7 +231,7 @@ windows to close, one by one, and stops at the first that does not.
 | `allow` | Only these applications, by the name they give AT-SPI. No screenshots, raw input or launches. Not on macOS. |
 | `launch`, `launch_installed` | The desktop files or bundle IDs that `launch` and `navigate` may open, or all in the menu. None by default. |
 | `remember_consent` | Portal only. The file that keeps a person's permission to see and control the screen. Without it each session asks. |
-| `video`, `video_viewer` | A socket that gives the shared monitor as video, on `wayland`, and the only process that may watch. No socket by default. |
+| `video`, `video_viewer` | A socket that gives the shared monitor as video, and the process that may watch. Both or neither, on `wayland`, and not with `allow` or `no_images`. |
 | `screen_lock` | The lock file sessions on one screen share. Default `$XDG_RUNTIME_DIR/desktop.lock`. |
 | `screen_idle_ms` | How long an idle session keeps the screen, its frames and its IDs. Default 60 s. |
 | `wait_limit_ms` | The longest a `wait` may take. Default 15 s. |

@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -185,6 +186,20 @@ def check_launch_policy():
         run("release", session=name, policy=policy)
 
 
+def check_video():
+    policy = {"video": "/tmp/live", "video_viewer": os.getpid()}
+    run("screenshot", session="video", policy=policy)
+    with socket.socket(socket.AF_UNIX) as viewer:
+        viewer.settimeout(10)
+        viewer.connect("/tmp/live")
+        assert viewer.recv(5) == b"\0\0\0\1\x67"
+        run("screenshot", session="video", policy=policy)
+        run("stop", session="video")
+        while viewer.recv(65536):
+            pass
+    assert not os.path.exists("/tmp/live")
+
+
 def check_automatic_observations():
     auto = {"image_size": 640}
     def act(cmd, code=0, **values):
@@ -222,7 +237,9 @@ try:
     check_idle_expiry()
     check_launch_policy()
     check_automatic_observations()
+    if backend == "mutter-test":
+        check_video()
     print("PASS", backend, "desktop-harness GTK, capture, input, access controls and lock")
 finally:
-    for name in ("main", "second", "restricted", "readonly", "brief", "guest", "observer", "blocked", "auto"):
+    for name in ("main", "second", "restricted", "readonly", "brief", "guest", "observer", "blocked", "auto", "video"):
         run("stop", session=name)

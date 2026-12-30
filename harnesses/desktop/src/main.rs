@@ -244,6 +244,7 @@ that activate opened is still open: answer it first.";
     }
 
     fn open(_: &Path, policy: &Args) -> Result<Self, String> {
+        spec::check_video(&policy.to_value())?;
         let screen = policy
             .text("backend")
             .map(|_| Screen::new(policy))

@@ -1,5 +1,6 @@
 """Exercise the portal protocol inside the headless Mutter test container."""
 
+import io
 import json
 import os
 import runpy
@@ -17,6 +18,7 @@ import gi
 
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gio, GLib
+from PIL import Image
 
 if (not Path("/.dockerenv").exists() or os.getenv("WAYLAND_DISPLAY") != "wayland-test"
         or os.getenv("XDG_RUNTIME_DIR") != "/tmp/xdg"):
@@ -26,6 +28,7 @@ LINUX = Path(__file__).resolve().parents[1] / "linux"
 MODULE = runpy.run_path(str(LINUX / "wayland.py"))
 Wayland = MODULE["Wayland"]
 Video = runpy.run_path(str(LINUX / "video.py"))["Video"]
+START = b"\0\0\0\1\x67"  # What H.264 begins with: its settings.
 PORTAL = "org.freedesktop.portal."
 DESKTOP = "/org/freedesktop/portal/desktop"
 SESSION = DESKTOP + "/session/test"
@@ -58,10 +61,10 @@ def serve(scenario):
             loop.quit()
         elif method.startswith("Notify"):
             reply.return_value(None)
-            if scenario in ("stop", "lock"):  # As the button in the top bar does, and a locked screen.
+            if scenario in ("stop", "lock", "watched"):  # As the button in the top bar does, and a locked screen.
                 bus.emit_signal(sender, SESSION, PORTAL + "Session", "Closed", None)
-            if scenario == "lock":
-                GLib.timeout_add(300, loop.quit)
+            if scenario in ("lock", "watched"):  # The stream itself goes on for so long.
+                GLib.timeout_add(300 if scenario == "lock" else 2500, loop.quit)
         else:
             options = args.unpack()[-1]
             if "persist_mode" in options:
@@ -120,6 +123,61 @@ def serve(scenario):
     print(json.dumps([node, events]))
 
 
+def paint(what):
+    """Fills the screen: with noise all the time, or with another shade for each line read, told once it shows."""
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gtk
+    Gtk.init()
+    picture = Gtk.Picture(content_fit=Gtk.ContentFit.FILL)
+    window = Gtk.Window(child=picture, fullscreened=True)
+    shade = 0
+
+    def show(data, width, height):
+        picture.set_paintable(Gdk.MemoryTexture.new(width, height, Gdk.MemoryFormat.R8G8B8,
+                                                     GLib.Bytes(data), width * 3))
+
+    def told(clock):
+        timings = clock.get_timings(told.frame) if told.frame else None
+        if timings and timings.get_complete():
+            told.frame = 0
+            print(shade, flush=True)
+        return True
+    told.frame = 0
+
+    def next_shade(*unused):
+        nonlocal shade
+        if not sys.stdin.readline():
+            return False
+        shade = (shade + 90) % 255
+        show(bytes([shade] * 3), 1, 1)
+        window.queue_draw()
+        clock = window.get_frame_clock()
+        told.frame = clock.get_frame_counter() + 1
+        clock.request_phase(Gdk.FrameClockPhase.PAINT)
+        return True
+
+    window.present()
+    if what == "noise":
+        window.add_tick_callback(lambda *unused: show(os.urandom(1280 * 720 * 3), 1280, 720) or True)
+        GLib.timeout_add(500, lambda: print("shown", flush=True))
+    else:
+        show(b"\0\0\0", 1, 1)
+        window.add_tick_callback(lambda widget, clock: told(clock))
+        GLib.io_add_watch(0, GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN | GLib.IOCondition.HUP, next_shade)
+        GLib.timeout_add(500, lambda: print("shown", flush=True))
+    GLib.MainLoop().run()
+
+
+def watch(path):
+    """Connects to the video, tells how it begins, and leaves the connection to another process."""
+    sys.stdin.readline()
+    viewer = socket.socket(socket.AF_UNIX)
+    viewer.connect(path)
+    print(viewer.recv(5).hex(), flush=True)
+    subprocess.Popen(["sleep", "20"], pass_fds=[viewer.fileno()], stdout=subprocess.DEVNULL)
+    sys.stdin.readline()
+
+
 class WaylandTest(unittest.TestCase):
     def test_only_an_explicitly_marked_gnome_guest_accepts_private_capture(self):
         env = dict(XDG_SESSION_TYPE="wayland", XDG_CURRENT_DESKTOP="GNOME",
@@ -134,58 +192,176 @@ class WaylandTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 Wayland(private=True)
 
+    def video(self):
+        """A video whose viewer is this process, and a function that connects to it."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = folder.name + "/video"
+        video = Video(path, os.getpid())
+
+        def watch():
+            viewer = socket.socket(socket.AF_UNIX)
+            self.addCleanup(viewer.close)
+            viewer.settimeout(10)
+            viewer.connect(path)
+            return viewer
+        return video, watch
+
+    def ends(self, viewer):
+        viewer.settimeout(4)
+        while viewer.recv(65536):
+            pass
+
+    def paint(self, what):
+        painter = subprocess.Popen([sys.executable, __file__, "paint", what], text=True, bufsize=1,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(painter.communicate)
+        self.addCleanup(painter.kill)
+        painter.stdout.readline()
+        return painter
+
     def test_a_viewer_gets_video_while_the_monitor_is_shared_and_screenshots_go_on(self):
+        video, watch = self.video()
+        self.assertEqual(os.stat(video.path).st_mode & 0o777, 0o600)
+        dev = Wayland(private=True, video=video)
+        viewer = watch()
+        time.sleep(.3)
+        self.assertIsNone(video.pipeline)  # Nothing is shared before the first screenshot.
+        dev.capture()
+        self.assertEqual(viewer.recv(5), START)  # The settings come first.
+        for _ in range(2):  # The screen stands still.
+            asked = time.monotonic()
+            self.assertTrue(dev.capture().startswith(b"\x89PNG"))
+            self.assertLess(time.monotonic() - asked, 1)
+        self.assertIsNotNone(video.pipeline)
+        viewer.close()
+        deadline = time.monotonic() + 3
+        while video.pipeline and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertIsNone(video.pipeline)
+        dev.capture()
+        viewer = watch()
+        self.assertEqual(viewer.recv(5), START)
+        dev.close()
+        self.ends(viewer)
+
+    def test_a_screenshot_beside_video_shows_what_was_painted_before_it(self):
+        video, watch = self.video()
+        dev = Wayland(private=True, video=video)
+        self.addCleanup(dev.close)
+        painter = self.paint("colours")
+        viewer = watch()
+        dev.capture()
+        self.assertEqual(viewer.recv(5), START)
+        for _ in range(12):
+            painter.stdin.write("next\n")
+            shade = int(painter.stdout.readline())
+            with Image.open(io.BytesIO(dev.capture())) as image:
+                self.assertAlmostEqual(image.convert("RGB").getpixel((640, 360))[0], shade, delta=2)
+        self.assertIsNotNone(video.pipeline)
+
+    def test_a_viewer_that_does_not_read_holds_up_nothing_and_the_rate_is_limited(self):
+        video, watch = self.video()
+        dev = Wayland(private=True, video=video)
+        self.paint("noise")
+        watch()
+        dev.capture()
+        deadline = time.monotonic() + 5
+        while not video.pipeline or not video._sample():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+
+        def shown():
+            return video.pipeline.get_by_name("still").get_property("stats").get_value("rendered")
+        before, since = shown(), time.monotonic()
+        time.sleep(2)
+        rate = (shown() - before) / (time.monotonic() - since)
+        self.assertTrue(8 < rate < 18, rate)
+        asked = time.monotonic()
+        dev.capture()
+        dev.close()
+        while video.pipeline and time.monotonic() < asked + 5:
+            time.sleep(.02)
+        self.assertLess(time.monotonic() - asked, 2)
+
+    def test_the_video_ends_with_the_sharing_and_never_repeats_an_old_picture(self):
+        def stop(backend):
+            backend.capture()
+            self.assertEqual(viewer.recv(5), START)
+            backend.button("left", True)  # The scenario's person stops the sharing.
+            asked = time.monotonic()
+            self.ends(viewer)
+            self.assertLess(time.monotonic() - asked, 1)
+            with self.assertRaisesRegex(RuntimeError, "no longer shared"):
+                backend.capture()
+        video, watch = self.video()
+        viewer = watch()
+        self.session(Wayland(video=video), stop, "watched")
+
+        # A stream that ends under a session that goes on, as when the monitor's mode changes, and one that
+        # just stops coming.
+        for end in (lambda: dev.session.remote.Stop(), lambda: video.pipeline.set_state(video.gst.State.PAUSED)):
+            video, watch = self.video()
+            dev = Wayland(private=True, video=video)
+            dev.capture()
+            viewer = watch()
+            self.assertEqual(viewer.recv(5), START)
+            end()
+            self.ends(viewer)
+            dev.close()
+
+    def test_a_screenshot_waits_only_so_long_for_the_video_and_keeps_the_sharing(self):
+        video, _ = self.video()
+        dev = Wayland(private=True, video=video)
+        self.addCleanup(dev.close)
+        dev.capture()
+        asked = time.monotonic()
+        with video.lock, patch.dict(Video.still.__globals__, BEGIN=-.9):
+            with self.assertRaisesRegex(RuntimeError, "in time"):
+                dev.capture()
+        self.assertLess(time.monotonic() - asked, 1)
+        self.assertIsNotNone(dev.session)
+        dev.capture()
+
+    def test_a_socket_in_use_and_a_file_that_is_none_are_left_alone(self):
         with tempfile.TemporaryDirectory() as folder:
             path = folder + "/video"
-            video = Video(path)
-            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
-            dev = Wayland(private=True, video=video)
+            Path(path).touch()
+            with self.assertRaisesRegex(RuntimeError, "no socket"):
+                Video(path, os.getpid())
+            os.unlink(path)
+            with socket.socket(socket.AF_UNIX) as killed:
+                killed.bind(path)
+            Video(path, os.getpid())
+            with self.assertRaisesRegex(RuntimeError, "in use"):
+                Video(path, os.getpid())
+            with self.assertRaisesRegex(RuntimeError, "its socket"):
+                Video(folder + "/none/video", os.getpid())
 
-            def watch():
-                viewer = socket.socket(socket.AF_UNIX)
-                viewer.settimeout(10)
-                viewer.connect(path)
-                self.addCleanup(viewer.close)
-                return viewer
-
-            viewer = watch()
-            time.sleep(.3)
-            self.assertIsNone(video.pipeline)  # Nothing is shared before the first screenshot.
-            dev.capture()
-            self.assertEqual(viewer.recv(5), b"\0\0\0\1\x67")  # The settings come first.
-            for _ in range(2):  # The screen stands still.
-                self.assertTrue(dev.capture().startswith(b"\x89PNG"))
-            self.assertIsNotNone(video.pipeline)
-            viewer.close()
+    def test_only_the_process_that_was_named_may_watch_and_the_video_ends_with_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = folder + "/video"
+            with subprocess.Popen([sys.executable, __file__, "watch", path], text=True,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as named:
+                video = Video(path, named.pid)
+                dev = Wayland(private=True, video=video)
+                self.addCleanup(dev.close)
+                dev.capture()
+                with socket.socket(socket.AF_UNIX) as other:
+                    other.settimeout(10)
+                    other.connect(path)
+                    self.assertEqual(other.recv(5), b"")
+                named.stdin.write("\n")
+                named.stdin.flush()
+                self.assertEqual(named.stdout.readline().strip(), START.hex())
+                self.assertIsNotNone(video.pipeline)
+            # What it started has the connection still.
             deadline = time.monotonic() + 3
             while video.pipeline and time.monotonic() < deadline:
                 time.sleep(.02)
             self.assertIsNone(video.pipeline)
-            dev.capture()
-
-            viewer = watch()
-            self.assertEqual(viewer.recv(5), b"\0\0\0\1\x67")
-            dev.close()
-            while viewer.recv(65536):
-                pass
-
-    def test_a_file_that_is_no_socket_is_left_alone(self):
-        with tempfile.NamedTemporaryFile() as file:
-            with self.assertRaisesRegex(RuntimeError, "no socket"):
-                Video(file.name)
-            self.assertTrue(os.path.exists(file.name))
-
-    def test_nobody_but_the_viewer_that_was_named_may_watch(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = folder + "/video"
-            for only, begins in ((os.getpid(), b"\0\0\0\1\x67"), (os.getppid(), b"")):
-                dev = Wayland(private=True, video=Video(path, only))
-                with socket.socket(socket.AF_UNIX) as viewer:
-                    viewer.settimeout(10)
-                    viewer.connect(path)
-                    dev.capture()
-                    self.assertEqual(viewer.recv(5), begins)
-                dev.close()
+            with socket.socket(socket.AF_UNIX) as late, self.assertRaises(ConnectionRefusedError):
+                late.connect(path)
 
     def test_session_requires_explicit_capture(self):
         with self.assertRaises(RuntimeError):
@@ -541,5 +717,7 @@ class WaylandTest(unittest.TestCase):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["serve"]:
         serve(sys.argv[2])
+    elif sys.argv[1:2] in (["paint"], ["watch"]):
+        globals()[sys.argv[1]](sys.argv[2])
     else:
         unittest.main()

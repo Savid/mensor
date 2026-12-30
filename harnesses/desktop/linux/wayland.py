@@ -511,7 +511,9 @@ class Wayland:
         self.pixels = None
         session = self._active(connect=True)
         try:
-            png = self.video.still(lambda: _frame(session)) if self.video else _frame(session)
+            png = self.video.still(session, lambda: _frame(session)) if self.video else _frame(session)
+        except TimeoutError:
+            raise RuntimeError("no new picture of the screen came in time, take another screenshot") from None
         except (GLib.Error, RuntimeError):
             if not self.shown:
                 raise RuntimeError("no picture from the shared monitor, check PipeWire") from None

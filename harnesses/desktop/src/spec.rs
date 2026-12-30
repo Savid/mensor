@@ -1,5 +1,21 @@
 //! The public commands never accept shell snippets or arbitrary executable paths.
 use harness_kit::{Field, Spec};
+use serde_json::Value;
+
+/// Why there can be no video as `policy` asks for it, instead of none without a word.
+pub(super) fn check_video(policy: &Value) -> Result<(), String> {
+    let has = |name: &str| !policy[name].is_null();
+    if has("video") != has("video_viewer") {
+        return Err("video and video_viewer go together".into());
+    }
+    let images =
+        policy["allow"].as_array().is_none_or(Vec::is_empty) && policy["no_images"] != true;
+    let portal = policy["backend"] == "wayland" || policy["backend"] == "mutter-test";
+    if has("video") && !(images && portal) {
+        return Err("video needs the backend wayland, without allow or no_images".into());
+    }
+    Ok(())
+}
 
 pub(super) fn policy() -> Spec {
     Spec::new(
@@ -37,13 +53,13 @@ pub(super) fn policy() -> Spec {
     ))
     .field(Field::line(
         "video",
-        "wayland only. Absolute path of a socket that gives the shared monitor as H.264 to whoever of this user connects, one at a time.",
+        "wayland and mutter-test. Absolute path of a socket, this session's own, that gives the shared monitor as H.264 to video_viewer.",
         1,
         100,
     ))
     .field(Field::int(
         "video_viewer",
-        "Process id of the only program that may watch video. By default any of this user may.",
+        "Process id of the program that may watch video. The video ends with it.",
         1,
         4_194_304,
     ))

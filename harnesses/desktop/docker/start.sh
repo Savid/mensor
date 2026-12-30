@@ -6,7 +6,7 @@ case "$1" in
     test|wayland|x11)
         mkdir -m700 "$HOME" "$XDG_RUNTIME_DIR"
         if [ "$1" = test ]; then
-            timeout 90 dbus-run-session -- sh docker/start.sh mutter-test test
+            timeout 120 dbus-run-session -- sh docker/start.sh mutter-test test
             timeout 45 xvfb-run -a -s '-screen 0 1200x720x24 -nolisten tcp -noreset' python3 -I tests/x11_test.py
             exec timeout 60 xvfb-run -a -s '-screen 0 1280x720x24 -nolisten tcp' dbus-run-session -- sh docker/start.sh x11-test test
         elif [ "$1" = wayland ]; then

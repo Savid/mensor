@@ -69,8 +69,7 @@ def display():
             video = policy.get("video")
             visual = load("wayland")["Wayland"](private=private, read_only=readonly,
                                                remember=policy.get("remember_consent"),
-                                               video=video and load("video")["Video"](
-                                                   video, policy.get("video_viewer")))
+                                               video=video and load("video")["Video"](video, policy["video_viewer"]))
     return visual
 
 
