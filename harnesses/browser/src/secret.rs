@@ -614,8 +614,22 @@ impl Session {
         Ok((&now.fact, &now.loader, &now.look) == (&asked.fact, &asked.loader, &asked.look))
     }
 
-    /// Reads what [`FieldFact`] holds of `target`, once it is in view.
+    /// Reads what [`FieldFact`] holds of `target`, once it is in view, if the page is still the one the ref was read on:
+    /// it may by chance name something in the next.
     fn read_field(&self, watch: &mut Watch, tab: &Tab, target: Ref) -> Result<Asked, Fail> {
+        let read = self.read_there(watch, tab, target);
+        let now = self.tab(&tab.target);
+        if now.is_none_or(|now| now.loader != tab.loader) && self.gone().is_none() {
+            return Err(Fail(
+                Reason::Changed,
+                format!("the page changed while {target} was looked at"),
+            ));
+        }
+        read
+    }
+
+    /// Reads that of what `target` names in the page `tab` has now.
+    fn read_there(&self, watch: &mut Watch, tab: &Tab, target: Ref) -> Result<Asked, Fail> {
         let framed = || {
             refused(format!(
                 "{target} is in a frame, where no secret is put: what is over it, and whose it is, cannot all be told"
@@ -655,16 +669,6 @@ impl Session {
         let view = self.send(tab, &GetLayoutMetrics {})?.css_visual_viewport;
         let covered = self.over(watch, tab, target, &area, &view)?;
         let secure = self.secure(tab)? && looked.url.starts_with("https:");
-        // The ref may by chance name something in the page that came after its own.
-        if self
-            .tab(&tab.target)
-            .is_none_or(|now| now.loader != tab.loader)
-        {
-            return Err(Fail(
-                Reason::Changed,
-                format!("the page changed while {target} was looked at"),
-            ));
-        }
         #[expect(
             clippy::cast_possible_truncation,
             reason = "a page is far fewer pixels long than an i64 holds"
