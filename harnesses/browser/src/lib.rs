@@ -16,17 +16,20 @@ mod lines;
 mod methods;
 mod outcome;
 mod page;
+mod secret;
 mod session;
 mod settle;
 mod snapshot;
 mod watch;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use harness_kit::{Args, Field, Harness, Reason, Reply, Sessions, Spec, Trace};
 
-use crate::outcome::{Fail, Outcome};
+use crate::outcome::{Fail, Outcome, refused};
+use crate::secret::Secrets;
 use crate::session::{Session, Settings};
 
 /// The most characters of a title, URL or other line about the page that the page itself chooses.
@@ -35,8 +38,12 @@ pub(crate) const MAX_FIELD: usize = 200;
 /// Default and longest time bounds, in milliseconds.
 const LOAD_MS: u64 = 20_000;
 const WAIT_MS: u64 = 5_000;
+const FILL_MS: u64 = 10_000;
 const TIMEOUT_MAX_MS: u64 = 120_000;
 const SCROLL_PX: u64 = 600;
+
+/// The policy that lets a secret be filled in.
+const SECRETS: &str = "secrets";
 
 const REF: &str = "A ref from the last snapshot, such as r15.";
 
@@ -50,6 +57,9 @@ pub struct Browser {
     dir: PathBuf,
     /// How the browser starts, or why it cannot.
     settings: Result<Settings, String>,
+    /// Its caller puts in secrets that its mind must never see.
+    guarded: bool,
+    secrets: Arc<Secrets>,
     session: Option<Session>,
     started: Instant,
 }
@@ -195,6 +205,42 @@ fn actions() -> Vec<Spec> {
     ]
 }
 
+/// The commands for a caller that puts in a secret its mind must never see.
+fn secrets() -> Vec<Spec> {
+    vec![
+        Spec::new(
+            "field",
+            "Give the focus to a field a secret may go into, and tell what the browser itself knows of it, whatever the \
+             page says: the page's site, whether it is secure, whether the field is a password's, visible or covered, \
+             and where its form sends it. With a picture of the page, the field's box in it, and the mark fill takes.",
+        )
+        .field(Field::line("ref", REF, 2, 24).required())
+        .operand("ref")
+        .unoffered(),
+        Spec::new(
+            "fill",
+            "Put a secret into the field last asked about and press Enter, if all that was told of it is still so. It \
+             is taken out of the field again, and blanked in every reply from then on.",
+        )
+        .field(Field::int("mark", "The field's mark.", 1, secret::MAX_MARK).required())
+        .field(Field::line("site", "The site it is for, as field told it.", 1, 2000).required())
+        .field(Field::line("secret", "The secret.", 8, 1024).required())
+        .field(timeout(
+            "How long the page may take to be done with it, in ms (10000 unless set).",
+        ))
+        .unoffered(),
+    ]
+}
+
+/// Whether `url` is a page's on the web. The browser reads no other scheme in one that begins so, and one it would clean
+/// first, of a space or a tab, is none.
+fn on_the_web(url: &str) -> bool {
+    ["http://", "https://"].iter().any(|scheme| {
+        let begins = url.get(..scheme.len());
+        begins.is_some_and(|begins| begins.eq_ignore_ascii_case(scheme))
+    })
+}
+
 /// The browser binary: `CHROMIUM_BIN`, or the first Chromium on `PATH`.
 fn browser_bin() -> Result<PathBuf, String> {
     match std::env::var_os("CHROMIUM_BIN") {
@@ -219,6 +265,8 @@ impl Browser {
         Ok(Browser {
             dir: dir.to_path_buf(),
             settings,
+            guarded: policy.flag(SECRETS),
+            secrets: Arc::default(),
             session: None,
             started: Instant::now(),
         })
@@ -233,7 +281,7 @@ impl Browser {
         if self.session.is_none() {
             let settings = self.settings.as_ref().map_err(Clone::clone)?;
             let runtime = self.dir.join("browser");
-            let session = Session::start(settings, &runtime, self.started)
+            let session = Session::start(settings, &runtime, self.started, &self.secrets)
                 .map_err(|why| format!("the browser could not start: {why}"))?;
             trace.push("started", &settings.bin.display().to_string());
             self.session = Some(session);
@@ -248,14 +296,28 @@ impl Browser {
                 ..Outcome::default()
             });
         }
-        let default_ms = if command == "wait" { WAIT_MS } else { LOAD_MS };
+        let url = args.text("url").unwrap_or_default();
+        if self.guarded && command == "open" && !on_the_web(url) {
+            return Err(refused(
+                "with the policy secrets, only an address that begins with http:// or https:// is opened",
+            ));
+        }
+        let default_ms = match command {
+            "wait" => WAIT_MS,
+            "fill" => FILL_MS,
+            _ => LOAD_MS,
+        };
         let until =
             Instant::now() + Duration::from_millis(args.int("timeout_ms").unwrap_or(default_ms));
         let session = self.session(trace)?;
         session.until = until;
+        // Neither shows anything of a page, and closing one that does not answer is all that is left to do.
+        if !["tabs", "close"].contains(&command) {
+            session.empty()?;
+        }
         let text = |name: &str| args.text(name);
         match command {
-            "open" => session.open(text("url").unwrap_or_default(), args.flag("new_tab"), trace),
+            "open" => session.open(url, args.flag("new_tab"), trace),
             "tabs" => Ok(session.tabs(trace)),
             "tab" => session.switch(text("id").unwrap_or_default(), trace),
             "close" => session.close_tab(text("id"), trace),
@@ -291,6 +353,13 @@ impl Browser {
             "forward" => session.history(1, trace),
             "wait" => session.wait(text("text"), text("gone"), trace),
             "dialog" => session.dialog(args.flag("accept"), text("text"), trace),
+            "field" => session.field(text("ref").unwrap_or_default(), trace),
+            "fill" => session.fill(
+                args.int("mark").unwrap_or_default(),
+                text("site").unwrap_or_default(),
+                text("secret").unwrap_or_default(),
+                trace,
+            ),
             "eval" => session.eval(text("js").unwrap_or_default(), trace),
             other => Err(Fail(
                 Reason::Refused,
@@ -311,13 +380,13 @@ impl Harness for Browser {
     const SCRATCH: &'static [&'static str] = &["browser"];
 
     fn commands() -> Vec<Spec> {
-        [pages(), actions()].concat()
+        [pages(), actions(), secrets()].concat()
     }
 
     fn policy_spec() -> Spec {
         Spec::new(
             "policy",
-            "Where the browser keeps what outlives it.",
+            "Where the browser keeps what outlives it, and whether it is given secrets.",
         )
         .field(Field::line(
             "downloads",
@@ -332,6 +401,19 @@ impl Harness for Browser {
             1,
             4096,
         ))
+        .field(Field::flag(
+            SECRETS,
+            "The caller puts in secrets that whoever chooses the commands must never see. field and fill are there only \
+             with this; eval is not, and open takes only http:// and https://, so that no script is run but the page's.",
+        ))
+    }
+
+    fn withholds(policy: &Args, command: &str) -> bool {
+        match command {
+            "field" | "fill" => !policy.flag(SECRETS),
+            "eval" => policy.flag(SECRETS),
+            _ => false,
+        }
     }
 
     /// Each session's browser has its own temporary profile, unless the policy names one: two browsers on one

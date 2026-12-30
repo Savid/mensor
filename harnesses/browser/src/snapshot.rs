@@ -23,6 +23,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::lines::Line;
+use crate::secret::Secrets;
 
 /// An element of a page: its node, in the page's own process (`frame` 0) or in that of a frame of another site.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -217,8 +218,12 @@ const TEXT: usize = 300;
 /// How deep the tree is followed. A page deeper than this is shown to here.
 const MAX_DEPTH: usize = 256;
 
-/// Renders a page's `documents`. `clickable` has a ref whatever its role.
-pub(crate) fn render(documents: &[Document], clickable: &HashSet<Ref>) -> Snapshot {
+/// Renders a page's `documents`, with `secrets` blanked. `clickable` has a ref whatever its role.
+pub(crate) fn render(
+    documents: &[Document],
+    clickable: &HashSet<Ref>,
+    secrets: &Secrets,
+) -> Snapshot {
     let trees: HashMap<Option<Ref>, Tree> = documents
         .iter()
         .map(|document| {
@@ -231,6 +236,7 @@ pub(crate) fn render(documents: &[Document], clickable: &HashSet<Ref>) -> Snapsh
         trees: &trees,
         tree: None,
         clickable,
+        secrets,
         site: documents.first().map(Document::site).unwrap_or_default(),
         run: String::new(),
         lines: Vec::new(),
@@ -242,7 +248,7 @@ pub(crate) fn render(documents: &[Document], clickable: &HashSet<Ref>) -> Snapsh
     walk.document(None, 0, 0);
     walk.flush(0);
     Snapshot {
-        said: format!("{}\n{}", clean(&walk.texts), walk.names),
+        said: format!("{}\n{}", secrets.clean(&walk.texts), walk.names),
         lines: walk.lines,
         refs: walk.refs,
         whole: walk.whole,
@@ -261,6 +267,8 @@ struct Walk<'a> {
     /// The one being walked.
     tree: Option<&'a Tree<'a>>,
     clickable: &'a HashSet<Ref>,
+    /// One that several texts make up is whole only here.
+    secrets: &'a Secrets,
     /// What the addresses on the page's own site begin with.
     site: &'a str,
     /// The text since the last line, which runs on until another begins.
@@ -297,7 +305,7 @@ impl Walk<'_> {
 
     /// Adds the running text, if there is any, as lines at `depth`.
     fn flush(&mut self, depth: usize) {
-        let text = clean(&std::mem::take(&mut self.run));
+        let text = self.secrets.clean(&std::mem::take(&mut self.run));
         if !text.is_empty() {
             let pieces = pieces(&text, TEXT).into_iter();
             self.lines
@@ -347,7 +355,7 @@ impl Walk<'_> {
         let full = if role.starts_with("LayoutTable") {
             String::new()
         } else {
-            clean(&text_of(node.name.as_ref()))
+            self.secrets.clean(&text_of(node.name.as_ref()))
         };
         let id = self.named(node);
         let clickable = !node.ignored && id.is_some_and(|id| self.clickable.contains(&id));
@@ -360,7 +368,7 @@ impl Walk<'_> {
         }
         self.flush(depth);
 
-        let value = clean(&text_of(node.value.as_ref()));
+        let value = self.secrets.clean(&text_of(node.value.as_ref()));
         let role = if plain { "clickable" } else { role };
         let mut line = String::new();
         let mut name = String::new();
@@ -588,7 +596,7 @@ mod tests {
 
     #[test]
     fn a_recorded_page_reads_as_lines_with_refs() {
-        let snapshot = render(&fixture(), &HashSet::new());
+        let snapshot = render(&fixture(), &HashSet::new(), &Secrets::default());
         let goldens = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens");
         harness_kit::golden::check(&goldens, "form.snapshot", &window(&snapshot.lines, 0).0)
             .unwrap();
@@ -623,7 +631,11 @@ mod tests {
         });
         let clickable = clickable.iter().map(|&node| Ref { frame: 0, node });
         let page = page(nodes.collect());
-        window(&render(&page, &clickable.collect()).lines, 0).0
+        window(
+            &render(&page, &clickable.collect(), &Secrets::default()).lines,
+            0,
+        )
+        .0
     }
 
     #[test]
@@ -711,7 +723,7 @@ mod tests {
                 &serde_json::json!({"properties": [{"name": "expanded", "value": {"value": false}}]}),
             ),
         ];
-        let snapshot = render(&page(nodes), &HashSet::new());
+        let snapshot = render(&page(nodes), &HashSet::new(), &Secrets::default());
         assert_eq!(
             window(&snapshot.lines, 0).0,
             "- textbox \"Say \\\"hi\\\"\" value=\"pear\" disabled [r2]\n- button \"Menu\" collapsed [r3]\n"
@@ -725,7 +737,7 @@ mod tests {
         assert_eq!(pieces("ab cd é fghijk", 5), ["ab cd", "é", "fghij", "k"]);
         assert_eq!(pieces("éééé éé", 3), ["ééé", "é", "éé"]);
         assert_eq!(
-            window(&render(&[], &HashSet::new()).lines, 0).0,
+            window(&render(&[], &HashSet::new(), &Secrets::default()).lines, 0).0,
             "(the page has nothing to show)\n"
         );
     }

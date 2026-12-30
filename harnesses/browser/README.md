@@ -37,7 +37,7 @@ A real reply, from `browser-harness --json open https://example.org`:
 
 | Command | Input | Stops with |
 |---|---|---|
-| `open` | `url` (operand, any scheme), `new_tab`, `timeout_ms` | done once loaded; error (it could not be loaded); changed (a dialog); bound (still loading: 5 s after its document was read, at most) |
+| `open` | `url` (operand, any scheme; with the policy `secrets`, only `http://` and `https://`), `new_tab`, `timeout_ms` | done once loaded; error (it could not be loaded); changed (a dialog); bound (still loading: 5 s after its document was read, at most) |
 | `tabs` | | done; starts no browser |
 | `tab` | `id` (operand) | done, once a tab a page has just opened shows its document; bound (it has not within 20 s); refused (no such tab) |
 | `close` | `id` (operand, the current tab unless given) | done; after the current one, none is |
@@ -52,7 +52,9 @@ A real reply, from `browser-harness --json open https://example.org`:
 | `back`, `forward` | `timeout_ms` | done; refused (no page there) |
 | `wait` | `text`, `gone`, `timeout_ms` (5000) | done, saying which; changed (no target: once the page is not as the last reply showed it, at once if it is not already); bound |
 | `dialog` | `accept`, `text`, `timeout_ms` | done; refused (no dialog open) |
-| `eval` | `js` (operand), `timeout_ms` | done; error (it threw); bound (still running: it is stopped) |
+| `eval` | `js` (operand), `timeout_ms` | done; error (it threw); bound (still running: it is stopped). Not with the policy `secrets` |
+| `field` | `ref` (operand) | done, with `facts.field`, `facts.mark` and a picture; changed (the page did meanwhile); refused (in a frame, or the page shows a secret). Only with the policy `secrets`. See A secret |
+| `fill` | `mark`, `site`, `secret` (8 characters at least), `timeout_ms` (10000) | done; changed (the page kept it, opened a dialog, or before Enter moved the focus or changed where the form sends it); error or bound (it may have been used); refused (anything `field` told has changed: nothing was filled in). Only with the policy `secrets` |
 | `stop` | | done: closes the browser, then the daemon |
 
 Exit codes: 0 done, 2 changed or bound, 3 ended, 64 refused, 1 error.
@@ -112,6 +114,43 @@ answer within 1 s, or 2 s for all of them, is shown as `(this frame could not be
 until it can be. One the browser keeps from assistive tools is not read at all, as under `aria-hidden` or behind a modal
 `<dialog>`. An action does not wait for what a frame loads: `wait` for what it is to show.
 
+## A secret
+
+A caller can log a mind in without the mind ever holding the password. This holds only if the caller:
+
+- starts the daemon with the policy `secrets`. `field` and `fill` are there only then. `eval` is not, and `open` takes
+  only an address that begins with `http://` or `https://`, so the mind can run no script of its own in a page;
+- offers its mind neither `field` nor `fill` (`schema` marks them `"offered": false`; a hand leaves them out), and lets it
+  run no program and read no file as the daemon's user: one that does can ask the daemon itself
+  ([security.md](../../docs/security.md));
+- looks at what `field` tells before it gives a secret: that `site` is the one the secret is for, `secure`, `password`
+  and `visible` are true, `covered` is null, and `sends` names only sites it trusts. `fill` holds the page to all of it,
+  but judges none of it;
+- fills in only what is hard to guess, such as a password a generator made. A mind can type its guesses into a page, and
+  the one that comes back blanked is right. So `fill` takes no secret under 8 characters, but a PIN of 8 digits or a
+  common password is still found.
+
+1. `field` gives the field the focus and says what the browser itself knows, whatever the page claims: `site`, `url` (cut
+   at 200 characters), `secure` (Chrome's own word for the connection, certificate included), `password`, `visible`,
+   `covered` (by what, though it may let the pointer through) and `sends`, every site its form's address and buttons
+   name; none when it is in no form, as then only a script can send it. The picture and `box` show where it is. A field
+   in a frame is refused, as is one on a page of no site, such as one in a sandbox.
+2. `fill` takes the `mark`, the `site` that was approved and the secret, with `request -`. If anything `field` told is no
+   longer so, nothing is filled in. The last look and the filling are one step that no script of the page's comes between.
+   A mark is good once, and no browser gives it again.
+3. `fill` presses Enter, unless the page has by then changed its address or where the form sends it, and answers once the
+   page is done with the field: it went, was emptied, or after `timeout_ms` is emptied by the harness. However `fill`
+   ends, the secret is taken out of the field, and of one the page put in its place, before anything else is done on that
+   page. Under a dialog, as dots, it waits for `dialog`. An `error` or a `bound` after it was put in says that it may have
+   been used.
+
+From then on, until the daemon ends, it is `[secret]` in all the browser says: as it is, in JSON, percent-encoded, or in
+base64 with whatever is beside it. A page that says it is not pictured: `screenshot` and `field` are refused.
+
+What is not covered: a page is given the secret, so its scripts may send it anywhere, or show it in a way this does not
+know, such as backwards. And what is blanked is forgotten with the daemon, which `stop` ends: with a `profile`, what a
+page stored may show in the next one, so keep `stop` from the mind too, or use no `profile`.
+
 ## Policy
 
 `--policy JSON|@FILE` is fixed when the daemon starts (`schema` prints its schema):
@@ -120,6 +159,7 @@ until it can be. One the browser keeps from assistive tools is not read at all, 
 |---|---|
 | `downloads` | A directory downloads go to. Without it, `<session>/downloads`. |
 | `profile` | A profile directory that outlives the browser: cookies and logins. Without it, each browser gets a new profile under the session directory, removed when it stops. |
+| `secrets` | True when the caller fills in secrets its mind must never see: there are `field` and `fill`, but no `eval`, and `open` takes only `http://` and `https://`. See A secret. |
 
 ### Sessions
 

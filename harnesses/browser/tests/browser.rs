@@ -77,7 +77,84 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
             &format!("<h1>You searched for {fruit}</h1>"),
         ));
     }
+    // What was sent comes back as the page's text, its title and its picture: where a long text is cut, and in parts, too.
+    if let Some(query) = path.strip_prefix("/echo?") {
+        let echo = format!(
+            "<h1>In</h1><p>{query}</p><p></p><p></p><p></p><input type=\"password\" aria-label=\"Again\"><script>\
+             const said = new URLSearchParams(location.search).get('pass'), at = document.querySelectorAll('p'); \
+             at[1].textContent = 'long '.repeat(58) + said; at[2].append(said.slice(0, 5), document.createElement('b')); \
+             at[2].lastChild.textContent = said.slice(5); at[3].textContent = btoa('me:' + said); \
+             document.title = 'long '.repeat(38) + said</script>"
+        );
+        return ok(page("Echo", &echo));
+    }
+    // A login page. What it does on its own, by its address: once it is filled in, as that is sent, or as one of its
+    // buttons is clicked. Any field of it says that it was typed in.
+    if let ("/login", does) = path.split_once('?').unwrap_or((path, "")) {
+        let (input, change, submit) = match does {
+            "keeps" => ("", "", "return false"),
+            "swaps" => (
+                "",
+                "",
+                "const next = pass.cloneNode(); next.value = pass.value; pass.replaceWith(next); return false",
+            ),
+            "resends" => ("", "form.action = 'http://localhost/echo'", ""),
+            "moves" => ("", "form.user.focus()", ""),
+            "alerts" => ("", "", "alert('Wrong password'); return false"),
+            "asks" => ("alert('Caps lock?')", "", "return false"),
+            "sends" => ("form.submit()", "", ""),
+            _ => ("", "", ""),
+        };
+        let buttons = [
+            (
+                "Show",
+                "document.querySelector('[name=pass]').type = 'text'",
+            ),
+            ("Send", "document.forms[0].action = 'http://localhost/echo'"),
+            ("Swap", "pass.replaceWith(pass.cloneNode())"),
+            (
+                "Move",
+                "document.body.prepend(document.createElement('h1'), 'Moved')",
+            ),
+            ("Push", "history.pushState(1, '', '/other')"),
+            ("Turn", "pass.onfocus = () => { pass.type = 'text' }"),
+            ("Leave", "location = '/login'"),
+        ];
+        let buttons = buttons.map(|(name, does)| {
+            format!("<button type=\"button\" onclick=\"{does}\">{name}</button>")
+        });
+        let form = format!(
+            "<style>:focus {{ padding: 9px }}</style><form action=\"/echo\" onsubmit=\"{submit}\"><label>Name <input name=\"user\"></label>\
+             <label>Pass <input id=\"pass\" name=\"pass\" type=\"password\" oninput=\"{input}\" onchange=\"{change}\"></label>\
+             <button>Go</button></form>{}<p></p><script>addEventListener('input', () => {{ \
+             document.querySelector('p').textContent = 'Typed' }}, true)</script>",
+            buttons.concat()
+        );
+        return ok(page("Login", &form));
+    }
     match path {
+        "/sandboxed" => (
+            "200 OK",
+            "Content-Security-Policy: sandbox allow-scripts allow-forms\r\n".to_owned(),
+            "<input type=\"password\" aria-label=\"Pass\">".to_owned(),
+        ),
+        // Password fields, each wrong in one way.
+        "/logins" => ok(page(
+            "Logins",
+            &format!(
+                "<style>div {{ position: relative; height: 40px }} b {{ position: absolute; inset: 0; pointer-events: none; \
+                 background: white }}</style>\
+                 <div><input type=\"password\" aria-label=\"Covered\"><b>Coupon</b></div>\
+                 <div style=\"opacity: 0.1\"><input type=\"password\" aria-label=\"Faint\"></div>\
+                 <div><input aria-label=\"Plain\"></div>\
+                 <form action=\"/login\"><input type=\"hidden\" name=\"action\"><input type=\"password\" aria-label=\"Away\">\
+                 <button formaction=\"http://localhost:{port}/echo\">Go</button></form>\
+                 <form action=\"http://localhost:{port}/echo\"><x-pass></x-pass></form>\
+                 <script>document.querySelector('x-pass').attachShadow({{mode: 'open'}}).innerHTML = \
+                 '<input type=password aria-label=Part>'</script>\
+                 <iframe src=\"http://localhost:{port}/login\"></iframe><iframe src=\"/login\"></iframe>"
+            ),
+        )),
         "/" => ok(page(
             "Search test",
             &format!(
@@ -1182,4 +1259,305 @@ fn downloads_are_kept_in_the_policys_folder() {
         }),
         "{after}"
     );
+}
+
+const SECRET: &str = "made-up horse/\"3\"";
+
+/// A harness that a secret may be given to.
+fn guarded() -> (Harnessed, u16) {
+    start(json!({"secrets": true}))
+}
+
+impl Harnessed {
+    /// Opens the page at `path`, and asks about its password field: what `fill` is to be given.
+    fn asked(&mut self, port: u16, path: &str) -> Value {
+        let site = format!("http://127.0.0.1:{port}");
+        let page = self.ok("open", json!({"url": format!("{site}{path}")}));
+        let pass = ref_of(&page, "textbox \"Pass\"");
+        let told = self.expect(Reason::Done, "field", json!({"ref": pass}));
+        json!({"mark": told.facts["mark"], "site": site, "secret": SECRET})
+    }
+}
+
+/// Fails if any of `replies` has a part of the secret.
+fn say_no_secret(replies: &[Reply]) {
+    for reply in replies {
+        let said = serde_json::to_string(reply).unwrap();
+        assert!(!said.contains("made-") && !said.contains("horse"), "{said}");
+    }
+}
+
+#[test]
+fn a_secret_is_taken_only_where_no_script_but_the_pages_runs() {
+    needs_chromium();
+    let (mut h, port) = start(json!({}));
+    let site = format!("http://127.0.0.1:{port}");
+    let page = h.ok("open", json!({"url": format!("{site}/login")}));
+    let pass = ref_of(&page, "textbox \"Pass\"");
+    h.expect(Reason::Refused, "field", json!({"ref": pass}));
+    let given = json!({"mark": 1, "site": site, "secret": SECRET});
+    h.expect(Reason::Refused, "fill", given);
+
+    let (mut h, port) = guarded();
+    h.ok(
+        "open",
+        json!({"url": format!("HTTP://127.0.0.1:{port}/login")}),
+    );
+    h.expect(Reason::Refused, "eval", json!({"js": "document.title = 1"}));
+    for url in [
+        "javascript:void(document.title='1')",
+        " JavaScript:void(document.title='1')",
+        "java\tscript:void(document.title='1')",
+        "\tjavascript:void(document.title='1')",
+        "view-source:javascript:void(document.title='1')",
+        "data:text/html,<title>1</title>",
+        "blob:http://127.0.0.1/1",
+        "file:///etc/hostname",
+        "about:blank",
+        " https://example.org",
+    ] {
+        for new_tab in [false, true] {
+            h.expect(
+                Reason::Refused,
+                "open",
+                json!({"url": url, "new_tab": new_tab}),
+            );
+        }
+    }
+    let tabs = h.ok("tabs", json!({}));
+    assert_eq!(tabs.lines().count(), 1, "{tabs}");
+    assert!(tabs.contains("\"Login\""), "{tabs}");
+}
+
+#[test]
+fn a_field_is_told_as_the_browser_knows_it() {
+    needs_chromium();
+    let (mut h, port) = guarded();
+    let site = format!("http://127.0.0.1:{port}");
+    let page = h.ok("open", json!({"url": format!("{site}/login")}));
+    let pass = ref_of(&page, "textbox \"Pass\"");
+    let good = h.expect(Reason::Done, "field", json!({"ref": pass}));
+    assert_eq!(good.media.len(), 1);
+    let field = &good.facts["field"];
+    // Not over TLS, which is all that is wrong with it.
+    let expected = json!({"site": site, "url": format!("{site}/login"), "secure": false, "password": true,
+        "visible": true, "covered": null, "sends": [site], "box": field["box"], "view": field["view"]});
+    assert_eq!(field, &expected);
+
+    let page = h.ok("open", json!({"url": format!("{site}/logins")}));
+    let mut told = |name: &str| {
+        let reply = h.expect(Reason::Done, "field", json!({"ref": ref_of(&page, name)}));
+        reply.facts["field"].clone()
+    };
+    assert_eq!(told("\"Covered\"")["covered"], "<b> \"Coupon\"");
+    assert_eq!(told("\"Faint\"")["visible"], false);
+    assert_eq!(told("\"Plain\"")["password"], false);
+    let elsewhere = format!("http://localhost:{port}");
+    assert_eq!(told("\"Away\"")["sends"], json!([site, elsewhere]));
+    // The form is around the component the field is a part of.
+    assert_eq!(told("\"Part\"")["sends"], json!([elsewhere]));
+    // In a frame of another site, and in one of the page's own.
+    let framed = page
+        .lines()
+        .filter(|line| line.contains("textbox \"Pass\""));
+    let framed: Vec<_> = framed.map(|line| ref_of(line, "Pass")).collect();
+    assert_eq!(framed.len(), 2);
+    for pass in framed {
+        let refused = h.expect(Reason::Refused, "field", json!({"ref": pass}));
+        assert!(refused.stopped.detail.contains("in a frame"));
+    }
+    // From the site, but in a sandbox, and so not of it.
+    let page = h.ok("open", json!({"url": format!("{site}/sandboxed")}));
+    let pass = ref_of(&page, "textbox \"Pass\"");
+    let refused = h.expect(Reason::Refused, "field", json!({"ref": pass}));
+    assert!(refused.stopped.detail.contains("of no site"));
+}
+
+#[test]
+fn a_secret_goes_only_into_the_field_that_was_looked_at() {
+    needs_chromium();
+    let (mut h, port) = guarded();
+    for change in ["Send", "Show", "Swap", "Move", "Push", "Turn", "Leave"] {
+        let given = h.asked(port, "/login?changes");
+        let page = h.ok("snapshot", json!({}));
+        let button = ref_of(&page, &format!("button \"{change}\""));
+        h.ok("click", json!({"ref": button}));
+        let filled = h.expect(Reason::Refused, "fill", given);
+        assert!(
+            filled.stopped.detail.contains("nothing was filled in"),
+            "{change}: {:?}",
+            filled.stopped
+        );
+        let page = h.ok("snapshot", json!({}));
+        assert!(!page.contains("Typed"), "{change}: {page}");
+    }
+    // Nor for another site than the one that was approved, or with the mark of another browser.
+    let mut other = h.asked(port, "/login?changes");
+    other["site"] = json!(format!("http://localhost:{port}"));
+    h.expect(Reason::Refused, "fill", other);
+    let given = h.asked(port, "/login?changes");
+    h.browser.as_mut().unwrap().stop();
+    h.asked(port, "/login?changes");
+    h.expect(Reason::Refused, "fill", given);
+}
+
+#[test]
+fn a_secret_that_was_filled_in_is_in_no_reply() {
+    needs_chromium();
+    let (mut h, port) = guarded();
+    let given = h.asked(port, "/login");
+    let sent = h.expect(Reason::Done, "fill", given.clone());
+    assert!(sent.view.contains("heading \"In\""), "{}", sent.view);
+    assert!(sent.view.matches("[secret]").count() >= 4, "{}", sent.view);
+    let mut said = vec![sent, h.expect(Reason::Refused, "fill", given)];
+    said.push(h.call("tabs", json!({})));
+    let refused = h.expect(Reason::Refused, "screenshot", json!({}));
+    assert!(refused.stopped.detail.contains("shows a secret"));
+    let page = h.ok("snapshot", json!({}));
+    let shown = h.expect(
+        Reason::Refused,
+        "field",
+        json!({"ref": ref_of(&page, "textbox \"Again\"")}),
+    );
+    assert!(shown.media.is_empty());
+    // A guess is told apart by nothing but the page.
+    let guess = h.expect(Reason::Done, "find", json!({"text": SECRET}));
+    assert_eq!(guess.facts["found"], 0);
+    assert!(
+        guess.stopped.detail.contains("horse"),
+        "{:?}",
+        guess.stopped
+    );
+    // Gone back to, it is out of the field.
+    h.call("back", json!({}));
+    let page = h.ok("snapshot", json!({}));
+    let show = h.ok("click", json!({"ref": ref_of(&page, "button \"Show\"")}));
+    assert!(!show.contains("[secret]"), "{show}");
+    h.ok("screenshot", json!({}));
+    // The browser's end is not that of what was given: a profile may outlive it.
+    h.browser.as_mut().unwrap().stop();
+    let query = "pass=made-up+horse/%223%22";
+    said.push(h.call(
+        "open",
+        json!({"url": format!("http://127.0.0.1:{port}/echo?{query}")}),
+    ));
+    said.last_mut().unwrap().trace.clear(); // It says what was asked.
+    say_no_secret(&said);
+}
+
+#[test]
+fn a_secret_does_not_stay_in_a_field() {
+    needs_chromium();
+    let (mut h, port) = guarded();
+    // What the page does with it, why `fill` stops, what it says of it, and how many dialogs that opens.
+    for (does, reason, why, dialogs) in [
+        ("keeps", Reason::Changed, "taken out again", 0),
+        ("swaps", Reason::Changed, "taken out again", 0),
+        ("resends", Reason::Changed, "Enter was not pressed", 0),
+        ("moves", Reason::Changed, "Enter was not pressed", 0),
+        ("alerts", Reason::Changed, "Wrong password", 1),
+        ("asks", Reason::Changed, "Caps lock?", 2),
+    ] {
+        let mut given = h.asked(port, &format!("/login?{does}"));
+        given["timeout_ms"] = json!(1500);
+        let started = Instant::now();
+        let filled = h.expect(reason, "fill", given);
+        assert!(
+            filled.stopped.detail.contains(why),
+            "{does}: {:?}",
+            filled.stopped
+        );
+        let mut said = vec![filled];
+        for left in (0..dialogs).rev() {
+            assert!(started.elapsed() < Duration::from_secs(5), "{does}");
+            assert!(said[0].stopped.detail.contains("still in the field"));
+            h.expect(Reason::Refused, "key", json!({"key": "a"}));
+            said.push(h.call("dialog", json!({})));
+            let more = said.last().unwrap().facts["dialog"].is_object();
+            assert_eq!(more, left > 0, "{does}");
+        }
+        let page = h.ok("snapshot", json!({}));
+        let show = ref_of(&page, "button \"Show\"");
+        let shown = h.expect(Reason::Done, "click", json!({"ref": show}));
+        let page = h.expect(Reason::Done, "snapshot", json!({}));
+        let pass = page.view.lines().find(|line| line.contains("\"Pass\""));
+        let pass = pass.unwrap();
+        assert!(!pass.contains("[secret]"), "{does}: {pass}");
+        said.extend([shown, page]);
+        say_no_secret(&said);
+    }
+    // While a dialog keeps one in its field, no other tab takes another.
+    let given = h.asked(port, "/login?alerts");
+    h.expect(Reason::Changed, "fill", given.clone());
+    let login = json!({"url": format!("http://127.0.0.1:{port}/login"), "new_tab": true});
+    let pass = ref_of(&h.ok("open", login), "textbox \"Pass\"");
+    let mut other = given;
+    other["mark"] = h.expect(Reason::Done, "field", json!({"ref": pass})).facts["mark"].clone();
+    let refused = h.expect(Reason::Refused, "fill", other);
+    assert!(refused.stopped.detail.contains("another tab"));
+    h.ok("tab", json!({"id": "t1"}));
+    h.expect(Reason::Done, "dialog", json!({}));
+    // One the page sends by itself is as good as sent.
+    let given = h.asked(port, "/login?sends");
+    let sent = h.expect(Reason::Done, "fill", given);
+    assert!(sent.view.contains("heading \"In\""), "{}", sent.view);
+}
+
+#[test]
+fn a_fill_that_fails_says_that_the_secret_may_have_been_used() {
+    needs_chromium();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let profile = test_dir();
+    let needle = profile.path().display().to_string();
+    let mut h = Harnessed::new(json!({"secrets": true, "profile": needle}));
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    // A page that asks its server for something as it is typed in, and does nothing else until that answers.
+    serve_on(listener, move |_, path| {
+        match path {
+            "/hold" => drop(held.lock().unwrap().recv()),
+            "/die" => {
+                let kill = std::process::Command::new("pkill")
+                    .args(["-KILL", "-f", &needle])
+                    .status();
+                assert!(kill.unwrap().success());
+            }
+            _ => {}
+        }
+        let asks = path.trim_start_matches("/on");
+        let body = format!(
+            "<input type=\"password\" id=\"pass\" aria-label=\"Pass\" oninput=\"const got = new XMLHttpRequest(); \
+             if (value) {{ got.open('GET', '{asks}', false); got.send() }}\">\
+             <button onclick=\"pass.type = 'text'\">Show</button>"
+        );
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let mut given = h.asked(port, "/on/hold");
+    given["timeout_ms"] = json!(1000);
+    let busy = h.expect(Reason::Bound, "fill", given);
+    for says in ["may have been used", "yet to be taken out"] {
+        assert!(
+            busy.stopped.detail.contains(says),
+            "{says}: {:?}",
+            busy.stopped
+        );
+    }
+    release.send(()).unwrap();
+    // Taken out before anything else is done there.
+    let page = h.ok("snapshot", json!({}));
+    let shown = h.ok("click", json!({"ref": ref_of(&page, "button \"Show\"")}));
+    assert!(!shown.contains("[secret]"), "{shown}");
+
+    let given = h.asked(port, "/on/die");
+    let died = h.expect(Reason::Error, "fill", given);
+    assert!(
+        died.stopped.detail.contains("may have been used"),
+        "{:?}",
+        died.stopped
+    );
+    say_no_secret(&[busy, died]);
 }
