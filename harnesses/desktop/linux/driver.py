@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import select
 import signal
 import sys
 import time
@@ -19,7 +20,9 @@ ctypes.CDLL(None).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
 
 # Never share the protocol socket with a desktop application or library diagnostics.
 source = os.fdopen(os.dup(0), "rb")
-sink = os.fdopen(os.dup(1), "wb")
+sink = os.fdopen(os.dup(0), "wb")
+# The daemon's word that nobody waits for the request under way: see `Gone` in bridge.rs.
+gone = os.dup(1)
 with open(os.devnull, "r+b") as null:
     os.dup2(null.fileno(), 0)
     os.dup2(null.fileno(), 1)
@@ -47,6 +50,11 @@ lapsed = False
 dialog_told = False
 browser_view = False
 RAW_ACTIONS = {"move", "click", "drag", "scroll", "page", "key", "insert"}
+
+
+def over(seconds=0):
+    """Whether nobody waits for this request any more, or no longer does within these seconds."""
+    return bool(select.select([gone], [], [], seconds)[0])
 
 
 def load(name):
@@ -195,7 +203,8 @@ def wait_for(args):
             if info is None:
                 return {"reason": "bound", "detail": "focus unavailable, use state or screenshot"}
             return {"reason": "bound", "facts": info, "detail": "wait expired"}
-        time.sleep(min(remaining, .1 if visual_wait else .25))
+        if over(min(remaining, .1 if visual_wait else .25)):
+            return {"reason": "bound", "detail": "nobody waits any more"}
 
 
 def active():
@@ -447,6 +456,8 @@ def raw(cmd, args, insert_deadline):
                 raise TargetChanged("terminal output changed, take a new screenshot")
         if active() != foreground:
             raise TargetChanged("active window changed, take a new screenshot")
+        if over():
+            raise ValueError("nobody waits for this any more")
 
     if keys and not managed:
         return dev.chord(keys, verify)
@@ -454,12 +465,13 @@ def raw(cmd, args, insert_deadline):
         # It asks once it knows the keys to press, and again while it types.
         return dev.insert(args["text"], submit=args.get("submit", False), foreground=foreground,
                           validate=lambda **typing: check_field(**typing) if typing else verify(),
-                          deadline=insert_deadline)
+                          deadline=insert_deadline, over=over)
     verify()
     if cmd == "insert":
         options = {"role": field.role} if direct and field else {}
         return dev.insert(args["text"], submit=args.get("submit", False), foreground=foreground,
-                          validate=check_field if field else None, deadline=insert_deadline, **options)
+                          validate=check_field if field else None, deadline=insert_deadline, over=over,
+                          **options)
     if keys:
         return dev.chord(keys, **({"target": foreground["id"]} if backend == "x11" else {}))
     dev.move(x, y)
@@ -471,6 +483,9 @@ def raw(cmd, args, insert_deadline):
                 up.callback(dev.button, "left", False)
                 dev.button("left", True)
                 for i in range(1, 13):
+                    if over():
+                        dev.move(x, y)  # Nothing is dropped on the way.
+                        raise InterruptedError
                     dev.move(x + (tx-x)*i//12, y + (ty-y)*i//12)
                     time.sleep(.02)  # A toolkit starts a drag, and finds its target, from motion over time.
             elif cmd == "scroll":
@@ -480,7 +495,9 @@ def raw(cmd, args, insert_deadline):
                 dev.scroll(dx*n, dy*n)
             elif cmd == "click":
                 button = args.get("button", "left")
-                for _ in range(2 if args.get("double") else 1):
+                for i in range(2 if args.get("double") else 1):
+                    if i and over():
+                        raise InterruptedError
                     with contextlib.ExitStack() as press:
                         press.callback(dev.button, button, False)
                         dev.button(button, True)
@@ -591,7 +608,7 @@ def state():
 def close_windows(requested):
     if not managed or allowed:
         raise ValueError("native close unavailable in this session")
-    facts = targets["close_windows"](display(), windows, requested)
+    facts = targets["close_windows"](display(), windows, requested, over)
     reset()
     incomplete = bool(facts["pending"] or facts["skipped"])
     response = action_result(facts, incomplete)

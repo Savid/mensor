@@ -192,6 +192,13 @@ class WaylandTest(unittest.TestCase):
                            submit=True, deadline=15)
         self.assertEqual(sent, [True, False])
 
+    def test_insert_stops_between_pairs_once_nobody_waits(self):
+        dev, sent = self.device()
+        with self.assertRaisesRegex(RuntimeError, "partially sent, Return withheld"):
+            dev.insert("abcdef", foreground={"window": "w"}, validate=Mock(), submit=True, over=lambda: len(sent) == 6)
+        self.assertEqual([key for key, down in sent if down], ["a", "b", "c"])
+        self.assertEqual(len(sent), 6)
+
     def test_insert_rejects_unsafe_input_before_typing(self):
         for options, text, validate in (
                 (dict(private=False, read_only=True), "ok", Mock()), (dict(private=False), "ok", None),

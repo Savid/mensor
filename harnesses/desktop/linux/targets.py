@@ -78,7 +78,7 @@ def watch_browser(entry, request, active, browser):
     return last
 
 
-def close_windows(manager, observed, requested):
+def close_windows(manager, observed, requested, over=lambda: False):
     """Stop on the first unconfirmed close. Never act on a newly opened window."""
     if not requested or len(requested) != len(set(requested)):
         raise ValueError("choose distinct window IDs from state")
@@ -99,7 +99,7 @@ def close_windows(manager, observed, requested):
         try:
             if i:
                 rows = {w["id"]: w for w in manager.windows()}
-            if (not eligible(ident, rows) or time.monotonic() >= deadline
+            if (not eligible(ident, rows) or over() or time.monotonic() >= deadline
                     or any(w.get("kind") == "dialog" and w["id"] not in observed for w in rows.values())):
                 facts["skipped"] = requested[i:]
                 break

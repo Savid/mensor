@@ -136,7 +136,8 @@ class _Direct:
         except RuntimeError as e:
             raise RuntimeError(f"{e}. The chord may be sent, inspect the screen before trying again") from None
 
-    def insert(self, text, *, foreground, submit=False, validate=None, role=None, deadline=float("inf")):
+    def insert(self, text, *, foreground, submit=False, validate=None, role=None, deadline=float("inf"),
+               over=lambda: False):
         # Offering a selection exposes it to every client, even before paste.
         # Require a positively identified text field and never offer commands.
         can_paste = not submit and validate is not None and role in ("entry", "text")
@@ -156,7 +157,7 @@ class _Direct:
                 current = dict(current, title=foreground["title"])
             if not foreground["id"] or current != foreground:
                 raise ValueError("active window changed, check the result before retrying")
-            if time.monotonic() >= deadline:
+            if over() or time.monotonic() >= deadline:
                 raise ValueError("insert time budget exhausted")
 
         def paste():

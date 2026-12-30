@@ -615,7 +615,8 @@ class Wayland:
                 raise ValueError("Caps Lock is on, so letters would come out wrong")
         return [strokes[Gdk.unicode_to_keyval(ord(char))] for char in text]
 
-    def insert(self, text, *, foreground, submit=False, validate=None, deadline=float("inf")):
+    def insert(self, text, *, foreground, submit=False, validate=None, deadline=float("inf"),
+               over=lambda: False):
         if self.read_only or not foreground or not validate:
             raise ValueError("insert needs a verified input target")
         if not text or not all(" " <= char <= "~" for char in text):
@@ -636,12 +637,12 @@ class Wayland:
                     check()
                 for symbols in line[start:start + 32]:
                     # Check only between complete down/up pairs.
-                    if time.monotonic() >= deadline:
+                    if over() or time.monotonic() >= deadline:
                         raise TimeoutError
                     self._press(symbols)
             time.sleep(.04)
             check(submit)
-            if submit and time.monotonic() >= deadline:
+            if submit and (over() or time.monotonic() >= deadline):
                 raise TimeoutError
         except Exception:
             raise RuntimeError("text may be partially sent" + (", Return withheld" if submit else "")

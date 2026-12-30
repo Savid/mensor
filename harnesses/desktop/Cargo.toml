@@ -10,6 +10,8 @@ publish.workspace = true
 
 [dependencies]
 harness-kit.workspace = true
+# poll(2), to wait for the helper and for a caller that goes at once.
+rustix = { workspace = true, features = ["std", "event"] }
 serde.workspace = true
 serde_json.workspace = true
 
