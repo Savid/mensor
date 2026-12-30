@@ -4,14 +4,19 @@
 //! The job is the hand's whole session, not each command: launchd takes a
 //! tenth of a second or more to start one and as long to remove it, and a
 //! command's leftovers live as long as the hand anyway. It starts with the
-//! hand's first command. Its program, `keeper.sh`, starts every command.
+//! hand's first command. Its program, `keeper.sh`, starts every command, and
+//! ends all they left running when it sees that the hand is gone, however
+//! that came to be.
 //!
 //! launchd starts the job, so it has none of the hand's environment, and
 //! what is in a job's file or arguments any process of the user can read.
 //! The hand's environment, less what is hidden, goes to each command through
 //! a pipe in the job's folder, which only the user can enter, and is never
-//! written to disk. A command has launchd's umask and limits, not the
-//! hand's, and no variable whose name bash cannot export.
+//! written to disk. So do its umask and soft limits. A variable whose name
+//! bash cannot export is left out.
+//!
+//! What a command left running is this user's as well, and can read and
+//! answer in these pipes: a command's result is as good as those before it.
 
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
@@ -20,17 +25,18 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use coalition::Job;
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::sys::stat::Mode;
-use nix::unistd::mkfifo;
+use nix::unistd::{geteuid, mkfifo};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 use tokio::net::{UnixStream, unix::pipe};
+use tokio::runtime::Handle;
 use tokio::sync::Mutex;
-use tokio::task::spawn_blocking;
+use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::timeout;
 
 /// What this kind of job is labelled with.
@@ -38,6 +44,10 @@ const LABEL: &str = "mensor.commands";
 
 /// How long the job may take to start a command.
 const START: Duration = Duration::from_secs(20);
+
+/// Prints what gives another bash this one's umask and soft limits.
+const SETTINGS: &str = r#"echo "umask $(umask)"
+for limit in c d f l n s t u v; do echo "ulimit -S -$limit $(ulimit -S -$limit)"; done"#;
 
 /// Variables bash keeps for itself and refuses to have set, and those that
 /// follow from the directory.
@@ -52,11 +62,13 @@ const KEPT: [&str; 8] = [
     "UID",
 ];
 
-/// The job that runs a hand's commands, which every copy of a
-/// [`Commands`](super::Commands) shares, ended with all it started when the
-/// last copy is dropped.
+/// The jobs that run a hand's commands, which every copy of a
+/// [`Commands`](super::Commands) shares, ended with all they started when
+/// the last copy is dropped. New commands go to the last job. Another is
+/// before it only if its program was killed or did not answer, and is kept
+/// for what its commands left running.
 #[derive(Debug, Default)]
-pub(super) struct Started(Mutex<Option<Arc<Session>>>);
+pub(super) struct Started(Mutex<Vec<Arc<Session>>>);
 
 impl Started {
     /// Starts `command` with bash in `directory`, in a process group of its
@@ -73,40 +85,37 @@ impl Started {
                 format!("{} is not a directory", directory.display()),
             ));
         }
-        let script = script(command, directory, hidden, std::env::vars_os())?;
         let session = self.session().await?;
+        let variables = std::env::vars_os();
+        let script = script(command, directory, hidden, variables, &session.settings)?;
         // On a task of its own: if this call is dropped, the command is
         // still seen to start, and so is killed.
-        let started = tokio::spawn(Arc::clone(&session).run(script)).await;
-        let started = started.map_err(io::Error::other).flatten();
-        if started.is_err() {
-            // It may yet start: end the job, once nothing else runs in it.
-            let mut current = self.0.lock().await;
-            if current
-                .as_ref()
-                .is_some_and(|now| Arc::ptr_eq(now, &session))
-            {
-                *current = None;
-            }
-        }
-        started
+        let started = tokio::spawn(session.run(script)).await;
+        started.map_err(io::Error::other).flatten()
     }
 
-    /// The job, started if there is none or its program was killed.
+    /// The job for the next command, started if there is none.
     async fn session(&self) -> io::Result<Arc<Session>> {
-        let mut current = self.0.lock().await;
-        if let Some(session) = current.as_ref().filter(|now| now.job().is_running()) {
+        let mut sessions = self.0.lock().await;
+        if let Some(session) = sessions.last().filter(|last| last.answers()) {
             return Ok(Arc::clone(session));
         }
-        let old = current.take();
-        let session = spawn_blocking(move || {
-            drop(old);
-            Session::start()
-        });
-        let session = Arc::new(session.await.map_err(io::Error::other)??);
-        *current = Some(Arc::clone(&session));
+        let session = spawn_blocking(Session::start).await;
+        let session = Arc::new(session.map_err(io::Error::other)??);
+        sessions.push(Arc::clone(&session));
         Ok(session)
     }
+}
+
+/// Runs `work`, which may block, off the thread this is called on. A
+/// runtime that is shutting down drops it instead: a [`Job`] in it is ended
+/// then too.
+fn aside(work: impl FnOnce() + Send + 'static) -> Option<JoinHandle<()>> {
+    if let Ok(runtime) = Handle::try_current() {
+        return Some(runtime.spawn_blocking(work));
+    }
+    work();
+    None
 }
 
 #[derive(Debug)]
@@ -116,7 +125,11 @@ struct Session {
     /// Both ends of `commands`: the job's program reads on until the hand
     /// closes them, and a write fails when it is gone rather than signal.
     commands: (File, File),
+    /// The hand's umask and soft limits, as bash sets them.
+    settings: Vec<u8>,
     next: AtomicU64,
+    /// Whether it once did not start a command in time.
+    stuck: AtomicBool,
 }
 
 impl Session {
@@ -129,6 +142,11 @@ impl Session {
                 tracing::warn!(%error, "what an earlier hand's commands left running may still be");
             }
         }
+        let settings = std::process::Command::new("/bin/bash")
+            .args(["-c", SETTINGS])
+            .env_clear()
+            .output()?
+            .stdout;
         let mut commands = None;
         let job = Job::start(&jobs, LABEL, |folder| {
             let pipe = folder.join("commands");
@@ -143,13 +161,20 @@ impl Session {
                 include_str!("keeper.sh").into(),
                 "mensor".into(),
                 folder.into(),
+                coalition::END.into(),
             ])
         })?;
         Ok(Self {
             job: Some(job),
             commands: commands.ok_or_else(|| io::Error::other("the job has no pipe"))?,
+            settings,
             next: AtomicU64::new(0),
+            stuck: AtomicBool::new(false),
         })
+    }
+
+    fn answers(&self) -> bool {
+        !self.stuck.load(Ordering::Relaxed) && self.job().is_running()
     }
 
     fn job(&self) -> &Job {
@@ -178,28 +203,36 @@ impl Session {
         (&self.commands.1).write_all(format!("{number}\n").as_bytes())?;
 
         let mut status = BufReader::new(status).lines();
-        let begun = async {
-            tokio::try_join!(input.write_all(&script), begun(&mut status)).map(|((), group)| group)
+        let late = || io::Error::new(io::ErrorKind::TimedOut, "the job did not start the command");
+        let Ok(group) = timeout(START, begun(&mut status)).await else {
+            // Without its script, what may yet start does nothing.
+            self.stuck.store(true, Ordering::Relaxed);
+            return Err(late());
         };
-        let group = timeout(START, begun).await.map_err(|_| {
-            io::Error::new(io::ErrorKind::TimedOut, "the job did not start the command")
-        })??;
-        drop(held);
-        drop(input);
-        Ok(Running {
+        let running = Running {
+            group: group?,
             session: self,
-            group,
             status,
             output: Some((out, err)),
             armed: true,
-        })
+        };
+        // The command runs once its script is whole. Dropped before, it is
+        // killed.
+        let sent = timeout(START, input.write_all(&script)).await;
+        sent.map_err(|_| late())??;
+        drop((held, input));
+        Ok(running)
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Some(Err(error)) = self.job.take().map(Job::end) {
-            tracing::warn!(%error, "what the hand's commands left running may still be");
+        if let Some(job) = self.job.take() {
+            aside(move || {
+                if let Err(error) = job.end() {
+                    tracing::warn!(%error, "what the hand's commands left running may still be");
+                }
+            });
         }
     }
 }
@@ -264,25 +297,36 @@ impl Running {
     /// killed with its group. A command that a signal ended alone has the
     /// code a shell gives it, 128 and the signal's number.
     pub(super) async fn wait(&mut self) -> io::Result<Option<i32>> {
-        loop {
-            let line = self.status.next_line().await?;
-            let exit = match line.as_deref() {
-                None => None,
-                Some(line) => match line.strip_prefix("exit ").map(str::parse) {
-                    Some(Ok(code)) => Some(code),
-                    _ => continue,
-                },
+        let exit = loop {
+            let Some(line) = self.status.next_line().await? else {
+                break None;
             };
-            self.armed = false;
-            return Ok(exit);
+            if let Some(Ok(code)) = line.strip_prefix("exit ").map(str::parse) {
+                break Some(code);
+            }
+        };
+        // Whatever ended the shell that tells its exit may have spared it.
+        if exit.is_none()
+            && let Some(killed) = self.end_group()
+        {
+            let _ = killed.await;
         }
+        self.armed = false;
+        Ok(exit)
     }
 
     /// Kills it and everything in its group.
     pub(super) fn kill(&self) {
-        if let Err(error) = self.session.job().kill_group(self.group) {
-            tracing::warn!(%error, "a command may still be running");
-        }
+        self.end_group();
+    }
+
+    fn end_group(&self) -> Option<JoinHandle<()>> {
+        let (session, group) = (Arc::clone(&self.session), self.group);
+        aside(move || {
+            if let Err(error) = session.job().kill_group(group) {
+                tracing::warn!(%error, "a command may still be running");
+            }
+        })
     }
 }
 
@@ -294,11 +338,15 @@ impl Drop for Running {
     }
 }
 
-/// Where the hands of this user keep their jobs' folders.
+/// Where the hands of this user keep their jobs' folders. `sudo` keeps the
+/// home of the user it is run by, so each user has one of its own there.
 fn jobs() -> io::Result<PathBuf> {
     let home = std::env::home_dir().filter(|home| home.is_absolute());
     let home = home.ok_or_else(|| io::Error::other("the hand has no home directory"))?;
-    Ok(home.join("Library/Application Support/mensor/commands"))
+    Ok(home.join(format!(
+        "Library/Application Support/mensor.commands.{}",
+        geteuid()
+    )))
 }
 
 fn fifo(path: &Path) -> io::Result<()> {
@@ -331,12 +379,14 @@ fn stream(mut pipe: File) -> io::Result<UnixStream> {
 }
 
 /// What the job runs for `command`: it leaves launchd's environment for
-/// `variables`, less those `hidden`, and enters `directory`.
+/// `variables`, less those `hidden`, takes `settings`, and enters
+/// `directory`.
 fn script(
     command: &str,
     directory: &Path,
     hidden: &[String],
     variables: impl Iterator<Item = (OsString, OsString)>,
+    settings: &[u8],
 ) -> io::Result<Vec<u8>> {
     if command.contains('\0') {
         return Err(io::Error::new(
@@ -356,7 +406,7 @@ fn script(
         script.extend(quoted(&value.into_vec()));
         script.push(b'\n');
     }
-    script.extend(b"cd ");
+    script.extend([b"{ ", settings, b"} 2>/dev/null\ncd "].concat());
     script.extend(quoted(directory.as_os_str().as_bytes()));
     // The shell that waits says on its own stderr what signal ended a
     // command, so that is kept from the command's.
@@ -393,7 +443,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_command_has_the_hands_variables_whatever_is_in_them_and_no_others() {
+    fn a_command_has_the_hands_settings_and_variables_and_no_others() {
         let odd = "it's $HOME `x` \"\\\n\u{e9} end\n";
         let variables = [
             ("ODD", odd),
@@ -402,13 +452,17 @@ mod tests {
             ("UID", "0"),
             ("PATH", "/usr/bin:/bin"),
         ];
+        let hand = format!("umask 027; ulimit -S -n 200; {SETTINGS}");
+        let settings = Command::new("/bin/bash").args(["-c", &hand]).output();
         let script = script(
-            "printf %s \"$ODD\"; /usr/bin/env | grep -cE 'SECRET|not-a-name|LAUNCHD'; exit 7",
+            "printf %s \"$ODD\"; /usr/bin/env | grep -cE 'SECRET|not-a-name|LAUNCHD'; \
+             umask; ulimit -S -n; exit 7",
             Path::new("/"),
             &["SECRET".into()],
             variables
                 .map(|(name, value)| (name.into(), value.into()))
                 .into_iter(),
+            &settings.unwrap().stdout,
         )
         .unwrap();
         let ran = Command::new("/bin/bash")
@@ -418,6 +472,11 @@ mod tests {
             .output()
             .unwrap();
         let said = String::from_utf8(ran.stdout).unwrap();
-        assert_eq!(said, format!("{odd}0\nexit 7\n"), "{:?}", ran.stderr);
+        assert_eq!(
+            said,
+            format!("{odd}0\n0027\n200\nexit 7\n"),
+            "{:?}",
+            ran.stderr
+        );
     }
 }

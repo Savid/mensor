@@ -18,30 +18,39 @@ die with it. Still open:
 - a process of the same user already running, which can catch a binary as
   it starts;
 - jobs left by a hand killed with SIGKILL, or that a command put in a
-  session of their own, as `setsid` does (on macOS, see below);
+  session of their own, as `setsid` does (not on macOS, see below);
 - root with `CAP_SYS_PTRACE`, and macOS, where a process can read its
   user's other processes' environments;
 - whatever holds the variables around mensor: a shell script, an init such
   as tini, a `docker exec` shell.
 
-On macOS a hand's commands run in a temporary launchd job of its own,
-started with the first command and removed as the hand ends. The hand then
-kills whatever that job started, detached or not, which it tells by the
-job's *coalition*, a mark macOS gives every process and only root can
-change. The next hand of the same user to run a command does the same for
-one killed with SIGKILL. The hand's environment reaches a command through a
-private pipe, never the job's file, its arguments or launchd's record of it.
-Reading a coalition is a private call of Apple's: on a macOS where it is
-missing or answers oddly, commands are refused. Not ended:
+On macOS, 14.2 or later, a hand's commands are supported for a person
+logged in at the Mac's screen who starts the hand there, in Terminal or from
+an app. They run in a temporary launchd job of the hand's own, started with
+the first command and removed as the hand ends. The hand then kills whatever
+that job started, detached or not, which it tells by the job's *coalition*,
+a mark macOS gives every process and only root can change. If the hand is
+killed, the job does this itself, and the next hand to run a command removes
+the job. The hand's environment reaches a command through a private pipe,
+never the job's file, its arguments or launchd's record of it. What an
+earlier command left running can read that pipe, and answer in a later
+command's place. Reading a coalition is a private call of Apple's: on a
+macOS where it is missing or answers oddly, commands are refused. Not ended:
 
 - work a command hands to another service, such as `open`, `launchctl`,
   `at` or Docker;
 - processes of another user, such as root's through `sudo`: the hand logs
   that they are left;
-- a program that forks and exits faster than processes can be listed.
+- a program that forks and exits faster than processes can be listed;
+- a hand killed after a command killed `bash`, the job's own program, until
+  the next hand runs a command.
 
-A command there is a child of launchd's and not of the app that holds the
-hand, so macOS may ask about, or refuse, files that app was allowed.
+A command there is launchd's child and not that of Terminal, or whichever
+app holds the hand, so it has none of the privacy access that app was given.
+macOS may ask on behalf of `bash`, or refuse, when a command reads a
+protected folder such as Documents or Desktop, or reaches another device on
+the [local network](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy),
+from which it exempts Terminal's own commands but no launchd agent's.
 
 ## Harnesses
 

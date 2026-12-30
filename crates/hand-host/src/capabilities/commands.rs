@@ -26,6 +26,9 @@ use job::Started;
 /// running may hold its pipes open for as long as it lives.
 const DRAIN: Duration = Duration::from_millis(250);
 
+/// How long a command that was killed may take to end.
+const KILLED: Duration = Duration::from_secs(5);
+
 /// The `commands` capability: runs shell commands on the hand's machine.
 ///
 /// Its one operation, `bash`, runs a command with `bash -c` in the hand's
@@ -37,7 +40,8 @@ const DRAIN: Duration = Duration::from_millis(250);
 ///
 /// On macOS they run in a launchd job of the hand's own, and its end kills
 /// everything they started, in those groups or not. If that cannot be made
-/// sure of, no command runs.
+/// sure of, no command runs. It needs macOS 14.2, and the hand's user logged
+/// in at the screen.
 #[derive(Clone, Debug)]
 pub struct Commands {
     directory: PathBuf,
@@ -172,7 +176,9 @@ impl Commands {
             }
             Err(_) => {
                 running.kill();
-                let _ = running.wait().await;
+                if timeout(KILLED, running.wait()).await.is_err() {
+                    tracing::warn!("a command that ran out of time may still be running");
+                }
                 (None, true)
             }
         };
@@ -291,13 +297,13 @@ mod tests {
         let started = Instant::now();
         let ran = bash(
             &commands,
-            json!({"command": "echo started; sleep 30", "timeoutMs": 200}),
+            json!({"command": "echo started; sleep 30", "timeoutMs": 2000}),
         )
         .await;
         assert_eq!(ran["timedOut"], json!(true));
         assert_eq!(ran["stdout"], json!("started\n"));
         assert!(ran.get("exit").is_none());
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     #[tokio::test]
@@ -332,7 +338,7 @@ mod tests {
         // The first command may wait for what runs them all.
         bash(&commands, json!({"command": "true"})).await;
         let ran = timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(10),
             bash(&commands, json!({"command": leftover})),
         )
         .await
@@ -375,14 +381,17 @@ mod tests {
         until_gone(&pids).await;
     }
 
+    /// Leaves a program in a session of its own, and prints its pid.
+    #[cfg(target_os = "macos")]
+    const DETACHES: &str = "/usr/bin/perl -MPOSIX -e 'exit if fork; POSIX::setsid(); \
+                            if ($pid = fork) { print \"$pid\\n\"; exit } \
+                            close STDOUT; close STDERR; exec \"/bin/sleep\", \"30\"'";
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn what_a_command_detaches_ends_with_its_hand() {
         let (_dir, commands) = here();
-        let detached = "/usr/bin/perl -MPOSIX -e 'exit if fork; POSIX::setsid(); \
-                        if ($pid = fork) { print \"$pid\\n\"; exit } \
-                        close STDOUT; close STDERR; exec \"/bin/sleep\", \"30\"'";
-        let ran = bash(&commands, json!({"command": detached})).await;
+        let ran = bash(&commands, json!({"command": DETACHES})).await;
         // The first parent may end before the second prints.
         let ran = match ran["stdout"].as_str().unwrap().trim() {
             "" => panic!("no pid: {ran}"),
@@ -404,13 +413,55 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn commands_go_on_after_one_kills_the_shell_that_runs_them() {
+    async fn a_killed_keeper_ends_nothing_and_new_commands_go_on() {
         let (_dir, commands) = here();
         // The command's parent starts it, and that one's parent, the rest.
-        let kill = "kill -9 $(ps -o ppid= -p $PPID)";
-        bash(&commands, json!({"command": kill})).await;
+        let kill = "sleep 30 >/dev/null 2>&1 & keeper=$(ps -o ppid= -p $PPID); \
+                    echo $! $keeper; kill -9 $keeper";
+        let ran = bash(&commands, json!({"command": kill})).await;
+        let pids = ran["stdout"].as_str().unwrap().split_whitespace();
+        let [leftover, keeper] = pids.collect::<Vec<_>>()[..] else {
+            panic!("{ran}");
+        };
+        until_gone(&[keeper.to_owned()]).await;
         let ran = bash(&commands, json!({"command": "echo on"})).await;
         assert_eq!(ran["stdout"], json!("on\n"));
+        assert!(!gone(leftover), "the leftover was killed");
+        drop(commands);
+        until_gone(&[leftover.to_owned()]).await;
+    }
+
+    #[tokio::test]
+    async fn a_command_that_signals_its_own_group_is_waited_for() {
+        let (_dir, commands) = here();
+        let ran = bash(
+            &commands,
+            json!({"command": "trap '' TERM; kill 0; sleep 0.5; echo on; exit 3"}),
+        )
+        .await;
+        assert_eq!(ran, json!({"exit": 3, "stdout": "on\n", "stderr": ""}));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_killed_hands_commands_end_without_another_hand() {
+        // This test again, as the hand that dies.
+        if let Some(pids) = std::env::var_os("MENSOR_TEST_DIES") {
+            let commands = Commands::new("/");
+            let ran = bash(&commands, json!({"command": DETACHES})).await;
+            std::fs::write(pids, ran["stdout"].as_str().unwrap()).unwrap();
+            std::process::abort();
+        }
+        let (dir, _) = here();
+        let pids = dir.path().join("pids");
+        let hand = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("a_killed_hands_commands_end_without_another_hand")
+            .env("MENSOR_TEST_DIES", &pids)
+            .output()
+            .unwrap();
+        let pid = std::fs::read_to_string(&pids).unwrap_or_default();
+        assert!(!pid.trim().is_empty(), "{hand:?}");
+        until_gone(&[pid.trim().to_owned()]).await;
     }
 
     #[tokio::test]

@@ -141,6 +141,7 @@ test-macos-commands:
 	cargo clippy -p coalition -p mensor-hand-host --all-targets --locked -- -D warnings
 	cargo test -p coalition --locked
 	cargo test -p mensor-hand-host --lib --locked commands
+	cargo test -p mensor --test run --locked a_signal_stops
 
 .PHONY: test-desktop
 test-desktop: ## Exercise desktop-harness on disposable Wayland and X11 desktops in Docker

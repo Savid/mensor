@@ -55,19 +55,13 @@ impl Drop for Started {
 }
 
 /// When the process `pid` started, in clock ticks since boot, if it is
-/// there.
-#[cfg(target_os = "linux")]
+/// there and `/proc` tells.
 fn started(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (_, fields) = stat.rsplit_once(')')?;
     // After the name: the state, the field numbered 3, then on to the
     // start, numbered 22.
     fields.split_whitespace().nth(19)?.parse().ok()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn started(_: u32) -> Option<u64> {
-    None
 }
 
 impl Started {

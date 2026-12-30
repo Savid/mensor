@@ -110,7 +110,7 @@ fn signal_token() -> io::Result<SignalToken> {
     if found.is_null() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "this macOS has no proc_signal_with_audittoken",
+            "this needs macOS 14.2 or later",
         ));
     }
     // SAFETY: it is a function of this type in the SDK's libproc.h.

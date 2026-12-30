@@ -209,7 +209,6 @@ async fn a_delete_the_store_committed_is_done_though_its_file_takes_no_write() {
 }
 
 /// A Messages API whose model asks for `command` once, then ends its turn.
-#[cfg(target_os = "linux")]
 async fn model(command: &'static str) -> String {
     let answer = move |axum::Json(body): axum::Json<Value>| async move {
         let usage = json!({"input_tokens": 1, "output_tokens": 1});
@@ -229,7 +228,6 @@ async fn model(command: &'static str) -> String {
 
 /// `mensor run` whose model asks for `command` once, with fake credentials:
 /// the process, and the history of its mind once the model has its answer.
-#[cfg(target_os = "linux")]
 async fn run_once(command: &'static str, work: &std::path::Path) -> (Running, String) {
     let base = model(command).await;
     let listen = listen();
@@ -240,6 +238,8 @@ async fn run_once(command: &'static str, work: &std::path::Path) -> (Running, St
             ("ANTHROPIC_API_KEY", "fake-model-key"),
             ("ANTHROPIC_BASE_URL", &base),
             ("MENSOR_TOKEN", "fake-host-token"),
+            // Where a Mac's hand keeps its job's folder.
+            ("HOME", work.to_str().unwrap()),
         ],
     );
     let (client, main) = (client(), format!("http://{listen}/v1/minds/main"));
@@ -284,16 +284,17 @@ async fn a_command_cannot_read_the_credentials_of_the_mensor_run_it_runs_in() {
     assert!(!history.contains("fake-host-token"), "{history}");
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn what_a_command_leaves_running_ends_with_the_mensor_run_a_signal_stops() {
-    let work = tempfile::tempdir().unwrap();
-    let (mut running, history) = run_once(common::LEAVES, work.path()).await;
-    let leftover = common::leftover(&history);
-    assert!(!common::gone(leftover), "{leftover} ended with its call");
+    for stop in [Running::terminate, Running::hang_up] {
+        let work = tempfile::tempdir().unwrap();
+        let (mut running, history) = run_once(common::LEAVES, work.path()).await;
+        let leftover = common::leftover(&history);
+        assert!(!common::gone(leftover), "{leftover} ended with its call");
 
-    assert!(running.terminate().success());
-    common::ends(leftover);
+        assert!(stop(&mut running).success());
+        common::ends(leftover);
+    }
 }
 
 #[cfg(target_os = "linux")]

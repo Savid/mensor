@@ -4,11 +4,12 @@
 
 use std::fs;
 use std::io;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use coalition::{Job, clear};
+use coalition::{END, Job, clear};
 
 const PREFIX: &str = "coalition-test";
 
@@ -119,7 +120,11 @@ fn a_clear_ends_the_jobs_of_a_dead_owner_only() {
 
     assert_eq!(clear(jobs.path(), "another-test").unwrap(), 0);
     assert_eq!(running(&left), 1);
-    assert_eq!(clear(jobs.path(), PREFIX).unwrap(), 1);
+    // One that cannot be entered is told of, and the rest are cleared.
+    let bad = jobs.path().join(format!("{PREFIX}.{}", "0".repeat(32)));
+    fs::DirBuilder::new().mode(0o000).create(&bad).unwrap();
+    let error = clear(jobs.path(), PREFIX).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
     assert_eq!(running(&left), 0);
     assert!(live.is_running());
     assert!(running(&kept) >= 1);
@@ -135,6 +140,47 @@ fn an_owner_that_dies() {
     said(job.folder(), "up");
     eventually("the program never ran", || running(&mark) == 1);
     std::process::abort();
+}
+
+#[test]
+fn a_jobs_own_program_ends_what_it_left() {
+    let jobs = tempfile::tempdir().unwrap();
+    let mark = mark(5);
+    let detached = DETACHED.replace("30", &mark);
+    // Which the job's own arguments do not hold.
+    let sleeps = format!("sleep {mark}");
+    fs::write(jobs.path().join("end"), END).unwrap();
+    let end = jobs.path().join("end");
+    let job = job(
+        jobs.path(),
+        &format!(
+            "{detached}; until [ -e on ]; do sleep 0.02; done; exec /usr/bin/perl '{}'",
+            end.display()
+        ),
+    )
+    .unwrap();
+    eventually("nothing was left", || running(&sleeps) == 1);
+    fs::write(job.folder().join("on"), "").unwrap();
+    eventually("it lived on", || running(&sleeps) == 0);
+    eventually("its end never ended", || !job.is_running());
+}
+
+#[test]
+#[ignore = "it needs sudo without a password, as CI's Mac has"]
+fn what_refuses_the_signal_is_told_once_and_removed() {
+    let jobs = tempfile::tempdir().unwrap();
+    let mark = mark(6);
+    let job = job(
+        jobs.path(),
+        &format!("sudo -n sh -c 'echo up > up; exec sleep {mark}'"),
+    )
+    .unwrap();
+    said(job.folder(), "up");
+    let ending = Instant::now();
+    let error = job.end().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+    assert!(ending.elapsed() < Duration::from_secs(3), "it was retried");
+    assert_eq!(clear(jobs.path(), PREFIX).unwrap(), 0);
 }
 
 #[test]

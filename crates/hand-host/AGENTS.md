@@ -13,7 +13,8 @@ the machine.
   hand.
   - On macOS (`src/capabilities/commands/job.rs`) the hand's commands run in
     one launchd job of its own, started with the first, and the hand's end
-    kills everything in that job's coalition, `setsid` or not. Nothing
+    kills everything in that job's coalition, `setsid` or not. Should the
+    hand be killed, the job's program does that. Nothing
     secret goes in the job's file or arguments: the environment goes through
     a pipe. If the coalition cannot be made out, no command runs: never fall
     back to a process group.

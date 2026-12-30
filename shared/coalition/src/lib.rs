@@ -12,6 +12,9 @@
 //! this refuses rather than guesses: a job whose coalition cannot be made
 //! out is not started, and an end that cannot be shown is an error.
 //!
+//! The user has to be logged in at the Mac's screen: the job belongs to that
+//! login, and is refused without one. The calls need macOS 14.2.
+//!
 //! Not covered: work handed to another service, which is in that service's
 //! coalition (`open`, `launchctl`, `at`, Docker); a process of another user,
 //! such as root's through `sudo`, which is reported and not killed; and a
@@ -31,15 +34,19 @@ use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-/// How long launchd may take over a request.
-const LAUNCHD: Duration = Duration::from_secs(20);
-/// How long an end may take before it is an error.
-const END: Duration = Duration::from_secs(5);
+/// A Perl program that kills everything in its own coalition but itself, for
+/// a job's program to end with, by `exec /usr/bin/perl -e`, once it sees that
+/// its owner is gone. It ends what the owner, killed, could not.
+pub const END: &str = include_str!("end.pl");
+
+/// How long launchd may take to start a job.
+const STARTING: Duration = Duration::from_secs(20);
+/// How long an end may take, launchd's part included, before it is an error.
+const ENDING: Duration = Duration::from_secs(4);
 /// How long killing one process group may take.
 const GROUP: Duration = Duration::from_secs(1);
-
-const SIGKILL: i32 = 9;
-const SIGCONT: i32 = 19;
+/// How long another may hold the jobs' folder.
+const HELD: Duration = Duration::from_secs(4);
 
 /// A program running as a launchd job of its own, ended with everything it
 /// started by [`Job::end`] or when this is dropped.
@@ -50,7 +57,7 @@ const SIGCONT: i32 = 19;
 #[derive(Debug)]
 pub struct Job {
     folder: PathBuf,
-    label: String,
+    service: String,
     keeper: sys::Process,
     ended: bool,
     _lock: File,
@@ -81,15 +88,13 @@ impl Job {
             let _still = lock_jobs(jobs)?;
             DirBuilder::new().mode(0o700).create(&folder)?;
             let lock = private(&folder.join("lock"))?;
-            lock.lock()?;
+            lock.try_lock()?;
             lock
         };
         let started = Self::launch(&folder, &label, lock, prepare);
         if started.is_err() {
             // The job was told nothing yet, so it alone can be running.
-            if remove(&label).is_ok() {
-                let _ = discard(&folder);
-            }
+            let _ = service(&folder, &label).and_then(|service| end(&folder, &service, None));
         }
         started
     }
@@ -105,32 +110,19 @@ impl Job {
         let file = folder.join("job.plist");
         private(&file)?.write_all(plist(label, &program).as_bytes())?;
 
-        // The job belongs where the user's own programs run, when they are
-        // logged in at the screen, and otherwise where their services do.
-        let user = fs::metadata(folder)?.uid();
-        let mut refused = String::new();
-        let accepted = ["gui", "user"].into_iter().any(|domain| {
-            let domain = format!("{domain}/{user}");
-            match launchctl(&["bootstrap".as_ref(), domain.as_ref(), file.as_os_str()]) {
-                Ok(answer) if answer.done => true,
-                Ok(answer) => {
-                    refused = answer.said;
-                    false
-                }
-                Err(error) => {
-                    refused = error.to_string();
-                    false
-                }
-            }
-        });
-        if !accepted {
+        let service = service(folder, label)?;
+        let (domain, _) = service.rsplit_once('/').unwrap_or_default();
+        let deadline = Instant::now() + STARTING;
+        let asked = ["bootstrap".as_ref(), domain.as_ref(), file.as_os_str()];
+        let answer = run(LAUNCHCTL, &asked, deadline)?;
+        if answer.code != Some(0) {
             return Err(io::Error::other(format!(
-                "launchd refused the job: {}",
-                refused.trim()
+                "launchd refused the job, which needs its user logged in at the Mac's screen: {}",
+                answer.said.trim()
             )));
         }
 
-        let keeper = keeper(label)?;
+        let keeper = keeper(&service, deadline)?;
         let own = i32::try_from(std::process::id())
             .map_err(io::Error::other)
             .and_then(sys::look)?
@@ -140,18 +132,18 @@ impl Job {
         }
         // Shows that the call that kills is there and answers. It takes no
         // signal 0, and going on is what the program does anyway.
-        if !sys::signal(&keeper, SIGCONT)? {
+        if !sys::signal(&keeper, libc::SIGCONT)? {
             return Err(odd("the job's process cannot be signalled"));
         }
         // Written under another name first, so that it is whole or absent.
         let part = folder.join("record.part");
         let mut record = private(&part)?;
-        writeln!(record, "{} {}", boot()?, keeper.coalition)?;
+        writeln!(record, "{} {}", boot(deadline)?, keeper.coalition)?;
         record.sync_all()?;
         fs::rename(&part, folder.join("record"))?;
         Ok(Self {
             folder: folder.to_owned(),
-            label: label.to_owned(),
+            service,
             keeper,
             ended: false,
             _lock: lock,
@@ -172,29 +164,29 @@ impl Job {
     ///
     /// # Errors
     ///
-    /// When some are left after a second, or it cannot be told.
+    /// When some are left after a second or refuse the signal, or it cannot
+    /// be told.
     pub fn kill_group(&self, group: i32) -> io::Result<()> {
-        sweep(self.keeper.coalition, Some(group), GROUP)
+        sweep(self.keeper.coalition, Some(group), Instant::now() + GROUP)
     }
 
     /// Kills everything the job started and removes the job.
     ///
     /// # Errors
     ///
-    /// When some of it is left after a few seconds, or it cannot be told.
-    /// The job's record is kept then, for [`clear`] to try again.
+    /// When some of it is left after a few seconds, or it cannot be told:
+    /// the job's record is kept then, for [`clear`] to try again. Also when
+    /// some of it refuses the signal, as root's does, but as that always
+    /// will, the job is removed.
     pub fn end(mut self) -> io::Result<()> {
         self.finish()
     }
 
     fn finish(&mut self) -> io::Result<()> {
-        if self.ended {
+        if std::mem::replace(&mut self.ended, true) {
             return Ok(());
         }
-        self.ended = true;
-        sweep(self.keeper.coalition, None, END)?;
-        remove(&self.label)?;
-        discard(&self.folder)
+        end(&self.folder, &self.service, Some(self.keeper.coalition))
     }
 }
 
@@ -214,31 +206,36 @@ impl Drop for Job {
 /// tried again.
 pub fn clear(jobs: &Path, prefix: &str) -> io::Result<usize> {
     let mut left = Vec::new();
+    let mut failed = None;
     {
         let _still = lock_jobs(jobs)?;
         for entry in fs::read_dir(jobs)? {
             let entry = entry?;
             let name = entry.file_name();
-            let label = name.to_str().filter(|name| is_label(name, prefix));
-            if let Some(label) = label
-                && entry.file_type()?.is_dir()
-                && let Some(lock) = abandoned(&entry.path())?
-            {
-                left.push((entry.path(), label.to_owned(), lock));
+            let Some(label) = name.to_str().filter(|name| is_label(name, prefix)) else {
+                continue;
+            };
+            match abandoned(&entry.path()) {
+                Ok(None) => {}
+                Ok(Some(lock)) => left.push((entry.path(), label.to_owned(), lock)),
+                Err(error) => {
+                    failed.get_or_insert((label.to_owned(), error));
+                }
             }
         }
     }
     let mut cleared = 0;
-    let mut failed = None;
     for (folder, label, _lock) in left {
         match clear_one(&folder, &label) {
             Ok(()) => cleared += 1,
             Err(error) => {
-                failed.get_or_insert(io::Error::new(error.kind(), format!("{label}: {error}")));
+                failed.get_or_insert((label, error));
             }
         }
     }
-    failed.map_or(Ok(cleared), Err)
+    failed.map_or(Ok(cleared), |(label, error)| {
+        Err(io::Error::new(error.kind(), format!("{label}: {error}")))
+    })
 }
 
 /// Takes the lock of a job whose owner is gone, or gives `None` if its
@@ -259,7 +256,8 @@ fn abandoned(folder: &Path) -> io::Result<Option<File>> {
 }
 
 fn clear_one(folder: &Path, label: &str) -> io::Result<()> {
-    match fs::read_to_string(folder.join("record")) {
+    let service = service(folder, label)?;
+    let coalition = match fs::read_to_string(folder.join("record")) {
         Ok(record) => {
             let (when, coalition) = record
                 .trim()
@@ -268,36 +266,43 @@ fn clear_one(folder: &Path, label: &str) -> io::Result<()> {
                 .ok_or_else(|| odd("the job's record cannot be read"))?;
             // An id is not used twice in one boot, and means nothing in
             // another, where none of the job's processes can be left.
-            if when == boot()? {
-                sweep(coalition, None, END)?;
-            }
+            (when == boot(Instant::now() + ENDING)?).then_some(coalition)
         }
         // Its owner died before it told the job to do anything.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
-    }
-    remove(label)?;
-    discard(folder)
+    };
+    end(folder, &service, coalition)
 }
 
-/// Removes a job's folder, its lock with it.
-fn discard(folder: &Path) -> io::Result<()> {
+/// Kills what is in `coalition`, removes the job, and then its folder.
+fn end(folder: &Path, service: &str, coalition: Option<u64>) -> io::Result<()> {
+    let deadline = Instant::now() + ENDING;
+    let swept = coalition.map_or(Ok(()), |coalition| sweep(coalition, None, deadline));
+    if let Err(error) = &swept
+        && error.kind() != io::ErrorKind::PermissionDenied
+    {
+        return swept;
+    }
+    remove(service, deadline)?;
+    // Its lock goes with it.
     let _still = lock_jobs(folder.parent().unwrap_or(folder))?;
-    fs::remove_dir_all(folder)
+    fs::remove_dir_all(folder)?;
+    swept
 }
 
 /// Kills what is in `coalition`, or in its process group `group`, until two
 /// looks in a row find nothing: a process that forked during the first may
-/// have left a child the list did not have.
-fn sweep(coalition: u64, group: Option<i32>, limit: Duration) -> io::Result<()> {
+/// have left a child the list did not have. What may not be killed is told
+/// once nothing else is left.
+fn sweep(coalition: u64, group: Option<i32>, deadline: Instant) -> io::Result<()> {
     let own = i32::try_from(std::process::id()).map_err(io::Error::other)?;
     if coalition == 0 || sys::look(own)?.is_none_or(|own| own.coalition == coalition) {
         return Err(odd("a coalition that is not a job's own is never killed"));
     }
-    let deadline = Instant::now() + limit;
     let mut empty = 0;
     loop {
-        let mut left = None;
+        let (mut left, mut refused) = (None, None);
         for pid in sys::pids()? {
             let Some(process) = sys::look(pid)? else {
                 continue;
@@ -305,15 +310,23 @@ fn sweep(coalition: u64, group: Option<i32>, limit: Duration) -> io::Result<()> 
             if process.coalition != coalition || group.is_some_and(|group| group != process.group) {
                 continue;
             }
-            left = Some(match sys::signal(&process, SIGKILL) {
-                Ok(_) => format!("process {pid} is still there"),
-                Err(error) => format!("process {pid} cannot be killed: {error}"),
-            });
+            match sys::signal(&process, libc::SIGKILL) {
+                Ok(_) => left = Some(format!("process {pid} is still there")),
+                Err(error) => {
+                    let kind = error.kind();
+                    let error = format!("process {pid} cannot be killed: {error}");
+                    if kind == io::ErrorKind::PermissionDenied {
+                        refused = Some(io::Error::new(kind, error));
+                    } else {
+                        left = Some(error);
+                    }
+                }
+            }
         }
         let Some(left) = left else {
             empty += 1;
             if empty == 2 {
-                return Ok(());
+                return refused.map_or(Ok(()), Err);
             }
             continue;
         };
@@ -325,15 +338,22 @@ fn sweep(coalition: u64, group: Option<i32>, limit: Duration) -> io::Result<()> 
     }
 }
 
-/// The process launchd runs as the job `label`. launchd names the same pid
+const LAUNCHCTL: &str = "/bin/launchctl";
+
+/// What launchd calls the job `label` whose folder is `folder`: a job of its
+/// user's login at the screen.
+fn service(folder: &Path, label: &str) -> io::Result<String> {
+    Ok(format!("gui/{}/{label}", fs::metadata(folder)?.uid()))
+}
+
+/// The process launchd runs as the job `service`. launchd names the same pid
 /// before and after it is looked at, and starts a job once, so the pid was
 /// the job's throughout.
-fn keeper(label: &str) -> io::Result<sys::Process> {
-    let deadline = Instant::now() + LAUNCHD;
+fn keeper(service: &str, deadline: Instant) -> io::Result<sys::Process> {
     loop {
-        if let Some(pid) = pid_of(label)?
+        if let Some(pid) = pid_of(service, deadline)?
             && let Some(process) = sys::look(pid)?
-            && pid_of(label)? == Some(pid)
+            && pid_of(service, deadline)? == Some(pid)
             // launchd's own helper becomes the program by an exec, which
             // changes its version.
             && sys::look(pid)? == Some(process)
@@ -341,56 +361,49 @@ fn keeper(label: &str) -> io::Result<sys::Process> {
             return Ok(process);
         }
         if Instant::now() > deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "launchd did not run the job",
-            ));
+            return Err(late("launchd did not run the job"));
         }
         sleep(Duration::from_millis(5));
     }
 }
 
-fn pid_of(label: &str) -> io::Result<Option<i32>> {
-    let listed = launchctl(&["list".as_ref(), label.as_ref()])?;
-    // `"PID" = 123;`, and no such line once it has ended.
-    Ok(listed.said.lines().find_map(|line| {
-        let value = line.trim().strip_prefix("\"PID\" = ")?;
-        value.strip_suffix(';')?.parse().ok()
-    }))
+fn pid_of(service: &str, deadline: Instant) -> io::Result<Option<i32>> {
+    let told = run(LAUNCHCTL, &["print".as_ref(), service.as_ref()], deadline)?;
+    // One tab in, and no such line once it has ended.
+    let pid = |line: &str| line.strip_prefix("\tpid = ")?.parse().ok();
+    Ok(told.said.lines().find_map(pid))
 }
 
-/// Removes the job `label` from launchd, if it is there.
-fn remove(label: &str) -> io::Result<()> {
-    let deadline = Instant::now() + LAUNCHD;
+/// Removes the job `service` from launchd, if it is there.
+fn remove(service: &str, deadline: Instant) -> io::Result<()> {
     loop {
-        if !launchctl(&["list".as_ref(), label.as_ref()])?.done {
+        let answer = run(LAUNCHCTL, &["bootout".as_ref(), service.as_ref()], deadline)?;
+        // `launchctl error` names them: no such process, domain or service.
+        if matches!(answer.code, Some(3 | 112 | 113)) {
             return Ok(());
         }
         if Instant::now() > deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "launchd did not remove the job",
-            ));
+            return Err(late("launchd did not remove the job"));
         }
-        launchctl(&["remove".as_ref(), label.as_ref()])?;
+        sleep(Duration::from_millis(5));
     }
 }
 
 struct Answer {
-    done: bool,
+    code: Option<i32>,
     said: String,
 }
 
-fn launchctl(arguments: &[&OsStr]) -> io::Result<Answer> {
-    let mut child = Command::new("/bin/launchctl")
+/// Runs one of macOS's own programs, killed if it is not done by `deadline`.
+fn run(program: &str, arguments: &[&OsStr], deadline: Instant) -> io::Result<Answer> {
+    let mut child = Command::new(program)
         .args(arguments)
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let deadline = Instant::now() + LAUNCHD;
-    // What it says of one job fits its pipes, so it never waits on them.
+    // What it says fits its pipes, so it never waits on them.
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -398,10 +411,7 @@ fn launchctl(arguments: &[&OsStr]) -> io::Result<Answer> {
         if Instant::now() > deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "launchctl did not answer",
-            ));
+            return Err(late(&format!("{program} did not answer")));
         }
         sleep(Duration::from_millis(2));
     };
@@ -413,23 +423,20 @@ fn launchctl(arguments: &[&OsStr]) -> io::Result<Answer> {
         err.read_to_string(&mut said)?;
     }
     Ok(Answer {
-        done: status.success(),
+        code: status.code(),
         said,
     })
 }
 
 /// Names this boot, and no other.
-fn boot() -> io::Result<String> {
-    let asked = Command::new("/usr/sbin/sysctl")
-        .args(["-n", "kern.bootsessionuuid"])
-        .env_clear()
-        .stdin(Stdio::null())
-        .output()?;
-    let boot = String::from_utf8_lossy(&asked.stdout).trim().to_owned();
-    if !asked.status.success() || boot.len() != 36 {
+fn boot(deadline: Instant) -> io::Result<String> {
+    let asked = ["-n".as_ref(), "kern.bootsessionuuid".as_ref()];
+    let boot = run("/usr/sbin/sysctl", &asked, deadline)?.said;
+    let boot = boot.trim();
+    if boot.len() != 36 {
         return Err(odd("macOS does not name its boot"));
     }
-    Ok(boot)
+    Ok(boot.to_owned())
 }
 
 /// Holds `jobs` still while a job's folder is made or removed, so that one
@@ -442,8 +449,17 @@ fn lock_jobs(jobs: &Path) -> io::Result<File> {
         .write(true)
         .mode(0o600)
         .open(jobs.join("lock"))?;
-    lock.lock()?;
-    Ok(lock)
+    let deadline = Instant::now() + HELD;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(TryLockError::Error(error)) => return Err(error),
+            Err(TryLockError::WouldBlock) if Instant::now() > deadline => {
+                return Err(late("another process holds the jobs' folder"));
+            }
+            Err(TryLockError::WouldBlock) => sleep(Duration::from_millis(5)),
+        }
+    }
 }
 
 fn private(path: &Path) -> io::Result<File> {
@@ -492,4 +508,8 @@ fn escaped(text: &str) -> String {
 
 fn odd(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
+}
+
+fn late(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, what)
 }

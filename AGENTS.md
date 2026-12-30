@@ -78,10 +78,10 @@ CI runs each of them for a change that needs it.
   paths a tracked file names, and symlinks. It does not catch a path built
   at compile time, by `concat!` or a build script: do not build one. A
   package's side is its folder, `crates/` or `harnesses/`, never its name.
-- `shared/` holds what both sides use and neither can own: a leaf crate that
-  reaches neither side, small and generic. `coalition`, the macOS job a
-  hand's commands run in, is the only one. Prefer a copy of a few lines to
-  another.
+- `shared/` holds what either side may use and neither can own: a leaf crate
+  that reaches neither side, small and generic. `coalition`, a macOS job
+  ended with all it started, is the only one, and the hand's commands run in
+  it. Prefer a copy of a few lines to another.
 - The two sides share one lock, toolchain and `deny.toml`, so a harness
   that adds a second version of a crate mensor uses fails `make deny`.
 - `test-tty`, in `check-mensor` but not `check-harnesses`, builds
@@ -115,8 +115,8 @@ CI runs each of them for a change that needs it.
   `build-android`, the static binaries, the image, and actionlint and
   zizmor. A new folder, or a crate the worker or a store comes to build on,
   joins its patterns. A job that is skipped counts as passed.
-- Only a change to the desktop's Swift helper, `shared/coalition` or the
-  hand's commands waits for a Mac.
+- Only a change to the desktop's Swift helper, `shared/coalition`, the
+  hand's commands, how a binary is stopped or the toolchain waits for a Mac.
 - Actions are pinned by commit, tools by version, and the images a release
   is built from by digest. cargo-deny's version is in the `Makefile` and in
   `.github/actions/setup-rust`: change both.
