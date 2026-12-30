@@ -71,6 +71,8 @@ const STARTING: Duration = Duration::from_secs(20);
 const ENDING: Duration = Duration::from_secs(4);
 /// How often one look lists the processes, at most.
 const LISTS: usize = 8;
+/// How long one look reads records, at most, before it kills what it found.
+const READING: Duration = Duration::from_millis(500);
 /// The most of a record that is read, in bytes: a real one is shorter.
 const RECORD_MAX: u64 = 512;
 /// How long killing one process group may take.
@@ -629,7 +631,7 @@ fn sweep(first: Known, inside: bool, deadline: Instant) -> io::Result<()> {
                 }
             }
         }
-        if let Err(error) = grow(&mut known, &all, me.coalition, began + time / 2) {
+        if let Err(error) = grow(&mut known, &all, me.coalition) {
             seen.failed = Some(error);
         }
         let is_spared = |process: &Process| {
@@ -655,11 +657,11 @@ fn sweep(first: Known, inside: bool, deadline: Instant) -> io::Result<()> {
 /// Adds to `known` the jobs beside the first that were started from one of
 /// it, among `all` processes. They stay in it when their folders go. This
 /// process's own coalition, `mine`, is of none of them.
-fn grow(known: &mut Vec<Known>, all: &[Process], mine: u64, until: Instant) -> io::Result<()> {
+fn grow(known: &mut Vec<Known>, all: &[Process], mine: u64) -> io::Result<()> {
+    let until = Instant::now() + READING;
     let (boot, jobs) = (boot()?, known[0].folder.parent().map(Path::to_owned));
     let (mut others, mut failed) = (Vec::new(), Ok(()));
     for entry in fs::read_dir(jobs.unwrap_or_default())? {
-        // However many there are, killing goes first.
         if Instant::now() > until {
             return Err(late("the jobs' folder holds too much"));
         }

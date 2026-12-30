@@ -756,6 +756,7 @@ fn what_refuses_the_signal_is_not_forgotten_on_a_full_disk() {
     eventually("it runs", || root().ends_with('\n'));
     let root = root();
     sh("cat /dev/zero > disk/fill; cat /dev/zero > disk/more");
+    let is_full = !sh("head -c 99999 /dev/zero > disk/last").status.success();
     let stop = || {
         let mut stop = Command::new(echo());
         answered(
@@ -766,10 +767,11 @@ fn what_refuses_the_signal_is_not_forgotten_on_a_full_disk() {
     };
     let first = stop();
     client.wait().unwrap();
-    sh("rm disk/fill disk/more");
+    sh("rm disk/fill disk/more disk/last");
     let second = stop();
     sh(&format!("sudo -n kill -9 {root}"));
-    let detached = sh("hdiutil detach -force -quiet disk");
+    let detached = sh("hdiutil detach -force \"$PWD/disk\"");
+    assert!(is_full);
     assert_eq!(first.status.code(), Some(1), "{first:?}");
     assert_eq!(second.status.code(), Some(1), "{second:?}");
     assert!(detached.status.success(), "{detached:?}");
