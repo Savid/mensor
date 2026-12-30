@@ -755,8 +755,9 @@ fn what_refuses_the_signal_is_not_forgotten_on_a_full_disk() {
     let root = || std::fs::read_to_string(disk.join("root")).unwrap_or_default();
     eventually("it runs", || root().ends_with('\n'));
     let root = root();
-    sh("cat /dev/zero > disk/fill; cat /dev/zero > disk/more");
-    let is_full = !sh("head -c 99999 /dev/zero > disk/last").status.success();
+    // APFS finds a little more room after it has said that there is none.
+    let is_full = sh("cat /dev/zero > disk/fill
+        for i in $(seq 4000); do head -c 4096 /dev/zero > disk/f$i || exit 0; done; exit 1");
     let stop = || {
         let mut stop = Command::new(echo());
         answered(
@@ -767,11 +768,11 @@ fn what_refuses_the_signal_is_not_forgotten_on_a_full_disk() {
     };
     let first = stop();
     client.wait().unwrap();
-    sh("rm disk/fill disk/more disk/last");
+    sh("rm disk/f*");
     let second = stop();
     sh(&format!("sudo -n kill -9 {root}"));
     let detached = sh("hdiutil detach -force \"$PWD/disk\"");
-    assert!(is_full);
+    assert!(is_full.status.success(), "{is_full:?}");
     assert_eq!(first.status.code(), Some(1), "{first:?}");
     assert_eq!(second.status.code(), Some(1), "{second:?}");
     assert!(detached.status.success(), "{detached:?}");
