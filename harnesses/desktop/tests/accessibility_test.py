@@ -387,6 +387,20 @@ class BrowserTest(unittest.TestCase):
         password = self.node("password-text", states=[self.state.FOCUSED, self.state.EDITABLE])
         self.tree = self.node("frame", "", password, states=[self.state.ACTIVE])
         self.assertIsNone(self.reader.focused_input(window="win"))
+        self.assertIsNone(self.reader.control)
+
+    def test_the_control_with_the_keyboard_is_told_only_from_a_whole_tree(self):
+        def tree(*nodes):
+            self.tree = self.node("frame", "", *nodes, states=[self.state.ACTIVE])
+            self.assertIsNone(self.reader.focused_input(window="win"))
+            return self.reader.control
+        yes, no = (self.node("button", name, states=[self.state.FOCUSED]) for name in ("Yes", "No"))
+        told = tree(yes)
+        self.assertTrue(told)
+        self.assertEqual(told, tree(self.node("label"), yes))
+        self.assertNotEqual(told, tree(no))
+        self.assertIsNone(tree(self.node("label")))
+        self.assertIsNone(tree(yes, *(self.node("label") for _ in range(400))))
 
     def test_mutter_retitle_preserves_only_the_same_window_and_field_during_insert(self):
         field = self.node("text", states=[self.state.FOCUSED, self.state.EDITABLE])

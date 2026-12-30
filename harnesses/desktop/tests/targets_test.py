@@ -65,6 +65,8 @@ class Input(unittest.TestCase):
         self.addCleanup(proc.wait, timeout=5)
         self.addCleanup(proc.stdin.close)
         reader = """class Accessibility:
+    class Transition(RuntimeError): pass
+    control = None
     def __init__(self, **kwargs): self.calls = 0
     def windows(self): return []
     def active(self): return None
@@ -383,6 +385,38 @@ Atspi.init()
             with self.subTest(role=role, submit=submit):
                 self.begin(backend="wayland", display=still, field=repr((role, "first")), extra=title)
                 self.call("insert", expect, frame=self.shot(), text="hello", submit=submit)
+
+    def test_the_portal_goes_by_the_control_with_the_keyboard_whatever_moves_beside_it(self):
+        # The control is asked for twice for the picture and once before input.
+        for control, app, field, screen, expect in (
+                ('"button"', "example", None, None, "done"),
+                ('"button" if self.calls < 3 else "other"', "example", None, None, "refused"),
+                ("None", "example", None, None, "refused"),
+                ('"button"', "gnome-shell", None, None, "refused"),
+                ('"term"', "example", ("terminal", "term"), "$", "done"),
+                ('"term"', "example", ("terminal", "term"), None, "refused")):
+            for cmd, args in (("key", dict(key="Return")), ("key", dict(key="ctrl+w")), ("page", dict(direction="up")),
+                              ("insert", dict(text="yes", submit=True))):
+                if (cmd == "page") if field else (cmd == "insert"):
+                    continue
+                with self.subTest(control=control, app=app, screen=screen, cmd=cmd, **args):
+                    self.begin(backend="wayland", field=repr(field), extra=f"""
+    control = property(lambda self: {control})
+    def active(self): return dict(window="one", title="Example", app={app!r})
+    def terminal_screen(self): return {screen!r}
+""")
+                    self.call(cmd, expect, frame=self.shot(), **args)
+
+    def test_super_needs_no_readable_window_and_a_refusal_says_what_to_do(self):
+        self.begin(backend="wayland", field="None", extra="    def enabled(self): return False\n")
+        self.call("key", key="Super_L", frame=self.shot())
+        for cmd, args, hint in (("key", dict(key="super+l"), "click"), ("key", dict(key="a"), "click"),
+                                ("insert", dict(text="yes"), "accessibility is off"),
+                                ("page", dict(direction="down"), "scroll")):
+            self.send(dict(cmd=cmd, fresh=False, args=dict(args, frame=self.shot())))
+            reply = json.loads(self.proc.stdout.readline())
+            self.assertEqual(reply["reason"], "refused")
+            self.assertIn(hint, reply["detail"])
 
     def test_a_portal_frame_names_the_window_with_the_keyboard_and_what_was_not_saved(self):
         self.begin(backend="wayland", remember_consent="/kept", extra="""

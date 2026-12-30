@@ -60,8 +60,11 @@ that desktop's user can.
    | `mutter-test` | the containers, or a GNOME guest whose SMBIOS product name is `Mensor-GNOME-Lab` | as `wayland` |
    | `macos` | a Mac | [its own README](macos/README.md) |
 
-3. Turn accessibility on in the session, or browsers and Electron show no
-   controls. Start Chromium and Electron after that.
+3. Turn accessibility on in the session, or browsers and Electron applications,
+   such as VS Code, show no controls and do not say that they have the keyboard.
+   Start Chromium and Electron after that. It lasts until the logout;
+   `gsettings set org.gnome.desktop.interface toolkit-accessibility true` keeps
+   it on in GNOME.
 
    ```sh
    gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
@@ -141,6 +144,11 @@ Return, so up to 32 can go astray if the focus moves:
 - Caps Lock is off, on a keyboard with a light for it.
 - No ibus source is among GNOME's input sources, and Fcitx 5 is not running.
 
+A key goes by the control that has the focus as well, so what moves elsewhere does
+not matter, such as a video beside it. Where nothing readable has the focus, a key
+goes only while the whole picture stays as it was, but for `Super_L`, which GNOME
+takes itself. Pointer commands work there as anywhere.
+
 It cannot tell what the person types meanwhile, which keys they hold down, or that
 an application claims a focus it has lost. Only GNOME's portal has been tried.
 
@@ -159,7 +167,9 @@ an application claims a focus it has lost. Only GNOME's portal has been tried.
   front and under the pointer, that the same field has the keyboard, and that
   the target looks as it did: 16 pixels around a click, the rectangle a drag
   spans, and for Return, a chord, a terminal or an unknown field everything but
-  a caret. A change anywhere else goes unnoticed, such as another question above
+  a caret. The portal and mutter-test look at the picture for those only if the
+  application does not say which control has the keyboard, or a terminal what it
+  shows. A change anywhere else goes unnoticed, such as another question above
   the button a click is for. If the target changed, it sends nothing and answers
   `changed` with `input_sent: false` and a new frame. Through the portal it
   answers `refused`: take another screenshot. It cannot make the check and the

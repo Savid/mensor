@@ -237,6 +237,7 @@ class Accessibility:
         self._woken = None
         self._terminal = None
         self._field = None
+        self.control = None  # What focused_input found with the focus, of any role but a password.
         self._bus = None
         self._acted = deque(maxlen=256)
 
@@ -367,6 +368,7 @@ class Accessibility:
         # Use only object identities, never read typed values or field labels.
         # Match the compositor PID or the specific active AT-SPI window
         # observed on a private Mutter display.
+        self.control = None
         info, root = self._current()
         if window is not None:
             # Only an insert already in progress can follow a title change.
@@ -394,6 +396,7 @@ class Accessibility:
                 role = node.get_role().value_nick
                 if window is not None and role == "password-text":
                     return None
+                self.control = self._ref("control", node, info["_identity"], role)
                 # A terminal accepts keystrokes but has no replaceable field.
                 self._terminal = node if role == "terminal" else None
                 if _STATE.EDITABLE in states or (role == "terminal" and _STATE.SENSITIVE in states):
@@ -402,8 +405,11 @@ class Accessibility:
             count = min(384 - len(pending), node.get_child_count())
             for i in reversed(range(count)):
                 if time.monotonic() >= deadline:
+                    self.control = None
                     return None
                 pending.append(node.get_child_at_index(i))
+        if pending:
+            self.control = None  # Another in the part not seen may have it.
         return None
 
     def terminal_screen(self):
