@@ -4,7 +4,6 @@
 //! `harness-kit-conformance <binary>` runs it; a harness's tests can call [`check`].
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value, json};
 
+use crate::daemon::{Paths, dial};
 use crate::reply::{MEDIA_MAX, Reason, Reply, TRACE_EVENTS, TRACE_TEXT};
 
 /// Longest one run of the harness may take.
@@ -215,8 +215,8 @@ fn other_policy(policy: &Value) -> Option<Value> {
 }
 
 /// Sends one request line straight to the daemon's socket and returns its reply object.
-fn send(socket: &Path, request: &Value) -> Result<Value, String> {
-    let stream = UnixStream::connect(socket).map_err(|e| format!("cannot connect: {e}"))?;
+fn send(paths: &Paths, request: &Value) -> Result<Value, String> {
+    let stream = dial(paths).map_err(|e| format!("cannot connect: {e}"))?;
     stream
         .set_read_timeout(Some(RUN_TIMEOUT))
         .map_err(|e| e.to_string())?;
@@ -355,7 +355,7 @@ fn check_in(bin: &Path, root: &Path, report: &mut Report) {
 
     let dir = root.join("session");
     let dir_arg = dir.to_string_lossy().into_owned();
-    let socket = dir.join("sock");
+    let paths = Paths::new(&dir);
     // A command whose input needs nothing starts the daemon without asking it to act on anything.
     let probe = commands.iter().find(|c| {
         c["name"] != "stop" && c["input"]["required"].as_array().is_none_or(Vec::is_empty)
@@ -397,7 +397,7 @@ fn check_in(bin: &Path, root: &Path, report: &mut Report) {
     }
     report.record(
         "an unknown command is refused",
-        expect_refused(send(&socket, &json!({"cmd": "no-such-command"}))),
+        expect_refused(send(&paths, &json!({"cmd": "no-such-command"}))),
     );
 
     let mismatch = crate::policy::MISMATCH;
@@ -405,7 +405,7 @@ fn check_in(bin: &Path, root: &Path, report: &mut Report) {
         "a request with another policy is refused",
         expect_refused_for(
             send(
-                &socket,
+                &paths,
                 &json!({"cmd": probe_name, "policy": {"no_such_policy": 1}}),
             ),
             mismatch,
@@ -441,11 +441,11 @@ fn check_in(bin: &Path, root: &Path, report: &mut Report) {
     };
     report.record(
         "a request without a policy takes the daemon's",
-        held(send(&socket, &json!({"cmd": probe_name}))),
+        held(send(&paths, &json!({"cmd": probe_name}))),
     );
     report.record(
         "a request with the daemon's policy is taken",
-        held(send(&socket, &json!({"cmd": probe_name, "policy": {}}))),
+        held(send(&paths, &json!({"cmd": probe_name, "policy": {}}))),
     );
     for c in &commands {
         let name = c["name"].as_str().unwrap_or("?");
@@ -468,14 +468,14 @@ fn check_in(bin: &Path, root: &Path, report: &mut Report) {
         unknown.insert("no_such_field".to_owned(), json!(1));
         report.record(
             format!("{name}: an unknown field is refused"),
-            expect_refused(send(&socket, &Value::Object(unknown))),
+            expect_refused(send(&paths, &Value::Object(unknown))),
         );
         for (p, s) in &props {
             let mut over = base.clone();
             over.insert(p.clone(), past(s));
             report.record(
                 format!("{name}: {p} past its bounds is refused"),
-                expect_refused(send(&socket, &Value::Object(over))),
+                expect_refused(send(&paths, &Value::Object(over))),
             );
         }
         if let Some(r) = required.first() {
@@ -483,7 +483,7 @@ fn check_in(bin: &Path, root: &Path, report: &mut Report) {
             missing.remove(*r);
             report.record(
                 format!("{name}: missing {r} is refused"),
-                expect_refused(send(&socket, &Value::Object(missing))),
+                expect_refused(send(&paths, &Value::Object(missing))),
             );
         }
     }

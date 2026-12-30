@@ -8,8 +8,9 @@ use std::fs::{File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -17,10 +18,11 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::inotify;
-use rustix::process::{PidfdFlags, getppid, pidfd_open, set_parent_process_death_signal};
+use rustix::net::sockopt::socket_peercred;
+use rustix::process::{PidfdFlags, geteuid, getppid, pidfd_open, set_parent_process_death_signal};
 use serde_json::{Map, Value};
 
-use crate::session::{Record, STOP_TIMEOUT_MS};
+use crate::session::{Record, STOP_TIMEOUT_MS, nonce};
 use crate::spec::Spec;
 use crate::{Args, Harness, Reply, caller, policy, specs};
 
@@ -34,7 +36,7 @@ const QUEUE: usize = 64;
 
 /// The paths of the socket, its lock, the start lock, the daemon's record and the log in a session directory.
 pub struct Paths {
-    /// The daemon's Unix socket.
+    /// The daemon's Unix socket, or a file that holds its abstract name; see `bind`.
     pub socket: PathBuf,
     /// The lock held by the keeper of the daemon that owns the socket, until all the daemon started has ended.
     pub socket_lock: PathBuf,
@@ -205,6 +207,10 @@ const ACCEPT_AGAIN: Duration = Duration::from_millis(50);
 
 /// Takes each client's request and queues it, until the socket is shut.
 fn accept(listener: &UnixListener, rules: &Rules, queue: &SyncSender<Asked>) {
+    // Any user can connect to an abstract socket.
+    let has_file = listener
+        .local_addr()
+        .is_ok_and(|address| address.as_pathname().is_some());
     let mut failing = false;
     loop {
         let stream = match listener.accept() {
@@ -220,6 +226,9 @@ fn accept(listener: &UnixListener, rules: &Rules, queue: &SyncSender<Asked>) {
             }
         };
         failing = false;
+        if !has_file && !ours(&stream) {
+            continue;
+        }
         let request = match read_line(&stream) {
             // A connection that sends nothing, such as a liveness probe, gets no reply.
             Ok(line) if line.is_empty() => continue,
@@ -419,15 +428,56 @@ pub(crate) fn hold(paths: &Paths) -> std::io::Result<File> {
 }
 
 /// Binds the listening socket, readable and writable by its owner only, in place of a stale one: the keeper holds the
-/// socket's lock, so it is no other daemon's.
+/// socket's lock, so it is no other daemon's. Where the system refuses a socket file but not others, the socket gets an
+/// abstract name.
 fn bind(paths: &Paths) -> std::io::Result<UnixListener> {
     match std::fs::remove_file(&paths.socket) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    let listener = UnixListener::bind(&paths.socket)?;
+    let listener = match UnixListener::bind(&paths.socket) {
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => return bind_abstract(paths),
+        bound => bound?,
+    };
     std::fs::set_permissions(&paths.socket, Permissions::from_mode(0o600))?;
     Ok(listener)
+}
+
+/// Binds an abstract socket, and writes its name where the socket file would be.
+fn bind_abstract(paths: &Paths) -> std::io::Result<UnixListener> {
+    let name = format!("harness-{}", nonce());
+    let listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(&name)?)?;
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&paths.socket)?
+        .write_all(name.as_bytes())?;
+    Ok(listener)
+}
+
+/// Connects to the daemon's socket. One with an abstract name is the daemon's only if this user listens on it: once the
+/// daemon has gone, anyone can take the name.
+pub(crate) fn dial(paths: &Paths) -> std::io::Result<UnixStream> {
+    let refused = match UnixStream::connect(&paths.socket) {
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => e,
+        dialled => return dialled,
+    };
+    // Only what is no socket can be read.
+    let Ok(name) = std::fs::read(&paths.socket) else {
+        return Err(refused);
+    };
+    let stream = UnixStream::connect_addr(&SocketAddr::from_abstract_name(name)?)?;
+    if ours(&stream) {
+        Ok(stream)
+    } else {
+        Err(refused)
+    }
+}
+
+/// Whether this user is at the other end of `stream`.
+fn ours(stream: &UnixStream) -> bool {
+    socket_peercred(stream).is_ok_and(|peer| peer.uid == geteuid())
 }
 
 #[cfg(test)]
@@ -449,6 +499,30 @@ mod tests {
             policy_spec,
             policy,
         }
+    }
+
+    #[test]
+    fn a_daemon_without_a_socket_file_is_reached_by_the_name_in_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        let listener = bind_abstract(&paths).unwrap();
+        let mode = paths.socket.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let mut client = dial(&paths).unwrap();
+        client.write_all(b"{\"cmd\":\"look\"}\n").unwrap();
+        let shut = UnixStream::from(OwnedFd::from(listener.try_clone().unwrap()));
+        let (queue, asked) = sync_channel(QUEUE);
+        let accepting = std::thread::spawn(move || accept(&listener, &rules(json!({})), &queue));
+        assert_eq!(asked.recv().unwrap().request.unwrap().0, "look");
+        shut.shutdown(Shutdown::Both).unwrap();
+        accepting.join().unwrap();
+        drop(shut);
+        // A client then starts another daemon, which replaces the file.
+        let gone = dial(&paths).unwrap_err();
+        assert_eq!(gone.kind(), ErrorKind::ConnectionRefused);
+        drop(bind(&paths).unwrap());
+        let stale = dial(&paths).unwrap_err();
+        assert_eq!(stale.kind(), ErrorKind::ConnectionRefused);
     }
 
     #[test]

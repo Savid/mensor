@@ -53,6 +53,8 @@ No harness command is named `request`, `schema`, `stop`, `serve` or `daemon`.
 
 - `--dir D` is the session directory (default `.<harness>`). It is created mode 0700, and holds `sock` (0600),
   `sock.lock`, `lock`, `daemon.json` (0600) and `log`: a harness that keeps files there names them otherwise.
+- Where the system refuses a socket file but not others, `sock` is a file that holds the name of an abstract socket.
+  No file mode guards that one, so the client and the daemon each check that the other is the same user.
 - `--json` prints the reply object. Without it, the client prints `view`, then `[reason: detail]` when there is a
   detail.
 - `--policy` is the startup policy: a JSON object, or `@FILE` holding one. See Policy.
