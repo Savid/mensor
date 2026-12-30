@@ -143,10 +143,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: make -k test-macos CARGO_TEST_ARGS=--no-fail-fast
       # The tests that need sudo.
-      - if: always()
+      - if: ${{ !cancelled() }}
         run: cargo test -p coalition -p mensor-hand-host -p harness-kit --locked --no-fail-fast -- --ignored refuses
       - name: Repeat what depends on timing
-        if: always()
         run: |
           cargo test -p harness-kit -p coalition --locked --no-run
           repeat() {
