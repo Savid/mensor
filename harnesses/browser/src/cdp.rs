@@ -17,6 +17,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::secret::Secrets;
+
 /// How long a request waits for its answer.
 pub(crate) const ANSWER: Duration = Duration::from_mins(1);
 
@@ -72,6 +74,8 @@ struct Inner {
     hook: Mutex<Option<Arc<Hook>>>,
     listeners: Mutex<Vec<(u64, Sender<Got>)>>,
     gone: Mutex<Option<String>>,
+    /// Blanked in all the browser says, before anyone sees it, or a part of it.
+    secrets: Arc<Secrets>,
 }
 
 /// A connection to one browser. Clones share it.
@@ -154,8 +158,8 @@ impl Drop for Events {
 
 impl Client {
     /// A client whose requests go to the returned receiver, as bytes without their NUL, and whose every event goes
-    /// first to `hook`.
-    pub(crate) fn new(hook: Arc<Hook>) -> (Client, Receiver<Vec<u8>>) {
+    /// first to `hook`, all with `secrets` blanked.
+    pub(crate) fn new(hook: Arc<Hook>, secrets: Arc<Secrets>) -> (Client, Receiver<Vec<u8>>) {
         let (out, requests) = mpsc::channel();
         let client = Client {
             inner: Arc::new(Inner {
@@ -165,6 +169,7 @@ impl Client {
                 hook: Mutex::new(Some(hook)),
                 listeners: Mutex::default(),
                 gone: Mutex::default(),
+                secrets,
             }),
         };
         (client, requests)
@@ -273,11 +278,16 @@ impl Client {
         lock(&self.inner.gone).clone()
     }
 
+    /// `text`, of the browser's, as anyone may see it.
+    pub(crate) fn blank(&self, text: String) -> String {
+        self.inner.secrets.blank(text)
+    }
+
     /// Takes one message from the browser.
     pub(crate) fn receive(&self, bytes: &[u8]) {
         let read = serde_json::from_slice::<Incoming>(bytes)
             .or_else(|_| serde_json::from_slice(&whole_characters(bytes)));
-        let incoming = match (read, id_of(bytes)) {
+        let mut incoming = match (read, id_of(bytes)) {
             (Ok(incoming), _) => incoming,
             // Whoever asked is told, not left to wait.
             (Err(why), Some(id)) => Incoming {
@@ -290,14 +300,18 @@ impl Client {
             },
             (Err(_), None) => return,
         };
+        let said = [&mut incoming.result, &mut incoming.params];
+        for said in said.into_iter().flatten() {
+            self.inner.secrets.blank_in(said);
+        }
         if let Some(id) = incoming.id {
             let Some(tell) = lock(&self.inner.waiting).remove(&id) else {
                 return;
             };
             let answer = match incoming.error {
                 Some(failure) => Err(match failure.data {
-                    Some(data) => format!("{} ({data})", failure.message),
-                    None => failure.message,
+                    Some(data) => self.blank(format!("{} ({data})", failure.message)),
+                    None => self.blank(failure.message),
                 }),
                 None => Ok(incoming.result.unwrap_or(Value::Null)),
             };
@@ -489,7 +503,7 @@ mod tests {
                 let _ = tell.send(event.clone());
             }
         };
-        let (client, requests) = Client::new(Arc::new(hook));
+        let (client, requests) = Client::new(Arc::new(hook), Arc::default());
         (client, requests, all)
     }
 

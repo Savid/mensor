@@ -12,7 +12,7 @@ use std::time::Duration;
 use mensor_hand::{CallFuture, Capability};
 use mensor_protocol::{CapabilityDecl, MAX_FRAME_BYTES, Media, OperationDecl, Reply};
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -349,6 +349,8 @@ struct Inner {
     name: String,
     launch: Launch,
     operations: Vec<OperationDecl>,
+    /// The commands the harness keeps for whoever runs it.
+    unoffered: Vec<String>,
     /// Whether two of its sessions act on the same thing.
     shared: bool,
     /// Whether the hand owns its session, having started.
@@ -406,15 +408,24 @@ impl Harness {
             .and_then(Value::as_array)
             .ok_or_else(|| fail("its schema lists no commands".into()))?;
         let mut operations: Vec<OperationDecl> = Vec::new();
+        let mut unoffered = Vec::new();
         for command in commands {
             let operation = operation(command).map_err(fail)?;
-            if operations.iter().any(|known| known.name == operation.name) {
+            if unoffered.contains(&operation.name)
+                || operations.iter().any(|known| known.name == operation.name)
+            {
                 return Err(fail(format!(
                     "it lists the command {} twice",
                     operation.name
                 )));
             }
-            operations.push(operation);
+            // The contract has only `false`; whatever else stands there, a
+            // mind is not offered a command it may have to be kept from.
+            if command.get("offered").is_some() {
+                unoffered.push(operation.name);
+            } else {
+                operations.push(operation);
+            }
         }
         if operations.is_empty() {
             return Err(fail("its schema lists no commands".into()));
@@ -426,6 +437,7 @@ impl Harness {
                 name: name.to_owned(),
                 launch,
                 operations,
+                unoffered,
                 shared,
                 claimed: AtomicBool::new(false),
                 stopped: AtomicBool::new(false),
@@ -473,7 +485,27 @@ impl Harness {
         inner.launch.stop().await
     }
 
-    async fn run(&self, operation: &str, input: Value) -> Reply {
+    /// Whether the harness keeps the command `operation` for whoever runs it.
+    #[must_use]
+    pub fn keeps(&self, operation: &str) -> bool {
+        self.inner.unoffered.iter().any(|kept| kept == operation)
+    }
+
+    /// Runs a command the harness keeps for whoever runs it, which no mind
+    /// is offered or can call. Its input may be a secret: it reaches the
+    /// harness on its standard input, never in a process's arguments.
+    pub async fn call_kept(&self, operation: &str, input: Value) -> Reply {
+        if self.keeps(operation) {
+            self.run(operation, input, true).await
+        } else {
+            Reply::Error(format!(
+                "{} keeps no command named {operation}",
+                self.inner.name
+            ))
+        }
+    }
+
+    async fn run(&self, operation: &str, input: Value, secret: bool) -> Reply {
         let request = match request(operation, input) {
             Ok(request) => request,
             Err(error) => return Reply::Error(error),
@@ -490,19 +522,28 @@ impl Harness {
         let mut command = self.inner.launch.command();
         command
             .arg("request")
-            .arg(request)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if secret {
+            command.arg("-").stdin(Stdio::piped());
+        } else {
+            command.arg(&request);
+        }
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => return Reply::Error(format!("the harness could not start: {error}")),
         };
+        let stdin = child.stdin.take();
         let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
             return Reply::Error("the harness's output could not be read".into());
         };
         // Dropping this future drops the child, which kills it: the client,
         // never the daemon, which finishes the action it was given.
         let ran = timeout(self.timeout, async {
+            if let Some(mut stdin) = stdin {
+                // One that does not read it says why itself.
+                let _ = stdin.write_all(request.as_bytes()).await;
+            }
             let (stdout, stderr) =
                 tokio::join!(bounded(stdout, MAX_REPLY), bounded(stderr, MAX_STDERR));
             (stdout, stderr, child.wait().await)
@@ -665,7 +706,7 @@ impl Capability for Harness {
         let operation = operation.to_owned();
         Box::pin(async move {
             if known {
-                self.run(&operation, input).await
+                self.run(&operation, input, false).await
             } else {
                 Reply::Error(format!(
                     "{} has no operation named {operation}",
@@ -738,6 +779,7 @@ case "$*" in
     exit 0 ;;
 esac
 for last; do :; done
+[ "$last" = - ] && last=$(cat)
 case "$last" in
   schema)
     cat "$here/schema.json"
@@ -762,7 +804,7 @@ case "$last" in
     exit 64 ;;
   *'"cmd":"tap"'*'"x":9'*) sleep 5 ;;
   *'"cmd":"tap"'*'"x":8'*) echo "no daemon" >&2; exit 1 ;;
-  *'"cmd":"tap"'*)
+  *'"cmd":"tap'*)
     printf '{"code":2,"view":"it changed","facts":{"request":%s},"stopped":{"reason":"changed"},"trace":[{"ms":1,"event":"tap"}]}\n' "$last"
     exit 2 ;;
 esac
@@ -784,6 +826,7 @@ exit 1
                     "properties": {"x": {"type": "integer"}, "allow": {"type": "array"}},
                     "required": ["x"]}},
                 {"name": "hold", "input": {"type": "object"}},
+                {"name": "tap-kept", "input": {"type": "object"}, "offered": false},
             ],
         });
         if policy {
@@ -949,6 +992,9 @@ exit 1
         assert!(refused(json!({"commands": []})).contains("no commands"));
         assert!(refused(json!({"commands": [{"name": "a b"}]})).contains("cannot name a tool"));
         assert!(refused(json!({"commands": [{"name": "a"}, {"name": "a"}]})).contains("twice"));
+        // Offered in one place and kept in another, it would be both.
+        let both = json!({"commands": [{"name": "a", "offered": false}, {"name": "a"}]});
+        assert!(refused(both).contains("twice"));
         let hand = json!({"commands": [{"name": "a", "input": {"properties": {"hand": {}}}}]});
         assert!(refused(hand).contains("named hand"));
         let missing = Launch::new(
@@ -1029,6 +1075,25 @@ exit 1
             assert_eq!(Path::new(pwd), fake.workspace, "{line}");
             assert_eq!(secret, "", "{line} saw the credential");
         }
+    }
+
+    #[tokio::test]
+    async fn a_command_kept_from_the_mind_is_run_with_nothing_of_it_in_the_arguments() {
+        let fake = Fake::new(&schema(true, None));
+        let harness = fake.load(None).unwrap();
+        let input = json!({"secret": "horse"});
+        let refused = error(harness.call("tap-kept", input.clone()).await);
+        assert!(refused.contains("no operation named"), "{refused}");
+        let (tapped, _) = output(harness.call_kept("tap-kept", input).await);
+        assert_eq!(tapped["facts"]["request"]["secret"], "horse");
+        let (_, _, line) = fake.calls().pop().unwrap();
+        assert!(line.ends_with(" request -"), "{line}");
+        assert!(error(harness.call_kept("tap", json!({"x": 1})).await).contains("keeps no"));
+
+        // What this does not understand is no leave to offer it.
+        let mut odd = schema(true, None);
+        odd["commands"][0]["offered"] = json!("no");
+        assert!(Fake::new(&odd).load(None).unwrap().keeps("look"));
     }
 
     #[tokio::test]

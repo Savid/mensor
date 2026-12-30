@@ -5,6 +5,8 @@ use std::fmt::Write as _;
 use harness_kit::{Known, Media, Reason, Trace};
 use serde::Serialize;
 
+use crate::secret::FieldFact;
+
 /// How an action ended, and what the caller is shown.
 #[derive(Debug, Default)]
 pub(crate) struct Outcome {
@@ -80,6 +82,11 @@ pub(crate) struct Facts {
     pub(crate) scroll: Option<Scroll>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) tabs: Option<Vec<TabFact>>,
+    /// A field a secret may go into, and what `fill` takes for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) field: Option<FieldFact>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mark: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]

@@ -71,7 +71,7 @@ impl Place {
     }
 
     /// What holds every box.
-    fn area(&self) -> Area {
+    pub(crate) fn area(&self) -> Area {
         let corners = || self.quads.iter().flatten().copied();
         let ends = |skip| {
             let along = corners().skip(skip).step_by(2);
@@ -378,7 +378,7 @@ impl Session {
             return held(self);
         };
         self.header(out, tab, trace)?;
-        let mut page = snapshot::render(&documents, &clickable);
+        let mut page = snapshot::render(&documents, &clickable, &self.secrets);
         out.facts.refs = page.refs.len();
         out.facts.lines = page.lines.len();
         self.shared.change(|state| {
@@ -546,7 +546,7 @@ impl Session {
                 let Ok(Asked::Answer(text)) = text else {
                     return None;
                 };
-                Some(snapshot::clean(text.result.value?.as_str()?))
+                Some(self.secrets.clean(text.result.value?.as_str()?))
             })
             .collect();
         Some(texts?.join("\n"))

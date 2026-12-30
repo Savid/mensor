@@ -1,7 +1,8 @@
 //! The kit end to end: the echo example's client starts its daemon, answers, and passes the conformance check.
 
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use serde_json::Value;
@@ -59,6 +60,23 @@ fn a_session_answers_and_remembers() {
         run(&["stop"]),
         (Some(0), "no daemon is running\n".to_owned())
     );
+}
+
+#[test]
+fn a_request_is_read_from_standard_input() {
+    let dir = session_dir();
+    let mut client = Command::new(echo())
+        .arg("--dir")
+        .arg(dir.path())
+        .args(["request", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = br#"{"cmd": "say", "text": "hello"}"#;
+    client.stdin.take().unwrap().write_all(request).unwrap();
+    let out = client.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hello\n");
 }
 
 #[test]
