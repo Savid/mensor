@@ -24,6 +24,8 @@
 
 mod sys;
 
+pub use sys::{Process, look, set_environment};
+
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
@@ -149,7 +151,14 @@ impl Job {
         // Written under another name first, so that it is whole or absent.
         let part = folder.join("record.part");
         let mut record = private(&part)?;
-        writeln!(record, "{} {}", boot(deadline)?, keeper.coalition)?;
+        writeln!(
+            record,
+            "{} {} {} {}",
+            boot(deadline)?,
+            keeper.coalition,
+            own.pid,
+            own.version()
+        )?;
         record.sync_all()?;
         fs::rename(&part, folder.join("record"))?;
         Ok(Self {
@@ -166,6 +175,11 @@ impl Job {
         &self.folder
     }
 
+    /// What marks everything the job starts: see [`processes`].
+    pub fn coalition(&self) -> u64 {
+        self.keeper.coalition
+    }
+
     /// Whether the job's program, and the process that runs it, are there.
     pub fn is_running(&self) -> bool {
         matches!(sys::look(self.keeper.pid), Ok(Some(now)) if now == self.keeper)
@@ -178,7 +192,8 @@ impl Job {
     /// When some are left after a second or refuse the signal, or it cannot
     /// be told.
     pub fn kill_group(&self, group: i32) -> io::Result<()> {
-        sweep(self.keeper.coalition, Some(group), Instant::now() + GROUP)
+        let sweep = Sweep::of(self.keeper.coalition, false)?;
+        sweep.group(group, Instant::now() + GROUP)
     }
 
     /// Kills everything the job started and removes the job.
@@ -191,6 +206,16 @@ impl Job {
     /// will, the job is removed.
     pub fn end(mut self) -> io::Result<()> {
         self.finish()
+    }
+
+    /// Removes the job, and leaves what it started to run on.
+    ///
+    /// # Errors
+    ///
+    /// When launchd does not remove it within a few seconds.
+    pub fn leave(mut self) -> io::Result<()> {
+        self.ended = true;
+        end(&self.folder, &self.service, None)
     }
 
     fn finish(&mut self) -> io::Result<()> {
@@ -268,17 +293,10 @@ fn abandoned(folder: &Path) -> io::Result<Option<File>> {
 
 fn clear_one(folder: &Path, label: &str) -> io::Result<()> {
     let service = service(folder, label)?;
-    let coalition = match fs::read_to_string(folder.join("record")) {
-        Ok(record) => {
-            let (when, coalition) = record
-                .trim()
-                .split_once(' ')
-                .and_then(|(when, id)| Some((when, id.parse::<u64>().ok()?)))
-                .ok_or_else(|| odd("the job's record cannot be read"))?;
-            // An id is not used twice in one boot, and means nothing in
-            // another, where none of the job's processes can be left.
-            (when == boot(Instant::now() + ENDING)?).then_some(coalition)
-        }
+    let coalition = match Record::read(folder) {
+        // An id is not used twice in one boot, and means nothing in
+        // another, where none of the job's processes can be left.
+        Ok(record) => (record.boot == boot(Instant::now() + ENDING)?).then_some(record.coalition),
         // Its owner died before it told the job to do anything.
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
@@ -286,10 +304,37 @@ fn clear_one(folder: &Path, label: &str) -> io::Result<()> {
     end(folder, &service, coalition)
 }
 
+/// What a job's folder says of it.
+struct Record {
+    /// The boot in which the rest counts.
+    boot: String,
+    coalition: u64,
+    /// Its owner's pid, and that pid's version.
+    owner: (i32, u32),
+}
+
+impl Record {
+    fn read(folder: &Path) -> io::Result<Self> {
+        let text = fs::read_to_string(folder.join("record"))?;
+        let mut words = text.split_whitespace();
+        let mut parsed = || {
+            Some(Self {
+                boot: words.next()?.to_owned(),
+                coalition: words.next()?.parse().ok()?,
+                owner: (words.next()?.parse().ok()?, words.next()?.parse().ok()?),
+            })
+        };
+        parsed().ok_or_else(|| odd("the job's record cannot be read"))
+    }
+}
+
 /// Kills what is in `coalition`, removes the job, and then its folder.
 fn end(folder: &Path, service: &str, coalition: Option<u64>) -> io::Result<()> {
     let deadline = Instant::now() + ENDING;
-    let swept = coalition.map_or(Ok(()), |coalition| sweep(coalition, None, deadline));
+    let jobs = folder.parent().unwrap_or(folder);
+    let swept = coalition.map_or(Ok(()), |coalition| {
+        Sweep::of(coalition, false)?.all(jobs, deadline)
+    });
     if let Err(error) = &swept
         && error.kind() != io::ErrorKind::PermissionDenied
     {
@@ -297,31 +342,166 @@ fn end(folder: &Path, service: &str, coalition: Option<u64>) -> io::Result<()> {
     }
     remove(service, deadline)?;
     // Its lock goes with it.
-    let _still = lock_jobs(folder.parent().unwrap_or(folder), deadline)?;
+    let _still = lock_jobs(jobs, deadline)?;
     fs::remove_dir_all(folder)?;
     swept
 }
 
-/// Kills what is in `coalition`, or in its process group `group`, until two
-/// looks in a row find nothing: a process that forked during the first may
-/// have left a child the list did not have. What may not be killed is told
-/// once nothing else is left.
-fn sweep(coalition: u64, group: Option<i32>, deadline: Instant) -> io::Result<()> {
-    let own = i32::try_from(std::process::id()).map_err(io::Error::other)?;
-    if coalition == 0 || sys::look(own)?.is_none_or(|own| own.coalition == coalition) {
-        return Err(odd("a coalition that is not a job's own is never killed"));
+/// A job whose owner was killed, kept by its own program instead, for as long
+/// as this lives.
+#[derive(Debug)]
+pub struct Orphan {
+    folder: PathBuf,
+    _lock: File,
+}
+
+impl Orphan {
+    /// Takes over the job this process is the program of, whose folder is
+    /// `folder`, once its owner has gone. [`clear`] leaves it alone then.
+    ///
+    /// # Errors
+    ///
+    /// When the folder is gone or cannot be locked.
+    pub fn adopt(folder: &Path) -> io::Result<Self> {
+        let lock = OpenOptions::new().write(true).open(folder.join("lock"))?;
+        lock.lock()?;
+        Ok(Self {
+            folder: folder.to_owned(),
+            _lock: lock,
+        })
     }
+
+    /// Kills everything the job started but this process. The job itself
+    /// stays for [`clear`] to remove.
+    ///
+    /// # Errors
+    ///
+    /// When some of it is left after a few seconds or refuses the signal, or
+    /// this process is not of the job.
+    pub fn end_others(&self) -> io::Result<()> {
+        let coalition = Record::read(&self.folder)?.coalition;
+        let jobs = self.folder.parent().unwrap_or(&self.folder);
+        Sweep::of(coalition, true)?.all(jobs, Instant::now() + ENDING)
+    }
+}
+
+/// The processes in `coalition`, or all there are, but the kernel's own.
+///
+/// # Errors
+///
+/// When macOS does not say, or answers oddly.
+pub fn processes(coalition: Option<u64>) -> io::Result<Vec<Process>> {
+    let mut found = Vec::new();
+    for pid in sys::pids()? {
+        found.extend(look(pid)?.filter(|p| coalition.is_none_or(|id| p.coalition == id)));
+    }
+    Ok(found)
+}
+
+/// Where a user's jobs keep their folders. Only a job in the same place as
+/// the one that is ended is known to be of something that one started.
+///
+/// # Errors
+///
+/// When macOS names no folder for this user.
+pub fn jobs() -> io::Result<PathBuf> {
+    Ok(sys::user_folder()?.join("mensor"))
+}
+
+/// An end of what is in a coalition.
+struct Sweep {
+    coalition: u64,
+    /// This process.
+    me: Process,
+}
+
+impl Sweep {
+    /// `inside` says that this process is in the coalition itself, which is
+    /// then its job's, and is spared.
+    fn of(coalition: u64, inside: bool) -> io::Result<Self> {
+        let me = i32::try_from(std::process::id()).map_err(io::Error::other)?;
+        match look(me)? {
+            Some(me) if coalition != 0 && (me.coalition == coalition) == inside => {
+                Ok(Self { coalition, me })
+            }
+            _ => Err(odd("a coalition that is not a job's own is never killed")),
+        }
+    }
+
+    /// Kills what is in the process group `group`.
+    fn group(&self, group: i32, deadline: Instant) -> io::Result<()> {
+        until_none(deadline, || {
+            let mut found = processes(Some(self.coalition))?;
+            found.retain(|process| process.group == group);
+            Ok((found, 0))
+        })
+    }
+
+    /// Kills everything, and what is in the jobs under `jobs` that it
+    /// started, and those started. Their owners are given half the time to
+    /// see that and end by themselves: they may have files to remove.
+    fn all(&self, jobs: &Path, deadline: Instant) -> io::Result<()> {
+        let now = Instant::now();
+        let spared = now + deadline.saturating_duration_since(now) / 2;
+        let this_boot = boot(deadline)?;
+        let mut started: Vec<PathBuf> = Vec::new();
+        let swept = until_none(deadline, || {
+            let mut nested = Vec::new();
+            for entry in fs::read_dir(jobs)?.flatten() {
+                nested.extend(Record::read(&entry.path()).map(|record| (entry.path(), record)));
+            }
+            nested.retain(|(_, record)| record.boot == this_boot);
+            let (mut found, mut spare) = (Vec::new(), 0);
+            let mut coalitions = vec![self.coalition];
+            let all = processes(None)?;
+            while let Some(coalition) = coalitions.pop() {
+                for process in all.iter().filter(|p| p.coalition == coalition) {
+                    let its = |record: &Record| record.owner == (process.pid, process.version());
+                    let mut owns = false;
+                    for (folder, record) in nested.extract_if(.., |(_, record)| its(record)) {
+                        owns = true;
+                        coalitions.push(record.coalition);
+                        if !started.contains(&folder) {
+                            started.push(folder);
+                        }
+                    }
+                    if owns && Instant::now() < spared {
+                        spare += 1;
+                    } else if process != &self.me {
+                        found.push(*process);
+                    }
+                }
+            }
+            Ok((found, spare))
+        });
+        // Those whose owner was killed are nobody's now, and empty.
+        for folder in started.iter().filter(|folder| folder.exists()) {
+            if let Some(label) = folder.file_name().and_then(OsStr::to_str)
+                && let Ok(Some(_lock)) = abandoned(folder)
+            {
+                let _ = clear_one(folder, label);
+            }
+        }
+        swept
+    }
+}
+
+/// Kills what `find` finds, and waits for as many as it says to end by
+/// themselves, until two looks in a row find nothing: a process that
+/// forked during the first may have left a child the list did not have. What may not be killed is told once nothing else is
+/// left.
+fn until_none(
+    deadline: Instant,
+    mut find: impl FnMut() -> io::Result<(Vec<Process>, usize)>,
+) -> io::Result<()> {
     let mut empty = 0;
     loop {
-        let (mut left, mut refused) = (None, None);
-        for pid in sys::pids()? {
-            let Some(process) = sys::look(pid)? else {
-                continue;
-            };
-            if process.coalition != coalition || group.is_some_and(|group| group != process.group) {
-                continue;
-            }
-            match sys::signal(&process, libc::SIGKILL) {
+        let (found, spare) = find()?;
+        let mut left = (spare > 0).then(|| "a job's owner is still there".to_owned());
+        let mut refused = None;
+        for process in found {
+            let pid = process.pid;
+            match process.kill() {
                 Ok(_) => left = Some(format!("process {pid} is still there")),
                 Err(error) => {
                     let kind = error.kind();
@@ -497,13 +677,15 @@ fn plist(label: &str, program: &[String]) -> String {
     for argument in program {
         let _ = write!(arguments, "<string>{}</string>", escaped(argument));
     }
-    // Without `Interactive`, launchd slows a job's work as a service's.
+    // Without `Interactive`, launchd slows a job's work as a service's. The
+    // job's process group is not launchd's to end: its owner ends more.
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <plist version=\"1.0\"><dict>\
          <key>Label</key><string>{}</string>\
          <key>ProgramArguments</key><array>{arguments}</array>\
          <key>RunAtLoad</key><true/>\
+         <key>AbandonProcessGroup</key><true/>\
          <key>ProcessType</key><string>Interactive</string>\
          </dict></plist>\n",
         escaped(label)

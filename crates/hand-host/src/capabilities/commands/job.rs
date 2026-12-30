@@ -31,7 +31,7 @@ use std::time::Duration;
 use coalition::Job;
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::sys::stat::Mode;
-use nix::unistd::{geteuid, mkfifo};
+use nix::unistd::mkfifo;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 use tokio::net::{UnixStream, unix::pipe};
 use tokio::runtime::Handle;
@@ -134,7 +134,7 @@ struct Session {
 
 impl Session {
     fn start() -> io::Result<Self> {
-        let jobs = jobs()?;
+        let jobs = coalition::jobs()?;
         match coalition::clear(&jobs, LABEL) {
             Ok(0) => {}
             Ok(jobs) => tracing::info!(jobs, "ended what an earlier hand's commands left running"),
@@ -154,7 +154,7 @@ impl Session {
             commands = Some((end(&pipe, false)?, end(&pipe, true)?));
             let folder = folder
                 .to_str()
-                .ok_or_else(|| io::Error::other("the home directory's path is not UTF-8"))?;
+                .ok_or_else(|| io::Error::other("the job's folder is not UTF-8"))?;
             Ok(vec![
                 "/bin/bash".into(),
                 "-c".into(),
@@ -336,17 +336,6 @@ impl Drop for Running {
             self.kill();
         }
     }
-}
-
-/// Where the hands of this user keep their jobs' folders. `sudo` keeps the
-/// home of the user it is run by, so each user has one of its own there.
-fn jobs() -> io::Result<PathBuf> {
-    let home = std::env::home_dir().filter(|home| home.is_absolute());
-    let home = home.ok_or_else(|| io::Error::other("the hand has no home directory"))?;
-    Ok(home.join(format!(
-        "Library/Application Support/mensor.commands.{}",
-        geteuid()
-    )))
 }
 
 fn fifo(path: &Path) -> io::Result<()> {

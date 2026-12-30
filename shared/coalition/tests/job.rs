@@ -243,3 +243,61 @@ fn an_end_reaches_a_program_that_keeps_forking() {
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(count(), ended, "it forks on");
 }
+
+#[test]
+fn an_end_reaches_a_job_that_the_job_started() {
+    let jobs = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let mark = mark(8);
+    // The outer job's program is this test, as the owner of another job.
+    let script = format!(
+        "COALITION_JOBS='{}' COALITION_UP='{}' COALITION_MARK={mark} \
+         '{}' --exact an_owner_that_waits --ignored",
+        jobs.path().display(),
+        other.path().join("up").display(),
+        std::env::current_exe().unwrap().display()
+    );
+    let outer = job(jobs.path(), &script).unwrap();
+    // The mark is in the arguments of both jobs from the start.
+    said(other.path(), "up");
+    assert!(running(&mark) >= 2);
+    outer.end().unwrap();
+    assert_eq!(running(&mark), 0);
+    assert_eq!(
+        fs::read_dir(jobs.path()).unwrap().count(),
+        1,
+        "but its lock"
+    );
+}
+
+#[test]
+#[ignore = "an_end_reaches_a_job_that_the_job_started runs it"]
+fn an_owner_that_waits() {
+    let jobs = std::env::var("COALITION_JOBS").unwrap();
+    let mark = std::env::var("COALITION_MARK").unwrap();
+    let job = job(
+        Path::new(&jobs),
+        &format!("sleep {mark} & echo up > up; wait"),
+    )
+    .unwrap();
+    said(job.folder(), "up");
+    fs::write(std::env::var("COALITION_UP").unwrap(), "up\n").unwrap();
+    std::thread::sleep(Duration::from_secs(30));
+}
+
+#[test]
+fn a_job_that_is_left_leaves_what_it_started() {
+    let jobs = tempfile::tempdir().unwrap();
+    let mark = mark(9);
+    let job = job(jobs.path(), &format!("sleep {mark} & echo up > up")).unwrap();
+    said(job.folder(), "up");
+    eventually("its program never ended", || !job.is_running());
+    let coalition = job.coalition();
+    job.leave().unwrap();
+    assert_eq!(running(&mark), 1);
+    for process in coalition::processes(Some(coalition)).unwrap() {
+        assert_eq!(process.name(), "sleep");
+        assert!(process.kill().unwrap());
+    }
+    eventually("it lived on", || running(&mark) == 0);
+}
