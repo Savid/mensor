@@ -47,6 +47,9 @@ use std::time::{Duration, Instant};
 /// its owner is gone. It ends what the owner, killed, could not.
 pub const END: &str = include_str!("end.pl");
 
+/// The job's file in its folder. launchd reads only one whose name ends so.
+const FILE: &str = "job.plist";
+
 /// How long launchd may take to start a job.
 const STARTING: Duration = Duration::from_secs(20);
 /// How long an end may take, launchd's part included, before it is an error:
@@ -127,8 +130,7 @@ impl Job {
             .ok_or_else(|| odd("this program's path is not UTF-8"))?;
         let mut program = vec![own.into(), sys::FIRST.to_string_lossy().into()];
         program.extend(prepare(folder)?);
-        // launchd reads only a file whose name ends so.
-        let file = folder.join("job.plist");
+        let file = folder.join(FILE);
         private(&file)?.write_all(plist(label, &program).as_bytes())?;
 
         let service = service(folder, label)?;
@@ -352,7 +354,8 @@ fn end(folder: &Path, label: &str) -> io::Result<()> {
         // An id is not used twice in one boot, and means nothing in
         // another, where none of the job's processes can be left.
         Ok(record)
-            if record.boot == boot()? && is_its(&service, record.coalition, None, deadline)? =>
+            if record.boot == boot()?
+                && is_its(folder, &service, &record, &processes(None)?, deadline)? =>
         {
             let jobs = folder.parent().unwrap_or(folder);
             Sweep::of(record.coalition, false)?.all(jobs, deadline)
@@ -369,44 +372,52 @@ fn end(folder: &Path, label: &str) -> io::Result<()> {
     swept
 }
 
-/// Whether launchd says itself that `coalition` is that of its job `service`.
-/// A record is a file, which any program of the user can write, and what it
-/// names is killed. When launchd does not say so of one that is empty, or in
-/// which `all` has nothing, that is no matter.
+/// Whether what `record` names is the job's, whose folder is `folder` and
+/// which launchd calls `service`, among `all` processes. A record is a file,
+/// which any program of the user can write, and what it names is killed.
+///
+/// launchd has to have the job, from this folder. While its first process
+/// runs, launchd says which that is, and the kernel its coalition. Later
+/// launchd says no more, but then nothing in the coalition can be older than
+/// the owner, as Terminal and what it started would be. Whoever forges the
+/// owner too could as well kill those processes itself.
+///
+/// If the coalition is empty, whose it was is no matter.
 ///
 /// # Errors
 ///
-/// When something runs there that launchd does not say is the job's.
+/// When something runs there that is not shown to be the job's.
 fn is_its(
+    folder: &Path,
     service: &str,
-    coalition: u64,
-    all: Option<&[Process]>,
+    record: &Record,
+    all: &[Process],
     deadline: Instant,
 ) -> io::Result<bool> {
-    let told = run(LAUNCHCTL, &["print".as_ref(), service.as_ref()], deadline)?;
-    if coalition_in(&told.said) == Some(coalition) {
-        return Ok(true);
+    let mut there = all.iter().filter(|p| p.coalition == record.coalition);
+    if there.clone().next().is_none() {
+        return Ok(false);
     }
-    let listed;
-    let all = if let Some(all) = all {
-        all
-    } else {
-        listed = processes(None)?;
-        &listed
-    };
-    if all.iter().any(|process| process.coalition == coalition) {
+    let said = run(LAUNCHCTL, &["print".as_ref(), service.as_ref()], deadline)?.said;
+    let file = said.lines().find_map(|line| line.strip_prefix("\tpath = "));
+    let has_it = file.is_some_and(|file| {
+        let file = Path::new(file).canonicalize();
+        let own = folder.join(FILE).canonicalize();
+        matches!((file, own), (Ok(file), Ok(own)) if file == own)
+    });
+    let first = pid_in(&said).map_or(Ok(None), look)?;
+    let is_its = has_it
+        && match first {
+            Some(first) => first.coalition == record.coalition,
+            // Each fork and exec takes the next version there is.
+            None => there.all(|process| process.version() > record.owner.1),
+        };
+    if !is_its {
         return Err(odd(
-            "a job's record names processes that launchd does not say are the job's",
+            "a job's record names processes that are not shown to be the job's",
         ));
     }
-    Ok(false)
-}
-
-/// The coalition in what launchd says of a job.
-fn coalition_in(said: &str) -> Option<u64> {
-    let (_, about) = said.split_once("\n\tresource coalition = {\n")?;
-    let id = |line: &str| line.strip_prefix("\t\tID = ")?.parse().ok();
-    about.lines().take_while(|line| *line != "\t}").find_map(id)
+    Ok(true)
 }
 
 /// Whether nothing is left that a later end could still kill.
@@ -601,7 +612,7 @@ impl Sweep {
             let mut failed = None;
             // One found by the last look, which killed what it could.
             for job in nested.iter_mut().filter(|job| job.is_its.is_none()) {
-                match is_its(&job.service, job.record.coalition, Some(&all), deadline) {
+                match is_its(&job.folder, &job.service, &job.record, &all, deadline) {
                     Ok(is_its) => job.is_its = Some(is_its),
                     Err(error) => failed = Some(error),
                 }
@@ -808,9 +819,14 @@ fn keeper(service: &str, deadline: Instant) -> io::Result<sys::Process> {
 
 fn pid_of(service: &str, deadline: Instant) -> io::Result<Option<i32>> {
     let told = run(LAUNCHCTL, &["print".as_ref(), service.as_ref()], deadline)?;
+    Ok(pid_in(&told.said))
+}
+
+/// The pid in what launchd says of a job.
+fn pid_in(said: &str) -> Option<i32> {
     // One tab in, and no such line once it has ended.
     let pid = |line: &str| line.strip_prefix("\tpid = ")?.parse().ok();
-    Ok(told.said.lines().find_map(pid))
+    said.lines().find_map(pid)
 }
 
 /// Removes the job `service` from launchd, if it is there.

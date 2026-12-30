@@ -57,7 +57,7 @@ fn running(mark: &str) -> usize {
 
 /// Seconds to sleep that no other test sleeps, which mark its processes.
 fn mark(test: u32) -> String {
-    format!("30.{}{test}", std::process::id())
+    format!("30.{}{test:02}", std::process::id())
 }
 
 fn eventually(what: &str, mut holds: impl FnMut() -> bool) {
@@ -331,12 +331,17 @@ fn an_owner_that_cleans_up() {
 fn an_end_reaches_a_job_whose_owner_died() {
     let jobs = tempfile::tempdir().unwrap();
     let mark = mark(10);
+    let other = tempfile::tempdir().unwrap();
+    let at = other.path().join("mark");
+    fs::write(&at, &mark).unwrap();
     let outer = job(
         jobs.path(),
+        // The mark is to be in no other program's arguments.
         &format!(
-            "COALITION_JOBS='{}' COALITION_MARK={mark} '{}' --exact an_owner_that_dies --ignored; \
-             echo up > up; sleep 20",
+            "COALITION_JOBS='{}' COALITION_MARK=$(cat '{}') '{}' --exact an_owner_that_dies \
+             --ignored; echo up > up; sleep 20",
             jobs.path().display(),
+            at.display(),
             std::env::current_exe().unwrap().display()
         ),
     )
@@ -402,6 +407,34 @@ fn a_planted_record_ends_nothing_that_is_not_the_jobs() {
     let told = clear(jobs.path(), PREFIX);
     assert!(running(&mark) >= 1, "a clear ended what is no job here");
     assert!(told.is_err(), "it said nothing of what it left");
+}
+
+#[test]
+fn a_changed_record_ends_nothing_that_is_not_the_jobs() {
+    let (jobs, others) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (left, mark) = (mark(13), mark(14));
+    let other = job(others.path(), &format!("sleep {mark} & echo up > up; wait")).unwrap();
+    said(other.folder(), "up");
+    let owner = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "an_owner_that_dies", "--ignored"])
+        .env("COALITION_JOBS", jobs.path())
+        .env("COALITION_MARK", &left)
+        .output()
+        .unwrap();
+    assert_eq!(running(&left), 1, "{owner:?}");
+    let mut folders = fs::read_dir(jobs.path()).unwrap().flatten();
+    let record = folders.find_map(|entry| Some(entry.path()).filter(|path| path.is_dir()));
+    let record = record.unwrap().join("record");
+    let real = fs::read_to_string(&record).unwrap();
+    let mut words: Vec<_> = real.split_whitespace().map(str::to_owned).collect();
+    words[1] = other.coalition().to_string();
+    fs::write(&record, words.join(" ")).unwrap();
+    let told = clear(jobs.path(), PREFIX);
+    assert!(running(&mark) >= 1, "it ended another job");
+    assert!(told.is_err(), "it said nothing of what it left");
+    fs::write(&record, real).unwrap();
+    assert_eq!(clear(jobs.path(), PREFIX).unwrap(), 1);
+    assert_eq!(running(&left), 0);
 }
 
 #[test]
