@@ -378,8 +378,7 @@ impl Session {
             return held(self);
         };
         self.header(out, tab, trace)?;
-        let mut page = snapshot::render(&documents, &clickable);
-        self.secrets.blank_page(&mut page);
+        let mut page = snapshot::render(&documents, &clickable, &self.secrets);
         out.facts.refs = page.refs.len();
         out.facts.lines = page.lines.len();
         self.shared.change(|state| {
@@ -395,8 +394,7 @@ impl Session {
                 out.facts.loading = kept.loading;
             }
         });
-        let mut title = out.facts.title.value().cloned().unwrap_or_default();
-        self.secrets.blank(&mut title);
+        let title = out.facts.title.value().cloned().unwrap_or_default();
         page.said.insert_str(0, &format!("{title}\n"));
         let url = out.facts.url.value().cloned().unwrap_or_default();
         let seen = Seen {
@@ -548,12 +546,10 @@ impl Session {
                 let Ok(Asked::Answer(text)) = text else {
                     return None;
                 };
-                Some(snapshot::clean(text.result.value?.as_str()?))
+                Some(self.secrets.clean(text.result.value?.as_str()?))
             })
             .collect();
-        let mut text = texts?.join("\n");
-        self.secrets.blank(&mut text);
-        Some(text)
+        Some(texts?.join("\n"))
     }
 
     /// The HTTP status of the page in `tab`, where the browser knows it.

@@ -306,7 +306,7 @@ pub struct Spec {
     pub fields: Vec<Field>,
     /// The field that takes the command line's operands, if any.
     pub operand: Option<&'static str>,
-    /// Whether it is for a mind the caller works for to choose. One that is not is for the caller itself.
+    /// Whether a caller may offer it to a model it works for. One it may not is for the caller itself.
     pub offered: bool,
 }
 
@@ -322,7 +322,7 @@ impl Spec {
         }
     }
 
-    /// Keeps the command for the caller itself, as one whose input a mind must never see: `schema` says so.
+    /// Keeps the command for the caller itself, not for a model it works for: `schema` says so.
     #[must_use]
     pub fn unoffered(mut self) -> Spec {
         self.offered = false;

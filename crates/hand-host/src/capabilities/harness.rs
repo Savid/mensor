@@ -411,17 +411,21 @@ impl Harness {
         let mut unoffered = Vec::new();
         for command in commands {
             let operation = operation(command).map_err(fail)?;
-            if command.get("offered") == Some(&Value::Bool(false)) {
-                unoffered.push(operation.name);
-                continue;
-            }
-            if operations.iter().any(|known| known.name == operation.name) {
+            if unoffered.contains(&operation.name)
+                || operations.iter().any(|known| known.name == operation.name)
+            {
                 return Err(fail(format!(
                     "it lists the command {} twice",
                     operation.name
                 )));
             }
-            operations.push(operation);
+            // The contract has only `false`; whatever else stands there, a
+            // mind is not offered a command it may have to be kept from.
+            if command.get("offered").is_some() {
+                unoffered.push(operation.name);
+            } else {
+                operations.push(operation);
+            }
         }
         if operations.is_empty() {
             return Err(fail("its schema lists no commands".into()));
@@ -988,6 +992,9 @@ exit 1
         assert!(refused(json!({"commands": []})).contains("no commands"));
         assert!(refused(json!({"commands": [{"name": "a b"}]})).contains("cannot name a tool"));
         assert!(refused(json!({"commands": [{"name": "a"}, {"name": "a"}]})).contains("twice"));
+        // Offered in one place and kept in another, it would be both.
+        let both = json!({"commands": [{"name": "a", "offered": false}, {"name": "a"}]});
+        assert!(refused(both).contains("twice"));
         let hand = json!({"commands": [{"name": "a", "input": {"properties": {"hand": {}}}}]});
         assert!(refused(hand).contains("named hand"));
         let missing = Launch::new(
@@ -1082,6 +1089,11 @@ exit 1
         let (_, _, line) = fake.calls().pop().unwrap();
         assert!(line.ends_with(" request -"), "{line}");
         assert!(error(harness.call_kept("tap", json!({"x": 1})).await).contains("keeps no"));
+
+        // What this does not understand is no leave to offer it.
+        let mut odd = schema(true, None);
+        odd["commands"][0]["offered"] = json!("no");
+        assert!(Fake::new(&odd).load(None).unwrap().keeps("look"));
     }
 
     #[tokio::test]

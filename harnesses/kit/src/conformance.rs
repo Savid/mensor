@@ -49,9 +49,13 @@ struct Ran {
 }
 
 fn run(bin: &Path, args: &[&str]) -> Result<Ran, String> {
+    run_with(bin, args, Stdio::null())
+}
+
+fn run_with(bin: &Path, args: &[&str], stdin: Stdio) -> Result<Ran, String> {
     let mut child = Command::new(bin)
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -189,6 +193,41 @@ fn past(s: &Value) -> Value {
     }
 }
 
+/// What is wrong with a command as the schema lists it, if anything is.
+fn command_shape(command: &Value) -> Result<(), String> {
+    let name = command["name"].as_str().unwrap_or("?");
+    let input = &command["input"];
+    if input["type"] != "object" || input["additionalProperties"] != false {
+        return Err("its input is not a closed object".to_owned());
+    }
+    if input["properties"].get("cmd").is_some() {
+        return Err("a field is named cmd, which the request uses for the command".to_owned());
+    }
+    if input["properties"].get("policy").is_some() {
+        return Err(
+            "a field is named policy, which the request uses for the startup policy".to_owned(),
+        );
+    }
+    if ["request", "schema", "serve", "daemon"].contains(&name) {
+        return Err("the command line has a command of its own of this name".to_owned());
+    }
+    if command["description"].as_str().is_none_or(str::is_empty) {
+        return Err("no description".to_owned());
+    }
+    if command
+        .get("offered")
+        .is_some_and(|offered| *offered != false)
+    {
+        return Err("its offered is not false, the only one there is".to_owned());
+    }
+    input["properties"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .find_map(|(p, s)| unbounded(p, s))
+        .map_or(Ok(()), Err)
+}
+
 /// Whether the schema's policy, if it has one, is a closed, bounded object that needs no field.
 fn policy_shape(policy: &Value) -> Result<(), String> {
     let Some(props) = policy["properties"].as_object() else {
@@ -319,28 +358,9 @@ fn check_in(bin: &Path, root: &Path, report: &mut Report) {
     );
     for c in &commands {
         let name = c["name"].as_str().unwrap_or("?");
-        let input = &c["input"];
-        let shape = if input["type"] != "object" || input["additionalProperties"] != false {
-            Err("its input is not a closed object".to_owned())
-        } else if input["properties"].get("cmd").is_some() {
-            Err("a field is named cmd, which the request uses for the command".to_owned())
-        } else if input["properties"].get("policy").is_some() {
-            Err("a field is named policy, which the request uses for the startup policy".to_owned())
-        } else if ["request", "schema", "serve", "daemon"].contains(&name) {
-            Err("the command line has a command of its own of this name".to_owned())
-        } else if c["description"].as_str().is_none_or(str::is_empty) {
-            Err("no description".to_owned())
-        } else {
-            input["properties"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .find_map(|(p, s)| unbounded(p, s))
-                .map_or(Ok(()), Err)
-        };
         report.record(
             format!("{name}: input is closed, described and bounded"),
-            shape,
+            command_shape(c),
         );
     }
 
@@ -373,7 +393,7 @@ fn check_in(bin: &Path, root: &Path, report: &mut Report) {
         start.extend(["--policy", "{}"]);
     }
     start.extend(["request", &request]);
-    match run(bin, &start) {
+    let given = match run(bin, &start) {
         Ok(ran) => {
             let shaped = serde_json::from_str::<Value>(&ran.stdout)
                 .map_err(|e| format!("not JSON: {e}"))
@@ -392,9 +412,29 @@ fn check_in(bin: &Path, root: &Path, report: &mut Report) {
                 format!("{probe_name}: the reply has the contract's shape and exit code"),
                 shaped,
             );
+            ran.code
         }
         Err(why) => return report.record(format!("{probe_name} runs"), Err(why)),
-    }
+    };
+    let asked = root.join("request");
+    let piped = std::fs::write(&asked, &request)
+        .and_then(|()| std::fs::File::open(&asked))
+        .map_err(|e| e.to_string())
+        .and_then(|asked| {
+            let args = ["--dir", &dir_arg, "--json", "request", "-"];
+            let ran = run_with(bin, &args, asked.into())?;
+            let reply =
+                serde_json::from_str::<Value>(&ran.stdout).map_err(|e| format!("not JSON: {e}"))?;
+            // One that was not read is refused.
+            let refused =
+                [given, envelope(&reply)?.code].map(|code| code == Reason::Refused.code());
+            if refused[0] == refused[1] {
+                Ok(())
+            } else {
+                Err(format!("exited {}, and {given} as an argument", ran.code))
+            }
+        });
+    report.record("a request is read from standard input", piped);
     report.record(
         "an unknown command is refused",
         expect_refused(send(&paths, &json!({"cmd": "no-such-command"}))),
@@ -572,6 +612,15 @@ mod tests {
         assert!(unbounded("x", &json!({"type": "integer", "minimum": 0})).is_some());
         assert!(unbounded("x", &list).is_none());
         assert!(unbounded("x", &json!({"type": "object"})).is_some());
+    }
+
+    #[test]
+    fn a_command_is_offered_unless_it_says_false() {
+        let mut command = json!({"name": "fill", "description": "Fill.", "offered": false,
+            "input": {"type": "object", "properties": {}, "additionalProperties": false}});
+        assert_eq!(command_shape(&command), Ok(()));
+        command["offered"] = json!("no");
+        assert!(command_shape(&command).unwrap_err().contains("offered"));
     }
 
     #[test]

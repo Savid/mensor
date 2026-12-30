@@ -27,7 +27,7 @@ use serde_json::{Map, Value};
 
 use crate::session::{Record, STOP_TIMEOUT_MS, nonce};
 use crate::spec::Spec;
-use crate::{Args, Harness, Reply, caller, policy, specs};
+use crate::{Args, Harness, Reply, caller, policy, specs_under};
 
 /// Longest request line accepted, in bytes.
 pub const REQUEST_MAX: usize = 65536;
@@ -66,7 +66,7 @@ impl Paths {
 
 /// What the daemon checks each request against: the commands, and the policy it started with.
 pub struct Rules {
-    /// The harness's commands, `stop` included.
+    /// The commands that run under the policy, `stop` included.
     pub specs: Vec<Spec>,
     /// The startup policy's fields.
     pub policy_spec: Spec,
@@ -82,7 +82,7 @@ impl Rules {
         let policy_spec = H::policy_spec();
         let policy_args = policy::check(&policy_spec, &policy)?;
         Ok(Rules {
-            specs: specs::<H>(),
+            specs: specs_under::<H>(&policy_args),
             policy_spec,
             policy,
             policy_args,

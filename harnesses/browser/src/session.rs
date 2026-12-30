@@ -109,7 +109,7 @@ const HOLDS: &str = "function (text) {
     const [held, typed] = [on.value ?? on.innerText ?? '', plain(text.slice(1))];
     const all = on.value !== undefined && text[0] !== '+';
     if (all ? plain(held) === typed : plain(held).includes(typed)) return '';
-    return on.type === 'password' ? 'something else' : `\"${held.slice(0, 100)}\"`;
+    return on.type === 'password' ? 'something else' : `\"${held}\"`;
 }";
 
 /// What the element it is run on takes: "one" file, "many", a "folder", "disabled" for none now, or "" for none ever.
@@ -128,7 +128,7 @@ pub(crate) const HIT: &str = "function (target) {
         for (let root = target.getRootNode(); root.host; root = root.host.getRootNode()) if (root.host === hit) return '';
         for (let up = hit; up; up = up.assignedSlot || up.parentNode || up.host) if (up === target) return '';
     }
-    const text = (target && hit.contains(target) ? '' : hit.innerText || '').trim().split('\\n')[0].slice(0, 60);
+    const text = (target && hit.contains(target) ? '' : hit.innerText || '').trim().split('\\n')[0];
     return `<${hit.localName}${hit.id && ` id=\"${hit.id}\"`}${hit.classList?.length ? ` class=\"${hit.classList}\"` : ''}>`
         + (text && ` \"${text}\"`);
 }";
@@ -193,10 +193,10 @@ pub(crate) struct Session {
     pub(crate) shown: Option<Seen>,
     /// The one before that.
     pub(crate) before: Option<Seen>,
-    /// The field a secret may go into next, how many were asked about, and the secrets that went into any.
+    /// The field a secret may go into next, and where one still is.
     pub(crate) asked: Option<secret::Asked>,
-    pub(crate) marks: u64,
-    pub(crate) secrets: Secrets,
+    pub(crate) filled: Option<secret::Filled>,
+    pub(crate) secrets: Arc<Secrets>,
 }
 
 /// Fails with why, if what [`FILL`] says of `target` is that it does not take `text`.
@@ -239,11 +239,12 @@ impl Drop for Session {
 }
 
 impl Session {
-    /// Starts a browser as `settings` say, its own files in `runtime`.
+    /// Starts a browser as `settings` say, its own files in `runtime`, which says nothing of `secrets`.
     pub(crate) fn start(
         settings: &Settings,
         runtime: &Path,
         started: Instant,
+        secrets: &Arc<Secrets>,
     ) -> Result<Session, String> {
         launch::fresh_dir(runtime)?;
         let profile = match &settings.profile {
@@ -258,7 +259,7 @@ impl Session {
         let kept = Downloads::new(&dir, runtime)?;
         let shared = Arc::new(Shared::default());
         // Every event is followed from the first, so no target attaches unseen.
-        let (client, requests) = Client::new(watch::hook(Arc::clone(&shared)));
+        let (client, requests) = Client::new(watch::hook(Arc::clone(&shared)), Arc::clone(secrets));
         let owned = launch::launch(
             &launch::Launch {
                 bin: &settings.bin,
@@ -281,8 +282,8 @@ impl Session {
             shown: None,
             before: None,
             asked: None,
-            marks: 0,
-            secrets: Secrets::default(),
+            filled: None,
+            secrets: Arc::clone(secrets),
         };
         session.client.send(
             None,
@@ -400,7 +401,7 @@ impl Session {
     }
 
     /// A page that did not answer while there was time.
-    fn late(&self) -> Fail {
+    pub(crate) fn late(&self) -> Fail {
         let state = self.shared.state();
         let held = state.tabs.iter().find(|tab| tab.dialog.is_some());
         let why = held.map_or(
@@ -464,7 +465,7 @@ impl Session {
     }
 
     /// Sends a request to `tab` that a dialog the page opens may hold up, and waits until `until` for its answer.
-    fn ask<M: Method>(
+    pub(crate) fn ask<M: Method>(
         &self,
         watch: &mut Watch,
         tab: &Tab,
@@ -765,7 +766,7 @@ impl Session {
     }
 
     /// Waits until the page in `tab` has drawn what was done to it: none when a dialog holds it up.
-    fn drawn(&self, watch: &mut Watch, tab: &Tab) -> Result<Option<Evaluated>, Fail> {
+    pub(crate) fn drawn(&self, watch: &mut Watch, tab: &Tab) -> Result<Option<Evaluated>, Fail> {
         let drawn = self.answered(self.script(&tab.session, DRAWN, self.left()))?;
         self.input(watch, tab, &drawn)
     }
@@ -1800,8 +1801,10 @@ impl Session {
                     || client.gone().is_some())
                 .then_some(())
             });
+        let mut out = Outcome::default();
+        self.emptied(&mut out);
         let settled = self.settle(&mut watch, &tab, SETTLE);
         let opened = self.opened(&before);
-        Ok(self.finish(Outcome::default(), &tab, settled, &opened, trace))
+        Ok(self.finish(out, &tab, settled, &opened, trace))
     }
 }

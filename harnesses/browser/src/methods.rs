@@ -723,3 +723,46 @@ pub(crate) struct DialogOpening {
     #[serde(rename = "defaultPrompt", default)]
     pub(crate) default_prompt: String,
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_page_is_secure_only_with_a_certificate_the_browser_takes() {
+        // As Chrome 150 tells of a page with a good certificate, one whose certificate it was told to pass over, and
+        // one over HTTP; what is made of the first two is not.
+        let good = json!({"protocol": "TLS 1.3", "subjectName": "example.org"});
+        let bad = json!({"protocol": "TLS 1.3", "subjectName": "localhost",
+            "certificateNetworkError": "net::ERR_CERT_AUTHORITY_INVALID"});
+        let issues = json!([]);
+        for (state, secure) in [
+            (
+                json!({"securityState": "secure", "certificateSecurityState": good, "securityStateIssueIds": issues}),
+                true,
+            ),
+            (
+                json!({"securityState": "insecure-broken", "certificateSecurityState": bad, "securityStateIssueIds": issues}),
+                false,
+            ),
+            (
+                json!({"securityState": "neutral", "securityStateIssueIds": ["scheme-is-not-cryptographic"]}),
+                false,
+            ),
+            (
+                json!({"securityState": "secure", "certificateSecurityState": bad, "securityStateIssueIds": issues}),
+                false,
+            ),
+            (
+                json!({"securityState": "secure", "securityStateIssueIds": issues}),
+                false,
+            ),
+        ] {
+            let told = json!({"visibleSecurityState": state});
+            let read = VisibleSecurityState::deserialize(&told).unwrap();
+            assert_eq!(read.is_secure(), secure, "{told}");
+        }
+    }
+}

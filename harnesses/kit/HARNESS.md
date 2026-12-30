@@ -49,8 +49,8 @@ The harness names no caller, and depends on nothing that calls it.
 | `stop [--timeout MS]` | End the session and its daemon; see Lifecycle. Exit 0 once no daemon remains, including when none was running (`no daemon is running`); 1 when it cannot make sure. |
 | `serve` | Run the daemon in the foreground, as `daemon`, a child of this process. The client starts it on demand; see Lifecycle. |
 
-A command that `schema` marks `"offered": false` is for the caller itself: a caller that works for a mind does not offer
-it to the mind.
+A command that `schema` marks `"offered": false` is for the caller itself, not for a model it works for: the caller
+does not offer it, and gives it with `request -` when its input is a secret. No other command has an `offered`.
 
 No harness command is named `request`, `schema`, `stop`, `serve` or `daemon`.
 
@@ -78,6 +78,8 @@ Policy values come from the caller's configuration, once, when the daemon starts
 - A daemon started on demand gets the client's `--policy`, checked against that schema, and keeps it for its life.
   Started without one, its policy is `{}`. It is given on standard input, since any user can read a process's
   arguments: a policy that holds a password comes from a `@FILE`.
+- A policy may withhold a command. `schema`, under that policy, does not list it, and the daemon refuses it as one the
+  harness has not.
 - The client gives the same `--policy` on every call, and sends it in the request as `"policy"`. A daemon running
   with another refuses the request (64, `the daemon runs with another policy; stop it first`). Without `--policy`,
   a client takes whatever policy the daemon runs with. `stop` goes through with any policy, valid or not.
@@ -250,8 +252,8 @@ The client exits 6 when it cannot print a reply, and 1 when it cannot reach a da
 - Fakes stand in for the environment where a real one is slow or unavailable; real ones run where they are cheap.
 - `harness-kit-conformance <binary>` checks any harness against this contract: the schema bounds every input and the
   policy, which requires no field, `sessions` is `independent` or `shared`, out-of-bounds requests are refused, the
-  reply's shape and codes, that `stop` exits 0, leaves no socket, lock or record and is idempotent, and that a request
-  with another policy is refused.
+  reply's shape and codes, that `request -` is answered as `request JSON` is, that `offered` is only ever `false`, that
+  `stop` exits 0, leaves no socket, lock or record and is idempotent, and that a request with another policy is refused.
 - The kit's own tests wedge a daemon (the echo example's `hang`, offered only with `ECHO_HARNESS_HANG` set) and
   check that `stop` ends it within its timeout with everything it started, as a SIGKILL of the daemon does, and never
   kills a pid whose start time is not the record's.
