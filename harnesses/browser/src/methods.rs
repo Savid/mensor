@@ -206,6 +206,47 @@ impl ExceptionDetails {
     }
 }
 
+// Security
+
+/// Answered with a [`VisibleSecurityState`] for the page there is, too.
+#[derive(Serialize)]
+pub(crate) struct EnableSecurity {}
+method!("Security.enable", EnableSecurity => Empty);
+
+#[derive(Serialize)]
+pub(crate) struct DisableSecurity {}
+method!("Security.disable", DisableSecurity => Empty);
+
+/// `Security.visibleSecurityStateChanged`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VisibleSecurityState {
+    visible_security_state: SecurityState,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SecurityState {
+    security_state: String,
+    certificate_security_state: Option<CertificateState>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CertificateState {
+    certificate_network_error: Option<String>,
+}
+
+impl VisibleSecurityState {
+    /// Encrypted, by a certificate the browser holds for valid.
+    pub(crate) fn is_secure(&self) -> bool {
+        let state = &self.visible_security_state;
+        let certificate = state.certificate_security_state.as_ref();
+        state.security_state == "secure"
+            && certificate.is_some_and(|state| state.certificate_network_error.is_none())
+    }
+}
+
 // Page
 
 #[derive(Serialize)]
@@ -546,9 +587,12 @@ pub(crate) struct DescribedNode {
 
 /// What is at a place in a session's document. A place out of view has nothing.
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct GetNodeForLocation {
     pub(crate) x: i64,
     pub(crate) y: i64,
+    /// Finds what the pointer goes through too.
+    pub(crate) ignore_pointer_events_none: bool,
 }
 method!("DOM.getNodeForLocation", GetNodeForLocation => Located);
 

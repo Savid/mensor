@@ -67,7 +67,7 @@ pub enum What {
 fn usage_line<H: Harness>() -> String {
     let names: Vec<&str> = specs::<H>().iter().map(|s| s.name).collect();
     format!(
-        "usage: {} [--dir D] [--json] [--policy JSON|@FILE] {} [--FIELD VALUE]... [OPERAND]... | request JSON | schema | serve",
+        "usage: {} [--dir D] [--json] [--policy JSON|@FILE] {} [--FIELD VALUE]... [OPERAND]... | request JSON|- | schema | serve",
         H::NAME,
         names.join("|")
     )
@@ -106,6 +106,10 @@ pub fn parse<H: Harness>(args: &[String]) -> Result<Args, String> {
         "daemon" => What::Daemon,
         "request" => match operands.as_slice() {
             [object] => {
+                let object = match object.as_str() {
+                    "-" => &read_request()?,
+                    object => object,
+                };
                 let value: Value = serde_json::from_str(object)
                     .map_err(|e| format!("request takes a JSON object: {e}"))?;
                 if value.get("policy").is_some() {
@@ -148,6 +152,17 @@ pub fn parse<H: Harness>(args: &[String]) -> Result<Args, String> {
         policy,
         what,
     })
+}
+
+/// The request on standard input, for one that must not be read in this process's arguments.
+fn read_request() -> Result<String, String> {
+    let mut request = String::new();
+    let most = REQUEST_MAX as u64 + 1;
+    std::io::stdin()
+        .take(most)
+        .read_to_string(&mut request)
+        .map_err(|e| format!("cannot read the request: {e}"))?;
+    Ok(request)
 }
 
 /// Whether it asks for the daemon's end.

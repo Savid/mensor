@@ -71,7 +71,7 @@ impl Place {
     }
 
     /// What holds every box.
-    fn area(&self) -> Area {
+    pub(crate) fn area(&self) -> Area {
         let corners = || self.quads.iter().flatten().copied();
         let ends = |skip| {
             let along = corners().skip(skip).step_by(2);
@@ -379,6 +379,7 @@ impl Session {
         };
         self.header(out, tab, trace)?;
         let mut page = snapshot::render(&documents, &clickable);
+        self.secrets.blank_page(&mut page);
         out.facts.refs = page.refs.len();
         out.facts.lines = page.lines.len();
         self.shared.change(|state| {
@@ -394,7 +395,8 @@ impl Session {
                 out.facts.loading = kept.loading;
             }
         });
-        let title = out.facts.title.value().cloned().unwrap_or_default();
+        let mut title = out.facts.title.value().cloned().unwrap_or_default();
+        self.secrets.blank(&mut title);
         page.said.insert_str(0, &format!("{title}\n"));
         let url = out.facts.url.value().cloned().unwrap_or_default();
         let seen = Seen {
@@ -549,7 +551,9 @@ impl Session {
                 Some(snapshot::clean(text.result.value?.as_str()?))
             })
             .collect();
-        Some(texts?.join("\n"))
+        let mut text = texts?.join("\n");
+        self.secrets.blank(&mut text);
+        Some(text)
     }
 
     /// The HTTP status of the page in `tab`, where the browser knows it.

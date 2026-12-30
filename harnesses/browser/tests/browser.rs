@@ -77,7 +77,40 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
             &format!("<h1>You searched for {fruit}</h1>"),
         ));
     }
+    // What was sent comes back as the page's text, its title and its picture.
+    if let Some(query) = path.strip_prefix("/echo?") {
+        let echo = format!(
+            "<h1>In</h1><p>{query}</p><p id=\"said\"></p><script>const said = new URLSearchParams(location.search).get('pass'); \
+             document.getElementById('said').textContent = said; document.title = btoa(said)</script>"
+        );
+        return ok(page("Echo", &echo));
+    }
     match path {
+        // Password fields: the first as it should be, and each other wrong in one way.
+        "/login" => ok(page(
+            "Login",
+            "<form action=\"/echo\"><label>Name <input name=\"user\"></label>\
+             <label>Pass <input name=\"pass\" type=\"password\"></label><button>Go</button></form>",
+        )),
+        "/logins" => ok(page(
+            "Logins",
+            &format!(
+                "<style>div {{ position: relative; height: 40px }} b {{ position: absolute; inset: 0; pointer-events: none; \
+                 background: white }}</style>\
+                 <div><input type=\"password\" aria-label=\"Covered\"><b>Coupon</b></div>\
+                 <div style=\"opacity: 0.1\"><input type=\"password\" aria-label=\"Faint\"></div>\
+                 <div><input aria-label=\"Plain\"></div>\
+                 <form action=\"/login\"><input type=\"hidden\" name=\"action\"><input type=\"password\" aria-label=\"Away\">\
+                 <button formaction=\"http://localhost:{port}/echo\">Go</button></form>\
+                 <iframe src=\"http://localhost:{port}/login\"></iframe><iframe src=\"/keeps\"></iframe>"
+            ),
+        )),
+        // It keeps what is typed, and shows it when asked.
+        "/keeps" => ok(page(
+            "Keeps",
+            "<input type=\"password\" aria-label=\"Pass\" oninput=\"n = value\">\
+             <button onclick=\"document.querySelector('p').textContent = n\">Show</button><p></p>",
+        )),
         "/" => ok(page(
             "Search test",
             &format!(
@@ -1182,4 +1215,132 @@ fn downloads_are_kept_in_the_policys_folder() {
         }),
         "{after}"
     );
+}
+
+const SECRET: &str = "made-up horse/\"3\"";
+
+#[test]
+fn a_field_is_told_as_the_browser_knows_it() {
+    needs_chromium();
+    let (mut h, port) = start(json!({}));
+    let site = format!("http://127.0.0.1:{port}");
+    let page = h.ok("open", json!({"url": format!("{site}/login")}));
+    let pass = ref_of(&page, "textbox \"Pass\"");
+    let good = h.expect(Reason::Done, "field", json!({"ref": pass}));
+    assert_eq!(good.media.len(), 1);
+    let field = &good.facts["field"];
+    // Not over TLS, which is all that is wrong with it.
+    let expected = json!({"site": site, "url": format!("{site}/login"), "secure": false, "password": true, "framed": false,
+        "visible": true, "covered": null, "sends": [site], "box": field["box"], "view": field["view"]});
+    assert_eq!(field, &expected);
+
+    let page = h.ok("open", json!({"url": format!("{site}/logins")}));
+    let mut told = |name: &str| {
+        let reply = h.expect(Reason::Done, "field", json!({"ref": ref_of(&page, name)}));
+        reply.facts["field"].clone()
+    };
+    assert_eq!(told("\"Covered\"")["covered"], "<b> \"Coupon\"");
+    assert_eq!(told("\"Faint\"")["visible"], false);
+    assert_eq!(told("\"Plain\"")["password"], false);
+    let elsewhere = format!("http://localhost:{port}");
+    assert_eq!(told("\"Away\"")["sends"], json!([site, elsewhere]));
+    // In a frame of another site, and in one of the page's own.
+    let framed = page
+        .lines()
+        .filter(|line| line.contains("textbox \"Pass\""));
+    let framed: Vec<_> = framed.map(&mut told).collect();
+    assert_eq!(framed.len(), 2);
+    for field in framed {
+        assert_eq!(
+            (&field["framed"], &field["site"]),
+            (&json!(true), &json!(site))
+        );
+    }
+}
+
+#[test]
+fn a_secret_goes_only_into_the_field_that_was_looked_at() {
+    needs_chromium();
+    let (mut h, port) = start(json!({}));
+    let changes = [
+        "document.querySelector('form').action = 'http://localhost/echo'",
+        "document.querySelectorAll('input')[1].type = 'text'",
+        "document.querySelectorAll('input')[1].replaceWith(document.querySelectorAll('input')[1].cloneNode())",
+        "document.body.prepend(document.createElement('h1'), 'Moved')",
+        "history.pushState(1, '', '/other')",
+        "document.querySelectorAll('input')[1].onfocus = event => { event.target.type = 'text' }",
+        "location = '/login'",
+    ];
+    for change in changes {
+        let page = h.ok(
+            "open",
+            json!({"url": format!("http://127.0.0.1:{port}/login")}),
+        );
+        let pass = ref_of(&page, "textbox \"Pass\"");
+        let field = h.expect(Reason::Done, "field", json!({"ref": pass}));
+        let mark = &field.facts["mark"];
+        h.expect(Reason::Done, "eval", json!({"js": format!("{change}; 0")}));
+        std::thread::sleep(Duration::from_millis(200));
+        let filled = h.expect(
+            Reason::Refused,
+            "fill",
+            json!({"mark": mark, "secret": SECRET}),
+        );
+        assert!(
+            filled.stopped.detail.contains("nothing was filled in"),
+            "{change}: {:?}",
+            filled.stopped
+        );
+        let held = "[...document.querySelectorAll('input')].map(input => input.value).join('')";
+        let held = h.ok("eval", json!({"js": held}));
+        assert!(held.ends_with("\"\"\n"), "{change}: {held}");
+    }
+}
+
+#[test]
+fn a_secret_that_was_filled_in_is_in_no_reply() {
+    needs_chromium();
+    let (mut h, port) = start(json!({}));
+    let mut said = Vec::new();
+    let mut fill = |h: &mut Harnessed, reason, path: &str| {
+        let page = h.ok(
+            "open",
+            json!({"url": format!("http://127.0.0.1:{port}{path}")}),
+        );
+        let pass = ref_of(&page, "textbox \"Pass\"");
+        let field = h.expect(Reason::Done, "field", json!({"ref": pass}));
+        let input = json!({"mark": field.facts["mark"], "secret": SECRET});
+        said.push(h.expect(reason, "fill", input.clone()));
+        h.expect(Reason::Refused, "fill", input);
+        said.last().unwrap().clone()
+    };
+    let sent = fill(&mut h, Reason::Done, "/login");
+    assert!(sent.view.contains("heading \"In\""), "{}", sent.view);
+    assert!(sent.view.matches("[secret]").count() >= 3, "{}", sent.view);
+    let refused = h.expect(Reason::Refused, "screenshot", json!({}));
+    assert!(refused.stopped.detail.contains("shows a secret"));
+    // Gone back to, it is out of the field.
+    h.call("back", json!({}));
+    let left = h.ok(
+        "eval",
+        json!({"js": "document.querySelectorAll('input')[1].value"}),
+    );
+    assert!(left.ends_with("\"\"\n"), "{left}");
+    h.ok("screenshot", json!({}));
+
+    let kept = fill(&mut h, Reason::Changed, "/keeps");
+    assert!(
+        kept.stopped.detail.contains("taken out again"),
+        "{:?}",
+        kept.stopped
+    );
+    h.ok("screenshot", json!({}));
+    let page = h.ok("snapshot", json!({}));
+    said.push(h.call("click", json!({"ref": ref_of(&page, "button \"Show\"")})));
+    said.push(h.call("find", json!({"text": "made"})));
+    said.push(h.call("eval", json!({"js": "[n, btoa(n)]"})));
+    for reply in said {
+        let said = serde_json::to_string(&reply).unwrap();
+        assert!(!said.contains("horse"), "{said}");
+    }
 }

@@ -306,6 +306,8 @@ pub struct Spec {
     pub fields: Vec<Field>,
     /// The field that takes the command line's operands, if any.
     pub operand: Option<&'static str>,
+    /// Whether it is for a mind the caller works for to choose. One that is not is for the caller itself.
+    pub offered: bool,
 }
 
 impl Spec {
@@ -316,7 +318,15 @@ impl Spec {
             about,
             fields: Vec::new(),
             operand: None,
+            offered: true,
         }
+    }
+
+    /// Keeps the command for the caller itself, as one whose input a mind must never see: `schema` says so.
+    #[must_use]
+    pub fn unoffered(mut self) -> Spec {
+        self.offered = false;
+        self
     }
 
     /// The command with this field too.
@@ -340,11 +350,15 @@ impl Spec {
 
     /// The command's input as JSON Schema.
     pub fn schema(&self) -> Value {
-        json!({
+        let mut schema = json!({
             "name": self.name,
             "description": self.about,
             "input": self.input_schema(),
-        })
+        });
+        if !self.offered {
+            schema["offered"] = json!(false);
+        }
+        schema
     }
 
     /// The input object's JSON Schema: closed, each field bounded.

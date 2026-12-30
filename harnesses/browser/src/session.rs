@@ -25,6 +25,7 @@ use crate::methods::{
 };
 use crate::outcome::{Fail, Outcome, Scroll, TabFact, refused};
 use crate::page::{Place, Seen, Show, named};
+use crate::secret::{self, Secrets};
 use crate::settle::{
     Asked, REST, SCROLLED, SETTLE, Settled, Watch, dialog_opened, loaded, navigated, settle, shown,
 };
@@ -42,7 +43,7 @@ const TAB_READY: Duration = Duration::from_secs(10);
 pub(crate) const READ_LATE: Duration = Duration::from_secs(2);
 
 /// The longest `wait` goes without looking at the page.
-const LOOK_AGAIN: Duration = Duration::from_millis(500);
+pub(crate) const LOOK_AGAIN: Duration = Duration::from_millis(500);
 
 /// The lines of a view that are not of the page: its tab and title, and its address.
 const HEADER: usize = 2;
@@ -119,7 +120,7 @@ const FILES: &str = "function () {
 
 /// Run on what a click lands on: "" when that is a part of `target` or of its label, and else what it is. `target` is
 /// "" when it is in a document of another origin.
-const HIT: &str = "function (target) {
+pub(crate) const HIT: &str = "function (target) {
     const hit = this instanceof Node ? this : this.element; // the element whose ::before or ::after it is
     if (target) {
         if (hit.closest?.('label')?.control === target) return '';
@@ -192,6 +193,10 @@ pub(crate) struct Session {
     pub(crate) shown: Option<Seen>,
     /// The one before that.
     pub(crate) before: Option<Seen>,
+    /// The field a secret may go into next, how many were asked about, and the secrets that went into any.
+    pub(crate) asked: Option<secret::Asked>,
+    pub(crate) marks: u64,
+    pub(crate) secrets: Secrets,
 }
 
 /// Fails with why, if what [`FILL`] says of `target` is that it does not take `text`.
@@ -275,6 +280,9 @@ impl Session {
             read: None,
             shown: None,
             before: None,
+            asked: None,
+            marks: 0,
+            secrets: Secrets::default(),
         };
         session.client.send(
             None,
@@ -375,7 +383,7 @@ impl Session {
     }
 
     /// The current tab, for an action on its page: refused while a dialog holds the page up.
-    fn page(&mut self) -> Result<Tab, Fail> {
+    pub(crate) fn page(&mut self) -> Result<Tab, Fail> {
         let tab = self.current()?;
         match &tab.dialog {
             Some((kind, message)) => Err(refused(format!(
@@ -451,7 +459,7 @@ impl Session {
     }
 
     /// [`Session::watch`], for an action on the page in `tab`: the requests its scripts start are told too.
-    fn watch_action(&self, tab: &Tab) -> Watch {
+    pub(crate) fn watch_action(&self, tab: &Tab) -> Watch {
         Watch::with_requests(&self.client, tab)
     }
 
@@ -529,7 +537,7 @@ impl Session {
     }
 
     /// [`Session::input`] to `session`, of a frame in `tab`.
-    fn input_in<M: Method>(
+    pub(crate) fn input_in<M: Method>(
         &self,
         watch: &mut Watch,
         tab: &Tab,
@@ -550,7 +558,7 @@ impl Session {
     }
 
     /// Runs `function` on `target`, given `argument`: what it returns, or none when a dialog it opened holds up the page.
-    fn on_node(
+    pub(crate) fn on_node(
         &self,
         watch: &mut Watch,
         tab: &Tab,
@@ -670,6 +678,7 @@ impl Session {
             let at = GetNodeForLocation {
                 x: (x + view.page_x).floor() as i64,
                 y: (y + view.page_y).floor() as i64,
+                ignore_pointer_events_none: false,
             };
             let hit = match self.send_to(&place.session, &at) {
                 Ok(located) => Ref {
@@ -762,7 +771,7 @@ impl Session {
     }
 
     /// [`settle`], and then until the page in `tab` has shown what is new: an app may take a while to draw it.
-    fn settle(&self, watch: &mut Watch, tab: &Tab, look: Duration) -> Settled {
+    pub(crate) fn settle(&self, watch: &mut Watch, tab: &Tab, look: Duration) -> Settled {
         let settled = settle(watch, tab, look, self.until);
         if watch.news && matches!(settled, Settled::Done | Settled::Fetching) {
             let until = self.until.min(Instant::now() + DRAW);
@@ -940,7 +949,7 @@ impl Session {
     }
 
     /// Presses `key` with `modifiers` in `tab`. False if a dialog held it up.
-    fn press(
+    pub(crate) fn press(
         &self,
         watch: &mut Watch,
         tab: &Tab,
@@ -1145,7 +1154,12 @@ impl Session {
     }
 
     /// What [`TAKES`] says of `target`: none when a dialog holds up the page.
-    fn takes(&self, watch: &mut Watch, tab: &Tab, target: Ref) -> Result<Option<String>, Fail> {
+    pub(crate) fn takes(
+        &self,
+        watch: &mut Watch,
+        tab: &Tab,
+        target: Ref,
+    ) -> Result<Option<String>, Fail> {
         self.on_node(watch, tab, target, TAKES, CallArgument::Value(""))
     }
 
@@ -1252,18 +1266,47 @@ impl Session {
         trace: &mut Trace,
     ) -> Result<Outcome, Fail> {
         let tab = self.page()?;
-        let (mut clip, what) = self.area(&tab, full, target)?;
+        let (clip, what) = self.area(&tab, full, target)?;
+        self.no_secret_shown(&tab)?;
+        // An element may be taller than the view.
+        let (media, scale) = self.picture(&tab, clip, full || target.is_some())?;
+        // One the page showed meanwhile may be in it.
+        self.no_secret_shown(&tab)?;
+        let mut out = Outcome::default();
+        self.header(&mut out, &tab, trace)?;
+        let _ = writeln!(
+            out.view,
+            "screenshot of {what}, {}×{} px at {scale:.2} of CSS size",
+            media.width, media.height
+        );
+        trace.push(
+            "screenshot",
+            &format!(
+                "{what}: {}×{} {}",
+                media.width, media.height, media.media_type
+            ),
+        );
+        out.media.push(media);
+        Ok(out)
+    }
+
+    /// A picture of what `clip` holds of the page in `tab`, and its scale.
+    pub(crate) fn picture(
+        &self,
+        tab: &Tab,
+        mut clip: Clip,
+        beyond: bool,
+    ) -> Result<(Media, f64), Fail> {
         let capture = |clip: Clip, format: &'static str, quality: Option<u8>| CaptureScreenshot {
             format,
             quality,
             clip,
-            // An element may be taller than the view.
-            capture_beyond_viewport: full || target.is_some(),
+            capture_beyond_viewport: beyond,
         };
         let mut png = String::new();
         let mut size = (0, 0);
         for _ in 0..3 {
-            png = self.send(&tab, &capture(clip, "png", None))?.data;
+            png = self.send(tab, &capture(clip, "png", None))?.data;
             size = keys::png_size(&png)
                 .ok_or_else(|| "the browser's screenshot is not a PNG".to_owned())?;
             let long = size.0.max(size.1);
@@ -1289,7 +1332,7 @@ impl Session {
             if media.data.len() <= MEDIA_BYTES {
                 break;
             }
-            media.data = self.send(&tab, &capture(clip, "jpeg", Some(quality)))?.data;
+            media.data = self.send(tab, &capture(clip, "jpeg", Some(quality)))?.data;
             "image/jpeg".clone_into(&mut media.media_type);
         }
         if media.data.len() > MEDIA_BYTES {
@@ -1299,22 +1342,7 @@ impl Session {
                     .to_owned(),
             ));
         }
-        let mut out = Outcome::default();
-        self.header(&mut out, &tab, trace)?;
-        let _ = writeln!(
-            out.view,
-            "screenshot of {what}, {}×{} px at {:.2} of CSS size",
-            media.width, media.height, clip.scale
-        );
-        trace.push(
-            "screenshot",
-            &format!(
-                "{what}: {}×{} {}",
-                media.width, media.height, media.media_type
-            ),
-        );
-        out.media.push(media);
-        Ok(out)
+        Ok((media, clip.scale))
     }
 
     pub(crate) fn tabs(&mut self, trace: &mut Trace) -> Outcome {
@@ -1660,7 +1688,12 @@ impl Session {
     }
 
     /// Waits until the page in `tab` changes: its document mutates or it navigates; or `until`.
-    fn changes(&self, watch: &mut Watch, tab: &Tab, until: Instant) -> Result<Settled, String> {
+    pub(crate) fn changes(
+        &self,
+        watch: &mut Watch,
+        tab: &Tab,
+        until: Instant,
+    ) -> Result<Settled, String> {
         let ms = until.saturating_duration_since(Instant::now()).as_millis();
         // A burst of changes is taken as one: the page is read again 50 ms after the first.
         let script = format!(

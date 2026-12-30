@@ -53,6 +53,8 @@ A real reply, from `browser-harness --json open https://example.org`:
 | `wait` | `text`, `gone`, `timeout_ms` (5000) | done, saying which; changed (no target: once the page is not as the last reply showed it, at once if it is not already); bound |
 | `dialog` | `accept`, `text`, `timeout_ms` | done; refused (no dialog open) |
 | `eval` | `js` (operand), `timeout_ms` | done; error (it threw); bound (still running: it is stopped) |
+| `field` | `ref` (operand) | done, with `facts.field`, `facts.mark` and a picture; changed (the page did meanwhile). See A secret |
+| `fill` | `mark`, `secret` | done; changed (the page kept it, or moved the focus before Enter, or opened a dialog); refused (anything `field` told has changed: nothing was filled in) |
 | `stop` | | done: closes the browser, then the daemon |
 
 Exit codes: 0 done, 2 changed or bound, 3 ended, 64 refused, 1 error.
@@ -111,6 +113,25 @@ on the page's; `eval` runs in the page itself. A frame of another site has refs 
 answer within 1 s, or 2 s for all of them, is shown as `(this frame could not be read)`, and `wait` calls no text gone
 until it can be. One the browser keeps from assistive tools is not read at all, as under `aria-hidden` or behind a modal
 `<dialog>`. An action does not wait for what a frame loads: `wait` for what it is to show.
+
+## A secret
+
+A caller can log a mind in without the mind ever holding the password. `field` and `fill` are for the caller itself:
+`schema` marks them `"offered": false`, so a hand does not offer them.
+
+1. `field` says what the browser itself knows of a field the mind pointed at, whatever the page claims: `site` and `url`
+   of the page in the tab, `secure` (Chrome's own word for the connection, certificate included), `password`, `framed`,
+   `visible`, `covered` (by what, though it may let the pointer through) and `sends`, every site its form's address and
+   buttons name. The picture and `box` show where it is.
+2. The caller decides, and gives `fill` the `mark` and the secret, with `request -`. If anything `field` told is no
+   longer so, nothing is filled in. The last look and the filling are one step that no script of the page's comes between.
+3. `fill` presses Enter and answers once the page is done with the field: it went, was emptied, or after 10 s is emptied
+   by the harness. Only a dialog the page opens can leave it in the field, as dots, until that is answered.
+
+From then on the secret is `[secret]` in every reply, as it is, in JSON, percent-encoded or in base64, and a page that
+says it is not drawn: `screenshot` is refused. Each lasts until the browser ends. This is against accidents: a page that
+is given a secret can write it in ways this does not know, and so can `eval`, which a caller that uses `fill` keeps from
+its mind.
 
 ## Policy
 

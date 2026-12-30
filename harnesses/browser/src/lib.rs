@@ -16,6 +16,7 @@ mod lines;
 mod methods;
 mod outcome;
 mod page;
+mod secret;
 mod session;
 mod settle;
 mod snapshot;
@@ -195,6 +196,28 @@ fn actions() -> Vec<Spec> {
     ]
 }
 
+/// The commands for a caller that puts in a secret its mind must never see.
+fn secrets() -> Vec<Spec> {
+    vec![
+        Spec::new(
+            "field",
+            "What the browser itself knows of a field a secret may go into, whatever the page says: the page's site, \
+             whether it is secure, whether the field is a password's, in a frame, visible or covered, and where its \
+             form sends it. With a picture of the page, the field's box in it, and the mark fill takes.",
+        )
+        .field(Field::line("ref", REF, 2, 24).required())
+        .unoffered(),
+        Spec::new(
+            "fill",
+            "Put a secret into the field last asked about and press Enter, if all that was told of it is still so. It \
+             is out of the field again when this is answered, and blanked in every reply from then on.",
+        )
+        .field(Field::int("mark", "The field's mark.", 1, u64::MAX >> 12).required())
+        .field(Field::line("secret", "The secret.", 4, 1024).required())
+        .unoffered(),
+    ]
+}
+
 /// The browser binary: `CHROMIUM_BIN`, or the first Chromium on `PATH`.
 fn browser_bin() -> Result<PathBuf, String> {
     match std::env::var_os("CHROMIUM_BIN") {
@@ -291,6 +314,12 @@ impl Browser {
             "forward" => session.history(1, trace),
             "wait" => session.wait(text("text"), text("gone"), trace),
             "dialog" => session.dialog(args.flag("accept"), text("text"), trace),
+            "field" => session.field(text("ref").unwrap_or_default(), trace),
+            "fill" => session.fill(
+                args.int("mark").unwrap_or_default(),
+                text("secret").unwrap_or_default(),
+                trace,
+            ),
             "eval" => session.eval(text("js").unwrap_or_default(), trace),
             other => Err(Fail(
                 Reason::Refused,
@@ -311,7 +340,7 @@ impl Harness for Browser {
     const SCRATCH: &'static [&'static str] = &["browser"];
 
     fn commands() -> Vec<Spec> {
-        [pages(), actions()].concat()
+        [pages(), actions(), secrets()].concat()
     }
 
     fn policy_spec() -> Spec {
@@ -362,7 +391,7 @@ impl Harness for Browser {
         {
             session.show(read);
         }
-        match result {
+        let mut reply = match result {
             Ok(out) => Reply::new(out.reason.unwrap_or(Reason::Done), out.detail)
                 .view(out.view)
                 .facts(&out.facts)
@@ -377,7 +406,11 @@ impl Harness for Browser {
                 };
                 Reply::new(reason, why).trace(trace)
             }
+        };
+        if let Some(session) = &self.session {
+            session.secrets.blank_reply(&mut reply);
         }
+        reply
     }
 
     fn stop(&mut self) -> Reply {

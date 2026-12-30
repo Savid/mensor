@@ -44,10 +44,13 @@ The harness names no caller, and depends on nothing that calls it.
 | Command | Effect |
 | --- | --- |
 | a harness command | Send one request to the session's daemon, starting it if none answers, print the reply, and exit with its code. |
-| `request JSON` | Send one request object, as `schema` describes it. |
+| `request JSON` | Send one request object, as `schema` describes it. `request -` reads it from standard input, for one that holds a secret: any user can read a process's arguments. |
 | `schema` | Print every command's input as JSON Schema with its bounds, the policy's, what sessions share, the reply's shape and the exit codes. Starts no daemon. |
 | `stop [--timeout MS]` | End the session and its daemon; see Lifecycle. Exit 0 once no daemon remains, including when none was running (`no daemon is running`); 1 when it cannot make sure. |
 | `serve` | Run the daemon in the foreground, as `daemon`, a child of this process. The client starts it on demand; see Lifecycle. |
+
+A command that `schema` marks `"offered": false` is for the caller itself: a caller that works for a mind does not offer
+it to the mind.
 
 No harness command is named `request`, `schema`, `stop`, `serve` or `daemon`.
 

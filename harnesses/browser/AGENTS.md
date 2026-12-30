@@ -15,6 +15,7 @@ no `unsafe`, no `unwrap` or `expect` outside tests; no polling but the look `wai
 | `src/methods.rs` | The CDP methods used, and their answers |
 | `src/launch.rs` | Starting the browser through `sh` with fds 3 and 4, its environment, its process group |
 | `src/snapshot.rs` | The accessibility tree as lines with refs |
+| `src/secret.rs` | A secret filled in for the caller: what is known of its field, the filling, and what blanks it after |
 | `src/lines.rs` | What of those lines a reply shows: a window, what changed, or what holds a text |
 | `src/keys.rs`, `src/downloads.rs` | Keys by name, PNG size; downloads kept by name |
 | `tests/browser.rs` | Against a real Chromium (`CHROMIUM_BIN`), requests checked as the daemon checks them |
