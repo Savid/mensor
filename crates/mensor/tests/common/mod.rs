@@ -8,15 +8,15 @@ use std::time::{Duration, Instant};
 pub(crate) struct Running(pub(crate) Child);
 
 impl Running {
-    /// Asks the process to stop, as a person or a service manager does,
-    /// and waits up to `within` for it to end.
-    fn ask(&mut self, within: Duration) -> Option<ExitStatus> {
+    /// Asks the process to stop with `signal`, and waits up to `within` for
+    /// it to end.
+    fn ask(&mut self, signal: &str, within: Duration) -> Option<ExitStatus> {
         if let Ok(Some(status)) = self.0.try_wait() {
             return Some(status);
         }
         // Not reaped, so its id is still its own.
         let pid = self.0.id().to_string();
-        let _ = Command::new("kill").args(["-TERM", &pid]).status();
+        let _ = Command::new("kill").args([signal, &pid]).status();
         let deadline = Instant::now() + within;
         while Instant::now() < deadline {
             if let Ok(Some(status)) = self.0.try_wait() {
@@ -27,9 +27,20 @@ impl Running {
         None
     }
 
-    /// Asks the process to stop, and waits for it to end.
+    /// Asks the process to stop, as a person or a service manager does, and
+    /// waits for it to end.
     pub(crate) fn terminate(&mut self) -> ExitStatus {
-        let ended = self.ask(Duration::from_secs(10));
+        self.end("-TERM")
+    }
+
+    /// The same, as a terminal does when it is closed.
+    #[allow(dead_code, reason = "not every test binary has a terminal to close")]
+    pub(crate) fn hang_up(&mut self) -> ExitStatus {
+        self.end("-HUP")
+    }
+
+    fn end(&mut self, signal: &str) -> ExitStatus {
+        let ended = self.ask(signal, Duration::from_secs(10));
         ended.expect("the process stops when it is asked to")
     }
 }
@@ -38,7 +49,7 @@ impl Drop for Running {
     /// Asks first, so that a hand ends what its commands left running, then
     /// kills.
     fn drop(&mut self) {
-        if self.ask(Duration::from_secs(2)).is_none() {
+        if self.ask("-TERM", Duration::from_secs(2)).is_none() {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
@@ -77,12 +88,10 @@ pub(crate) fn spawn_logging(
 pub(crate) const PROBE: &str = "echo parent=$PPID; cat /proc/$PPID/environ";
 
 /// A command that leaves a process running, and says its id.
-#[cfg(target_os = "linux")]
 pub(crate) const LEAVES: &str = "sleep 30 >/dev/null 2>&1 & echo leftover=$!";
 
 /// The id of the process a [`LEAVES`] command said it left, in `text`,
 /// which may hold the command itself too.
-#[cfg(target_os = "linux")]
 pub(crate) fn leftover(text: &str) -> u32 {
     text.split("leftover=")
         .skip(1)
@@ -94,16 +103,16 @@ pub(crate) fn leftover(text: &str) -> u32 {
 }
 
 /// Whether the process `pid` has ended, reaped or not yet.
-#[cfg(target_os = "linux")]
 pub(crate) fn gone(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|stat| Some(stat.rsplit_once(')')?.1.trim_start().starts_with('Z')))
-        .unwrap_or(true)
+    let pid = pid.to_string();
+    let asked = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid])
+        .output();
+    let stat = asked.unwrap().stdout;
+    stat.is_empty() || stat.starts_with(b"Z")
 }
 
 /// Waits up to five seconds for the process `pid` to end.
-#[cfg(target_os = "linux")]
 pub(crate) fn ends(pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !gone(pid) {
