@@ -65,10 +65,13 @@ const KEPT: [&str; 8] = [
 /// The jobs that run a hand's commands, which every copy of a
 /// [`Commands`](super::Commands) shares, ended with all they started when
 /// the last copy is dropped. New commands go to the last job. Another is
-/// before it only if its program was killed or did not answer, and is kept
-/// for what its commands left running.
+/// before it only if its program was killed or did not answer, or if it
+/// could not be ended, and is kept for what its commands left running.
+///
+/// Whoever starts or ends one keeps this locked until that is done, even if
+/// its caller is gone by then.
 #[derive(Debug, Default)]
-pub(super) struct Started(Mutex<Vec<Arc<Session>>>);
+pub(super) struct Started(Arc<Mutex<Vec<Arc<Session>>>>);
 
 impl Started {
     /// Starts `command` with bash in `directory`, in a process group of its
@@ -96,14 +99,34 @@ impl Started {
 
     /// The job for the next command, started if there is none.
     async fn session(&self) -> io::Result<Arc<Session>> {
-        let mut sessions = self.0.lock().await;
+        let mut sessions = Arc::clone(&self.0).lock_owned().await;
         if let Some(session) = sessions.last().filter(|last| last.answers()) {
             return Ok(Arc::clone(session));
         }
-        let session = spawn_blocking(Session::start).await;
-        let session = Arc::new(session.map_err(io::Error::other)??);
-        sessions.push(Arc::clone(&session));
-        Ok(session)
+        let started = spawn_blocking(move || {
+            let session = Arc::new(Session::start()?);
+            sessions.push(Arc::clone(&session));
+            Ok(session)
+        });
+        started.await.map_err(io::Error::other).flatten()
+    }
+
+    /// Ends every job, and keeps those that could not be, to be tried and
+    /// told of again. What of a command's own end is still under way finds
+    /// nothing left.
+    pub(super) async fn end(&self) -> io::Result<()> {
+        let mut sessions = Arc::clone(&self.0).lock_owned().await;
+        let ended = spawn_blocking(move || {
+            let mut failed = Ok(());
+            sessions.retain(|session| {
+                let ended = session.job().end();
+                let left = ended.is_err();
+                failed = std::mem::replace(&mut failed, Ok(())).and(ended);
+                left
+            });
+            failed
+        });
+        ended.await.map_err(io::Error::other).flatten()
     }
 }
 

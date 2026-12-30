@@ -4,10 +4,16 @@ use std::io;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
+use nix::errno::Errno;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::time::{Instant, sleep};
+
+/// How long an end may take before what is left is an error.
+const ENDING: Duration = Duration::from_secs(4);
 
 /// The process groups of the commands run, which every copy of a
 /// [`Commands`] shares, killed when the last copy is dropped.
@@ -23,6 +29,21 @@ struct Leader {
     since: Option<u64>,
 }
 
+impl Leader {
+    /// Kills its group, and gives whether there was one.
+    fn kill(&self) -> Result<bool, Errno> {
+        let now = u32::try_from(self.pid.as_raw()).ok().and_then(started);
+        if now.is_some_and(|now| Some(now) != self.since) {
+            return Ok(false);
+        }
+        match killpg(self.pid, Signal::SIGKILL) {
+            Ok(()) => Ok(true),
+            Err(Errno::ESRCH) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 impl Started {
     /// Records the group `leader` leads, and forgets every group that has
     /// no process left.
@@ -31,11 +52,51 @@ impl Started {
             return;
         };
         let mut groups = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        groups.retain(|group| killpg(group.pid, None).is_ok());
+        groups.retain(|group| killpg(group.pid, None) != Err(Errno::ESRCH));
         groups.push(Leader {
             pid: Pid::from_raw(pid),
             since: started(leader),
         });
+    }
+
+    /// Kills every group until none is left, and keeps those that are, to
+    /// be tried and told of again.
+    pub(super) async fn end(&self) -> io::Result<()> {
+        let deadline = Instant::now() + ENDING;
+        loop {
+            let left = self.kill();
+            match left {
+                Ok(true) if Instant::now() < deadline => sleep(Duration::from_millis(5)).await,
+                Ok(true) => {
+                    let left = "what a command left running is still there";
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, left));
+                }
+                Ok(false) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    /// Kills every group, and gives whether one of them is still there. An
+    /// error is told once nothing else is.
+    fn kill(&self) -> Result<bool, Errno> {
+        let mut groups = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut left, mut refused) = (false, None);
+        groups.retain(|group| match group.kill() {
+            Ok(killed) => {
+                let lives = killed && lives(group.pid);
+                left |= lives;
+                lives
+            }
+            Err(error) => {
+                refused = Some(error);
+                true
+            }
+        });
+        match refused {
+            Some(error) if !left => Err(error),
+            _ => Ok(left),
+        }
     }
 }
 
@@ -43,15 +104,26 @@ impl Drop for Started {
     fn drop(&mut self) {
         let groups = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
         for group in groups.iter() {
-            let taken = u32::try_from(group.pid.as_raw())
-                .ok()
-                .and_then(started)
-                .is_some_and(|since| Some(since) != group.since);
-            if !taken {
-                let _ = killpg(group.pid, Signal::SIGKILL);
-            }
+            let _ = group.kill();
         }
     }
+}
+
+/// Whether a process of the group `group` has not ended, as far as `/proc`
+/// tells. One that nobody has reaped yet has ended, but keeps its group.
+fn lives(group: Pid) -> bool {
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return true;
+    };
+    processes.flatten().any(|process| {
+        let stat = std::fs::read_to_string(process.path().join("stat")).unwrap_or_default();
+        let fields = stat.rsplit_once(')').map_or("", |(_, fields)| fields);
+        // The state, the parent and the group.
+        let mut fields = fields.split_whitespace();
+        let state = fields.next();
+        fields.nth(1).and_then(|own| own.parse().ok()) == Some(group.as_raw())
+            && !matches!(state, Some("Z" | "X"))
+    })
 }
 
 /// When the process `pid` started, in clock ticks since boot, if it is

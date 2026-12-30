@@ -31,6 +31,7 @@ use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -64,7 +65,8 @@ pub struct Job {
     folder: PathBuf,
     service: String,
     keeper: sys::Process,
-    ended: bool,
+    /// Whether launchd has it no more, once an end was tried.
+    removed: Mutex<Option<bool>>,
     _lock: File,
 }
 
@@ -156,7 +158,7 @@ impl Job {
             folder: folder.to_owned(),
             service,
             keeper,
-            ended: false,
+            removed: Mutex::new(None),
             _lock: lock,
         })
     }
@@ -181,7 +183,8 @@ impl Job {
         sweep(self.keeper.coalition, Some(group), Instant::now() + GROUP)
     }
 
-    /// Kills everything the job started and removes the job.
+    /// Kills everything the job started and removes the job. Called again,
+    /// it tries again, and tells what is left still.
     ///
     /// # Errors
     ///
@@ -189,21 +192,25 @@ impl Job {
     /// the job's record is kept then, for [`clear`] to try again. Also when
     /// some of it refuses the signal, as root's does, but as that always
     /// will, the job is removed.
-    pub fn end(mut self) -> io::Result<()> {
-        self.finish()
-    }
-
-    fn finish(&mut self) -> io::Result<()> {
-        if std::mem::replace(&mut self.ended, true) {
-            return Ok(());
+    pub fn end(&self) -> io::Result<()> {
+        let mut removed = self.removed.lock().unwrap_or_else(PoisonError::into_inner);
+        let coalition = self.keeper.coalition;
+        if *removed == Some(true) {
+            return sweep(coalition, None, Instant::now() + ENDING);
         }
-        end(&self.folder, &self.service, Some(self.keeper.coalition))
+        let ended = end(&self.folder, &self.service, Some(coalition));
+        *removed = Some(!self.folder.exists());
+        ended
     }
 }
 
+/// Ends the job, if nobody has tried to.
 impl Drop for Job {
     fn drop(&mut self) {
-        let _ = self.finish();
+        let removed = self.removed.get_mut();
+        if removed.unwrap_or_else(PoisonError::into_inner).is_none() {
+            let _ = self.end();
+        }
     }
 }
 

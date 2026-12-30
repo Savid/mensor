@@ -10,7 +10,8 @@ the machine.
 - `Commands` runs each command in a process group of its own, and kills
   every group it started when its last copy is dropped, which is when its
   hand ends. What a command leaves running outlives its call, never its
-  hand.
+  hand. `Commands::end` does the same, waits, and tells what is left: the
+  drop can only log that.
   - On macOS (`src/capabilities/commands/job.rs`) the hand's commands run in
     one launchd job of its own, started with the first, and the hand's end
     kills everything in that job's coalition, `setsid` or not. Should the

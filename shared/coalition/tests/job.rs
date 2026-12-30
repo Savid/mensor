@@ -210,6 +210,8 @@ fn what_refuses_the_signal_is_told_once_and_removed() {
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
     assert!(ending.elapsed() < Duration::from_secs(3), "it was retried");
     assert_eq!(clear(jobs.path(), PREFIX).unwrap(), 0);
+    let error = job.end().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
 }
 
 #[test]

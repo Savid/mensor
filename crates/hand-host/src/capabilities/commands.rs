@@ -1,3 +1,4 @@
+use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -36,7 +37,8 @@ const KILLED: Duration = Duration::from_secs(5);
 /// runs out of time is killed with everything it started. What a finished
 /// command leaves running lives on until the last copy of these commands is
 /// dropped, which is when its hand ends: then every group they started is
-/// killed.
+/// killed. [`Commands::end`] does that sooner, waits for it and tells whether
+/// it worked.
 ///
 /// On macOS they run in a launchd job of the hand's own, and its end kills
 /// everything they started, in those groups or not. If that cannot be made
@@ -74,6 +76,20 @@ impl Commands {
     pub fn hide(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.hidden.extend(names.into_iter().map(Into::into));
         self
+    }
+
+    /// Kills whatever these commands and every copy of them have running, or
+    /// left running, and waits until it has ended. That is all the drop of the
+    /// last copy would kill, a command just cancelled included. One that is
+    /// called after this returns runs as ever.
+    ///
+    /// # Errors
+    ///
+    /// When some of it refuses to be killed, as root's does, or is still there
+    /// after a few seconds, or it cannot be told. The next call tries again,
+    /// and tells of it for as long as it is there.
+    pub async fn end(&self) -> io::Result<()> {
+        self.started.end().await
     }
 }
 
@@ -311,10 +327,15 @@ mod tests {
         let (dir, commands) = here();
         // The shell may exec its last command: the child it starts in the
         // background shows the whole group is killed.
-        let started = "sleep 30 & echo $! > pid; wait";
-        let mut call = Box::pin(commands.call("bash", json!({"command": started})));
-        // Run the call until its command has started, then drop it.
-        let pid = loop {
+        let pid = dropped(&dir, &commands, "sleep 30 & echo $! > pid; wait").await;
+        until_gone(&[pid]).await;
+    }
+
+    /// Calls `command`, drops the call once it has written `pid`, and gives
+    /// that.
+    async fn dropped(dir: &tempfile::TempDir, commands: &Commands, command: &str) -> String {
+        let mut call = Box::pin(commands.call("bash", json!({"command": command})));
+        loop {
             tokio::select! {
                 _ = &mut call => panic!("the command ended"),
                 () = tokio::time::sleep(Duration::from_millis(10)) => {
@@ -324,9 +345,7 @@ mod tests {
                     }
                 }
             }
-        };
-        drop(call);
-        until_gone(&[pid]).await;
+        }
     }
 
     #[tokio::test]
@@ -379,6 +398,45 @@ mod tests {
 
         drop(commands);
         until_gone(&pids).await;
+    }
+
+    #[tokio::test]
+    async fn an_end_has_ended_everything_and_new_commands_go_on() {
+        let (dir, commands) = here();
+        #[cfg(target_os = "macos")]
+        let leftover = DETACHES;
+        #[cfg(not(target_os = "macos"))]
+        let leftover = "sleep 30 >/dev/null 2>&1 & echo $!";
+        let left = bash(&commands, json!({"command": leftover})).await;
+        let started = "sleep 30 & echo $! > pid; wait";
+        let pid = dropped(&dir, &commands, started).await;
+
+        commands.clone().end().await.unwrap();
+        let left = left["stdout"].as_str().unwrap().trim();
+        assert!(gone(left) && gone(&pid), "{left} or {pid} lives on");
+
+        let ran = bash(&commands, json!({"command": "echo on"})).await;
+        assert_eq!(ran["stdout"], json!("on\n"));
+        commands.end().await.unwrap();
+        commands.end().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "it needs sudo without a password, as CI has"]
+    async fn an_end_tells_of_what_refuses_it_for_as_long_as_it_is_there() {
+        let (_dir, commands) = here();
+        let root = "sudo -n sh -c 'echo up; exec sleep 8' 2>/dev/null & sleep 1";
+        let ran = bash(&commands, json!({"command": root})).await;
+        assert_eq!(ran["stdout"], json!("up\n"));
+        for _ in 0..2 {
+            let error = commands.end().await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while let Err(error) = commands.end().await {
+            assert!(Instant::now() < deadline, "{error}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// Leaves a program in a session of its own, and prints its pid.
