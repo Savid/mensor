@@ -46,6 +46,14 @@ class Hyprland:
     def close(self): pass
 """
 
+PORTAL = """
+    def status(self): return dict(remember=self.remember)
+    def notes(self): return dict(consent_error="unsaved") if self.remember else {}
+def Wayland(private, read_only, remember):
+    Hyprland.remember = remember
+    return Hyprland()
+"""
+
 
 class Input(unittest.TestCase):
     def begin(self, *, field='("entry", "first")', display=DISPLAY,
@@ -68,7 +76,7 @@ class Input(unittest.TestCase):
         return """ + field + "\n" + extra
         self.send(dict(policy=dict(backend=backend, **policy),
                        targets=(LINUX / "targets.py").read_text(), wlroots=display,
-                       wayland=display + "\ndef Wayland(**kwargs): return Hyprland()",
+                       wayland=display + PORTAL,
                        x11=display.replace("class Hyprland:", "class X11:"),
                        accessibility=reader))
 
@@ -359,6 +367,33 @@ Atspi.init()
     def active(self): return ({window}) and dict(window={window}, title="Example", app="example")
 """)
                 self.call("insert", expect, frame=self.shot(), text="hello")
+
+    def test_a_new_title_withholds_return_except_in_a_terminal(self):
+        still = DISPLAY.replace("if self.calls % 2:", "if False:").replace(
+            "def insert(self, text, **kwargs): pass",
+            "def insert(self, text, submit, validate, **kwargs): validate(continuing=True, submit=submit)")
+        # Focus is read twice for the picture, once before the line, and then before Return.
+        title = """
+    reads = 0
+    def active(self):
+        self.reads += 1
+        return dict(window="one", title="Draft" if self.reads < 4 else "Draft*", app="example")
+"""
+        for role, submit, expect in (("entry", False, "done"), ("entry", True, "refused"), ("terminal", True, "done")):
+            with self.subTest(role=role, submit=submit):
+                self.begin(backend="wayland", display=still, field=repr((role, "first")), extra=title)
+                self.call("insert", expect, frame=self.shot(), text="hello", submit=submit)
+
+    def test_a_portal_frame_names_the_window_with_the_keyboard_and_what_was_not_saved(self):
+        self.begin(backend="wayland", remember_consent="/kept", extra="""
+    def active(self): return dict(window="one", title="Notes", app="editor")
+""")
+        self.assertEqual(self.call("status")["remember"], "/kept")
+        facts = self.call("screenshot")
+        self.assertEqual((facts["focused_app"], facts["focused_title"], facts["consent_error"]),
+                         ("editor", "Notes", "unsaved"))
+        self.begin(backend="wayland")
+        self.assertIsNone(self.call("screenshot")["focused_app"])
 
     def terminal(self, bounds, display=DISPLAY):
         self.begin(backend="x11", field='("terminal", "term")',

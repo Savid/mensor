@@ -398,9 +398,16 @@ class BrowserTest(unittest.TestCase):
         self.assertEqual(original, self.reader.focused_input(window="win", continuing=True))
         self.window["_identity"] = "different"
         self.assertNotEqual(original, self.reader.focused_input(window="win", continuing=True))
-        self.window["_identity"] = "stable"
-        field.path = "another"
-        self.assertNotEqual(original, self.reader.focused_input(window="win", continuing=True))
+
+    def test_a_line_goes_on_in_a_page_too_big_to_walk_again_until_its_field_loses_the_focus(self):
+        field = self.node("text", states=[self.state.FOCUSED, self.state.EDITABLE])
+        self.tree = self.node("frame", "", field, states=[self.state.ACTIVE])
+        original = self.reader.focused_input(window="win")
+        rest = [self.node("label") for _ in range(400)]
+        self.tree = self.node("frame", "", *rest, field, states=[self.state.ACTIVE])
+        self.assertEqual(original, self.reader.focused_input(window="win", continuing=True))
+        field.get_state_set.return_value.get_states.return_value.remove(self.state.FOCUSED)
+        self.assertIsNone(self.reader.focused_input(window="win", continuing=True))
 
     def terminal(self, offsets):
         terminal = self.node("terminal", "Terminal", states=[self.state.FOCUSED, self.state.VISIBLE])
@@ -455,11 +462,17 @@ class BrowserTest(unittest.TestCase):
                 patch.object(self.atspi, "get_desktop", return_value=desktop):
             reader = type(self.reader)()
             self.assertEqual(reader.active()["app"], "Firefox")
-            # The stage says it is active too, until a menu of its own takes the keyboard.
+            # An X11 application says that it is active even behind a dialog of the shell's.
             shell.get_state_set.return_value.get_states.return_value.append(self.state.ACTIVE)
-            self.assertEqual(reader.active()["app"], "Firefox")
+            with self.assertRaises(reader.Transition):
+                reader.active()
             browser.get_state_set.return_value.get_states.return_value.clear()
-            self.assertEqual(reader.active()["app"], "gnome-shell")
+            window = reader.active()
+            self.assertEqual(window["app"], "gnome-shell")
+            prompt = self.node("text", states=[self.state.FOCUSED, self.state.EDITABLE])
+            shell.get_child_count.return_value = 1
+            shell.get_child_at_index.side_effect = [prompt]
+            self.assertIsNone(reader.focused_input(window=window["window"]))
 
     def test_compositor_resolves_two_active_providers(self):
         rows = self.foreground((13, "Docs", True), (42, "Docs", True))

@@ -289,6 +289,10 @@ def snapshot(args):
     frame = Frame(token, im.size, native, foreground, pixels_seen, field, screen, layers)
     facts = dict(frame=token, width=im.width, height=im.height,
                  native_width=native[0], native_height=native[1])
+    if backend == "wayland":
+        # The window with the keyboard may be on a monitor that is not shared, and nothing says where it is.
+        shown_as = foreground or {}
+        facts.update(focused_app=shown_as.get("app"), focused_title=shown_as.get("title"), **display().notes())
     if field and field.role == "terminal":
         facts["input_role"] = "terminal"
         if managed:
@@ -392,8 +396,10 @@ def raw(cmd, args, insert_deadline):
     if managed and not points and not foreground.get("id"):
         raise TargetChanged("no focused window")
 
-    def check_field(error=ValueError, *, continuing=False):
-        if input_target(foreground, continuing=continuing) != field:
+    def check_field(error=ValueError, *, continuing=False, submit=False):
+        # A window may get a new title from what is typed. For Return only a terminal's may.
+        if (input_target(foreground, continuing=continuing) != field
+                or submit and field.role != "terminal" and active() != foreground):
             raise error("input focus changed, check the field before continuing")
 
     # Chords can act on the whole document even with an editable field

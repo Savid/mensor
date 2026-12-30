@@ -98,17 +98,21 @@ On Debian this also takes `python3-cffi-backend`, `pkg-config` and
 [wlr-protocols](https://gitlab.freedesktop.org/wlroots/wlr-protocols) repository.
 
 The portal asks a person for permission at the first screenshot, and again
-after `release`, `stop` or a change of the monitor's mode. Pick one monitor and
-turn on **Allow Remote Interaction**, which is off to begin with.
+after `release`, `stop`, a locked screen or a change of the monitor's mode. Pick
+one monitor and turn on **Allow Remote Interaction**, which is off to begin with.
 
-Keys go to the window with the focus, even on a monitor that is not shared.
+Keys go to the window with the focus, even on a monitor that is not shared. The
+portal does not say where a window is, so each frame names it, in `focused_app`
+and `focused_title`: check that the picture shows it.
 
-To be asked once, name a file for it in the policy, in a folder that exists:
-`"remember_consent": "/home/me/.local/state/desktop-consent"`. The dialog then
-has **Remember This Selection** ticked. Stopping the sharing from the top bar, a
-crash, or deleting the file between sessions brings the dialog back. A program
-of the same user that takes the file can share the screen without a dialog,
-which GNOME lets such a program do anyway.
+To be asked once, name a file for the permission in the policy, in a folder that
+exists: `"remember_consent": "/home/me/.local/state/desktop-consent"`. The dialog
+then has **Remember This Selection** ticked. The permission is to see the screen
+and to use the pointer and keyboard, and a program of the same user that takes
+the file has it too. It outlasts a locked screen and a crash. The dialog comes
+back once the person stops the sharing from the top bar, which deletes the
+permission, or if a start fails or the file is gone. If the file could not be
+written, `status` and each frame say so in `consent_error`.
 
 ## What each backend can do
 
@@ -124,9 +128,21 @@ which GNOME lets such a program do anyway.
 
 `insert` types keys. Where it takes only ASCII, give other text to `type`, on a
 control marked `editable`. X11 types in the first keyboard layout and refuses
-under another. The portal refuses if any layout of the session cannot produce a
-character or Caps Lock is on, and needs a field or terminal that the application
-reports.
+under another.
+
+The portal checks more, before a line, after every 32 characters and before
+Return, so up to 32 can go astray if the focus moves:
+
+- The application reports the field or terminal, which still has the focus. GNOME
+  Shell's own dialogs, search and menus get no line, nor does an X11 application
+  whose title bar GNOME draws.
+- The window has the same title when Return is due, or is a terminal.
+- Every layout the person can switch to types the line with the same keys.
+- Caps Lock is off, on a keyboard with a light for it.
+- No ibus source is among GNOME's input sources, and Fcitx 5 is not running.
+
+It cannot tell what the person types meanwhile, which keys they hold down, or that
+an application claims a focus it has lost. Only GNOME's portal has been tried.
 
 ## How it works
 
@@ -145,8 +161,9 @@ reports.
   spans, and for Return, a chord, a terminal or an unknown field everything but
   a caret. A change anywhere else goes unnoticed, such as another question above
   the button a click is for. If the target changed, it sends nothing and answers
-  `changed` with `input_sent: false` and a new frame. It cannot make the check
-  and the input one step, so a person at the same desktop can still get between.
+  `changed` with `input_sent: false` and a new frame. Through the portal it
+  answers `refused`: take another screenshot. It cannot make the check and the
+  input one step, so a person at the same desktop can still get between.
 - **Check.** An action reports that it was sent, not that it worked.
   `settling: true` means the screen was still moving. An error that says
   something *may* have been sent means look first: nothing is ever sent twice.
@@ -176,6 +193,7 @@ windows to close, one by one, and stops at the first that does not.
 | `no_images` | No screenshots, so no pointer or keyboard, and no text from terminals or pages. Accessible controls still work. |
 | `allow` | Only these applications, by the name they give AT-SPI. No screenshots, raw input or launches. Not on macOS. |
 | `launch`, `launch_installed` | The desktop files or bundle IDs that `launch` and `navigate` may open, or all in the menu. None by default. |
+| `remember_consent` | Portal only. The file that keeps a person's permission to see and control the screen. Without it each session asks. |
 | `screen_lock` | The lock file sessions on one screen share. Default `$XDG_RUNTIME_DIR/desktop.lock`. |
 | `screen_idle_ms` | How long an idle session keeps the screen, its frames and its IDs. Default 60 s. |
 | `wait_limit_ms` | The longest a `wait` may take. Default 15 s. |

@@ -226,6 +226,7 @@ class Accessibility:
         self.headless = headless
         # GNOME Shell's stage keeps FOCUSED while an app owns the seat.
         # Only ACTIVE identifies the foreground top-level on this desktop.
+        # An X11 app stays ACTIVE behind the shell's dialogs, and then there are two.
         self.require_active = "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":")
         self.foreground = foreground
         self.page_text = page_text
@@ -235,6 +236,7 @@ class Accessibility:
         self._browser = False
         self._woken = None
         self._terminal = None
+        self._field = None
         self._bus = None
         self._acted = deque(maxlen=256)
 
@@ -325,11 +327,6 @@ class Accessibility:
                            active=_STATE.ACTIVE in states or
                            (not self.require_active and _STATE.FOCUSED in states))
                 rows.append((row, window))
-        # GNOME Shell's stage says it is active while an application has the keyboard. That
-        # application says so only as long as it has it, not behind a menu or a dialog of the shell's.
-        if any(row["active"] and row["app"] != "gnome-shell" for row, _ in rows):
-            for row, _ in rows:
-                row["active"] = row["active"] and row["app"] != "gnome-shell"
         return rows
 
     @_safe
@@ -376,9 +373,13 @@ class Accessibility:
             # Its caller rechecks the title-independent window and field ID.
             if not window or (not continuing and info["window"] != window) or _STATE.ACTIVE not in _states(root):
                 return None
+            if self.require_active and info["app"] == "gnome-shell":
+                return None  # Its search, run dialog and prompts are the person's.
         elif not pid or root.get_process_id() != pid:
             return None
-        pending = [root]
+        # A page can grow too big to walk again in time while it is typed into.
+        pending = [self._field if continuing else root]
+        self._field = None
         deadline = time.monotonic() + .12
         for _ in range(384):
             if not pending or time.monotonic() >= deadline:
@@ -396,6 +397,7 @@ class Accessibility:
                 # A terminal accepts keystrokes but has no replaceable field.
                 self._terminal = node if role == "terminal" else None
                 if _STATE.EDITABLE in states or (role == "terminal" and _STATE.SENSITIVE in states):
+                    self._field = node
                     return role, self._ref("input", node, info["_identity"], role)
             count = min(384 - len(pending), node.get_child_count())
             for i in reversed(range(count)):
