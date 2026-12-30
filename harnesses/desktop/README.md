@@ -112,8 +112,9 @@ then has **Remember This Selection** ticked. The permission is to see the screen
 and to use the pointer and keyboard, and a program of the same user that takes
 the file has it too. It outlasts a locked screen and a crash. The dialog comes
 back once the person stops the sharing from the top bar, which deletes the
-permission, or if a start fails or the file is gone. If the file could not be
-written, `status` and each frame say so in `consent_error`.
+permission, or if a start fails or the file is gone. With `read_only`, a change of
+the monitor's mode, scale or place looks the same as that stop. If the file could
+not be written, `status` and each frame say so in `consent_error`.
 
 ## What each backend can do
 
@@ -142,13 +143,26 @@ Return, so up to 32 can go astray if the focus moves:
 - Caps Lock is off, on a keyboard with a light for it.
 - No ibus source is among GNOME's input sources, and Fcitx 5 is not running.
 
-A key goes by the control that has the focus as well, so what moves elsewhere does
-not matter, such as a video beside it. Where nothing readable has the focus, a key
-goes only while the whole picture stays as it was, but for `Super_L`, which GNOME
-takes itself. Pointer commands work there as anywhere.
+A line or a key goes only if the whole screen looks as the picture showed it,
+but for a caret; only `Super_L`, and outside a field `Tab`, `Page_Up`, `Page_Down`
+and `page`, go while something moves. Those four need the same control to have the
+focus. So cover a video or a clock before typing. Clicks and scrolling look only
+at their own place.
 
-It cannot tell what the person types meanwhile, which keys they hold down, or that
-an application claims a focus it has lost. Only GNOME's portal has been tried.
+A shortcut is refused if a layout the person can switch to lacks its key, as
+`ctrl+w` with a Russian one. A line is refused in a password field, and where a
+window has more than 2048 controls in sight or takes over 0.5 s to search: use
+`type` there, on a control from `look`.
+
+What it cannot tell:
+
+- what the person types meanwhile, and which keys they hold down;
+- that an application claims a focus it has lost;
+- that the focus moved between two windows that accessibility does not read, one of
+  them on a monitor not shared: `focused_app` is null then;
+- that a window takes `Super_L` for itself, such as a virtual machine's.
+
+Only GNOME's portal has been tried.
 
 ## How it works
 
@@ -165,9 +179,8 @@ an application claims a focus it has lost. Only GNOME's portal has been tried.
   front and under the pointer, that the same field has the keyboard, and that
   the target looks as it did: 16 pixels around a click, the rectangle a drag
   spans, and for Return, a chord, a terminal or an unknown field everything but
-  a caret. The portal and mutter-test look at the picture for those only if the
-  application does not say which control has the keyboard, or a terminal what it
-  shows. A change anywhere else goes unnoticed, such as another question above
+  a caret. The portal and mutter-test do that for nearly every key and line, as
+  above. A change anywhere else goes unnoticed, such as another question above
   the button a click is for. If the target changed, it sends nothing and answers
   `changed` with `input_sent: false` and a new frame. Through the portal it
   answers `refused`: take another screenshot. It cannot make the check and the

@@ -127,9 +127,13 @@ class _Consent:
                 os.unlink(self.path)
                 return
             fd, fresh = tempfile.mkstemp(dir=os.path.dirname(self.path))
-            with open(fd, "w") as file:
-                file.write(f"portal-token {token}\n")
-            os.replace(fresh, self.path)
+            try:
+                with open(fd, "w") as file:
+                    file.write(f"portal-token {token}\n")
+                os.replace(fresh, self.path)
+            except OSError:
+                os.unlink(fresh)
+                raise
         except (OSError, RuntimeError):
             self.error = "remember_consent could not be saved, so the next session asks again"
 
@@ -187,7 +191,8 @@ class _Portal:
             raise
 
     def _locked(self):
-        """Whether Mutter shares no screen at all now, as while a person has locked it, or has gone itself."""
+        """Whether Mutter shares no screen at all now, as while a person has locked it, or has gone itself. None if it
+        does not say."""
         name = "org.gnome.Mutter.ScreenCast"
 
         def call(path, interface, method, args=None):
@@ -198,7 +203,7 @@ class _Portal:
             call(path, name + ".Session", "Stop")
             return False
         except GLib.Error as e:
-            return "inhibited" in e.message or not _running(self.bus, name)
+            return "inhibited" in e.message or not _running(self.bus, name) or None
 
     def _watch(self, ready):
         # A lock of the screen ends the session as the person's stop does. Which one it was can
@@ -213,7 +218,7 @@ class _Portal:
         self.context.pop_thread_default()
 
     def _closed(self, *unused):
-        if self.token and not (self.mutter and self._locked()):
+        if self.token and (not self.mutter or self._locked() is False):
             self.consent.keep(None)
             store = "org.freedesktop.impl.portal.PermissionStore"
             with contextlib.suppress(GLib.Error):
@@ -582,14 +587,18 @@ class Wayland:
                 self._send("KeyboardKeysym", symbol, True)
             time.sleep(hold)
 
-    def chord(self, keys):
+    def chord(self, keys, verify):
         symbols = [self._symbol(name) for name in keys]
         if len(set(symbols)) != len(symbols):
             raise ValueError("duplicate key in chord")
         strokes = _strokes(symbols)
+        if None in strokes.values():
+            # Mutter would drop the key without a word where the layout in use lacks it.
+            raise ValueError("the keyboard layouts of this session do not all have this with the same keys, "
+                             "click what it is for instead")
+        verify()
         try:
-            # A shortcut works in one layout even if another lacks its letter.
-            self._press(dict.fromkeys(key for symbol in symbols for key in strokes[symbol] or (symbol,)), .04)
+            self._press(dict.fromkeys(key for symbol in symbols for key in strokes[symbol]), .04)
         except Exception:
             raise RuntimeError("Wayland chord may be partially sent") from None
 

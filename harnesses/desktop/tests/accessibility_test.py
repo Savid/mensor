@@ -400,7 +400,25 @@ class BrowserTest(unittest.TestCase):
         self.assertEqual(told, tree(self.node("label"), yes))
         self.assertNotEqual(told, tree(no))
         self.assertIsNone(tree(self.node("label")))
-        self.assertIsNone(tree(yes, *(self.node("label") for _ in range(400))))
+        self.assertIsNone(self.reader.missed)
+        wide = [self.node("label") for _ in range(2100)]
+        self.assertEqual(told, tree(yes, *wide[:400]))
+        silent = self.node("panel")
+        silent.get_state_set.return_value.get_states.return_value = [self.state.DEFUNCT]
+        for others in (wide, [silent], [None]):
+            for nodes in ([yes, *others], [*others, yes]):
+                self.assertIsNone(tree(*nodes))
+                self.assertIn("too much", self.reader.missed)
+
+    def test_a_search_that_fails_forgets_the_control_it_had_found(self):
+        failing = self.node("panel")
+        failing.get_child_count.side_effect = TypeError
+        self.tree = self.node("frame", "", self.node("button", "Yes", states=[self.state.FOCUSED]), failing,
+                              states=[self.state.ACTIVE])
+        with self.assertRaises(RuntimeError):
+            self.reader.focused_input(window="win")
+        self.assertIsNone(self.reader.control)
+        self.assertIn("in time", self.reader.missed)
 
     def test_mutter_retitle_preserves_only_the_same_window_and_field_during_insert(self):
         field = self.node("text", states=[self.state.FOCUSED, self.state.EDITABLE])

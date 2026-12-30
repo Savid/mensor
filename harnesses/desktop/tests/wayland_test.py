@@ -146,14 +146,14 @@ class WaylandTest(unittest.TestCase):
     def test_unknown_chord_key_sends_no_modifier(self):
         dev, sent = self.device()
         with self.assertRaisesRegex(ValueError, "unknown key"):
-            dev.chord(["Super_L", "UnknownKey"])
+            dev.chord(["Super_L", "UnknownKey"], Mock())
         self.assertEqual(sent, [])
 
     def test_chord_error_after_modifier_reports_uncertain_delivery_and_releases_it(self):
         dev = Wayland(private=True)
         dev._send = Mock(side_effect=[None, RuntimeError(), None, None])
         with self.assertRaisesRegex(RuntimeError, "partially sent"):
-            dev.chord(["Control_L", "a"])
+            dev.chord(["Control_L", "a"], Mock())
         first = dev._send.call_args_list[0].args
         dev._send.assert_called_with("KeyboardKeysym", first[1], False)
 
@@ -163,7 +163,7 @@ class WaylandTest(unittest.TestCase):
         tap = lambda *keys: [(key, True) for key in keys] + [(key, False) for key in reversed(keys)]
         self.assertEqual(sent, tap("a") + tap("Shift_L", "b") + tap("Shift_L", "1") + tap("Return"))
         sent.clear()
-        dev.chord(["Control_L", "plus"])
+        dev.chord(["Control_L", "plus"], Mock())
         self.assertEqual(sent, tap("Control_L", "Shift_L", "equal"))
 
     def test_insert_checks_after_every_batch_and_the_last_character(self):
@@ -237,6 +237,44 @@ class WaylandTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, refusal):
                     dev.insert("a <", foreground={"window": "w"}, validate=Mock())
                 self.assertEqual(sent, [])
+
+    def test_a_shortcut_that_a_layout_lacks_is_refused_and_not_called_sent(self):
+        us, de = ({"a": (38, 0), "w": (25, 0), "z": (code, 0)} for code in (52, 29))
+        ru = {"ф": (38, 0), "ц": (25, 0)}
+        for layouts, key, sends in (((us,), "w", True), ((us, de), "z", True), ((us, ru), "w", False)):
+            dev, sent = self.device(private=False)
+            display, sources, _ = self.keyboard(*layouts)
+            verify = Mock()
+            with self.subTest(layouts=layouts), display, sources:
+                if sends:
+                    dev.chord([key], verify)
+                    self.assertEqual(sent, [(key, True), (key, False)])
+                else:
+                    with self.assertRaisesRegex(ValueError, "layouts"):
+                        dev.chord([key], verify)
+                    self.assertEqual(sent, [])
+
+    def test_the_last_look_comes_after_the_keys_are_known_and_right_before_they_go(self):
+        order = []
+        look = lambda **typing: order.append("look") if not typing else None
+        strokes = MODULE["_strokes"]
+
+        def known(symbols):
+            order.append("strokes")
+            return strokes(symbols)
+
+        for act in (lambda dev: dev.chord(["Control_L", "a"], look),
+                    lambda dev: dev.insert("a", foreground={"window": "w"}, validate=look)):
+            order.clear()
+            dev, _ = self.device()
+            dev._send = lambda *key: order.append("key")
+            with patch.dict(strokes.__globals__, _strokes=known):
+                act(dev)
+            self.assertEqual(order[:3], ["strokes", "look", "key"])
+        dev, sent = self.device()
+        with self.assertRaisesRegex(ValueError, "moved"):
+            dev.chord(["a"], Mock(side_effect=ValueError("moved")))
+        self.assertEqual(sent, [])
 
     def test_caps_lock_in_the_middle_of_a_line_stops_it(self):
         dev, sent = self.device(private=False)
@@ -363,6 +401,36 @@ class WaylandTest(unittest.TestCase):
             backend.consent.keep("next")
             self.assertIn("could not be saved", backend.status()["consent_error"])
             self.assertEqual(note.read_text(), "mine")
+            backend.consent.path = str(Path(folder, "new"))
+            before = set(os.listdir(folder))
+            with patch.object(os, "replace", side_effect=OSError):
+                backend.consent.keep("next")
+            self.assertEqual(set(os.listdir(folder)), before)
+
+    def test_only_a_plain_answer_of_mutters_that_it_shares_forgets_the_permission(self):
+        denied = "GDBus.Error:org.freedesktop.DBus.Error.AccessDenied: Session creation inhibited"
+        for answers, locked in ((["/session", None], False), ([GLib.Error(denied)], True),
+                                ([GLib.Error("Timeout was reached")], None)):
+            portal = object.__new__(MODULE["_Portal"])
+            portal.token, portal.mutter, portal.consent, portal.table = "next", True, Mock(), "remote-desktop"
+            running = V("(b)", (True,))
+
+            def call(name, path, interface, method, *unused, answers=answers):
+                if method == "NameHasOwner":
+                    return running
+                if method == "Delete" or not answers:
+                    return Mock()
+                answer = answers.pop(0)
+                if isinstance(answer, GLib.Error):
+                    raise answer
+                return Mock(unpack=lambda: (answer,))
+
+            portal.bus = Mock(call_sync=call)
+            with self.subTest(locked=locked):
+                with patch.object(portal, "_locked", wraps=portal._locked) as asked:
+                    portal._closed()
+                asked.assert_called_once_with()
+                self.assertEqual(portal.consent.keep.called, locked is False)
 
     def test_portal_input_maps_to_selected_monitor(self):
         def check(backend):
@@ -373,7 +441,7 @@ class WaylandTest(unittest.TestCase):
                 backend.move(1280, 0)
             backend.button("left", True)
             backend.button("left", False)
-            backend.chord(["a"])
+            backend.chord(["a"], Mock())
             backend.scroll(0, -1)
         node, events = self.session(Wayland(), check)
         self.assertEqual([e[0] for e in events[:5]],

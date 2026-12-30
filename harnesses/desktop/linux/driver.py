@@ -254,8 +254,8 @@ def input_target(foreground, *, continuing=False):
 
 
 def focused_control(foreground):
-    """What input_target just found to have the keyboard, of any role, where the harness goes by that and not by the
-    picture. Never GNOME Shell's: its prompts are the person's."""
+    """What input_target just found to have the keyboard instead of a field, on a desktop whose compositor does not
+    say. None for GNOME Shell's: its prompts are the person's."""
     if managed or not foreground or foreground["app"] == "gnome-shell":
         return None
     return accessibility().control
@@ -290,8 +290,6 @@ def snapshot(args):
         # but never authorize a line from an ambiguous observation.
         if before != foreground or (field, control) != (input_target(foreground), focused_control(foreground)):
             field = control = None
-        if field and field.role == "terminal" and screen is None:
-            control = None  # Only the picture shows what it asks.
     elif field != input_target(foreground):
         raise ValueError("input focus changed during screenshot, take another")
     im.thumbnail((args.get("size", policy.get("image_size", 1600)),) * 2)
@@ -339,6 +337,11 @@ KEYS = {"enter": "Return", "return": "Return", "esc": "Escape", "escape": "Escap
         "-": "minus", "=": "equal", "/": "slash", ".": "period", ",": "comma"}
 
 
+# The desktop takes Super itself, wherever the focus is. The others only move.
+SUPER = ["Super_L"]
+MOVES = (["Tab"], ["Page_Up"], ["Page_Down"])
+
+
 def chord(name):
     *prefix, key = name.split("+")
     mods = [MODIFIERS.get(s.lower()) for s in prefix]
@@ -375,12 +378,6 @@ class TargetChanged(ValueError):
     """Detected before sending input. No action should be replayed."""
 
 
-def send_chord(keys, foreground):
-    if backend == "x11":
-        return display().chord(keys, target=foreground["id"])
-    return display().chord(keys)
-
-
 def raw(cmd, args, insert_deadline):
     global frame
     if frame is None or args.get("frame") != frame.token:
@@ -403,8 +400,8 @@ def raw(cmd, args, insert_deadline):
         keys = chord(args["key"])
     elif cmd == "insert":
         if not managed and not field:
-            raise ValueError("click a terminal or editable field first, which returns a new frame" if foreground
-                             else unreadable())
+            raise ValueError(unreadable() if not foreground else accessibility().missed
+                             or "click a terminal or editable field first, which returns a new frame")
     else:
         x, y = point()
         points.append((x, y))
@@ -424,35 +421,47 @@ def raw(cmd, args, insert_deadline):
 
     # Chords can act on the whole document even with an editable field
     # focused, and Return on a dialog's default button. Terminals keep the
-    # same widget across shell prompts. A control that said it has the
-    # keyboard is checked below, whatever moves beside it. The desktop takes
-    # Super itself, wherever the focus is.
-    if points or control is None and not (not managed and keys == ["Super_L"]) and (
-            not managed or not field or field.role == "terminal" or args.get("submit")
-            or cmd == "key" and (len(keys) > 1 or keys == ["Return"])):
-        now = pixels()
-        if points:
-            if (not targets["same_region"](observed, now, points)
-                    or managed and not dev.same_layers(layers, dev.layers(), points)):
-                raise TargetChanged("pointer target changed, take a new screenshot")
-        elif not unchanged(now, observed, field):
-            raise TargetChanged("screen changed, " + (
-                "take a new screenshot" if managed else "and nothing readable says that it has the keyboard, so click "
-                "or scroll instead, or cover what keeps moving"))
-    if not points:
-        check_field(TargetChanged)
-        if control is not None and focused_control(foreground) != control:
-            raise TargetChanged("input focus changed, take a new screenshot")
-        if screen is not None and accessibility().terminal_screen() != screen:
-            raise TargetChanged("terminal output changed, take a new screenshot")
-    if active() != foreground:
-        raise TargetChanged("active window changed, take a new screenshot")
+    # same widget across shell prompts. Through the portal any field can be
+    # a terminal that does not say so, such as one in a browser.
+    if managed:
+        still = (not field or field.role == "terminal" or args.get("submit")
+                 or cmd == "key" and (len(keys) > 1 or keys == ["Return"]))
+    else:
+        still = not (keys == SUPER or control and keys in MOVES)
+
+    def verify():
+        if points or still:
+            now = pixels()
+            if points:
+                if (not targets["same_region"](observed, now, points)
+                        or managed and not dev.same_layers(layers, dev.layers(), points)):
+                    raise TargetChanged("pointer target changed, take a new screenshot")
+            elif not unchanged(now, observed, field):
+                raise TargetChanged("screen changed, take a new screenshot" + (
+                    "" if managed else ". If something on it keeps moving, click or scroll with that one instead"))
+        if not points:
+            check_field(TargetChanged)
+            if focused_control(foreground) != control:
+                raise TargetChanged("input focus changed, take a new screenshot")
+            if screen is not None and accessibility().terminal_screen() != screen:
+                raise TargetChanged("terminal output changed, take a new screenshot")
+        if active() != foreground:
+            raise TargetChanged("active window changed, take a new screenshot")
+
+    if keys and not managed:
+        return dev.chord(keys, verify)
+    if cmd == "insert" and not managed:
+        # It asks once it knows the keys to press, and again while it types.
+        return dev.insert(args["text"], submit=args.get("submit", False), foreground=foreground,
+                          validate=lambda **typing: check_field(**typing) if typing else verify(),
+                          deadline=insert_deadline)
+    verify()
     if cmd == "insert":
         options = {"role": field.role} if direct and field else {}
         return dev.insert(args["text"], submit=args.get("submit", False), foreground=foreground,
                           validate=check_field if field else None, deadline=insert_deadline, **options)
-    if cmd in ("key", "page"):
-        return send_chord(keys, foreground)
+    if keys:
+        return dev.chord(keys, **({"target": foreground["id"]} if backend == "x11" else {}))
     dev.move(x, y)
     try:
         # The press can arrive even when its acknowledgement does not, so its release is
@@ -506,7 +515,8 @@ def default_handler(scheme):
 def launch(app):
     entry = applications().get(app)
     if not entry:
-        raise ValueError("not in apps, which lists what the startup policy permits, but one that is open can be clicked")
+        raise ValueError("not in apps, which lists what the startup policy permits"
+                         + (", but one that is open can be clicked" if images else ""))
     if not entry.launch([], None):
         raise RuntimeError("desktop application unavailable")
 
