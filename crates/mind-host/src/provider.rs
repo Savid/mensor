@@ -10,6 +10,7 @@ use mensor_mind::{ModelReply, ModelRequest};
 use mensor_model::{Answer, Config, Exchange, Next};
 use reqwest::Client;
 use reqwest::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER};
+use tokio::time::timeout;
 
 use crate::model::{Model, ModelError, ModelFuture, Wrote};
 
@@ -27,7 +28,7 @@ impl Provider {
         // so a hand in this process and its mind's host share one.
         let _ = rustls::crypto::ring::default_provider().install_default();
         let http = Client::builder()
-            .timeout(config.timeout)
+            .connect_timeout(config.connect_timeout)
             // Followed, one would take the credential and the conversation
             // wherever it says.
             .redirect(reqwest::redirect::Policy::none())
@@ -84,21 +85,23 @@ impl Provider {
             value.set_sensitive(true);
             sending = sending.header(*name, value);
         }
-        // A request the client gave up on in time may have been answered
-        // in part, and billed: one that never connected was not.
+        let limits = &self.config;
         let lost = |error: reqwest::Error| {
-            let billed = error.is_timeout() && !error.is_connect();
-            let detail = error.without_url().to_string();
-            if billed {
-                Answer::BrokeOff(detail)
+            Answer::Unreachable(if error.is_connect() && error.is_timeout() {
+                format!("no connection in {:?}", limits.connect_timeout)
             } else {
-                Answer::Unreachable(detail)
-            }
+                error.without_url().to_string()
+            })
         };
         let sent = Instant::now();
-        let mut response = match sending.send().await {
-            Ok(response) => response,
-            Err(error) => return Ok((lost(error), (None, sent.elapsed()))),
+        let begins = limits.first_timeout.min(limits.timeout);
+        let mut response = match timeout(begins, sending.send()).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => return Ok((lost(error), (None, sent.elapsed()))),
+            Err(_) => {
+                let silent = Answer::Silent(format!("no answer began in {begins:?}"));
+                return Ok((silent, (None, sent.elapsed())));
+            }
         };
         let status = response.status();
         let header = |name: &str| {
@@ -109,24 +112,51 @@ impl Provider {
         let should_retry = header("x-should-retry");
         let request_id = header("request-id").or_else(|| header("x-request-id"));
         let kind = header(CONTENT_TYPE.as_str()).unwrap_or_default();
-        let body = if status.is_success() && kind.starts_with("text/event-stream") {
-            let mut reading = exchange.reading();
-            loop {
-                match response.chunk().await {
-                    Ok(Some(bytes)) => {
-                        reading.read(&bytes, wrote);
-                        if reading.began() {
-                            first.get_or_insert_with(|| sent.elapsed());
-                        }
+        let streams = status.is_success() && kind.starts_with("text/event-stream");
+        let mut reading = exchange.reading();
+        let mut whole = Vec::new();
+        // When some of the answer last came, and not only a sign of life.
+        let mut told = Instant::now();
+        let body = loop {
+            let began = reading.began();
+            let quiet = if began {
+                limits.idle_timeout
+            } else {
+                limits.first_timeout
+            };
+            let left = limits.timeout.saturating_sub(told.elapsed());
+            match timeout(quiet.min(left), response.chunk()).await {
+                Ok(Ok(Some(bytes))) => {
+                    if !streams {
+                        whole.extend_from_slice(&bytes);
+                        told = Instant::now();
+                    } else if reading.read(&bytes, wrote) {
+                        told = Instant::now();
                     }
-                    Ok(None) => break reading.finish(None),
-                    // One given up on in time may have been billed.
-                    Err(error) if error.is_timeout() => break Err(lost(error)),
-                    Err(error) => break reading.finish(Some(error.without_url().to_string())),
+                    if reading.began() {
+                        first.get_or_insert_with(|| sent.elapsed());
+                    }
+                }
+                Ok(Ok(None)) if streams => break reading.finish(None),
+                Ok(Ok(None)) => break Ok(String::from_utf8_lossy(&whole).into_owned()),
+                Ok(Err(error)) if streams => {
+                    break reading.finish(Some(error.without_url().to_string()));
+                }
+                Ok(Err(error)) => break Err(lost(error)),
+                Err(_) => {
+                    let why = if left < quiet {
+                        let limit = limits.timeout;
+                        format!("its server is there, but none of the answer came for {limit:?}")
+                    } else {
+                        format!("its server sent nothing for {quiet:?}")
+                    };
+                    break Err(if began {
+                        Answer::BrokeOff(why)
+                    } else {
+                        Answer::Silent(why)
+                    });
                 }
             }
-        } else {
-            response.text().await.map_err(lost)
         };
         let answer = match body {
             Ok(body) => Answer::Response {
@@ -363,6 +393,167 @@ mod tests {
             let error = (model.call(request(), Box::new(|_, _| {})).await).unwrap_err();
             assert_eq!(error.transient, may_pass, "{error}");
         }
+    }
+
+    /// Sends each piece after a pause of 20 ms, as a stream of events.
+    async fn paced(pieces: Vec<String>, hangs: bool) -> String {
+        let answer = move || {
+            let pieces = pieces.clone().into_iter();
+            async move {
+                let stream = futures_util::stream::unfold(pieces, move |mut pieces| async move {
+                    match pieces.next() {
+                        Some(piece) => {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            Some((Ok::<_, std::io::Error>(piece), pieces))
+                        }
+                        None if hangs => std::future::pending().await,
+                        None => None,
+                    }
+                });
+                let body = axum::body::Body::from_stream(stream);
+                ([("content-type", "text/event-stream")], body)
+            }
+        };
+        serve(axum::Router::new().route("/v1/messages", post(answer))).await
+    }
+
+    fn event(event: &Value) -> String {
+        format!("event: {}\ndata: {event}\n\n", event["type"])
+    }
+
+    /// The events of a reply: up to and including the text's beginning, one
+    /// piece of the text, and those that end it.
+    fn hello() -> (String, String, String) {
+        let begins = event(&json!({"type": "message_start", "message": {"content": []}}))
+            + &event(&json!({"type": "content_block_start", "index": 0,
+                             "content_block": {"type": "text", "text": ""}}));
+        let piece = event(&json!({"type": "content_block_delta", "index": 0,
+                                  "delta": {"type": "text_delta", "text": "a"}}));
+        let ends = event(&json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}))
+            + &event(&json!({"type": "message_stop"}));
+        (begins, piece, ends)
+    }
+
+    const PING: &str = "event: ping\ndata: {\"type\": \"ping\"}\n\n";
+
+    /// Why the model at `config` gave no reply, asked once.
+    async fn fails(config: Config) -> ModelError {
+        let model = Provider::new(Config {
+            max_retries: 0,
+            ..config
+        });
+        let asked = model.unwrap();
+        let asked = asked.call(request(), Box::new(|_, _| {}));
+        let limit = Duration::from_secs(20);
+        timeout(limit, asked).await.expect("a limit").unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_connects_is_given_up_on_and_may_be_asked_later() {
+        // The kernel takes the connection, and nobody the handshake.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let error = fails(Config {
+            base_url: format!("https://{}", listener.local_addr().unwrap()),
+            connect_timeout: Duration::from_millis(50),
+            ..config()
+        });
+        let error = error.await;
+        assert_eq!(
+            error.message,
+            "the model could not be reached: no connection in 50ms"
+        );
+        assert!(error.transient);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_says_nothing_is_given_up_on_and_asked_once() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let router = axum::Router::new()
+            .route(
+                "/v1/messages",
+                post(|State(calls): State<Arc<AtomicU32>>| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    std::future::pending::<()>().await;
+                }),
+            )
+            .with_state(Arc::clone(&calls));
+        let model = Provider::new(Config {
+            base_url: serve(router).await,
+            first_timeout: Duration::from_millis(500),
+            ..config()
+        })
+        .unwrap();
+        let error = (model.call(request(), Box::new(|_, _| {})).await).unwrap_err();
+        assert_eq!(
+            error.message,
+            "the model could not be reached: no answer began in 500ms"
+        );
+        assert!(!error.transient);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_stops_is_given_up_on_by_the_limit_it_reached() {
+        let (begins, piece, _) = hello();
+        let limits = Config {
+            idle_timeout: Duration::from_millis(100),
+            ..config()
+        };
+        let stopped = fails(Config {
+            base_url: paced(vec![begins.clone() + &piece], true).await,
+            ..limits.clone()
+        });
+        let opened = fails(Config {
+            base_url: paced(vec![PING.into()], true).await,
+            first_timeout: Duration::from_millis(500),
+            ..limits.clone()
+        });
+        // A server that is there, before a model that is stuck.
+        let mut pings = vec![PING.into(); 10_000];
+        let stuck = fails(Config {
+            base_url: paced(pings.clone(), true).await,
+            timeout: Duration::from_millis(500),
+            idle_timeout: Duration::from_secs(10),
+            ..limits.clone()
+        });
+        pings.insert(0, begins);
+        let stuck_midway = fails(Config {
+            base_url: paced(pings, true).await,
+            timeout: Duration::from_millis(500),
+            idle_timeout: Duration::from_secs(10),
+            ..limits
+        });
+        let (stopped, opened, stuck, stuck_midway) =
+            tokio::join!(stopped, opened, stuck, stuck_midway);
+        let why = |why: &str| ModelError::new(format!("the model could not be reached: {why}"));
+        assert_eq!(stopped, why("its server sent nothing for 100ms"));
+        assert_eq!(opened, why("its server sent nothing for 500ms"));
+        let pinged = "its server is there, but none of the answer came for 500ms";
+        assert_eq!(stuck, why(pinged));
+        assert_eq!(stuck_midway, why(pinged));
+    }
+
+    #[tokio::test]
+    async fn a_model_that_keeps_sending_is_never_cut_off() {
+        let (begins, piece, ends) = hello();
+        // Longer than each limit in all: signs of life, and then the text.
+        let mut pieces = vec![PING.to_owned(); 40];
+        pieces.push(begins);
+        pieces.extend(std::iter::repeat_n(piece, 80));
+        pieces.push(ends);
+        let model = Provider::new(Config {
+            base_url: paced(pieces, false).await,
+            first_timeout: Duration::from_millis(700),
+            idle_timeout: Duration::from_millis(700),
+            timeout: Duration::from_millis(1500),
+            max_retries: 0,
+            ..config()
+        })
+        .unwrap();
+        let reply = model.call(request(), Box::new(|_, _| {})).await.unwrap();
+        let text = "a".repeat(80);
+        assert_eq!(reply.content, vec![Block::Text { text }]);
+        assert!(reply.usage.took_ms > Some(1500));
     }
 
     #[tokio::test]

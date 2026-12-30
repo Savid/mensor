@@ -280,6 +280,13 @@ holds (400, 413, 415 or 422), the mind leaves those images out of future
 requests and asks again at once without them. Any other failure keeps the
 images.
 
+A model that has frozen is given up on: after 10 seconds without a
+connection, 5 minutes in which its server sends nothing before the answer
+begins, 2 minutes once it began, or 10 minutes in which the server sends
+only signs of life. One that keeps writing is never cut off. These are
+`connect_timeout`, `first_timeout`, `idle_timeout` and `timeout` in
+`mensor_model::Config`. The error says which it was.
+
 A model that is busy, overloaded or unreachable (408, 409, 429, 5xx, a
 lost connection) is asked again a few times within the request, about 15
 seconds in all, or after the `retry-after` it asks for when that is two
@@ -298,7 +305,8 @@ a mind that rested with no hand, waits the whole time again.
 After `--max-retries` such failures in a row the mind stops, as any other
 failure stops the turn until a prompt. So does, once the host has sent it
 a few times over some 15 seconds, a request that may have been billed: a
-reply cut off after the model began, or one the host gave up waiting for.
+reply cut off after the model began. One the host gave up waiting for
+before it began stops the turn at once.
 And so do a bad key (401), a missing model (404), a spent account
 (`insufficient_quota`, or Claude's `enforced_spend_limit_reached`) and a
 request the API refuses. A reply, a summary or the owner's prompt renews

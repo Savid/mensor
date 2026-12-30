@@ -169,7 +169,9 @@ async fn send(
             let mut broke = None;
             while let Some(bytes) = stream.next().await {
                 match bytes {
-                    Ok(bytes) => reading.read(&bytes, wrote),
+                    Ok(bytes) => {
+                        reading.read(&bytes, wrote);
+                    }
                     Err(error) => {
                         broke = Some(error.to_string());
                         break;
