@@ -233,6 +233,7 @@ model's `cancel` of a call in the background, cancels what runs.
 | `--effort` | the model's | For `--model` and the models behind its API: `low`, `medium`, `high`, `xhigh` or `max` for Claude. |
 | `--system-file` | none | The system prompt. |
 | `--max-tokens` | `16000` | Caps one Messages reply, reasoning included: that API needs a cap. Chat and Responses are sent none, so a server's own limit applies. |
+| `--silence-timeout` | `600` | How many seconds a model's server may send nothing at all: before the host gives up and asks once more. See below. |
 | `--compact-at` | `150000` | Tokens before the mind summarises the conversation and carries on, unless a [trim](#making-a-mind) is enough. `0` never does. |
 | `--trim-keep`, `--trim-at` | none | The [trim](#making-a-mind) of a mind made without one: `--trim-keep` results stay whole, from `--trim-at` tokens, or `--compact-at`'s. See [Long conversations](#long-conversations). |
 | `--no-fallbacks` | off | Turns off the API's fallback model for a request Claude declines. |
@@ -280,10 +281,18 @@ holds (400, 413, 415 or 422), the mind leaves those images out of future
 requests and asks again at once without them. Any other failure keeps the
 images.
 
+A model that has frozen is given up on when its server sends nothing for
+10 minutes, or only signs of life for as long, and is asked once more:
+about 20 minutes in all. One that keeps writing is never cut off. If its
+server is known to send a sign of life while it loads a model or reads a
+long prompt, set `--silence-timeout` a little above how often: with `75`,
+one that has gone silent takes two and a half minutes in all, and one whose
+server still sends those the 20. Connecting may take 10 seconds.
+
 A model that is busy, overloaded or unreachable (408, 409, 429, 5xx, a
-lost connection) is asked again a few times within the request, about 15
-seconds in all, or after the `retry-after` it asks for when that is two
-minutes at most. The API's `x-should-retry` overrides the status either
+lost connection) is asked again up to four times within the request, after
+waits of about 15 seconds in all, or after the `retry-after` it asks for
+when that is two minutes at most. The API's `x-should-retry` overrides the status either
 way. If the model still fails, or asks for a longer wait, the mind waits
 and asks again by itself, so one outage does not stall a tree of forked
 minds until someone notices. It waits 30 seconds, doubling up to five
@@ -297,9 +306,8 @@ a mind that rested with no hand, waits the whole time again.
 
 After `--max-retries` such failures in a row the mind stops, as any other
 failure stops the turn until a prompt. So does, once the host has sent it
-a few times over some 15 seconds, a request that may have been billed: a
-reply cut off after the model began, or one the host gave up waiting for.
-And so do a bad key (401), a missing model (404), a spent account
+again as above, a request that may have been billed: a reply cut off after
+the model began, or one the host gave up waiting for. And so do a bad key (401), a missing model (404), a spent account
 (`insufficient_quota`, or Claude's `enforced_spend_limit_reached`) and a
 request the API refuses. A reply, a summary or the owner's prompt renews
 the count.
