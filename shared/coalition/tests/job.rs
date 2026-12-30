@@ -83,6 +83,7 @@ fn an_end_reaches_what_left_its_parent_group_and_session() {
     eventually("the job's programs never ran", || running(&sleeps) >= 2);
     job.end().unwrap();
     assert_eq!(running(&mark), 0);
+    drop(job);
     assert_eq!(
         fs::read_dir(jobs.path()).unwrap().count(),
         1,
@@ -265,6 +266,7 @@ fn an_end_reaches_a_job_that_the_job_started() {
     assert!(running(&mark) >= 2);
     outer.end().unwrap();
     assert_eq!(running(&mark), 0);
+    drop(outer);
     assert_eq!(
         fs::read_dir(jobs.path()).unwrap().count(),
         1,

@@ -139,14 +139,14 @@ test-macos: test-macos-commands test-macos-harnesses ## What needs a Mac: the ha
 .PHONY: test-macos-commands
 test-macos-commands:
 	cargo clippy -p coalition -p mensor-hand-host --all-targets --locked -- -D warnings
-	cargo test -p coalition --locked $(CARGO_TEST_ARGS)
+	cargo test -p coalition --locked
 	cargo test -p mensor-hand-host --lib --locked commands
 	cargo test -p mensor --test run --locked a_signal_stops
 
 .PHONY: test-macos-harnesses
 test-macos-harnesses:
 	cargo clippy -p harness-kit -p tty-harness --all-targets --locked -- -D warnings
-	cargo test -p harness-kit -p tty-harness --locked $(CARGO_TEST_ARGS)
+	cargo test -p harness-kit -p tty-harness --locked
 
 .PHONY: test-desktop
 test-desktop: ## Exercise desktop-harness on disposable Wayland and X11 desktops in Docker
