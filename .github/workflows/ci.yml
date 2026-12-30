@@ -42,9 +42,9 @@ jobs:
           all='Cargo\.|Makefile|rust-toolchain|\.cargo/|\.github/'
           # A file nobody listed is mensor's, and test-tty drives a real tty.
           needs mensor 'harnesses/(tty|kit)/|(?!harnesses/|docs/|[^/]+\.md$|LICENSE|Dockerfile|\.dockerignore)'
-          needs harnesses "$all|deny\.toml|rustfmt\.toml|harnesses/"
+          needs harnesses "$all|deny\.toml|rustfmt\.toml|harnesses/|shared/"
           needs desktop "$all|harnesses/(desktop|kit)/"
-          needs macos 'harnesses/desktop/macos/.*\.(swift|sh)'
+          needs macos 'harnesses/desktop/macos/.*\.(swift|sh)|shared/coalition/|crates/hand-host/src/capabilities/(commands|capture)'
           needs android "$all|harnesses/(android|kit)/"
           needs cloudflare "$all|\.node-version|crates/(protocol|mind|hand|model|api|object|cloudflare)/"
           needs postgres "$all|crates/(protocol|mind|mind-host|store-postgres|mensor)/"
@@ -119,20 +119,21 @@ jobs:
       - uses: ./.github/actions/setup-rust
       - run: make test-desktop
 
-  # Compile the Swift helper and test without screen or input permissions.
-  # GitHub is short of Macs, and cancels a job that gets none in 15 minutes:
-  # only a change to the helper waits for one.
+  # The hand's commands, over real launchd jobs, and the Swift helper, without
+  # screen or input permissions. GitHub is short of Macs, and cancels a job
+  # that gets none in 15 minutes: only a change to either waits for one.
   macos:
     needs: changes
     if: contains(needs.changes.outputs.jobs, 'macos')
     runs-on: macos-15
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-rust
       - run: make test-macos
 
   # The worker, built for wasm and run on workerd under wrangler, with a

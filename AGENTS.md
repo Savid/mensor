@@ -26,7 +26,7 @@ make test-postgres      # the Postgres store, and the end-to-end tests over it, 
 make test-tty           # the hand against the real tty-harness, built from harnesses/tty (in make check)
 make test-mind          # mind-harness against a real mensor serve, built from crates/mensor (in make check)
 make test-mensor-harness  # mensor-harness running a real mensor deployment with a tty-harness hand, built from this repo (in make check)
-make test-macos         # desktop-harness Swift checks on macOS without display access
+make test-macos         # what needs a Mac: the hand's commands, and desktop-harness's Swift checks, without display access
 make test-desktop       # desktop-harness on isolated Wayland and X11 displays in Docker
 make build-harnesses    # the harnesses' binaries, at target/harness
 make build-android      # android-harness, static aarch64, for the phone
@@ -78,6 +78,10 @@ CI runs each of them for a change that needs it.
   paths a tracked file names, and symlinks. It does not catch a path built
   at compile time, by `concat!` or a build script: do not build one. A
   package's side is its folder, `crates/` or `harnesses/`, never its name.
+- `shared/` holds what both sides use and neither can own: a leaf crate that
+  reaches neither side, small and generic. `coalition`, the macOS job a
+  hand's commands run in, is the only one. Prefer a copy of a few lines to
+  another.
 - The two sides share one lock, toolchain and `deny.toml`, so a harness
   that adds a second version of a crate mensor uses fails `make deny`.
 - `test-tty`, in `check-mensor` but not `check-harnesses`, builds
@@ -111,7 +115,8 @@ CI runs each of them for a change that needs it.
   `build-android`, the static binaries, the image, and actionlint and
   zizmor. A new folder, or a crate the worker or a store comes to build on,
   joins its patterns. A job that is skipped counts as passed.
-- Only a change to the desktop's Swift helper waits for a Mac.
+- Only a change to the desktop's Swift helper, `shared/coalition` or the
+  hand's commands waits for a Mac.
 - Actions are pinned by commit, tools by version, and the images a release
   is built from by digest. cargo-deny's version is in the `Makefile` and in
   `.github/actions/setup-rust`: change both.
@@ -128,8 +133,10 @@ CI runs each of them for a change that needs it.
 ## Rust
 
 - No `unsafe`, except glibc's `malloc_trim` in `crates/mensor/src/host.rs`,
-  and tty-harness's reset of the signals a program inherits in
-  `harnesses/tty/src/pty.rs`. Add no other without asking.
+  tty-harness's reset of the signals a program inherits in
+  `harnesses/tty/src/pty.rs`, and the calls into macOS that find and signal
+  a job's processes in `shared/coalition/src/sys.rs`. Add no other without
+  asking.
 - Fix a lint rather than suppress it. A suppression is
   `#[expect(<lint>, reason = "why")]` on one item. The lints allowed
   everywhere are in the root `Cargo.toml`.

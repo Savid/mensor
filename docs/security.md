@@ -18,11 +18,30 @@ die with it. Still open:
 - a process of the same user already running, which can catch a binary as
   it starts;
 - jobs left by a hand killed with SIGKILL, or that a command put in a
-  session of their own, as `setsid` does;
+  session of their own, as `setsid` does (on macOS, see below);
 - root with `CAP_SYS_PTRACE`, and macOS, where a process can read its
   user's other processes' environments;
 - whatever holds the variables around mensor: a shell script, an init such
   as tini, a `docker exec` shell.
+
+On macOS a hand's commands run in a temporary launchd job of its own,
+started with the first command and removed as the hand ends. The hand then
+kills whatever that job started, detached or not, which it tells by the
+job's *coalition*, a mark macOS gives every process and only root can
+change. The next hand of the same user to run a command does the same for
+one killed with SIGKILL. The hand's environment reaches a command through a
+private pipe, never the job's file, its arguments or launchd's record of it.
+Reading a coalition is a private call of Apple's: on a macOS where it is
+missing or answers oddly, commands are refused. Not ended:
+
+- work a command hands to another service, such as `open`, `launchctl`,
+  `at` or Docker;
+- processes of another user, such as root's through `sudo`: the hand logs
+  that they are left;
+- a program that forks and exits faster than processes can be listed.
+
+A command there is a child of launchd's and not of the app that holds the
+hand, so macOS may ask about, or refuse, files that app was allowed.
 
 ## Harnesses
 

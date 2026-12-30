@@ -1,20 +1,26 @@
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use mensor_hand::{CallFuture, Capability};
 use mensor_protocol::{CapabilityDecl, OperationDecl, Reply};
-use nix::sys::signal::{Signal, killpg};
-use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use super::capture::Capture;
+
+#[cfg(not(target_os = "macos"))]
+mod group;
+#[cfg(target_os = "macos")]
+mod job;
+
+#[cfg(not(target_os = "macos"))]
+use group::Started;
+#[cfg(target_os = "macos")]
+use job::Started;
 
 /// How long output is read after a command exits. A process the command left
 /// running may hold its pipes open for as long as it lives.
@@ -28,6 +34,10 @@ const DRAIN: Duration = Duration::from_millis(250);
 /// command leaves running lives on until the last copy of these commands is
 /// dropped, which is when its hand ends: then every group they started is
 /// killed.
+///
+/// On macOS they run in a launchd job of the hand's own, and its end kills
+/// everything they started, in those groups or not. If that cannot be made
+/// sure of, no command runs.
 #[derive(Clone, Debug)]
 pub struct Commands {
     directory: PathBuf,
@@ -126,66 +136,47 @@ impl Capability for Commands {
 
 impl Commands {
     async fn bash(&self, bash: Bash) -> Reply {
-        let mut command = Command::new("bash");
         // `PWD` names the directory too: a shell trusts it when it matches
         // where it starts, and otherwise finds its way up the parents
         // itself, which some builds (Android's bash, below /data) cannot.
         let directory =
             std::path::absolute(&self.directory).unwrap_or_else(|_| self.directory.clone());
-        command
-            .arg("-c")
-            .arg(&bash.command)
-            .current_dir(&directory)
-            .env("PWD", &directory)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true);
-        for name in &self.hidden {
-            command.env_remove(name);
-        }
-        let mut child = match command.spawn() {
-            Ok(child) => child,
+        let started = self
+            .started
+            .start(&bash.command, &directory, &self.hidden)
+            .await;
+        let mut running = match started {
+            Ok(running) => running,
             Err(error) => return Reply::Error(format!("the command could not start: {error}")),
         };
-        if let Some(leader) = child.id() {
-            self.started.add(leader);
-        }
 
         let stdout = Arc::new(Mutex::new(Capture::new(self.max_output)));
         let stderr = Arc::new(Mutex::new(Capture::new(self.max_output)));
         let mut readers = Vec::new();
-        if let Some(pipe) = child.stdout.take() {
+        let (out, err) = running.output();
+        if let Some(pipe) = out {
             readers.push(tokio::spawn(read(pipe, Arc::clone(&stdout))));
         }
-        if let Some(pipe) = child.stderr.take() {
+        if let Some(pipe) = err {
             readers.push(tokio::spawn(read(pipe, Arc::clone(&stderr))));
         }
-        // If this future is dropped, or the command runs out of time, the
-        // guard kills the command and everything it started.
-        let mut guard = Group {
-            leader: child.id(),
-            readers,
-            armed: true,
-        };
+        let mut readers = Readers(readers);
 
+        // If this future is dropped, `running` kills the command and
+        // everything it started.
         let limit = bash.timeout_ms.map_or(self.timeout, Duration::from_millis);
-        let (exit, timed_out) = match timeout(limit, child.wait()).await {
-            Ok(Ok(status)) => {
-                guard.armed = false;
-                (status.code(), false)
-            }
+        let (exit, timed_out) = match timeout(limit, running.wait()).await {
+            Ok(Ok(exit)) => (exit, false),
             Ok(Err(error)) => {
                 return Reply::Error(format!("the command could not be waited on: {error}"));
             }
             Err(_) => {
-                guard.kill();
-                let _ = child.wait().await;
+                running.kill();
+                let _ = running.wait().await;
                 (None, true)
             }
         };
-        guard.drain().await;
+        readers.drain().await;
 
         let (stdout, cut_out) = lock(&stdout).text();
         let (stderr, cut_err) = lock(&stderr).text();
@@ -214,85 +205,13 @@ fn lock(capture: &Mutex<Capture>) -> std::sync::MutexGuard<'_, Capture> {
     capture.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The process groups of the commands run, which every copy of a
-/// [`Commands`] shares, killed when the last copy is dropped.
-#[derive(Debug, Default)]
-struct Started(Mutex<Vec<Leader>>);
+/// The tasks that read a command's output.
+struct Readers(Vec<JoinHandle<()>>);
 
-/// A command's first process, whose id is its group's, and when it started.
-/// A group keeps its id from being taken while any process is in it, but a
-/// group that has ended frees it for another, which the start tells apart.
-#[derive(Debug)]
-struct Leader {
-    pid: Pid,
-    since: Option<u64>,
-}
-
-impl Started {
-    /// Records the group `leader` leads, and forgets every group that has
-    /// no process left.
-    fn add(&self, leader: u32) {
-        let Ok(pid) = i32::try_from(leader) else {
-            return;
-        };
-        let mut groups = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        groups.retain(|group| killpg(group.pid, None).is_ok());
-        groups.push(Leader {
-            pid: Pid::from_raw(pid),
-            since: started(leader),
-        });
-    }
-}
-
-impl Drop for Started {
-    fn drop(&mut self) {
-        let groups = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
-        for group in groups.iter() {
-            let taken = u32::try_from(group.pid.as_raw())
-                .ok()
-                .and_then(started)
-                .is_some_and(|since| Some(since) != group.since);
-            if !taken {
-                let _ = killpg(group.pid, Signal::SIGKILL);
-            }
-        }
-    }
-}
-
-/// When the process `pid` started, in clock ticks since boot, if it is
-/// there.
-#[cfg(target_os = "linux")]
-fn started(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (_, fields) = stat.rsplit_once(')')?;
-    // After the name: the state, the field numbered 3, then on to the
-    // start, numbered 22.
-    fields.split_whitespace().nth(19)?.parse().ok()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn started(_: u32) -> Option<u64> {
-    None
-}
-
-/// A command's process group, and the tasks that read its output.
-struct Group {
-    leader: Option<u32>,
-    readers: Vec<JoinHandle<()>>,
-    armed: bool,
-}
-
-impl Group {
-    fn kill(&self) {
-        let leader = self.leader.and_then(|leader| i32::try_from(leader).ok());
-        if let Some(leader) = leader {
-            let _ = killpg(Pid::from_raw(leader), Signal::SIGKILL);
-        }
-    }
-
+impl Readers {
     /// Gives the readers a moment to finish, then stops them.
     async fn drain(&mut self) {
-        let readers = std::mem::take(&mut self.readers);
+        let readers = std::mem::take(&mut self.0);
         let aborts: Vec<_> = readers.iter().map(JoinHandle::abort_handle).collect();
         let all = async {
             for reader in readers {
@@ -307,12 +226,9 @@ impl Group {
     }
 }
 
-impl Drop for Group {
+impl Drop for Readers {
     fn drop(&mut self) {
-        if self.armed {
-            self.kill();
-        }
-        for reader in &self.readers {
+        for reader in &self.0 {
             reader.abort();
         }
     }
@@ -370,6 +286,8 @@ mod tests {
     #[tokio::test]
     async fn a_command_out_of_time_is_killed() {
         let (_dir, commands) = here();
+        // The first command may wait for what runs them all.
+        bash(&commands, json!({"command": "true"})).await;
         let started = Instant::now();
         let ran = bash(
             &commands,
@@ -382,7 +300,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_dropped_call_kills_its_command() {
         let (dir, commands) = here();
@@ -412,6 +329,8 @@ mod tests {
         // The leftover waits for `go`, which comes only once the result is
         // back: a result that waited on it would never come.
         let leftover = "(until [ -e go ]; do sleep 0.01; done; touch later) & echo started";
+        // The first command may wait for what runs them all.
+        bash(&commands, json!({"command": "true"})).await;
         let ran = timeout(
             Duration::from_secs(1),
             bash(&commands, json!({"command": leftover})),
@@ -431,15 +350,15 @@ mod tests {
     }
 
     /// Whether the process `pid` is gone: ended, if not yet reaped.
-    #[cfg(target_os = "linux")]
     fn gone(pid: &str) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|stat| Some(stat.rsplit_once(')')?.1.trim_start().starts_with('Z')))
-            .unwrap_or(true)
+        let state = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&state.stdout).trim().to_owned();
+        state.is_empty() || state.starts_with('Z')
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn what_commands_leave_running_ends_when_their_hand_does() {
         let (_dir, commands) = here();
@@ -456,8 +375,61 @@ mod tests {
         until_gone(&pids).await;
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn what_a_command_detaches_ends_with_its_hand() {
+        let (_dir, commands) = here();
+        let detached = "/usr/bin/perl -MPOSIX -e 'exit if fork; POSIX::setsid(); \
+                        if ($pid = fork) { print \"$pid\\n\"; exit } \
+                        close STDOUT; close STDERR; exec \"/bin/sleep\", \"30\"'";
+        let ran = bash(&commands, json!({"command": detached})).await;
+        // The first parent may end before the second prints.
+        let ran = match ran["stdout"].as_str().unwrap().trim() {
+            "" => panic!("no pid: {ran}"),
+            pid => pid.to_owned(),
+        };
+        assert!(!gone(&ran));
+        drop(commands);
+        until_gone(&[ran]).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_command_longer_than_a_pipe_holds_is_run_whole() {
+        let (_dir, commands) = here();
+        let long = format!("printf %s '{}' | wc -c", "x".repeat(300_000));
+        let ran = bash(&commands, json!({"command": long})).await;
+        assert_eq!(ran["stdout"].as_str().unwrap().trim(), "300000", "{ran}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn commands_go_on_after_one_kills_the_shell_that_runs_them() {
+        let (_dir, commands) = here();
+        // The command's parent starts it, and that one's parent, the rest.
+        let kill = "kill -9 $(ps -o ppid= -p $PPID)";
+        bash(&commands, json!({"command": kill})).await;
+        let ran = bash(&commands, json!({"command": "echo on"})).await;
+        assert_eq!(ran["stdout"], json!("on\n"));
+    }
+
+    #[tokio::test]
+    async fn commands_run_at_once_keep_their_own_output() {
+        let (_dir, commands) = here();
+        let echo = |word| {
+            bash(
+                &commands,
+                json!({"command": format!("sleep 0.1; echo {word}")}),
+            )
+        };
+        let (one, two, three) = tokio::join!(echo("one"), echo("two"), echo("three"));
+        assert_eq!(
+            [&one["stdout"], &two["stdout"], &three["stdout"]],
+            [&json!("one\n"), &json!("two\n"), &json!("three\n")]
+        );
+    }
+
     /// Waits until every process in `pids` is gone, five seconds at most.
-    #[cfg(target_os = "linux")]
     async fn until_gone(pids: &[String]) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !pids.iter().all(|pid| gone(pid)) {

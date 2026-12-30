@@ -11,6 +11,12 @@ the machine.
   every group it started when its last copy is dropped, which is when its
   hand ends. What a command leaves running outlives its call, never its
   hand.
+  - On macOS (`src/capabilities/commands/job.rs`) the hand's commands run in
+    one launchd job of its own, started with the first, and the hand's end
+    kills everything in that job's coalition, `setsid` or not. Nothing
+    secret goes in the job's file or arguments: the environment goes through
+    a pipe. If the coalition cannot be made out, no command runs: never fall
+    back to a process group.
 - `Harness` (`src/capabilities/harness.rs`) offers a harness, a program
   that keeps harness-kit's `HARNESS.md`. The split is fixed: mensor
   discovers the commands, supplies the configuration, sends requests and

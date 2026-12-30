@@ -60,17 +60,17 @@ test-harnesses:
 	python3 -IB harnesses/desktop/tests/hyprland_test.py
 
 # Neither side depends on the other, with any feature on (.cargo/boundary.jq), nor names a path
-# into it from a tracked file, nor links into it. A path built at compile time (concat!, build.rs)
-# is not caught: do not build one.
+# into it from a tracked file, nor links into it. What both use is in shared/, which uses neither.
+# A path built at compile time (concat!, build.rs) is not caught: do not build one.
 .PHONY: boundary
 boundary: ## Fail if mensor's crates and the harnesses depend on or reach into each other
 	@metadata=$$(cargo metadata --format-version 1 --locked --all-features) && printf '%s' "$$metadata" | jq -r -f .cargo/boundary.jq
 	@git rev-parse --is-inside-work-tree >/dev/null
-	@! git grep -nE '\.\./+harnesses\b' -- crates && ! git grep -nE '\.\./+crates\b' -- harnesses \
+	@! git grep -nE '\.\./+harnesses\b' -- crates shared && ! git grep -nE '\.\./+crates\b' -- harnesses shared \
 	  || { echo "a file reaches across the boundary" >&2; exit 1; }
 	@git ls-files -s | awk '$$1 == 120000 { print $$4 }' | while read -r l; do \
 	  t=$$(realpath -m --relative-to=. "$$l"); \
-	  case "$${l%%/*}:$${t%%/*}" in crates:harnesses|harnesses:crates) echo "$$l -> $$t crosses the boundary" >&2; exit 1;; esac; done
+	  case "$${l%%/*}:$${t%%/*}" in crates:harnesses|harnesses:crates|shared:crates|shared:harnesses) echo "$$l -> $$t crosses the boundary" >&2; exit 1;; esac; done
 
 .PHONY: deny
 deny: ## Advisories, licences, duplicates and sources of every dependency (needs cargo-deny)
@@ -131,9 +131,16 @@ test-mensor-harness: ## mensor-harness running a real mensor deployment with a t
 	cargo test --locked -p mensor-harness --test serve -- --ignored
 
 .PHONY: test-macos
-test-macos: ## Compile and run display-free Swift tests on macOS
+test-macos: test-macos-commands ## What needs a Mac: the hand's commands, and desktop-harness's display-free Swift tests
 	xcrun swiftc --version
 	harnesses/desktop/macos/build.sh target/macos
+
+# Real launchd jobs of the user's own, all removed again.
+.PHONY: test-macos-commands
+test-macos-commands:
+	cargo clippy -p coalition -p mensor-hand-host --all-targets --locked -- -D warnings
+	cargo test -p coalition --locked
+	cargo test -p mensor-hand-host --lib --locked commands
 
 .PHONY: test-desktop
 test-desktop: ## Exercise desktop-harness on disposable Wayland and X11 desktops in Docker
