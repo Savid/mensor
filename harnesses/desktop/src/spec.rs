@@ -35,6 +35,18 @@ pub(super) fn policy() -> Spec {
         1,
         1024,
     ))
+    .field(Field::line(
+        "video",
+        "wayland only. Absolute path of a socket that gives the shared monitor as H.264 to whoever of this user connects, one at a time.",
+        1,
+        100,
+    ))
+    .field(Field::int(
+        "video_viewer",
+        "Process id of the only program that may watch video. By default any of this user may.",
+        1,
+        4_194_304,
+    ))
     .field(Field::flag(
         "read_only",
         "Forbid input, focus and launches.",

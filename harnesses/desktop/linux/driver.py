@@ -66,8 +66,11 @@ def display():
         elif backend == "x11":
             visual = load("x11")["X11"]()
         else:
+            video = policy.get("video")
             visual = load("wayland")["Wayland"](private=private, read_only=readonly,
-                                               remember=policy.get("remember_consent"))
+                                               remember=policy.get("remember_consent"),
+                                               video=video and load("video")["Video"](
+                                                   video, policy.get("video_viewer")))
     return visual
 
 

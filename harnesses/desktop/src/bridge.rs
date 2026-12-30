@@ -62,7 +62,8 @@ impl Bridge {
                 "accessibility":include_str!("../linux/accessibility.py"),
                 "x11":include_str!("../linux/x11.py"),
                 "wlroots":include_str!("../linux/wlroots.py"),
-                "wayland":include_str!("../linux/wayland.py")
+                "wayland":include_str!("../linux/wayland.py"),
+                "video":include_str!("../linux/video.py")
             }))?;
         }
         Ok(bridge)

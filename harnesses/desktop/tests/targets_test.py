@@ -49,7 +49,7 @@ class Hyprland:
 PORTAL = """
     def status(self): return dict(remember=self.remember)
     def notes(self): return dict(consent_error="unsaved") if self.remember else {}
-def Wayland(private, read_only, remember):
+def Wayland(private, read_only, remember, video):
     Hyprland.remember = remember
     return Hyprland()
 """

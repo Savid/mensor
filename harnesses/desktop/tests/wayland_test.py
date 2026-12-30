@@ -22,8 +22,10 @@ if (not Path("/.dockerenv").exists() or os.getenv("WAYLAND_DISPLAY") != "wayland
         or os.getenv("XDG_RUNTIME_DIR") != "/tmp/xdg"):
     raise RuntimeError("run inside the isolated desktop test container")
 
-MODULE = runpy.run_path(str(Path(__file__).resolve().parents[1] / "linux/wayland.py"))
+LINUX = Path(__file__).resolve().parents[1] / "linux"
+MODULE = runpy.run_path(str(LINUX / "wayland.py"))
 Wayland = MODULE["Wayland"]
+Video = runpy.run_path(str(LINUX / "video.py"))["Video"]
 PORTAL = "org.freedesktop.portal."
 DESKTOP = "/org/freedesktop/portal/desktop"
 SESSION = DESKTOP + "/session/test"
@@ -131,6 +133,59 @@ class WaylandTest(unittest.TestCase):
             os.environ["XDG_SESSION_TYPE"] = "x11"
             with self.assertRaises(RuntimeError):
                 Wayland(private=True)
+
+    def test_a_viewer_gets_video_while_the_monitor_is_shared_and_screenshots_go_on(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = folder + "/video"
+            video = Video(path)
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            dev = Wayland(private=True, video=video)
+
+            def watch():
+                viewer = socket.socket(socket.AF_UNIX)
+                viewer.settimeout(10)
+                viewer.connect(path)
+                self.addCleanup(viewer.close)
+                return viewer
+
+            viewer = watch()
+            time.sleep(.3)
+            self.assertIsNone(video.pipeline)  # Nothing is shared before the first screenshot.
+            dev.capture()
+            self.assertEqual(viewer.recv(5), b"\0\0\0\1\x67")  # The settings come first.
+            for _ in range(2):  # The screen stands still.
+                self.assertTrue(dev.capture().startswith(b"\x89PNG"))
+            self.assertIsNotNone(video.pipeline)
+            viewer.close()
+            deadline = time.monotonic() + 3
+            while video.pipeline and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertIsNone(video.pipeline)
+            dev.capture()
+
+            viewer = watch()
+            self.assertEqual(viewer.recv(5), b"\0\0\0\1\x67")
+            dev.close()
+            while viewer.recv(65536):
+                pass
+
+    def test_a_file_that_is_no_socket_is_left_alone(self):
+        with tempfile.NamedTemporaryFile() as file:
+            with self.assertRaisesRegex(RuntimeError, "no socket"):
+                Video(file.name)
+            self.assertTrue(os.path.exists(file.name))
+
+    def test_nobody_but_the_viewer_that_was_named_may_watch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = folder + "/video"
+            for only, begins in ((os.getpid(), b"\0\0\0\1\x67"), (os.getppid(), b"")):
+                dev = Wayland(private=True, video=Video(path, only))
+                with socket.socket(socket.AF_UNIX) as viewer:
+                    viewer.settimeout(10)
+                    viewer.connect(path)
+                    dev.capture()
+                    self.assertEqual(viewer.recv(5), begins)
+                dev.close()
 
     def test_session_requires_explicit_capture(self):
         with self.assertRaises(RuntimeError):

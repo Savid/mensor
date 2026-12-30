@@ -448,12 +448,13 @@ def _private_display():
 
 
 class Wayland:
-    def __init__(self, private=False, read_only=False, remember=None):
+    def __init__(self, private=False, read_only=False, remember=None, video=None):
         if private and not _private_display():
             raise RuntimeError("private compositor requires an isolated test guest")
         self.private = private
         self.read_only = read_only
         self.consent = _Consent(remember) if remember else None
+        self.video = video
         self.session = None
         self.pixels = None
         self.shown = False
@@ -510,7 +511,7 @@ class Wayland:
         self.pixels = None
         session = self._active(connect=True)
         try:
-            png = _frame(session)
+            png = self.video.still(lambda: _frame(session)) if self.video else _frame(session)
         except (GLib.Error, RuntimeError):
             if not self.shown:
                 raise RuntimeError("no picture from the shared monitor, check PipeWire") from None
@@ -522,6 +523,8 @@ class Wayland:
         if not 0 < width * height <= 32_000_000:
             raise RuntimeError("monitor exceeds 32 megapixels")
         self.pixels = width, height
+        if self.video:
+            self.video.share(session, self.pixels)
         return png
 
     def _send(self, event, *args):
@@ -654,6 +657,8 @@ class Wayland:
 
     def close(self):
         if self.session is not None:
+            if self.video:
+                self.video.share(None)
             self.session.close()
             self.session = None
         self.pixels = None
