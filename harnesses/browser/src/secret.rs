@@ -655,6 +655,16 @@ impl Session {
         let view = self.send(tab, &GetLayoutMetrics {})?.css_visual_viewport;
         let covered = self.over(watch, tab, target, &area, &view)?;
         let secure = self.secure(tab)? && looked.url.starts_with("https:");
+        // The ref may by chance name something in the page that came after its own.
+        if self
+            .tab(&tab.target)
+            .is_none_or(|now| now.loader != tab.loader)
+        {
+            return Err(Fail(
+                Reason::Changed,
+                format!("the page changed while {target} was looked at"),
+            ));
+        }
         #[expect(
             clippy::cast_possible_truncation,
             reason = "a page is far fewer pixels long than an i64 holds"
@@ -673,10 +683,7 @@ impl Session {
             // Any at all, so that none is another's, of this browser or of one before it.
             mark: 1 + RandomState::new().hash_one(self.at()) % MAX_MARK,
             tab: tab.target.clone(),
-            loader: self
-                .tab(&tab.target)
-                .map(|tab| tab.loader)
-                .unwrap_or_default(),
+            loader: tab.loader.clone(),
             fact: FieldFact {
                 site: looked.site,
                 url: field(&looked.url, MAX_FIELD),
