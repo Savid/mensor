@@ -7,12 +7,19 @@
 use std::time::{Duration, Instant};
 
 use mensor_mind::{ModelReply, ModelRequest};
-use mensor_model::{Answer, Config, Exchange, Next};
-use reqwest::Client;
+use mensor_model::{Answer, Config, Exchange, Next, Post};
 use reqwest::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER};
+use reqwest::{Client, RequestBuilder};
 use tokio::time::timeout;
 
 use crate::model::{Model, ModelError, ModelFuture, Wrote};
+
+/// How long the body of an error may take once its status is there, which
+/// says most of it.
+const ERROR_BODY: Duration = Duration::from_secs(10);
+
+/// The most bytes an answer that is not streamed may have.
+const LONGEST_BODY: usize = 32 * 1024 * 1024;
 
 /// A model reached over HTTP, as a [`Model`].
 #[derive(Clone, Debug)]
@@ -64,16 +71,8 @@ impl Provider {
         }
     }
 
-    /// Sends one request and reads what comes back: a stream of events as
-    /// it arrives, and anything else whole. Says too how long the model
-    /// took to begin its streamed answer, and how long the request took.
-    async fn send(
-        &self,
-        exchange: &Exchange<'_>,
-        wrote: &mut Wrote,
-    ) -> Result<(Answer, (Option<Duration>, Duration)), ModelError> {
-        let mut first = None;
-        let post = exchange.post();
+    /// A request, ready to send.
+    fn sending(&self, post: Post) -> Result<RequestBuilder, ModelError> {
         let mut sending = self
             .http
             .post(&post.url)
@@ -85,6 +84,19 @@ impl Provider {
             value.set_sensitive(true);
             sending = sending.header(*name, value);
         }
+        Ok(sending)
+    }
+
+    /// Sends one request and reads what comes back: a stream of events as
+    /// it arrives, and anything else whole. Says too how long the model
+    /// took to begin its streamed answer, and how long the request took.
+    async fn send(
+        &self,
+        exchange: &Exchange<'_>,
+        wrote: &mut Wrote,
+    ) -> Result<(Answer, (Option<Duration>, Duration)), ModelError> {
+        let mut first = None;
+        let sending = self.sending(exchange.post())?;
         let limits = &self.config;
         let lost = |error: reqwest::Error| {
             Answer::Unreachable(if error.is_connect() && error.is_timeout() {
@@ -93,13 +105,14 @@ impl Provider {
                 error.without_url().to_string()
             })
         };
+        let silence = limits.silence_timeout;
+        let stall = limits.stall_timeout.max(silence);
         let sent = Instant::now();
-        let begins = limits.first_timeout.min(limits.timeout);
-        let mut response = match timeout(begins, sending.send()).await {
+        let mut response = match timeout(silence, sending.send()).await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => return Ok((lost(error), (None, sent.elapsed()))),
             Err(_) => {
-                let silent = Answer::Silent(format!("no answer began in {begins:?}"));
+                let silent = Answer::Silent(format!("its server sent nothing for {silence:?}"));
                 return Ok((silent, (None, sent.elapsed())));
             }
         };
@@ -115,47 +128,60 @@ impl Provider {
         let streams = status.is_success() && kind.starts_with("text/event-stream");
         let mut reading = exchange.reading();
         let mut whole = Vec::new();
-        // When some of the answer last came, and not only a sign of life.
-        let mut told = Instant::now();
+        // When some of the answer last came, and not only a sign of life. An
+        // answer that is not streamed is some only once it is whole, and an
+        // error's body gets less time.
+        let (mut told, stall) = if status.is_success() {
+            (sent, stall)
+        } else {
+            (Instant::now(), ERROR_BODY.min(silence))
+        };
         let body = loop {
-            let began = reading.began();
-            let quiet = if began {
-                limits.idle_timeout
+            let left = stall.saturating_sub(told.elapsed());
+            // Bytes that are there would win over a wait of no time.
+            let next = if left.is_zero() {
+                None
             } else {
-                limits.first_timeout
+                timeout(silence.min(left), response.chunk()).await.ok()
             };
-            let left = limits.timeout.saturating_sub(told.elapsed());
-            match timeout(quiet.min(left), response.chunk()).await {
-                Ok(Ok(Some(bytes))) => {
-                    if !streams {
-                        whole.extend_from_slice(&bytes);
-                        told = Instant::now();
-                    } else if reading.read(&bytes, wrote) {
+            match next {
+                Some(Ok(Some(bytes))) if streams => {
+                    if reading.read(&bytes, wrote) {
                         told = Instant::now();
                     }
                     if reading.began() {
                         first.get_or_insert_with(|| sent.elapsed());
                     }
+                    if let Some(why) = reading.overlong() {
+                        break reading.finish(Some(why));
+                    }
                 }
-                Ok(Ok(None)) if streams => break reading.finish(None),
-                Ok(Ok(None)) => break Ok(String::from_utf8_lossy(&whole).into_owned()),
-                Ok(Err(error)) if streams => {
+                Some(Ok(Some(bytes))) => {
+                    whole.extend_from_slice(&bytes);
+                    if whole.len() > LONGEST_BODY {
+                        let why = "its answer is longer than 32 MiB";
+                        break Err(Answer::BrokeOff(why.into()));
+                    }
+                }
+                Some(Ok(None)) if streams => break reading.finish(None),
+                Some(Err(error)) if streams => {
                     break reading.finish(Some(error.without_url().to_string()));
                 }
-                Ok(Err(error)) => break Err(lost(error)),
-                Err(_) => {
-                    let why = if left < quiet {
-                        let limit = limits.timeout;
-                        format!("its server is there, but none of the answer came for {limit:?}")
+                Some(Err(error)) if status.is_success() => break Err(lost(error)),
+                None if status.is_success() => {
+                    let why = if left < silence {
+                        format!("none of the answer came for {stall:?}")
                     } else {
-                        format!("its server sent nothing for {quiet:?}")
+                        format!("its server sent nothing for {silence:?}")
                     };
-                    break Err(if began {
-                        Answer::BrokeOff(why)
+                    break if streams {
+                        reading.give_up(why)
                     } else {
-                        Answer::Silent(why)
-                    });
+                        Err(Answer::Silent(why))
+                    };
                 }
+                // Whole, or as much of an error as came.
+                _ => break Ok(String::from_utf8_lossy(&whole).into_owned()),
             }
         };
         let answer = match body {
@@ -199,6 +225,7 @@ mod tests {
     use mensor_mind::{Block, Content, Message, Role};
     use mensor_model::{BINDING_BETA, Credential, FALLBACK_BETA, VERSION};
     use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
     use tokio::sync::Mutex;
 
@@ -395,23 +422,18 @@ mod tests {
         }
     }
 
-    /// Sends each piece after a pause of 20 ms, as a stream of events.
-    async fn paced(pieces: Vec<String>, hangs: bool) -> String {
+    /// Sends each piece after a pause of 20 ms, as a body of this type.
+    async fn paced(pieces: Vec<String>, kind: &'static str) -> String {
         let answer = move || {
             let pieces = pieces.clone().into_iter();
             async move {
                 let stream = futures_util::stream::unfold(pieces, move |mut pieces| async move {
-                    match pieces.next() {
-                        Some(piece) => {
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                            Some((Ok::<_, std::io::Error>(piece), pieces))
-                        }
-                        None if hangs => std::future::pending().await,
-                        None => None,
-                    }
+                    let piece = pieces.next()?;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Some((Ok::<_, std::io::Error>(piece), pieces))
                 });
                 let body = axum::body::Body::from_stream(stream);
-                ([("content-type", "text/event-stream")], body)
+                ([("content-type", kind)], body)
             }
         };
         serve(axum::Router::new().route("/v1/messages", post(answer))).await
@@ -465,72 +487,124 @@ mod tests {
         assert!(error.transient);
     }
 
-    #[tokio::test]
-    async fn a_model_that_says_nothing_is_given_up_on_and_asked_once() {
+    /// Sends `head` and then nothing more, however often it is asked, and
+    /// counts that.
+    async fn hangs(head: String) -> (String, Arc<AtomicU32>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
         let calls = Arc::new(AtomicU32::new(0));
-        let router = axum::Router::new()
-            .route(
-                "/v1/messages",
-                post(|State(calls): State<Arc<AtomicU32>>| async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    std::future::pending::<()>().await;
-                }),
-            )
-            .with_state(Arc::clone(&calls));
+        let asked = Arc::clone(&calls);
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                asked.fetch_add(1, Ordering::SeqCst);
+                // No client takes an answer to what it has not asked yet.
+                stream.read_u8().await.unwrap();
+                stream.write_all(head.as_bytes()).await.unwrap();
+                open.push(stream);
+            }
+        });
+        (address, calls)
+    }
+
+    const STREAMS: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+
+    #[tokio::test]
+    async fn a_silent_model_is_asked_once_more_before_it_begins_or_after() {
+        let (begins, piece, _) = hello();
+        for head in [String::new(), STREAMS.to_owned() + &begins + &piece] {
+            let (base_url, calls) = hangs(head).await;
+            let model = Provider::new(Config {
+                base_url,
+                silence_timeout: Duration::from_millis(300),
+                ..config()
+            });
+            let asked = (model.unwrap()).call(request(), Box::new(|_, _| {})).await;
+            let why = "the model could not be reached: its server sent nothing for 300ms";
+            assert_eq!(asked.unwrap_err(), ModelError::new(why));
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_ended_is_kept_though_its_connection_stays_open() {
+        let (begins, piece, ends) = hello();
+        let (base_url, calls) = hangs(STREAMS.to_owned() + &begins + &piece + &ends).await;
         let model = Provider::new(Config {
-            base_url: serve(router).await,
-            first_timeout: Duration::from_millis(500),
+            base_url,
+            silence_timeout: Duration::from_millis(300),
             ..config()
-        })
-        .unwrap();
-        let error = (model.call(request(), Box::new(|_, _| {})).await).unwrap_err();
+        });
+        let reply = (model.unwrap()).call(request(), Box::new(|_, _| {})).await;
         assert_eq!(
-            error.message,
-            "the model could not be reached: no answer began in 500ms"
+            reply.unwrap().content,
+            vec![Block::Text { text: "a".into() }]
         );
-        assert!(!error.transient);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn a_model_that_stops_is_given_up_on_by_the_limit_it_reached() {
-        let (begins, piece, _) = hello();
+    async fn an_error_whose_body_never_ends_still_says_what_it_is() {
+        let head = "HTTP/1.1 429 Too Many Requests\r\nretry-after: 600\r\n\
+                    content-length: 99\r\n\r\nslow down";
+        let (base_url, _) = hangs(head.into()).await;
+        let error = fails(Config {
+            base_url,
+            silence_timeout: Duration::from_millis(300),
+            ..config()
+        });
+        let wait = Some(Duration::from_mins(10));
+        assert_eq!(
+            error.await,
+            ModelError::transient("the model answered 429: slow down", wait)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_model_that_only_seems_to_be_there_is_given_up_on() {
         let limits = Config {
-            idle_timeout: Duration::from_millis(100),
+            silence_timeout: Duration::from_millis(300),
+            stall_timeout: Duration::from_millis(500),
             ..config()
         };
-        let stopped = fails(Config {
-            base_url: paced(vec![begins.clone() + &piece], true).await,
-            ..limits.clone()
+        // Pings, before the model begins and after, and an answer that is
+        // not streamed and drips.
+        let pings = vec![PING.into(); 10_000];
+        let mut midway = pings.clone();
+        midway.insert(0, hello().0);
+        let drips = vec![" ".into(); 10_000];
+        for (pieces, kind) in [
+            (pings, "text/event-stream"),
+            (midway, "text/event-stream"),
+            (drips, "application/json"),
+        ] {
+            let error = fails(Config {
+                base_url: paced(pieces, kind).await,
+                ..limits.clone()
+            });
+            assert_eq!(
+                error.await.message,
+                "the model could not be reached: none of the answer came for 500ms"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_signs_of_life_does_not_outrun_the_limit() {
+        let flood = || async {
+            let pings =
+                futures_util::stream::repeat_with(|| Ok::<_, std::io::Error>(PING.repeat(2000)));
+            let body = axum::body::Body::from_stream(pings);
+            ([("content-type", "text/event-stream")], body)
+        };
+        let error = fails(Config {
+            base_url: serve(axum::Router::new().route("/v1/messages", post(flood))).await,
+            silence_timeout: Duration::from_millis(200),
+            stall_timeout: Duration::from_millis(200),
+            ..config()
         });
-        let opened = fails(Config {
-            base_url: paced(vec![PING.into()], true).await,
-            first_timeout: Duration::from_millis(500),
-            ..limits.clone()
-        });
-        // A server that is there, before a model that is stuck.
-        let mut pings = vec![PING.into(); 10_000];
-        let stuck = fails(Config {
-            base_url: paced(pings.clone(), true).await,
-            timeout: Duration::from_millis(500),
-            idle_timeout: Duration::from_secs(10),
-            ..limits.clone()
-        });
-        pings.insert(0, begins);
-        let stuck_midway = fails(Config {
-            base_url: paced(pings, true).await,
-            timeout: Duration::from_millis(500),
-            idle_timeout: Duration::from_secs(10),
-            ..limits
-        });
-        let (stopped, opened, stuck, stuck_midway) =
-            tokio::join!(stopped, opened, stuck, stuck_midway);
-        let why = |why: &str| ModelError::new(format!("the model could not be reached: {why}"));
-        assert_eq!(stopped, why("its server sent nothing for 100ms"));
-        assert_eq!(opened, why("its server sent nothing for 500ms"));
-        let pinged = "its server is there, but none of the answer came for 500ms";
-        assert_eq!(stuck, why(pinged));
-        assert_eq!(stuck_midway, why(pinged));
+        let why = "the model could not be reached: none of the answer came for 200ms";
+        assert_eq!(error.await.message, why);
     }
 
     #[tokio::test]
@@ -542,10 +616,9 @@ mod tests {
         pieces.extend(std::iter::repeat_n(piece, 80));
         pieces.push(ends);
         let model = Provider::new(Config {
-            base_url: paced(pieces, false).await,
-            first_timeout: Duration::from_millis(700),
-            idle_timeout: Duration::from_millis(700),
-            timeout: Duration::from_millis(1500),
+            base_url: paced(pieces, "text/event-stream").await,
+            silence_timeout: Duration::from_millis(700),
+            stall_timeout: Duration::from_millis(1500),
             max_retries: 0,
             ..config()
         })
@@ -554,6 +627,17 @@ mod tests {
         let text = "a".repeat(80);
         assert_eq!(reply.content, vec![Block::Text { text }]);
         assert!(reply.usage.took_ms > Some(1500));
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_an_end_is_not_kept_for_ever() {
+        let much = " ".repeat(LONGEST_BODY / 8);
+        let error = fails(Config {
+            base_url: paced(vec![much; 9], "application/json").await,
+            ..config()
+        });
+        let why = "the model could not be reached: its answer is longer than 32 MiB";
+        assert_eq!(error.await, ModelError::new(why));
     }
 
     #[tokio::test]

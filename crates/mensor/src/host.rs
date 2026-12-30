@@ -79,6 +79,13 @@ pub struct Hosting {
     /// counts in it.
     #[arg(long, default_value_t = 16_000, value_parser = clap::value_parser!(u32).range(16..))]
     max_tokens: u32,
+    /// How many seconds a model's server may send nothing at all before the
+    /// host gives the request up, and sends it once more. Many send nothing
+    /// while they load a model or read a long prompt. For one that sends a
+    /// sign of life meanwhile, such as every 30 seconds, less finds out
+    /// sooner that it has frozen.
+    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
+    silence_timeout: u64,
     /// How hard `--model`, and the models behind its API, work unless a
     /// mind says, in that API's words: for Claude low, medium, high, xhigh
     /// or max.
@@ -312,6 +319,7 @@ fn models(
         config.effort = effort;
         config.fallbacks = !hosting.no_fallbacks;
         config.max_tokens = hosting.max_tokens;
+        config.silence_timeout = Duration::from_secs(hosting.silence_timeout);
         if let Some(placed) = hosting.tool_images {
             config.tool_images = placed;
         }
@@ -450,6 +458,8 @@ mod tests {
         assert!(forks("lots").is_err());
         assert!(parsed(&["--max-tokens", "16"]).is_ok());
         assert!(parsed(&["--max-tokens", "15"]).is_err());
+        assert_eq!(parsed(&[]).unwrap().silence_timeout, 600);
+        assert!(parsed(&["--silence-timeout", "0"]).is_err());
         let offered = parsed(&["--models", "claude-haiku-5-5, claude-sonnet-5-5"]).unwrap();
         assert_eq!(offered.models, ["claude-haiku-5-5", "claude-sonnet-5-5"]);
         assert!(parsed(&["--models", "claude-haiku-5-5,,b"]).is_err());

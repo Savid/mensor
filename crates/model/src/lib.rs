@@ -183,18 +183,16 @@ pub struct Config {
     /// How long connecting may take, TLS included. Such a request never
     /// arrived, so it is sent again.
     pub connect_timeout: Duration,
-    /// How long the server may send nothing at all before the model begins
-    /// to answer. Many send no sign of life while they read a long prompt,
-    /// so give a server that does, such as every 30 seconds, less. The
-    /// request is not sent again: [`Answer::Silent`].
-    pub first_timeout: Duration,
-    /// How long the server may send nothing at all once the model began.
-    pub idle_timeout: Duration,
+    /// How long the server may send nothing at all, before the model begins
+    /// to answer and after. Many send no sign of life while they load a
+    /// model, read a long prompt or hold back a tool call, so set less only
+    /// for a server that is known to, such as every 30 seconds.
+    pub silence_timeout: Duration,
     /// How long the server may send only signs of life, and none of the
-    /// answer. A model that writes is never cut off. The worker on
-    /// Cloudflare has no other limit, and there this one is for the whole
-    /// request.
-    pub timeout: Duration,
+    /// answer, and how long an answer that is not streamed may take. Never
+    /// less than `silence_timeout`. A model that keeps writing is never cut
+    /// off.
+    pub stall_timeout: Duration,
     /// Where the images a tool returned go: [`Api::tool_images`] unless a
     /// host says.
     pub tool_images: ToolImages,
@@ -220,9 +218,8 @@ impl Config {
             fallbacks: true,
             max_retries: 4,
             connect_timeout: Duration::from_secs(10),
-            first_timeout: Duration::from_mins(5),
-            idle_timeout: Duration::from_mins(2),
-            timeout: Duration::from_mins(10),
+            silence_timeout: Duration::from_mins(10),
+            stall_timeout: Duration::from_mins(10),
             tool_images: Api::Messages.tool_images(),
             all_thinking: false,
         }
@@ -360,9 +357,9 @@ pub enum Answer {
     /// Nothing came back before the model began to answer: the request did
     /// not arrive, or its answer was lost before any of it was written.
     Unreachable(String),
-    /// The request arrived, and the host stopped waiting before the model
-    /// began to answer. It is not sent again: a model that is stuck would
-    /// cost the same wait, and one that is slow would have it to do twice.
+    /// The host stopped waiting for a server that sent nothing, or none of
+    /// the answer, for as long as it may. The request may be billed, and
+    /// each wait is long, so it is sent again once, within the call.
     Silent(String),
     /// The model began to answer, or may have, and no whole answer came:
     /// its stream broke off after it began, or the host stopped waiting.
@@ -391,6 +388,8 @@ pub struct Exchange<'a> {
     request: &'a ModelRequest,
     attempt: u32,
     drop_reasoning: bool,
+    /// Whether a request was given up as [`Answer::Silent`].
+    silent: bool,
 }
 
 impl<'a> Exchange<'a> {
@@ -401,6 +400,7 @@ impl<'a> Exchange<'a> {
             request,
             attempt: 0,
             drop_reasoning: false,
+            silent: false,
         }
     }
 
@@ -506,7 +506,7 @@ impl<'a> Exchange<'a> {
             },
             Answer::Unreachable(detail) => Failure::lost(detail),
             Answer::Silent(detail) => Failure {
-                should_retry: Some(false),
+                should_retry: std::mem::replace(&mut self.silent, true).then_some(false),
                 spent: true,
                 ..Failure::lost(detail)
             },
@@ -579,6 +579,10 @@ const CUT_OFF: &str = "the reply was cut off before it ended";
 /// What is wrong with a stream that holds an event no API writes.
 pub(crate) const UNREADABLE: &str = "an event of the stream could not be read";
 
+/// The most bytes one line of a stream may have. A reply's longest, which
+/// may hold all of it, is far shorter.
+const LONGEST_LINE: usize = 32 * 1024 * 1024;
+
 /// The types and codes of errors no retry mends, wherever they are told:
 /// an account with nothing left, as Claude's tier spend cap says it, and a
 /// request the API will never take.
@@ -623,6 +627,12 @@ impl Reading {
         more
     }
 
+    /// What is wrong if a line of the stream has grown too long to be one of
+    /// its events: stop reading, and give this to [`finish`](Self::finish).
+    pub fn overlong(&self) -> Option<String> {
+        (self.line.len() > LONGEST_LINE).then(|| format!("{UNREADABLE}: its line has no end"))
+    }
+
     /// Whether the model has begun to answer: some of its reply, of any
     /// kind, has come, beyond the events that only open the stream.
     pub fn began(&self) -> bool {
@@ -651,6 +661,18 @@ impl Reading {
             } else {
                 Answer::Unreachable(lost)
             }
+        })
+    }
+
+    /// As [`finish`](Self::finish), when the host stops waiting for more, and
+    /// `why`. An answer that has ended is whole, though its connection stays
+    /// open, and an error the stream told is what went wrong.
+    pub fn give_up(self, why: String) -> Result<String, Answer> {
+        self.finish(None).map_err(|lost| match lost {
+            Answer::BrokeOff(lost) | Answer::Unreachable(lost) if lost == CUT_OFF => {
+                Answer::Silent(why)
+            }
+            lost => lost,
         })
     }
 }
@@ -1112,15 +1134,64 @@ mod tests {
     }
 
     #[test]
-    fn a_model_that_never_began_to_answer_in_time_is_not_asked_again() {
+    fn a_model_that_fell_silent_is_asked_once_more_whatever_else_fails() {
         let (config, request) = (config(), request());
-        let silent = Answer::Silent("no answer began in 300 seconds".into());
+        let mut exchange = Exchange::new(&config, &request);
+        let silent = || Answer::Silent("nothing came for 600s".into());
+        assert!(matches!(exchange.answered(silent()), Next::Again { .. }));
+        let lost = Answer::Unreachable("connection reset".into());
+        assert!(matches!(exchange.answered(lost), Next::Again { .. }));
         assert_eq!(
-            Exchange::new(&config, &request).answered(silent),
+            exchange.answered(silent()),
             Next::Done(Err(ModelError::new(
-                "the model could not be reached: no answer began in 300 seconds"
+                "the model could not be reached: nothing came for 600s"
             )))
         );
+    }
+
+    #[test]
+    fn what_a_stream_told_before_it_was_given_up_on_counts() {
+        let request = request();
+        let chat = Config::chat("key", "gpt-6.1");
+        let responses = Config::responses("key", "gpt-6.2");
+        let given_up = |config: &Config, stream: &str| {
+            let mut reading = Exchange::new(config, &request).reading();
+            reading.read(stream.as_bytes(), &mut |_, _| {});
+            reading.give_up("waited".into())
+        };
+        let ended = [
+            (&config(), "data: {\"type\":\"message_stop\"}\n"),
+            (
+                &chat,
+                "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n",
+            ),
+            (
+                &responses,
+                "data: {\"type\":\"response.completed\",\"response\":{}}\n",
+            ),
+        ];
+        let error = "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n";
+        for (config, stream) in ended {
+            assert!(given_up(config, stream).is_ok(), "{stream}");
+            let told = given_up(config, error);
+            let busy = Answer::Unreachable("overloaded_error: busy".into());
+            assert_eq!(told, Err(busy));
+            let nothing = given_up(config, ": still here\n");
+            assert_eq!(nothing, Err(Answer::Silent("waited".into())));
+        }
+    }
+
+    #[test]
+    fn a_line_without_an_end_is_not_kept_for_ever() {
+        let (config, request) = (config(), request());
+        let mut reading = Exchange::new(&config, &request).reading();
+        reading.read(&vec![b'a'; LONGEST_LINE], &mut |_, _| {});
+        assert_eq!(reading.overlong(), None);
+        reading.read(b"a", &mut |_, _| {});
+        let why = reading.overlong();
+        assert!(why.is_some());
+        // What an API writes and nobody can read is the model's own.
+        assert!(matches!(reading.finish(why), Err(Answer::BrokeOff(_))));
     }
 
     #[test]
