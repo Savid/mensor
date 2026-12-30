@@ -720,6 +720,24 @@ fn run_works_in_python_and_leaves_its_questions_alone() {
             view(&r).contains("(42, '") && view(&r).contains("startup.py"),
             "{r}"
         );
+        // A prompt in colours, as Python's own manual has them written, or as they often are.
+        for prompt in [r"\1\33[32m\2py> \1\33[0m\2", r"\33[32mpy> \33[0m"] {
+            std::fs::write(&user, format!("import sys\nsys.ps1 = '{prompt}'\n")).unwrap();
+            s.call(&["stop"]);
+            let out = Command::new(BIN)
+                .env("HOME", s.path("home"))
+                .env("PYTHONSTARTUP", &user)
+                .env("PYTHON_BASIC_REPL", if basic == "0" { "" } else { "1" })
+                .arg("--dir")
+                .arg(s.path("s"))
+                .args(["start", "python3", "-q"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let (_, r) = s.call(&["run", "40 + 2"]);
+            assert_eq!(reason(&r), "done", "{prompt}: {r}");
+            assert!(view(&r).ends_with("42\npy> "), "{prompt}: {r}");
+        }
     }
 }
 

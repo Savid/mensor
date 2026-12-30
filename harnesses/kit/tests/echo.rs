@@ -444,7 +444,20 @@ fn a_session_inside_another_ends_with_it_and_cleans_up() {
 }
 
 #[test]
-fn a_daemon_whose_keeper_is_killed_ends_and_cleans_up() {
+fn a_daemon_whose_keeper_is_killed_ends_what_it_started() {
+    let mut wedged = Wedged::start();
+    kill(&wedged.record, &["keeper"]);
+    // The daemon is given as long as a `stop` gives it.
+    eventually("everything has ended", || wedged.running() == 0);
+    assert_ne!(wedged.client.wait().unwrap().code(), Some(0));
+    let (code, out, _) = wedged.stop("200");
+    assert_eq!(code, Some(0), "{out}");
+    assert!(!wedged.dir.path().join("daemon.json").exists());
+    assert!(!wedged.dir.path().join("scratch").exists());
+}
+
+#[test]
+fn a_daemon_whose_keeper_is_killed_cleans_up() {
     let dir = session_dir();
     let looked = Command::new(echo())
         .arg("--dir")
@@ -485,6 +498,27 @@ fn another_process_of_the_user_reads_neither_the_environment_nor_the_policy() {
     });
     let own: Vec<_> = shown.iter().filter(|line| line.contains(mine)).collect();
     assert_eq!(own.len(), PROCESSES, "{own:#?}");
+    // It does show that of a client, which nothing hides.
+    #[cfg(target_os = "macos")]
+    {
+        let other = session_dir();
+        let open = format!("open{word}");
+        let mut client = Command::new(echo())
+            .env("ECHO_KEY", &open)
+            .arg("--dir")
+            .arg(other.path())
+            .args(["wait", "--ms", "60000"])
+            .spawn()
+            .unwrap();
+        eventually("ps shows an environment", || {
+            processes("-AE").iter().any(|line| line.contains(&open))
+        });
+        client.kill().unwrap();
+        client.wait().unwrap();
+        let mut stop = Command::new(echo());
+        stop.arg("--dir").arg(other.path()).arg("stop");
+        assert!(stop.status().unwrap().success());
+    }
     assert!(!shown.iter().any(|line| line.contains(&word)), "{own:#?}");
     #[cfg(target_os = "linux")]
     {
@@ -513,12 +547,109 @@ fn stop_never_kills_a_reused_pid() {
     assert_eq!(code, Some(1), "{out}");
     assert!(out.contains("not killing"), "{out}");
     assert!(alive(pid));
+    // The daemon's own, from before the machine was started again.
+    let mut earlier = real.clone();
+    earlier["boot"] = Value::from("another");
+    wedged.forge(&earlier);
+    let (code, out, _) = wedged.stop("200");
+    assert_eq!(code, Some(1), "{out}");
+    assert!(alive(pid));
 
     // The true record again: now it ends.
     wedged.forge(&real);
     let (code, out, _) = wedged.stop("200");
     assert_eq!(code, Some(0), "{out}");
     assert!(!alive(pid));
+}
+
+#[test]
+fn a_record_that_cannot_be_read_is_not_nothing_left() {
+    let wedged = Wedged::start();
+    kill(&wedged.record, &["keeper", "pid"]);
+    eventually("the daemon has ended", || !alive(wedged.pid()));
+    let path = wedged.dir.path().join("daemon.json");
+    let mut long = wedged.record.clone();
+    long["more"] = Value::from("x".repeat(2 << 20));
+    for text in ["", "{}", &long.to_string()] {
+        std::fs::write(&path, text).unwrap();
+        for command in ["stop", "look"] {
+            let out = Command::new(echo())
+                .arg("--dir")
+                .arg(wedged.dir.path())
+                .arg(command)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert_ne!(out.status.code(), Some(0), "{command}: {said}");
+            assert!(said.contains("daemon.json"), "{command}: {said}");
+            assert!(path.exists(), "{command}");
+        }
+    }
+    // One from before the machine was started again names nobody.
+    let mut earlier = wedged.record.clone();
+    earlier["boot"] = Value::from("another");
+    wedged.forge(&earlier);
+    assert_eq!(wedged.stop("200").0, Some(0));
+    assert_eq!(sleeping(&wedged.left), 4);
+    wedged.forge(&wedged.record);
+    assert_eq!(wedged.stop("200").0, Some(0));
+    assert_eq!(sleeping(&wedged.left), 0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "it needs sudo without a password, as CI's Mac has"]
+fn stop_names_what_refuses_the_signal_until_it_is_gone() {
+    for killed in [&[][..], &["keeper", "pid"]] {
+        let dir = session_dir();
+        let run = |args: &[&str]| {
+            let mut command = Command::new(echo());
+            let out = command.arg("--dir").arg(dir.path()).args(args).output();
+            let out = out.unwrap();
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            (out.status.code(), said)
+        };
+        // Another user's, which goes on as another process with another program.
+        let go = dir.path().join("go");
+        let gone = dir.path().join("gone");
+        let script = format!(
+            "sudo -n sh -c 'touch {up}; (until [ -e {go} ]; do sleep 0.1; done; sleep 25 & touch {gone}) &'",
+            up = dir.path().join("up").display(),
+            go = go.display(),
+            gone = gone.display(),
+        );
+        let mut client = Command::new(echo())
+            .env("ECHO_HARNESS_HANG", script)
+            .arg("--dir")
+            .arg(dir.path())
+            .arg("hang")
+            .spawn()
+            .unwrap();
+        eventually("it runs", || dir.path().join("up").exists());
+        let record = std::fs::read_to_string(dir.path().join("daemon.json")).unwrap();
+        let record: Value = serde_json::from_str(&record).unwrap();
+        if !killed.is_empty() {
+            kill(&record, killed);
+        }
+        client.kill().unwrap();
+        client.wait().unwrap();
+        let (code, said) = run(&["stop", "--timeout", "200"]);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains(" ("), "{said}");
+        std::fs::write(&go, "").unwrap();
+        eventually("it goes on", || gone.exists());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let (code, said) = run(&["stop"]);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains("sleep ("), "{said}");
+        assert!(dir.path().join("daemon.json").exists());
+        let pids: Vec<_> = said.split(['(', ')']).skip(1).step_by(2).collect();
+        let mut end = Command::new("sudo");
+        end.args(["-n", "kill", "-9"]).args(&pids);
+        assert!(end.status().unwrap().success(), "{pids:?}");
+        eventually("nothing is left", || run(&["stop"]).0 == Some(0));
+        assert!(!dir.path().join("daemon.json").exists());
+    }
 }
 
 #[test]

@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -285,6 +285,123 @@ fn an_owner_that_waits() {
     said(job.folder(), "up");
     fs::write(std::env::var("COALITION_UP").unwrap(), "up\n").unwrap();
     std::thread::sleep(Duration::from_secs(30));
+}
+
+#[test]
+fn an_owner_has_time_to_clean_up_after_its_job() {
+    let jobs = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let outer = job(
+        jobs.path(),
+        &format!(
+            "COALITION_JOBS='{}' COALITION_UP='{}' '{}' --exact an_owner_that_cleans_up --ignored",
+            jobs.path().display(),
+            other.path().display(),
+            std::env::current_exe().unwrap().display()
+        ),
+    )
+    .unwrap();
+    said(other.path(), "up");
+    outer.end().unwrap();
+    assert!(other.path().join("clean").exists(), "it was killed first");
+}
+
+#[test]
+#[ignore = "an_owner_has_time_to_clean_up_after_its_job runs it"]
+fn an_owner_that_cleans_up() {
+    let other = std::env::var("COALITION_UP").unwrap();
+    let job = job(
+        Path::new(&std::env::var("COALITION_JOBS").unwrap()),
+        "echo up > up; sleep 30",
+    )
+    .unwrap();
+    said(job.folder(), "up");
+    fs::write(Path::new(&other).join("up"), "up\n").unwrap();
+    eventually("nothing ended its job", || !job.is_running());
+    job.end().unwrap();
+    drop(job);
+    // Longer than a sweep takes to look, in a program it runs and by itself.
+    let slept = Command::new("/bin/sleep").arg("0.3").status().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(slept.success(), "what it runs was killed");
+    fs::write(Path::new(&other).join("clean"), "").unwrap();
+}
+
+#[test]
+fn an_end_reaches_a_job_whose_owner_died() {
+    let jobs = tempfile::tempdir().unwrap();
+    let mark = mark(10);
+    let outer = job(
+        jobs.path(),
+        &format!(
+            "COALITION_JOBS='{}' COALITION_MARK={mark} '{}' --exact an_owner_that_dies --ignored; \
+             echo up > up; sleep 20",
+            jobs.path().display(),
+            std::env::current_exe().unwrap().display()
+        ),
+    )
+    .unwrap();
+    said(outer.folder(), "up");
+    let sleeps = format!("sleep {mark}");
+    assert_eq!(running(&sleeps), 1);
+    outer.end().unwrap();
+    assert_eq!(running(&sleeps), 0);
+}
+
+#[test]
+fn an_end_reaches_its_own_when_it_cannot_look_for_others() {
+    let folder = tempfile::tempdir().unwrap();
+    let jobs = folder.path().join("jobs");
+    let mark = mark(11);
+    let job = job(&jobs, &format!("sleep {mark} & echo up > up; wait")).unwrap();
+    said(job.folder(), "up");
+    let allow = |mode| fs::set_permissions(&jobs, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o000);
+    let ended = job.end();
+    let left = running(&mark);
+    allow(0o700);
+    let error = ended.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+    assert_eq!(left, 0, "{error}");
+    job.end().unwrap();
+}
+
+#[test]
+fn a_planted_record_ends_nothing_that_is_not_the_jobs() {
+    let (jobs, others) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mark = mark(12);
+    // Of a coalition that is neither this process's nor of a job here.
+    let other = job(others.path(), &format!("sleep {mark} & echo up > up; wait")).unwrap();
+    said(other.folder(), "up");
+    let outer = job(jobs.path(), "echo up > up; sleep 20").unwrap();
+    said(outer.folder(), "up");
+    let boot = Command::new("/usr/sbin/sysctl")
+        .args(["-n", "kern.bootsessionuuid"])
+        .output()
+        .unwrap();
+    let boot = String::from_utf8(boot.stdout).unwrap();
+    let inside = outer.coalition();
+    let owner = coalition::processes(Some(inside)).unwrap()[0];
+    for (name, victim) in [
+        (format!("{PREFIX}.{}", "a".repeat(32)), other.coalition()),
+        ("com.example.agent".to_owned(), other.coalition()),
+    ] {
+        let folder = jobs.path().join(name);
+        fs::create_dir(&folder).unwrap();
+        let record = format!(
+            "{} {victim} {} {} {inside}\n",
+            boot.trim(),
+            owner.pid(),
+            owner.version()
+        );
+        fs::write(folder.join("record"), record).unwrap();
+    }
+    let told = outer.end();
+    assert!(running(&mark) >= 1, "the end of a job reached another");
+    assert!(told.is_err(), "it said nothing of what it left");
+    let told = clear(jobs.path(), PREFIX);
+    assert!(running(&mark) >= 1, "a clear ended what is no job here");
+    assert!(told.is_err(), "it said nothing of what it left");
 }
 
 #[test]
