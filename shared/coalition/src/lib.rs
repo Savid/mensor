@@ -41,12 +41,11 @@ pub const END: &str = include_str!("end.pl");
 
 /// How long launchd may take to start a job.
 const STARTING: Duration = Duration::from_secs(20);
-/// How long an end may take, launchd's part included, before it is an error.
+/// How long an end may take, launchd's part included, before it is an error:
+/// less than a program that stops waits for what it still runs.
 const ENDING: Duration = Duration::from_secs(4);
 /// How long killing one process group may take.
 const GROUP: Duration = Duration::from_secs(1);
-/// How long another may hold the jobs' folder.
-const HELD: Duration = Duration::from_secs(4);
 
 /// A program running as a launchd job of its own, ended with everything it
 /// started by [`Job::end`] or when this is dropped.
@@ -85,7 +84,7 @@ impl Job {
         let label = format!("{prefix}.{}", random()?);
         let folder = jobs.join(&label);
         let lock = {
-            let _still = lock_jobs(jobs)?;
+            let _still = lock_jobs(jobs, Instant::now() + STARTING)?;
             DirBuilder::new().mode(0o700).create(&folder)?;
             let lock = private(&folder.join("lock"))?;
             lock.try_lock()?;
@@ -208,7 +207,7 @@ pub fn clear(jobs: &Path, prefix: &str) -> io::Result<usize> {
     let mut left = Vec::new();
     let mut failed = None;
     {
-        let _still = lock_jobs(jobs)?;
+        let _still = lock_jobs(jobs, Instant::now() + ENDING)?;
         for entry in fs::read_dir(jobs)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -286,7 +285,7 @@ fn end(folder: &Path, service: &str, coalition: Option<u64>) -> io::Result<()> {
     }
     remove(service, deadline)?;
     // Its lock goes with it.
-    let _still = lock_jobs(folder.parent().unwrap_or(folder))?;
+    let _still = lock_jobs(folder.parent().unwrap_or(folder), deadline)?;
     fs::remove_dir_all(folder)?;
     swept
 }
@@ -441,7 +440,7 @@ fn boot(deadline: Instant) -> io::Result<String> {
 
 /// Holds `jobs` still while a job's folder is made or removed, so that one
 /// without its lock yet, or any more, is not taken for one left.
-fn lock_jobs(jobs: &Path) -> io::Result<File> {
+fn lock_jobs(jobs: &Path, deadline: Instant) -> io::Result<File> {
     DirBuilder::new().recursive(true).mode(0o700).create(jobs)?;
     let lock = OpenOptions::new()
         .create(true)
@@ -449,7 +448,6 @@ fn lock_jobs(jobs: &Path) -> io::Result<File> {
         .write(true)
         .mode(0o600)
         .open(jobs.join("lock"))?;
-    let deadline = Instant::now() + HELD;
     loop {
         match lock.try_lock() {
             Ok(()) => return Ok(lock),
