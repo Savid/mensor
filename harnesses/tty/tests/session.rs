@@ -736,7 +736,7 @@ fn run_works_in_python_and_leaves_its_questions_alone() {
             assert!(out.status.success());
             let (_, r) = s.call(&["run", "40 + 2"]);
             assert_eq!(reason(&r), "done", "{prompt}: {r}");
-            assert!(view(&r).ends_with("42\npy> "), "{prompt}: {r}");
+            assert!(view(&r).ends_with("\n42\npy>\n"), "{prompt}: {r}");
         }
     }
 }

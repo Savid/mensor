@@ -226,10 +226,10 @@ pub const PYTHON_STARTUP: &str = "PYTHONSTARTUP";
 /// The variable that hands that file the user's own.
 pub const USER_PYTHON_STARTUP: &str = "TTY_HARNESS_PYTHONSTARTUP";
 /// Python's REPL marks no prompt, so its first is given a mark, after the user's own startup file. The mark goes before
-/// the prompt and says what that is: macOS's line editor, libedit, writes one at the end there too. What Python starts
-/// has the user's variable again.
+/// the prompt and says what that shows, without its colours: macOS's line editor, libedit, writes one at the end there
+/// too. What Python starts has the user's variable again.
 const PYTHON: &str = r#"def _tty_harness():
-    import os, sys
+    import os, re, sys
     user = os.environ.pop("TTY_HARNESS_PYTHONSTARTUP", "")
     os.environ.pop("PYTHONSTARTUP", None)
     if user:
@@ -239,7 +239,9 @@ const PYTHON: &str = r#"def _tty_harness():
         exec(code, globals())
     prompt = getattr(sys, "ps1", ">>> ")
     if isinstance(prompt, str):
-        sys.ps1 = "\1\33]133;B;next=" + prompt.rpartition("\n")[2] + "\7\2" + prompt
+        hidden = r"\x01[^\x02]*\x02|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x1f]"
+        shown = re.sub(hidden, "", prompt.rpartition("\n")[2])
+        sys.ps1 = "\1\33]133;B;next=" + shown + "\7\2" + prompt
 try:
     _tty_harness()
 finally:

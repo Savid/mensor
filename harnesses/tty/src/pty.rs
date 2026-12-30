@@ -373,7 +373,8 @@ impl Pty {
         };
         if !output {
             if exited {
-                self.status();
+                // macOS tells of it a moment before it can be reaped.
+                self.wait_exit(Instant::now() + EXIT_GRACE);
                 return Ok(Got::Exited);
             }
             return Ok(Got::Nothing);

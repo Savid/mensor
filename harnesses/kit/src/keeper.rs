@@ -10,8 +10,8 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use crate::Harness;
 use crate::cli::Args;
-use crate::daemon::{Paths, hold};
-use crate::session::{Record, clear, settle};
+use crate::daemon::{Paths, hold, log};
+use crate::session::{Record, clear, names, settle};
 use crate::system;
 
 /// How long a program has to end by itself once a daemon that failed or was killed has gone, as one that holds a
@@ -30,14 +30,14 @@ pub(crate) fn keep<H: Harness>(args: &Args) -> std::io::Result<i32> {
     if poll(&mut client, Some(&Timespec::default())).is_ok_and(|n| n > 0) {
         return Err(std::io::Error::other("the client has gone"));
     }
-    let mut left = settle::<H>(&paths, &args.dir).left;
+    settle::<H>(&paths, &args.dir)?;
     let mut daemon = system::Daemon::start(args)?;
     let code = daemon.wait()?;
-    if H::LEAVES && code == 0 {
-        daemon.leave()?;
+    let left = if H::LEAVES && code == 0 {
+        daemon.leave().map(|()| Vec::new())
     } else {
-        left.extend(daemon.end(if code == 0 { Duration::ZERO } else { LAST_ACT })?);
-    }
+        daemon.end(if code == 0 { Duration::ZERO } else { LAST_ACT })
+    }?;
     // Where the session's directory is by now, unless it was removed.
     let id = |folder: std::fs::Metadata| (folder.dev(), folder.ino());
     let now = system::path_of(&folder).ok().filter(|dir| {
@@ -48,16 +48,19 @@ pub(crate) fn keep<H: Harness>(args: &Args) -> std::io::Result<i32> {
         return Ok(code);
     };
     let paths = Paths::new(&dir);
-    let Some(mut record) = Record::read(&paths) else {
+    let Some(mut record) = Record::read(&paths)? else {
         return Ok(code);
     };
     clear::<H>(&dir);
-    if left.is_empty() {
+    // With what the session before could not end.
+    record.left.extend(left);
+    record.left = system::still(record.left)?;
+    if record.left.is_empty() {
         record.leave(&paths);
         return Ok(code);
     }
     // The record stays, so that `stop` tells of it.
-    record.left = left;
+    log(format_args!("still running: {}", names(&record.left)));
     record.write(&paths)?;
     Ok(1)
 }

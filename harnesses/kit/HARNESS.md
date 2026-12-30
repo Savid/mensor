@@ -109,9 +109,9 @@ and later keep the same promises by different means.
 
 - **Start.** A client that finds no daemon takes `lock`, checks again, and starts the keeper, `serve`, which takes
   `sock.lock` and starts the daemon. Each leads a session and process group of its own, with no controlling terminal.
-  The daemon has 10 s from there to `ready`, the harness's `open` included; when it fails, the client says why. Its
-  environment and working directory are those of the client that started it, for its life: a later client's reach it in
-  no way.
+  The daemon has 10 s from there to `ready`, 30 s on macOS, whose launchd starts it, the harness's `open` included; when
+  it fails, the client says why. Its environment and working directory are those of the client that started it, for its
+  life: a later client's reach it in no way.
 - **Keeper.** However the daemon ends, by `stop`, a crash or a SIGKILL, everything it started ends with it, in whatever
   process group or session: the keeper finds it all, on Linux as its subreaper (`PR_SET_CHILD_SUBREAPER`), kills what is
   left with SIGKILL, and holds `sock.lock` until nothing is. Then it removes `sock`, the record and the folders the
@@ -125,13 +125,17 @@ and later keep the same promises by different means.
   ends what it started. If it was killed too, the next `stop` or start does. On Linux that is every process that carries
   the record's nonce in its environment, as `HARNESS_SESSION`: one that has cleared its environment is not found.
 - **What cannot be killed**, such as another user's process, is given 4 s, and is then in the record, as `left`. `stop`
-  names it and exits 1 until it has gone, whatever daemon has run there since. One that Linux's `/proc` does not show
-  (`hidepid`) cannot be named or told to have gone: the keeper stays until it has, and until then `stop` exits 1 and no
-  other daemon starts there.
-- **Identity.** Once its keeper holds `sock.lock`, the daemon writes `daemon.json`, mode 0600, created exclusively (a
-  stale one is removed first; holding the lock proves no daemon owns it): `{"pid", "start", "nonce", "keeper", "left"}`.
+  names it and exits 1 until it has gone, whatever daemon has run there since: on macOS what it has started or become
+  since too, on Linux only that process. When it cannot be told what is left, `stop` says why, exits 1 and keeps the
+  record. One that Linux's `/proc` does not show (`hidepid`) cannot be named or told to have gone: the keeper stays
+  until it has, and until then `stop` exits 1 and no other daemon starts there.
+- **Identity.** Once its keeper holds `sock.lock`, the daemon writes `daemon.json`, mode 0600, whole before it has that
+  name (holding the lock proves no daemon owns the one before): `{"pid", "start", "boot", "nonce", "keeper", "left"}`.
   `start` tells the process from another that takes its pid: on Linux its start time in clock ticks since boot
-  (`/proc/<pid>/stat` field 22), on macOS the pid's version. `nonce` is 128 random bits, `keeper` its keeper's pid.
+  (`/proc/<pid>/stat` field 22), on macOS the pid's version. `boot` is the kernel's name for this boot, in which alone
+  those count (`/proc/sys/kernel/random/boot_id`, `kern.bootsessionuuid`): a record from another names nobody, and
+  nothing is killed for it. `nonce` is 128 random bits, `keeper` its keeper's pid. A record that cannot be read, or is
+  longer than 1 MiB, may name what still runs: `stop` and a start say so and fail until it is removed.
 - **Environment.** On Linux the kit closes every process of the harness's own to its user's others as it starts
   (`PR_SET_DUMPABLE`): they cannot read its environment, where a key may be, or its memory, or trace it. That is the
   first thing the program does, so one that watches for it can still read it in the moment before, and hold its memory
@@ -143,10 +147,10 @@ and later keep the same promises by different means.
   1. Asks the daemon over the socket, once it has one if it is starting, and waits until no one holds `sock.lock` and
      the recorded process is gone: then nothing it started runs either. A stopped keeper is sent SIGCONT.
   2. Past the deadline, kills the daemon with `SIGKILL`, and waits 5 s for its keeper to end the rest. It does so only
-     when the record's pid still has the record's `start`, so a reused pid is never killed. When something is still
-     there, `stop` says why and exits 1.
-  3. Under `lock`, removes `sock`, `sock.lock` and `daemon.json` once no daemon holds the lock. `lock` and `log`
-     stay: removing a lock file others may be waiting on would let two clients start two daemons.
+     when the record is of this boot and its pid still has its `start`, so a reused pid is never killed. When something
+     is still there, `stop` says why and exits 1.
+  3. Under `lock`, removes `sock`, `sock.lock` and, if nothing is left, `daemon.json` once no daemon holds the lock.
+     `lock` and `log` stay: removing a lock file others may be waiting on would let two clients start two daemons.
 
   The reply is the daemon's own `stop` reply, `killed: …` or `no daemon is running`, all exit 0; exit 1 carries the
   reason in `detail`. A client waiting on the killed daemon gets an error (1).
@@ -164,8 +168,11 @@ and later keep the same promises by different means.
   - The harness's program runs the daemon as its child in the job, so it is twice in `ps`. The daemon leads a process
     group of its own, in launchd's session, which has no terminal. macOS asks about files, the screen or accessibility
     for the harness's program, not for the app that the client ran in.
+  - A session with a keeper that was killed leaves its job in launchd, with nothing running, until a `stop` that finds
+    its record or the next start of any harness.
   - Not ended: work handed to another service (`open`, `launchctl`, `at`, Docker), and what forks and exits faster than
     processes can be listed.
+  - Not known: what a logout does to a session. Stop it first.
 - **Signals without `unsafe`.** `setsid`, `prctl`, `wait` and `kill` come from `rustix` (see Engineering), not from a
   `kill` binary, whose options differ between toybox, busybox and util-linux.
 

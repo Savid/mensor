@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use coalition::{Job, Orphan};
 use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
+use nix::sys::socket::{getsockopt, sockopt::LocalPeerPid};
 use rustix::cmsg_space;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::Mode;
@@ -34,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use super::Found;
 use crate::cli::Args;
 use crate::daemon::{Paths, log};
-use crate::session::{Left, Record, SESSION_WAIT};
+use crate::session::{Left, Record, SESSION_WAIT, Settled};
 
 /// What the kit's jobs are labelled with. Short, as the path of the socket in a job's folder has to fit.
 const LABEL: &str = "harness";
@@ -46,6 +47,9 @@ const DIR: &str = "--dir";
 const SOCKET: &str = "s";
 /// How long a job may take to come for what it is handed.
 const COMING: Duration = Duration::from_secs(5);
+
+/// What may keep a daemon from starting, for whoever waits.
+pub(crate) const MAY_ASK: &str = "; if macOS asks at its screen whether this program may use something, answer that and try again";
 
 /// What a process of the harness's is handed as it starts.
 #[derive(Serialize, Deserialize)]
@@ -203,10 +207,23 @@ impl Daemon {
             Ok([vec![exe], shown, vec![HANDED.to_owned(), folder]].concat())
         })?;
         let listener = listener.ok_or(ErrorKind::NotConnected)?;
-        if !ready(&[listener.as_fd()], Some(COMING))? {
-            return Err(io::Error::other("the job did not come for its orders"));
-        }
-        let (mut socket, _) = listener.accept()?;
+        let until = Instant::now() + COMING;
+        // Whoever else connects gets nothing.
+        let mut socket = loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if !ready(&[listener.as_fd()], Some(left))? {
+                return Err(io::Error::other(format!(
+                    "the job did not come for its orders{MAY_ASK}"
+                )));
+            }
+            let (socket, _) = listener.accept()?;
+            let peer = getsockopt(&socket, LocalPeerPid).map_err(io::Error::from);
+            if let Ok(Some(peer)) = peer.and_then(coalition::look)
+                && peer.coalition() == job.coalition()
+            {
+                break socket;
+            }
+        };
         let errors = io::stderr();
         let errors = [errors.as_fd()];
         let mut space = [MaybeUninit::uninit(); cmsg_space!(ScmRights(1))];
@@ -248,24 +265,41 @@ impl Daemon {
     }
 
     /// Leaves what it started to run on.
-    pub(crate) fn leave(self) -> io::Result<()> {
+    pub(crate) fn leave(&mut self) -> io::Result<()> {
         self.job.leave()
     }
 
-    /// Kills everything it started, once `last_act` has passed or none is left: those that do not die.
-    pub(crate) fn end(self, last_act: Duration) -> io::Result<Vec<Left>> {
+    /// Kills everything it started, once `last_act` has passed or none is left: those that do not die. Its job is there
+    /// until this is dropped, so a session outside this one gives its keeper time until then.
+    ///
+    /// It fails if it cannot be told what is left.
+    pub(crate) fn end(&mut self, last_act: Duration) -> io::Result<Vec<Left>> {
         let coalition = self.job.coalition();
         let until = Instant::now() + last_act;
-        while Instant::now() < until && !coalition::processes(Some(coalition))?.is_empty() {
+        let is_empty = || coalition::processes(Some(coalition)).is_ok_and(|all| all.is_empty());
+        while Instant::now() < until && !is_empty() {
             std::thread::sleep(Duration::from_millis(10));
         }
-        let ended = self.job.end();
-        let left = coalition::processes(Some(coalition))?;
-        if let Err(e) = ended {
-            log(format_args!("cannot end the daemon's job: {e}"));
-        }
-        Ok(left.iter().map(left_of).collect())
+        left_by(self.job.end().map(|()| true)).map(|settled| settled.left)
     }
+}
+
+/// What an end of a job came to, which gives whether there was one: what is left, by name, or why that cannot be told.
+fn left_by(ended: io::Result<bool>) -> io::Result<Settled> {
+    let error = match ended {
+        Ok(ended) => {
+            return Ok(Settled {
+                ended,
+                left: Vec::new(),
+            });
+        }
+        Err(error) => error,
+    };
+    let left: Vec<Left> = coalition::left(&error).iter().map(left_of).collect();
+    if left.is_empty() {
+        return Err(error);
+    }
+    Ok(Settled { ended: true, left })
 }
 
 /// What the daemon says before its exit status.
@@ -276,7 +310,31 @@ fn left_of(process: &coalition::Process) -> Left {
         pid: process.pid().unsigned_abs(),
         start: process.version().into(),
         name: process.name(),
+        coalition: Some(process.coalition()),
     }
+}
+
+/// Names this boot, and no other.
+pub(crate) fn boot() -> io::Result<String> {
+    coalition::boot()
+}
+
+/// What of `left`, or of what it has started since, still runs, in this boot: all that is in the same coalitions.
+pub(crate) fn still(left: Vec<Left>) -> io::Result<Vec<Left>> {
+    if left.is_empty() {
+        return Ok(left);
+    }
+    let marked = |id| left.iter().any(|one| one.coalition == Some(id));
+    let all = coalition::processes(None)?;
+    Ok((all.iter())
+        .filter(|process| marked(process.coalition()))
+        .map(left_of)
+        .collect())
+}
+
+/// Leaves what this daemon, whose keeper is gone, started to run on.
+pub(crate) fn leave() -> io::Result<()> {
+    ORPHAN.get().map_or(Ok(()), Orphan::leave)
 }
 
 /// Makes this process the daemon, which it is already: it leads a process group of its own, in launchd's session, which
@@ -559,26 +617,18 @@ pub fn kill_session(session: Pid) {
     }
 }
 
-/// Ends everything left of the session of `record`, whose keeper was killed: whether there was anything.
-pub(crate) fn end_marked(record: &Record) -> bool {
-    if record.pid == std::process::id() {
-        // What cannot be ended now is ended by the next session's keeper.
-        return ORPHAN
-            .get()
-            .is_some_and(|orphan| orphan.end_others().is_ok());
-    }
-    let Ok(jobs) = coalition::jobs() else {
-        return false;
-    };
-    let folder = jobs.join(format!("{LABEL}.{}", record.nonce));
-    let left = folder.exists();
-    let until = Instant::now() + SESSION_WAIT;
-    // Its daemon, killed just now, may have the job yet.
-    while folder.exists() && Instant::now() < until {
-        let _ = coalition::clear(&jobs, LABEL);
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    left
+/// Ends everything left of the session of `record`, whose keeper was killed: whether there was anything, and what is
+/// left.
+///
+/// It fails if that cannot be told.
+pub(crate) fn end_marked(record: &Record) -> io::Result<Settled> {
+    left_by(if record.pid == std::process::id() {
+        // Without its job, somebody else ends that already.
+        let orphan = ORPHAN.get();
+        orphan.map_or(Ok(false), |orphan| orphan.end_others().map(|()| true))
+    } else {
+        coalition::clear_job(&coalition::jobs()?, &format!("{LABEL}.{}", record.nonce))
+    })
 }
 
 /// Listens on the session's socket, whose file is not there.

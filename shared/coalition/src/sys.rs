@@ -26,6 +26,7 @@ pub struct Process {
     /// Changes when the pid is taken by another process, and at an exec.
     version: u32,
     pub(crate) coalition: u64,
+    pub(crate) parent: i32,
     pub(crate) group: i32,
 }
 
@@ -38,6 +39,11 @@ impl Process {
     /// What tells it from any other process that has had its pid or will.
     pub fn version(&self) -> u32 {
         self.version
+    }
+
+    /// What marks it, whatever it becomes and starts: its job's coalition.
+    pub fn coalition(&self) -> u64 {
+        self.coalition
     }
 
     /// Its name, at most 15 bytes, or nothing once it has gone.
@@ -96,12 +102,13 @@ pub fn look(pid: i32) -> io::Result<Option<Process>> {
     let look = || {
         let version = u32::from_ne_bytes(number(&info::<56>(pid, PROC_PIDUNIQIDENTIFIERINFO)?, 32));
         let coalition = u64::from_ne_bytes(number(&info::<40>(pid, PROC_PIDCOALITIONINFO)?, 0));
-        let group = i32::from_ne_bytes(number(&info::<64>(pid, PROC_PIDT_SHORTBSDINFO)?, 8));
+        let short = info::<64>(pid, PROC_PIDT_SHORTBSDINFO)?;
         Ok(Process {
             pid,
             version,
             coalition,
-            group,
+            parent: i32::from_ne_bytes(number(&short, 4)),
+            group: i32::from_ne_bytes(number(&short, 8)),
         })
     };
     match look() {
@@ -113,6 +120,38 @@ pub fn look(pid: i32) -> io::Result<Option<Process>> {
 
 fn gone(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Names this boot, and no other. A coalition, and a pid's version, mean
+/// nothing in another.
+///
+/// # Errors
+///
+/// When macOS does not say.
+#[expect(unsafe_code, reason = "no safe API names the boot")]
+pub fn boot() -> io::Result<String> {
+    // A UUID as text, and a null.
+    let mut name = [0u8; 37];
+    let mut size = name.len();
+    // SAFETY: the name is a C string, and at most `size` bytes, the length
+    // of `name`, are written to it. Both outlive the call.
+    let failed = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            name.as_mut_ptr().cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if failed != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let boot = String::from_utf8_lossy(&name[..36]);
+    if size != name.len() || boot.contains('\0') {
+        return Err(io::Error::other("macOS does not name its boot"));
+    }
+    Ok(boot.into_owned())
 }
 
 /// Every pid there is, but the kernel's own.

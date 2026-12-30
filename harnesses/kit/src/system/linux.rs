@@ -29,7 +29,7 @@ use rustix::process::{
 use super::Found;
 use crate::cli::Args;
 use crate::daemon::{Paths, log, serving};
-use crate::session::{Left, Record, SESSION_WAIT, nonce};
+use crate::session::{Left, Record, SESSION_WAIT, Settled, nonce};
 
 /// The variable that marks what a session starts with the record's nonce.
 const MARK: &str = "HARNESS_SESSION";
@@ -37,6 +37,9 @@ const MARK: &str = "HARNESS_SESSION";
 /// How long what the daemon left is killed for, before the keeper gives up on what does not die, such as another
 /// user's process: less than `stop` waits.
 const SWEEP: Duration = Duration::from_secs(4);
+
+/// What may keep a daemon from starting, for whoever waits.
+pub(crate) const MAY_ASK: &str = "";
 
 /// The name a keeper gives itself.
 const KEEPER: &str = "harness-keeper";
@@ -107,7 +110,7 @@ impl Daemon {
     /// Leaves what it started to run on.
     #[expect(clippy::unused_self, reason = "on macOS there is something to do")]
     #[expect(clippy::unnecessary_wraps, reason = "on macOS it may fail")]
-    pub(crate) fn leave(self) -> io::Result<()> {
+    pub(crate) fn leave(&mut self) -> io::Result<()> {
         Ok(())
     }
 
@@ -116,7 +119,7 @@ impl Daemon {
     /// Another session's keeper is given half the time to end by itself, once its daemon is killed: it has files to
     /// remove.
     #[expect(clippy::unused_self, reason = "on macOS it holds the job")]
-    pub(crate) fn end(self, last_act: Duration) -> io::Result<Vec<Left>> {
+    pub(crate) fn end(&mut self, last_act: Duration) -> io::Result<Vec<Left>> {
         let began = Instant::now();
         let mut pause = Duration::from_millis(1);
         loop {
@@ -137,7 +140,7 @@ impl Daemon {
             }
             if began.elapsed() >= SWEEP {
                 let left = descendants().into_iter().filter_map(Process::left);
-                let left: Vec<Left> = left.filter(Left::runs).collect();
+                let left = still(left.collect())?;
                 if !left.is_empty() {
                     return Ok(left);
                 }
@@ -315,7 +318,12 @@ impl Process {
         let pid = u32::try_from(self.pid).ok()?;
         let (_, start) = stat(pid)?;
         let name = self.name;
-        Some(Left { pid, start, name })
+        Some(Left {
+            pid,
+            start,
+            name,
+            coalition: None,
+        })
     }
 }
 
@@ -414,6 +422,26 @@ pub(crate) fn look(pid: u32) -> Found {
     }
 }
 
+/// Names this boot, and no other, or gives nothing where that is hidden.
+#[expect(clippy::unnecessary_wraps, reason = "on macOS it may fail")]
+pub(crate) fn boot() -> io::Result<String> {
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id");
+    Ok(boot.unwrap_or_default().trim().to_owned())
+}
+
+/// What of `left` still runs, in this boot. What it started since is not found.
+#[expect(clippy::unnecessary_wraps, reason = "on macOS it may fail")]
+pub(crate) fn still(mut left: Vec<Left>) -> io::Result<Vec<Left>> {
+    left.retain(|one| look(one.pid) == Found::Runs(one.start));
+    Ok(left)
+}
+
+/// Leaves what this daemon, whose keeper is gone, started to run on.
+#[expect(clippy::unnecessary_wraps, reason = "on macOS it may fail")]
+pub(crate) fn leave() -> io::Result<()> {
+    Ok(())
+}
+
 /// Kills `pid`, which was just seen to be the process that started at `start`.
 pub(crate) fn kill(pid: u32, _start: u64) -> io::Result<()> {
     let pid = i32::try_from(pid).ok().and_then(Pid::from_raw);
@@ -423,25 +451,31 @@ pub(crate) fn kill(pid: u32, _start: u64) -> io::Result<()> {
     }
 }
 
-/// Kills every process with the mark of the session of `record`, whose keeper was killed: whether there was any. One
-/// that has cleared its environment is not found.
-pub(crate) fn end_marked(record: &Record) -> bool {
+/// Kills every process with the mark of the session of `record`, whose keeper was killed: whether there was any, and what
+/// is left. One that has cleared its environment is not found.
+///
+/// It fails if the daemon does not end.
+pub(crate) fn end_marked(record: &Record) -> io::Result<Settled> {
     // The daemon itself does this when it outlives its keeper.
     let mine = record.pid == std::process::id();
     let mark = format!("{MARK}={}", record.nonce);
     let until = Instant::now() + SESSION_WAIT;
     let mut ended = false;
     loop {
-        let marked: Vec<i32> = processes()
-            .filter(|p| !p.is_me() && p.has(&mark))
-            .map(|p| p.pid)
-            .collect();
-        if (marked.is_empty() && (mine || !record.alive())) || Instant::now() >= until {
-            return ended;
+        let marked: Vec<Process> = processes().filter(|p| !p.is_me() && p.has(&mark)).collect();
+        let runs = !mine && record.alive();
+        let late = Instant::now() >= until;
+        if (marked.is_empty() && !runs) || (late && !marked.is_empty()) {
+            let left = marked.into_iter().filter_map(Process::left).collect();
+            return Ok(Settled { ended, left });
         }
-        for pid in marked {
+        if late {
+            let why = format!("process {} is still there", record.pid);
+            return Err(io::Error::new(ErrorKind::TimedOut, why));
+        }
+        for process in marked {
             ended = true;
-            if let Some(pid) = Pid::from_raw(pid) {
+            if let Some(pid) = Pid::from_raw(process.pid) {
                 let _ = kill_process(pid, Signal::KILL);
             }
         }

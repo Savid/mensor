@@ -22,14 +22,16 @@ use std::time::{Duration, Instant};
 use rustix::process::setsid;
 use serde_json::Value;
 
-use crate::daemon::{Paths, REQUEST_MAX, bounded, request, request_object, serve, serving};
+use crate::daemon::{Paths, REQUEST_MAX, bounded, log, request, request_object, serve, serving};
 use crate::reply::{REPLY_MAX, Reason, Reply, UNPRINTED, UNREACHED};
 use crate::session::{self, Record};
 use crate::spec::from_command_line;
 use crate::{ACTION_MAX_MS, Harness, keeper, policy, schema, specs, system};
 
-/// Longest a client waits for a daemon it started, or for a busy one to accept it.
-const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest a client waits for a daemon it started, or for a busy one to accept it. On macOS, for longer than its keeper
+/// waits for launchd, so that the keeper says what went wrong.
+const START_TIMEOUT: Duration =
+    Duration::from_secs(if cfg!(target_os = "macos") { 30 } else { 10 });
 /// Longest a client waits for its reply: the longest any action may run, with room to spare.
 const REPLY_TIMEOUT: Duration = Duration::from_millis(ACTION_MAX_MS + 30_000);
 /// Most bytes of the daemon log's end a client's failure quotes.
@@ -281,12 +283,19 @@ fn daemon<H: Harness>(args: &Args) -> i32 {
     let paths = Paths::new(&args.dir);
     // In place of a keeper that was killed.
     if !serving(&paths) {
-        if H::LEAVES
-            && let Some(record) = Record::read(&paths)
-        {
-            record.leave(&paths);
+        let cleaned = if H::LEAVES {
+            system::leave().and_then(|()| {
+                if let Some(record) = Record::read(&paths)? {
+                    record.leave(&paths);
+                }
+                Ok(())
+            })
+        } else {
+            Ok(())
+        };
+        if let Err(e) = cleaned.and_then(|()| session::clean::<H>(&paths, &args.dir)) {
+            log(format_args!("what the daemon started may still run: {e}"));
         }
-        let _ = session::clean::<H>(&paths, &args.dir);
     }
     0
 }
@@ -445,8 +454,8 @@ fn exchange(
 }
 
 /// `stop`: asks the daemon to end and waits up to the request's `timeout` for it to go; past that, kills its
-/// process group if its record checks out. Prints the outcome and exits 0 once no daemon remains, 1 when it cannot
-/// make sure.
+/// process group if its record checks out. Prints the outcome and exits 0 once no daemon remains and nothing that it
+/// started, 1 when it cannot make sure.
 fn stop<H: Harness>(args: &Args, request: &Value) -> i32 {
     let started = Instant::now();
     let timeout = request
@@ -455,7 +464,9 @@ fn stop<H: Harness>(args: &Args, request: &Value) -> i32 {
         .unwrap_or(session::STOP_TIMEOUT_MS);
     let deadline = started + Duration::from_millis(timeout);
     let paths = Paths::new(&args.dir);
-    let mut record = Record::read(&paths);
+    // One that cannot be read may be gone with its daemon: if not, `clean` fails for it.
+    let read = || Record::read(&paths).ok().flatten();
+    let mut record = read();
     let running = serving(&paths) || record.as_ref().is_some_and(|r| r.verify().is_ok());
     let mut said = None;
     let ended = if running {
@@ -464,7 +475,7 @@ fn stop<H: Harness>(args: &Args, request: &Value) -> i32 {
         }
         said = asked(args, request, deadline);
         // The daemon may have been starting.
-        record = record.or_else(|| Record::read(&paths));
+        record = record.or_else(read);
         if session::wait_gone(&paths, record.as_ref(), deadline) {
             Ok(session::Ended::Asked)
         } else {
@@ -474,14 +485,14 @@ fn stop<H: Harness>(args: &Args, request: &Value) -> i32 {
         Ok(session::Ended::None)
     };
     let ended = ended.and_then(|ended| {
-        let settled = session::clean::<H>(&paths, &args.dir);
+        let settled = session::clean::<H>(&paths, &args.dir)
+            .map_err(|e| format!("no daemon is running, but what it started may be: {e}"))?;
         if settled.left.is_empty() {
             return Ok((ended, settled.ended));
         }
-        let left: Vec<String> = settled.left.iter().map(ToString::to_string).collect();
         Err(format!(
             "no daemon is running, but what it started and could not be killed is: {}",
-            left.join(", ")
+            session::names(&settled.left)
         ))
     });
     let (ended, more) = match ended {
@@ -640,13 +651,15 @@ fn start(args: &Args) -> std::io::Result<()> {
         Ok(_) if line.trim_end() == "ready" => Ok(()),
         Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
             // Its keeper then ends what it had started.
-            if !matches!(Record::read(&paths).map(|r| r.kill()), Some(Ok(()))) {
+            let record = Record::read(&paths).ok().flatten();
+            if record.is_none_or(|record| record.kill().is_err()) {
                 let _ = child.kill();
             }
             let _ = child.wait();
             Err(std::io::Error::other(format!(
-                "the daemon did not start within {} s: {}",
+                "the daemon did not start within {} s{}: {}",
                 START_TIMEOUT.as_secs(),
+                system::MAY_ASK,
                 log_tail(&paths.log, before)
             )))
         }

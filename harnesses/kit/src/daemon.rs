@@ -91,7 +91,11 @@ pub fn serve<H: Harness>(dir: &Path, policy: Value, ready: &mut dyn Write) -> st
     let watch = system::Watch::new(dir);
     let listener = bind(&paths)?;
     caller::open()?;
-    let record = Record::mine()?;
+    let mut record = Record::mine()?;
+    // The last session's, if something of it runs on.
+    if let Some(last) = Record::read(&paths)? {
+        record.left = last.left;
+    }
     record.write(&paths).map_err(|e| {
         std::io::Error::new(
             e.kind(),
@@ -166,8 +170,8 @@ fn end_with(
         drop(open);
         caller::stopping();
         std::thread::sleep(Duration::from_millis(STOP_TIMEOUT_MS));
-        if keeper_gone {
-            system::end_marked(&record);
+        if keeper_gone && let Err(e) = system::end_marked(&record) {
+            log(format_args!("cannot end what the daemon started: {e}"));
         }
         if let Err(why) = record.kill() {
             log(format_args!("{why}"));

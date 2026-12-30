@@ -1,15 +1,15 @@
 //! A daemon's lifecycle: who it is, and how `stop` ends it.
 //!
 //! The daemon writes an identity record, `<dir>/daemon.json`, once its keeper holds the socket's lock: its pid, what
-//! tells it from another process with that pid, and a random nonce. Its keeper removes it once the daemon and all it
-//! started have ended.
+//! tells it from another process with that pid, the boot that counts in, and a random nonce. Its keeper removes it once
+//! the daemon and all it started have ended, and otherwise writes there what is left.
 //!
 //! `stop` asks the daemon to end and waits for it and its keeper to go. Past its deadline it kills the daemon, when the
 //! record's pid is still the record's process, so a reused pid is never killed, and the keeper then ends what
 //! the daemon started. A daemon whose session directory is removed ends itself the same way, since no `stop` finds it.
 
 use std::fs::OpenOptions;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -30,6 +30,11 @@ pub const STOP_TIMEOUT_MAX_MS: u64 = 600_000;
 /// How long `stop` waits for a killed daemon, and all it started, to be gone.
 const KILL_WAIT: Duration = Duration::from_secs(5);
 
+/// The longest record there is, in bytes: room for the names of thousands of processes left.
+const RECORD_MAX: u64 = 1 << 20;
+/// The most of those that `stop` names.
+const NAMED: usize = 16;
+
 /// How long `kill_session`, and an end of what a killed keeper left, wait for what they killed to be gone.
 pub(crate) const SESSION_WAIT: Duration = Duration::from_secs(1);
 
@@ -41,6 +46,9 @@ pub struct Record {
     /// What tells its process from another with the same pid: on Linux the clock ticks since boot when it started, from
     /// `/proc/<pid>/stat`, on macOS the pid's version.
     pub start: u64,
+    /// The boot in which all of this counts: pids, and what tells their processes apart, start again in the next. Empty
+    /// where the system does not name it.
+    pub boot: String,
     /// Random, so no two records are the same. It finds what the daemon started should its keeper be killed.
     pub nonce: String,
     /// The keeper's process ID.
@@ -55,12 +63,9 @@ pub struct Left {
     pub(crate) pid: u32,
     pub(crate) start: u64,
     pub(crate) name: String,
-}
-
-impl Left {
-    pub(crate) fn runs(&self) -> bool {
-        system::look(self.pid) == Found::Runs(self.start)
-    }
+    /// On macOS, what marks also what it starts: see `system::still`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) coalition: Option<u64>,
 }
 
 impl std::fmt::Display for Left {
@@ -80,15 +85,18 @@ impl Record {
         Ok(Record {
             pid,
             start,
+            boot: system::boot()?,
             nonce,
             keeper,
             left: Vec::new(),
         })
     }
 
-    /// Writes the record, replacing a stale one: the caller holds the socket's lock, so no daemon owns it.
+    /// Writes the record, replacing a stale one: the caller holds the socket's lock, so no daemon owns it. It is there
+    /// whole or not at all.
     pub fn write(&self, paths: &Paths) -> std::io::Result<()> {
-        match std::fs::remove_file(&paths.record) {
+        let part = paths.record.with_extension("part");
+        match std::fs::remove_file(&part) {
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
             _ => {}
         }
@@ -96,23 +104,45 @@ impl Record {
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&paths.record)?;
+            .open(&part)?;
         let text = serde_json::to_string(self).map_err(std::io::Error::other)?;
         file.write_all(text.as_bytes())?;
-        file.sync_all()
+        file.sync_all()?;
+        std::fs::rename(&part, &paths.record)
     }
 
-    /// The record in `paths`, if there is a readable one.
-    pub fn read(paths: &Paths) -> Option<Record> {
-        let file = OpenOptions::new().read(true).open(&paths.record).ok()?;
-        let mut text = String::new();
-        file.take(4096).read_to_string(&mut text).ok()?;
-        serde_json::from_str(&text).ok()
+    /// The record in `paths`, if there is one. One that cannot be read is an error: it may name what still runs.
+    pub fn read(paths: &Paths) -> std::io::Result<Option<Record>> {
+        let read = || {
+            let mut text = Vec::new();
+            let file = OpenOptions::new().read(true).open(&paths.record)?;
+            file.take(RECORD_MAX + 1).read_to_end(&mut text)?;
+            if text.len() as u64 > RECORD_MAX {
+                return Err(io::Error::other(format!("longer than {RECORD_MAX} bytes")));
+            }
+            Ok(serde_json::from_slice(&text)?)
+        };
+        match read() {
+            Ok(record) => Ok(Some(record)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "cannot read {}: {e}; remove it once nothing that the last daemon started runs",
+                    paths.record.display()
+                ),
+            )),
+        }
+    }
+
+    /// Whether it was written since the machine started.
+    pub(crate) fn is_of_this_boot(&self) -> bool {
+        system::boot().is_ok_and(|boot| boot == self.boot)
     }
 
     /// Whether the record in `paths` is still this one: a daemon started since has written its own.
     pub(crate) fn kept(&self, paths: &Paths) -> bool {
-        Record::read(paths).is_some_and(|r| r.nonce == self.nonce)
+        matches!(Record::read(paths), Ok(Some(r)) if r.nonce == self.nonce)
     }
 
     /// Removes the socket and the record if the record is still this one, as the keeper does when all has ended.
@@ -125,18 +155,23 @@ impl Record {
 
     /// Whether the process the record names still runs.
     pub fn alive(&self) -> bool {
-        system::look(self.pid) == Found::Runs(self.start)
+        self.is_of_this_boot() && system::look(self.pid) == Found::Runs(self.start)
     }
 
     /// Lets the keeper go on, if something stopped it, as ^Z does to a `serve` in a terminal: it could end nothing.
     pub(crate) fn wake_keeper(&self) {
-        if let Some(keeper) = i32::try_from(self.keeper).ok().and_then(Pid::from_raw) {
+        if self.is_of_this_boot()
+            && let Some(keeper) = i32::try_from(self.keeper).ok().and_then(Pid::from_raw)
+        {
             let _ = kill_process(keeper, Signal::CONT);
         }
     }
 
     /// Checks that the record names a live process, its own; why not, otherwise.
     pub fn verify(&self) -> Result<(), String> {
+        if !self.is_of_this_boot() {
+            return Err("it is from before the machine was started".to_owned());
+        }
         match system::look(self.pid) {
             Found::Runs(start) if start == self.start => Ok(()),
             Found::Hidden => Ok(()),
@@ -188,7 +223,7 @@ pub fn wait_gone(paths: &Paths, record: Option<&Record>, deadline: Instant) -> b
     let mut pause = Duration::from_millis(5);
     loop {
         let anothers = || {
-            let now = Record::read(paths);
+            let now = Record::read(paths).ok().flatten();
             now.is_some_and(|now| record.is_some_and(|r| r.nonce != now.nonce))
         };
         if !record.is_some_and(Record::alive) && (!serving(paths) || anothers()) {
@@ -240,52 +275,74 @@ pub(crate) struct Settled {
     pub(crate) left: Vec<Left>,
 }
 
-/// Ends what is left of the last session in `dir`, its scratch folders too. Only while holding the socket's lock.
-pub(crate) fn settle<H: Harness>(paths: &Paths, dir: &Path) -> Settled {
-    let settled = Record::read(paths).map(|mut last| {
-        last.left.retain(Left::runs);
+/// Ends what is left of the last session in `dir`, its scratch folders too, and keeps its record only while something
+/// of it runs on. Only while holding the socket's lock.
+///
+/// It fails if it cannot be told what is left, as when the record cannot be read: it is kept then.
+pub(crate) fn settle<H: Harness>(paths: &Paths, dir: &Path) -> io::Result<Settled> {
+    let mut settled = Settled::default();
+    if let Some(mut last) = Record::read(paths)?
+        && last.is_of_this_boot()
+    {
         // The daemon does this itself when it outlives its keeper.
         if last.pid != std::process::id() {
             let _ = last.kill();
         }
-        Settled {
-            ended: system::end_marked(&last),
-            left: last.left,
+        settled = system::end_marked(&last)?;
+        last.left.append(&mut settled.left);
+        last.left = system::still(last.left)?;
+        if !last.left.is_empty() {
+            last.write(paths)?;
         }
-    });
+        settled.left = last.left;
+    }
     clear::<H>(dir);
-    settled.unwrap_or_default()
+    if settled.left.is_empty() {
+        match std::fs::remove_file(&paths.record) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(settled)
 }
 
-/// Ends and removes what a gone daemon left, but its record while something runs on that could not be ended. Done under
-/// the start lock, so it cannot remove the files of a daemon another client is starting; skipped if that lock stays
-/// taken, or another daemon runs by now.
-pub(crate) fn clean<H: Harness>(paths: &Paths, dir: &Path) -> Settled {
-    let Ok(start) = OpenOptions::new()
+/// Ends and removes what a gone daemon left: see [`settle`]. Done under the start lock, so it cannot remove the files of
+/// a daemon another client is starting; skipped if that lock stays taken, or another daemon runs by now.
+pub(crate) fn clean<H: Harness>(paths: &Paths, dir: &Path) -> io::Result<Settled> {
+    let start = match OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(&paths.lock)
-    else {
-        return Settled::default();
+    {
+        // There is no session directory.
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Settled::default()),
+        start => start?,
     };
     let deadline = Instant::now() + Duration::from_secs(1);
     while start.try_lock().is_err() {
         if Instant::now() >= deadline {
-            return Settled::default();
+            return Ok(Settled::default());
         }
         std::thread::sleep(Duration::from_millis(20));
     }
     let Ok(_held) = hold(paths) else {
-        return Settled::default();
+        return Ok(Settled::default());
     };
-    let settled = settle::<H>(paths, dir);
+    let settled = settle::<H>(paths, dir)?;
     let _ = std::fs::remove_file(&paths.socket);
-    if settled.left.is_empty() {
-        let _ = std::fs::remove_file(&paths.record);
-    }
     let _ = std::fs::remove_file(&paths.socket_lock);
-    settled
+    Ok(settled)
+}
+
+/// The names of what is `left`, the first of them if there are many.
+pub(crate) fn names(left: &[Left]) -> String {
+    let named: Vec<String> = left.iter().take(NAMED).map(ToString::to_string).collect();
+    let more = match left.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    named.join(", ") + &more
 }
 
 #[cfg(test)]
@@ -305,8 +362,12 @@ mod tests {
         later.nonce = "another daemon's".to_owned();
         assert!(!later.alive());
         assert!(later.verify().unwrap_err().contains("another one"));
+        let mut earlier = me.clone();
+        earlier.boot = "another".to_owned();
+        assert!(!earlier.alive());
+        assert!(earlier.verify().unwrap_err().contains("before the machine"));
         me.write(&paths).unwrap();
-        assert_eq!(Record::read(&paths), Some(me.clone()));
+        assert_eq!(Record::read(&paths).unwrap(), Some(me.clone()));
         std::fs::write(&paths.socket, "").unwrap();
         later.leave(&paths);
         assert!(paths.record.exists() && paths.socket.exists());
