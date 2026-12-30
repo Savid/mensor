@@ -183,12 +183,13 @@ The harness runs as the shell user, as `adb shell` does:
 ```sh
 adb push target/aarch64-unknown-linux-musl/harness/android-harness /data/local/tmp/
 adb shell chmod 700 /data/local/tmp/android-harness
-adb shell "cd /data/local/tmp && ./android-harness --policy '{\"no_browser\":true}' look"
+adb shell "cd /data/local/tmp && ./android-harness look"
 ```
 
-- Android does not let the shell user connect to Chrome's DevTools socket. Chrome is worked like any other app, by what
-  it tells accessibility, and `net` records nothing. `no_browser` keeps the harness from trying.
-- Whoever has adb to the phone is the same user: they can drive the session and read its folder.
+- Android does not let the shell user connect to Chrome's DevTools socket. A look lists Chrome's own controls and nothing
+  of its page, which only a screenshot shows, and `net` records nothing.
+- Run every command as the shell user, `stop` included: root is another user, and is refused.
+- Whatever else runs as the shell user, by adb or an app such as Shizuku, can drive the session and read its folder.
 
 ## Building
 

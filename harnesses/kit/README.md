@@ -32,5 +32,5 @@ cargo test -p harness-kit     # the kit alone
 ```
 
 The toolchain is pinned in the root's `rust-toolchain.toml`. Dependencies are std, serde, serde_json and rustix (the
-daemon's keeper and `stop`, `epoll` for a caller that has gone, and inotify for a removed session directory, without
-`unsafe`).
+daemon's keeper and `stop`, `epoll` for a caller that has gone, inotify for a removed session directory, and the user
+at the other end of a socket, without `unsafe`).
