@@ -144,13 +144,14 @@ jobs:
       - run: cargo test -p coalition --locked -- --ignored refuses
       - name: What macOS asks, and for whom
         run: |
+          # shellcheck disable=SC2016
           sw_vers -productVersion; csrutil status; id; ls -lad ~/Documents ~/Desktop ~/Downloads
           gateway=$(route -n get default | awk '/gateway/{print $2}')
           mkdir -p "$RUNNER_TEMP/ask"; cd "$RUNNER_TEMP/ask"
           exe=$(cargo test --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" -p coalition --locked --no-run --message-format=json 2>/dev/null | jq -r 'select(.target.name=="job" and .executable!=null).executable')
           cp "$exe" asker
           codesign -dvv asker 2>&1 | grep -E 'Identifier|flags'
-          script='for d in Documents Desktop Downloads; do ls ~/$d >/dev/null 2>&1; echo "$d $?" >> "$0"; done; curl -sS -m 5 -o /dev/null "http://$1" >> "$0" 2>&1; echo "curl $?" >> "$0"; sleep 5'
+          script='osascript -e "tell application \"Finder\" to get name of startup disk" > "$0" 2>&1; echo "osascript $?" >> "$0"; sleep 5'
           job() { # label, then the program
             python3 - "$@" <<'P'
           import os, plistlib, sys
@@ -165,10 +166,7 @@ jobs:
           echo "== bash"; cat bash.txt || true; echo "== own"; cat own.txt || true
           launchctl bootout "gui/$(id -u)/ask.bash" || true; launchctl bootout "gui/$(id -u)/ask.own" || true
           log show --last 1m --info --debug --style compact --predicate 'process == "tccd"' > tcc.txt || true
-          wc -l tcc.txt
-          grep -E 'asker|/bin/bash|rompt' tcc.txt | cut -c1-700 | head -60 || true
-          echo "== the rest"; tail -25 tcc.txt | cut -c1-400
-          log show --last 1m --info --style compact --predicate 'eventMessage CONTAINS[c] "local network" OR process == "nehelper" OR (process == "kernel" AND eventMessage CONTAINS "System Policy")' | cut -c1-400 | tail -25 || true
+          grep -nE 'AUTHREQ_(ATTRIBUTION|SUBJECT|PROMPTING|RESULT)|promptPolicy|Platform binary prompting|Handling access request|rompting' tcc.txt | grep -vE 'SoftwareUpdate|softwareupdated' | cut -c1-620 | tail -45
 
   # The worker, built for wasm and run on workerd under wrangler, with a
   # scripted model beside it. Nothing is deployed and no secret is read.
