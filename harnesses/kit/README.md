@@ -10,6 +10,7 @@ A harness implements `Harness` (`commands`, optionally `policy_spec`, `open(dir,
 | Module | |
 | --- | --- |
 | `caller` | Whether the caller of a long action has gone, or a `stop` waits |
+| `system` | What Linux and macOS each do their own way: ending what a daemon started, telling processes apart, waking a daemon |
 | `cli`, `daemon`, `keeper` | `<harness> [--dir D] [--json] [--policy JSON\|@FILE] COMMAND ...`, `request`, `schema`, `stop`, `serve`; a per-session daemon behind a 0600 socket, and its parent, which ends all it started |
 | `policy` | The startup policy: given when the daemon starts and kept for its life |
 | `spec` | Each command's fields and bounds, described once: the request check and the JSON Schema both come from it |
@@ -32,5 +33,6 @@ cargo test -p harness-kit     # the kit alone
 ```
 
 The toolchain is pinned in the root's `rust-toolchain.toml`. Dependencies are std, serde, serde_json and rustix (the
-daemon's keeper and `stop`, `epoll` for a caller that has gone, inotify for a removed session directory, and the user
-at the other end of a socket, without `unsafe`).
+daemon's keeper and `stop`, `epoll` for a caller that has gone, inotify for a removed session directory, and the user at
+the other end of a socket, without `unsafe`), and on macOS nix (kqueue) and [coalition](../../shared/coalition) (the
+launchd job a daemon is).

@@ -2,22 +2,15 @@
 //! the session for a caller that has gone, or keep a `stop` waiting until it kills.
 
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 
-/// What the daemon waits on for whoever asked. It serves one request at a time, so there is one.
-struct Callers {
-    /// Readable once the caller of the request being served has gone.
-    gone: OwnedFd,
-    /// Readable then too, and once a `stop` waits.
-    over: OwnedFd,
-}
+use crate::system::Callers;
 
 static CALLERS: OnceLock<Callers> = OnceLock::new();
 
@@ -56,29 +49,20 @@ fn readable(fd: BorrowedFd<'_>, most: Duration) -> bool {
 
 /// Makes the descriptors, as the daemon starts.
 pub(crate) fn open() -> io::Result<()> {
-    let gone = epoll::create(CreateFlags::CLOEXEC)?;
-    let over = epoll::create(CreateFlags::CLOEXEC)?;
-    epoll::add(&over, &gone, EventData::new_u64(0), EventFlags::IN)?;
-    let _ = CALLERS.set(Callers { gone, over });
+    let _ = CALLERS.set(Callers::new()?);
     Ok(())
 }
 
-/// Watches the caller at the other end of `stream`, until [`unwatch`]. One that only writes no more has not gone.
+/// Watches the caller at the other end of `stream`, until [`unwatch`].
 pub(crate) fn watch(stream: &UnixStream) {
-    if let Some(c) = CALLERS.get() {
-        let _ = epoll::add(&c.gone, stream, EventData::new_u64(0), EventFlags::empty());
-    }
+    let _ = CALLERS.get().map(|c| c.watch(stream));
 }
 
 pub(crate) fn unwatch(stream: &UnixStream) {
-    if let Some(c) = CALLERS.get() {
-        let _ = epoll::delete(&c.gone, stream);
-    }
+    let _ = CALLERS.get().map(|c| c.unwatch(stream));
 }
 
-/// Says from now on that a `stop` waits, at the other end of `stream`: it can be written to, which is always so.
-pub(crate) fn stopping(stream: &UnixStream) {
-    if let Some(c) = CALLERS.get() {
-        let _ = epoll::add(&c.over, stream, EventData::new_u64(0), EventFlags::OUT);
-    }
+/// Says from now on that a `stop` waits.
+pub(crate) fn stopping() {
+    let _ = CALLERS.get().map(Callers::stopping);
 }

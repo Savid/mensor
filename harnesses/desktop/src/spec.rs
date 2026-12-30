@@ -29,6 +29,12 @@ pub(super) fn policy() -> Spec {
         100,
         15_000,
     ))
+    .field(Field::line(
+        "remember_consent",
+        "Portal only. Absolute path of a file that keeps the person's permission for the next session. By default each one asks.",
+        1,
+        1024,
+    ))
     .field(Field::flag(
         "read_only",
         "Forbid input, focus and launches.",
@@ -162,7 +168,7 @@ pub(super) fn commands() -> Vec<Spec> {
         key(),
         frame(Spec::new(
             "insert",
-            "Type a line where the keyboard focus is. X11 and the Mutter lab take printable ASCII only, for other text use type. The portal has no insert.",
+            "Type a line where the keyboard focus is. X11, the portal and the Mutter lab take printable ASCII only, for other text use type.",
         ))
         .field(Field::text("text", "Text to insert.", 1, 4096).required())
         .field(Field::flag(

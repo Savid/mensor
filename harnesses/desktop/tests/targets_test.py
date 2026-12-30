@@ -46,6 +46,14 @@ class Hyprland:
     def close(self): pass
 """
 
+PORTAL = """
+    def status(self): return dict(remember=self.remember)
+    def notes(self): return dict(consent_error="unsaved") if self.remember else {}
+def Wayland(private, read_only, remember):
+    Hyprland.remember = remember
+    return Hyprland()
+"""
+
 
 class Input(unittest.TestCase):
     def begin(self, *, field='("entry", "first")', display=DISPLAY,
@@ -57,18 +65,22 @@ class Input(unittest.TestCase):
         self.addCleanup(proc.wait, timeout=5)
         self.addCleanup(proc.stdin.close)
         reader = """class Accessibility:
+    class Transition(RuntimeError): pass
+    control = missed = None
     def __init__(self, **kwargs): self.calls = 0
     def windows(self): return []
     def active(self): return None
     def look(self, terminal_text=False): raise RuntimeError("no tree")
     def enabled(self): return True
     def terminal_screen(self): return None
-    def focused_input(self, pid):
+    def focused_input(self, pid=None, **window):
         self.calls += 1
         return """ + field + "\n" + extra
         self.send(dict(policy=dict(backend=backend, **policy),
                        targets=(LINUX / "targets.py").read_text(), wlroots=display,
-                       wayland=display + "\ndef Wayland(**kwargs): return Hyprland()",
+                       wayland=display.replace("def chord(self, keys): pass", "def chord(self, keys, verify): verify()")
+                       .replace("def insert(self, text, **kwargs): pass",
+                                "def insert(self, text, validate, **kwargs): validate()") + PORTAL,
                        x11=display.replace("class Hyprland:", "class X11:"),
                        accessibility=reader))
 
@@ -342,6 +354,112 @@ Atspi.init()
         result = self.call("insert", "changed", frame=self.shot(), text="hello")
         self.assertIs(result["input_sent"], False)
         self.assertIn("frame", result)
+
+    def test_portal_insert_needs_the_window_and_field_of_the_picture(self):
+        # The field is read before and after the picture, just before input, and during it.
+        still = DISPLAY.replace("if self.calls % 2:", "if False:").replace(
+            "def insert(self, text, **kwargs): pass",
+            "def insert(self, text, validate, **kwargs): validate(); validate(continuing=True)")
+        for field, window, expect in (('("entry", window["window"])', '"one"', "done"),
+                                      ("None", '"one"', "refused"),
+                                      ('("entry", "first")', "None", "refused"),
+                                      ('("entry", self.calls > 2)', '"one"', "refused"),
+                                      ('("entry", self.calls > 3)', '"one"', "refused"),
+                                      ('("entry", "first")', '"one" if self.calls < 3 else "two"', "refused")):
+            with self.subTest(field=field, window=window):
+                self.begin(backend="wayland", display=still, field=field, extra=f"""
+    def active(self): return ({window}) and dict(window={window}, title="Example", app="example")
+""")
+                self.call("insert", expect, frame=self.shot(), text="hello")
+
+    def test_a_new_title_withholds_return_except_in_a_terminal(self):
+        still = DISPLAY.replace("if self.calls % 2:", "if False:").replace(
+            "def insert(self, text, **kwargs): pass",
+            "def insert(self, text, submit, validate, **kwargs): validate(); validate(continuing=True, submit=submit)")
+        # Focus is read twice for the picture, once before the line, and then before Return.
+        title = """
+    reads = 0
+    def active(self):
+        self.reads += 1
+        return dict(window="one", title="Draft" if self.reads < 4 else "Draft*", app="example")
+"""
+        for role, submit, expect in (("entry", False, "done"), ("entry", True, "refused"), ("terminal", True, "done")):
+            with self.subTest(role=role, submit=submit):
+                self.begin(backend="wayland", display=still, field=repr((role, "first")), extra=title)
+                self.call("insert", expect, frame=self.shot(), text="hello", submit=submit)
+
+    def test_through_the_portal_only_a_key_that_moves_goes_while_something_else_on_the_screen_does(self):
+        button, other = '"button"', '"button" if self.calls < 3 else "other"'
+        entry, term = ("entry", "first"), ("terminal", "term")
+        still = DISPLAY.replace("if self.calls % 2:", "if False:")
+        # The control is asked for twice for the picture and once before input.
+        for control, app, field, display, cmd, args, expect in (
+                *((button, "example", None, DISPLAY, "key", dict(key=key), expect) for key, expect in (
+                    ("Tab", "done"), ("PageDown", "done"), ("Return", "refused"), ("space", "refused"),
+                    ("Delete", "refused"), ("BackSpace", "refused"), ("Down", "refused"), ("ctrl+w", "refused"),
+                    ("shift+Tab", "refused"))),
+                (button, "example", None, DISPLAY, "page", dict(direction="up"), "done"),
+                (button, "example", None, still, "key", dict(key="Return"), "done"),
+                (other, "example", None, still, "key", dict(key="Return"), "refused"),
+                (other, "example", None, DISPLAY, "key", dict(key="Tab"), "refused"),
+                ("None", "example", None, DISPLAY, "key", dict(key="Tab"), "refused"),
+                (button, "gnome-shell", None, DISPLAY, "key", dict(key="Tab"), "refused"),
+                ("None", "example", entry, DISPLAY, "key", dict(key="Tab"), "refused"),
+                ("None", "example", entry, DISPLAY, "insert", dict(text="yes"), "refused"),
+                ("None", "example", entry, still, "insert", dict(text="yes", submit=True), "done"),
+                ("None", "example", term, DISPLAY, "insert", dict(text="yes", submit=True), "refused")):
+            with self.subTest(control=control, app=app, field=field, still=display is still, cmd=cmd, **args):
+                self.begin(backend="wayland", display=display, field=repr(field), extra=f"""
+    control = property(lambda self: {control})
+    def active(self): return dict(window="one", title="Example", app={app!r})
+    def terminal_screen(self): return "$"
+""")
+                self.call(cmd, expect, frame=self.shot(), **args)
+
+    def test_the_portal_sees_a_choice_that_moved_in_colour_only(self):
+        # The text is the same, and so is the control.
+        moved = DISPLAY.replace("if self.calls % 2:\n            im.paste(\"white\", (120, 90, 285, 200))",
+                                "im.paste(\"blue\", (10, 20 * (1 + self.calls % 2), 200, 20 * (2 + self.calls % 2)))")
+        self.assertNotEqual(moved, DISPLAY)
+        for field in (("terminal", "term"), ("entry", "xterm"), None):
+            with self.subTest(field=field):
+                self.begin(backend="wayland", display=moved, field=repr(field), extra="""
+    control = "menu"
+    def active(self): return dict(window="one", title="Example", app="example")
+    def terminal_screen(self): return "Erase sda?"
+""")
+                self.call("key", "refused", frame=self.shot(), key="Return")
+
+    def test_a_line_that_finds_no_field_is_refused_with_the_reason(self):
+        for missed, hint in ((None, "click a terminal"), ("a password field has the keyboard", "password")):
+            self.begin(backend="wayland", field="None", extra=f"""
+    def active(self): return dict(window="one", title="Example", app="example")
+    def focused_input(self, **window): self.missed = {missed!r}
+""")
+            self.send(dict(cmd="insert", fresh=False, args=dict(text="yes", frame=self.shot())))
+            self.assertIn(hint, json.loads(self.proc.stdout.readline())["detail"])
+
+    def test_super_needs_no_readable_window_and_a_refusal_says_what_to_do(self):
+        self.begin(backend="wayland", field="None", extra="    def enabled(self): return False\n")
+        self.call("key", key="Super_L", frame=self.shot())
+        for cmd, args, hint in (("key", dict(key="super+l"), "click"), ("key", dict(key="a"), "click"),
+                                ("insert", dict(text="yes"), "accessibility is off"),
+                                ("page", dict(direction="down"), "scroll")):
+            self.send(dict(cmd=cmd, fresh=False, args=dict(args, frame=self.shot())))
+            reply = json.loads(self.proc.stdout.readline())
+            self.assertEqual(reply["reason"], "refused")
+            self.assertIn(hint, reply["detail"])
+
+    def test_a_portal_frame_names_the_window_with_the_keyboard_and_what_was_not_saved(self):
+        self.begin(backend="wayland", remember_consent="/kept", extra="""
+    def active(self): return dict(window="one", title="Notes", app="editor")
+""")
+        self.assertEqual(self.call("status")["remember"], "/kept")
+        facts = self.call("screenshot")
+        self.assertEqual((facts["focused_app"], facts["focused_title"], facts["consent_error"]),
+                         ("editor", "Notes", "unsaved"))
+        self.begin(backend="wayland")
+        self.assertIsNone(self.call("screenshot")["focused_app"])
 
     def terminal(self, bounds, display=DISPLAY):
         self.begin(backend="x11", field='("terminal", "term")',

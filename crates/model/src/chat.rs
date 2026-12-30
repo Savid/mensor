@@ -499,6 +499,10 @@ struct FunctionPiece {
     arguments: Option<String>,
 }
 
+/// The most tool calls one reply may ask for: a server's index is not taken
+/// for how much to allocate.
+const MOST_CALLS: usize = 1024;
+
 impl Parts {
     /// Takes one event. Text the model wrote in it joins `text`.
     pub(crate) fn take(&mut self, data: &str, text: &mut String) {
@@ -557,6 +561,10 @@ impl Parts {
             |held: &Calling| !held.id.is_empty() && id.as_ref().is_some_and(|id| *id != held.id);
         if self.calls.get(at).is_some_and(other) {
             at = self.calls.len();
+        }
+        if at >= MOST_CALLS {
+            self.error = Some(format!("{UNREADABLE}: it is for tool call {at}"));
+            return;
         }
         if self.calls.len() <= at {
             self.calls.resize_with(at + 1, Calling::default);
@@ -873,6 +881,19 @@ mod tests {
             stop(json!({"content": null, "refusal": "No."}), json!("stop")),
             Stop::Refusal
         );
+    }
+
+    #[test]
+    fn a_tool_call_with_an_absurd_index_is_an_error() {
+        for (index, whole) in [(0, true), (MOST_CALLS - 1, true), (usize::MAX, false)] {
+            let mut parts = Parts::default();
+            let call = json!({"index": index, "id": "a", "function": {"name": "ls"}});
+            let chunk = json!({"choices": [
+                {"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}
+            ]});
+            parts.take(&chunk.to_string(), &mut String::new());
+            assert_eq!(parts.finish().is_ok(), whole, "{index}");
+        }
     }
 
     #[test]

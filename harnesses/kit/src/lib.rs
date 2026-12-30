@@ -18,6 +18,7 @@ pub mod policy;
 pub mod reply;
 pub mod session;
 pub mod spec;
+mod system;
 
 use std::path::Path;
 
@@ -56,6 +57,13 @@ pub trait Harness: Sized {
     /// starts and kept for its life. None by default.
     fn policy_spec() -> Spec {
         Spec::new("policy", "No policy.")
+    }
+
+    /// Whether `command` does not run under `policy`: `schema` then leaves it out, and the daemon refuses it as one the
+    /// harness has not.
+    fn withholds(policy: &Args, command: &str) -> bool {
+        let _ = (policy, command);
+        false
     }
 
     /// The harness the daemon serves, made once, before the first request. `dir` is the session directory and
@@ -117,10 +125,17 @@ pub fn specs<H: Harness>() -> Vec<Spec> {
     all
 }
 
+/// Those of [`specs`] that run under `policy`.
+pub fn specs_under<H: Harness>(policy: &Args) -> Vec<Spec> {
+    let mut specs = specs::<H>();
+    specs.retain(|spec| !H::withholds(policy, spec.name));
+    specs
+}
+
 /// What `schema` prints under `policy`: the commands' inputs, the request and reply shapes, the exit codes and what
 /// sessions share. The error says why no session can run under it.
 pub fn schema<H: Harness>(policy: &Args) -> Result<Value, String> {
-    let commands: Vec<Value> = specs::<H>().iter().map(Spec::schema).collect();
+    let commands: Vec<Value> = specs_under::<H>(policy).iter().map(Spec::schema).collect();
     let reasons: Vec<&str> = Reason::ALL.iter().map(|r| r.name()).collect();
     let mut schema = json!({
         "harness": H::NAME,

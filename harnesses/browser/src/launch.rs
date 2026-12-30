@@ -228,7 +228,10 @@ fn watch_exit(
             client.close(&if line.is_empty() {
                 format!("the browser exited ({how})")
             } else {
-                format!("the browser exited ({how}): {}", crate::field(&line, 300))
+                format!(
+                    "the browser exited ({how}): {}",
+                    crate::field(&client.blank(line), 300)
+                )
             });
             let _ = tell.send(());
             let _ = killed.recv();

@@ -206,6 +206,47 @@ impl ExceptionDetails {
     }
 }
 
+// Security
+
+/// Answered with a [`VisibleSecurityState`] for the page there is, too.
+#[derive(Serialize)]
+pub(crate) struct EnableSecurity {}
+method!("Security.enable", EnableSecurity => Empty);
+
+#[derive(Serialize)]
+pub(crate) struct DisableSecurity {}
+method!("Security.disable", DisableSecurity => Empty);
+
+/// `Security.visibleSecurityStateChanged`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VisibleSecurityState {
+    visible_security_state: SecurityState,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SecurityState {
+    security_state: String,
+    certificate_security_state: Option<CertificateState>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CertificateState {
+    certificate_network_error: Option<String>,
+}
+
+impl VisibleSecurityState {
+    /// Encrypted, by a certificate the browser holds for valid.
+    pub(crate) fn is_secure(&self) -> bool {
+        let state = &self.visible_security_state;
+        let certificate = state.certificate_security_state.as_ref();
+        state.security_state == "secure"
+            && certificate.is_some_and(|state| state.certificate_network_error.is_none())
+    }
+}
+
 // Page
 
 #[derive(Serialize)]
@@ -546,9 +587,12 @@ pub(crate) struct DescribedNode {
 
 /// What is at a place in a session's document. A place out of view has nothing.
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct GetNodeForLocation {
     pub(crate) x: i64,
     pub(crate) y: i64,
+    /// Finds what the pointer goes through too.
+    pub(crate) ignore_pointer_events_none: bool,
 }
 method!("DOM.getNodeForLocation", GetNodeForLocation => Located);
 
@@ -678,4 +722,47 @@ pub(crate) struct DialogOpening {
     pub(crate) kind: String,
     #[serde(rename = "defaultPrompt", default)]
     pub(crate) default_prompt: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_page_is_secure_only_with_a_certificate_the_browser_takes() {
+        // As Chrome 150 tells of a page with a good certificate, one whose certificate it was told to pass over, and
+        // one over HTTP; what is made of the first two is not.
+        let good = json!({"protocol": "TLS 1.3", "subjectName": "example.org"});
+        let bad = json!({"protocol": "TLS 1.3", "subjectName": "localhost",
+            "certificateNetworkError": "net::ERR_CERT_AUTHORITY_INVALID"});
+        let issues = json!([]);
+        for (state, secure) in [
+            (
+                json!({"securityState": "secure", "certificateSecurityState": good, "securityStateIssueIds": issues}),
+                true,
+            ),
+            (
+                json!({"securityState": "insecure-broken", "certificateSecurityState": bad, "securityStateIssueIds": issues}),
+                false,
+            ),
+            (
+                json!({"securityState": "neutral", "securityStateIssueIds": ["scheme-is-not-cryptographic"]}),
+                false,
+            ),
+            (
+                json!({"securityState": "secure", "certificateSecurityState": bad, "securityStateIssueIds": issues}),
+                false,
+            ),
+            (
+                json!({"securityState": "secure", "securityStateIssueIds": issues}),
+                false,
+            ),
+        ] {
+            let told = json!({"visibleSecurityState": state});
+            let read = VisibleSecurityState::deserialize(&told).unwrap();
+            assert_eq!(read.is_secure(), secure, "{told}");
+        }
+    }
 }

@@ -4,17 +4,22 @@ import contextlib
 import errno
 import functools
 import os
+import re
 import secrets
 import shutil
+import stat
 import struct
 import subprocess
+import tempfile
+import threading
 import time
 from pathlib import Path
 
 import gi
 
 gi.require_version("Gdk", "4.0")
-from gi.repository import Gdk, Gio, GLib
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk
 
 _BUS = "org.freedesktop.portal.Desktop"
 _PATH = "/org/freedesktop/portal/desktop"
@@ -30,6 +35,12 @@ def _call(bus, path, interface, method, signature="", *args):
         _BUS, path, interface, method, _V("(" + signature + ")", args),
         None, Gio.DBusCallFlags.NONE, 3000, None
     ).unpack()
+
+
+def _pump():
+    for _ in range(64):
+        if not GLib.MainContext.default().iteration(False):
+            break
 
 
 def _request(bus, deadline, interface, method, signature, *args, **options):
@@ -70,16 +81,81 @@ def _request(bus, deadline, interface, method, signature, *args, **options):
     return data
 
 
+def _running(bus, name):
+    return bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
+                         _V("(s)", (name,)), None, Gio.DBusCallFlags.NONE, 3000, None).unpack()[0]
+
+
+class _Consent:
+    """The portal's token for not asking again, in a file that nothing else is kept in."""
+
+    FORM = re.compile(rb"portal-token ([\w-]{1,128})\n")
+
+    def __init__(self, path):
+        if not os.path.isabs(path) or not os.access(os.path.dirname(path), os.W_OK | os.X_OK):
+            raise RuntimeError("remember_consent takes an absolute path in a folder that can be written")
+        self.path = path
+        self.error = None
+        self.token()
+
+    def token(self):
+        held = b""
+        try:
+            # Neither a link nor a pipe that nobody writes to is followed or waited for.
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            pass
+        else:
+            info = os.fstat(fd)
+            if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid():
+                held = os.read(fd, 256)
+            os.close(fd)
+        found = self.FORM.fullmatch(held)
+        if not found:
+            raise RuntimeError("remember_consent names a file this harness did not write, so it is left alone")
+        return found[1].decode()
+
+    def keep(self, token):
+        """Replaces what is kept. None forgets it."""
+        self.error = None
+        try:
+            if token == self.token():
+                return
+            if token is None:
+                os.unlink(self.path)
+                return
+            fd, fresh = tempfile.mkstemp(dir=os.path.dirname(self.path))
+            try:
+                with open(fd, "w") as file:
+                    file.write(f"portal-token {token}\n")
+                os.replace(fresh, self.path)
+            except OSError:
+                os.unlink(fresh)
+                raise
+        except (OSError, RuntimeError):
+            self.error = "remember_consent could not be saved, so the next session asks again"
+
+
 class _Portal:
-    def __init__(self, read_only):
+    def __init__(self, read_only, consent):
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-        self.handle = None
-        self.subscription = None
+        self.handle = self.watch = self.token = None
         self.closed = False
+        self.consent = consent
+        self.table = "screencast" if read_only else "remote-desktop"
         # Whose portal this is decides how it reads a position.
-        self.mutter, = self.bus.call_sync(
-            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
-            _V("(s)", ("org.gnome.Mutter.ScreenCast",)), None, Gio.DBusCallFlags.NONE, 3000, None).unpack()
+        self.mutter = _running(self.bus, "org.gnome.Mutter.ScreenCast")
+        if self.mutter and self._locked():
+            # Asking now would only spend the permission.
+            raise RuntimeError("the screen is locked, a person has to unlock it")
+        grant = {}
+        if consent:
+            grant["persist_mode"] = _V("u", 2)
+            token = consent.token()
+            if token:
+                grant["restore_token"] = _V("s", token)
         deadline = time.monotonic() + 55
         owner = _CAST if read_only else _REMOTE
         session = _request(
@@ -88,15 +164,16 @@ class _Portal:
         )
         self.handle = session["session_handle"]
         try:
-            self.subscription = self.bus.signal_subscribe(
-                _BUS, _SESSION, "Closed", self.handle, None,
-                Gio.DBusSignalFlags.NONE, self._closed
-            )
+            self.context, ready = GLib.MainContext.new(), threading.Event()
+            self.watch = threading.Thread(target=self._watch, args=(ready,), daemon=True)
+            self.watch.start()
+            ready.wait(3)
             if not read_only:
                 _request(self.bus, deadline, _REMOTE, "SelectDevices", "o",
-                         self.handle, types=_V("u", 3))
+                         self.handle, types=_V("u", 3), **grant)
             _request(self.bus, deadline, _CAST, "SelectSources", "o",
-                     self.handle, types=_V("u", 1), multiple=_V("b", False))
+                     self.handle, types=_V("u", 1), multiple=_V("b", False),
+                     **(grant if read_only else {}))
             result = _request(self.bus, deadline, owner, "Start", "os",
                               self.handle, "")
             if not read_only and result.get("devices", 0) & 3 != 3:
@@ -106,23 +183,59 @@ class _Portal:
             self.node, properties = result["streams"][0]
             self.logical = properties.get("size")
             self.serial = properties.get("pipewire-serial")
+            if consent:
+                self.token = result.get("restore_token")
+                consent.keep(self.token)
         except Exception:
             self.close()
             raise
 
+    def _locked(self):
+        """Whether Mutter shares no screen at all now, as while a person has locked it, or has gone itself. None if it
+        does not say."""
+        name = "org.gnome.Mutter.ScreenCast"
+
+        def call(path, interface, method, args=None):
+            return self.bus.call_sync(name, path, interface, method, args, None,
+                                      Gio.DBusCallFlags.NO_AUTO_START, 3000, None).unpack()
+        try:
+            path, = call("/org/gnome/Mutter/ScreenCast", name, "CreateSession", _V("(a{sv})", ({},)))
+            call(path, name + ".Session", "Stop")
+            return False
+        except GLib.Error as e:
+            return "inhibited" in e.message or not _running(self.bus, name) or None
+
+    def _watch(self, ready):
+        # A lock of the screen ends the session as the person's stop does. Which one it was can
+        # only be told as it happens, so this waits for it beside the requests.
+        self.context.push_thread_default()
+        subscription = self.bus.signal_subscribe(
+            _BUS, _SESSION, "Closed", self.handle, None, Gio.DBusSignalFlags.NONE, self._closed)
+        ready.set()
+        while not self.closed:
+            self.context.iteration(True)
+        self.bus.signal_unsubscribe(subscription)
+        self.context.pop_thread_default()
+
     def _closed(self, *unused):
+        if self.token and (not self.mutter or self._locked() is False):
+            self.consent.keep(None)
+            store = "org.freedesktop.impl.portal.PermissionStore"
+            with contextlib.suppress(GLib.Error):
+                self.bus.call_sync(store, "/" + store.replace(".", "/"), store, "Delete",
+                                   _V("(ss)", (self.table, self.token)), None, Gio.DBusCallFlags.NONE, 3000, None)
         self.closed = True
 
     def close(self):
-        if self.subscription is not None:
-            self.bus.signal_unsubscribe(self.subscription)
-            self.subscription = None
         if not self.closed:
             self.closed = True
             try:
                 _call(self.bus, self.handle, _SESSION, "Close")
             except GLib.Error:
                 pass
+        if self.watch:
+            self.context.wakeup()
+            self.watch.join(5)
 
     def open_pipewire(self):
         result, fds = self.bus.call_with_unix_fd_list_sync(
@@ -259,6 +372,65 @@ def _need_gstreamer():
             raise RuntimeError(f"missing GStreamer element {element}")
 
 
+def _strokes(symbols):
+    """The keys to press for each symbol, or None where the layouts of the session do not agree on them.
+
+    Mutter looks a symbol up in the layout in use, drops one that is not there, and adds the Shift
+    or AltGr it takes. It would leave that one down if the session ended then, but releases a key
+    it was sent. Only a focused client is told which layout is in use, so all of them have to do.
+    """
+    # GDK opens no display before GTK is ready. A new one has the keyboard as it is now.
+    display = Gdk.Display.open(None) if Gtk.init_check() else None
+    if display is None:
+        raise RuntimeError("no Wayland display, pass WAYLAND_DISPLAY from the desktop session")
+
+    @functools.cache
+    def rows(code):
+        found, keys, values = display.map_keycode(code)
+        return [(key.group, key.level, value) for key, value in zip(keys, values)] if found else []
+
+    def groups(code):
+        # The space bar is the same in every layout, so it has one group.
+        return 1 + max((group for group, _, _ in rows(code)), default=0)
+
+    def first(symbol, layout):
+        _, keys = display.map_keyval(symbol)
+        return min(((key.keycode, key.level) for key in keys or ()
+                    if key.group == layout % groups(key.keycode)), default=(0, 3))
+
+    def way(symbol, layout):
+        code, level = first(symbol, layout)
+        if not level:
+            return (symbol,)
+        base = next((value for group, at, value in rows(code) if (group, at) == (layout % groups(code), 0)), None)
+        if level > 2 or base is None or first(base, layout) != (code, 0):
+            return None
+        return Gdk.KEY_Shift_L if level == 1 else Gdk.KEY_ISO_Level3_Shift, base
+
+    try:
+        display.sync()  # Until then GDK assumes a US keyboard.
+        count = groups(38)  # The A key of a US keyboard, a letter in all of them.
+        count = min(count, _sources()[0] or count)
+        ways = {symbol: {way(symbol, layout) for layout in range(count)} for symbol in symbols}
+        return {symbol: found.pop() if len(found) == 1 else None for symbol, found in ways.items()}
+    finally:
+        display.close()
+
+
+def _sources():
+    """How many of the keyboard's layouts are in use, if GNOME says, and whether an input method is."""
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    fcitx = _running(bus, "org.fcitx.Fcitx5")
+    schema = Gio.SettingsSchemaSource.get_default().lookup("org.gnome.desktop.input-sources", True)
+    if schema is None or not _running(bus, "org.gnome.Shell"):
+        return None, fcitx
+    settings = Gio.Settings.new_full(schema, None, None)
+    kinds = [kind for kind, _ in settings.get_value("sources").unpack()]
+    # GNOME puts the language's own layout after them, which only an option of this kind reaches.
+    reached = any(option.startswith("grp:") for option in settings.get_strv("xkb-options"))
+    return None if reached else len(kinds), fcitx or "ibus" in kinds
+
+
 def _private_display():
     if (os.path.exists("/.dockerenv") and os.environ.get("WAYLAND_DISPLAY") == "wayland-test"
             and os.environ.get("XDG_RUNTIME_DIR") == "/tmp/xdg"):
@@ -276,11 +448,12 @@ def _private_display():
 
 
 class Wayland:
-    def __init__(self, private=False, read_only=False):
+    def __init__(self, private=False, read_only=False, remember=None):
         if private and not _private_display():
             raise RuntimeError("private compositor requires an isolated test guest")
         self.private = private
         self.read_only = read_only
+        self.consent = _Consent(remember) if remember else None
         self.session = None
         self.pixels = None
         self.shown = False
@@ -292,8 +465,9 @@ class Wayland:
         info = dict(backend="mutter-test" if self.private else "wayland")
         if self.pixels:
             info.update(width=self.pixels[0], height=self.pixels[1])
+        info.update(self.notes())
         if self.session:
-            self._pump()
+            _pump()
             ready = not self.session.closed
             return dict(info, capture=ready, input=ready and not self.read_only,
                         authorization="active" if ready else "closed")
@@ -312,11 +486,9 @@ class Wayland:
         return dict(info, capture=ready, input=ready and not self.read_only,
                     authorization="consent required" if ready else "unavailable")
 
-    @staticmethod
-    def _pump():
-        for _ in range(64):
-            if not GLib.MainContext.default().iteration(False):
-                break
+    def notes(self):
+        error = self.consent and self.consent.error
+        return {"consent_error": error} if error else {}
 
     def _active(self, *, connect=False):
         if self.session is None:
@@ -324,11 +496,12 @@ class Wayland:
                 raise RuntimeError("take a screenshot before input")
             _need_gstreamer()
             try:
-                self.session = (_Mutter if self.private else _Portal)(self.read_only)
+                self.session = (_Mutter(self.read_only) if self.private
+                                else _Portal(self.read_only, self.consent))
             except (GLib.Error, KeyError, TypeError):
                 raise RuntimeError("Wayland desktop session unavailable") from None
             self.shown = False
-        self._pump()
+        _pump()
         if self.session.closed:
             raise RuntimeError("the screen is no longer shared, release and take a screenshot to ask again")
         return self.session
@@ -406,57 +579,76 @@ class Wayland:
             raise ValueError(f"unknown key {name!r}, use an XKB name such as Return, Page_Down or F5")
         return symbol
 
-    def key(self, name, pressed):
-        self._send("KeyboardKeysym", self._symbol(name), pressed)
+    def _press(self, symbols, hold=0):
+        # A press can arrive even when its acknowledgement does not, so its release comes first here.
+        with contextlib.ExitStack() as up:
+            for symbol in symbols:
+                up.callback(self._send, "KeyboardKeysym", symbol, False)
+                self._send("KeyboardKeysym", symbol, True)
+            time.sleep(hold)
 
-    def chord(self, keys):
+    def chord(self, keys, verify):
         symbols = [self._symbol(name) for name in keys]
         if len(set(symbols)) != len(symbols):
             raise ValueError("duplicate key in chord")
+        strokes = _strokes(symbols)
+        if None in strokes.values():
+            # Mutter would drop the key without a word where the layout in use lacks it.
+            raise ValueError("the keyboard layouts of this session do not all have this with the same keys, "
+                             "click what it is for instead")
+        verify()
         try:
-            with contextlib.ExitStack() as up:
-                for symbol in symbols:
-                    up.callback(self._send, "KeyboardKeysym", symbol, False)
-                    self._send("KeyboardKeysym", symbol, True)
-                time.sleep(.04)
+            self._press(dict.fromkeys(key for symbol in symbols for key in strokes[symbol]), .04)
         except Exception:
             raise RuntimeError("Wayland chord may be partially sent") from None
 
-    def insert(self, text, *, foreground, submit=False, validate=None, deadline=float("inf")):
-        if not self.private or self.read_only or not foreground or not validate:
-            raise ValueError("Mutter insert needs a verified input target")
-        if not text or not all(" " <= char <= "~" for char in text):
-            raise ValueError("Mutter insert takes one line of printable ASCII, for other text use type on an editable control")
+    def _line(self, text):
+        if _sources()[1]:
+            raise ValueError("an input method can rewrite what is typed, use type on an editable control")
+        strokes = _strokes({Gdk.unicode_to_keyval(ord(char)) for char in text})
+        if None in strokes.values():
+            raise ValueError("the keyboard layouts of this session do not all type this with the same keys, "
+                             "use type on an editable control")
+        # A container sees the lights of its host's keyboard.
+        for led in () if self.private else Path("/sys/class/leds").glob("*::capslock/brightness"):
+            if led.read_bytes().strip() != b"0":
+                raise ValueError("Caps Lock is on, so letters would come out wrong")
+        return [strokes[Gdk.unicode_to_keyval(ord(char))] for char in text]
 
-        def tap(symbol):
-            # The press can arrive even when its acknowledgement does not.
-            try:
-                self.key(symbol, True)
-            finally:
-                self.key(symbol, False)
+    def insert(self, text, *, foreground, submit=False, validate=None, deadline=float("inf")):
+        if self.read_only or not foreground or not validate:
+            raise ValueError("insert needs a verified input target")
+        if not text or not all(" " <= char <= "~" for char in text):
+            raise ValueError("insert takes one line of printable ASCII, for other text use type on an editable control")
+        line = self._line(text)
+
+        def check(submit=False):
+            if self._line(text) != line:
+                raise ValueError("the keyboard layout changed")
+            validate(continuing=True, submit=submit)
 
         validate()
         if time.monotonic() >= deadline:
             raise ValueError("insert time budget exhausted before typing")
         try:
-            for start in range(0, len(text), 32):
+            for start in range(0, len(line), 32):
                 if start:
-                    validate(continuing=True)
-                for char in text[start:start + 32]:
+                    check()
+                for symbols in line[start:start + 32]:
                     # Check only between complete down/up pairs.
                     if time.monotonic() >= deadline:
                         raise TimeoutError
-                    tap(char)
-            if submit:
-                time.sleep(.04)
-                validate(continuing=True)
-                if time.monotonic() >= deadline:
-                    raise TimeoutError
+                    self._press(symbols)
+            time.sleep(.04)
+            check(submit)
+            if submit and time.monotonic() >= deadline:
+                raise TimeoutError
         except Exception:
-            raise RuntimeError("text may be partially sent, Return withheld. Inspect the screen") from None
+            raise RuntimeError("text may be partially sent" + (", Return withheld" if submit else "")
+                               + ". Inspect the screen") from None
         if submit:
             try:
-                tap("Return")
+                self._press((Gdk.KEY_Return,))
             except Exception:
                 raise RuntimeError("text sent, Return unconfirmed. Inspect the screen") from None
 
