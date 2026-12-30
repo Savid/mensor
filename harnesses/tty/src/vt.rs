@@ -139,8 +139,10 @@ pub struct Vt {
     text_esc: bool,
     osc: Vec<u8>,
     osc_over: bool,
-    /// The row up to the last mark that a prompt ends there (OSC 133;B).
+    /// The row up to the last mark that a prompt ends there (OSC 133;B), or after the text the mark says is still to
+    /// come (`133;B;next=TEXT`).
     prompt: Option<String>,
+    marked: bool,
     /// Each with where the cursor was.
     oscs: VecDeque<(String, Pos)>,
     /// The rows whose text goes on in the next, having reached the last column.
@@ -184,6 +186,7 @@ impl Vt {
             osc: Vec::with_capacity(256),
             osc_over: false,
             prompt: None,
+            marked: false,
             oscs: VecDeque::with_capacity(OSCS_MAX),
             scrolled: VecDeque::new(),
             scrolled_bytes: 0,
@@ -327,6 +330,16 @@ impl Vt {
         self.prompt.as_ref() == Some(&before) && row.trim_end() == before.trim_end()
     }
 
+    /// Whether a prompt's end was marked since [`Vt::leave_prompt`].
+    pub fn marked(&self) -> bool {
+        self.marked
+    }
+
+    /// Takes note that a line is ended at the prompt.
+    pub fn leave_prompt(&mut self) {
+        self.marked = false;
+    }
+
     /// Whether the program asks for what is pasted to be marked as such.
     pub fn bracketed(&self) -> bool {
         self.bracketed
@@ -448,7 +461,9 @@ impl Vt {
                 self.oscs.remove(title.unwrap_or(0));
             }
             if self.osc == b"133;B" || self.osc.starts_with(b"133;B;") {
-                self.prompt = Some(self.before_cursor());
+                let next = self.osc.strip_prefix(b"133;B;next=").unwrap_or_default();
+                self.prompt = Some(self.before_cursor() + &String::from_utf8_lossy(next));
+                self.marked = true;
             }
             self.oscs
                 .push_back((String::from_utf8_lossy(&self.osc).into_owned(), self.cursor));
@@ -1120,6 +1135,11 @@ mod tests {
         vt.feed(b"\r\nok? ");
         assert!(!vt.at_marked_prompt());
         vt.feed(b"\r\n>>> \x1b]133;B\x1b\\");
+        assert!(vt.at_marked_prompt());
+        // Marked before it is written.
+        vt.feed(b"\r\n\x1b]133;B;next=>>> \x07");
+        assert!(!vt.at_marked_prompt());
+        vt.feed(b">>> ");
         assert!(vt.at_marked_prompt());
     }
 

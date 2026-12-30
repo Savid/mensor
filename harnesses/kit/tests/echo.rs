@@ -111,29 +111,38 @@ fn the_daemon_keeps_its_startup_policy() {
     assert_eq!(run(&["stop"]).0, Some(0));
 }
 
-/// The start time of `pid` in clock ticks since boot, `/proc/<pid>/stat` field 22.
-fn start_time(pid: u64) -> Option<u64> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = &text[text.rfind(')')? + 1..];
-    rest.split_whitespace().nth(19)?.parse().ok()
+/// The arguments of every process that has not exited, as `ps` shows them with `more` options.
+fn processes(more: &str) -> Vec<String> {
+    let out = Command::new("ps")
+        .args([more, "-ww", "-o", "stat=", "-o", "args="])
+        .output()
+        .unwrap();
+    let all = String::from_utf8_lossy(&out.stdout).into_owned();
+    let runs = all
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('Z'));
+    runs.map(str::to_owned).collect()
 }
 
 fn alive(pid: u64) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|t| {
-        t.rfind(')')
-            .is_some_and(|i| !t[i + 1..].trim_start().starts_with('Z'))
-    })
+    !processes(&format!("-p{pid}")).is_empty()
 }
+
+/// A session's own: its daemon, its keeper, and on macOS the job's first process, which runs the daemon.
+const PROCESSES: usize = if cfg!(target_os = "macos") { 3 } else { 2 };
 
 /// How many processes run whose arguments hold `text`.
 fn running(text: &str) -> usize {
-    let all = std::fs::read_dir("/proc").unwrap().flatten();
-    all.filter(|p| {
-        // A process that has exited and is not reaped yet has none.
-        std::fs::read(p.path().join("cmdline"))
-            .is_ok_and(|line| String::from_utf8_lossy(&line).contains(text))
-    })
-    .count()
+    let all = processes("-A");
+    all.iter().filter(|line| line.contains(text)).count()
+}
+
+fn kill(record: &Value, which: &[&str]) {
+    let killed = Command::new("kill")
+        .arg("-KILL")
+        .args(which.iter().map(|which| record[which].to_string()))
+        .status();
+    assert!(killed.unwrap().success());
 }
 
 /// Fails unless `done` comes true within 10 s.
@@ -143,6 +152,13 @@ fn eventually(what: &str, done: impl Fn() -> bool) {
         assert!(std::time::Instant::now() < deadline, "not yet: {what}");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+/// How many processes run with `left` as their last argument.
+fn sleeping(left: &str) -> usize {
+    let left = format!(" {left}");
+    let all = processes("-A");
+    all.iter().filter(|line| line.ends_with(&left)).count()
 }
 
 /// A session whose daemon is stuck in `hang`, with its client waiting in the background, and four processes left by
@@ -165,11 +181,11 @@ impl Wedged {
             .env(
                 "ECHO_HARNESS_HANG",
                 format!(
-                    "cd {}; mkdir scratch; s='sleep {left}'; $s & setsid $s & (setsid $s &)
-                    cp \"$(command -v sleep)\" aaaaaaaaaaaaaaé; setsid ./aaaaaaaaaaaaaaé {left} &
-                    exec setpriv --pdeathsig TERM sh -c '
-                        trap \"sleep 0.1; touch undone; exit\" TERM
-                        touch ready; while :; do sleep 0.01; done'",
+                    "cd {}; mkdir scratch; s='sleep {left}'
+                    setsid() {{ exec perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' \"$@\"; }}
+                    $s & setsid $s & (setsid $s &)
+                    ln -s \"$(command -v sleep)\" aaaaaaaaaaaaaaé; setsid ./aaaaaaaaaaaaaaé {left} &
+                    touch ready; cat; sleep 0.1; touch undone",
                     dir.path().display()
                 ),
             )
@@ -182,7 +198,7 @@ impl Wedged {
             .unwrap();
         let record_path = dir.path().join("daemon.json");
         eventually("the daemon hangs", || {
-            dir.path().join("ready").exists() && running(&format!("\0{left}")) == 4
+            dir.path().join("ready").exists() && sleeping(&left) == 4
         });
         let record = serde_json::from_str(&std::fs::read_to_string(record_path).unwrap()).unwrap();
         Wedged {
@@ -225,11 +241,10 @@ impl Wedged {
 
 impl Drop for Wedged {
     fn drop(&mut self) {
-        // Only the daemon this test started, should a test fail before stop ends it.
-        if alive(self.pid()) && start_time(self.pid()) == self.record["start"].as_u64() {
-            let _ = Command::new("kill")
-                .args(["-KILL", &self.pid().to_string()])
-                .status();
+        // Should a test fail before stop ends it.
+        if self.dir.path().exists() {
+            self.forge(&self.record);
+            self.stop("0");
         }
         let _ = self.client.kill();
         let _ = self.client.wait();
@@ -256,6 +271,13 @@ fn stop_kills_a_wedged_daemon_within_its_timeout() {
             "{left} is still there"
         );
     }
+    // Nor does macOS's launchd have the job that the daemon was.
+    #[cfg(target_os = "macos")]
+    {
+        let jobs = Command::new("/bin/launchctl").arg("list").output().unwrap();
+        let nonce = wedged.record["nonce"].as_str().unwrap();
+        assert!(!String::from_utf8_lossy(&jobs.stdout).contains(nonce));
+    }
     // The client waiting on the hang hears the daemon go.
     assert_ne!(wedged.client.wait().unwrap().code(), Some(0));
 }
@@ -263,10 +285,7 @@ fn stop_kills_a_wedged_daemon_within_its_timeout() {
 #[test]
 fn what_a_daemon_started_ends_with_it_though_it_is_killed() {
     let mut wedged = Wedged::start();
-    let killed = Command::new("kill")
-        .args(["-KILL", &wedged.pid().to_string()])
-        .status();
-    assert!(killed.unwrap().success());
+    kill(&wedged.record, &["pid"]);
     let _ = wedged.client.wait();
     eventually("everything has ended", || wedged.running() == 0);
     assert!(!wedged.dir.path().join("scratch").exists());
@@ -293,13 +312,9 @@ fn what_a_daemon_started_ends_with_it_though_it_is_killed() {
 #[test]
 fn stop_ends_what_was_left_when_the_keeper_was_killed_too() {
     let wedged = Wedged::start();
-    let killed = Command::new("kill")
-        .arg("-KILL")
-        .args(["keeper", "pid"].map(|which| wedged.record[which].to_string()))
-        .status();
-    assert!(killed.unwrap().success());
+    kill(&wedged.record, &["keeper", "pid"]);
     eventually("the daemon has ended", || !alive(wedged.pid()));
-    assert_eq!(running(&wedged.left), 4);
+    assert_eq!(sleeping(&wedged.left), 4);
     let (code, out, _) = wedged.stop("200");
     assert_eq!(code, Some(0), "{out}");
     assert_eq!(running(&wedged.left), 0, "{out}");
@@ -363,6 +378,59 @@ fn a_wait_ends_when_its_caller_goes_or_a_stop_comes() {
 }
 
 #[test]
+fn a_session_inside_another_ends_with_it_and_cleans_up() {
+    let (outer, inner) = (session_dir(), session_dir());
+    let at = inner.path();
+    let mut client = Command::new(echo())
+        .env(
+            "ECHO_HARNESS_HANG",
+            // Its shell is not taken for one of the inner session's processes.
+            format!(
+                "at={}; \"{}\" --dir \"$at\" look; mkdir $at/scratch; touch $at/ready; sleep 60",
+                at.display(),
+                echo().display()
+            ),
+        )
+        .arg("--dir")
+        .arg(outer.path())
+        .arg("hang")
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    eventually("the inner session runs", || at.join("ready").exists());
+    let mine = at.canonicalize().unwrap();
+    let mine = format!("--dir {} ", mine.display());
+    assert_eq!(running(&mine), PROCESSES);
+    let stopped = Command::new(echo())
+        .arg("--dir")
+        .arg(outer.path())
+        .args(["stop", "--timeout", "200"])
+        .output();
+    assert!(stopped.unwrap().status.success());
+    assert_eq!(running(&mine), 0);
+    assert!(!at.join("scratch").exists() && !at.join("daemon.json").exists());
+    client.wait().unwrap();
+}
+
+#[test]
+fn a_daemon_whose_keeper_is_killed_ends_and_cleans_up() {
+    let dir = session_dir();
+    let looked = Command::new(echo())
+        .arg("--dir")
+        .arg(dir.path())
+        .arg("look")
+        .status();
+    assert!(looked.unwrap().success());
+    let record = std::fs::read_to_string(dir.path().join("daemon.json")).unwrap();
+    let record: Value = serde_json::from_str(&record).unwrap();
+    kill(&record, &["keeper"]);
+    eventually("the daemon has ended", || {
+        !alive(record["pid"].as_u64().unwrap())
+    });
+    assert!(!dir.path().join("daemon.json").exists());
+}
+
+#[test]
 fn another_process_of_the_user_reads_neither_the_environment_nor_the_policy() {
     let dir = session_dir();
     let word = format!("hunter{}", std::process::id());
@@ -370,26 +438,33 @@ fn another_process_of_the_user_reads_neither_the_environment_nor_the_policy() {
     std::fs::write(&policy, format!(r#"{{"deny":["{word}"]}}"#)).unwrap();
     let run = |args: &[&str]| {
         let mut command = Command::new(echo());
+        command.env("ECHO_KEY", &word);
         command.arg("--dir").arg(dir.path()).args(args);
         command.output().unwrap().status.code()
     };
     let policy = format!("@{}", policy.display());
     assert_eq!(run(&["--policy", &policy, "say", &word]), Some(64));
-    let mut closed = 0;
-    for process in std::fs::read_dir("/proc").unwrap().flatten() {
-        let line = std::fs::read(process.path().join("cmdline")).unwrap_or_default();
-        let line = String::from_utf8_lossy(&line);
-        assert!(!line.contains(&word), "{line}");
-        if line.contains(dir.path().to_str().unwrap()) {
-            let read = std::fs::read(process.path().join("environ"));
-            assert_eq!(
-                read.unwrap_err().kind(),
-                std::io::ErrorKind::PermissionDenied
-            );
-            closed += 1;
+    let mine = dir.path().canonicalize().unwrap();
+    let mine = mine.to_str().unwrap();
+    // With what `ps` shows of each environment, where it can.
+    let shown = processes(if cfg!(target_os = "macos") {
+        "-AE"
+    } else {
+        "-A"
+    });
+    let own: Vec<_> = shown.iter().filter(|line| line.contains(mine)).collect();
+    assert_eq!(own.len(), PROCESSES, "{own:#?}");
+    assert!(!shown.iter().any(|line| line.contains(&word)), "{own:#?}");
+    #[cfg(target_os = "linux")]
+    {
+        let record = std::fs::read_to_string(dir.path().join("daemon.json")).unwrap();
+        let record: Value = serde_json::from_str(&record).unwrap();
+        for which in ["pid", "keeper"] {
+            let read = std::fs::read(format!("/proc/{}/environ", record[which]));
+            let error = read.unwrap_err().kind();
+            assert_eq!(error, std::io::ErrorKind::PermissionDenied);
         }
     }
-    assert_eq!(closed, 2, "the daemon and its keeper");
     assert_eq!(run(&["stop"]), Some(0));
 }
 
@@ -426,6 +501,7 @@ fn a_daemon_ends_with_its_directory_even_while_a_request_holds_it() {
 fn a_daemon_that_cannot_open_is_reported_at_once() {
     let dir = session_dir();
     // On a full disk, no log keeps why.
+    #[cfg(target_os = "linux")]
     std::os::unix::fs::symlink("/dev/full", dir.path().join("log")).unwrap();
     let began = std::time::Instant::now();
     let out = Command::new(echo())
@@ -442,5 +518,6 @@ fn a_daemon_that_cannot_open_is_reported_at_once() {
         said.contains("the daemon did not start: echo-harness: told not to open"),
         "{said}"
     );
-    assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
+    // Not after the 10 s a start may take.
+    assert!(took < std::time::Duration::from_secs(9), "took {took:?}");
 }

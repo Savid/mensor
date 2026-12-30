@@ -102,11 +102,13 @@ impl Harness for Echo {
         match command {
             "look" => self.reply(Reason::Done, "", trace),
             "hang" => {
-                let _ = std::process::Command::new("sh")
+                // Its standard input ends with the daemon.
+                let _script = std::process::Command::new("sh")
                     .arg("-c")
                     .arg(std::env::var_os("ECHO_HARNESS_HANG").unwrap_or_default())
+                    .stdin(std::process::Stdio::piped())
                     .process_group(0)
-                    .status();
+                    .spawn();
                 loop {
                     std::thread::sleep(Duration::from_hours(1));
                 }

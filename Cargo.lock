@@ -623,6 +623,8 @@ dependencies = [
 name = "harness-kit"
 version = "0.1.0"
 dependencies = [
+ "coalition",
+ "nix",
  "rustix",
  "serde",
  "serde_json",

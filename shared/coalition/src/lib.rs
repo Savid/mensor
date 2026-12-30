@@ -361,10 +361,10 @@ impl Orphan {
     ///
     /// # Errors
     ///
-    /// When the folder is gone or cannot be locked.
+    /// When the folder is gone, or a [`clear`] is ending the job already.
     pub fn adopt(folder: &Path) -> io::Result<Self> {
         let lock = OpenOptions::new().write(true).open(folder.join("lock"))?;
-        lock.lock()?;
+        lock.try_lock()?;
         Ok(Self {
             folder: folder.to_owned(),
             _lock: lock,
@@ -488,8 +488,8 @@ impl Sweep {
 
 /// Kills what `find` finds, and waits for as many as it says to end by
 /// themselves, until two looks in a row find nothing: a process that
-/// forked during the first may have left a child the list did not have. What may not be killed is told once nothing else is
-/// left.
+/// forked during the first may have left a child the list did not have. What
+/// may not be killed is told once nothing else is left.
 fn until_none(
     deadline: Instant,
     mut find: impl FnMut() -> io::Result<(Vec<Process>, usize)>,

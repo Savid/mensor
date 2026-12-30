@@ -66,9 +66,11 @@ its policy in it. mensor never looks for a daemon or signals one.
 
 A harness runs as the hand's user, in the hand's directory, with a cleared
 environment: `PATH`, `HOME`, the locale, a few more and Android's own, and
-only what `--harness-env` names besides. The hand's token and model keys
-are never among them, for `schema`, requests or `stop`, and so never in
-the daemon it starts.
+only what `--harness-env` names besides. The hand's token and model keys are
+never among them, for `schema`, requests or `stop`, and so never in the
+daemon it starts. On macOS that daemon is a launchd job, as a hand's
+commands are, with what [the contract](../harnesses/kit/HARNESS.md) says it
+cannot end.
 
 Its policy, such as which apps it may not reach, is the hand's. It
 is given with `--policy` on every run, the daemon starts under it and

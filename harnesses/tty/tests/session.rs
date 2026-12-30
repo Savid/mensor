@@ -184,7 +184,7 @@ fn run_does_not_answer_a_question() {
     // One of the shell's own, with a line editor, looks much like a prompt.
     s.start_bash();
     for asks in ["read -e -p 'Delete? ' a", "if true; then"] {
-        s.call(&["run", asks]);
+        s.call(&["run", "--timeout_ms", "3000", asks]);
         let (code, r) = s.call(&["run", "ls"]);
         assert_eq!(code, 64, "{asks}: {r}");
         s.call(&["send", "\\x03"]);
@@ -195,7 +195,7 @@ fn run_does_not_answer_a_question() {
         "bash -c \"read -n1 -p 'Delete? ' x\"",
         r#"bash -c 'printf "\e[?1049h\e[?2004h"; read -n1; printf "\e[?2004l\e[?1049l"'"#,
     ] {
-        s.call(&["run", program]);
+        s.call(&["run", "--timeout_ms", "3000", program]);
         let (code, r) = s.call(&["run", "ls"]);
         assert_eq!(code, 64, "{program}: {r}");
         s.call(&["send", "x\\r"]);
@@ -222,8 +222,16 @@ fn a_guarded_prompt_that_is_slow_to_come_is_waited_for() {
     let s = Session::new();
     s.start_bash();
     let asks = "bash -c 'read a; sleep 0.5; read -p \"Overwrite? \" b; echo b=$b'\\rfirst\\ry\\r";
-    let (_, r) = s.call(&["send", "--guard", "Overwrite", asks]);
-    assert_eq!(reason(&r), "guard", "{r}");
+    let (_, r) = s.call(&["send", "--timeout_ms", "5000", "--guard", "Overwrite", asks]);
+    if cfg!(target_os = "macos") {
+        // Nothing shows that the program asks for the second line, which could answer a question.
+        assert!(
+            detail(&r).ends_with("sent 1 of 3 lines, and not the rest"),
+            "{r}"
+        );
+    } else {
+        assert_eq!(reason(&r), "guard", "{r}");
+    }
     assert!(!view(&r).contains("b=y"), "{r}");
 }
 
@@ -267,8 +275,13 @@ fn a_command_that_waits_for_input_is_told_from_one_that_works() {
             // The rest of a command.
             ("if true; then", "keys", "fi\\x03"),
         ] {
-            let (_, r) = s.call(&["run", line]);
-            assert_eq!(reason(&r), "changed", "{line}: {r}");
+            // macOS shows only that a line is hidden.
+            let (why, waiting) = match waiting {
+                "line" | "keys" if cfg!(target_os = "macos") => ("bound", "unknown"),
+                seen => ("changed", seen),
+            };
+            let (_, r) = s.call(&["run", "--timeout_ms", "3000", line]);
+            assert_eq!(reason(&r), why, "{line}: {r}");
             assert_eq!(r["facts"]["waiting"], waiting, "{line}: {r}");
             assert_eq!(r["facts"]["at_prompt"], false, "{line}: {r}");
             let (_, r) = s.call(&["send", answer]);
@@ -276,13 +289,22 @@ fn a_command_that_waits_for_input_is_told_from_one_that_works() {
         }
         let (_, r) = s.call(&["run", "--timeout_ms", "700", "sleep 1; (exit 3)"]);
         assert_eq!(reason(&r), "bound", "{r}");
-        assert!(r["facts"]["waiting"].is_null(), "{r}");
+        let waiting = &r["facts"]["waiting"];
+        if cfg!(target_os = "macos") {
+            assert_eq!(waiting, "unknown", "{r}");
+        } else {
+            assert!(waiting.is_null(), "{r}");
+        }
         let (_, r) = s.call(&["wait", "--ready"]);
         assert_eq!(detail(&r), "exit 3", "{r}");
     }
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS does not show what a program waits for"
+)]
 fn what_a_program_does_with_its_terminal_is_not_always_a_question() {
     let s = Session::new();
     s.start_bash();
@@ -368,12 +390,13 @@ fn a_paste_goes_whole_to_a_program_that_tells_it_from_typing() {
     assert_eq!(sent.count(), 2, "{r}");
     // To any other it is typed, at once, but with a guard line by line: one of them could answer a question.
     let got = s.path("got");
-    s.call(&["run", &format!("cat > {}", got.display())]);
+    let cat = format!("cat > {}", got.display());
+    s.call(&["run", "--timeout_ms", "3000", &cat]);
     let lines = "line\n".repeat(200);
     let (_, r) = s.call(&["send", "--timeout_ms", "3000", "--paste", &lines, "\\x04"]);
     assert_eq!(reason(&r), "done", "{r}");
     assert_eq!(std::fs::read_to_string(got).unwrap(), lines);
-    s.call(&["run", "bash --norc --noediting"]);
+    s.call(&["run", "--timeout_ms", "3000", "bash --norc --noediting"]);
     let asks = "read -p 'Sure? ' x\necho \"answered $x\"\n";
     let (_, r) = s.call(&["send", "--guard", "sure", "--paste", asks, "\\r"]);
     assert_eq!(reason(&r), "guard", "{r}");
@@ -525,9 +548,9 @@ fn run_adds_nothing_to_keys_typed_ahead_of_the_prompt() {
     let (_, r) = s.call(&["run", "echo hi"]);
     assert_eq!(detail(&r), "exit 0", "{r}");
     // Nor does one that writes after a question was answered.
-    s.call(&["run", "(sleep 0.7; echo $((40+3)) up) &"]);
-    s.call(&["run", "read x"]);
-    s.call(&["send", "y\\r"]);
+    s.call(&["run", "(sleep 2; echo $((40+3)) up) &"]);
+    s.call(&["run", "--timeout_ms", "300", "read x"]);
+    s.call(&["send", "--quiet_ms", "10", "y\\r"]);
     let (_, r) = s.call(&["wait", "--text", "43 up"]);
     assert_eq!(reason(&r), "done", "{r}");
     let (_, r) = s.call(&["run", "echo hi"]);
@@ -552,13 +575,16 @@ fn a_prompt_the_users_own_hook_writes_each_time_is_still_marked() {
         let (_, r) = s.call(&["run", "false"]);
         assert_eq!(detail(&r), "exit 1", "{r}");
         assert!(view(&r).contains("<1>"), "{r}");
-        // A shell it starts is not taken for this one, though it may inherit its prompt.
-        let (_, r) = s.call(&["run", &format!("export PS1; {shell} {plain}")]);
-        assert_eq!(reason(&r), "changed", "{r}");
-        let (_, r) = s.call(&["run", "(exit 9)"]);
-        assert_eq!(r["facts"]["last_exit"]["value"], 1, "{r}");
+        // A shell it starts is not taken for this one, though it may inherit its prompt. macOS does not show that a
+        // zsh, which inherits no mark with it, is at one.
+        if !cfg!(target_os = "macos") || shell == "bash" {
+            let (_, r) = s.call(&["run", &format!("export PS1; {shell} {plain}")]);
+            assert_eq!(reason(&r), "changed", "{r}");
+            let (_, r) = s.call(&["run", "(exit 9)"]);
+            assert_eq!(r["facts"]["last_exit"]["value"], 1, "{r}");
+            s.call(&["send", "\\x04"]);
+        }
         // Nor is what another program marks.
-        s.call(&["send", "\\x04"]);
         let (_, r) = s.call(&["run", r"printf '\033]133;D;5\007\033]133;B\007'; false"]);
         assert_eq!(detail(&r), "exit 1", "{r}");
     }
@@ -579,6 +605,10 @@ fn commands_are_told_after_the_startup_files_are_read_again() {
             "PS1='> '\nmine() { :; }\nzle -N zle-line-init mine\n",
         ),
     ] {
+        // macOS's bash, before 5.1, has one hook, and here the user's own takes its place.
+        if cfg!(target_os = "macos") && rc.contains("PROMPT_COMMAND=true") {
+            continue;
+        }
         let s = Session::new();
         std::fs::write(s.path(&format!("home/.{shell}rc")), rc).unwrap();
         s.call(&["start", shell]);
@@ -598,6 +628,11 @@ fn run_takes_its_line_as_it_is() {
         std::fs::write(s.path("home/.zshrc"), "bindkey -s x rewritten\n").unwrap();
         s.call(&["start", shell]);
         let (_, r) = s.call(&["run", "cat <<'E'\n\tx\nE\n(exit 5)"]);
+        // macOS's bash, before 5.1, takes no paste.
+        if cfg!(target_os = "macos") && shell == "bash" {
+            assert_eq!(reason(&r), "refused", "{r}");
+            continue;
+        }
         assert_eq!(detail(&r), "exit 5", "{r}");
         assert!(view(&r).contains("\n        x\n"), "{r}");
     }
@@ -713,24 +748,21 @@ fn any_program_and_its_end() {
 #[test]
 fn a_program_gets_the_signals_its_launcher_ignored_at_their_defaults() {
     let s = Session::new();
-    // As under nohup, or a shell that traps ^C: the daemon the client starts inherits both ignored.
-    let out = Command::new("sh")
-        .args(["-c", "trap '' HUP INT; exec \"$0\" \"$@\""])
-        .arg(BIN)
-        .env("HOME", s.path("home"))
-        .arg("--dir")
-        .arg(s.path("s"))
-        .args(["--json", "start", "grep", "SigIgn", "/proc/self/status"])
-        .output()
-        .unwrap();
-    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let ignored = view(&r)
-        .trim()
-        .strip_prefix("SigIgn:")
-        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
-        .unwrap_or_else(|| panic!("{r}"));
-    // Bit n-1 is signal n: SIGHUP is 1, SIGINT 2.
-    assert_eq!(ignored & 0b11, 0, "{r}");
+    for (signal, status) in [("HUP", 129), ("INT", 130)] {
+        // As under nohup, or a shell that traps ^C: the daemon the client starts inherits both ignored.
+        let out = Command::new("sh")
+            .args(["-c", "trap '' HUP INT; exec \"$0\" \"$@\""])
+            .arg(BIN)
+            .env("HOME", s.path("home"))
+            .arg("--dir")
+            .arg(s.path("s"))
+            .args(["--json", "start", "sh", "-c"])
+            .arg(format!("kill -{signal} $$; echo ignored"))
+            .output()
+            .unwrap();
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["facts"]["exit_status"], status, "{r}");
+    }
 }
 
 #[test]
@@ -748,7 +780,7 @@ fn start_jobs(s: &Session) -> Vec<String> {
     s.start_bash();
     let (_, r) = s.call(&[
         "run",
-        "sleep 100 & a=$!; sleep 101 & disown; b=$!; nohup sleep 102 >/dev/null 2>&1 & c=$!; echo pids=$a,$b,$c",
+        "sleep 100 & a=$! ; sleep 101 & disown; b=$! ; nohup sleep 102 >/dev/null 2>&1 & c=$! ; echo pids=$a,$b,$c",
     ]);
     let pids: Vec<String> = view(&r)
         .lines()
@@ -764,8 +796,9 @@ fn start_jobs(s: &Session) -> Vec<String> {
 fn assert_ended(pids: &[String]) {
     std::thread::sleep(Duration::from_millis(200));
     for pid in pids {
-        let alive = std::fs::read_to_string(Path::new("/proc").join(pid).join("stat"))
-            .is_ok_and(|stat| !stat.contains(") Z "));
+        let state = Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
+        let state = String::from_utf8(state.unwrap().stdout).unwrap();
+        let alive = !state.is_empty() && !state.starts_with('Z');
         assert!(!alive, "job {pid} outlived stop");
     }
 }

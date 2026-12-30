@@ -18,8 +18,8 @@ path = "src/main.rs"
 [dependencies]
 harness-kit.workspace = true
 # The pseudo-terminal, poll, the window size and process-group signals, without `unsafe`.
-rustix = { workspace = true, features = ["std", "event", "fs", "process", "pty", "termios"] }
-# signal(2) between fork and exec, which rustix offers only as unstable runtime API.
+rustix = { workspace = true, features = ["std", "event", "fs", "process", "pty", "stdio", "termios"] }
+# signal(2) between fork and exec, which rustix offers only as unstable runtime API, and Linux's call numbers.
 libc = "0.2.191"
 serde.workspace = true
 # How many columns a character takes.
