@@ -131,7 +131,7 @@ test-mensor-harness: ## mensor-harness running a real mensor deployment with a t
 	cargo test --locked -p mensor-harness --test serve -- --ignored
 
 .PHONY: test-macos
-test-macos: test-macos-commands ## What needs a Mac: the hand's commands, and desktop-harness's display-free Swift tests
+test-macos: test-macos-commands test-macos-harnesses ## What needs a Mac: the hand's commands, harness-kit and tty-harness on it, and desktop-harness's display-free Swift tests
 	xcrun swiftc --version
 	harnesses/desktop/macos/build.sh target/macos
 
@@ -142,6 +142,11 @@ test-macos-commands:
 	cargo test -p coalition --locked
 	cargo test -p mensor-hand-host --lib --locked commands
 	cargo test -p mensor --test run --locked a_signal_stops
+
+.PHONY: test-macos-harnesses
+test-macos-harnesses:
+	cargo clippy -p harness-kit -p tty-harness --all-targets --locked -- -D warnings
+	cargo test -p harness-kit -p tty-harness --locked
 
 .PHONY: test-desktop
 test-desktop: ## Exercise desktop-harness on disposable Wayland and X11 desktops in Docker

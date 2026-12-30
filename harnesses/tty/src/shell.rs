@@ -1,6 +1,7 @@
-//! Shell integration: a startup file that has Python's REPL mark its prompt, and, for bash and zsh, startup files that optionally load the user's own and then mark the prompt and each
-//! command with the semantic-prompt sequences (OSC 133) and report the working directory (OSC 7). The marks tell the
-//! harness exactly when a command started and ended, and its exit status.
+//! Shell integration: a startup file that has Python's REPL mark its prompt, and, for bash and zsh, startup files that
+//! optionally load the user's own and then mark the prompt and each command with the semantic-prompt sequences (OSC 133)
+//! and report the working directory (OSC 7). The marks tell the harness exactly when a command started and ended, and its
+//! exit status.
 
 use std::path::Path;
 
@@ -22,8 +23,9 @@ pub enum Mark {
     PromptStart(u32, Option<i32>),
     /// That prompt ends and input begins (`133;B;PID`).
     PromptEnd(u32),
-    /// The command line was accepted and runs (`133;C`).
-    CommandStart,
+    /// The command line was accepted and runs (`133;C`), or, with a number (`133;C;N`), this is how many have by a
+    /// prompt.
+    CommandStart(Option<u64>),
     /// The command ended (`133;D`).
     CommandEnd,
     /// The working directory (`7;file://host/path`).
@@ -45,7 +47,9 @@ pub fn mark(osc: &str, key: &str) -> Option<Mark> {
                     parts.next()?.parse().ok(),
                 )),
                 "B" => Some(Mark::PromptEnd(parts.next()?.parse().ok()?)),
-                "C" => Some(Mark::CommandStart),
+                "C" => Some(Mark::CommandStart(
+                    parts.next().and_then(|n| n.parse().ok()),
+                )),
                 "D" => Some(Mark::CommandEnd),
                 _ => None,
             }
@@ -171,12 +175,15 @@ const BASH_CLEAN: &str = "unset HISTFILE PS0 PROMPT_COMMAND\nPS1='$ '\n";
 /// The prompt is marked again before each is shown, as the user's own hook may write it anew every time. bash gives it the
 /// command's status whatever the hooks did, and only at its start, before a command in the prompt changes it. From bash 5.1
 /// on, startup files that are read again set the first hook of the array only: so this one goes last. A shell started from
-/// an older one, which has none of the functions, does not inherit the hooks.
+/// an older one, which has none of the functions, does not inherit the hooks. Before bash 4.4 there is no `PS0` to mark a
+/// command's start, so each prompt says how many the shell has counted (`\#`).
 const BASH_MARKS: &str = r#"__tty_harness_prompt() {
   printf '\033]133;D;KEY\007\033]7;file://%s%s\007' "${HOSTNAME:-}" "${PWD//%/%25}"
   [[ $PS0 == *KEY* ]] || PS0='\033]133;C;KEY\007'"$PS0"
-  [[ $PS1 == *KEY* ]] || PS1='\[\033]133;A;$$;$?;KEY\007\]'"$PS1"'\[\033]133;B;$$;KEY\007\]'
+  [[ $PS1 == *KEY* ]] || PS1=$__tty_harness_count'\[\033]133;A;$$;$?;KEY\007\]'"$PS1"'\[\033]133;B;$$;KEY\007\]'
 }
+__tty_harness_count=
+if ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 404)); then __tty_harness_count='\[\033]133;C;\#;KEY\007\]'; fi
 if ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 501)); then
   PROMPT_COMMAND=("${PROMPT_COMMAND[@]:-}" __tty_harness_prompt)
 else
@@ -196,8 +203,10 @@ __tty_harness_user="${ZDOTDIR:-}"; export ZDOTDIR="$__tty_harness_zdotdir"
 "#;
 const ZSH_PROFILE: &str = r#"if [[ -f "${__tty_harness_user:-$HOME}/.zprofile" ]]; then source "${__tty_harness_user:-$HOME}/.zprofile"; fi
 "#;
-/// From here on the shell, and any it starts, has the user's folder and not the session's.
+/// From here on the shell, and any it starts, has the user's folder and not the session's. macOS's own startup file has put
+/// the history in the session's by now.
 const ZSH_USER: &str = r#"if [[ -n "$__tty_harness_user" ]]; then ZDOTDIR="$__tty_harness_user"; else unset ZDOTDIR; fi
+if [[ "$HISTFILE" == "$__tty_harness_zdotdir"/* ]]; then HISTFILE="${ZDOTDIR:-$HOME}/${HISTFILE:t}"; fi
 if [[ -f "${ZDOTDIR:-$HOME}/.zshrc" ]]; then source "${ZDOTDIR:-$HOME}/.zshrc"; fi
 "#;
 const ZSH_CLEAN: &str = "unset HISTFILE ZDOTDIR\nPS1='$ '\n";
@@ -216,10 +225,11 @@ zmodload zsh/zle && autoload -Uz add-zle-hook-widget
 pub const PYTHON_STARTUP: &str = "PYTHONSTARTUP";
 /// The variable that hands that file the user's own.
 pub const USER_PYTHON_STARTUP: &str = "TTY_HARNESS_PYTHONSTARTUP";
-/// Python's REPL marks no prompt, so its first is given a mark at its end, after the user's own startup file. What Python
-/// starts has the user's variable again.
+/// Python's REPL marks no prompt, so its first is given a mark, after the user's own startup file. The mark goes before
+/// the prompt and says what that shows, without its colours: macOS's line editor, libedit, writes one at the end there
+/// too. What Python starts has the user's variable again.
 const PYTHON: &str = r#"def _tty_harness():
-    import os, sys
+    import os, re, sys
     user = os.environ.pop("TTY_HARNESS_PYTHONSTARTUP", "")
     os.environ.pop("PYTHONSTARTUP", None)
     if user:
@@ -229,7 +239,9 @@ const PYTHON: &str = r#"def _tty_harness():
         exec(code, globals())
     prompt = getattr(sys, "ps1", ">>> ")
     if isinstance(prompt, str):
-        sys.ps1 = prompt + "\1\33]133;B\7\2"
+        hidden = r"\x01[^\x02]*\x02|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x1f]"
+        shown = re.sub(hidden, "", prompt.rpartition("\n")[2])
+        sys.ps1 = "\1\33]133;B;next=" + shown + "\7\2" + prompt
 try:
     _tty_harness()
 finally:
@@ -282,6 +294,8 @@ mod tests {
         assert_eq!(mark("133;A;42;127;k1"), start(Some(127)));
         assert_eq!(mark("133;A;42;;k1"), start(None));
         assert_eq!(mark("133;B;42;k1"), Some(Mark::PromptEnd(42)));
+        assert_eq!(mark("133;C;k1"), Some(Mark::CommandStart(None)));
+        assert_eq!(mark("133;C;7;k1"), Some(Mark::CommandStart(Some(7))));
         // Another program's.
         assert_eq!(mark("133;D;0"), None);
         assert_eq!(mark("133;B;42;k2"), None);

@@ -28,7 +28,7 @@ use serde::Serialize;
 
 use crate::grid::{COLS_MAX, COLS_MIN, Pos, ROWS_MAX, ROWS_MIN};
 use crate::guard::Guards;
-use crate::pty::{Got, Input, Pty};
+use crate::pty::{Got, Input, Pty, Waits};
 use crate::shell::{Mark, Shell};
 use crate::vt::Vt;
 
@@ -69,6 +69,8 @@ const COLS_DEFAULT: u64 = 100;
 const CUT: &str = "the program took";
 /// The detail of an action that waited, when whoever asked no longer does.
 const OVER: &str = "the wait was cut short, as its caller has gone or a stop waits";
+/// What a detail ends with when it cannot say whether the program works or waits.
+const UNSEEN: &str = "; whether it works or waits for more cannot be seen here";
 /// Bytes read from the terminal at a time.
 const READ_CHUNK: usize = 16 * 1024;
 
@@ -86,6 +88,8 @@ struct Program {
     /// a line of them at once, and otherwise the cursor is past `input`, the column the prompt ended at.
     ahead: bool,
     input: u16,
+    /// How many commands an old bash has counted.
+    count: Option<u64>,
     last_exit: Known<i32>,
     cwd: Known<String>,
     title: Known<String>,
@@ -172,8 +176,18 @@ impl Program {
     fn at_marked_prompt(&self) -> bool {
         // The rest of a command that an integrated shell asks for may look like its prompt.
         let other = self.shell.is_none() || !self.pty.foreground();
-        let takes = matches!(self.pty.waiting(), Some(Input::Keys | Input::Line));
+        let takes = matches!(self.waiting(), Waits::For(Input::Keys | Input::Line));
         other && takes && self.vt.at_marked_prompt()
+    }
+
+    /// What the program is seen to wait for. A prompt that it marks shows that where the system does not.
+    fn waiting(&self) -> Waits {
+        match self.pty.waiting() {
+            Waits::Unknown if self.vt.marked() && self.vt.at_marked_prompt() => {
+                self.pty.takes().map_or(Waits::Unknown, Waits::For)
+            }
+            seen => seen,
+        }
     }
 }
 
@@ -386,8 +400,12 @@ impl Session<'_> {
 
     /// Whether the action only waits by now, and nobody waits for it any more.
     fn abandoned(&self) -> bool {
-        matches!(self.mode, Mode::Wait(_) | Mode::Command { started: true })
-            && caller::wait(Duration::ZERO)
+        let waits = match self.mode {
+            Mode::Wait(_) => true,
+            Mode::Command { .. } => self.sent > 0,
+            _ => false,
+        };
+        waits && caller::wait(Duration::ZERO)
     }
 
     fn at(&self) -> u64 {
@@ -422,7 +440,17 @@ impl Session<'_> {
                     self.p.phase = Phase::Prompt;
                     self.p.input = pos.x;
                 }
-                Mark::CommandStart => {
+                // A prompt that is drawn again says the same number.
+                Mark::CommandStart(Some(count))
+                    if self
+                        .p
+                        .count
+                        .replace(*count)
+                        .is_none_or(|last| last == *count) =>
+                {
+                    continue;
+                }
+                Mark::CommandStart(_) => {
                     self.p.phase = Phase::Running;
                     trace.push("command", "started");
                 }
@@ -492,7 +520,10 @@ impl Session<'_> {
                     wait_until = quiet.map_or(over, |q| now + q).min(until);
                 }
                 Got::Nothing if Instant::now() < wait_until => {
-                    obs.waiting = self.p.pty.waiting().filter(|input| self.heeds(*input));
+                    obs.waiting = match self.p.waiting() {
+                        Waits::For(input) if self.heeds(input) => Some(input),
+                        _ => None,
+                    };
                     // A line editor may draw its prompt again before it runs the line, so this counts once output rests.
                     obs.quiet = matches!(self.mode, Mode::Command { .. }) && self.p.prompted();
                     if obs.waiting.is_some() || obs.quiet {
@@ -541,7 +572,7 @@ impl Env for Session<'_> {
         obs.open = guarded.then(|| self.p.prompt());
         obs.asks = !self.guards.is_empty()
             && obs.quiet
-            && (self.p.prompted() || self.p.pty.waiting().is_some());
+            && (self.p.prompted() || matches!(self.p.waiting(), Waits::For(_)));
         Ok(obs)
     }
 
@@ -556,6 +587,9 @@ impl Env for Session<'_> {
                 let line = keys.ends_with(b"\r") || keys.ends_with(b"\n");
                 let running = self.p.phase != Phase::Prompt || self.p.typed == Typed::Line;
                 self.p.ahead = running;
+                if line {
+                    self.p.vt.leave_prompt();
+                }
                 self.p.typed = if line || self.p.typed == Typed::Line {
                     Typed::Line
                 } else {
@@ -601,7 +635,7 @@ impl Env for Session<'_> {
         }
         for mark in &after.marks {
             match (&mut self.mode, mark) {
-                (Mode::Command { started }, Mark::CommandStart) => *started = true,
+                (Mode::Command { started }, Mark::CommandStart(_)) => *started = true,
                 (Mode::Command { started: true }, Mark::PromptEnd(_)) => {
                     return Verdict::Stop(Reason::Done, self.p.exit());
                 }
@@ -679,14 +713,12 @@ struct Facts<'a> {
     /// The program's exit status once it has ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     exit_status: Option<i32>,
-    /// Whether the terminal is the program's controlling terminal.
-    ctty: bool,
     cursor: Cursor,
     /// The integrated shell, if the program is one.
     shell: Option<Shell>,
     at_prompt: bool,
-    /// What the program is seen to wait for. None when it works on, or when that cannot be seen.
-    waiting: Option<Input>,
+    /// What the program is seen to wait for.
+    waiting: Waits,
     /// The last command's exit status, from the shell's marks.
     last_exit: &'a Known<i32>,
     cwd: &'a Known<String>,
@@ -724,12 +756,12 @@ fn tell_working(program: Option<&Program>, reply: &mut Reply) {
     if reply.reason() == Reason::Done
         && let Some(p) = program
         && !p.prompted()
-        && p.pty.waiting().is_none()
     {
-        reply
-            .stopped
-            .detail
-            .push_str("; the program is not seen to wait for more, so it may still be working");
+        reply.stopped.detail.push_str(match p.waiting() {
+            Waits::For(_) => "",
+            Waits::No => "; the program is not seen to wait for more, so it may still be working",
+            Waits::Unknown => UNSEEN,
+        });
     }
 }
 
@@ -743,7 +775,10 @@ impl Tty {
         };
         let status = p.pty.status();
         let at_prompt = status.is_none() && (p.prompted() || p.at_marked_prompt());
-        let waiting = p.pty.waiting().filter(|_| status.is_none());
+        let waiting = match status {
+            None => p.waiting(),
+            Some(_) => Waits::No,
+        };
         // What nobody is told is told by the next reply. Asked last, as those looks take a while.
         if caller::gone() {
             return Reply::new(reason, detail);
@@ -755,7 +790,6 @@ impl Tty {
         let facts = Facts {
             running: status.is_none(),
             exit_status: status,
-            ctty: p.pty.ctty,
             cursor: Cursor {
                 row: p.vt.cursor().y,
                 col: p.vt.cursor().x,
@@ -929,6 +963,7 @@ impl Tty {
             typed: Typed::Nothing,
             ahead: false,
             input: 0,
+            count: None,
             last_exit: Known::Unknown,
             cwd: Known::Unknown,
             title: Known::Unknown,
@@ -1178,6 +1213,11 @@ impl Tty {
             reply.stopped.detail = format!(
                 "ran out of time: {text:?} did not come again after an earlier reply showed it"
             );
+        } else if ran_out(&reply)
+            && target.ready
+            && let Some(Waits::Unknown) = self.program.as_ref().map(Program::waiting)
+        {
+            reply.stopped.detail.push_str(UNSEEN);
         }
         reply
     }

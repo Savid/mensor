@@ -24,6 +24,12 @@ rustix = { workspace = true, features = ["std", "process", "thread", "event", "f
 serde.workspace = true
 serde_json.workspace = true
 
+# On macOS the daemon is a launchd job, and what it starts is found by its coalition. kqueue, which stands in for epoll,
+# inotify and pidfd there, and a socket's peer's pid are safe in nix and not in rustix.
+[target.'cfg(target_os = "macos")'.dependencies]
+coalition.workspace = true
+nix = { workspace = true, features = ["event", "socket"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 

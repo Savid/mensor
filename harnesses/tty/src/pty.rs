@@ -1,35 +1,29 @@
 //! One program in a pseudo-terminal: spawned as the leader of its own session with the terminal as its controlling
-//! terminal, read and written through the master side, and ended with its whole process group.
+//! terminal, read and written through the master side, and ended with its whole session.
 //!
-//! Making the terminal controlling needs `setsid()` and `TIOCSCTTY` in the child between fork and exec, which safe
-//! Rust cannot do. The `setsid -c` program does it (util-linux, and toybox on Android); without it the program runs in
-//! its own process group with no controlling terminal, which `ctty` reports.
-//!
-//! A signal ignored at exec stays ignored, and a shell cannot trap it back, so a harness started where ^C is ignored
-//! (under `nohup`, or as a background job of a script) would hand that on to every program it runs. The child sets
-//! the terminal's signals back to their defaults before exec: the crate's one `unsafe`, as no safe API does it.
+//! Two things are done in the child between fork and exec, the crate's one `unsafe`, as no safe API does them: it takes
+//! the terminal as its controlling one, and it sets the terminal's signals back to their defaults. A signal ignored at
+//! exec stays ignored, and a shell cannot trap it back, so a harness started where ^C is ignored (under `nohup`, or as a
+//! background job of a script) would hand that on to every program it runs.
 
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, PipeReader, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use harness_kit::session::kill_session;
+use harness_kit::session::{exit_of, kill_session};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::ioctl_fionbio;
 use rustix::process::{
-    Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, kill_process_group, pidfd_open, waitid,
+    Pid, Signal, WaitId, WaitIdOptions, ioctl_tiocsctty, kill_process_group, setsid, waitid,
 };
-use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+use rustix::pty::{grantpt, ptsname, unlockpt};
 use rustix::termios::{LocalModes, Winsize, tcgetattr, tcgetpgrp, tcsetwinsize};
 use serde::Serialize;
-
-/// Where `setsid` may be when it is not on `PATH`.
-const SETSID: [&str; 3] = ["/usr/bin/setsid", "/bin/setsid", "/system/bin/setsid"];
 
 /// Longest a program is given to end after SIGHUP before its group is killed.
 const HANGUP_GRACE: Duration = Duration::from_millis(300);
@@ -51,6 +45,7 @@ const TERMINAL_SIGNALS: [libc::c_int; 7] = [
 
 /// The calls a program that takes keys as they are typed sleeps in until one comes. The older of them are gone from
 /// newer architectures.
+#[cfg(target_os = "linux")]
 const POLLS: &[libc::c_long] = &[
     libc::SYS_pselect6,
     libc::SYS_ppoll,
@@ -75,19 +70,36 @@ pub enum Input {
     Keys,
 }
 
-/// Has the child set [`TERMINAL_SIGNALS`] to their defaults before it execs, whatever it inherited.
+/// Whether the program in the foreground waits for its user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Waits {
+    /// The system does not show it.
+    Unknown,
+    /// It waits for this.
+    #[serde(untagged)]
+    For(Input),
+    /// It works on.
+    #[serde(untagged)]
+    No,
+}
+
+/// Has the child lead a session of its own, with its standard input as the controlling terminal, and set
+/// [`TERMINAL_SIGNALS`] to their defaults before it execs, whatever it inherited.
 #[expect(
     unsafe_code,
-    reason = "a disposition is reset between fork and exec only through pre_exec, which is unsafe"
+    reason = "a session is made and a disposition reset between fork and exec only through pre_exec, which is unsafe"
 )]
-fn default_signals(command: &mut Command) {
-    // SAFETY: after fork the closure only calls signal(2), which is async-signal-safe, with constant arguments: it
-    // allocates nothing and takes no lock.
+fn in_its_own_session(command: &mut Command) {
+    // SAFETY: after fork the closure only calls signal(2), setsid(2) and ioctl(2), which are async-signal-safe or bare
+    // system calls, with constant arguments: it allocates nothing and takes no lock.
     unsafe {
         command.pre_exec(|| {
             for signal in TERMINAL_SIGNALS {
                 libc::signal(signal, libc::SIG_DFL);
             }
+            setsid()?;
+            ioctl_tiocsctty(rustix::stdio::stdin())?;
             Ok(())
         });
     }
@@ -110,26 +122,15 @@ pub enum Got {
 pub struct Pty {
     master: File,
     /// The terminal's path, which the program has open.
+    #[cfg(target_os = "linux")]
     name: String,
     child: Child,
-    /// Readable once the program has exited (Linux 5.3 and later), so its end is waited for, not polled.
-    pidfd: Option<OwnedFd>,
-    /// Whether the program has the terminal as its controlling terminal, as it does when started through `setsid -c`.
-    pub ctty: bool,
+    /// Readable once the program has exited, so its end is waited for, not polled. None before Linux 5.3.
+    exit: Option<OwnedFd>,
     status: Option<i32>,
     /// Whether the program has been reaped. Until then its pid, which is its group's id, cannot be reused, so the
     /// group is signalled only before.
     reaped: bool,
-}
-
-/// The `setsid` program, if one exists.
-fn setsid() -> Option<PathBuf> {
-    let on_path = std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path)
-            .map(|dir| dir.join("setsid"))
-            .find(|p| p.is_file())
-    });
-    on_path.or_else(|| SETSID.iter().map(PathBuf::from).find(|p| p.is_file()))
 }
 
 impl Pty {
@@ -145,8 +146,16 @@ impl Pty {
         if let Some(cwd) = cwd.filter(|cwd| !cwd.is_dir()) {
             return Err(format!("{} is not a directory to start in", cwd.display()));
         }
-        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
-            .map_err(|e| format!("cannot open a pseudo-terminal: {e}"))?;
+        // What `posix_openpt` opens. That takes no close-on-exec flag on macOS, and std always sets it.
+        let terminal = |path: &str| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(rustix::fs::OFlags::NOCTTY.bits().cast_signed())
+                .open(path)
+        };
+        let master =
+            terminal("/dev/ptmx").map_err(|e| format!("cannot open a pseudo-terminal: {e}"))?;
         grantpt(&master).map_err(|e| format!("grantpt: {e}"))?;
         unlockpt(&master).map_err(|e| format!("unlockpt: {e}"))?;
         let name = ptsname(&master, Vec::new()).map_err(|e| format!("ptsname: {e}"))?;
@@ -162,38 +171,27 @@ impl Pty {
         };
         // A program that reads nothing leaves no room for more keys: a write then waits by a deadline, not for ever.
         ioctl_fionbio(&master, true).map_err(|e| format!("cannot unblock the terminal: {e}"))?;
-        tcsetwinsize(&master, size).map_err(|e| format!("cannot size the terminal: {e}"))?;
-        let slave = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(rustix::fs::OFlags::NOCTTY.bits().cast_signed())
-            .open(&name)
-            .map_err(|e| format!("cannot open {name}: {e}"))?;
+        let slave = terminal(&name).map_err(|e| format!("cannot open {name}: {e}"))?;
+        tcsetwinsize(&slave, size).map_err(|e| format!("cannot size the terminal: {e}"))?;
         let stdio = || -> Result<Stdio, String> {
             slave
                 .try_clone()
                 .map(Stdio::from)
                 .map_err(|e| format!("cannot share the terminal: {e}"))
         };
-        let setsid = setsid();
-        let mut command = if let Some(setsid) = &setsid {
-            let mut c = Command::new(setsid);
-            c.arg("-c").arg(program).args(rest);
-            c
-        } else {
-            let mut c = Command::new(program);
-            c.args(rest).process_group(0);
-            c
-        };
+        let mut command = Command::new(program);
         command
+            .args(rest)
             .stdin(stdio()?)
             .stdout(stdio()?)
             .stderr(stdio()?)
-            .env("TERM", "xterm");
+            .env("TERM", "xterm")
+            // This is not the terminal that the harness may have been started in.
+            .env_remove("TERM_PROGRAM");
         for (k, v) in env {
             command.env(k, v);
         }
-        default_signals(&mut command);
+        in_its_own_session(&mut command);
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
@@ -201,16 +199,13 @@ impl Pty {
             .spawn()
             .map_err(|e| format!("cannot start {program}: {e}"))?;
         drop(slave);
-        let pidfd = i32::try_from(child.id())
-            .ok()
-            .and_then(Pid::from_raw)
-            .and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok());
+        let exit = exit_of(Pid::from_child(&child));
         Ok(Pty {
-            master: File::from(master),
+            master,
+            #[cfg(target_os = "linux")]
             name,
             child,
-            pidfd,
-            ctty: setsid.is_some(),
+            exit,
             status: None,
             reaped: false,
         })
@@ -239,20 +234,49 @@ impl Pty {
         self.status
     }
 
-    /// What the program in the foreground is seen to wait for, or `None` when it works on, or when that cannot be seen,
-    /// as for another user's program. One of those is taken to wait for a password while the terminal hides a line.
-    pub fn waiting(&self) -> Option<Input> {
+    /// What the program in the foreground takes when it reads its terminal, whether or not it does now.
+    pub fn takes(&self) -> Option<Input> {
         let modes = tcgetattr(&self.master).ok()?.local_modes;
-        let input = match (
-            modes.contains(LocalModes::ICANON),
-            modes.contains(LocalModes::ECHO),
-        ) {
-            (false, _) => Input::Keys,
-            (true, false) => Input::Hidden,
-            (true, true) => Input::Line,
+        Some(
+            match (
+                modes.contains(LocalModes::ICANON),
+                modes.contains(LocalModes::ECHO),
+            ) {
+                (false, _) => Input::Keys,
+                (true, false) => Input::Hidden,
+                (true, true) => Input::Line,
+            },
+        )
+    }
+
+    /// What the program in the foreground is seen to wait for. One that cannot be seen, as another user's, is taken to
+    /// wait for a password while the terminal hides a line.
+    pub fn waiting(&self) -> Waits {
+        let Some(input) = self.takes() else {
+            return Waits::No;
         };
+        match self.reads(input) {
+            Some(true) => Waits::For(input),
+            Some(false) => Waits::No,
+            None if input == Input::Hidden => Waits::For(input),
+            None => Waits::Unknown,
+        }
+    }
+
+    /// Whether the program in the foreground sleeps until `input` is typed. macOS shows nobody but root what a process
+    /// sleeps in.
+    #[cfg(not(target_os = "linux"))]
+    #[expect(clippy::unused_self, reason = "on Linux it is seen")]
+    fn reads(&self, _: Input) -> Option<bool> {
+        None
+    }
+
+    /// Whether the program in the foreground sleeps until `input` is typed, or `None` when that cannot be seen of one of
+    /// its processes, and no other does.
+    #[cfg(target_os = "linux")]
+    fn reads(&self, input: Input) -> Option<bool> {
         let group = tcgetpgrp(&self.master).ok()?.as_raw_nonzero().to_string();
-        let mut asks = std::fs::read_dir("/proc")
+        let asks = std::fs::read_dir("/proc")
             .ok()?
             .flatten()
             .filter(|entry| in_group(&entry.path(), &group).unwrap_or(false))
@@ -264,8 +288,15 @@ impl Pty {
                     self.asks(&thread.path(), first, input)
                 })
             });
-        asks.any(|asks| asks.unwrap_or(input == Input::Hidden))
-            .then_some(input)
+        let mut seen = Some(false);
+        for asks in asks {
+            match asks {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => seen = None,
+            }
+        }
+        seen
     }
 
     /// Whether the program itself is in the foreground, and not one that it started in a group of its own.
@@ -277,8 +308,14 @@ impl Pty {
     /// Whether the thread at `proc` sleeps until something is typed: in a read of the terminal, or, but for a line it
     /// would see typed, in a call that waits on several files. Only the `first` of a process counts there, as others wait
     /// for work in such calls. `None` when that cannot be seen.
+    #[cfg(target_os = "linux")]
     fn asks(&self, proc: &Path, first: bool, input: Input) -> Option<bool> {
-        let call = std::fs::read_to_string(proc.join("syscall")).ok()?;
+        let call = match std::fs::read_to_string(proc.join("syscall")) {
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => return None,
+            // It ended meanwhile.
+            Err(_) => return Some(false),
+            Ok(call) => call,
+        };
         let mut call = call.split_whitespace();
         // One that does not sleep is "running".
         let Ok(number) = call.next()?.parse::<libc::c_long>() else {
@@ -321,8 +358,8 @@ impl Pty {
         let timeout = timeout(until);
         let (output, exited) = {
             let mut fds = vec![PollFd::new(&self.master, PollFlags::IN)];
-            if let Some(pidfd) = self.pidfd.as_ref().filter(|_| self.status.is_none()) {
-                fds.push(PollFd::new(pidfd, PollFlags::IN));
+            if let Some(exit) = self.exit.as_ref().filter(|_| self.status.is_none()) {
+                fds.push(PollFd::new(exit, PollFlags::IN));
             }
             loop {
                 match poll(&mut fds, Some(&timeout)) {
@@ -336,7 +373,8 @@ impl Pty {
         };
         if !output {
             if exited {
-                self.status();
+                // macOS tells of it a moment before it can be reaped.
+                self.wait_exit(Instant::now() + EXIT_GRACE);
                 return Ok(Got::Exited);
             }
             return Ok(Got::Nothing);
@@ -344,7 +382,7 @@ impl Pty {
         let got = match self.master.read(buf) {
             Ok(0) => Got::Closed,
             Ok(n) => Got::Bytes(n),
-            // Linux answers EIO once the last process holding the terminal has closed it.
+            // Linux answers EIO, and macOS an end, once the last process holding the terminal has closed it.
             Err(e) if e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) => Got::Closed,
             Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {
                 Got::Nothing
@@ -378,9 +416,9 @@ impl Pty {
     /// Waits until the program has exited, or until `until`; then its status, if it has.
     pub fn wait_exit(&mut self, until: Instant) -> Option<i32> {
         while self.status().is_none() && Instant::now() < until {
-            match &self.pidfd {
-                Some(pidfd) => {
-                    let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
+            match &self.exit {
+                Some(exit) => {
+                    let mut fds = [PollFd::new(exit, PollFlags::IN)];
                     if poll(&mut fds, Some(&timeout(until))).is_err() {
                         break;
                     }
@@ -420,6 +458,7 @@ impl Pty {
 }
 
 /// Whether the process at `proc` is in `group`.
+#[cfg(target_os = "linux")]
 fn in_group(proc: &Path, group: &str) -> Option<bool> {
     let stat = std::fs::read_to_string(proc.join("stat")).ok()?;
     // The name, which may hold anything, is in parentheses; the state, parent and group follow.

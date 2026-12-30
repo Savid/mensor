@@ -26,8 +26,8 @@ then those on the screen that say something new, with a note where rows between 
 or drew over before a reply could show it is in none. A full-screen program's screen is shown whole, as `look` shows
 any.
 
-With `--json` every reply is the contract's envelope: `view` is that text; `facts` holds `running`, `ctty`, `cursor`,
-`shell`, `at_prompt`, `waiting`, the `Known` values `last_exit`, `cwd` and `title`, and, once the program has ended, its
+With `--json` every reply is the contract's envelope: `view` is that text; `facts` holds `running`, `cursor`, `shell`,
+`at_prompt`, `waiting`, the `Known` values `last_exit`, `cwd` and `title`, and, once the program has ended, its
 `exit_status`; `trace` holds what `send` typed, each command's start and exit, the prompt a guard stopped at, a new
 window title, and the program's end.
 
@@ -49,17 +49,24 @@ Exit codes: 0 done, 2 changed, guard or bound, 3 ended, 64 refused, 1 error.
 
 `facts.at_prompt` is true when a shell or REPL has run what `run` gave it. Otherwise `facts.waiting` says what the
 program in the foreground is seen to wait for: a `line`, a `hidden` line, as a password is, or `keys`, which an editor,
-a pager, a menu or a REPL takes as they are typed. With neither, it is working, or cannot be seen.
+a pager, a menu or a REPL takes as they are typed. With `null` it is working, and `unknown` says that the system does
+not show which.
 
-This comes from the kernel, not from the screen: the terminal's modes, and whether a process in its foreground sleeps in
-a read of the terminal, or, when it takes keys, in a `poll` (`/proc/PID/task/*/syscall`). What it cannot tell:
+On Linux this comes from the kernel, not from the screen: the terminal's modes, and whether a process in its foreground
+sleeps in a read of the terminal, or, when it takes keys, in a `poll` (`/proc/PID/task/*/syscall`). What it cannot tell:
 
-- Another user's program, such as one under `sudo`, cannot be looked at, nor can any where the kernel forbids it. Only a
-  password prompt is seen then.
+- Another user's program, such as one under `sudo`, cannot be looked at, nor can any where the kernel forbids it. It is
+  `unknown`, but for a password prompt.
 - A program may take keys, or read lines, while it works: `ssh`, `docker -it`, `script`, tmux and, for root, `sudo` pass
   keys on, and Node's REPL takes them during an `await`. `run` and `wait --ready` stop there; `wait` for a text or for
   quiet does not.
 - One that polls before it reads a line, as `read -t` and Node's `process.stdin` do, is not seen to wait.
+
+macOS shows nobody but root what a process waits for, so there every program is `unknown`, but for one that reads a
+hidden line and one at a prompt it marks. `run` in bash, zsh and Python works all the same. A `run` whose command asks
+for something, or a `wait --ready` for a program that marks no prompt, goes on until its time is up: name the question
+with `--guard` or `--text`, or look. With a `--guard`, only the first line of keys goes to such a program. macOS's own
+bash (3.2) takes no paste, so there `run` refuses several lines, or a tab: use zsh.
 
 `run` gives a line only to a prompt: an integrated shell's, or one whose end the program marks, as OSC 133;B does.
 `facts.at_prompt` is true at either. Python's REPL marks its own, as `start` hands it a startup file that sees to it,
@@ -101,13 +108,11 @@ Login Bash would bypass the startup file that installs command tracking.
 
 ## The pseudo-terminal
 
-The terminal comes from `rustix` (`openpt`, `grantpt`, `unlockpt`, `ptsname`). The crate's one `unsafe`, through `libc`,
-resets SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU and SIGPIPE to their defaults between fork and exec: a signal
-ignored at exec stays ignored, so a harness started under `nohup` or as a script's background job would otherwise give
-every program a Ctrl-C that does nothing. Making it the program's controlling terminal needs `setsid()` and `TIOCSCTTY`
-between fork and exec, which safe Rust cannot do: the harness runs the program through `setsid -c` (util-linux; toybox
-on Android has it too). Without `setsid` the program runs in its own process group with no controlling terminal, and
-`facts.ctty` is false: Ctrl-C typed as `\x03` then reaches nothing.
+The terminal comes from `rustix` (`grantpt`, `unlockpt`, `ptsname`). The crate's one `unsafe` is what the program does
+between fork and exec, which safe Rust cannot: `setsid()` and `TIOCSCTTY`, so that it leads a session whose controlling
+terminal this is, and, through `libc`, SIGHUP, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU and SIGPIPE set back to their
+defaults: a signal ignored at exec stays ignored, so a harness started under `nohup` or as a script's background job
+would otherwise give every program a Ctrl-C that does nothing.
 
 The screen is kept as `xterm` keeps it, the `TERM` a program is given. Arrows, Home and End are sent as `\e[A` and so
 on, and reach a program that asked for their application form in that form. `unicode-width` says how many columns a
@@ -117,9 +122,9 @@ scrolls off its own is in no reply.
 A `run` or `wait` ends within 2 s once its caller has gone, or for a `stop`. The command runs on, and the next reply
 shows what it wrote.
 
-The program's exit is waited for on a pidfd (Linux 5.3 and later), with a short bounded retry on older kernels.
-`stop` sends SIGHUP to the program's process group, then SIGKILL to what is left, so background jobs end with it, and so
-does what has moved to a session of its own (`setsid`, a daemon).
+The program's exit is waited for on a pidfd (Linux 5.3 and later, with a short bounded retry on older kernels) or a
+kqueue (macOS). `stop` sends SIGHUP to the program's process group, then SIGKILL to what is left, so background jobs end
+with it, and so does what has moved to a session of its own (`setsid`, a daemon).
 
 ## Building
 

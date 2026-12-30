@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value, json};
 
-use crate::daemon::{Paths, dial};
+use crate::daemon::Paths;
 use crate::reply::{MEDIA_MAX, Reason, Reply, TRACE_EVENTS, TRACE_TEXT};
 
 /// Longest one run of the harness may take.
@@ -255,7 +255,7 @@ fn other_policy(policy: &Value) -> Option<Value> {
 
 /// Sends one request line straight to the daemon's socket and returns its reply object.
 fn send(paths: &Paths, request: &Value) -> Result<Value, String> {
-    let stream = dial(paths).map_err(|e| format!("cannot connect: {e}"))?;
+    let stream = crate::system::dial(paths).map_err(|e| format!("cannot connect: {e}"))?;
     stream
         .set_read_timeout(Some(RUN_TIMEOUT))
         .map_err(|e| e.to_string())?;

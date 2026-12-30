@@ -44,7 +44,7 @@ jobs:
           needs mensor 'harnesses/(tty|kit)/|(?!harnesses/|docs/|[^/]+\.md$|LICENSE|Dockerfile|\.dockerignore)'
           needs harnesses "$all|deny\.toml|rustfmt\.toml|harnesses/|shared/"
           needs desktop "$all|harnesses/(desktop|kit)/"
-          needs macos 'harnesses/desktop/macos/.*\.(swift|sh)|rust-toolchain|shared/coalition/|crates/hand-host/(Cargo\.toml|src/capabilities/(commands|capture))|crates/mensor/src/lib\.rs'
+          needs macos 'harnesses/desktop/macos/.*\.(swift|sh)|harnesses/(kit|tty)/|rust-toolchain|shared/coalition/|crates/hand-host/(Cargo\.toml|src/capabilities/(commands|capture))|crates/mensor/src/lib\.rs'
           needs android "$all|harnesses/(android|kit)/"
           needs cloudflare "$all|\.node-version|crates/(protocol|mind|hand|model|api|object|cloudflare)/"
           needs postgres "$all|crates/(protocol|mind|mind-host|store-postgres|mensor)/"
@@ -143,7 +143,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: make test-macos
       # The tests that need sudo.
-      - run: cargo test -p coalition -p mensor-hand-host --locked -- --ignored refuses
+      - run: cargo test -p coalition -p mensor-hand-host -p harness-kit --locked -- --ignored refuses
 
   # The worker, built for wasm and run on workerd under wrangler, with a
   # scripted model beside it. Nothing is deployed and no secret is read.
