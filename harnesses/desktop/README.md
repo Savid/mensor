@@ -62,9 +62,7 @@ that desktop's user can.
 
 3. Turn accessibility on in the session, or browsers and Electron applications,
    such as VS Code, show no controls and do not say that they have the keyboard.
-   Start Chromium and Electron after that. It lasts until the logout;
-   `gsettings set org.gnome.desktop.interface toolkit-accessibility true` keeps
-   it on in GNOME.
+   Start Chromium and Electron after that. It is off again after a logout.
 
    ```sh
    gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
