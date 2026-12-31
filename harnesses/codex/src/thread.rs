@@ -144,7 +144,12 @@ impl Thread {
         self.doubted = None;
         let text = |name: &str| said[name].as_str().unwrap_or_default();
         let helper = text("agent_id");
-        match text("hook_event_name") {
+        let event = text("hook_event_name");
+        // Its start is told once, but its end after each task.
+        if !helper.is_empty() && matches!(event, "PreToolUse" | "UserPromptSubmit") {
+            self.helpers.insert(helper.to_owned());
+        }
+        match event {
             "UserPromptSubmit" if helper.is_empty() => {
                 self.typed = false;
                 if self.state != State::Working {

@@ -68,7 +68,7 @@ halt it and run `codex resume ID`.
 - **Agents under it.** A thread settles only when no agent under it works or ended its turn within the last 10 s, and its
   window then shows that it waits for a prompt. Until then it is `helpers_working`. Such an agent's report can start
   another turn, with Codex's `wake_on_agent_messages`, which is off by default, and no hook tells of that turn before its
-  first step.
+  first step. Nor does one tell that such an agent was given another task: it counts as at work from its first step in it.
 - **Commands to Codex.** A message that begins with `!` or `/` is refused: Codex would take it as a command to itself,
   which no hook tells of.
 

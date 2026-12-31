@@ -330,6 +330,17 @@ fn a_helper_s_report_that_wakes_its_agent_is_waited_for() {
     assert!(done["facts"]["threads"][0]["elapsed_s"].as_u64() > Some(10));
 }
 
+/// Codex tells of a helper's start once, and of the end of each of its turns.
+#[test]
+fn a_helper_at_its_second_task_is_waited_for() {
+    let s = Session::new();
+    s.start("Twice");
+    s.until_helpers_work();
+    let early = s.wait_ms(16_000);
+    assert_eq!(reason(&early), "bound", "{early}");
+    assert_eq!(state(&early), "helpers_working");
+}
+
 #[test]
 fn a_halt_ends_helpers() {
     let s = Session::new();

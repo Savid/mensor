@@ -58,7 +58,7 @@ def agent(prompt):
             return "heard: " + typed.pop(0)
     if word == "Quiz":
         return "asked"
-    if word in ("Delegate", "Wake"):
+    if word in ("Delegate", "Wake", "Twice"):
         who = {"agent_id": "helper-1", "agent_type": "default"}
         hook("SubagentStart", "subagent_start", **who)
 
@@ -66,6 +66,9 @@ def agent(prompt):
             time.sleep(2)
             tool("true", **who)
             hook("SubagentStop", "subagent_stop", last_assistant_message="SUB", stop_hook_active=False, **who)
+            if word == "Twice":
+                # Another task for the same helper, whose start is not told again.
+                tool("sleep 60", **who)
             if word == "Wake":
                 # As with its `wake_on_agent_messages`, off by default: no hook tells of the turn that a report starts.
                 title("Working")
