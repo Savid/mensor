@@ -219,6 +219,7 @@ GLib.MainLoop().run()
                 person.sync()
             since = leave_during("dragged", "drag", take_over, x=100, y=100, to_x=500, to_y=300)
             xtest.fake_input(person, X.KeyRelease, shift)
+            person.sync()  # Closing at once can lose the release, and the key stays down.
             person.close()
             assert told("dropped", since) == ["dropped 0"], told("", since)
     finally:
