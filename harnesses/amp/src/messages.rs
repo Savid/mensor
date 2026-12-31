@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::api::{Api, Failure};
 use crate::ledger::{self, Entry};
+use crate::story::{self, Story};
 
 /// The most pages one read follows.
 const PAGES: usize = 40;
@@ -38,14 +39,16 @@ pub struct Tail {
     pub after: Option<String>,
     /// Sends that Amp has accepted but has not shown yet.
     pub missing: BTreeSet<String>,
-    /// A later prompt appeared outside this session.
-    pub external: bool,
+    /// Who sent the last prompt, if this session did not.
+    pub prompter: Option<String>,
     /// Newest message time, to detect a state from an earlier turn.
     pub latest: Option<u64>,
     /// The text of the agent's last message after it with text.
     pub reply: String,
     /// The last tool the agent called after it, and its input; empty once the turn has its answer.
     pub tool: String,
+    /// What the messages since the last one sent tell beside it.
+    pub story: Story,
     /// The cursor of the page holding the last message sent, to start the next read there.
     pub cursor: Option<String>,
     /// The thread's last event as of these messages.
@@ -67,7 +70,7 @@ pub fn tail(api: &Api, entry: &Entry, reported: u64, until: Instant) -> Result<T
         .iter()
         .rposition(|m| is_user(m) && !text(m).is_empty());
     // The anchor is the last of this session's delivered sends, even when delivery was reordered.
-    let external = prompt.is_some();
+    let prompter = prompt.map(|i| story::sender(&answer[i]));
     let answer = prompt.map_or(answer, |i| &answer[i + 1..]);
     let agent = || answer.iter().rev().filter(|m| m["role"] == "assistant");
     // A note of Amp's own, as of a compaction, may follow the last answer.
@@ -83,7 +86,7 @@ pub fn tail(api: &Api, entry: &Entry, reported: u64, until: Instant) -> Result<T
     };
     Ok(Tail {
         end,
-        external,
+        prompter,
         latest: since
             .iter()
             .filter(|m| m["role"] != "info")
@@ -94,6 +97,7 @@ pub fn tail(api: &Api, entry: &Entry, reported: u64, until: Instant) -> Result<T
             .find(|t| !t.trim().is_empty())
             .unwrap_or_default(),
         tool,
+        story: Story::of(&since, api.origin()),
         ..tail
     })
 }
@@ -216,13 +220,13 @@ fn is_user(message: &Value) -> bool {
     message["role"].as_str() == Some("user")
 }
 
-/// A message's text: its `content` if a string, else its text blocks joined.
+/// A message's text: its `content` if a string, else its text blocks joined, without those for the agent alone.
 pub fn text(message: &Value) -> String {
     match &message["content"] {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => blocks
             .iter()
-            .filter(|b| b["type"].as_str() == Some("text"))
+            .filter(|b| b["type"] == "text" && b["hidden"] != true)
             .filter_map(|b| b["text"].as_str())
             .collect::<Vec<_>>()
             .join("\n"),
