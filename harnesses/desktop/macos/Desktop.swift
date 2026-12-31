@@ -233,6 +233,7 @@ final class Desktop {
         let id = cmd == "navigate" && request == "default" ? request : try Self.resolveApp(request, in: apps)
         var facts: Object = ["sent": cmd, "app": id]
         var destination: URL?
+        let opened: NSRunningApplication
         if cmd == "navigate" {
             guard var text = args["url"] as? String else { throw Refusal("Missing URL") }
             if !text.contains("://") { text = "https://" + text }
@@ -249,7 +250,7 @@ final class Desktop {
             reset()
             _ = try windows()
             try wanted()
-            _ = try await workspace.open([url], withApplicationAt: app, configuration: config)
+            opened = try await workspace.open([url], withApplicationAt: app, configuration: config)
             facts["app"] = chosen
             facts["navigation"] = "submitted"
             destination = url
@@ -258,16 +259,29 @@ final class Desktop {
             reset()
             _ = try windows()
             try wanted()
-            _ = try await workspace.openApplication(at: app, configuration: config)
+            opened = try await workspace.openApplication(at: app, configuration: config)
         }
-        if let expected = facts["app"] as? String {
-            // LaunchServices can return before the first window is on screen.
-            let end = ContinuousClock.now + .milliseconds(900)
-            while (try? current())?.app != expected && ContinuousClock.now < end && !gone() {
-                await events.next(since: events.revision, until: min(end, .now + .milliseconds(250)))
+        func isInFront() -> Bool {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == opened.processIdentifier
+        }
+        func wait(_ most: Duration, for done: () -> Bool) async {
+            let end = min(requestDeadline, .now + most)
+            while !done(), ContinuousClock.now < end, !gone() {
+                await events.next(since: events.revision, until: min(end, .now + .milliseconds(100)))
             }
         }
-        return await after(facts, destination: destination)
+        // It has started by now. macOS leaves it behind for good if a key was pressed elsewhere meanwhile.
+        await wait(.milliseconds(500), for: isInFront)
+        if !isInFront(), !gone(), opened.activate(options: []) { await wait(.seconds(3), for: isInFront) }
+        // Its first window can come later still.
+        if isInFront() { await wait(.milliseconds(900)) { (try? current())?.pid == opened.processIdentifier } }
+        var result = await after(facts, destination: destination)
+        if !isInFront(), result["reason"] as? String == "done" {
+            let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "another application"
+            result["reason"] = "bound"
+            result["detail"] = "It was opened, but \(front) is still in front and would get the keys. Check state."
+        }
+        return result
     }
 
     func after(_ sent: Object, destination: URL? = nil) async -> Object {

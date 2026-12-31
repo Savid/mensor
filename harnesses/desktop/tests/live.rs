@@ -28,8 +28,7 @@ impl Harness {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let policy =
-            json!({"backend":"macos","launch":["com.apple.systempreferences","com.apple.Safari"]});
+        let policy = json!({"backend":"macos","launch":["com.apple.systempreferences","com.apple.Safari","org.example.slow","org.example.behind"]});
         let mut command = Command::new(self.0.path().join("desktop-harness"));
         command
             .args(["--json", "--policy", &policy.to_string(), "--dir"])
@@ -311,8 +310,46 @@ fn it_asks_for_access_then_works_the_screen_as_no_person_would_and_stops_with_it
     let refused = harness.run(&["click", "--frame", frame, "--x", "512", "--y", "400"]);
     let why = refused["stopped"]["detail"].as_str().unwrap();
     assert!(why.starts_with("System Settings"), "{why}");
+    a_launch_waits_for_the_front_or_says_who_has_it(&harness);
     drop(line);
     a_link_in_safari_works(&harness);
+}
+
+/// macOS leaves an application behind that someone typed elsewhere during the start of. Another cannot come to the front.
+fn a_launch_waits_for_the_front_or_says_who_has_it(harness: &Harness) {
+    for id in ["slow", "behind"] {
+        let app = PathBuf::from(format!("/Applications/{id}.app/Contents"));
+        fs::create_dir_all(app.join("MacOS")).unwrap();
+        let info = format!(
+            "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>org.example.{id}</string>\
+             <key>CFBundleExecutable</key><string>slow</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>"
+        );
+        fs::write(app.join("Info.plist"), info).unwrap();
+        let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/slow.swift");
+        let built = Command::new("xcrun")
+            .args(["swiftc", "-swift-version", "5", source, "-o"])
+            .arg(app.join("MacOS/slow"))
+            .status();
+        assert!(built.unwrap().success());
+    }
+    let slow = harness
+        .command(&["launch", "org.example.slow"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Spaces, as a keyboard would, until just before it has started.
+    ask_macos(
+        "for (let i = 0; i < 20; i++) { \
+             for (const down of [true, false]) $.CGEventPost(0, $.CGEventCreateKeyboardEvent($(), 49, down)); \
+             delay(0.1) }",
+    );
+    let slow: Value = serde_json::from_slice(&slow.wait_with_output().unwrap().stdout).unwrap();
+    assert_eq!(slow["code"], 0, "{}", slow["stopped"]);
+    assert_eq!(slow["facts"]["frontmost_app"], "org.example.slow");
+    let behind = harness.run(&["launch", "org.example.behind"]);
+    assert_eq!(behind["stopped"]["reason"], "bound");
+    let why = behind["stopped"]["detail"].as_str().unwrap();
+    assert!(why.contains("org.example.slow is still in front"), "{why}");
 }
 
 /// A page's controls can be of another process than the browser, whose window they are in.

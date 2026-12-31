@@ -104,6 +104,9 @@ can start a terminal and run commands.
 - **Launching.** `launch` and `navigate` take a bundle ID from `apps`, or a name
   that fits exactly one permitted application. The list limits these two
   commands only: a click can reach the Dock.
+  macOS leaves an application behind if a key is pressed elsewhere while it
+  starts, so it is then activated once more. If another one is still in front,
+  the answer is `bound` and names it.
 - **Waiting.** Between requests the helper listens for changes of focus, of
   accessible elements and, with image permission, of a reduced copy of the
   screen that it does not keep. An action reports `workspace_changes` and
