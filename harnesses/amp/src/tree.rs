@@ -1,13 +1,13 @@
 //! Whose the threads are that work now. One that Amp leads back to a thread of this session's is one of its helpers. One
 //! whose way up ends elsewhere is not. For any other it cannot be told, which is never taken for either.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use crate::STARTING;
-use crate::api::{Api, Failure, Turn};
+use crate::api::{Api, Failure, Meta, Turn};
 use crate::halt::Pace;
 use crate::time;
+use crate::{LOOKUP_PAGES, STARTING};
 
 /// How long a thread that has never reported is taken to be starting. After that it will not.
 const START_MS: u64 = 600_000;
@@ -31,8 +31,8 @@ pub(crate) type Live = (BTreeMap<String, Turn>, Unsure);
 pub(crate) struct Tree {
     /// The thread that started each, if one of the account's did. It never changes.
     above: BTreeMap<String, Option<String>>,
-    /// The threads of which Amp did not say, and why not.
-    unread: BTreeMap<String, String>,
+    /// The threads of which Amp did not say, and why not: nothing for one it does not show, which is not this session's.
+    unread: BTreeMap<String, Option<String>>,
     /// The threads that had yet to report when the plain list was last read.
     starting: BTreeMap<String, Turn>,
 }
@@ -59,9 +59,7 @@ impl Tree {
                         let state = STARTING.to_owned();
                         self.starting.insert(meta.id.clone(), Turn { state, at });
                     }
-                    // Amp gives no parent once that is deleted.
-                    let above = self.above.entry(meta.id).or_default();
-                    *above = meta.parent.or(above.take());
+                    self.note(meta);
                 }
             }
             Err(failure) => {
@@ -77,6 +75,40 @@ impl Tree {
         });
         self.learn(api, live.keys(), brief());
         Ok((live, unsure))
+    }
+
+    /// The account's threads that were updated from `since` on, as far as its list is read, and why there may be more.
+    pub(crate) fn list(
+        &mut self,
+        api: &Api,
+        since: u64,
+        until: Instant,
+    ) -> (BTreeSet<String>, Option<String>) {
+        let mut ids = BTreeSet::new();
+        let mut cursor = None;
+        for _ in 0..LOOKUP_PAGES {
+            let page = match api.threads(cursor.as_deref(), until) {
+                Ok(page) => page,
+                Err(failure) => return (ids, Some(failure.describe())),
+            };
+            let last = page.items.last().and_then(|meta| meta.updated);
+            for meta in page.items {
+                ids.insert(meta.id.clone());
+                self.note(meta);
+            }
+            cursor = page.next;
+            if cursor.is_none() || last.is_some_and(|at| at < since) {
+                return (ids, None);
+            }
+        }
+        let why = format!("only the first {LOOKUP_PAGES} pages of the owner's threads were read");
+        (ids, Some(why))
+    }
+
+    /// Keeps what `meta` says is above its thread. Amp gives no parent once that is deleted.
+    pub(crate) fn note(&mut self, meta: Meta) {
+        let above = self.above.entry(meta.id).or_default();
+        *above = meta.parent.or(above.take());
     }
 
     /// Asks Amp for the way up from each of `ids`, as far as it is not known. A thread it said nothing of before is asked
@@ -101,11 +133,10 @@ impl Tree {
                 }
                 // One above that the key cannot read is not this session's: that runs its threads as the key's owner.
                 // Amp listed those of `ids` to the key, so of them it says nothing.
-                Err(Failure::Status(404, _)) if !ids.contains(&&id) => {
-                    self.above.insert(id, None);
-                }
                 Err(failure) => {
-                    self.unread.insert(id, failure.describe());
+                    let hidden = matches!(failure, Failure::Status(404, _)) && !ids.contains(&&id);
+                    let why = (!hidden).then(|| failure.describe());
+                    self.unread.insert(id, why);
                 }
             }
         }
@@ -131,7 +162,8 @@ impl Tree {
                 Some(Some(parent)) if !way.contains(&parent.as_str()) => way.push(parent),
                 Some(_) => return Ok(Whose::Others),
                 None => match self.unread.get(at) {
-                    Some(why) => return Ok(Whose::Unsure(format!("{at}: {why}"))),
+                    Some(Some(why)) => return Ok(Whose::Unsure(format!("{at}: {why}"))),
+                    Some(None) => return Ok(Whose::Others),
                     None => return Err(at.to_owned()),
                 },
             }

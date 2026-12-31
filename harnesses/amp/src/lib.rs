@@ -121,10 +121,22 @@ struct Look {
     chars: usize,
     truncated: bool,
     tool: String,
+    /// What stopped its agent, in Amp's words.
+    error: String,
     /// The threads under it that work, or have just ended a turn, whose report may be on its way.
     helpers: Vec<Helper>,
     /// Those that may be.
     unresolved: Unsure,
+}
+
+impl Look {
+    /// Takes what `tail` says of the latest turn, so many characters of the reply.
+    fn tell(&mut self, tail: &mut messages::Tail, chars: usize) {
+        self.external = tail.external;
+        self.chars = tail.reply.chars().count();
+        (self.reply, self.truncated) = messages::cap(&tail.reply, chars);
+        self.tool = std::mem::take(&mut tail.tool);
+    }
 }
 
 /// A thread under one of this session's.
@@ -150,6 +162,8 @@ struct Seen<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<&'a str>,
     state: Known<&'a str>,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    error: &'a str,
     settled: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     woken: bool,
@@ -164,6 +178,20 @@ struct Seen<'a> {
     reply_chars: Option<usize>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     truncated: bool,
+}
+
+impl<'a> Seen<'a> {
+    /// The same, with what a look at the thread told.
+    fn with(self, look: &'a Look) -> Seen<'a> {
+        Seen {
+            error: &look.error,
+            helpers: &look.helpers,
+            unresolved: Some(&look.unresolved).filter(|u| !u.is_empty()),
+            reply_chars: Some(look.chars),
+            truncated: look.truncated,
+            ..self
+        }
+    }
 }
 
 impl Harness for Amp {
@@ -238,6 +266,7 @@ shown them all idle for 10 s, which is the least a halt that ends `done` takes. 
 be woken again later, as by a schedule of its own.",
             )
             .field(Field::line("thread", "The thread, `T-…`.", 3, 80))
+            .field(Field::flag("archive", "Once a halt is `done`, archive them too, the furthest down first. One archived takes no message, nor runs on a schedule, until someone unarchives it in Amp."))
             .field(Field::int("timeout_ms", "How long the halt may take, in ms; 60000 if not given. In less than 15000 it may end too soon to tell that all are idle.", 1000, 600_000))
             .operand("thread"),
             Spec::new("threads", "List the threads this session started, as last seen, with no request to Amp."),
@@ -391,6 +420,7 @@ impl Amp {
             }
             .saturating_sub(entry.sent)
                 / 1000,
+            error: "",
             external_prompt: false,
             reply_chars: None,
             truncated: false,
@@ -890,21 +920,38 @@ policy's most at once is {most}: {next}",
         if targets.is_empty() && starts == 0 {
             return Reply::refused("this session has started no thread");
         }
-        halted(&self.halt_under(&targets, until), starts)
+        let mut halt = self.halt_under(&targets, until);
+        if args.flag("archive") && halt.idle && starts == 0 {
+            // A thread named is expected to be there.
+            let lost = |e: &Entry| e.state == GONE && args.text("thread") != Some(&e.thread);
+            let entries: Vec<_> = self.below(&targets).collect();
+            let known = entries.iter().map(|e| (e.thread.clone(), lost(e)));
+            let known: BTreeMap<_, _> = known.collect();
+            // What is under a thread was updated after that began, give or take what the clocks differ.
+            let began = entries.iter().map(|e| e.started).min().unwrap_or(0);
+            let since = began.saturating_sub(LOST_MS);
+            halt.archive(&self.api, &mut self.tree, &targets, known, since, until);
+        }
+        halted(&halt, starts)
+    }
+
+    /// The ledger's threads that are among or under `targets`.
+    fn below<'a>(&'a self, targets: &'a BTreeSet<String>) -> impl Iterator<Item = &'a Entry> {
+        let above = |e: &&Entry| {
+            let at = self.ledger.by_thread(e.under.as_deref()?)?;
+            Some(&self.ledger.threads[at])
+        };
+        (self.ledger.threads.iter()).filter(move |e| {
+            std::iter::successors(Some(*e), above).any(|e| targets.contains(&e.thread))
+        })
     }
 
     /// The unsettled threads among or under `targets` that may not have taken up their last message, and when it was
     /// sent.
     fn due(&self, targets: &BTreeSet<String>) -> BTreeMap<String, u64> {
         let now = time::now();
-        let above = |e: &&Entry| {
-            let at = self.ledger.by_thread(e.under.as_deref()?)?;
-            Some(&self.ledger.threads[at])
-        };
-        let ours =
-            |e| std::iter::successors(Some(e), above).any(|e: &Entry| targets.contains(&e.thread));
-        (self.ledger.unsettled())
-            .filter(|e| now < e.sent.saturating_add(LOST_MS) && ours(e))
+        self.below(targets)
+            .filter(|e| !e.settled && now < e.sent.saturating_add(LOST_MS))
             .map(|e| (e.thread.clone(), e.sent))
             .collect()
     }
@@ -1040,10 +1087,11 @@ policy's most at once is {most}: {next}",
                     }
                 }
             }
-            look.external = tail.external;
-            look.chars = tail.reply.chars().count();
-            (look.reply, look.truncated) = messages::cap(&tail.reply, chars);
-            look.tool = tail.tool;
+            if state == "error" && look.changed {
+                // Why it failed is worth no failure of the look.
+                look.error = (self.api.error(&entry.thread, tail.event, until)).unwrap_or_default();
+            }
+            look.tell(&mut tail, chars);
             self.dirty |= entry.follow(tail.missing, tail.after, tail.cursor);
         }
         if look.settled {
@@ -1253,10 +1301,7 @@ policy's most at once is {most}: {next}",
             status.push(line(entry, fact.elapsed_s, how));
             fact.external_prompt = external.contains(&at);
             if let Some(look) = stop {
-                fact.reply_chars = Some(look.chars);
-                fact.truncated = look.truncated;
-                fact.helpers = &look.helpers;
-                fact.unresolved = Some(&look.unresolved).filter(|u| !u.is_empty());
+                fact = fact.with(look);
                 answers.push((entry.thread.as_str(), look));
             }
             seen.push(fact);
@@ -1299,21 +1344,12 @@ policy's most at once is {most}: {next}",
         let entry = &self.ledger.threads[at];
         if matches!(entry.state.as_str(), "working" | "starting") {
             match messages::tail(&self.api, entry, 0, until) {
-                Ok(tail) => {
-                    look.external = tail.external;
-                    look.chars = tail.reply.chars().count();
-                    (look.reply, look.truncated) = messages::cap(&tail.reply, chars);
-                    look.tool = tail.tool;
-                }
+                Ok(mut tail) => look.tell(&mut tail, chars),
                 Err(failure) => return Amp::failed(&failure),
             }
         }
-        let mut fact = self.seen(at, since);
+        let mut fact = self.seen(at, since).with(&look);
         fact.external_prompt = look.external;
-        fact.reply_chars = Some(look.chars);
-        fact.truncated = look.truncated;
-        fact.helpers = &look.helpers;
-        fact.unresolved = Some(&look.unresolved).filter(|u| !u.is_empty());
         let status = [line(entry, fact.elapsed_s, "is")];
         let mut view = shown(&status, &[(thread, &look)]);
         if look.reply.is_empty() && look.tool.is_empty() && !look.settled {
@@ -1479,16 +1515,30 @@ fn halted(halt: &Halt, starts: usize) -> Reply {
     for (id, why) in &halt.working {
         let _ = write!(view, "\n{id} may still work: {why}");
     }
+    let may = if halt.idle { "is not archived" } else { "work" };
     for (id, why) in &halt.unresolved {
-        let _ = write!(view, "\n{id} may be one of these and work: {why}");
+        let _ = write!(view, "\n{id} may be one of these and {may}: {why}");
+    }
+    for id in halt.archived.iter().flatten() {
+        let _ = write!(view, "\n{id}: archived");
+    }
+    for (id, why) in &halt.kept {
+        let _ = write!(view, "\n{id} is not archived: {why}");
     }
     let left = halt.working.len() + halt.unresolved.len();
     let reply = if halt.idle && starts > 0 {
         let why = "all threads known are idle, but Amp did not answer so many starts of the last two minutes, which may \
 have made threads: the same start again finds one";
         Reply::new(Reason::Changed, format!("{why} ({starts})"))
+    } else if halt.idle && left + halt.kept.len() > 0 {
+        let why = "all are idle, but not all are archived, or that cannot be told";
+        Reply::new(Reason::Changed, why)
     } else if halt.idle {
-        view.push_str("\nall are idle now; one may be woken again, as by a schedule of its own");
+        view.push_str(if halt.archived.is_some() {
+            "\nall are idle and archived"
+        } else {
+            "\nall are idle now; one may be woken again, as by a schedule of its own"
+        });
         Reply::new(Reason::Done, "")
     } else if let Some(failure) = halt.blind.as_ref().filter(|f| **f != Failure::Late) {
         let mut why = format!("what works now cannot be told: {}", failure.describe());
@@ -1508,9 +1558,14 @@ have made threads: the same start again finds one";
 longer timeout_ms",
         )
     };
-    reply.view(view).facts(&json!({
+    let mut facts = json!({
         "interrupted": ids, "working": halt.working, "unresolved": halt.unresolved,
-    }))
+    });
+    if let Some(archived) = &halt.archived {
+        facts["archived"] = json!(archived);
+        facts["not_archived"] = json!(halt.kept);
+    }
+    reply.view(view).facts(&facts)
 }
 
 /// The status lines, then each thread's answer under its id.
@@ -1522,6 +1577,9 @@ fn shown(status: &[String], answers: &[(&str, &Look)]) -> String {
                 view,
                 "\n{thread} received a later prompt outside this session."
             );
+        }
+        if !look.error.is_empty() {
+            let _ = write!(view, "\n{thread} failed: {}", look.error);
         }
         for helper in &look.helpers {
             let _ = write!(
