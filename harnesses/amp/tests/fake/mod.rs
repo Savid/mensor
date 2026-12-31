@@ -56,6 +56,8 @@ pub(crate) struct State {
     pub trouble: Vec<(&'static str, Trouble)>,
     /// How long a route's requests wait before their answer.
     pub delay: Option<(&'static str, Duration)>,
+    /// Threads that the plain list misses, as those past its first page.
+    pub unlisted: Vec<&'static str>,
     /// The most items a page holds, below what a request asks.
     pub page: Option<usize>,
     /// For a route, what happens once its next request is answered: a helper starts, a report wakes a thread.
@@ -448,7 +450,7 @@ fn route(s: &mut State, method: &str, path: &str, query: &str, body: &Value) -> 
                 .threads
                 .iter()
                 .rev()
-                .filter(|t| !t.archived)
+                .filter(|t| !t.archived && !s.unlisted.contains(&t.id.as_str()))
                 .map(meta)
                 .collect();
             let (items, next) = page(&all, query, s.page);

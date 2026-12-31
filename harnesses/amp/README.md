@@ -109,22 +109,30 @@ once.
 
 `thread_read`, `thread_send`, `thread_wait` and `thread_halt` take such a thread too: one whose `parentThreadID` leads,
 over any number of threads, to one in the ledger. Every other thread of the account is refused, and so is one whose way
-up cannot be read. Amp takes the parent from a thread whose own is deleted, which is out of reach then, unless it was
-asked for before.
+up cannot be read. Amp takes the parent from a thread whose own is deleted: after a restart it is out of reach then, but
+by its own id if this session has named it before.
 
 Every working thread of the account is this session's, or not, or it cannot be told, because its metadata or that of a
 thread above it cannot be read. The last is never taken for idle, nor touched, and is named under `unresolved`: a halt is
 not `done` while one works; a wait looks once more, then gives the answer as `changed`, as a read does at once; a start
-or a follow-up goes ahead and names it in its `trace`, as not counted towards `max_concurrent`.
+or a follow-up goes ahead and names it in its `trace`, as not counted towards `max_concurrent`. Within one command it is
+asked for again after 1 s, 2 s and so on, to 32 s.
 
 `thread_halt` stops a thread and all under it. It reads what works from the snapshot that
 [the live list](https://ampcode.com/api/external) opens with (`GET /user/threads/events`), which by Amp's word does
 not trail the agents, and [interrupts](https://ampcode.com/api/external#threads-interrupt) that, the furthest down first. It looks
 again every 2 s and interrupts whatever works then, be it a thread just started, one woken by a report, or one whose
 interrupt failed: at most five times each, failures not counted. It asks for the ways up at once, for 3 s a look at most.
-It ends once nothing has worked for 10 s, or at its deadline, when it says what may still work. A thread that has not
-taken up its last message yet, as one just started, counts as working, and so does a start that Amp did not answer when
-all are halted.
+It ends once nothing has worked for 10 s, or at its deadline, when it says what may still work.
+
+The live list has a thread only from its first report on. Before that, for ten minutes from its start, one is found among
+the 50 threads that [the plain list](https://ampcode.com/api/external) shows first (`GET /user/threads`) and counts as
+working, for a wait too. One that Amp does not list yet, or further down, is missed. A thread of
+this session that has not taken up its last message counts as working too, for ten minutes after a start and one minute
+after a follow-up. A thread silent
+for longer is taken as idle, and a halt names those of this session. A start that Amp did not answer keeps a halt of all
+from being `done` for two minutes; after that the halt says nothing of it.
+
 The end of a session leaves its threads running, and spending credits, so halt them before `stop`.
 
 - `done` says that all are idle, not that they stay so. A person can write to one, and a thread can have set itself a

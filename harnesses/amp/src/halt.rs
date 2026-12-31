@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use harness_kit::caller;
 
-use crate::SKEW_MS;
 use crate::api::{Api, Failure, Turn};
 use crate::tree::{Tree, Unsure, Whose};
+use crate::{SKEW_MS, STARTING};
 
 /// The most interrupts one halt sends one thread, each for work seen after the last. One stopped before those it started
 /// is woken once by each report still on its way. Past five something else starts its turns, such as a person, which a
@@ -53,6 +53,8 @@ pub(crate) struct Halt {
     due: BTreeMap<String, u64>,
     /// Nothing worked for the time it takes to tell.
     pub idle: bool,
+    /// Threads that never reported, so long after their start that they are taken as idle.
+    pub silent: Vec<String>,
 }
 
 impl Halt {
@@ -99,13 +101,16 @@ impl Halt {
     ) {
         let mut found = Vec::new();
         match tree.live(api, pace, until) {
-            Ok(live) => {
+            Ok((live, unsure)) => {
                 self.seen = true;
                 self.blind = None;
                 self.working.clear();
-                self.unresolved.clear();
+                self.unresolved = unsure;
                 for (id, turn) in live.iter().filter(|(_, turn)| turn.works()) {
                     match tree.whose(id, |at| targets.contains(at)) {
+                        Whose::Ours(..) if turn.state == STARTING => {
+                            self.working.insert(id.clone(), "it is starting".to_owned());
+                        }
                         Whose::Ours(_, depth) => found.push((depth, id.clone(), turn.at)),
                         Whose::Others => {}
                         Whose::Unsure(why) => {
@@ -165,8 +170,10 @@ impl Halt {
     fn expect(&mut self, api: &Api, live: &BTreeMap<String, Turn>, pace: &Pace, until: Instant) {
         for (id, sent) in std::mem::take(&mut self.due) {
             let took = |at: u64| at.saturating_add(SKEW_MS) >= sent;
-            let shown = live.get(&id).is_some_and(|t| t.works() || took(t.at));
-            if shown || self.interrupted.contains_key(&id) {
+            let shown = live.get(&id).filter(|t| t.state != STARTING);
+            // One sent blind, at 0, may have come before the turn.
+            let stopped = self.interrupted.get(&id).is_some_and(|(_, at)| *at > 0);
+            if stopped || shown.is_some_and(|t| t.works() || took(t.at)) {
                 continue;
             }
             match api.glance(&id, until.min(Instant::now() + pace.ask)) {
@@ -186,6 +193,6 @@ impl Halt {
 }
 
 /// Whether the next look may see what this one did not.
-fn passing(failure: &Failure) -> bool {
+pub(crate) fn passing(failure: &Failure) -> bool {
     failure.retriable() || *failure == Failure::Late
 }
