@@ -1,10 +1,13 @@
 //! Private helper socket. Neither helper paths nor arguments come from tool calls.
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use harness_kit::caller;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
 use serde_json::{Value, json};
 
 use super::Answer;
@@ -13,6 +16,43 @@ pub(super) struct Bridge {
     child: Child,
     io: BufReader<UnixStream>,
     buffer: Vec<u8>,
+    gone: Gone,
+}
+
+/// Tells the helper that nobody waits for the request under way: its end can be read from then on. The helper only
+/// looks, between two whole key presses or clicks, and reads nothing, so what is told late counts for no later request.
+struct Gone {
+    seen: PipeReader,
+    tell: PipeWriter,
+    told: bool,
+}
+
+impl Gone {
+    /// Waits for `most` at most and says whether `reply` can be read. Tells of a caller that goes meanwhile.
+    fn wait(&mut self, reply: &UnixStream, most: Duration) -> std::io::Result<bool> {
+        let most = Timespec::try_from(most).unwrap_or_default();
+        let mut on = vec![PollFd::new(reply, PollFlags::IN)];
+        let caller = caller::fd().filter(|_| !self.told);
+        on.extend((caller.iter()).map(|fd| PollFd::new(fd, PollFlags::IN)));
+        match poll(&mut on, Some(&most)) {
+            Err(Errno::INTR) => return Ok(false),
+            done => done?,
+        };
+        let ready = !on[0].revents().is_empty();
+        if on.get(1).is_some_and(|fd| !fd.revents().is_empty()) {
+            self.told = true;
+            self.tell.write_all(&[0])?;
+        }
+        Ok(ready)
+    }
+
+    /// Before the next request.
+    fn forget(&mut self) -> std::io::Result<()> {
+        if std::mem::take(&mut self.told) {
+            self.seen.read_exact(&mut [0])?;
+        }
+        Ok(())
+    }
 }
 
 fn failed(e: &std::io::Error) -> String {
@@ -25,6 +65,7 @@ impl Bridge {
         socket
             .set_write_timeout(Some(Duration::from_secs(4)))
             .map_err(|e| failed(&e))?;
+        let (seen, tell) = std::io::pipe().map_err(|e| failed(&e))?;
         let mac = policy["backend"] == "macos";
         let mut command = if mac {
             // The operator installs this sibling as a fixed transport to a Mac.
@@ -36,9 +77,16 @@ impl Bridge {
             python.args(["-I", "-u", "-c", include_str!("../linux/driver.py")]);
             python
         };
+        // A Mac's transport answers on its standard output. The Linux helper does on the socket it is asked on, and
+        // has the end of `Gone` there.
+        let output = if mac {
+            other.try_clone().map(OwnedFd::from)
+        } else {
+            seen.try_clone().map(OwnedFd::from)
+        };
         let child = command
-            .stdin(OwnedFd::from(other.try_clone().map_err(|e| failed(&e))?))
-            .stdout(OwnedFd::from(other))
+            .stdin(OwnedFd::from(other))
+            .stdout(output.map_err(|e| failed(&e))?)
             // The helper's own diagnostics go to the daemon log, separate from replies.
             .stderr(Stdio::inherit())
             .spawn()
@@ -52,6 +100,11 @@ impl Bridge {
             child,
             io: BufReader::new(socket),
             buffer: Vec::new(),
+            gone: Gone {
+                seen,
+                tell,
+                told: false,
+            },
         };
         if mac {
             bridge.send(&json!({"policy":policy}))?;
@@ -77,6 +130,7 @@ impl Bridge {
     pub(super) fn request(&mut self, request: &Value, timeout: u64) -> Result<Answer, String> {
         const LIMIT: usize = 6 * 1024 * 1024;
         let deadline = Instant::now() + Duration::from_secs(timeout);
+        self.gone.forget().map_err(|e| failed(&e))?;
         self.send(request)?;
         self.buffer.clear();
         // A per-read timeout alone lets a trickling transport keep the lease forever.
@@ -85,16 +139,12 @@ impl Bridge {
             if left.is_zero() {
                 return Err("desktop helper reply timed out".into());
             }
-            self.io
-                .get_ref()
-                .set_read_timeout(Some(left))
-                .map_err(|e| failed(&e))?;
-            let chunk = self.io.fill_buf().map_err(|e| match e.kind() {
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
-                    "desktop helper reply timed out".to_owned()
-                }
-                _ => failed(&e),
-            })?;
+            if self.io.buffer().is_empty()
+                && !(self.gone.wait(self.io.get_ref(), left)).map_err(|e| failed(&e))?
+            {
+                continue;
+            }
+            let chunk = self.io.fill_buf().map_err(|e| failed(&e))?;
             if chunk.is_empty() {
                 return Err("desktop helper closed the connection before a complete reply".into());
             }

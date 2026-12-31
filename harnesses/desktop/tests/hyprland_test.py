@@ -108,6 +108,9 @@ class InputTest(unittest.TestCase):
         self.run = self.enterContext(patch.object(hypr, "run"))
         self.paste = self.enterContext(patch.object(hypr, "paste_if_empty"))
 
+    def typed(self):
+        return b"".join(c.kwargs["data"] for c in self.run.call_args_list if c.args == ("wtype", "-"))
+
     def test_hyprland_checks_focus_after_dispatch(self):
         self.dev.focus("0x123")
         with self.assertRaisesRegex(RuntimeError, "not confirmed"):
@@ -121,6 +124,11 @@ class InputTest(unittest.TestCase):
         self.assertEqual(self.run.call_args_list[0], call("wtype", "-", data=b"--hello"))
         self.assertIn("Return", self.run.call_args_list[1].args)
 
+    def test_a_line_stops_and_withholds_return_once_nobody_waits(self):
+        with self.assertRaisesRegex(RuntimeError, "partially sent, Return withheld"):
+            self.dev.insert("x" * 100, foreground=self.window, submit=True, over=lambda: self.run.call_count == 2)
+        self.assertEqual(self.run.call_args_list, [call("wtype", "-", data=b"x" * 16)] * 2)
+
     def test_focus_change_cancels_return_after_typing(self):
         self.dev.active.side_effect = [self.window, dict(self.window, id="0x456")]
         with self.assertRaisesRegex(RuntimeError, "text sent, Return withheld"):
@@ -133,7 +141,7 @@ class InputTest(unittest.TestCase):
         validate = Mock(side_effect=[None, ValueError("changed field")])
         with self.assertRaisesRegex(RuntimeError, "text sent, Return withheld"):
             self.dev.insert("x" * 64, foreground=self.window, submit=True, validate=validate)
-        self.run.assert_called_once()
+        self.assertEqual(self.typed(), b"x" * 64)
         self.assertNotIn("Return", self.run.call_args.args)
 
     def test_terminal_rejects_embedded_return_and_escape_before_input(self):
@@ -159,13 +167,13 @@ class InputTest(unittest.TestCase):
         self.paste.return_value = False
         self.dev.insert("a" * 64, foreground=self.window, role="entry", validate=Mock())
         self.paste.assert_called_once()
-        self.run.assert_called_once_with("wtype", "-", data=b"a" * 64)
+        self.assertEqual(self.typed(), b"a" * 64)
 
     def test_embedded_terminal_types_long_lines_without_pasting(self):
         self.window["app"] = "editor"
         self.dev.insert("x" * 64, foreground=self.window, role="terminal", submit=True)
-        self.assertEqual(self.run.call_args_list[0], call("wtype", "-", data=b"x" * 64))
-        self.assertIn("Return", self.run.call_args_list[1].args)
+        self.assertEqual(self.typed(), b"x" * 64)
+        self.assertIn("Return", self.run.call_args.args)
         with self.assertRaises(ValueError):
             self.dev.insert("a\nb", foreground=self.window, role="terminal")
         self.paste.assert_not_called()
@@ -183,8 +191,7 @@ class InputTest(unittest.TestCase):
             self.run.reset_mock()
             opts = dict(foreground=self.window, role=role, validate=Mock() if role else None, submit=submit)
             self.dev.insert("x" * 129, **opts)
-            self.assertEqual([c.kwargs.get("data") for c in self.run.call_args_list[:2]],
-                             [b"x" * 128, b"x"])
+            self.assertEqual(self.typed(), b"x" * 129)
             with self.assertRaises(ValueError):
                 self.dev.insert("x\ny", **opts)
         self.paste.assert_not_called()
@@ -204,28 +211,27 @@ class InputTest(unittest.TestCase):
             self.dev.insert("x", foreground=self.window, validate=Mock())
         self.run.assert_not_called()
         self.dev.insert("x" * 129, foreground=self.window, validate=Mock(), submit=True)
-        self.assertEqual(self.run.call_count, 3)
+        self.assertEqual(self.typed(), b"x" * 129)
         self.assertIn("Return", self.run.call_args.args)
 
     def test_unknown_field_cannot_follow_a_title_change(self):
         self.dev.active.side_effect = [self.window, dict(self.window, title="New title")]
         with self.assertRaisesRegex(RuntimeError, "Return withheld"):
             self.dev.insert("x" * 129, foreground=self.window, submit=True)
-        self.run.assert_called_once()
+        self.assertEqual(self.typed(), b"x" * 128)
 
     def test_batch_deadline_withholds_return(self):
         with patch.object(hypr.time, "monotonic", return_value=0) as clock:
             self.run.side_effect = lambda *a, **kw: setattr(clock, "return_value", 16)
             with self.assertRaisesRegex(RuntimeError, "partially sent, Return withheld"):
                 self.dev.insert("x" * 4000, foreground=self.window, submit=True, deadline=15)
-        self.run.assert_called_once_with("wtype", "-", data=b"x" * 128)
+        self.run.assert_called_once_with("wtype", "-", data=b"x" * 16)
 
     def test_focus_change_during_a_long_terminal_line_stops_before_return(self):
         self.dev.active.side_effect = [self.window, dict(self.window, id="0x456")]
         with self.assertRaisesRegex(RuntimeError, "partially sent, Return withheld"):
             self.dev.insert("x" * 4096, foreground=self.window, submit=True)
-        self.run.assert_called_once()
-        self.assertLess(len(self.run.call_args.kwargs["data"]), 4096)
+        self.assertEqual(self.typed(), b"x" * 128)
         self.paste.assert_not_called()
 
     def test_close_only_dispatches_to_an_observed_native_client(self):

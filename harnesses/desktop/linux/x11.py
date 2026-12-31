@@ -109,6 +109,12 @@ class X11:
         self._check_input()
         self._send(X.MotionNotify, root=self.root, x=x, y=y)
 
+    def back(self, x, y):
+        """To where a drag began, whatever a person holds down by now."""
+        from Xlib import X
+
+        self._send(X.MotionNotify, root=self.root, x=x, y=y)
+
     _buttons = {"left": 1, "middle": 2, "right": 3}
 
     def button(self, name, pressed):
@@ -379,7 +385,8 @@ class X11:
         else:
             raise ValueError("cannot confirm X11 input focus")
 
-    def insert(self, text, *, foreground, submit=False, validate=None, deadline=float("inf")):
+    def insert(self, text, *, foreground, submit=False, validate=None, deadline=float("inf"),
+               over=lambda: False):
         from Xlib import X, XK
         from Xlib.ext import xtest
 
@@ -415,7 +422,7 @@ class X11:
                 current = dict(current, title=foreground["title"])
             if current != foreground or self._keyboard_target() != foreground["id"]:
                 raise ValueError("X11 input focus changed, check state")
-            if time.monotonic() >= deadline:
+            if over() or time.monotonic() >= deadline:
                 raise ValueError("insert time budget exhausted")
 
         check()

@@ -1,9 +1,12 @@
 """Replay the private driver protocol with a synthetic changing compositor."""
 import json
+import os
 from pathlib import Path
 import runpy
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import Mock
@@ -58,12 +61,17 @@ def Wayland(private, read_only, remember):
 class Input(unittest.TestCase):
     def begin(self, *, field='("entry", "first")', display=DISPLAY,
               extra="", backend="hyprland", **policy):
-        proc = subprocess.Popen([sys.executable, "-I", str(LINUX / "driver.py")],
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        self.proc = proc
-        self.addCleanup(proc.stdout.close)
+        wire, its = socket.socketpair()
+        gone, self.tell = os.pipe()
+        proc = subprocess.Popen([sys.executable, "-I", str(LINUX / "driver.py")], stdin=its, stdout=gone)
+        its.close()
+        os.close(gone)
+        self.wire = wire.makefile("rw")
+        self.addCleanup(os.close, self.tell)
+        self.addCleanup(self.wire.close)
+        self.addCleanup(wire.close)
         self.addCleanup(proc.wait, timeout=5)
-        self.addCleanup(proc.stdin.close)
+        self.addCleanup(wire.shutdown, socket.SHUT_WR)
         reader = """class Accessibility:
     class Transition(RuntimeError): pass
     control = missed = None
@@ -85,17 +93,44 @@ class Input(unittest.TestCase):
                        accessibility=reader))
 
     def send(self, data):
-        self.proc.stdin.write(json.dumps(data) + "\n")
-        self.proc.stdin.flush()
+        self.wire.write(json.dumps(data) + "\n")
+        self.wire.flush()
 
     def call(self, cmd, expect="done", **args):
         self.send(dict(cmd=cmd, fresh=False, args=args))
-        result = json.loads(self.proc.stdout.readline())
+        result = json.loads(self.wire.readline())
         self.assertEqual(result["reason"], expect, result.get("detail"))
         return result.get("facts")
 
     def shot(self):
         return self.call("screenshot")["frame"]
+
+    def test_nothing_is_sent_and_no_wait_goes_on_once_nobody_waits_for_it(self):
+        self.simulate_wait([None])
+        shot = self.shot()
+        os.write(self.tell, b"0")
+        self.call("key", "refused", frame=shot, key="a")
+        started = time.monotonic()
+        self.call("wait", "bound", timeout=5000)
+        self.assertLess(time.monotonic() - started, 1)
+
+    def test_a_second_click_is_withheld_once_nobody_waits(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.begin(display=DISPLAY.replace("def button(self, name, down): pass", f"""def button(self, name, down):
+        import os, time
+        os.mkdir("{folder}/" + ("down" if down else "up"))  # Fails the second time.
+        if not down:
+            time.sleep(.3)"""))
+        self.send(dict(cmd="click", fresh=False, args=dict(frame=self.shot(), x=10, y=10, double=True)))
+        deadline = time.monotonic() + 5
+        while not os.path.exists(folder + "/up"):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        os.rmdir(folder + "/down")
+        os.write(self.tell, b"0")
+        reply = json.loads(self.wire.readline())
+        self.assertIn("partly sent", reply["detail"])
+        self.assertFalse(os.path.exists(folder + "/down"))
 
     def simulate_wait(self, transitions, elements=(), **options):
         # Keep the real AT-SPI event loop but control focus and title changes.
@@ -211,7 +246,7 @@ Atspi.init()
         self.begin()
         token = self.shot()
         self.send(dict(cmd="page", fresh=True, args=dict(frame=token, direction="down")))
-        result = json.loads(self.proc.stdout.readline())
+        result = json.loads(self.wire.readline())
         self.assertEqual(result["reason"], "changed")
         self.assertIs(result["facts"]["input_sent"], False)
         self.assertNotEqual(result["facts"]["frame"], token)
@@ -437,7 +472,7 @@ Atspi.init()
     def focused_input(self, **window): self.missed = {missed!r}
 """)
             self.send(dict(cmd="insert", fresh=False, args=dict(text="yes", frame=self.shot())))
-            self.assertIn(hint, json.loads(self.proc.stdout.readline())["detail"])
+            self.assertIn(hint, json.loads(self.wire.readline())["detail"])
 
     def test_super_needs_no_readable_window_and_a_refusal_says_what_to_do(self):
         self.begin(backend="wayland", field="None", extra="    def enabled(self): return False\n")
@@ -446,7 +481,7 @@ Atspi.init()
                                 ("insert", dict(text="yes"), "accessibility is off"),
                                 ("page", dict(direction="down"), "scroll")):
             self.send(dict(cmd=cmd, fresh=False, args=dict(args, frame=self.shot())))
-            reply = json.loads(self.proc.stdout.readline())
+            reply = json.loads(self.wire.readline())
             self.assertEqual(reply["reason"], "refused")
             self.assertIn(hint, reply["detail"])
 
@@ -574,6 +609,12 @@ class CloseBatch(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.close()
         self.manager.request_close.assert_not_called()
+
+    def test_the_rest_of_a_batch_is_skipped_once_nobody_waits(self):
+        result = TARGETS["close_windows"](self.manager, self.rows, ["1", "2"],
+                                          lambda: self.manager.request_close.called)
+        self.assertEqual(result["skipped"], ["2"])
+        self.manager.request_close.assert_called_once_with("1")
 
     def test_changed_second_window_stops_a_batch(self):
         self.manager.windows.side_effect = [list(self.rows.values()), [dict(self.rows["2"], title="changed")]]

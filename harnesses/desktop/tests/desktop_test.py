@@ -141,6 +141,93 @@ Gtk.main()
         run("release")
 
 
+def check_input_stops_once_its_caller_has_gone():
+    fixture = """
+import gi
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gtk, GLib
+Gtk.init()
+def tell(*said):
+    print(*said, flush=True)
+window = Gtk.Window(title="Line")
+line = Gtk.Entry()
+line.connect("changed", lambda line: tell("text", line.get_text()))
+line.connect("activate", lambda line: tell("submitted"))
+area = Gtk.Box(vexpand=True)
+drag = Gtk.GestureDrag()
+drag.connect("drag-update", lambda drag, x, y: tell("dragged"))
+drag.connect("drag-end", lambda drag, x, y: tell("dropped", round(abs(x) + abs(y))))
+area.add_controller(drag)
+box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+box.append(line)
+box.append(area)
+window.set_child(box)
+window.fullscreen()
+window.present()
+GLib.MainLoop().run()
+"""
+    log = "/tmp/line.log"
+
+    def told(start, since=0):
+        with open(log) as file:
+            return [line.rstrip("\n") for line in file.readlines()[since:] if line.startswith(start)]
+
+    def leave_during(start, cmd, meanwhile=lambda: None, **values):
+        """Ends the client of a command as soon as the application has seen some of it, and waits for the rest."""
+        since = len(told(""))
+        request = {"cmd": cmd, "frame": frame(), **values}
+        client = subprocess.Popen(["./desktop-harness", "--dir", "/tmp/main", "--json", "request", json.dumps(request)],
+                                  stdout=subprocess.DEVNULL)
+        deadline = time.monotonic() + 10
+        while not told(start, since):
+            assert client.poll() is None and time.monotonic() < deadline, cmd
+            time.sleep(.002)
+        meanwhile()
+        client.kill()
+        client.wait()
+        run("status")  # Its turn comes once the command has ended.
+        time.sleep(.2)
+        return since
+
+    with open(log, "w") as output:
+        app = subprocess.Popen([sys.executable, "-I", "-c", fixture], stdout=output)
+    try:
+        deadline = time.monotonic() + 5
+        while not any(w["name"] == "Line" and "active" in w["state"] for w in rows(run("state"))):
+            assert time.monotonic() < deadline
+            time.sleep(.05)
+        time.sleep(.3)
+        since = leave_during("text", "insert", text="x" * 4000, submit=True)
+        typed = told("text", since)[-1]
+        assert 5 < len(typed) < 4000 and not told("submitted"), len(typed)
+        # Nothing is still held down, and the session is the same.
+        run("insert", text="Yz", submit=True, frame=frame())
+        time.sleep(.2)
+        assert told("text")[-1] == typed + "Yz" and len(told("submitted")) == 1
+        since = leave_during("dragged", "drag", x=100, y=100, to_x=500, to_y=300)
+        assert told("dropped", since) == ["dropped 0"], told("", since)
+        if backend == "x11":
+            # Someone who takes over holds a key and has moved the mouse by then.
+            from Xlib import X, display
+            from Xlib.ext import xtest
+            person = display.Display()
+            shift = person.keysym_to_keycode(0xffe1)
+
+            def take_over():
+                xtest.fake_input(person, X.KeyPress, shift)
+                xtest.fake_input(person, X.MotionNotify, detail=True, x=200, y=70)
+                person.sync()
+            since = leave_during("dragged", "drag", take_over, x=100, y=100, to_x=500, to_y=300)
+            xtest.fake_input(person, X.KeyRelease, shift)
+            person.sync()  # Closing at once can lose the release, and the key stays down.
+            person.close()
+            assert told("dropped", since) == ["dropped 0"], told("", since)
+    finally:
+        app.kill()
+        app.wait()
+        run("release")
+
+
 def check_restrictions():
     restricted = {"allow": ["unrelated"]}
     run("look", 64, session="restricted", policy=restricted)
@@ -218,6 +305,7 @@ try:
     check_wait_leaves_accessibility_on()
     if backend == "x11":
         check_blocking_dialog()
+    check_input_stops_once_its_caller_has_gone()
     check_restrictions()
     check_idle_expiry()
     check_launch_policy()

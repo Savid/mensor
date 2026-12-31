@@ -532,7 +532,16 @@ class Wayland:
         except GLib.Error:
             raise RuntimeError("desktop input unavailable") from None
 
+    def back(self, x, y):
+        """To where a drag began. Not relative to where this left the pointer, as a person may have moved it."""
+        self.pressed = False
+        self._to(x, y)
+
     def move(self, x, y):
+        self._to(x, y)
+        time.sleep(.025)
+
+    def _to(self, x, y):
         if not self.pixels:
             raise RuntimeError("take a screenshot before pointer input")
         w, h = self.pixels
@@ -557,7 +566,6 @@ class Wayland:
             if any(step):
                 self._send("PointerMotion", *step)
         self.at = lx, ly
-        time.sleep(.025)
 
     def button(self, name, pressed):
         code = {"left": 272, "right": 273, "middle": 274}.get(name)
@@ -615,7 +623,8 @@ class Wayland:
                 raise ValueError("Caps Lock is on, so letters would come out wrong")
         return [strokes[Gdk.unicode_to_keyval(ord(char))] for char in text]
 
-    def insert(self, text, *, foreground, submit=False, validate=None, deadline=float("inf")):
+    def insert(self, text, *, foreground, submit=False, validate=None, deadline=float("inf"),
+               over=lambda: False):
         if self.read_only or not foreground or not validate:
             raise ValueError("insert needs a verified input target")
         if not text or not all(" " <= char <= "~" for char in text):
@@ -636,12 +645,12 @@ class Wayland:
                     check()
                 for symbols in line[start:start + 32]:
                     # Check only between complete down/up pairs.
-                    if time.monotonic() >= deadline:
+                    if over() or time.monotonic() >= deadline:
                         raise TimeoutError
                     self._press(symbols)
             time.sleep(.04)
             check(submit)
-            if submit and time.monotonic() >= deadline:
+            if submit and (over() or time.monotonic() >= deadline):
                 raise TimeoutError
         except Exception:
             raise RuntimeError("text may be partially sent" + (", Return withheld" if submit else "")

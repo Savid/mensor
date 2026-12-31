@@ -136,7 +136,8 @@ class _Direct:
         except RuntimeError as e:
             raise RuntimeError(f"{e}. The chord may be sent, inspect the screen before trying again") from None
 
-    def insert(self, text, *, foreground, submit=False, validate=None, role=None, deadline=float("inf")):
+    def insert(self, text, *, foreground, submit=False, validate=None, role=None, deadline=float("inf"),
+               over=lambda: False):
         # Offering a selection exposes it to every client, even before paste.
         # Require a positively identified text field and never offer commands.
         can_paste = not submit and validate is not None and role in ("entry", "text")
@@ -156,7 +157,7 @@ class _Direct:
                 current = dict(current, title=foreground["title"])
             if not foreground["id"] or current != foreground:
                 raise ValueError("active window changed, check the result before retrying")
-            if time.monotonic() >= deadline:
+            if over() or time.monotonic() >= deadline:
                 raise ValueError("insert time budget exhausted")
 
         def paste():
@@ -175,10 +176,15 @@ class _Direct:
                     raise ValueError("multiline input needs an empty clipboard")
                 check_focus()
             try:
-                for start in range(0, len(text), 128):
+                # It takes 4 ms for each character, and nothing stops it on the way.
+                for start in range(0, len(text), 16):
                     if start:
-                        check_focus(continuing=True)
-                    run("wtype", "-", data=text[start:start + 128].encode())
+                        # A focus check takes as long as typing this much.
+                        if start % 128 == 0:
+                            check_focus(continuing=True)
+                        elif over() or time.monotonic() >= deadline:
+                            raise TimeoutError
+                    run("wtype", "-", data=text[start:start + 16].encode())
             except Exception:
                 raise RuntimeError("text may be partially sent, Return withheld. Inspect the screen") from None
             if submit:
@@ -219,6 +225,8 @@ class _Direct:
 
     def move(self, x, y):
         self.send("motion_absolute", x, y, *self.extent)
+
+    back = move
 
     def button(self, name, down):
         self.send("button", {"left": 272, "right": 273, "middle": 274}[name], int(down))

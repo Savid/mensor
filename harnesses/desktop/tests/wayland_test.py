@@ -192,6 +192,13 @@ class WaylandTest(unittest.TestCase):
                            submit=True, deadline=15)
         self.assertEqual(sent, [True, False])
 
+    def test_insert_stops_between_pairs_once_nobody_waits(self):
+        dev, sent = self.device()
+        with self.assertRaisesRegex(RuntimeError, "partially sent, Return withheld"):
+            dev.insert("abcdef", foreground={"window": "w"}, validate=Mock(), submit=True, over=lambda: len(sent) == 6)
+        self.assertEqual([key for key, down in sent if down], ["a", "b", "c"])
+        self.assertEqual(len(sent), 6)
+
     def test_insert_rejects_unsafe_input_before_typing(self):
         for options, text, validate in (
                 (dict(private=False, read_only=True), "ok", Mock()), (dict(private=False), "ok", None),
@@ -461,11 +468,15 @@ class WaylandTest(unittest.TestCase):
             # A detour under a held button would draw a line of its own.
             backend.button("left", True)
             backend.move(1040, 300)
+            # A person may have moved it since, so a step from there would miss.
+            backend.back(1000, 320)
             backend.button("left", False)
         node, events = self.session(Wayland(), check)
         self.assertEqual(events[5:-1], [
             ["NotifyPointerMotionAbsolute", node, 639., 320.], ["NotifyPointerMotion", 180.5, 0.],
-            ["NotifyPointerButton", 272, 1], ["NotifyPointerMotion", 20., -10.], ["NotifyPointerButton", 272, 0]])
+            ["NotifyPointerButton", 272, 1], ["NotifyPointerMotion", 20., -10.],
+            ["NotifyPointerMotionAbsolute", node, 639., 320.], ["NotifyPointerMotion", 180.5, 0.],
+            ["NotifyPointerButton", 272, 0]])
 
     def test_only_a_stream_that_has_worked_is_ended_by_a_failed_frame(self):
         # Ending it asks a person for permission again.

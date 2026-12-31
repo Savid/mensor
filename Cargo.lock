@@ -419,6 +419,7 @@ name = "desktop-harness"
 version = "0.1.0"
 dependencies = [
  "harness-kit",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

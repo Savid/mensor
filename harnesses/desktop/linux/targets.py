@@ -4,7 +4,7 @@ import time
 from urllib.parse import urlsplit
 
 
-def navigate(entries, args, default_handler):
+def navigate(entries, args, default_handler, before=lambda: None):
     # Pass one validated web URI to a registered desktop application.
     url = args["url"]
     if not re.match(r"^https?://", url, re.I):
@@ -26,6 +26,7 @@ def navigate(entries, args, default_handler):
             "x-scheme-handler/" + parsed.scheme not in (entry.get_supported_types() or [])):
         raise ValueError("no permitted web handler, choose one marked web in apps" if entries
                          else "the startup policy permits no launches")
+    before()
     if not entry.launch_uris([url], None):
         raise RuntimeError("browser could not open the URL")
     return {"app": app, "requested": url}
@@ -78,7 +79,7 @@ def watch_browser(entry, request, active, browser):
     return last
 
 
-def close_windows(manager, observed, requested):
+def close_windows(manager, observed, requested, over=lambda: False):
     """Stop on the first unconfirmed close. Never act on a newly opened window."""
     if not requested or len(requested) != len(set(requested)):
         raise ValueError("choose distinct window IDs from state")
@@ -99,7 +100,7 @@ def close_windows(manager, observed, requested):
         try:
             if i:
                 rows = {w["id"]: w for w in manager.windows()}
-            if (not eligible(ident, rows) or time.monotonic() >= deadline
+            if (not eligible(ident, rows) or over() or time.monotonic() >= deadline
                     or any(w.get("kind") == "dialog" and w["id"] not in observed for w in rows.values())):
                 facts["skipped"] = requested[i:]
                 break

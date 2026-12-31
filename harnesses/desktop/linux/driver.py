@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import select
 import signal
 import sys
 import time
@@ -19,7 +20,9 @@ ctypes.CDLL(None).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
 
 # Never share the protocol socket with a desktop application or library diagnostics.
 source = os.fdopen(os.dup(0), "rb")
-sink = os.fdopen(os.dup(1), "wb")
+sink = os.fdopen(os.dup(0), "wb")
+# The daemon's word that nobody waits for the request under way: see `Gone` in bridge.rs.
+gone = os.dup(1)
 with open(os.devnull, "r+b") as null:
     os.dup2(null.fileno(), 0)
     os.dup2(null.fileno(), 1)
@@ -47,6 +50,17 @@ lapsed = False
 dialog_told = False
 browser_view = False
 RAW_ACTIONS = {"move", "click", "drag", "scroll", "page", "key", "insert"}
+
+
+def over(seconds=0):
+    """Whether nobody waits for this request any more, or no longer does within these seconds."""
+    return bool(select.select([gone], [], [], seconds)[0])
+
+
+def wanted():
+    """Asked right before anything is done, as what comes first can take a while."""
+    if over():
+        raise ValueError("nobody waits for this any more")
 
 
 def load(name):
@@ -195,7 +209,8 @@ def wait_for(args):
             if info is None:
                 return {"reason": "bound", "detail": "focus unavailable, use state or screenshot"}
             return {"reason": "bound", "facts": info, "detail": "wait expired"}
-        time.sleep(min(remaining, .1 if visual_wait else .25))
+        if over(min(remaining, .1 if visual_wait else .25)):
+            return {"reason": "bound", "detail": "nobody waits any more"}
 
 
 def active():
@@ -447,6 +462,7 @@ def raw(cmd, args, insert_deadline):
                 raise TargetChanged("terminal output changed, take a new screenshot")
         if active() != foreground:
             raise TargetChanged("active window changed, take a new screenshot")
+        wanted()
 
     if keys and not managed:
         return dev.chord(keys, verify)
@@ -454,25 +470,32 @@ def raw(cmd, args, insert_deadline):
         # It asks once it knows the keys to press, and again while it types.
         return dev.insert(args["text"], submit=args.get("submit", False), foreground=foreground,
                           validate=lambda **typing: check_field(**typing) if typing else verify(),
-                          deadline=insert_deadline)
+                          deadline=insert_deadline, over=over)
     verify()
     if cmd == "insert":
         options = {"role": field.role} if direct and field else {}
         return dev.insert(args["text"], submit=args.get("submit", False), foreground=foreground,
-                          validate=check_field if field else None, deadline=insert_deadline, **options)
+                          validate=check_field if field else None, deadline=insert_deadline, over=over,
+                          **options)
     if keys:
         return dev.chord(keys, **({"target": foreground["id"]} if backend == "x11" else {}))
     dev.move(x, y)
     try:
         # The press can arrive even when its acknowledgement does not, so its release is
         # registered first.
+        wanted()
         with contextlib.ExitStack() as up:
             if cmd == "drag":
                 up.callback(dev.button, "left", False)
                 dev.button("left", True)
-                for i in range(1, 13):
-                    dev.move(x + (tx-x)*i//12, y + (ty-y)*i//12)
-                    time.sleep(.02)  # A toolkit starts a drag, and finds its target, from motion over time.
+                try:
+                    for i in range(1, 13):
+                        dev.move(x + (tx-x)*i//12, y + (ty-y)*i//12)
+                        time.sleep(.02)  # A toolkit starts a drag, and finds its target, from motion over time.
+                        wanted()
+                except Exception:
+                    dev.back(x, y)  # What it holds is not dropped on the way, wherever a person has moved it.
+                    raise
             elif cmd == "scroll":
                 dx, dy = {"left": (-1, 0), "right": (1, 0),
                           "up": (0, -1), "down": (0, 1)}[args["direction"]]
@@ -480,7 +503,9 @@ def raw(cmd, args, insert_deadline):
                 dev.scroll(dx*n, dy*n)
             elif cmd == "click":
                 button = args.get("button", "left")
-                for _ in range(2 if args.get("double") else 1):
+                for i in range(2 if args.get("double") else 1):
+                    if i:
+                        wanted()
                     with contextlib.ExitStack() as press:
                         press.callback(dev.button, button, False)
                         dev.button(button, True)
@@ -517,6 +542,7 @@ def launch(app):
     if not entry:
         raise ValueError("not in apps, which lists what the startup policy permits"
                          + (", but one that is open can be clicked" if images else ""))
+    wanted()
     if not entry.launch([], None):
         raise RuntimeError("desktop application unavailable")
 
@@ -591,7 +617,7 @@ def state():
 def close_windows(requested):
     if not managed or allowed:
         raise ValueError("native close unavailable in this session")
-    facts = targets["close_windows"](display(), windows, requested)
+    facts = targets["close_windows"](display(), windows, requested, over)
     reset()
     incomplete = bool(facts["pending"] or facts["skipped"])
     response = action_result(facts, incomplete)
@@ -644,7 +670,7 @@ def action_result(facts, capture):
 
 def navigate(args):
     entries = applications()
-    request = targets["navigate"](entries, args, default_handler)
+    request = targets["navigate"](entries, args, default_handler, wanted)
     reset()
     facts = dict(request, sent="navigate", navigation="submitted")
     # Submission is irreversible. A slow browser or an unavailable accessibility
@@ -794,6 +820,7 @@ def handle(cmd, args):
         if ident not in rows or windows.get(ident) != rows[ident]:
             raise ValueError(("window IDs expired while the screen was idle" if lapsed else "stale window")
                              + ", check state" + ("" if managed else " or click it, as not every window is listed"))
+        wanted()
         manager.focus(ident)
     elif cmd in ("activate", "type"):
         ident = args["element"]
@@ -803,9 +830,9 @@ def handle(cmd, args):
         reader = accessibility()
         check_app(reader.active())
         if cmd == "activate":
-            reader.activate(ident)
+            reader.activate(ident, wanted)
         else:
-            reader.set_text(ident, args["text"])
+            reader.set_text(ident, args["text"], wanted)
     elif cmd == "launch":
         launch(args["app"])
     elif cmd in RAW_ACTIONS and images:

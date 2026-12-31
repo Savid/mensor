@@ -199,6 +199,11 @@ On GTK 3, a dialog that `activate` opened needs the session that opened it, unti
 is released. A person can answer it after `release`, but answer it before `stop`,
 or the application can freeze.
 
+Input stops when its caller goes, as when a person takes the desktop back: a
+line between two characters, without its Return, and a drag where it began. No
+key or button stays down, and the session goes on. X11 sends 32 characters at
+once, and Sway and Hyprland 16 in some 70 ms, which still arrive.
+
 `wait` ends when a title, label or terminal shows the text, or, without a text,
 when anything changes. It also ends at another window or a dialog the caller has
 not been told of, and an application that answers slowly can add seconds. `navigate` opens a URL once and answers `url_matched` when the
