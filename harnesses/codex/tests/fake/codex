@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""A stand-in for Codex 0.180: its first question, its window's title, how it takes a prompt, and when it runs which hook,
+as the real one was seen to, or has it in its source. The first word of a prompt says what its agent does."""
+import hashlib, json, os, signal, subprocess, sys, termios, threading, time, tomllib, tty
+
+argv = sys.argv[1:]
+if argv == ["--version"]:
+    print("codex-cli", os.environ.get("FAKE_VERSION", "0.180.0"))
+    sys.exit()
+
+settings = {}
+for at, arg in enumerate(argv):
+    if arg == "-c":
+        for key, value in tomllib.loads(argv[at + 1]).items():
+            into = settings.setdefault(key, {}) if isinstance(value, dict) else settings
+            into.update(value if isinstance(value, dict) else {key: value})
+assert {"--no-daemon", "--dangerously-bypass-approvals-and-sandbox"} <= set(argv)
+session = argv[argv.index("resume") + 1] if "resume" in argv else "0fake-" + str(os.getpid())
+hooks, trusted = settings["hooks"], settings["hooks"]["state"]
+typed, turns = [], threading.Condition()
+turn, working = 0, False
+
+
+def write(text):
+    sys.stdout.write(text.replace("\n", "\r\n"))
+    sys.stdout.flush()
+
+
+def title(text):
+    write(f"\x1b]0;{text}\x07")
+
+
+def hook(event, label, **said):
+    """Runs the hook, if its hash is trusted. Whatever it does, Codex goes on."""
+    entry = {"async": False, **hooks[event][0]["hooks"][0]}
+    known = json.dumps({"event_name": label, "hooks": [entry]}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    hash = "sha256:" + hashlib.sha256(known.encode()).hexdigest()
+    if os.environ.get("FAKE_HOOKS") == "none" or trusted[f"/<session-flags>/config.toml:{label}:0:0"]["trusted_hash"] != hash:
+        return
+    said = {"session_id": session, "turn_id": f"turn-{turn}", "cwd": os.getcwd(), "hook_event_name": event, **said}
+    run = subprocess.run(entry["command"], shell=True, input=json.dumps(said).encode(), capture_output=True, timeout=entry["timeout"])
+    assert run.returncode == 0 and not run.stdout, run
+
+
+def tool(command, **who):
+    call = {"tool_name": "Bash", "tool_input": {"command": command}, "tool_use_id": f"call-{time.monotonic_ns()}"}
+    hook("PreToolUse", "pre_tool_use", **call, **who)
+    out = subprocess.run(command, shell=True, capture_output=True, text=True).stdout
+    hook("PostToolUse", "post_tool_use", tool_response=out, **call, **who)
+    return out
+
+
+def agent(prompt):
+    word, _, rest = prompt.partition(" ")
+    if word == "Echo":
+        return prompt
+    if word == "Run":
+        return tool(rest)
+    if word == "Patch":
+        patch = {"tool_name": "apply_patch", "tool_input": {"command": rest}, "tool_use_id": "patch"}
+        hook("PreToolUse", "pre_tool_use", **patch)
+        hook("PostToolUse", "post_tool_use", tool_response="ok", **patch)
+        return "patched"
+    if word == "Listen":
+        with turns:
+            turns.wait_for(lambda: typed)
+            return "heard: " + typed.pop(0)
+    if word == "Delegate":
+        who = {"agent_id": "helper-1", "agent_type": "default"}
+        hook("SubagentStart", "subagent_start", **who)
+
+        def work():
+            time.sleep(2)
+            tool("true", **who)
+            hook("SubagentStop", "subagent_stop", last_assistant_message="SUB", stop_hook_active=False, **who)
+
+        threading.Thread(target=work, daemon=True).start()
+        return "delegated"
+    if word == "Window":
+        title("[ ! ] Action Required | Working")
+        write("Sign in to the example server?\n")
+        time.sleep(3600)
+    return None
+
+
+def serve():
+    global turn, working
+    while True:
+        with turns:
+            turns.wait_for(lambda: typed)
+            prompt = typed.pop(0)
+            turn, working = turn + 1, True
+        title("Working")
+        answer = agent(prompt)
+        if answer is None:
+            write("■ The model cannot be reached.\n")
+        else:
+            hook("Stop", "stop", last_assistant_message=answer, stop_hook_active=False)
+        working = False
+        title("Ready")
+
+
+def key():
+    return os.read(0, 1).decode("latin1")
+
+
+tty.setraw(0, termios.TCSANOW)
+write("\x1b[?2004h> Ask Codex to do anything\n")
+time.sleep(0.2)
+if settings.get("projects", {}).get(os.getcwd(), {}).get("trust_level") != "trusted":
+    write("  Folder access\n› 1. Trust and continue\n  2. Back\n")
+    time.sleep(3600)
+if os.environ.get("FAKE_HOOKS") == "new":
+    write("  Hooks need review\n› 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting\n")
+    assert key() == "\x1b"
+    write("\x1b[2J\x1b[H")
+if os.environ.get("FAKE_QUESTION"):
+    write("  Sign in\n› 1. Sign in with ChatGPT\n")
+    time.sleep(3600)
+title("Starting")
+time.sleep(0.2)
+title("Ready")
+threading.Thread(target=serve, daemon=True).start()
+draft = ""
+while True:
+    draft += key()
+    if draft.endswith("\x1b[201~"):
+        draft = draft.replace("\x1b[200~", "").replace("\x1b[201~", "")
+    elif draft.endswith("\r") and "\x1b[200~" not in draft:
+        text, draft = draft.encode("latin1").decode().replace("\r", "\n").strip(), ""
+        hook("UserPromptSubmit", "user_prompt_submit", prompt=text)
+        with turns:
+            typed.append(text)
+            turns.notify_all()

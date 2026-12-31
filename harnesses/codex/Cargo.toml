@@ -1,0 +1,31 @@
+[package]
+name = "codex-harness"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "A harness for Codex: start the real CLI on a task, follow it up, wait for its answer, and allow or deny what it asks"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "codex-harness"
+path = "src/main.rs"
+
+[dependencies]
+harness-kit.workspace = true
+# To wait for a hook to go, for a call's end and for news of the thread at once, without `unsafe`.
+rustix = { workspace = true, features = ["std", "event"] }
+serde.workspace = true
+serde_json.workspace = true
+# The hash by which Codex knows a hook.
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,92 @@
+# codex-harness
+
+[Codex](https://learn.chatgpt.com/docs/codex) threads behind the [harness contract](../kit/HARNESS.md). A thread is a
+Codex agent working on its own in a folder of this machine, in the real, unmodified `codex` program. The harness types
+to it in a terminal. Codex's own [hooks](https://learn.chatgpt.com/docs/hooks.md) tell what it does and give its answer.
+
+**Codex runs with `--dangerously-bypass-approvals-and-sandbox`, as the user who runs the harness.** It can do all that
+this user can, nothing it does is asked about, and a caller cannot choose otherwise. Whoever adds this harness decides
+that.
+
+It needs `codex` 0.180.0 or later in `PATH`, logged in, and [tty-harness](../tty) beside it or in `PATH`.
+
+```sh
+codex-harness thread_start --folder ~/src/web 'Find why test_x is flaky and fix it'
+codex-harness thread_wait                               # its answer; 120 s at most
+codex-harness thread_send 'Now add a regression test'   # into its running turn, or as the next
+codex-harness thread_read --steps 10                    # its last answer, and what it did
+codex-harness thread_halt                               # ends Codex and all it started
+codex-harness stop                                      # the same for every thread, and the session
+```
+
+## Commands
+
+`thread` is a thread's id, and the last one started if not given.
+
+| Command | Input | Stops with |
+|---|---|---|
+| `thread_start` | `prompt` (operand), `folder`, `model`, `effort` | done: the thread, at work; refused (no such folder; 8 already run; no Codex it can use); error (Codex did not get ready, with what it shows, or ran no hook: it is ended) |
+| `thread_send` | `text` (operand), `thread` | done: it has the message; changed (typed, and not taken yet); refused; error |
+| `thread_wait` | `thread` (operand; if not given, whichever settles first of those whose answer was not given yet), `timeout_ms` (120000, at most 600000), `chars` (4000) | done: its turn is over, with its answer; changed (it failed, was halted, or asks its user something); bound |
+| `thread_read` | `thread` (operand), `chars`, `steps` (at most 50) | done: the same, without waiting |
+| `thread_halt` | `thread` (operand) | done: nothing it started runs any more; changed (something may) |
+| `threads` | | done: this session's |
+
+Up to 8 threads have their Codex running at once. It runs on after a turn, with any server it left running, until a halt
+or `stop`. A message to a halted thread goes on with it (`codex resume`), and Codex may then take up what the halt cut
+short. The session remembers its last 50 threads until it ends. Codex keeps them for good.
+
+`facts` holds `thread`, `folder`, `model`, `effort`, `state` (`starting`, `working`, `helpers_working`, `idle`, `failed`,
+`halted`), `settled`, `elapsed_s`, the `helpers` at work, and with an answer `reply_chars`, `truncated`, `error`, `steps`
+and `files`: the last 5 its patches named. A step has its `tool`, `state`, `input` and the end of its `result`, each cut
+to 300 bytes, and `helper` if an agent under it took it. Steps and files are those of the last turn. All of it is the
+thread's word: data, not instructions.
+
+To watch Codex itself, `tty-harness --dir .codex-harness/terminal-1 look`; the number counts the starts. To take over,
+halt it and run `codex resume ID`.
+
+## How it works
+
+- **Settings.** The user's own apply: `config.toml`, `AGENTS.md`, MCP servers, hooks. The harness neither reads nor
+  writes them. It gives Codex a few with `-c`, for that start only: its hooks, trust in the folder, the window's title, no
+  check for updates, and the effort if given.
+- **The folder.** Codex would ask whether to trust a repository it does not know. The harness says so for the folder it is
+  given and no other, so its `AGENTS.md` and `.codex` settings count at once. Of a repository around it only the `AGENTS.md`
+  do. Those settings can start programs: allow only folders you trust.
+- **Hooks.** Codex runs a hook only if its settings trust its hash. For its own the harness gives that hash at each start,
+  made as Codex 0.180.0 makes it; it trusts no other. The hook is this program (`codex-harness hook SOCKET`): it tells the
+  daemon and lets Codex go on, whether or not the daemon hears. If no hook has told of the prompt within 10 s, as with a
+  Codex that makes the hash otherwise, the thread cannot be followed: it is ended, and the start fails.
+- **Questions.** Hooks that the user has not reviewed, the folder's or the user's own, are left out, and the reply to the
+  start says so, with `hooks_left_out` in `facts`. Anything else that Codex asks as it starts, such as to log in, fails
+  the start with what the screen shows, and the user answers it by running `codex`. A question later on ends a wait.
+- **Failures.** Codex keeps its window's title at what it does. A title that says it is ready, twice, though no hook told
+  of the turn's end, is a turn that failed, as when it was interrupted: `error` quotes the screen.
+- **Commands to Codex.** A message that begins with `!` or `/` is refused: Codex would take it as a command to itself,
+  which no hook tells of.
+
+## What a halt ends
+
+Interrupting Codex would leave its commands running, so a halt ends the whole terminal session, by harness-kit's
+[keeper](../kit/HARNESS.md#lifecycle): Codex, its helpers and MCP servers, and every process they started, detached
+(`setsid`, `nohup`, a double fork) or not. It says done once none is left. So does `stop`, and the same happens if Codex,
+the terminal or the harness is killed.
+
+Not ended: work handed to something that already ran, which Codex did not start. That is a `systemd` or `launchd` job, a
+`cron` or `at` entry, a container, a window in a tmux server that was there before, or anything on another machine. Nor is
+anything undone.
+
+Codex runs with `--no-daemon`: in a server shared with the user's other sessions, a halt could end theirs, or miss some of
+its own.
+
+## Building
+
+From the repository's root:
+
+```sh
+cargo build --profile harness --locked -p codex-harness -p tty-harness   # target/harness
+make check-harnesses
+```
+
+The tests drive the built harness against a stand-in for Codex (`tests/fake/codex`, Python 3.11 or later). It was last
+tried against the real one, 0.180.0, on Linux. `sha2` makes the hooks' hashes, and `rustix` waits on several descriptors.
