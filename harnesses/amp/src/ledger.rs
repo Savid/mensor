@@ -28,8 +28,10 @@ pub struct Ledger {
 /// A thread this session started.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Entry {
-    /// The caller's key the thread was started under.
+    /// The caller's key the thread was started under; empty for a helper.
     pub key: String,
+    /// For a helper, a thread that one of this session's started and the caller has asked for: that thread.
+    pub under: Option<String>,
     /// Its id, `T-…`.
     pub thread: String,
     /// Where a person opens it.
@@ -60,6 +62,8 @@ pub struct Entry {
     pub told: u64,
     /// State timestamp before interrupting a delivered turn. A newer idle can end even a silent turn.
     pub halted: Option<u64>,
+    /// It works again though it had settled and the caller sent it nothing.
+    pub woken: bool,
     /// The cursor of the page of its messages holding the last one sent, so a read pages from there.
     pub cursor: Option<String>,
 }
@@ -124,18 +128,20 @@ impl Ledger {
         self.threads.iter().position(|e| e.thread == thread)
     }
 
-    /// Threads started on the UTC day of `now`, those since gone not counted.
+    /// Threads started on the UTC day of `now`, helpers and those since gone not counted.
     pub fn started_on_day_of(&self, now: u64) -> usize {
         let day = now / 86_400_000;
         self.threads
             .iter()
-            .filter(|e| e.started / 86_400_000 == day && e.state != crate::GONE)
+            .filter(|e| {
+                e.started / 86_400_000 == day && e.state != crate::GONE && e.under.is_none()
+            })
             .count()
     }
 
     /// Threads not yet settled: working, or not seen since a message.
-    pub fn unsettled(&self) -> usize {
-        self.threads.iter().filter(|e| !e.settled).count()
+    pub fn unsettled(&self) -> impl Iterator<Item = &Entry> {
+        self.threads.iter().filter(|e| !e.settled)
     }
 }
 

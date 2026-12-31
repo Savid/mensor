@@ -19,8 +19,8 @@ amp-harness --policy "$P" thread_wait                # until a thread settles, w
 amp-harness --policy "$P" thread_send --thread T-… 'Now add a regression test'
 amp-harness --policy "$P" thread_send --queue --thread T-… 'Then summarize your changes'   # after its running turn
 amp-harness --policy "$P" thread_read T-…            # its state and last answer
-amp-harness --policy "$P" thread_halt T-…            # interrupt the running turn
-amp-harness --policy "$P" thread_halt --recursive T-… # and those of the threads under it
+amp-harness --policy "$P" thread_halt T-…            # stop it and every thread under it
+amp-harness --policy "$P" thread_halt                # stop all of this session's
 amp-harness --policy "$P" threads                    # what this session started, as last seen
 amp-harness stop
 ```
@@ -43,23 +43,26 @@ An exchange, against the test suite's stand-in for Amp's API:
 | Command | Input | Stops with |
 |---|---|---|
 | `thread_start` | `prompt` (operand), `project`, `key`, `size`, `model`, `title` | done: the thread, `starting`; refused (Amp has not said whether the key's last start made its thread; the day's or the concurrent count reached; no `AMP_API_KEY`); error (Amp's: 400, 401, 402 out of credits, 403, 404, 5xx, or no answer) |
-| `thread_send` | `thread`, `text` (operand), `queue` | done; refused (not a thread of this session; a settled thread while the concurrent count is reached; 409, the thread archived) |
-| `thread_wait` | `threads`, `timeout_ms` (120000, at most 600000), `chars` (4000) | done as soon as one settles idle, with its answer; changed when a follow-up is missing or a turn is interrupted, ends incomplete, fails, is archived, waits for approval or is gone (404, or too long to read); bound (none in time) |
+| `thread_send` | `thread`, `text` (operand), `queue` | done; refused (not a thread of this session, nor under one; a settled thread while the concurrent count is reached; 409, the thread archived) |
+| `thread_wait` | `threads`, `timeout_ms` (120000, at most 600000), `chars` (4000) | done as soon as one settles idle with no thread under it at work, with its answer; changed when a follow-up is missing or a turn is interrupted, ends incomplete, fails, is archived, waits for approval, as does a thread under it, or is gone (404, or too long to read); bound (none in time) |
 | `thread_read` | `thread` (operand), `chars` (at most 100000), `timeout_ms` (60000) | done: its state and last answer, or its words so far; changed (interrupted, incomplete, failed, archived, missing follow-up or gone); bound (Amp did not answer in time) |
-| `thread_halt` | `thread` (operand), `recursive` | done: Amp took the interrupt; refused (its turn is over, unless `recursive`); changed (gone; or with `recursive`, some may still run) |
+| `thread_halt` | `thread` (operand; without it, all of the session's), `timeout_ms` (60000) | done: Amp has shown all idle for 10 s; changed (some may still work, named); bound (none works, but the time was too short to tell) |
 | `threads` | | done: the ledger, with no request to Amp |
-| `stop` | | done: the daemon ends; the threads keep running |
+| `stop` | | done: the daemon ends; the threads keep running, unless the policy's `halt_on_stop` halts them first |
 
 Exit codes: 0 done, 2 changed or bound, 1 error, 64 refused.
 
 A 429 from Amp (such as more than 100 creates or messages a minute) is refused: nothing was done, and trying later may
 work. `thread_wait` waits it out instead.
 `facts` holds a thread's `thread`, `key`, `url`, `project`, `model` (if Amp gave it), `state` (a `Known`: `seen` by
-this call, or `remembered` from an earlier one, `at` ms since the ledger began), `settled`, `elapsed_s` from the
+this call, or `remembered` from an earlier one, `at` ms since the ledger began), `settled`, `woken` (it works again
+though it had settled and this session sent it nothing), `helpers` (the threads under it at work, once its own turn is
+over), `under` (for a thread this session's started, instead of `key`), `elapsed_s` from the
 message it is answering until it settled, or until now, and on an answer `reply_chars`, its whole length, and
 `truncated`.
-`thread_wait` and `threads` give `{"threads": […]}`. A recursive halt lists accepted interrupts in `interrupted`,
-interrupt errors in `failed`, and lookup errors by thread or list pass in `unresolved`. Other replies give one thread's facts.
+`thread_wait` and `threads` give `{"threads": […]}`. A halt gives `interrupted`, those it sent an
+interrupt; `working`, those that may still work, and why; and `unresolved`, working threads of the account that may be
+among them, and why that cannot be told. Other replies give one thread's facts.
 
 A thread with more than 40 pages of messages since the last one sent is not read to its end, and does not settle: a wait
 is `bound` on it unless another thread is ready.
@@ -96,17 +99,29 @@ A follow-up's message ID comes from its thread, send number and text. An immedia
 uses the same ID, including after a daemon restart with the ledger intact. Amp takes that ID once. A later
 successful send advances the number.
 
-`thread_halt` [interrupts](https://ampcode.com/api/external#threads-interrupt) the running turn. Amp takes an interrupt
-of a turn that has just ended too, and does nothing, so `thread_wait` for the thread to settle. Messages still queued
-stay queued, and may start the next turn.
+## Threads under a thread
 
-`--recursive` also interrupts the threads under it, those it started and theirs, even if it is idle itself. It asks Amp
-for up to four pages of recent threads (normally 200 threads) twice. It follows parents through idle ancestors
-and checks unlisted parents by ID within the call deadline. A missing root or a failed page still leaves verified
-children eligible for interruption. Each ID gets at most one interrupt. A newer running turn on a root already
-seen settled is reported and left alone. Failed interrupts, unreadable ancestry, cycles and failed pages return
-`changed`. A `done` reply confirms acceptance of the interrupts. The list can move between pages, and states
-can be ten seconds old. Descendants stay outside this session's ledger.
+An agent can start threads of its own. Its turn ends while they work, and the report of each wakes it. So a thread
+settles only when nothing under it works; until then its state is `helpers_working`. One of them that waits for approval
+ends a wait once.
+
+`thread_read`, `thread_send`, `thread_wait` and `thread_halt` take such a thread too: one whose `parentThreadID` leads,
+over any number of threads, to one in the ledger. Every other thread of the account is refused, and so is one whose way
+up cannot be read. Amp takes the parent from a thread whose own is deleted, which is out of reach then, unless it was
+asked for before.
+
+`thread_halt` stops a thread and all under it. It reads what works from the snapshot that
+[the live list](https://ampcode.com/api/external) opens with (`GET /user/threads/events`), which does not trail the
+agents, and [interrupts](https://ampcode.com/api/external#threads-interrupt) that, the furthest down first. It looks
+again every 2 s and interrupts whatever works then, be it a thread just started, one woken by a report, or one whose
+interrupt failed: at most five times each. It ends once nothing has worked for 10 s, or says what may still work.
+
+- `done` says that all are idle, not that they stay so. A person can write to one, and a thread can have set itself a
+  [schedule](https://ampcode.com/docs/orbs/automations) or a webhook, which Amp's API neither shows nor removes.
+  `thread_wait` finds a thread of the ledger that works again, and marks it `woken`.
+- A turn that anyone starts during the halt is stopped too. Messages still queued stay queued, and may start one later.
+- A failed thread counts as idle, though Amp may retry it on its own.
+- The live list covers threads updated in the last 24 hours.
 
 ## Activity outside this session
 
@@ -114,7 +129,7 @@ A person or another thread may write to a thread, or stop it. The answer given i
 `external_prompt` is set when that prompt was not this session's. A turn that was cut short settles as `interrupted`, or
 as `incomplete` if its last message just breaks off or it has been idle for a minute with no answer, and the reply is
 `changed`. A thread archived before its turn ended settles as `archived`: archiving stops its agent. `thread_wait` skips
-a settled thread: `thread_read` shows what came since. That includes a failed one, which Amp may retry on its own.
+a settled thread unless it works again: `thread_read` shows what came since.
 
 ## Policy
 
@@ -124,10 +139,11 @@ a settled thread: `thread_read` shows what came since. That includes a failed on
 | `labels` | Labels every thread carries, besides its key's. |
 | `preamble` | Text put before every thread's first message, such as what it must not do. Without it, nothing. |
 | `max_threads` | The most threads started in one UTC day. Without it, no limit. |
-| `max_concurrent` | The most threads not yet settled at once, a follow-up to a settled thread included. Without it, no limit. |
+| `max_concurrent` | The most threads at work or not yet settled at once, those under them and a follow-up to a settled one included. It holds back this session's starts and follow-ups, not the threads an agent starts. Without it, no limit. |
+| `halt_on_stop` | How long `stop` may take to halt every thread first, in ms. `stop` waits 5 s unless given a longer `--timeout`, then kills the daemon and with it the halt, which needs over 10 s to tell that all are idle. Without it, the threads keep running. |
 | `api` | The API's base URL, for a workspace with its own domain (`https://ampcode.com/api/v2`). A thread found again gets its URL on this host. |
 
-The counts are of this session's ledger, not of the account: another session, or Amp's own app, starts threads the
+The counts are of this session's threads, not of the account: another session, or Amp's own app, starts threads the
 harness does not count.
 
 Every thread is `private` and carries the label `mk-<hash of its project and key>`.
@@ -172,4 +188,4 @@ make check-harnesses
 `--profile harness` (opt-level 3), as `make build-harnesses` builds them all.
 
 The tests run against a fake Amp on a loopback port, with no network, and need `curl` and `sh` on `PATH`; they take
-about eight seconds. Dependencies are harness-kit, serde and serde_json; HTTPS is `curl`'s.
+about five seconds. Dependencies are harness-kit, serde and serde_json; HTTPS is `curl`'s.

@@ -31,7 +31,9 @@ fn open(dir: &Path, fake: &Fake, policy: Value) -> Amp {
     let mut policy = object(policy);
     policy.insert("api".into(), json!(fake.url));
     let policy = Amp::policy_spec().check(policy).unwrap();
-    Amp::connect(dir, &policy, Some(KEY.to_owned())).unwrap()
+    Amp::connect(dir, &policy, Some(KEY.to_owned()))
+        .unwrap()
+        .with_quiet(Duration::from_millis(300))
 }
 
 fn policy() -> Value {
@@ -666,54 +668,6 @@ fn a_follow_up_whose_ledger_was_not_saved_is_one_message_when_sent_again() {
 }
 
 #[test]
-fn a_halt_interrupts_without_sending_a_message_or_claiming_the_turn_has_ended() {
-    let (fake, _dir, mut amp, t) = begun();
-    fake.report(&t, "working", &fake::now());
-    let reply = run(&mut amp, "thread_halt", json!({"thread": t}));
-    assert_eq!(reason(&reply), "done", "{reply}");
-    assert_eq!(reply["facts"]["settled"], false);
-    let state = fake.state();
-    let request = state.requests.last().unwrap();
-    assert_eq!(request.method, "POST");
-    assert_eq!(request.path, format!("/threads/{t}/interrupt"));
-    assert!(request.body.is_null());
-    assert_eq!(state.threads[0].messages.len(), 1);
-}
-
-#[test]
-fn a_lost_interrupt_is_not_retried_against_a_later_turn() {
-    let (fake, _dir, mut amp, t) = begun();
-    fake.fail("POST /interrupt", Trouble::Lost);
-    let reply = run(&mut amp, "thread_halt", json!({"thread": t}));
-    assert_eq!(reason(&reply), "error");
-    assert_eq!(
-        fake.state()
-            .requests
-            .iter()
-            .filter(|r| r.path.ends_with("/interrupt"))
-            .count(),
-        1
-    );
-}
-
-#[test]
-fn only_a_working_turn_of_this_session_can_be_interrupted() {
-    let (fake, _dir, mut amp, t) = begun();
-    fake.answer(&t, "done");
-    assert_eq!(
-        reason(&run(&mut amp, "thread_halt", json!({"thread":t}))),
-        "refused"
-    );
-    assert!(
-        !fake
-            .state()
-            .requests
-            .iter()
-            .any(|r| r.path.ends_with("/interrupt"))
-    );
-}
-
-#[test]
 fn an_idle_cancelled_tool_ends_a_wait_without_an_assistant_reply() {
     let (fake, dir, mut amp, t) = begun();
     fake.state().threads[0].messages.extend([
@@ -802,25 +756,6 @@ fn a_later_prompt_outside_the_session_supersedes_a_cancelled_turn() {
     assert!(view(&reply).contains("outside this session"));
     assert_eq!(reply["facts"]["threads"][0]["external_prompt"], true);
     assert!(view(&reply).ends_with("new answer"));
-}
-
-#[test]
-fn a_session_cannot_drive_another_thread() {
-    let fake = Fake::start();
-    let dir = session_dir();
-    let mut amp = open(dir.path(), &fake, policy());
-    for (command, input) in [
-        ("thread_halt", json!({"thread": "T-other"})),
-        ("thread_send", json!({"thread": "T-other", "text": "x"})),
-        ("thread_read", json!({"thread": "T-other"})),
-        ("thread_wait", json!({"threads": ["T-other"]})),
-    ] {
-        assert_eq!(
-            reason(&run(&mut amp, command, input)),
-            "refused",
-            "{command} on another's thread"
-        );
-    }
 }
 
 #[test]
@@ -990,17 +925,18 @@ fn a_wait_rides_out_amp_unreached_for_a_round() {
 fn child(parent: &str, id: &str) -> fake::Thread {
     fake::Thread {
         id: id.into(),
-        body: json!({"parentThreadID": parent, "stop": true}),
+        body: json!({"parentThreadID": parent}),
         labels: vec![],
         state: Some(("working".into(), fake::now())),
-        messages: vec![],
+        trails: None,
+        messages: vec![json!({"messageID": "M-first", "role": "user", "content": "your part"})],
         created: fake::now(),
         archived: false,
     }
 }
 
-fn halt_tree(amp: &mut Amp, root: &str) -> Value {
-    run(amp, "thread_halt", json!({"thread":root,"recursive":true}))
+fn halt(amp: &mut Amp, thread: &str) -> Value {
+    run(amp, "thread_halt", json!({"thread": thread}))
 }
 
 fn interrupts(fake: &Fake) -> Vec<String> {
@@ -1013,73 +949,337 @@ fn interrupts(fake: &Fake) -> Vec<String> {
 }
 
 #[test]
-fn a_recursive_halt_stops_what_runs_under_a_thread_and_nothing_else() {
+fn a_halt_stops_all_under_a_thread_before_it_and_nothing_else() {
     let (fake, _dir, mut amp, root) = begun();
-    fake.answer(&root, "finished");
     let other = started(&mut amp, "other");
     fake.state().threads.extend([
         child(&root, "T-child"),
-        child("T-child", "T-grand"),
+        child("T-child", "T-idle"),
+        child("T-idle", "T-deep"),
         child(&other, "T-stranger"),
+        child("T-space", "T-another"),
     ]);
-    fake.answer("T-child", "finished");
-    fake.state().page = Some(1);
-    let reply = halt_tree(&mut amp, &root);
+    fake.report(&root, "working", &fake::now());
+    fake.report("T-idle", "idle", &fake::now());
+    fake.report("T-child", "awaiting_approval", &fake::now());
+    let reply = halt(&mut amp, &root);
     assert_eq!(reason(&reply), "done", "{reply}");
-    assert_eq!(reply["facts"]["interrupted"], json!(["T-grand"]));
-    assert_eq!(interrupts(&fake), ["T-grand"]);
-    // A child is no thread of this session's.
-    assert_eq!(reason(&halt_tree(&mut amp, "T-child")), "refused");
+    assert_eq!(interrupts(&fake), ["T-deep", "T-child", &root]);
+    assert_eq!(reply["facts"]["working"], json!({}));
 }
 
 #[test]
-fn a_recursive_halt_finds_a_child_that_starts_as_its_parent_is_stopped() {
+fn a_halt_stops_a_helper_that_starts_as_the_one_above_it_is_stopped() {
     let (fake, _dir, mut amp, root) = begun();
     fake.state().threads.push(child(&root, "T-child"));
-    fake.state().late = Some(("T-child".into(), child("T-child", "T-late")));
-    let reply = halt_tree(&mut amp, &root);
+    fake.then("POST /T-child/interrupt", |s| {
+        s.threads.push(child("T-child", "T-late"));
+    });
+    let reply = halt(&mut amp, &root);
     assert_eq!(reason(&reply), "done", "{reply}");
-    assert_eq!(interrupts(&fake), [&root, "T-child", "T-late"]);
+    assert_eq!(interrupts(&fake), ["T-child", "T-late"]);
 }
 
 #[test]
-fn a_recursive_halt_goes_on_past_what_fails_and_says_what_may_still_run() {
+fn a_thread_that_a_report_wakes_during_its_halt_is_stopped_again() {
     let (fake, _dir, mut amp, root) = begun();
+    fake.report(&root, "working", &fake::now());
+    let woken = root.clone();
+    // The report arrives once a look has found all idle.
+    fake.then("POST /interrupt", move |s| {
+        let event: fake::Event = Box::new(move |s| s.wake(&woken, "my part is done"));
+        s.then.push(("GET /user/threads/events", event));
+    });
+    let reply = halt(&mut amp, &root);
+    assert_eq!(reason(&reply), "done", "{reply}");
+    assert_eq!(interrupts(&fake), [root.as_str(), &root]);
+    let fact = run(&mut amp, "threads", json!({}))["facts"]["threads"][0].clone();
+    assert_eq!(fact["state"]["value"], "interrupted", "{fact}");
+    assert_eq!(fact["settled"], true);
+}
+
+#[test]
+fn a_halt_gives_up_on_a_thread_that_works_on_after_five_interrupts_and_names_it() {
+    let (fake, _dir, mut amp, root) = begun();
+    let mut stubborn = child(&root, "T-stubborn");
+    stubborn.body["stubborn"] = json!(true);
     fake.state()
         .threads
-        .extend([child(&root, "T-a"), child(&root, "T-b")]);
-    // The root cannot be read, and one child's interrupt has no answer: that one is not sent again.
-    fake.fail("GET /metadata", Trouble::Status(400, "not now".into()));
-    fake.fail("POST /T-a/interrupt", Trouble::Lost);
-    let reply = halt_tree(&mut amp, &root);
+        .extend([stubborn, child(&root, "T-other")]);
+    let reply = halt(&mut amp, &root);
     assert_eq!(reason(&reply), "changed", "{reply}");
-    assert_eq!(interrupts(&fake), [&root, "T-b", "T-a"]);
-    assert_eq!(reply["facts"]["interrupted"], json!(["T-b", root]));
-    assert!(reply["facts"]["failed"]["T-a"].is_string(), "{reply}");
+    let detail = reply["stopped"]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("T-stubborn") && !detail.contains("T-other"),
+        "{detail}"
+    );
+    let sent = interrupts(&fake);
+    assert_eq!(sent.iter().filter(|id| *id == "T-stubborn").count(), 5);
+    assert_eq!(sent.iter().filter(|id| *id == "T-other").count(), 1);
+}
 
-    // A running thread whose parent is not listed and cannot be looked up may be one of them.
-    fake.state().threads.push(child("T-unlisted", "T-c"));
-    for _ in 0..2 {
-        for _ in 0..3 {
-            fake.fail(
-                "GET /T-unlisted/metadata",
-                Trouble::Status(503, "busy".into()),
-            );
+#[test]
+fn an_interrupt_that_fails_or_hangs_leaves_the_others_theirs_and_is_sent_again_while_its_thread_works()
+ {
+    let (fake, _dir, mut amp, root) = begun();
+    let ids = ["T-a", "T-b", "T-c"];
+    fake.state().threads.extend(ids.map(|id| child(&root, id)));
+    fake.fail("POST /T-c/interrupt", Trouble::Status(500, "oops".into()));
+    fake.fail("POST /T-a/interrupt", Trouble::Status(429, "busy".into()));
+    // It is carried out, and answered past the time one interrupt has.
+    fake.state().delay = Some(("POST /T-b/interrupt", Duration::from_secs(2)));
+    let reply = halt(&mut amp, &root);
+    assert_eq!(reason(&reply), "done", "{reply}");
+    assert_eq!(interrupts(&fake), ["T-c", "T-b", "T-a", "T-c", "T-a"]);
+}
+
+#[test]
+fn a_halt_too_short_to_tell_that_all_stay_idle_does_not_say_that_they_do() {
+    let (fake, dir, _, root) = begun();
+    let policy = Amp::policy_spec()
+        .check(object(json!({"api": fake.url})))
+        .unwrap();
+    let mut amp = Amp::connect(dir.path(), &policy, Some(KEY.to_owned())).unwrap();
+    fake.report(&root, "working", &fake::now());
+    let reply = run(
+        &mut amp,
+        "thread_halt",
+        json!({"thread": root, "timeout_ms": 1000}),
+    );
+    assert_ne!(reason(&reply), "done", "{reply}");
+    assert_eq!(interrupts(&fake), [root]);
+}
+
+#[test]
+fn a_halt_that_cannot_see_what_works_stops_the_thread_named_and_says_so() {
+    let (fake, _dir, mut amp, root) = begun();
+    fake.report(&root, "working", &fake::now());
+    fake.fail(
+        "GET /user/threads/events",
+        Trouble::Status(403, "missing scope".into()),
+    );
+    let reply = halt(&mut amp, &root);
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    let detail = reply["stopped"]["detail"].as_str().unwrap();
+    assert!(detail.contains(&root), "{detail}");
+    assert!(view(&reply).contains("missing scope"), "{reply}");
+    assert_eq!(interrupts(&fake), [root]);
+}
+
+#[test]
+fn a_halt_names_a_working_thread_whose_parent_cannot_be_read_and_leaves_it_alone() {
+    let (fake, _dir, mut amp, root) = begun();
+    fake.state().threads.push(child("T-unread", "T-c"));
+    for _ in 0..60 {
+        fake.fail(
+            "GET /T-unread/metadata",
+            Trouble::Status(403, "not now".into()),
+        );
+    }
+    let input = json!({"thread": root, "timeout_ms": 1000});
+    let reply = run(&mut amp, "thread_halt", input);
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert!(reply["facts"]["unresolved"]["T-c"].is_string(), "{reply}");
+    assert_eq!(interrupts(&fake), [""; 0]);
+}
+
+#[test]
+fn a_halt_of_no_thread_named_and_a_stop_whose_policy_halts_stop_all_of_the_session() {
+    for stop in [false, true] {
+        let (fake, dir) = (Fake::start(), session_dir());
+        let mut amp = open(dir.path(), &fake, json!({"halt_on_stop": 5000}));
+        let (a, b) = (started(&mut amp, "a"), started(&mut amp, "b"));
+        fake.report(&a, "working", &fake::now());
+        fake.answer(&b, "I started one");
+        fake.state()
+            .threads
+            .extend([child(&b, "T-b1"), child("T-space", "T-another")]);
+        let reply = if stop {
+            serde_json::to_value(amp.stop()).unwrap()
+        } else {
+            run(&mut amp, "thread_halt", json!({}))
+        };
+        assert_eq!(reason(&reply), "done", "{reply}");
+        let mut sent = interrupts(&fake);
+        sent.sort();
+        assert_eq!(sent, ["T-b1", &a]);
+    }
+}
+
+#[test]
+fn a_thread_is_not_done_while_one_it_started_works() {
+    let (fake, _dir, mut amp, root) = begun();
+    fake.answer(&root, "I will tell you when they report");
+    fake.state()
+        .threads
+        .extend([child(&root, "T-child"), child("T-child", "T-grand")]);
+    fake.report("T-child", "idle", &fake::now());
+    let wait = |amp: &mut Amp| run(amp, "thread_wait", json!({"timeout_ms": 1000}));
+    let reply = wait(&mut amp);
+    assert_eq!(reason(&reply), "bound", "{reply}");
+    let fact = &reply["facts"]["threads"][0];
+    assert_eq!(fact["state"]["value"], "helpers_working", "{reply}");
+    let reply = run(&mut amp, "thread_read", json!({"thread": root}));
+    assert_eq!(reply["facts"]["settled"], false, "{reply}");
+    assert_eq!(reply["facts"]["helpers"][0]["thread"], "T-grand", "{reply}");
+
+    // The report has woken it, while the metadata still says idle.
+    fake.report("T-grand", "idle", &fake::now());
+    fake.state().thread(&root).trails = Some(("idle".into(), fake::now()));
+    fake.report(&root, "working", &fake::now());
+    let reply = wait(&mut amp);
+    assert_eq!(reason(&reply), "bound", "{reply}");
+    let fact = &reply["facts"]["threads"][0];
+    assert_eq!(fact["state"]["value"], "working", "{reply}");
+
+    fake.state().thread(&root).trails = None;
+    fake.answer(&root, "all of it is done");
+    let reply = wait(&mut amp);
+    assert_eq!(reason(&reply), "done", "{reply}");
+    assert!(view(&reply).ends_with("all of it is done"), "{reply}");
+}
+
+#[test]
+fn a_thread_whose_helpers_cannot_be_seen_is_neither_done_nor_gone() {
+    let (fake, _dir, mut amp, root) = begun();
+    fake.answer(&root, "I will tell you when they report");
+    fake.fail(
+        "GET /user/threads/events",
+        Trouble::Status(404, "no such list".into()),
+    );
+    let reply = run(&mut amp, "thread_read", json!({"thread": root}));
+    assert_eq!(reason(&reply), "error", "{reply}");
+    let fact = run(&mut amp, "threads", json!({}))["facts"]["threads"][0].clone();
+    assert_eq!(fact["settled"], false, "{fact}");
+}
+
+#[test]
+fn a_helper_that_waits_for_approval_ends_a_wait_once() {
+    let (fake, _dir, mut amp, root) = begun();
+    fake.answer(&root, "I will tell you when it reports");
+    fake.state().threads.push(child(&root, "T-child"));
+    fake.report("T-child", "awaiting_approval", &fake::now());
+    let wait = |amp: &mut Amp| run(amp, "thread_wait", json!({"timeout_ms": 1000}));
+    let reply = wait(&mut amp);
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert!(
+        view(&reply).contains(&format!("{}/threads/T-child", fake.origin())),
+        "{reply}"
+    );
+    assert_eq!(reason(&wait(&mut amp)), "bound");
+}
+
+#[test]
+fn a_settled_thread_seen_at_work_again_is_waited_for_and_named_as_woken() {
+    let (fake, _dir, mut amp, root) = begun();
+    fake.report(&root, "working", &fake::now());
+    assert_eq!(reason(&halt(&mut amp, &root)), "done");
+    fake.state().wake(&root, "It is nine o'clock.");
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
+    assert_eq!(reason(&reply), "bound", "{reply}");
+    let fact = &reply["facts"]["threads"][0];
+    assert_eq!(fact["state"]["value"], "working", "{reply}");
+    assert_eq!(fact["woken"], true, "{reply}");
+    // What this session sends it next is its own doing.
+    let reply = send(&mut amp, &root, "stop that schedule");
+    assert!(reply["facts"]["woken"].is_null(), "{reply}");
+}
+
+#[test]
+fn the_most_at_once_counts_helpers_and_a_settled_thread_that_works_again() {
+    let (fake, dir) = (Fake::start(), session_dir());
+    let mut amp = open(dir.path(), &fake, json!({"max_concurrent": 2}));
+    let root = started(&mut amp, "a");
+    fake.answer(&root, "done");
+    assert_eq!(
+        reason(&run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}))),
+        "done"
+    );
+    fake.state().threads.extend([
+        child(&root, "T-one"),
+        child("T-one", "T-two"),
+        child("T-space", "T-another"),
+    ]);
+    assert_eq!(reason(&start(&mut amp, "b")), "refused");
+    fake.report("T-one", "idle", &fake::now());
+    fake.state().wake(&root, "my part is done");
+    assert_eq!(reason(&start(&mut amp, "b")), "refused");
+    fake.report("T-two", "idle", &fake::now());
+    assert_eq!(reason(&start(&mut amp, "b")), "done");
+}
+
+#[test]
+fn a_helper_is_read_written_to_and_stopped_as_its_session_s_own() {
+    let (fake, dir, mut amp, root) = begun();
+    fake.state()
+        .threads
+        .extend([child(&root, "T-child"), child("T-child", "T-grand")]);
+    fake.answer("T-grand", "my part");
+    let reply = run(&mut amp, "thread_read", json!({"thread": "T-grand"}));
+    assert!(view(&reply).ends_with("my part"), "{reply}");
+    assert_eq!(reply["facts"]["under"], root.as_str());
+    assert_eq!(reason(&send(&mut amp, "T-grand", "and the rest")), "done");
+    fake.answer("T-grand", "the rest");
+    let reply = run(&mut amp, "thread_wait", json!({"threads": ["T-grand"]}));
+    assert!(view(&reply).ends_with("the rest"), "{reply}");
+    // After a restart too, and with the thread between them deleted, when Amp gives it no parent.
+    fake.state().threads.retain(|t| t.id != "T-child");
+    fake.state().thread("T-grand").body = json!({});
+    for thread in [root.as_str(), "T-grand"] {
+        fake.report("T-grand", "working", &fake::now());
+        let mut amp = open(dir.path(), &fake, policy());
+        let reply = halt(&mut amp, thread);
+        assert_eq!(reply["facts"]["interrupted"], json!(["T-grand"]));
+    }
+}
+
+#[test]
+fn a_thread_that_amp_does_not_lead_back_to_the_session_is_out_of_its_reach() {
+    let (fake, _dir, mut amp, root) = begun();
+    let mut unlabelled = child("T-space", "T-another");
+    // Labels prove nothing: a person can set them.
+    unlabelled.labels = fake.state().threads[0].labels.clone();
+    fake.state().threads.extend([
+        unlabelled,
+        child("T-another", "T-its-child"),
+        child("T-round", "T-about"),
+        child("T-about", "T-round"),
+        child(&root, "T-hidden"),
+    ]);
+    let climbs = format!("T-x/../{root}");
+    for thread in [
+        "T-another",
+        "T-its-child",
+        "T-round",
+        "T-gone",
+        "T-hidden",
+        &climbs,
+        "T-",
+        "x",
+    ] {
+        for (command, input) in [
+            ("thread_halt", json!({"thread": thread})),
+            ("thread_send", json!({"thread": thread, "text": "x"})),
+            ("thread_read", json!({"thread": thread})),
+            ("thread_wait", json!({"threads": [thread]})),
+        ] {
+            if thread.len() < 3 {
+                continue;
+            }
+            // One that would be let through, but for what Amp answers.
+            if thread == "T-hidden" {
+                fake.fail(
+                    "GET /T-hidden/metadata",
+                    Trouble::Status(403, "not now".into()),
+                );
+            }
+            let reply = run(&mut amp, command, input);
+            assert_eq!(reason(&reply), "refused", "{command} {thread}: {reply}");
         }
     }
-    let reply = halt_tree(&mut amp, &root);
-    assert_eq!(reason(&reply), "changed", "{reply}");
-    assert!(!interrupts(&fake).contains(&"T-c".to_owned()));
-
-    // The children found before a page of the list failed are stopped.
-    let (fake, _dir, mut amp, root) = begun();
-    fake.state().threads.push(child(&root, "T-a"));
-    let first = json!({"threads": [{"id": "T-a", "parentThreadID": root}], "nextCursor": "c1"});
-    for page in [&first, &json!({}), &first, &json!({})] {
-        fake.fail("GET /user/threads", Trouble::Page(page.clone()));
-    }
-    assert_eq!(reason(&halt_tree(&mut amp, &root)), "changed");
-    assert_eq!(interrupts(&fake), [&root, "T-a"]);
+    let state = fake.state();
+    let done = state.requests.iter().filter(|r| r.method == "POST");
+    assert_eq!(done.count(), 1, "only the thread's own start");
 }
 
 #[test]
@@ -1088,11 +1288,14 @@ fn an_interrupt_before_the_agent_said_anything_settles_the_thread_once_it_report
     fake.answer(&root, "done");
     run(&mut amp, "thread_wait", json!({}));
     send(&mut amp, &root, "again");
-    run(&mut amp, "thread_halt", json!({"thread": root}));
-    // Still the report of the turn before.
+    // The metadata still has the report of the turn before.
+    let before = fake.state().thread(&root).state.clone();
+    fake.report(&root, "working", &fake::now());
+    fake.state().thread(&root).trails = before;
+    assert_eq!(reason(&halt(&mut amp, &root)), "done");
     let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
     assert_eq!(reason(&reply), "bound", "{reply}");
-    fake.report(&root, "idle", &fake::now());
+    fake.state().thread(&root).trails = None;
     let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
     assert_eq!(reason(&reply), "changed", "{reply}");
     assert_eq!(
@@ -1222,16 +1425,6 @@ fn a_steer_overtaking_a_queue_keeps_ownership_and_send_numbers_after_recovery() 
 }
 
 #[test]
-fn a_gone_root_still_has_live_children() {
-    let (fake, _dir, mut amp, root) = begun();
-    fake.state().threads.clear();
-    fake.state().threads.push(child(&root, "T-child"));
-    let reply = halt_tree(&mut amp, &root);
-    assert_eq!(reason(&reply), "changed");
-    assert_eq!(interrupts(&fake), ["T-child"]);
-}
-
-#[test]
 fn an_interrupt_cannot_settle_an_undelivered_queue() {
     let (fake, _dir, mut amp, root) = begun();
     fake.report(&root, "working", "2020-01-01T00:00:00Z");
@@ -1241,7 +1434,7 @@ fn an_interrupt_cannot_settle_an_undelivered_queue() {
         json!({"thread":root,"queue":true,"text":"later"}),
     );
     let queued = fake.state().threads[0].messages.pop().unwrap();
-    run(&mut amp, "thread_halt", json!({"thread":root}));
+    halt(&mut amp, &root);
     fake.report(&root, "idle", &fake::now());
     let interim = run(&mut amp, "thread_read", json!({"thread":root}));
     assert_eq!(interim["facts"]["settled"], false, "{interim}");
@@ -1269,17 +1462,6 @@ fn a_sibling_error_does_not_consume_a_ready_answer_in_either_order() {
         );
         assert!(view(&reply).ends_with("ready"), "{reply}");
     }
-}
-
-#[test]
-fn cyclic_ancestry_does_not_authorize_an_interrupt() {
-    let (fake, _dir, mut amp, root) = begun();
-    fake.state()
-        .threads
-        .extend([child("T-b", "T-a"), child("T-a", "T-b")]);
-    let reply = halt_tree(&mut amp, &root);
-    assert_eq!(reason(&reply), "changed", "{reply}");
-    assert_eq!(interrupts(&fake), [root]);
 }
 
 #[test]
@@ -1341,7 +1523,7 @@ fn a_halt_before_delivery_can_end_a_silent_follow_up() {
     fake.report(&root, "working", "2020-01-01T00:00:00Z");
     send(&mut amp, &root, "next");
     let deferred = fake.state().threads[0].messages.pop().unwrap();
-    run(&mut amp, "thread_halt", json!({"thread":root}));
+    halt(&mut amp, &root);
     fake.state().threads[0].messages.push(deferred);
     fake.report(&root, "idle", &fake::now());
     let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));

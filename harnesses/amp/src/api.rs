@@ -1,7 +1,9 @@
 //! Amp's Threads API (`/api/v2`), reached through `curl`: TLS without a crate of its own, and no async runtime. The key
 //! goes to `curl` on its standard input as a config line, not in its arguments. Every request ends by a deadline.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::io::{BufRead, BufReader, Read};
 use std::time::{Duration, Instant};
 
 use harness_kit::curl::{self, ANSWER_MAX, Curl};
@@ -10,6 +12,8 @@ use serde_json::Value;
 /// A request that may be sent again is, this many more times, this far apart.
 const RETRIES: u32 = 2;
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+/// How long one look at the live list may take.
+const LIVE: Duration = Duration::from_secs(10);
 
 /// Why a request got no answer it could use.
 #[derive(Debug, PartialEq, Eq)]
@@ -28,6 +32,8 @@ pub enum Failure {
     HistoryLimit,
     /// Threads came without their labels.
     NoLabels,
+    /// The harness did not ask: why not.
+    Refused(String),
 }
 
 impl Failure {
@@ -40,7 +46,8 @@ impl Failure {
             | Failure::Late
             | Failure::TooLong
             | Failure::HistoryLimit
-            | Failure::NoLabels => false,
+            | Failure::NoLabels
+            | Failure::Refused(_) => false,
         }
     }
 
@@ -66,6 +73,7 @@ amp.api:threads.contents:read"
             }
             Failure::HistoryLimit => "message history exceeds the page limit".to_owned(),
             Failure::TooLong => format!("Amp answered more than {ANSWER_MAX} bytes"),
+            Failure::Refused(why) => why.clone(),
             Failure::Status(400, why) => {
                 format!("Amp refused the request as malformed (400: {why})")
             }
@@ -121,6 +129,14 @@ impl Meta {
             }),
         })
     }
+}
+
+/// A turn that has not ended: `working` or `awaiting_approval`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Turn {
+    pub state: String,
+    /// When the agent last reported it, in ms since the epoch.
+    pub at: u64,
 }
 
 /// A thread just created.
@@ -257,6 +273,41 @@ impl Api {
         })
     }
 
+    /// The owner's threads that work now, by id: the snapshot that `GET /user/threads/events` opens with. Unlike the
+    /// metadata and the plain list it does not trail the agent.
+    pub(crate) fn live(&self, until: Instant) -> Result<BTreeMap<String, Turn>, Failure> {
+        let curl = self.curl.as_ref().ok_or(Failure::NoKey)?;
+        let mut tries = 0;
+        loop {
+            let mut child = curl.spawn(
+                "GET",
+                "/user/threads/events",
+                None,
+                until.min(Instant::now() + LIVE),
+                &["--no-buffer", "--write-out", "\n%{http_code}"],
+            )?;
+            let answer = child.stdout.take().map_or_else(
+                || Err(Failure::Unreached("curl gave no output".to_owned())),
+                |pipe| snapshot(BufReader::new(pipe.take(ANSWER_MAX))),
+            );
+            // The stream goes on after its snapshot.
+            let _ = child.kill();
+            let _ = child.wait();
+            match answer {
+                Err(_) if Instant::now() >= until => return Err(Failure::Late),
+                Err(failure)
+                    if failure.retriable()
+                        && tries < RETRIES
+                        && until.saturating_duration_since(Instant::now()) > RETRY_DELAY =>
+                {
+                    tries += 1;
+                    std::thread::sleep(RETRY_DELAY);
+                }
+                answer => return answer,
+            }
+        }
+    }
+
     /// One page of a listing, asked again for fewer items while its answer runs past `ANSWER_MAX`.
     fn page(
         &self,
@@ -297,12 +348,53 @@ impl Api {
                 answer => Ok(answer.unwrap_or(Value::Null)),
             };
         }
-        let answer = answer.unwrap_or(Value::Null);
-        let why = answer["error"].as_str().map_or_else(
-            || harness_kit::reply::clip(&String::from_utf8_lossy(&body), 300).to_owned(),
-            str::to_owned,
-        );
-        Err(Failure::Status(code, why))
+        Err(refusal(code, &body))
+    }
+}
+
+/// An error status, with Amp's words for it in `body`.
+fn refusal(code: u16, body: &[u8]) -> Failure {
+    let answer: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let why = answer["error"].as_str().map_or_else(
+        || harness_kit::reply::clip(&String::from_utf8_lossy(body), 300).to_owned(),
+        str::to_owned,
+    );
+    Failure::Status(code, why)
+}
+
+/// Reads the live list's events up to `ready`, which ends its snapshot. An error's body and status come instead of it.
+fn snapshot(stream: impl BufRead) -> Result<BTreeMap<String, Turn>, Failure> {
+    let broken = |why: &str| Failure::Unreached(format!("the live list {why}"));
+    let mut live = BTreeMap::new();
+    let (mut body, mut last) = (String::new(), String::new());
+    for read in stream.lines() {
+        let read = read.map_err(|e| broken(&format!("was not read: {e}")))?;
+        let Some(data) = read.strip_prefix("data:") else {
+            body.push_str(&std::mem::replace(&mut last, read));
+            continue;
+        };
+        let event: Value = serde_json::from_slice(&mended(data.trim().as_bytes()))
+            .map_err(|_| broken("holds an event that is not JSON"))?;
+        match event["type"].as_str() {
+            Some("ready") => return Ok(live),
+            Some("thread") => {
+                let meta = Meta::from(&event["thread"]);
+                let Some((meta, state)) = meta.and_then(|m| Some((m.clone(), m.state?))) else {
+                    return Err(broken("holds a thread with no id or state"));
+                };
+                if meta.archived || matches!(state.as_str(), "idle" | "error") {
+                    live.remove(&meta.id);
+                } else {
+                    let at = meta.state_at.unwrap_or(0);
+                    live.insert(meta.id, Turn { state, at });
+                }
+            }
+            _ => {}
+        }
+    }
+    match last.parse() {
+        Ok(code @ 300..) => Err(refusal(code, body.as_bytes())),
+        _ => Err(broken("ended before it was whole")),
     }
 }
 
