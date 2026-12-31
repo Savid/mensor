@@ -59,7 +59,7 @@ pub struct Curl {
     base: String,
     token: Option<String>,
     program: String,
-    up: Option<Box<dyn Fn() -> bool + Send>>,
+    up: Option<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl Curl {
@@ -88,7 +88,7 @@ impl Curl {
 
     /// Asks from now on only while `up` says what is asked still runs: past its end its port may be anyone's, who would
     /// be sent the token.
-    pub fn only_while(&mut self, up: impl Fn() -> bool + Send + 'static) {
+    pub fn only_while(&mut self, up: impl Fn() -> bool + Send + Sync + 'static) {
         self.up = Some(Box::new(up));
     }
 

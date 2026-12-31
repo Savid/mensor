@@ -9,7 +9,9 @@ mod halt;
 pub mod ledger;
 pub mod messages;
 pub mod time;
+mod tree;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -19,7 +21,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use api::{Api, Failure};
+use halt::{Halt, PACE, Pace};
 use ledger::{Entry, Ledger};
+use tree::{Live, START_MS, Tree, Unsure, Whose};
 
 /// The API every thread is started through unless the policy names another, such as a workspace's own domain.
 pub const API: &str = "https://ampcode.com/api/v2";
@@ -27,7 +31,7 @@ pub const API: &str = "https://ampcode.com/api/v2";
 /// How long `thread_wait` and `thread_read` take at most unless told.
 const WAIT_MS: u64 = 120_000;
 const READ_MS: u64 = 60_000;
-/// How long a start, a follow-up or a halt takes at most.
+/// How long a start or a follow-up takes at most, and a halt unless told.
 const CALL: Duration = Duration::from_mins(1);
 /// The agent reports its state up to about ten seconds late; a report earlier than this before a message was sent is
 /// taken as older than the message.
@@ -51,6 +55,8 @@ pub struct Amp {
     api: Api,
     policy: Policy,
     ledger: Ledger,
+    tree: Tree,
+    pace: Pace,
     /// The ledger holds a change not yet saved.
     dirty: bool,
 }
@@ -70,11 +76,24 @@ const UNSENT: &str = "It has the prompt it was started with, and nothing was sen
 
 /// The state of a thread Amp no longer has, or cannot give: it counts as settled, and against no cap.
 const GONE: &str = "gone";
+/// The state of a thread whose agent has yet to report.
+const STARTING: &str = "starting";
+/// The state of a thread whose own turn is over while threads it started work: their reports wake it.
+const HELPED: &str = "helpers_working";
 
 /// Whether `failure` says the thread itself is gone or unreadable. A 403 is about the token or the workspace: the thread
 /// may be running.
 fn gone(failure: &Failure) -> bool {
     matches!(failure, Failure::Status(404, _) | Failure::TooLong)
+}
+
+/// `failure` of a request about something else than the thread looked at, of which it says nothing.
+fn aside(failure: Failure) -> Failure {
+    if gone(&failure) {
+        Failure::Unreached(failure.describe())
+    } else {
+        failure
+    }
 }
 
 /// One look at a thread.
@@ -102,18 +121,42 @@ struct Look {
     chars: usize,
     truncated: bool,
     tool: String,
+    /// The threads under it that work, or have just ended a turn, whose report may be on its way.
+    helpers: Vec<Helper>,
+    /// Those that may be.
+    unresolved: Unsure,
+}
+
+/// A thread under one of this session's.
+#[derive(Clone, Debug, Serialize)]
+struct Helper {
+    thread: String,
+    state: String,
+    url: String,
+    #[serde(skip)]
+    at: u64,
 }
 
 #[derive(Serialize)]
+#[expect(clippy::struct_excessive_bools, reason = "each is a fact of the reply")]
 struct Seen<'a> {
     thread: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
     key: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    under: Option<&'a str>,
     url: &'a str,
     project: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<&'a str>,
     state: Known<&'a str>,
     settled: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    woken: bool,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    helpers: &'a [Helper],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unresolved: Option<&'a Unsure>,
     elapsed_s: u64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     external_prompt: bool,
@@ -128,10 +171,19 @@ impl Harness for Amp {
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const ABOUT: &'static str = "Amp threads, each an agent working on its own in a cloud sandbox (an orb) on a project: \
 start one, follow it up, wait for it to settle and read its answer.";
-    const STOPS: &'static str = "End this session. Every thread it started keeps running.";
+    const STOPS: &'static str =
+        "End this session. Every thread it started keeps running: `thread_halt` first stops them.";
 
     fn commands() -> Vec<Spec> {
-        let thread = || Field::line("thread", "The thread, `T-…`.", 3, 80).required();
+        let thread = || {
+            Field::line(
+                "thread",
+                "The thread, `T-…`: one this session started, or one under it.",
+                3,
+                80,
+            )
+            .required()
+        };
         let chars = |most| {
             Field::int(
                 "chars",
@@ -155,7 +207,7 @@ before gives that thread back and sends nothing.",
             .operand("prompt"),
             Spec::new(
                 "thread_send",
-                "Send a thread this session started a follow-up. If it is working, the message goes into the running turn at \
+                "Send a thread a follow-up. If it is working, the message goes into the running turn at \
 its next chance. Then `thread_wait` for its answer.",
             )
             .field(thread())
@@ -164,8 +216,9 @@ its next chance. Then `thread_wait` for its answer.",
             .operand("text"),
             Spec::new(
                 "thread_wait",
-                "Wait until one of the threads settles (its turn is over: idle, interrupted or failed) or waits for a person's \
-approval, and give its answer; or until `timeout_ms`. Without `threads`, every thread not yet settled.",
+                "Wait until one of the threads settles (its turn is over: idle, interrupted or failed, and no thread it started \
+works or is starting, as far as Amp lists it yet) or waits for a person's approval, and give its answer; or until `timeout_ms`. Without `threads`, every thread not \
+yet settled.",
             )
             .field(Field::texts("threads", "The threads, `T-…`; those already settled are skipped.", 8, (3, 80)))
             .field(Field::int("timeout_ms", "How long to wait, in ms; 120000 if not given.", 1000, 600_000))
@@ -178,13 +231,12 @@ thread too: someone may have written to it since.")
                 .operand("thread"),
             Spec::new(
                 "thread_halt",
-                "Interrupt a thread's running turn, then `thread_wait` for it to settle. Messages still queued stay queued, \
-and the threads it started run on unless `recursive`.",
+                "Stop a thread and every thread under it: interrupt what works, whatever started its turn, until Amp has \
+shown them all idle for 10 s, but for one started so lately that Amp does not list it yet. Without `thread`, all of this session's. Messages still queued stay queued, and a thread may \
+be woken again later, as by a schedule of its own.",
             )
-            .field(Field::flag("recursive",
-                "Also interrupt every running thread it started, and theirs, even if it is idle itself.",
-            ))
-            .field(thread())
+            .field(Field::line("thread", "The thread, `T-…`.", 3, 80))
+            .field(Field::int("timeout_ms", "How long the halt may take, in ms; 60000 if not given. In 10000 or less it cannot tell that all are idle.", 1000, 600_000))
             .operand("thread"),
             Spec::new("threads", "List the threads this session started, as last seen, with no request to Amp."),
         ]
@@ -196,7 +248,7 @@ and the threads it started run on unless `recursive`.",
             .field(Field::texts("labels", "Labels every thread carries besides its key's.", 8, (1, 40)))
             .field(Field::text("preamble", "Put before every thread's first message; nothing if not given.", 1, 4000))
             .field(Field::int("max_threads", "The most threads started in one UTC day; no limit if not given.", 1, 100))
-            .field(Field::int("max_concurrent", "The most threads not yet settled at once; no limit if not given.", 1, 20))
+            .field(Field::int("max_concurrent", "The most threads at work at once, those they started included; no limit if not given.", 1, 20))
             .field(Field::line("api", "The API's base URL, such as a workspace's own domain; https://ampcode.com/api/v2 if not given.", 8, 200))
     }
 
@@ -212,6 +264,7 @@ and the threads it started run on unless `recursive`.",
 
     fn handle(&mut self, command: &str, args: &Args) -> Reply {
         let thread = args.text("thread").unwrap_or_default();
+        self.tree.forget();
         match command {
             "thread_start" => self.start(args),
             "thread_send" => self.send(
@@ -219,7 +272,7 @@ and the threads it started run on unless `recursive`.",
                 args.text("text").unwrap_or_default(),
                 !args.flag("queue"),
             ),
-            "thread_halt" => self.halt(thread, args.flag("recursive")),
+            "thread_halt" => self.halt(args),
             "thread_wait" | "thread_read" => {
                 let before = self.ledger.threads.clone();
                 let reply = if command == "thread_wait" {
@@ -249,6 +302,7 @@ impl Amp {
     /// The harness for the session in `dir`, under `policy`, asking Amp with `key`.
     pub fn connect(dir: &Path, policy: &Args, key: Option<String>) -> Result<Amp, String> {
         let owned = |name| policy.texts(name).into_iter().map(str::to_owned).collect();
+        let ledger = Ledger::load(dir, time::now())?;
         Ok(Amp {
             dir: dir.to_owned(),
             api: Api::new(policy.text("api").unwrap_or(API), key)?,
@@ -259,7 +313,9 @@ impl Amp {
                 max_threads: policy.int("max_threads"),
                 max_concurrent: policy.int("max_concurrent"),
             },
-            ledger: Ledger::load(dir, time::now())?,
+            ledger,
+            tree: Tree::default(),
+            pace: PACE,
             dirty: false,
         })
     }
@@ -272,10 +328,25 @@ impl Amp {
         self
     }
 
+    /// The same harness taking a halt for over after `quiet`, for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_quiet(mut self, quiet: Duration) -> Amp {
+        self.pace = Pace {
+            pause: quiet / 5,
+            quiet,
+            ask: quiet * 3,
+            interrupt: quiet * 3,
+        };
+        self
+    }
+
     fn failed(failure: &Failure) -> Reply {
         let detail = failure.describe();
         match failure {
-            Failure::NoKey | Failure::Status(409 | 429, _) => Reply::refused(detail),
+            Failure::NoKey | Failure::Refused(_) | Failure::Status(409 | 429, _) => {
+                Reply::refused(detail)
+            }
             Failure::Late | Failure::HistoryLimit => Reply::new(Reason::Bound, detail),
             _ => Reply::error(detail),
         }
@@ -299,6 +370,7 @@ impl Amp {
         Seen {
             thread: &entry.thread,
             key: &entry.key,
+            under: entry.under.as_deref(),
             url: &entry.url,
             project: &entry.project,
             model: entry.model.as_deref(),
@@ -308,6 +380,9 @@ impl Amp {
                 Known::Remembered { value, at: when }
             },
             settled: entry.settled,
+            woken: entry.woken,
+            helpers: &[],
+            unresolved: None,
             elapsed_s: if entry.settled {
                 entry.ended
             } else {
@@ -321,14 +396,93 @@ impl Amp {
         }
     }
 
-    /// The ledger's place of `thread`, if this session started it.
-    fn mine(&self, thread: &str) -> Result<usize, String> {
-        self.ledger
-            .by_thread(thread)
-            .ok_or_else(|| format!(
-                    "{thread} is not in this session's ledger; if it was started under a key, thread_start with its \
-project and key finds it again"
-                ))
+    /// The thread of the ledger that `thread` is, or that Amp leads it back to. Every other thread of the account is
+    /// refused, and so is one that Amp says nothing of.
+    fn leads(&mut self, thread: &str, until: Instant) -> Result<String, Failure> {
+        let ledger = &self.ledger;
+        let known = |id: &str| ledger.by_thread(id).is_some();
+        // It goes into a path of the API.
+        let id = thread.strip_prefix("T-").unwrap_or_default();
+        let named = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        if named && !known(thread) {
+            let thread = thread.to_owned();
+            self.tree.learn(&self.api, std::iter::once(&thread), until);
+        }
+        match self.tree.whose(thread, known) {
+            Whose::Ours(root, _) => Ok(root),
+            Whose::Unsure(why) if named => Err(Failure::Refused(format!(
+                "nothing was done: whether {thread} is under a thread of this session cannot be told: {why}"
+            ))),
+            Whose::Unsure(_) | Whose::Others => Err(Failure::Refused(format!(
+                "{thread} is not in this session's ledger, nor under a thread that is; if it was started under a key, \
+thread_start with its project and key finds it again"
+            ))),
+        }
+    }
+
+    /// The ledger's place of `thread`: one this session started, or one under it, which is taken in.
+    fn mine(&mut self, thread: &str, until: Instant) -> Result<usize, Failure> {
+        if let Some(at) = self.ledger.by_thread(thread) {
+            return Ok(at);
+        }
+        let root = self.leads(thread, until)?;
+        self.take_in(thread, root, until)
+    }
+
+    /// Takes the helper `thread` into the ledger, found under `root`.
+    fn take_in(&mut self, thread: &str, root: String, until: Instant) -> Result<usize, Failure> {
+        let meta = self.api.metadata(thread, until)?;
+        let over = matches!(meta.state.as_deref(), Some("idle" | "error"));
+        let ended = meta.state_at.unwrap_or(0);
+        let mut entry = self.entry(meta, until)?;
+        let project = |at: usize| self.ledger.threads[at].project.clone();
+        entry.project = self
+            .ledger
+            .by_thread(&root)
+            .map(project)
+            .unwrap_or_default();
+        entry.under = Some(root);
+        entry.settled = over;
+        entry.ended = ended;
+        let at = self.ledger.add(entry);
+        self.dirty = true;
+        Ok(at)
+    }
+
+    /// Reads which threads work now. A settled thread of the ledger that is among them, or has one under it, works
+    /// again: it is unsettled. Gives the ids of all that work under the ledger's threads, and those that may.
+    fn refresh(&mut self, until: Instant) -> Result<(BTreeSet<String>, Unsure), Failure> {
+        let mut working = BTreeSet::new();
+        let (live, mut unsure) = self.tree.live(&self.api, &self.pace, until)?;
+        for (id, turn) in live.into_iter().filter(|(_, turn)| turn.works()) {
+            let known = |id: &str| self.ledger.by_thread(id).is_some();
+            let mut root = match self.tree.whose(&id, known) {
+                Whose::Ours(root, _) => root,
+                Whose::Others => continue,
+                Whose::Unsure(why) => {
+                    unsure.insert(id, why);
+                    continue;
+                }
+            };
+            // A helper in the ledger works for the thread it is under too.
+            while let Some(at) = self.ledger.by_thread(&root) {
+                let entry = &mut self.ledger.threads[at];
+                let own = entry.thread == id;
+                if entry.settled && entry.state != GONE && (own || over(&entry.state)) {
+                    entry.settled = false;
+                    entry.woken = true;
+                    entry.seen = time::now();
+                    if own { &turn.state } else { HELPED }.clone_into(&mut entry.state);
+                    self.dirty = true;
+                }
+                match &entry.under {
+                    Some(under) => root.clone_from(under),
+                    None => break,
+                }
+            }
+            working.insert(id);
+        }
+        Ok((working, unsure))
     }
 
     /// Marks the thread at `at` gone: settled, and counted against no cap.
@@ -390,8 +544,9 @@ project and key finds it again"
             Ok(None) => {}
             Err(failure) => return Amp::failed(&failure),
         }
-        if let Err(why) = self.may_start(key, &label) {
-            return Reply::refused(why);
+        match self.may_start(key, &label, until) {
+            Ok(unsure) => uncounted(&mut trace, &unsure),
+            Err(failure) => return Amp::failed(&failure),
         }
         let body = self.request(args, &label);
         // Written first, so that a daemon killed before the answer does not start it twice.
@@ -413,7 +568,7 @@ project and key finds it again"
                     model: created.model,
                     started: sent,
                     sent,
-                    state: "starting".to_owned(),
+                    state: STARTING.to_owned(),
                     seen: now,
                     ..Entry::default()
                 };
@@ -448,45 +603,48 @@ project and key finds it again"
     }
 
     /// Why a thread may not be started under `key` now, if it may not: its last start may still give one, or the
-    /// policy's counts are reached.
-    fn may_start(&mut self, key: &str, label: &str) -> Result<(), String> {
+    /// policy's counts are reached. If it may, the working threads that could not be counted.
+    fn may_start(&mut self, key: &str, label: &str, until: Instant) -> Result<Unsure, Failure> {
         let now = time::now();
         let unanswered = self.unanswered();
         if let Some(at) = self.ledger.unanswered.get(label) {
-            return Err(format!(
+            return Err(Failure::Refused(format!(
                 "Amp did not say whether the last start of {key:?} made its thread, which may still appear: start it \
 again with the same key, which finds it, or starts it from {} s on",
                 (UNANSWERED_MS - now.abs_diff(*at)).div_ceil(1000)
-            ));
+            )));
         }
         let today = (self.ledger.started_on_day_of(now) + unanswered) as u64;
         if let Some(most) = self.policy.max_threads.filter(|most| today >= *most) {
-            return Err(format!(
+            return Err(Failure::Refused(format!(
                 "{today} threads were started today, and the policy's most is {most}"
-            ));
+            )));
         }
-        self.room()
+        self.room(until)
     }
 
-    /// Why no other thread may be set to work now, if none may.
-    fn room(&mut self) -> Result<(), String> {
-        let unanswered = self.unanswered();
-        let unsettled = self.ledger.unsettled();
+    /// Why no other thread may be set to work now, if none may. If one may, the working threads that could not be counted.
+    fn room(&mut self, until: Instant) -> Result<Unsure, Failure> {
         let Some(most) = self.policy.max_concurrent else {
-            return Ok(());
+            return Ok(Unsure::new());
         };
-        if ((unsettled + unanswered) as u64) < most {
-            return Ok(());
+        let (mut busy, unsure) = self.refresh(until)?;
+        busy.extend(self.ledger.unsettled().map(|e| e.thread.clone()));
+        let unanswered = self.unanswered();
+        if ((busy.len() + unanswered) as u64) < most {
+            return Ok(unsure);
         }
-        let next = if unsettled == 0 {
+        self.save_if_changed().map_err(Failure::Refused)?;
+        let next = if self.ledger.unsettled().next().is_none() {
             "try again in two minutes"
         } else {
             "thread_wait for one first"
         };
-        Err(format!(
-            "{unsettled} threads have not settled and {unanswered} may be starting, and the policy's most at once is \
-{most}: {next}"
-        ))
+        Err(Failure::Refused(format!(
+            "{} threads work or have not settled, those they started included, and {unanswered} may be starting, and the \
+policy's most at once is {most}: {next}",
+            busy.len()
+        )))
     }
 
     /// How many starts Amp has not said the outcome of, those held long enough let go. Each may be running a thread.
@@ -532,26 +690,38 @@ again with the same key, which finds it, or starts it from {} s on",
         until: Instant,
     ) -> Reply {
         trace.push("found", &meta.id);
-        let taken = match messages::taken(&self.api, &meta.id, until) {
-            Ok(taken) => taken,
+        let entry = match self.entry(meta, until) {
+            Ok(entry) => Entry {
+                key: key.to_owned(),
+                project: project.to_owned(),
+                ..entry
+            },
             Err(failure) => return Amp::failed(&failure),
         };
+        self.record(entry, trace, how)
+    }
+
+    /// The ledger's entry for a thread that Amp has, with the follow-ups this harness had sent it.
+    fn entry(&self, meta: api::Meta, until: Instant) -> Result<Entry, Failure> {
+        let taken = messages::taken(&self.api, &meta.id, until)?;
         let now = time::now();
-        let entry = Entry {
-            key: key.to_owned(),
-            url: format!("{}/threads/{}", self.api.origin(), meta.id),
-            project: project.to_owned(),
+        Ok(Entry {
+            url: self.url(&meta.id),
             started: meta.created.unwrap_or(now),
             sent: taken.sent.or(meta.created).unwrap_or(0),
             after: taken.after,
             sends: taken.sends,
             cursor: taken.cursor,
-            state: meta.state.unwrap_or_else(|| "starting".to_owned()),
+            state: meta.state.unwrap_or_else(|| STARTING.to_owned()),
             seen: now,
             thread: meta.id,
             ..Entry::default()
-        };
-        self.record(entry, trace, how)
+        })
+    }
+
+    /// Where a person opens `thread`.
+    fn url(&self, thread: &str) -> String {
+        format!("{}/threads/{thread}", self.api.origin())
     }
 
     fn record(&mut self, entry: Entry, trace: Trace, how: &str) -> Reply {
@@ -622,21 +792,32 @@ again with the same key, which finds it, or starts it from {} s on",
     }
 
     fn send(&mut self, thread: &str, text: &str, steer: bool) -> Reply {
-        let at = match self.mine(thread) {
+        let until = Instant::now() + CALL;
+        let at = match self.mine(thread, until) {
             Ok(at) => at,
-            Err(why) => return Reply::refused(why),
+            Err(failure) => return Amp::failed(&failure),
         };
-        if self.ledger.threads[at].settled
-            && let Err(why) = self.room()
-        {
-            return Reply::refused(why);
+        let mut trace = Trace::new();
+        if self.ledger.threads[at].settled {
+            match self.room(until) {
+                Ok(unsure) => uncounted(&mut trace, &unsure),
+                // It may have been found at work, when a message starts nothing.
+                Err(failure) if self.ledger.threads[at].settled => return Amp::failed(&failure),
+                Err(_) => {}
+            }
         }
-        self.post(at, text, steer, Instant::now() + CALL)
+        self.post(at, text, steer, trace, until)
     }
 
     /// Sends the thread at `at` a message.
-    fn post(&mut self, at: usize, text: &str, steer: bool, until: Instant) -> Reply {
-        let mut trace = Trace::new();
+    fn post(
+        &mut self,
+        at: usize,
+        text: &str,
+        steer: bool,
+        mut trace: Trace,
+        until: Instant,
+    ) -> Reply {
         let entry = &self.ledger.threads[at];
         let thread = entry.thread.clone();
         // The id follows from the thread, the follow-ups it has taken and the text: sent again after a failure or a
@@ -658,6 +839,7 @@ again with the same key, which finds it, or starts it from {} s on",
         entry.sent = sent;
         entry.sends += 1;
         entry.settled = false;
+        entry.woken = false;
         entry.halted = None;
         if let Err(why) = self.save() {
             // As it was, so that the same text sent again is the same message.
@@ -675,73 +857,96 @@ again with the same key, which finds it, or starts it from {} s on",
             .trace(trace)
     }
 
-    fn halt(&mut self, thread: &str, recursive: bool) -> Reply {
-        let until = Instant::now() + CALL;
-        let at = match self.mine(thread) {
-            Ok(at) => at,
-            Err(why) => return Reply::refused(why),
+    /// The ledger's threads that are under no other of it that Amp still has: with what is under them, all there are.
+    fn roots(&self) -> BTreeSet<String> {
+        let has = |id: &str| {
+            let at = self.ledger.by_thread(id);
+            at.is_some_and(|at| self.ledger.threads[at].state != GONE)
         };
-        let looked = self.look(at, 0, until);
-        if let Err(why) = self.save_if_changed() {
-            return Reply::error(why);
+        (self.ledger.threads.iter())
+            .filter(|e| !e.under.as_deref().is_some_and(has))
+            .map(|e| e.thread.clone())
+            .collect()
+    }
+
+    fn halt(&mut self, args: &Args) -> Reply {
+        let most = args.int("timeout_ms").map_or(CALL, Duration::from_millis);
+        let until = Instant::now() + most;
+        let targets = match args.text("thread") {
+            Some(thread) => match self.leads(thread, until) {
+                Ok(_) => BTreeSet::from([thread.to_owned()]),
+                Err(failure) => return Amp::failed(&failure),
+            },
+            None => self.roots(),
+        };
+        let starts = if args.has("thread") {
+            0
+        } else {
+            self.unanswered()
+        };
+        if targets.is_empty() && starts == 0 {
+            return Reply::refused("this session has started no thread");
         }
-        if let Err(failure) = &looked
-            && gone(failure)
-        {
-            if !recursive {
-                return self.failed_on(at, failure);
+        halted(&self.halt_under(&targets, until), starts)
+    }
+
+    /// The unsettled threads among or under `targets` that may not have taken up their last message, and when it was
+    /// sent: 0 for a thread that has never reported. Then those that never did and will not.
+    fn due(&self, targets: &BTreeSet<String>) -> (BTreeMap<String, u64>, Vec<String>) {
+        let now = time::now();
+        let above = |e: &&Entry| {
+            let at = self.ledger.by_thread(e.under.as_deref()?)?;
+            Some(&self.ledger.threads[at])
+        };
+        let (mut due, mut silent) = (BTreeMap::new(), Vec::new());
+        for e in self.ledger.unsettled() {
+            let mut way = std::iter::successors(Some(e), above);
+            if !way.any(|e| targets.contains(&e.thread)) {
+                continue;
             }
-            self.lose(at);
-            if let Err(why) = self.save() {
-                return Reply::error(why);
+            if e.state != STARTING {
+                if now < e.sent.saturating_add(LOST_MS) {
+                    due.insert(e.thread.clone(), e.sent);
+                }
+            } else if now < e.started.saturating_add(START_MS) {
+                due.insert(e.thread.clone(), 0);
+            } else {
+                silent.push(e.thread.clone());
             }
         }
-        // Settled, not merely idle: an idle reported just before the last message is from the turn before it. A thread
-        // that could not be read may be running, and interrupting one that is not does nothing.
-        let entry = &mut self.ledger.threads[at];
-        let over = looked.is_ok() && entry.settled;
-        if over && !recursive {
-            return Reply::refused(format!(
-                "{thread} is {} and its turn is over: nothing to halt; `recursive` halts the threads under it",
-                entry.state
-            ));
-        }
+        (due, silent)
+    }
+
+    /// Halts `targets` and all under them, and notes what that did to the ledger's threads.
+    fn halt_under(&mut self, targets: &BTreeSet<String>, until: Instant) -> Halt {
         let before = time::now();
-        let own =
-            (!over && !looked.as_ref().is_err_and(gone)).then(|| self.api.interrupt(thread, until));
-        match &own {
-            Some(Ok(())) => {
-                entry.halted = Some(
-                    looked
-                        .as_ref()
-                        .map_or(before.saturating_sub(1), |look| look.reported),
-                );
-                if let Err(why) = self.save() {
-                    return Reply::error(why);
+        let (due, silent) = self.due(targets);
+        let mut halt = Halt::run(&self.api, &mut self.tree, targets, due, &self.pace, until);
+        for (id, (_, at)) in &halt.interrupted {
+            if let Some(place) = self.ledger.by_thread(id) {
+                // One interrupted unseen was as it was before the halt.
+                let at = if *at == 0 { before - 1 } else { *at };
+                self.ledger.threads[place].halted = Some(at);
+                self.dirty = true;
+            }
+        }
+        if halt.idle {
+            for at in 0..self.ledger.threads.len() {
+                let entry = &self.ledger.threads[at];
+                if (halt.interrupted.contains_key(&entry.thread) || targets.contains(&entry.thread))
+                    && !entry.settled
+                {
+                    // It settles now if Amp's word on it has caught up, else at the next look.
+                    let _ = self.look(at, 0, &mut Some(Live::default()), until);
                 }
             }
-            Some(Err(failure @ Failure::Status(404, _))) if !recursive => {
-                return self.failed_on(at, failure);
-            }
-            Some(Err(failure)) if !recursive || *failure == Failure::NoKey => {
-                return Amp::failed(failure);
-            }
-            _ => {}
         }
-        if recursive {
-            return halt::under(
-                &self.api,
-                thread,
-                looked.as_ref().map(|l| l.reported),
-                own,
-                until,
-            );
-        }
-        Reply::new(Reason::Done, "")
-            .view(format!(
-                "interrupted {thread}: thread_wait for it to settle. Messages still queued stay queued."
-            ))
-            .facts(&self.seen(at, u64::MAX))
+        let _ = self.save_if_changed();
+        // One may have reported since the ledger last saw it.
+        halt.silent = silent;
+        halt.silent
+            .retain(|id| !halt.interrupted.contains_key(id) && !halt.working.contains_key(id));
+        halt
     }
 
     /// An interrupt can end a delivered turn before the agent has said anything.
@@ -759,10 +964,16 @@ again with the same key, which finds it, or starts it from {} s on",
     }
 
     /// Looks at one thread: its state now, and its answer once settled.
-    fn look(&mut self, at: usize, chars: usize, until: Instant) -> Result<Look, Failure> {
+    fn look(
+        &mut self,
+        at: usize,
+        chars: usize,
+        live: &mut Option<Live>,
+        until: Instant,
+    ) -> Result<Look, Failure> {
         let entry = &mut self.ledger.threads[at];
         let meta = self.api.metadata(&entry.thread, until)?;
-        let mut state = meta.state.unwrap_or_else(|| "starting".to_owned());
+        let mut state = meta.state.unwrap_or_else(|| STARTING.to_owned());
         let reported = meta.state_at.unwrap_or(0);
         let mut look = Look {
             reported,
@@ -825,16 +1036,27 @@ again with the same key, which finds it, or starts it from {} s on",
                 look.settled = true;
                 look.changed = !answered;
             }
+            if look.settled {
+                if live.is_none() {
+                    let now = self.tree.live(&self.api, &self.pace, until);
+                    *live = Some(now.map_err(aside)?);
+                }
+                let (live, unsure) = live.get_or_insert_default();
+                (look.helpers, look.unresolved) =
+                    under(&self.api, &self.tree, &entry.thread, live, unsure);
+                let own = live.get(&entry.thread).filter(|turn| turn.works());
+                if over(&state) {
+                    look.changed |= !look.unresolved.is_empty();
+                    if let Some(held) = hold(&mut look, own, entry.told) {
+                        state = held;
+                    }
+                }
+            }
             look.external = tail.external;
             look.chars = tail.reply.chars().count();
             (look.reply, look.truncated) = messages::cap(&tail.reply, chars);
             look.tool = tail.tool;
-            self.dirty |= entry.pending != tail.missing
-                || entry.after != tail.after
-                || entry.cursor != tail.cursor;
-            entry.pending = tail.missing;
-            entry.after = tail.after;
-            entry.cursor = tail.cursor;
+            self.dirty |= entry.follow(tail.missing, tail.after, tail.cursor);
         }
         if look.settled {
             self.dirty |= entry.told != reported;
@@ -854,19 +1076,38 @@ again with the same key, which finds it, or starts it from {} s on",
         Ok(look)
     }
 
-    fn wait_targets(&self, args: &Args) -> Result<Vec<usize>, String> {
+    /// The threads to wait for: those named, or all, that have not settled or work again.
+    fn wait_targets(&mut self, args: &Args, until: Instant) -> Result<Vec<usize>, Failure> {
+        let (mut unread, mut unsure) = (None, Unsure::new());
+        if self.ledger.threads.iter().any(|e| e.settled) {
+            match self.refresh(until) {
+                Ok((_, may)) => unsure = may,
+                Err(failure) => unread = Some(failure),
+            }
+        }
+        // A settled one may work again, if Amp could not say.
+        let none = |why: &str| {
+            let mut why = why.to_owned();
+            for (id, reason) in &unsure {
+                let _ = write!(why, "; {id} works, and may be under one: {reason}");
+            }
+            Err(unread.unwrap_or(Failure::Refused(why)))
+        };
         let mut targets = Vec::new();
         if args.has("threads") {
-            for thread in args.texts("threads") {
-                let at = self.mine(thread)?;
+            let named = args.texts("threads");
+            for thread in &named {
+                self.mine(thread, until)?;
+            }
+            // One taken in can move the others, or a settled one out.
+            for at in named.iter().filter_map(|t| self.ledger.by_thread(t)) {
                 if !self.ledger.threads[at].settled && !targets.contains(&at) {
                     targets.push(at);
                 }
             }
             if targets.is_empty() {
-                return Err(
-                    "the ledger shows every named thread settled. thread_read refreshes its state"
-                        .into(),
+                return none(
+                    "the ledger shows every named thread settled. thread_read refreshes its state",
                 );
             }
         } else {
@@ -874,12 +1115,18 @@ again with the same key, which finds it, or starts it from {} s on",
                 (0..self.ledger.threads.len()).filter(|&at| !self.ledger.threads[at].settled),
             );
             if targets.is_empty() {
-                return Err(
-                    "the ledger has no unsettled threads. thread_read refreshes a thread".into(),
-                );
+                return none("the ledger has no unsettled threads. thread_read refreshes a thread");
             }
         }
         Ok(targets)
+    }
+
+    /// Whether the thread at `at` has settled but for others that may work under it, of which another look may tell.
+    fn undecided(&mut self, at: usize, look: &Look) -> bool {
+        let entry = &mut self.ledger.threads[at];
+        let undecided = !look.unresolved.is_empty() && over(&entry.state);
+        entry.settled &= !undecided;
+        undecided
     }
 
     // Only a wait delivers a notice. A halt may have seen it first.
@@ -896,11 +1143,11 @@ again with the same key, which finds it, or starts it from {} s on",
         let since = time::now();
         let until = began + Duration::from_millis(args.int("timeout_ms").unwrap_or(WAIT_MS));
         let chars = chars(args);
-        let targets = match self.wait_targets(args) {
+        let targets = match self.wait_targets(args, until) {
             Ok(targets) => targets,
-            Err(why) => return Reply::refused(why),
+            Err(failure) => return Amp::failed(&failure),
         };
-        let mut external = std::collections::BTreeSet::new();
+        let mut external = BTreeSet::new();
         let mut failures = 0;
         let mut round = 0u32;
         loop {
@@ -909,13 +1156,16 @@ again with the same key, which finds it, or starts it from {} s on",
             let mut late = false;
             let mut limited = None;
             let mut fatal = None;
+            let mut live = None;
             for &at in targets.iter().take_while(|_| !caller::wait(Duration::ZERO)) {
-                match self.look(at, chars, until) {
+                match self.look(at, chars, &mut live, until) {
                     Ok(look) => {
                         if look.external {
                             external.insert(at);
                         }
-                        if look.settled || look.changed {
+                        if failures == 0 && self.undecided(at, &look) {
+                            failed = Some(Failure::Unreached(listed(&look.unresolved)));
+                        } else if look.settled || look.changed {
                             stops.push((at, look));
                         }
                     }
@@ -934,14 +1184,9 @@ again with the same key, which finds it, or starts it from {} s on",
                         self.lose(at);
                         let thread = &self.ledger.threads[at].thread;
                         trace.push("gone", &format!("{thread}: {}", failure.describe()));
-                        stops.push((
-                            at,
-                            Look {
-                                settled: true,
-                                changed: true,
-                                ..Look::default()
-                            },
-                        ));
+                        let mut look = Look::default();
+                        (look.settled, look.changed) = (true, true);
+                        stops.push((at, look));
                     }
                     // A rate limit clears within the minute.
                     Err(failure)
@@ -1001,7 +1246,7 @@ again with the same key, which finds it, or starts it from {} s on",
         &self,
         targets: &[usize],
         stops: &[(usize, Look)],
-        external: &std::collections::BTreeSet<usize>,
+        external: &BTreeSet<usize>,
         since: u64,
         trace: Trace,
     ) -> Reply {
@@ -1022,6 +1267,8 @@ again with the same key, which finds it, or starts it from {} s on",
             if let Some(look) = stop {
                 fact.reply_chars = Some(look.chars);
                 fact.truncated = look.truncated;
+                fact.helpers = &look.helpers;
+                fact.unresolved = Some(&look.unresolved).filter(|u| !u.is_empty());
                 answers.push((entry.thread.as_str(), look));
             }
             seen.push(fact);
@@ -1034,10 +1281,7 @@ again with the same key, which finds it, or starts it from {} s on",
             };
             (Reason::Bound, why)
         } else if let Some((at, look)) = stops.iter().find(|(_, look)| look.changed) {
-            (
-                Reason::Changed,
-                change(&self.ledger.threads[*at], look.lost),
-            )
+            (Reason::Changed, change(&self.ledger.threads[*at], look))
         } else {
             (Reason::Done, "")
         };
@@ -1052,11 +1296,11 @@ again with the same key, which finds it, or starts it from {} s on",
             Instant::now() + Duration::from_millis(args.int("timeout_ms").unwrap_or(READ_MS));
         let since = time::now();
         let chars = chars(args);
-        let at = match self.mine(thread) {
+        let at = match self.mine(thread, until) {
             Ok(at) => at,
-            Err(why) => return Reply::refused(why),
+            Err(failure) => return Amp::failed(&failure),
         };
-        let looked = self.look(at, chars, until);
+        let looked = self.look(at, chars, &mut None, until);
         if let Err(why) = self.save_if_changed() {
             return Reply::error(why);
         }
@@ -1080,16 +1324,19 @@ again with the same key, which finds it, or starts it from {} s on",
         fact.external_prompt = look.external;
         fact.reply_chars = Some(look.chars);
         fact.truncated = look.truncated;
+        fact.helpers = &look.helpers;
+        fact.unresolved = Some(&look.unresolved).filter(|u| !u.is_empty());
         let status = [line(entry, fact.elapsed_s, "is")];
         let mut view = shown(&status, &[(thread, &look)]);
         if look.reply.is_empty() && look.tool.is_empty() && !look.settled {
             view.push_str("\nno answer yet");
         }
-        let reply = if matches!(
-            entry.state.as_str(),
-            "undelivered" | "interrupted" | "incomplete" | "archived" | "error"
-        ) {
-            Reply::new(Reason::Changed, change(entry, look.lost))
+        let reply = if entry.state == "idle" && !look.unresolved.is_empty()
+            || matches!(
+                entry.state.as_str(),
+                "undelivered" | "interrupted" | "incomplete" | "archived" | "error"
+            ) {
+            Reply::new(Reason::Changed, change(entry, &look))
         } else {
             Reply::new(Reason::Done, "")
         };
@@ -1108,7 +1355,7 @@ again with the same key, which finds it, or starts it from {} s on",
                     format!(
                         "{} ({}) {}{}: {}",
                         s.thread,
-                        s.key,
+                        name(s.key, s.under),
                         s.state.value().unwrap_or(&""),
                         if s.settled { ", settled" } else { "" },
                         s.url
@@ -1123,9 +1370,12 @@ again with the same key, which finds it, or starts it from {} s on",
     }
 }
 
-/// Why a thread's reply is `changed`, from its state; `lost` if a follow-up never arrived.
-fn change(entry: &Entry, lost: bool) -> &'static str {
+/// Why a thread's reply is `changed`, from its state.
+fn change(entry: &Entry, look: &Look) -> &'static str {
     match entry.state.as_str() {
+        "idle" => {
+            "its own turn is over, but whether a thread that works is under it cannot be told, so more may come"
+        }
         "undelivered" if entry.settled => {
             "a follow-up never arrived, showing the last visible turn"
         }
@@ -1134,8 +1384,9 @@ fn change(entry: &Entry, lost: bool) -> &'static str {
         "incomplete" => "the turn ended without a complete answer",
         "archived" => "a thread was archived before its turn ended",
         "awaiting_approval" => "a thread waits for approval",
+        HELPED => "a thread under this one waits for approval",
         GONE => "a thread is gone, or too long to read",
-        _ if lost => "a thread failed, and a follow-up never arrived",
+        _ if look.lost => "a thread failed, and a follow-up never arrived",
         _ => "a thread failed; Amp may retry it on its own, and thread_read shows whether it did",
     }
 }
@@ -1148,9 +1399,138 @@ fn line(entry: &Entry, elapsed_s: u64, how: &str) -> String {
         entry.url.clone()
     };
     format!(
-        "{} ({}) {how} {} after {elapsed_s} s: {at}",
-        entry.thread, entry.key, entry.state
+        "{} ({}) {how} {}{} after {elapsed_s} s: {at}",
+        entry.thread,
+        name(&entry.key, entry.under.as_deref()),
+        entry.state,
+        if entry.woken {
+            ", woken since it settled,"
+        } else {
+            ""
+        }
     )
+}
+
+/// What a person knows a thread by beside its id.
+fn name(key: &str, under: Option<&str>) -> String {
+    under.map_or_else(|| key.to_owned(), |root| format!("under {root}"))
+}
+
+/// Whether `state` is one from which the report of a thread under it starts another turn.
+fn over(state: &str) -> bool {
+    matches!(state, "idle" | "interrupted" | "incomplete")
+}
+
+/// Keeps a thread from settling whose own turn is over while threads under it work, or which one has woken: `own` is the
+/// turn it runs by the live list, which the metadata trails. Its state then, if so.
+fn hold(look: &mut Look, own: Option<&api::Turn>, told: u64) -> Option<String> {
+    if own.is_none() && look.helpers.is_empty() {
+        return None;
+    }
+    let asks = look
+        .helpers
+        .iter()
+        .filter(|h| h.state == "awaiting_approval");
+    let asked = asks
+        .map(|h| h.at)
+        .max()
+        .filter(|at| own.is_none() && *at > told);
+    look.reported = asked.unwrap_or(look.reported);
+    look.news = asked.is_some();
+    look.changed = look.news;
+    look.settled = false;
+    Some(own.map_or(HELPED, |own| &own.state).to_owned())
+}
+
+/// The threads of `live` under `root`, without itself, and those that may be.
+fn under(
+    api: &Api,
+    tree: &Tree,
+    root: &str,
+    live: &BTreeMap<String, api::Turn>,
+    unsure: &Unsure,
+) -> (Vec<Helper>, Unsure) {
+    let (mut helpers, mut unsure) = (Vec::new(), unsure.clone());
+    for (id, turn) in live.iter().filter(|(id, _)| *id != root) {
+        match tree.whose(id, |at| at == root) {
+            Whose::Ours(..) => helpers.push(Helper {
+                thread: id.clone(),
+                state: turn.state.clone(),
+                url: format!("{}/threads/{id}", api.origin()),
+                at: turn.at,
+            }),
+            Whose::Others => {}
+            Whose::Unsure(why) => {
+                unsure.insert(id.clone(), why);
+            }
+        }
+    }
+    (helpers, unsure)
+}
+
+/// The threads of which it cannot be told whose they are, and why.
+fn listed(unsure: &Unsure) -> String {
+    let each = unsure.iter().map(|(id, why)| format!("{id} ({why})"));
+    format!("whose is {}", each.collect::<Vec<_>>().join(", "))
+}
+
+/// Notes in `trace` the working threads that the policy's most at once does not count.
+fn uncounted(trace: &mut Trace, unsure: &Unsure) {
+    if !unsure.is_empty() {
+        trace.push("not counted", &listed(unsure));
+    }
+}
+
+/// The reply to a halt: done only when all were seen idle, and Amp left no `starts` unanswered.
+fn halted(halt: &Halt, starts: usize) -> Reply {
+    let ids: Vec<_> = halt.interrupted.keys().collect();
+    let mut view = format!("interrupted {} threads", ids.len());
+    for id in ids.iter().filter(|id| !halt.working.contains_key(**id)) {
+        let _ = write!(view, "\n{id}: interrupted");
+    }
+    for (id, why) in &halt.working {
+        let _ = write!(view, "\n{id} may still work: {why}");
+    }
+    for (id, why) in &halt.unresolved {
+        let _ = write!(view, "\n{id} may be one of these and work: {why}");
+    }
+    for id in &halt.silent {
+        let _ = write!(
+            view,
+            "\n{id} has not reported in the 10 minutes since its start, and is taken as idle"
+        );
+    }
+    let left = halt.working.len() + halt.unresolved.len();
+    let reply = if halt.idle && starts > 0 {
+        let why = "all threads known are idle, but Amp did not answer so many starts of the last two minutes, which may \
+have made threads: the same start again finds one";
+        Reply::new(Reason::Changed, format!("{why} ({starts})"))
+    } else if halt.idle {
+        view.push_str("\nall are idle now; one may be woken again, as by a schedule of its own");
+        Reply::new(Reason::Done, "")
+    } else if let Some(failure) =
+        (halt.blind.as_ref()).filter(|f| left == 0 || **f != Failure::Late)
+    {
+        let mut why = format!("what works now cannot be told: {}", failure.describe());
+        if halt::passing(failure) {
+            why.push_str("; thread_halt again");
+        }
+        Reply::new(Reason::Changed, why)
+    } else if left > 0 {
+        Reply::new(
+            Reason::Changed,
+            format!("{left} threads may still work: thread_halt again"),
+        )
+    } else {
+        Reply::new(
+            Reason::Bound,
+            "none works now, but the halt ended too soon to tell that all stay idle: thread_halt again with a longer \
+timeout_ms",
+        )
+    };
+    reply.view(view).facts(&json!({
+        "interrupted": ids, "working": halt.working, "unresolved": halt.unresolved,
+    }))
 }
 
 /// The status lines, then each thread's answer under its id.
@@ -1162,6 +1542,16 @@ fn shown(status: &[String], answers: &[(&str, &Look)]) -> String {
                 view,
                 "\n{thread} received a later prompt outside this session."
             );
+        }
+        for helper in &look.helpers {
+            let _ = write!(
+                view,
+                "\n{} under it is {}: {}",
+                helper.thread, helper.state, helper.url
+            );
+        }
+        for (id, why) in &look.unresolved {
+            let _ = write!(view, "\n{id} may be under {thread} and work: {why}");
         }
         if look.reply.is_empty() && look.tool.is_empty() {
             continue;

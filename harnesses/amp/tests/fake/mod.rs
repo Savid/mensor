@@ -1,12 +1,16 @@
 //! A fake of Amp's Threads API on a loopback port: the endpoints the harness uses, threads held in memory, every
 //! request recorded, and failures and delays given on demand.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fmt::Write as _;
+use std::io::{BufRead, BufReader, Read, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+
+/// How long the report of a thread takes to the one that started it.
+pub(crate) const REPORT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
 pub(crate) struct Request {
@@ -20,7 +24,10 @@ pub(crate) struct Request {
 pub(crate) struct Thread {
     pub id: String,
     pub labels: Vec<String>,
+    /// What its agent does, as the live list says at once.
     pub state: Option<(String, String)>,
+    /// What the metadata says instead, while it trails.
+    pub trails: Option<(String, String)>,
     pub messages: Vec<Value>,
     pub body: Value,
     pub created: String,
@@ -49,10 +56,28 @@ pub(crate) struct State {
     pub trouble: Vec<(&'static str, Trouble)>,
     /// How long a route's requests wait before their answer.
     pub delay: Option<(&'static str, Duration)>,
+    /// Threads that the plain list misses, as those past its first page.
+    pub unlisted: Vec<&'static str>,
     /// The most items a page holds, below what a request asks.
     pub page: Option<usize>,
-    /// A thread that starts as this one is interrupted.
-    pub late: Option<(String, Thread)>,
+    /// For a route, what happens once its next request is answered: a helper starts, a report wakes a thread.
+    pub then: Vec<(&'static str, Event)>,
+}
+
+pub(crate) type Event = Box<dyn FnOnce(&mut State) + Send>;
+
+impl State {
+    pub(crate) fn thread(&mut self, id: &str) -> &mut Thread {
+        self.threads.iter_mut().find(|t| t.id == id).unwrap()
+    }
+
+    /// A message starts a turn of `id`, as the report of a thread it started does.
+    pub(crate) fn wake(&mut self, id: &str, text: &str) {
+        let t = self.thread(id);
+        t.messages
+            .push(json!({"role": "user", "content": text, "createdAt": now()}));
+        t.state = Some(("working".into(), now()));
+    }
 }
 
 fn matches(route: &str, method: &str, path: &str) -> bool {
@@ -93,6 +118,15 @@ impl Fake {
         self.state().trouble.push((route, trouble));
     }
 
+    /// `event` happens once the next request on `route` is answered.
+    pub(crate) fn then(
+        &self,
+        route: &'static str,
+        event: impl FnOnce(&mut State) + Send + 'static,
+    ) {
+        self.state().then.push((route, Box::new(event)));
+    }
+
     pub(crate) fn origin(&self) -> &str {
         self.url.strip_suffix("/api/v2").unwrap()
     }
@@ -105,7 +139,8 @@ impl Fake {
             .count()
     }
 
-    /// The agent answers `thread`'s last message with `text` and goes idle, reporting now.
+    /// The agent answers `thread`'s last message with `text` and goes idle, reporting now. A moment later its report wakes
+    /// the thread that started it.
     pub(crate) fn answer(&self, thread: &str, text: &str) {
         self.answer_at(thread, text, &now());
     }
@@ -119,6 +154,18 @@ impl Fake {
             "content": [{"type": "thinking", "thinking": "hm"}, {"type": "text", "text": text}]}),
         );
         t.state = Some(("idle".into(), at.into()));
+        let above = t.body["parentThreadID"].as_str().map(str::to_owned);
+        let has = |id: &String| state.threads.iter().any(|t| t.id == *id && !t.archived);
+        if let Some(above) = above.filter(has) {
+            let (state, report) = (Arc::clone(&self.state), text.to_owned());
+            std::thread::spawn(move || {
+                std::thread::sleep(REPORT);
+                let mut state = state.lock().unwrap();
+                if state.threads.iter().any(|t| t.id == above) {
+                    state.wake(&above, &report);
+                }
+            });
+        }
     }
 
     /// The agent is mid-turn: it said something and ran a tool, and someone else wrote to the thread meanwhile.
@@ -160,20 +207,15 @@ pub(crate) fn now() -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-fn serve(stream: TcpStream, state: &Mutex<State>) {
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
-    let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or_default().to_owned();
-    let target = parts.next().unwrap_or_default().to_owned();
+/// A request's `Content-Length` and `Authorization`.
+fn headers(reader: &mut impl BufRead) -> (usize, String) {
     let (mut length, mut auth) = (0, String::new());
     loop {
         let mut header = String::new();
         reader.read_line(&mut header).unwrap();
         let header = header.trim_end();
         if header.is_empty() {
-            break;
+            return (length, auth);
         }
         let (name, value) = header.split_once(':').unwrap();
         match name.to_ascii_lowercase().as_str() {
@@ -182,6 +224,16 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
             _ => {}
         }
     }
+}
+
+fn serve(stream: TcpStream, state: &Mutex<State>) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_owned();
+    let target = parts.next().unwrap_or_default().to_owned();
+    let (length, auth) = headers(&mut reader);
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -237,8 +289,22 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
             );
             return;
         }
+        None if path == "/user/threads/events" => {
+            let text = snapshot(&s);
+            happen(&mut s, &method, &path);
+            drop(s);
+            let mut stream = stream;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 X\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{text}"
+            );
+            // As Amp's, the stream goes on after its snapshot, until its reader closes it.
+            let _ = reader.read(&mut [0]);
+            return;
+        }
         None => route(&mut s, &method, &path, query, &body),
     };
+    happen(&mut s, &method, &path);
     drop(s);
     if let Some((_, delay)) = delay {
         std::thread::sleep(delay);
@@ -252,13 +318,36 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
     );
 }
 
+/// The live list's first events. A thread is on it once its agent has reported.
+fn snapshot(s: &State) -> String {
+    let mut text = String::new();
+    for t in &s.threads {
+        if let Some((state, at)) = &t.state {
+            let thread = json!({"id": t.id, "archived": t.archived, "updatedAt": at, "unread": false,
+                "agentState": {"state": state, "updatedAt": at}});
+            let _ = write!(
+                text,
+                "data: {}\n\n",
+                json!({"type": "thread", "thread": thread})
+            );
+        }
+    }
+    text + "data: {\"type\":\"ready\"}\n\n"
+}
+
+fn happen(s: &mut State, method: &str, path: &str) {
+    if let Some(at) = (s.then.iter()).position(|(route, _)| matches(route, method, path)) {
+        (s.then.remove(at).1)(s);
+    }
+}
+
 fn meta(t: &Thread) -> Value {
     let mut m = json!({"id": t.id, "creatorUserID": "U-1", "labels": t.labels, "createdAt": t.created,
             "archived": t.archived});
     if let Some(parent) = t.body.get("parentThreadID") {
         m["parentThreadID"] = parent.clone();
     }
-    if let Some((state, at)) = &t.state {
+    if let Some((state, at)) = t.trails.as_ref().or(t.state.as_ref()) {
         m["agentState"] = json!({"state": state, "updatedAt": at});
     }
     m
@@ -299,6 +388,7 @@ fn route(s: &mut State, method: &str, path: &str, query: &str, body: &Value) -> 
                 id: id.clone(),
                 labels,
                 state: None,
+                trails: None,
                 messages: vec![
                     json!({"messageID": "M-first", "role": "user", "content": body["message"]}),
                 ],
@@ -312,20 +402,19 @@ fn route(s: &mut State, method: &str, path: &str, query: &str, body: &Value) -> 
             )
         }
         ("POST", ["threads", id, "interrupt"]) => {
-            if !s.threads.iter().any(|t| t.id == *id) {
-                return (404, json!({"error":"no thread"}));
+            let Some(t) = s.threads.iter_mut().find(|t| t.id == *id) else {
+                return (404, json!({"error": "no thread"}));
+            };
+            if t.archived {
+                return (409, json!({"error": "archived"}));
             }
-            if let Some(t) = s
-                .threads
-                .iter_mut()
-                .find(|t| t.id == *id && t.body["stop"] == true)
-            {
+            let works = t.state.as_ref().is_some_and(|(state, _)| state != "idle");
+            if works && t.body["stubborn"] != true {
                 t.state = Some(("idle".into(), now()));
-                t.messages.push(json!({"role":"user","content":[{"type":"tool_result","run":{"status":"cancelled"}}]}));
-            }
-            if s.late.as_ref().is_some_and(|(target, _)| target == id) {
-                let (_, late) = s.late.take().unwrap();
-                s.threads.push(late);
+                if t.messages.last().is_some_and(|m| m["role"] == "assistant") {
+                    t.messages.push(json!({"role": "user", "createdAt": now(),
+                        "content": [{"type": "tool_result", "run": {"status": "cancelled"}}]}));
+                }
             }
             (204, Value::Null)
         }
@@ -361,7 +450,7 @@ fn route(s: &mut State, method: &str, path: &str, query: &str, body: &Value) -> 
                 .threads
                 .iter()
                 .rev()
-                .filter(|t| !t.archived)
+                .filter(|t| !t.archived && !s.unlisted.contains(&t.id.as_str()))
                 .map(meta)
                 .collect();
             let (items, next) = page(&all, query, s.page);
