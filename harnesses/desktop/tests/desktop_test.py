@@ -172,7 +172,7 @@ GLib.MainLoop().run()
         with open(log) as file:
             return [line.rstrip("\n") for line in file.readlines()[since:] if line.startswith(start)]
 
-    def leave_during(start, cmd, **values):
+    def leave_during(start, cmd, meanwhile=lambda: None, **values):
         """Ends the client of a command as soon as the application has seen some of it, and waits for the rest."""
         since = len(told(""))
         request = {"cmd": cmd, "frame": frame(), **values}
@@ -182,6 +182,7 @@ GLib.MainLoop().run()
         while not told(start, since):
             assert client.poll() is None and time.monotonic() < deadline, cmd
             time.sleep(.002)
+        meanwhile()
         client.kill()
         client.wait()
         run("status")  # Its turn comes once the command has ended.
@@ -205,6 +206,21 @@ GLib.MainLoop().run()
         assert told("text")[-1] == typed + "Yz" and len(told("submitted")) == 1
         since = leave_during("dragged", "drag", x=100, y=100, to_x=500, to_y=300)
         assert told("dropped", since) == ["dropped 0"], told("", since)
+        if backend == "x11":
+            # Someone who takes over holds a key and has moved the mouse by then.
+            from Xlib import X, display
+            from Xlib.ext import xtest
+            person = display.Display()
+            shift = person.keysym_to_keycode(0xffe1)
+
+            def take_over():
+                xtest.fake_input(person, X.KeyPress, shift)
+                xtest.fake_input(person, X.MotionNotify, detail=True, x=200, y=70)
+                person.sync()
+            since = leave_during("dragged", "drag", take_over, x=100, y=100, to_x=500, to_y=300)
+            xtest.fake_input(person, X.KeyRelease, shift)
+            person.close()
+            assert told("dropped", since) == ["dropped 0"], told("", since)
     finally:
         app.kill()
         app.wait()

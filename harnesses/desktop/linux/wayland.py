@@ -532,7 +532,16 @@ class Wayland:
         except GLib.Error:
             raise RuntimeError("desktop input unavailable") from None
 
+    def back(self, x, y):
+        """To where a drag began. Not relative to where this left the pointer, as a person may have moved it."""
+        self.pressed = False
+        self._to(x, y)
+
     def move(self, x, y):
+        self._to(x, y)
+        time.sleep(.025)
+
+    def _to(self, x, y):
         if not self.pixels:
             raise RuntimeError("take a screenshot before pointer input")
         w, h = self.pixels
@@ -557,7 +566,6 @@ class Wayland:
             if any(step):
                 self._send("PointerMotion", *step)
         self.at = lx, ly
-        time.sleep(.025)
 
     def button(self, name, pressed):
         code = {"left": 272, "right": 273, "middle": 274}.get(name)

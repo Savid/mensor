@@ -109,6 +109,12 @@ class X11:
         self._check_input()
         self._send(X.MotionNotify, root=self.root, x=x, y=y)
 
+    def back(self, x, y):
+        """To where a drag began, whatever a person holds down by now."""
+        from Xlib import X
+
+        self._send(X.MotionNotify, root=self.root, x=x, y=y)
+
     _buttons = {"left": 1, "middle": 2, "right": 3}
 
     def button(self, name, pressed):

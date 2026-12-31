@@ -57,6 +57,12 @@ def over(seconds=0):
     return bool(select.select([gone], [], [], seconds)[0])
 
 
+def wanted():
+    """Asked right before anything is done, as what comes first can take a while."""
+    if over():
+        raise ValueError("nobody waits for this any more")
+
+
 def load(name):
     module = {"__name__": name}
     exec(compile(config[name], name + ".py", "exec"), module)
@@ -456,8 +462,7 @@ def raw(cmd, args, insert_deadline):
                 raise TargetChanged("terminal output changed, take a new screenshot")
         if active() != foreground:
             raise TargetChanged("active window changed, take a new screenshot")
-        if over():
-            raise ValueError("nobody waits for this any more")
+        wanted()
 
     if keys and not managed:
         return dev.chord(keys, verify)
@@ -478,16 +483,19 @@ def raw(cmd, args, insert_deadline):
     try:
         # The press can arrive even when its acknowledgement does not, so its release is
         # registered first.
+        wanted()
         with contextlib.ExitStack() as up:
             if cmd == "drag":
                 up.callback(dev.button, "left", False)
                 dev.button("left", True)
-                for i in range(1, 13):
-                    if over():
-                        dev.move(x, y)  # Nothing is dropped on the way.
-                        raise InterruptedError
-                    dev.move(x + (tx-x)*i//12, y + (ty-y)*i//12)
-                    time.sleep(.02)  # A toolkit starts a drag, and finds its target, from motion over time.
+                try:
+                    for i in range(1, 13):
+                        dev.move(x + (tx-x)*i//12, y + (ty-y)*i//12)
+                        time.sleep(.02)  # A toolkit starts a drag, and finds its target, from motion over time.
+                        wanted()
+                except Exception:
+                    dev.back(x, y)  # What it holds is not dropped on the way, wherever a person has moved it.
+                    raise
             elif cmd == "scroll":
                 dx, dy = {"left": (-1, 0), "right": (1, 0),
                           "up": (0, -1), "down": (0, 1)}[args["direction"]]
@@ -496,8 +504,8 @@ def raw(cmd, args, insert_deadline):
             elif cmd == "click":
                 button = args.get("button", "left")
                 for i in range(2 if args.get("double") else 1):
-                    if i and over():
-                        raise InterruptedError
+                    if i:
+                        wanted()
                     with contextlib.ExitStack() as press:
                         press.callback(dev.button, button, False)
                         dev.button(button, True)
@@ -534,6 +542,7 @@ def launch(app):
     if not entry:
         raise ValueError("not in apps, which lists what the startup policy permits"
                          + (", but one that is open can be clicked" if images else ""))
+    wanted()
     if not entry.launch([], None):
         raise RuntimeError("desktop application unavailable")
 
@@ -661,7 +670,7 @@ def action_result(facts, capture):
 
 def navigate(args):
     entries = applications()
-    request = targets["navigate"](entries, args, default_handler)
+    request = targets["navigate"](entries, args, default_handler, wanted)
     reset()
     facts = dict(request, sent="navigate", navigation="submitted")
     # Submission is irreversible. A slow browser or an unavailable accessibility
@@ -811,6 +820,7 @@ def handle(cmd, args):
         if ident not in rows or windows.get(ident) != rows[ident]:
             raise ValueError(("window IDs expired while the screen was idle" if lapsed else "stale window")
                              + ", check state" + ("" if managed else " or click it, as not every window is listed"))
+        wanted()
         manager.focus(ident)
     elif cmd in ("activate", "type"):
         ident = args["element"]
@@ -820,9 +830,9 @@ def handle(cmd, args):
         reader = accessibility()
         check_app(reader.active())
         if cmd == "activate":
-            reader.activate(ident)
+            reader.activate(ident, wanted)
         else:
-            reader.set_text(ident, args["text"])
+            reader.set_text(ident, args["text"], wanted)
     elif cmd == "launch":
         launch(args["app"])
     elif cmd in RAW_ACTIONS and images:

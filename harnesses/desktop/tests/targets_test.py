@@ -6,6 +6,7 @@ import runpy
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import Mock
@@ -112,6 +113,24 @@ class Input(unittest.TestCase):
         started = time.monotonic()
         self.call("wait", "bound", timeout=5000)
         self.assertLess(time.monotonic() - started, 1)
+
+    def test_a_second_click_is_withheld_once_nobody_waits(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.begin(display=DISPLAY.replace("def button(self, name, down): pass", f"""def button(self, name, down):
+        import os, time
+        os.mkdir("{folder}/" + ("down" if down else "up"))  # Fails the second time.
+        if not down:
+            time.sleep(.3)"""))
+        self.send(dict(cmd="click", fresh=False, args=dict(frame=self.shot(), x=10, y=10, double=True)))
+        deadline = time.monotonic() + 5
+        while not os.path.exists(folder + "/up"):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        os.rmdir(folder + "/down")
+        os.write(self.tell, b"0")
+        reply = json.loads(self.wire.readline())
+        self.assertIn("partly sent", reply["detail"])
+        self.assertFalse(os.path.exists(folder + "/down"))
 
     def simulate_wait(self, transitions, elements=(), **options):
         # Keep the real AT-SPI event loop but control focus and title changes.
@@ -590,6 +609,12 @@ class CloseBatch(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.close()
         self.manager.request_close.assert_not_called()
+
+    def test_the_rest_of_a_batch_is_skipped_once_nobody_waits(self):
+        result = TARGETS["close_windows"](self.manager, self.rows, ["1", "2"],
+                                          lambda: self.manager.request_close.called)
+        self.assertEqual(result["skipped"], ["2"])
+        self.manager.request_close.assert_called_once_with("1")
 
     def test_changed_second_window_stops_a_batch(self):
         self.manager.windows.side_effect = [list(self.rows.values()), [dict(self.rows["2"], title="changed")]]

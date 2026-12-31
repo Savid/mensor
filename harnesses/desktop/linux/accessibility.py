@@ -668,10 +668,11 @@ class Accessibility:
         return element, node, action
 
     @_safe
-    def activate(self, ident):
+    def activate(self, ident, before=lambda: None):
         _, node, action = self._target(ident)
         if action is None:
             raise ValueError("this control has no action, take a screenshot and click it")
+        before()
         try:
             accepted = self._do_action(node, action[0])
         except GLib.Error:
@@ -681,12 +682,13 @@ class Accessibility:
             raise RuntimeError("AT-SPI activation failed")
 
     @_safe
-    def set_text(self, ident, text):
+    def set_text(self, ident, text, before=lambda: None):
         element, node, _ = self._target(ident)
         if element["role"] == "terminal":
             raise ValueError("use insert with a fresh frame for terminal input, submit=true for a command")
         if not element["editable"] or "\x00" in text:
             raise ValueError("this control does not take text this way, click it and use insert")
+        before()
         try:
             accepted = node.set_text_contents(text)
         except GLib.Error:

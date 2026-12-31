@@ -4,7 +4,7 @@ import time
 from urllib.parse import urlsplit
 
 
-def navigate(entries, args, default_handler):
+def navigate(entries, args, default_handler, before=lambda: None):
     # Pass one validated web URI to a registered desktop application.
     url = args["url"]
     if not re.match(r"^https?://", url, re.I):
@@ -26,6 +26,7 @@ def navigate(entries, args, default_handler):
             "x-scheme-handler/" + parsed.scheme not in (entry.get_supported_types() or [])):
         raise ValueError("no permitted web handler, choose one marked web in apps" if entries
                          else "the startup policy permits no launches")
+    before()
     if not entry.launch_uris([url], None):
         raise RuntimeError("browser could not open the URL")
     return {"app": app, "requested": url}
