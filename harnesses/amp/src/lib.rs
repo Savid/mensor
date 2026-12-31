@@ -442,8 +442,7 @@ impl Amp {
         let ledger = &self.ledger;
         let known = |id: &str| ledger.by_thread(id).is_some();
         // It goes into a path of the API.
-        let id = thread.strip_prefix("T-").unwrap_or_default();
-        let named = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        let named = story::is_thread(thread);
         if named && !known(thread) {
             let thread = thread.to_owned();
             self.tree.learn(&self.api, std::iter::once(&thread), until);
@@ -1363,7 +1362,11 @@ policy's most at once is {most}: {next}",
         look.story.keep(args.int("steps").unwrap_or(0));
         let mut fact = self.seen(at, since).with(&look);
         fact.prompted_by = look.prompter.as_deref();
-        let archived = if look.archived { " archived, and" } else { "" };
+        let archived = if look.archived && entry.state != "archived" {
+            " archived, and"
+        } else {
+            ""
+        };
         let status = [line(entry, fact.elapsed_s, &format!("is{archived}"))];
         let mut view = shown(&status, &[(thread, &look)]);
         if look.reply.is_empty() && look.tool.is_empty() && !look.settled {
@@ -1590,7 +1593,7 @@ fn shown(status: &[String], answers: &[(&str, &Look)]) -> String {
             );
         }
         if !look.error.is_empty() {
-            let _ = write!(view, "\n{thread} failed: {}", look.error);
+            let _ = write!(view, "\n{thread} failed: {}", story::line(&look.error));
         }
         for helper in &look.helpers {
             let _ = write!(

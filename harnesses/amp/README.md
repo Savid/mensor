@@ -74,9 +74,9 @@ read any more, or whose answers are too long to read, is `gone`: reported once, 
 
 An answer comes with what the messages since the last one sent tell beside it:
 
-- `status_line`: the last one the agent set.
-- `made`: the last 20 files and artifacts it made or looked at: `kind` (an artifact's, or a file's media type), `name`,
-  `url`, and `bytes` if Amp gives them. A person signed in to Amp can open the address; the API has no download.
+- `files`: the last 5 files and artifacts it made or looked at, or as many as `steps` if that is more: `kind` (an
+  artifact's, or a file's media type), `name`, `url`, and `bytes` if Amp gives them. A person signed in to Amp can open
+  the address; the API has no download.
 - `steps`, only on a read that asks for so many: the `tool`, its `input`, `state`, the end of its `result` and a
   command's `exit`, each cut to 300 bytes.
 
@@ -162,10 +162,13 @@ owner's list, back to when the thread began. If that does not go back so far, or
 ## Activity outside this session
 
 A person or another thread may write to a thread, or stop it. The answer given is the one to the last prompt, and
-`prompted_by` says who sent that prompt if this session did not: a thread's id, `person`, `schedule` or `other`. A turn that was cut short settles as `interrupted`, or
-as `incomplete` if its last message just breaks off or it has been idle for a minute with no answer, and the reply is
-`changed`. A thread archived before its turn ended settles as `archived`: archiving stops its agent. `thread_wait` skips
-a settled thread unless it works again: `thread_read` shows what came since.
+`prompted_by` says who sent that prompt if this session did not: `person`, a thread's id, `schedule` or `other`. Amp
+documents only the first. A thread's id and `schedule` are read from how it words such a prompt today.
+
+A turn that was cut short settles as `interrupted`, or as `incomplete` if its last message just breaks off or it has
+been idle for a minute with no answer, and the reply is `changed`. A thread archived before its turn ended settles as
+`archived`: archiving stops its agent. `thread_wait` skips a settled thread unless it works again: `thread_read` shows
+what came since.
 
 ## Policy
 

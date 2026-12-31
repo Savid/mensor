@@ -1,4 +1,4 @@
-//! What a thread's messages tell beside its answer: who sent a prompt, what the agent did and made, and its status line.
+//! What a thread's messages tell beside its answer: who sent a prompt, what the agent did, and the files it handled.
 //! Amp documents a block's type, its text and a sentence in place of it, and may change the rest. What is not there, or
 //! not as expected, is left out.
 
@@ -6,10 +6,10 @@ use harness_kit::reply::clip;
 use serde::Serialize;
 use serde_json::Value;
 
-/// The most bytes of a step's input or result, and of a name.
+/// The most bytes of a step's input or result, of a name and of an address.
 const CUT: usize = 300;
-/// The most things made that are told of: the last ones.
-const MADE: usize = 20;
+/// How many files are told of, unless more steps are asked for: the last ones.
+const FILES: u64 = 5;
 /// The most steps a caller may ask for.
 pub(crate) const STEPS: u64 = 50;
 
@@ -25,9 +25,9 @@ pub(crate) struct Step {
     exit: Option<i64>,
 }
 
-/// A picture, a file or an artifact that the agent made or looked at.
+/// A file or an artifact that the agent made or looked at.
 #[derive(Debug, Serialize)]
-pub(crate) struct Made {
+pub(crate) struct File {
     /// An artifact's kind, or a file's media type.
     kind: String,
     name: String,
@@ -39,26 +39,24 @@ pub(crate) struct Made {
 /// What the messages tell, oldest first.
 #[derive(Debug, Default, Serialize)]
 pub struct Story {
-    #[serde(skip_serializing_if = "String::is_empty")]
-    status_line: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    made: Vec<Made>,
+    files: Vec<File>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     steps: Vec<Step>,
 }
 
 impl Story {
-    /// Reads `messages`; what was made has its address at `origin`.
+    /// Reads `messages`; the files are those at `origin`.
     pub(crate) fn of(messages: &[Value], origin: &str) -> Story {
         let mut story = Story::default();
         // The calls with no result yet: the id of each, and its place among the steps.
         let mut open = Vec::new();
-        for block in messages.iter().flat_map(blocks) {
+        let all = messages
+            .iter()
+            .flat_map(|m| blocks(m).map(move |block| (&m["role"], block)));
+        for (role, block) in all {
             match block["type"].as_str().unwrap_or_default() {
                 "text" | "thinking" => {}
-                "tool_use" if block["name"] == "set_thread_status" => {
-                    story.status_line = cut(&block["input"]["status"]);
-                }
                 "tool_use" => {
                     open.push((&block["id"], story.steps.len()));
                     story.steps.push(Step {
@@ -70,7 +68,7 @@ impl Story {
                 }
                 "tool_result" => {
                     let run = &block["run"];
-                    made(&mut story.made, &run["result"], origin);
+                    files(&mut story.files, &run["result"], origin);
                     if let Some((_, at)) = open.iter().find(|(id, _)| **id == block["toolUseID"]) {
                         let step = &mut story.steps[*at];
                         step.state = cut(&run["status"]);
@@ -80,28 +78,27 @@ impl Story {
                         step.result = end(&plain(told.unwrap_or(&run["result"])));
                     }
                 }
-                other => story.steps.push(Step {
+                other if role == "assistant" => story.steps.push(Step {
                     tool: clip(other, CUT).to_owned(),
                     result: cut(&block["fallbackText"]),
                     ..Step::default()
                 }),
+                _ => {}
             }
         }
-        story.made.drain(..story.made.len().saturating_sub(MADE));
         story
     }
 
-    /// Keeps the last `steps`.
+    /// Keeps the last `steps`, and as many files, but a few in any case.
     pub(crate) fn keep(&mut self, steps: u64) {
-        let steps = usize::try_from(steps).unwrap_or(usize::MAX);
-        self.steps.drain(..self.steps.len().saturating_sub(steps));
+        let past = |len: usize, most| len.saturating_sub(usize::try_from(most).unwrap_or(len));
+        self.steps.drain(..past(self.steps.len(), steps));
+        self.files.drain(..past(self.files.len(), steps.max(FILES)));
     }
 
     /// A line for each thing told.
     pub(crate) fn view(&self) -> String {
-        let status =
-            (!self.status_line.is_empty()).then(|| format!("status: {}", self.status_line));
-        let made = (self.made.iter()).map(|m| format!("{}: {} {}", m.kind, m.name, m.url));
+        let files = (self.files.iter()).map(|f| format!("{}: {} {}", f.kind, f.name, f.url));
         let steps = self.steps.iter().map(|s| {
             let exit = (s.exit).map_or(String::new(), |code| format!(", exit {code}"));
             format!(
@@ -109,29 +106,40 @@ impl Story {
                 s.tool, s.input, s.state, s.result
             )
         });
-        let lines = status.into_iter().chain(made).chain(steps);
-        // What a thread says stays on its line.
-        let line = |text: String| text.split_whitespace().collect::<Vec<_>>().join(" ") + "\n";
-        lines.map(line).collect()
+        files.chain(steps).map(|text| line(&text) + "\n").collect()
     }
 }
 
-/// Who sent `prompt`, which this session did not: a thread's id, `person`, `schedule`, or `other`. Amp says so of a
+/// `text` on one line.
+pub(crate) fn line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether `id` has the form of a thread's.
+pub(crate) fn is_thread(id: &str) -> bool {
+    let id = id.strip_prefix("T-").unwrap_or_default();
+    (1..=80).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Who sent `prompt`, which this session did not: `person`, a thread's id, `schedule`, or `other`. Amp says so of a
 /// person; for the rest it only words the prompt so.
 pub(crate) fn sender(prompt: &Value) -> String {
-    let text = |hidden: bool| {
-        let shown = move |b: &&Value| (b["hidden"] == true) == hidden;
-        (blocks(prompt).filter(shown)).filter_map(|b| b["text"].as_str())
-    };
-    let thread = text(true).find_map(|t| t.split_once("sent by Amp thread `")?.1.split_once('`'));
-    if let Some((id, _)) = thread {
-        return clip(id, CUT).to_owned();
-    }
     if prompt["authorUserID"].is_string() {
         return "person".to_owned();
     }
-    let scheduled = text(false).any(|t| t.starts_with("Scheduled run of schedule "));
-    if scheduled { "schedule" } else { "other" }.to_owned()
+    let mut who = "other";
+    for block in blocks(prompt) {
+        let text = block["text"].as_str().unwrap_or_default();
+        let named = text
+            .split_once("sent by Amp thread `")
+            .and_then(|(_, rest)| rest.split_once('`'));
+        match named {
+            Some((id, _)) if block["hidden"] == true && is_thread(id) => return id.to_owned(),
+            _ if text.starts_with("Scheduled run of schedule ") => who = "schedule",
+            _ => {}
+        }
+    }
+    who.to_owned()
 }
 
 fn blocks(message: &Value) -> impl Iterator<Item = &Value> {
@@ -158,10 +166,11 @@ fn end(text: &str) -> String {
 }
 
 /// Adds each artifact and file at `origin` that a tool's result holds. One named again takes the place of the first.
-fn made(all: &mut Vec<Made>, value: &Value, origin: &str) {
+fn files(all: &mut Vec<File>, value: &Value, origin: &str) {
     let url = |name: &str| {
-        let url = value[name].as_str()?.split('#').next()?;
-        (url.strip_prefix(origin)?.starts_with('/')).then(|| url.to_owned())
+        // What follows the path may hold a token.
+        let url = value[name].as_str()?.split(['?', '#']).next()?;
+        (url.strip_prefix(origin)?.starts_with('/')).then(|| clip(url, CUT).to_owned())
     };
     let one = if value["artifact_id"].is_string() {
         let kind = value["kind"].as_str().or(Some("artifact"));
@@ -178,15 +187,15 @@ fn made(all: &mut Vec<Made>, value: &Value, origin: &str) {
         (Some((url, kind, name)), _) => {
             all.retain(|other| other.url != url);
             let (kind, bytes) = (clip(kind, CUT).to_owned(), value["sizeBytes"].as_u64());
-            all.push(Made {
+            all.push(File {
                 kind,
                 name,
                 url,
                 bytes,
             });
         }
-        (None, Value::Array(items)) => items.iter().for_each(|item| made(all, item, origin)),
-        (None, Value::Object(items)) => items.values().for_each(|item| made(all, item, origin)),
+        (None, Value::Array(items)) => items.iter().for_each(|item| files(all, item, origin)),
+        (None, Value::Object(items)) => items.values().for_each(|item| files(all, item, origin)),
         _ => {}
     }
 }

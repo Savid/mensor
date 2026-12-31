@@ -68,7 +68,7 @@ pub fn tail(api: &Api, entry: &Entry, reported: u64, until: Instant) -> Result<T
     // Amp also uses the user role for tool results. Only a new prompt starts another answer.
     let prompt = answer
         .iter()
-        .rposition(|m| is_user(m) && !text(m).is_empty());
+        .rposition(|m| is_user(m) && !words(m, true).is_empty());
     // The anchor is the last of this session's delivered sends, even when delivery was reordered.
     let prompter = prompt.map(|i| story::sender(&answer[i]));
     let answer = prompt.map_or(answer, |i| &answer[i + 1..]);
@@ -222,11 +222,16 @@ fn is_user(message: &Value) -> bool {
 
 /// A message's text: its `content` if a string, else its text blocks joined, without those for the agent alone.
 pub fn text(message: &Value) -> String {
+    words(message, false)
+}
+
+/// The same, with those for the agent alone if `hidden`.
+fn words(message: &Value, hidden: bool) -> String {
     match &message["content"] {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => blocks
             .iter()
-            .filter(|b| b["type"] == "text" && b["hidden"] != true)
+            .filter(|b| b["type"] == "text" && (hidden || b["hidden"] != true))
             .filter_map(|b| b["text"].as_str())
             .collect::<Vec<_>>()
             .join("\n"),
