@@ -1012,6 +1012,10 @@ fn a_halt_stops_all_under_a_thread_before_it_and_nothing_else() {
     assert_eq!(reason(&reply), "done", "{reply}");
     assert_eq!(interrupts(&fake), ["T-deep", "T-child", &root]);
     assert_eq!(reply["facts"]["working"], json!({}));
+    assert!(
+        view(&reply).contains("may run on until its orb pauses"),
+        "{reply}"
+    );
 }
 
 #[test]
@@ -1340,6 +1344,7 @@ fn a_halt_archives_a_thread_and_all_under_it_only_when_asked_and_names_what_it_c
     let reply = run(&mut amp, "thread_halt", input);
     assert_eq!(reason(&reply), "done", "{reply}");
     assert!(!view(&reply).contains("woken again"), "{reply}");
+    assert!(!view(&reply).contains("may run on"), "{reply}");
     let reply = run(&mut amp, "thread_read", json!({"thread": root}));
     assert!(view(&reply).contains("is archived, and idle"), "{reply}");
 }
@@ -1621,6 +1626,7 @@ fn a_thread_whose_last_helper_has_ended_waits_for_its_report() {
     let reply = run(&mut amp, "thread_read", json!({"thread": root}));
     assert_eq!(reply["facts"]["settled"], false, "{reply}");
     assert_eq!(reply["facts"]["helpers"][0]["state"], "idle", "{reply}");
+    assert!(view(&reply).contains("report may be on its way"), "{reply}");
     std::thread::sleep(fake::REPORT * 4);
     let reply = run(&mut amp, "thread_read", json!({"thread": root}));
     assert_eq!(reply["facts"]["settled"], false, "{reply}");

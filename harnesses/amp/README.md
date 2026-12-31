@@ -149,6 +149,9 @@ nor runs on a schedule, until someone unarchives it in Amp. It looks for them in
 owner's list, back to when the thread began. If that does not go back so far, or a thread was not archived, the halt is
 `changed` and says so. The key needs `amp.api:threads.meta:write`, and Amp calls the request experimental.
 
+A command an agent started may run on until its orb [pauses](https://ampcode.com/docs/orbs/sizes-and-costs), which
+`archive` makes it do at once.
+
 `done` says that all are idle, not that they stay so:
 
 - A person can write to one, and a thread can have set itself a
