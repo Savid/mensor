@@ -16,7 +16,7 @@ struct Desktop {
     policy: Value,
     screen: Option<Screen>,
     bridge: Option<Bridge>,
-    /// What a person was asked for, of the access that macOS withholds: each once a session, the first one missing first.
+    /// The questions for access that macOS has shown a person, by the helper's word: each once a session.
     asked: Vec<Value>,
 }
 
@@ -303,10 +303,7 @@ that activate opened is still open: answer it first.";
         match result {
             Ok(answer) if answer.facts.contains_key("missing_permissions") => {
                 // Only a helper that starts later is sure to see what a person then allows.
-                let asked = &answer.facts["missing_permissions"][0];
-                if !self.asked.contains(asked) {
-                    self.asked.push(asked.clone());
-                }
+                self.asked.extend(answer.facts.get("asked").cloned());
                 self.release(true);
                 answer.reply()
             }

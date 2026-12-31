@@ -2,6 +2,8 @@
 #![cfg(target_os = "macos")]
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -26,7 +28,8 @@ impl Harness {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let policy = json!({"backend":"macos","launch":["com.apple.systempreferences"]});
+        let policy =
+            json!({"backend":"macos","launch":["com.apple.systempreferences","com.apple.Safari"]});
         let mut command = Command::new(self.0.path().join("desktop-harness"));
         command
             .args(["--json", "--policy", &policy.to_string(), "--dir"])
@@ -66,9 +69,21 @@ impl Drop for Harness {
     }
 }
 
-fn is_running(program: &str) -> bool {
-    let found = Command::new("/usr/bin/pgrep").arg(program).output();
-    found.unwrap().status.success()
+/// Runs a script of `osascript`'s with Core Graphics.
+fn ask_macos(script: &str) -> String {
+    let out = Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", "ObjC.import('CoreGraphics')"])
+        .args(["-e", script])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Whether macOS asks for an access on the screen: its program runs a moment before its window is there.
+fn asks() -> bool {
+    let script = "ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1, 0))) \
+                  .some(window => window.kCGWindowOwnerName == 'universalAccessAuthWarn')";
+    ask_macos(script).trim() == "true"
 }
 
 /// Closes macOS's questions, which come when they like, outlive the helper that asked and stop everything.
@@ -117,15 +132,11 @@ fn allow_going_without_the_picker(helper: &Path) {
 /// How long ago macOS says a keyboard, mouse or trackpad was used, and how long ago there was input of any kind.
 /// The first is asked for each kind of input: the clock of any kind also starts again at what a program posts.
 fn idle() -> [Duration; 2] {
-    let ask = "ObjC.import('CoreGraphics'); \
-               const since = (of, kind) => $.CGEventSourceSecondsSinceLastEventType(of, kind); \
-               const kinds = [1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 22, 25, 26, 27]; \
-               [Math.min(...kinds.map(kind => since(1, kind))), since(0, 0xffffffff)].join(' ')";
-    let out = Command::new("/usr/bin/osascript")
-        .args(["-l", "JavaScript", "-e", ask])
-        .output()
-        .unwrap();
-    let said = String::from_utf8(out.stdout).unwrap();
+    let said = ask_macos(
+        "const since = (of, kind) => $.CGEventSourceSecondsSinceLastEventType(of, kind); \
+         const kinds = [1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 22, 25, 26, 27]; \
+         [Math.min(...kinds.map(kind => since(1, kind))), since(0, 0xffffffff)].join(' ')",
+    );
     let mut said = said
         .split_whitespace()
         .map(|seconds| Duration::from_secs_f64(seconds.parse().unwrap()));
@@ -173,6 +184,36 @@ fn eventually(done: impl Fn() -> bool) {
     }
 }
 
+/// A page with a link to another, for as long as the test runs.
+fn site() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let site = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let second = Some(Duration::from_secs(1));
+            stream.set_read_timeout(second).unwrap();
+            let mut asked = String::new();
+            // Safari also opens connections that it asks nothing on.
+            if BufReader::new(&stream).read_line(&mut asked).is_err() || asked.is_empty() {
+                continue;
+            }
+            let page = if asked.starts_with("GET / ") {
+                "<title>First</title><h1>First</h1><a href='/next'>Onwards</a>"
+            } else {
+                "<title>Next</title><h1>Arrived</h1>"
+            };
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close";
+            let _ = write!(
+                stream,
+                "{head}\r\nContent-Length: {}\r\n\r\n{page}",
+                page.len()
+            );
+        }
+    });
+    site
+}
+
 #[test]
 #[ignore = "takes the screen of a Mac that nobody uses, and sudo"]
 fn it_asks_for_access_then_works_the_screen_as_no_person_would_and_stops_with_its_caller() {
@@ -182,16 +223,23 @@ fn it_asks_for_access_then_works_the_screen_as_no_person_would_and_stops_with_it
     let withheld = json!(["Accessibility", "Screen Recording"]);
     assert_eq!(asked["facts"]["missing_permissions"], withheld);
 
+    assert_eq!(asked["facts"]["asked"], "Accessibility");
+
     // macOS shows one question at a time, and each stays when the helper has gone.
-    let question = || is_running("universalAccessAuthWarn");
-    eventually(question);
+    eventually(asks);
     allow("Accessibility");
-    dismiss();
-    assert!(!question());
     let asked = harness.run(&["state"]);
     let withheld = json!(["Screen Recording"]);
     assert_eq!(asked["facts"]["missing_permissions"], withheld);
-    eventually(question);
+    // The first is still there, so the second would be lost.
+    assert_eq!(asked["facts"]["asked"], Value::Null);
+    dismiss();
+    assert!(!asks());
+    assert_eq!(
+        harness.run(&["state"])["facts"]["asked"],
+        "Screen Recording"
+    );
+    eventually(asks);
     allow("ScreenCapture");
     let helper = "desktop-harness.app/Contents/MacOS/desktop-macos";
     allow_going_without_the_picker(&harness.0.path().join(helper));
@@ -263,4 +311,25 @@ fn it_asks_for_access_then_works_the_screen_as_no_person_would_and_stops_with_it
     let refused = harness.run(&["click", "--frame", frame, "--x", "512", "--y", "400"]);
     let why = refused["stopped"]["detail"].as_str().unwrap();
     assert!(why.starts_with("System Settings"), "{why}");
+    drop(line);
+    a_link_in_safari_works(&harness);
+}
+
+/// A page's controls can be of another process than the browser, whose window they are in.
+fn a_link_in_safari_works(harness: &Harness) {
+    harness.run(&["navigate", "--app", "com.apple.Safari", &site()]);
+    let began = Instant::now();
+    let onwards = loop {
+        let page = harness.run(&["browser_state"]);
+        let mut rows = page["view"].as_str().unwrap().lines();
+        if let Some(row) = rows.find(|row| row.contains("\"Onwards\" activate")) {
+            break row.split(' ').next().unwrap().to_owned();
+        }
+        assert!(began.elapsed() < Duration::from_secs(30), "no link");
+    };
+    assert_eq!(harness.run(&["activate", &onwards])["code"], 0);
+    eventually(|| {
+        let page = harness.run(&["browser_state"]);
+        page["view"].as_str().unwrap().contains("Arrived")
+    });
 }

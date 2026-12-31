@@ -60,7 +60,7 @@ fn failed(e: &std::io::Error) -> String {
 }
 
 impl Bridge {
-    /// Starts the helper of the policy's backend. On a Mac it asks a person for access it lacks that is not in `asked`.
+    /// Starts the helper of the policy's backend. On a Mac it asks a person for the access it lacks, but no question in `asked`.
     pub(super) fn start(policy: &Value, asked: &[Value]) -> Result<Self, String> {
         let (socket, other) = UnixStream::pair().map_err(|e| failed(&e))?;
         socket

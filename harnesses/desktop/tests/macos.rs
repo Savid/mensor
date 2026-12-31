@@ -110,20 +110,22 @@ print(json.dumps({"reason":"done","facts":{"title":"Synthetic"}}))
 fn a_person_is_asked_for_each_access_once_a_session_and_what_they_allow_is_seen() {
     let mac = Mac::new();
     let policy = json!({"backend":"macos"});
-    for (asked, missing) in [
-        (json!([]), json!(["Accessibility", "Screen Recording"])),
-        (
-            json!(["Accessibility"]),
-            json!(["Accessibility", "Screen Recording"]),
-        ),
-        (json!(["Accessibility"]), json!(["Screen Recording"])),
-        (
-            json!(["Accessibility", "Screen Recording"]),
-            json!(["Screen Recording"]),
-        ),
+    let guard = |asks: Value| {
+        let facts = json!({"missing_permissions":["Screen Recording"],"asked":asks});
+        let mut guard = json!({"reason":"guard","detail":"off","facts":facts});
+        if asks.is_null() {
+            guard["facts"].as_object_mut().unwrap().remove("asked");
+        }
+        guard
+    };
+    // The second asks nothing, as with another question on the screen, so that is not taken for asked.
+    for (asked, asks) in [
+        (json!([]), json!("Accessibility")),
+        (json!(["Accessibility"]), Value::Null),
+        (json!(["Accessibility"]), json!("Screen Recording")),
+        (json!(["Accessibility", "Screen Recording"]), Value::Null),
     ] {
-        let withheld =
-            json!({"reason":"guard","detail":"off","facts":{"missing_permissions":missing}});
+        let withheld = guard(asks);
         mac.helper(&format!(
             "assert setup['asked'] == {asked}\nprint('{withheld}')"
         ));

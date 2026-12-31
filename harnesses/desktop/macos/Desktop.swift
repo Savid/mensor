@@ -51,7 +51,7 @@ final class Desktop {
     var readOnly: Bool { policy["read_only"] as? Bool == true }
     var images: Bool { policy["no_images"] as? Bool != true }
 
-    /// Asks a person for no access in `asked`.
+    /// Asks a person no question in `asked`.
     init(_ policy: Object, asked: [String] = []) {
         self.policy = policy
         self.asked = asked
@@ -387,15 +387,22 @@ final class Desktop {
             missing.append(Self.control)
         }
         if images && !CGPreflightScreenCaptureAccess() { missing.append("Screen Recording") }
-        guard let first = missing.first else { return nil }
-        // macOS shows one of these questions at a time and drops a second one, so that waits for the first access.
-        if !asked.contains(first) {
-            asked.append(first)
-            if first != Self.control { CGRequestScreenCaptureAccess() }
-            else if trusted { CGRequestPostEventAccess() }
-            else { _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) }
+        guard !missing.isEmpty else { return nil }
+        let more = trusted && !posts ? "It may use some applications, but not send keys and clicks. " : ""
+        var answer = Self.withheld(missing, more)
+        // macOS shows one of these questions at a time and drops a second one, so that waits for the first access, and
+        // for whatever is asked on the screen now.
+        let question = !trusted ? "Accessibility" : !posts ? "Keys and clicks" : "Screen Recording"
+        if !asked.contains(question), (try? surface())?.panel == nil {
+            asked.append(question)
+            if !trusted { _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) }
+            else if !posts { CGRequestPostEventAccess() }
+            else { CGRequestScreenCaptureAccess() }
+            var facts = answer["facts"] as? Object ?? [:]
+            facts["asked"] = question
+            answer["facts"] = facts
         }
-        return Self.withheld(missing, trusted && !posts ? "It may use some applications, but not send keys and clicks. " : "")
+        return answer
     }
 
     static func withheld(_ missing: [String], _ more: String = "") -> Object {
