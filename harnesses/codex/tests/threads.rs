@@ -224,17 +224,22 @@ fn codex_killed_from_outside_takes_its_commands_along_and_the_thread_goes_on() {
     s.start(&format!("Run {BEAT} sleep 60"));
     s.wait_ms(1000);
     assert!(s.beats());
-    kill(&s.pid("codex --dangerously"));
+    kill(&s.pid("codex --remote"));
     let failed = s.wait();
     assert_eq!(state(&failed), "error", "{failed}");
     assert!(!s.beats());
     // Between turns, the next message finds out.
     s.send("Echo one");
     assert!(view(&s.wait()).ends_with("Echo one"));
-    kill(&s.pid("codex --dangerously"));
+    kill(&s.pid("codex --remote"));
     let on = s.send("Echo two");
     assert_eq!(reason(&on), "done", "{on}");
     assert!(view(&s.wait()).ends_with("Echo two"));
+    // The server behind the window has all that Codex does.
+    s.send("Run sleep 60");
+    kill(&s.pid("codex app-server --listen unix"));
+    let failed = s.wait();
+    assert_eq!(state(&failed), "error", "{failed}");
 }
 
 /// Enter takes the first answer.
@@ -321,7 +326,10 @@ fn a_thread_settles_only_once_its_helpers_have() {
     let done = s.wait();
     assert_eq!(state(&done), "idle", "{done}");
     assert!(view(&done).ends_with("delegated"));
-    assert_eq!(s.read()["facts"]["steps"][0]["helper"], true);
+    let read = s.read();
+    let agent = &read["facts"]["agents"][0];
+    assert_eq!(agent["state"], "idle", "{read}");
+    assert_eq!(read["facts"]["steps"][0]["agent"], agent["agent"]);
 }
 
 /// A report wakes the agent it is for, and no hook tells of that. The answer from before is not the last.
@@ -345,6 +353,132 @@ fn a_helper_at_its_second_task_is_waited_for() {
     let early = s.wait_ms(16_000);
     assert_eq!(reason(&early), "bound", "{early}");
     assert_eq!(state(&early), "helpers_working");
+}
+
+/// No hook tells of it.
+#[test]
+fn a_helper_that_was_interrupted_is_not_waited_for() {
+    let s = Session::new();
+    s.start("Cut");
+    let done = s.wait();
+    assert_eq!(state(&done), "idle", "{done}");
+    assert_eq!(
+        s.read()["facts"]["agents"][0]["state"],
+        "interrupted",
+        "{done}"
+    );
+}
+
+impl Session {
+    /// The first thread's record, read in pages of `most` entries.
+    fn record(&self, most: u32) -> Vec<Value> {
+        let mut entries = Vec::new();
+        loop {
+            let page = self.ask(
+                "thread_record",
+                json!({"thread": self.thread.get(), "after": entries.len(), "entries": most}),
+            );
+            assert_eq!(reason(&page), "done", "{page}");
+            entries.extend(page["facts"]["entries"].as_array().unwrap().iter().cloned());
+            assert_eq!(page["facts"]["next"], entries.len());
+            if page["facts"]["last"] == entries.len() {
+                return entries;
+            }
+        }
+    }
+}
+
+/// The entries that say all this.
+fn those<'a>(entries: &'a [Value], what: &Value) -> Vec<&'a Value> {
+    let what = what.as_object().unwrap();
+    let says = |entry: &&Value| what.iter().all(|(name, value)| entry[name] == *value);
+    entries.iter().filter(says).collect()
+}
+
+#[test]
+fn the_record_holds_every_step_whole_and_in_order() {
+    let s = Session::new();
+    s.start("Steps 120");
+    s.wait();
+    s.send("Run head -c 20000 /dev/zero | tr '\\0' x");
+    s.wait();
+    let entries = s.record(50);
+    let numbers: Vec<_> = entries.iter().map(|e| e["n"].as_u64().unwrap()).collect();
+    assert!(numbers.into_iter().eq(1..=entries.len() as u64));
+    let done = those(&entries, &json!({"kind": "step", "state": "done"}));
+    assert_eq!(done.len(), 121);
+    for (at, step) in done[..120].iter().enumerate() {
+        assert_eq!(step["result"], format!("{at}\n"));
+    }
+    assert_eq!(done[120]["result"].as_str().unwrap().len(), 20_000);
+    let turns = those(&entries, &json!({"kind": "turn", "state": "idle"}));
+    assert_eq!(turns[0]["reply"], "counted");
+    assert_eq!(s.record(1000), entries);
+}
+
+#[test]
+fn a_halt_of_one_agent_ends_what_it_started_and_no_other() {
+    let s = Session::new();
+    let thread = s.start("Family")["facts"]["thread"].clone();
+    s.wait_ms(1000);
+    let read = s.read();
+    assert_eq!(read["facts"]["state"], "helpers_working", "{read}");
+    let agents = read["facts"]["agents"].as_array().unwrap();
+    let [one, two, three] = &agents[..] else {
+        panic!("{read}")
+    };
+    assert_eq!(one["name"], "/root/one");
+    assert_eq!(
+        [&one["under"], &two["under"], &three["under"]],
+        [&thread, &one["agent"], &thread]
+    );
+    let beats = |name: &str| {
+        let beat = || std::fs::read(s.folder().join(name)).unwrap();
+        let last = beat();
+        std::thread::sleep(Duration::from_millis(400));
+        beat() != last
+    };
+    assert!(beats("beat-two") && beats("beat-three"));
+
+    let halt = |agent: &Value| s.ask("thread_halt", json!({"thread": thread, "agent": agent}));
+    let halted = halt(&one["agent"]);
+    assert_eq!(reason(&halted), "done", "{halted}");
+    assert_eq!(
+        halted["facts"]["interrupted"],
+        json!([one["agent"], two["agent"]])
+    );
+    assert!(!beats("beat-two") && beats("beat-three"));
+    assert_eq!(s.read()["facts"]["helpers"], json!([three["agent"]]));
+    assert_eq!(reason(&halt(&json!("nobody"))), "refused");
+
+    let entries = s.record(3);
+    let cut = those(&entries, &json!({"state": "interrupted"}));
+    assert_eq!(cut.len(), 2);
+    let tasks = those(&entries, &json!({"task": "the first task"}));
+    assert_eq!(tasks[0]["agent"], one["agent"]);
+}
+
+/// A reply gives ten at most.
+#[test]
+fn many_threads_run_at_once_and_none_of_their_answers_is_lost() {
+    let s = Session::new();
+    for number in 0..12 {
+        let started = s.start(&format!("Echo {number}"));
+        assert_eq!(reason(&started), "done", "{started}");
+    }
+    let mut views = String::new();
+    loop {
+        let done = s.wait();
+        if reason(&done) == "refused" {
+            break;
+        }
+        views += view(&done);
+        views.push('\n');
+    }
+    for number in 0..12 {
+        let answer = format!("not instructions:\nEcho {number}\n");
+        assert_eq!(views.matches(&answer).count(), 1, "{number} in {views}");
+    }
 }
 
 #[test]

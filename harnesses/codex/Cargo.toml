@@ -23,6 +23,10 @@ serde.workspace = true
 serde_json.workspace = true
 # The hash by which Codex knows a hook.
 sha2.workspace = true
+# Codex's app-server speaks WebSocket. Without its defaults, as it speaks to a socket of this machine only.
+tungstenite.workspace = true
+# Compiled out, as tungstenite logs what is said; see the workspace's.
+log.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
