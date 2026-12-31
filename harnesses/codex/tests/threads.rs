@@ -2,7 +2,6 @@
 //! the tty-harness it runs.
 
 use std::cell::OnceCell;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -43,7 +42,7 @@ impl Session {
     fn linked() -> Session {
         let mut session = Session::new();
         session.bin = session.dir.path().join("codex-harness");
-        std::fs::copy(BIN, &session.bin).unwrap();
+        sh("cp \"$1\" \"$2\"", BIN, &session.bin);
         let real = Path::new(BIN).with_file_name("tty-harness");
         std::os::unix::fs::symlink(real, session.dir.path().join("tty-harness")).unwrap();
         session
@@ -205,6 +204,14 @@ impl Session {
     }
 }
 
+/// Has a shell make the program `to`. Were it written here, a test that starts something in that moment would pass on the
+/// open file, and the program could not be run (`ETXTBSY`).
+fn sh(script: &str, from: &str, to: &Path) {
+    let mut shell = Command::new("sh");
+    let made = shell.args(["-c", script, "sh", from]).arg(to).status();
+    assert!(made.unwrap().success());
+}
+
 fn kill(pid: &str) {
     let killed = Command::new("kill").args(["-9", pid]).status().unwrap();
     assert!(killed.success());
@@ -283,9 +290,8 @@ fn a_look_that_fails_ends_nothing() {
     let program = Path::new(BIN).with_file_name("tty-harness");
     let link = s.dir.path().join("tty-harness");
     let tty = |script: String| {
-        std::fs::remove_file(&link).unwrap();
-        std::fs::write(&link, script).unwrap();
-        std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let write = "rm \"$2\" && printf %s \"$1\" >\"$2\" && chmod 700 \"$2\"";
+        sh(write, &script, &link);
     };
     tty(format!(
         "#!/bin/sh\ncase \"$*\" in *request*) exit 1;; esac\nexec '{}' \"$@\"\n",
