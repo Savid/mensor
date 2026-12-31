@@ -316,6 +316,31 @@ fn a_thread_starts_private_labelled_and_prefaced_by_the_policy_in_its_project_si
     assert_eq!(body["labels"].as_array().unwrap().len(), 1);
 }
 
+/// What Amp is asked for when a start gives `field`, and when it does not.
+fn asked_with(field: &str, value: &str) -> (Value, Value) {
+    let (fake, _dir, mut amp, _) = begun();
+    let mut input = json!({"prompt": "p", "project": "acme/web", "key": "k"});
+    input[field] = json!(value);
+    let reply = run(&mut amp, "thread_start", input);
+    assert_eq!(reason(&reply), "done", "{reply}");
+    let state = fake.state();
+    (state.threads[1].body.clone(), state.threads[0].body.clone())
+}
+
+#[test]
+fn a_thread_runs_on_the_orb_provider_asked_for() {
+    let (given, without) = asked_with("provider", "my-machines");
+    assert_eq!(given["orbProvider"], "my-machines");
+    assert!(without.get("orbProvider").is_none(), "Amp's default");
+}
+
+#[test]
+fn a_model_reasons_at_the_effort_asked_for() {
+    let (given, without) = asked_with("effort", "xhigh");
+    assert_eq!(given["reasoningEffort"], "xhigh");
+    assert!(without.get("reasoningEffort").is_none(), "Amp's default");
+}
+
 #[test]
 fn threads_past_the_policys_counts_are_refused() {
     let fake = Fake::start();
