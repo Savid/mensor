@@ -1293,6 +1293,20 @@ fn a_lookup_with_no_answer_holds_up_no_interrupt() {
 }
 
 #[test]
+fn a_plain_list_with_no_answer_holds_up_no_interrupt() {
+    let (fake, _dir, mut amp, root) = begun();
+    // The list may take longer than the halt has.
+    amp = amp.with_quiet(Duration::from_secs(1));
+    fake.report(&root, "idle", &fake::now());
+    fake.state().threads.push(child(&root, "T-child"));
+    fake.state().delay = Some(("GET /user/threads", Duration::from_secs(20)));
+    let reply = halt_briefly(&mut amp, &root);
+    assert_eq!(interrupts(&fake), ["T-child"]);
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert_eq!(reply["facts"]["working"], json!({}), "answered in time");
+}
+
+#[test]
 fn an_interrupt_that_failed_is_not_one_of_the_five() {
     let (fake, _dir, mut amp, root) = begun();
     fake.report(&root, "working", &fake::now());

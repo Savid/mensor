@@ -132,7 +132,7 @@ impl Meta {
 }
 
 /// What a thread's agent last reported.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Turn {
     pub state: String,
     /// When, in ms since the epoch.

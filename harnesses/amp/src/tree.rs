@@ -45,6 +45,8 @@ pub(crate) struct Tree {
     above: BTreeMap<String, Above>,
     /// When to ask again for what may change, and how often it was asked for.
     again: BTreeMap<String, (Instant, u32)>,
+    /// The threads that had yet to report when the plain list was last read.
+    starting: BTreeMap<String, Turn>,
 }
 
 impl Tree {
@@ -61,14 +63,17 @@ impl Tree {
         let mut live = api.live(until)?;
         let now = time::now();
         let mut unsure = Unsure::new();
-        // The live list has a thread from its first report on, the plain list, which trails, before that.
-        match api.threads(None, until.min(Instant::now() + pace.interrupt)) {
+        // The live list has a thread from its first report on, the plain list, which trails, before that. What works is
+        // interrupted after this, so it never takes all the time left.
+        let left = until.saturating_duration_since(Instant::now());
+        match api.threads(None, Instant::now() + pace.ask.min(left / 2)) {
             Ok(list) => {
+                self.starting.clear();
                 for meta in list.items {
                     let new = meta.created.filter(|at| now.abs_diff(*at) < START_MS);
                     if let (None, Some(at)) = (&meta.state, new) {
                         let state = STARTING.to_owned();
-                        (live.entry(meta.id.clone())).or_insert(Turn { state, at });
+                        self.starting.insert(meta.id.clone(), Turn { state, at });
                     }
                     // A parent stays the parent when it is deleted, though Amp then gives none.
                     if !matches!(self.above.get(&meta.id), Some(Above::Thread(_))) {
@@ -79,6 +84,9 @@ impl Tree {
             Err(failure) => {
                 unsure.insert("a thread just started".to_owned(), failure.describe());
             }
+        }
+        for (id, turn) in &self.starting {
+            live.entry(id.clone()).or_insert_with(|| turn.clone());
         }
         let quiet = pace.quiet.as_millis();
         live.retain(|_, turn| {

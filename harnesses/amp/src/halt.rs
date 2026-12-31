@@ -179,12 +179,9 @@ impl Halt {
             match api.glance(&id, until.min(Instant::now() + pace.ask)) {
                 Ok(meta) if meta.archived || meta.state_at.is_some_and(took) => continue,
                 Err(failure) if crate::gone(&failure) => continue,
-                Ok(_) => {
-                    let why = "it has not taken up its last message yet".to_owned();
-                    self.working.insert(id.clone(), why);
-                }
-                Err(failure) => {
-                    self.unresolved.insert(id.clone(), failure.describe());
+                _ => {
+                    let why = "it has not been seen to take up its last message yet";
+                    self.working.insert(id.clone(), why.to_owned());
                 }
             }
             self.due.insert(id, sent);
