@@ -436,8 +436,10 @@ impl Session {
             Err(fail) => Err(fail),
         };
         let done = match done {
-            // The page took it, and went.
-            Err(Fail(Reason::Error, _)) if self.moved_on(&asked.tab, &asked.loader) => {
+            // The page took it, and went. What is asked of the field next then fails, or finds no such field any more.
+            Err(Fail(Reason::Error | Reason::Refused, _))
+                if self.moved_on(&asked.tab, &asked.loader) =>
+            {
                 Ok(self.settle(&mut watch, &tab, SETTLE))
             }
             done => done,
