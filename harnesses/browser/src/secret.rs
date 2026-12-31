@@ -439,14 +439,15 @@ impl Session {
             Err(fail) => Err(fail),
         };
         let done = match done {
-            // The page went. What is asked of the field next then fails, or finds no such field any more.
+            // The page went. What is asked of the field next then fails, or finds no such field any more. One that goes
+            // while Enter is on its way cannot be told from one that Enter sent.
             Err(Fail(Reason::Error | Reason::Refused, _))
                 if self.moved_on(&asked.tab, &asked.loader) =>
             {
                 if !pressed {
                     out.stop(
                         Reason::Changed,
-                        "it was filled in, but the page went elsewhere before Enter was pressed: whether it sent the \
+                        "it was filled in, but the page went elsewhere before Enter was sent: whether it sent the \
                          secret is not known",
                     );
                 }

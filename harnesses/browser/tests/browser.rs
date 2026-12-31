@@ -1503,19 +1503,28 @@ fn a_page_that_goes_before_enter_is_not_said_to_have_sent_the_secret() {
     needs_chromium();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    // Each goes as something is typed, and holds up its scripts until the next page is there to take its place.
+    // Those that lead to another page hold up their scripts until it is there to take their place.
     serve_on(listener, |_, path| {
         let held = "const got = new XMLHttpRequest(); got.open('GET', '/slow', false); got.send()";
         let page = |on: &str, goes: &str| {
             format!(
-                "<input type=\"password\" aria-label=\"Pass\" {on}=\"if (value && (!event.key || event.key == 'Enter')) \
-                 {{ location = {goes}; {held} }}\">"
+                "<form action=\"/next\"><input type=\"password\" name=\"pass\" aria-label=\"Pass\" \
+                 {on}=\"if (value && (!event.key || event.key == 'Enter')) {{ {goes}; {held} }}\"></form>"
             )
         };
         let body = match path {
-            "/leaves" => page("oninput", "'/next'"),
-            "/sends" => page("oninput", "'/next?pass=' + encodeURIComponent(value)"),
-            "/enters" => page("onkeydown", "'/next?pass=' + encodeURIComponent(value)"),
+            "/" => "<button onclick=\"window.open('/closes')\">Log in</button>".to_owned(),
+            "/leaves" => page("oninput", "location = '/next'"),
+            "/sends" => page(
+                "oninput",
+                "location = '/next?pass=' + encodeURIComponent(value)",
+            ),
+            "/submits" => page("oninput", "form.submit()"),
+            "/enters" => page("onkeydown", "form.submit()"),
+            "/closes" => {
+                "<input type=\"password\" aria-label=\"Pass\" onkeydown=\"window.close()\">"
+                    .to_owned()
+            }
             "/slow" => {
                 std::thread::sleep(Duration::from_millis(150));
                 String::new()
@@ -1530,8 +1539,9 @@ fn a_page_that_goes_before_enter_is_not_said_to_have_sent_the_secret() {
     let mut h = Harnessed::new(json!({"secrets": true}));
     let mut said = Vec::new();
     for (path, reason, why) in [
-        ("/leaves", Reason::Changed, "before Enter was pressed"),
-        ("/sends", Reason::Changed, "before Enter was pressed"),
+        ("/leaves", Reason::Changed, "before Enter was sent"),
+        ("/sends", Reason::Changed, "before Enter was sent"),
+        ("/submits", Reason::Changed, "before Enter was sent"),
         ("/enters", Reason::Done, ""),
     ] {
         let given = h.asked(port, path);
@@ -1544,6 +1554,30 @@ fn a_page_that_goes_before_enter_is_not_said_to_have_sent_the_secret() {
         let detail = &filled.stopped.detail;
         assert!(detail.contains(why), "{path}: {detail}");
         assert_eq!(detail.is_empty(), why.is_empty(), "{path}: {detail}");
+        said.push(filled);
+    }
+    // A window that closes itself at Enter mostly takes the answer to the key with it, and now and then leaves it out.
+    let site = format!("http://127.0.0.1:{port}");
+    for window in ["t2", "t4", "t6"] {
+        let page = h.ok("open", json!({"url": format!("{site}/")}));
+        let button = ref_of(&page, "button \"Log in\"");
+        let opened = h.expect(Reason::Changed, "click", json!({"ref": button}));
+        assert!(
+            opened.stopped.detail.contains(window),
+            "{:?}",
+            opened.stopped
+        );
+        h.ok("tab", json!({"id": window}));
+        let pass = ref_of(&h.ok("snapshot", json!({})), "textbox \"Pass\"");
+        let told = h.expect(Reason::Done, "field", json!({"ref": pass}));
+        let given =
+            json!({"mark": told.facts["mark"], "site": site, "secret": SECRET, "timeout_ms": 1500});
+        let filled = h.call("fill", given);
+        assert!(
+            !filled.stopped.detail.contains("before Enter"),
+            "{:?}",
+            filled.stopped
+        );
         said.push(filled);
     }
     say_no_secret(&said);

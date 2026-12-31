@@ -54,7 +54,7 @@ A real reply, from `browser-harness --json open https://example.org`:
 | `dialog` | `accept`, `text`, `timeout_ms` | done; refused (no dialog open) |
 | `eval` | `js` (operand), `timeout_ms` | done; error (it threw); bound (still running: it is stopped). Not with the policy `secrets` |
 | `field` | `ref` (operand) | done, with `facts.field`, `facts.mark` and a picture; changed (the page did meanwhile); refused (in a frame, or the page shows a secret). Only with the policy `secrets`. See A secret |
-| `fill` | `mark`, `site`, `secret` (8 characters at least), `timeout_ms` (10000) | done; changed (the page kept it, opened a dialog, or before Enter moved the focus, changed where the form sends it or went elsewhere); error or bound (it may have been used); refused (anything `field` told has changed: nothing was filled in). Only with the policy `secrets` |
+| `fill` | `mark`, `site`, `secret` (8 characters at least), `timeout_ms` (10000) | done; changed (the page kept it, opened a dialog, or before Enter moved the focus, changed where the form sends it or was seen to go elsewhere); error or bound (it may have been used); refused (anything `field` told has changed: nothing was filled in). Only with the policy `secrets` |
 | `stop` | | done: closes the browser, then the daemon |
 
 Exit codes: 0 done, 2 changed or bound, 3 ended, 64 refused, 1 error.
@@ -142,7 +142,8 @@ A caller can log a mind in without the mind ever holding the password. This hold
    page is done with the field: it went, was emptied, or after `timeout_ms` is emptied by the harness. However `fill`
    ends, the secret is taken out of the field, and of one the page put in its place, before anything else is done on that
    page. Under a dialog, as dots, it waits for `dialog`. An `error` or a `bound` after it was put in says that it may have
-   been used. A page that went elsewhere before Enter was pressed is `changed`, as it may have sent it or not.
+   been used. A page seen to have gone elsewhere before Enter was sent is `changed`, as it may have sent it or not. One
+   that went by itself in the instant before Enter reached it can, rarely, be `done`.
 
 From then on, until the daemon ends, it is `[secret]` in all the browser says: as it is, in JSON, percent-encoded, or in
 base64 with whatever is beside it. A page that says it is not pictured: `screenshot` and `field` are refused.
