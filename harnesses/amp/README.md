@@ -42,13 +42,16 @@ An exchange, against the test suite's stand-in for Amp's API:
 
 | Command | Input | Stops with |
 |---|---|---|
-| `thread_start` | `prompt` (operand), `project`, `key`, `size`, `model`, `title` | done: the thread, `starting`; refused (Amp has not said whether the key's last start made its thread; the day's or the concurrent count reached; no `AMP_API_KEY`); error (Amp's: 400, 401, 402 out of credits, 403, 404, 5xx, or no answer) |
+| `thread_start` | `prompt` (operand), `project`, `key`, `size`, `provider`, `model`, `effort`, `title` | done: the thread, `starting`; refused (Amp has not said whether the key's last start made its thread; the day's or the concurrent count reached; no `AMP_API_KEY`); error (Amp's: 400, 401, 402 out of credits, 403, 404, 5xx, or no answer) |
 | `thread_send` | `thread`, `text` (operand), `queue` | done; refused (not a thread of this session, nor under one; a settled thread while the concurrent count is reached; 409, the thread archived) |
 | `thread_wait` | `threads`, `timeout_ms` (120000, at most 600000), `chars` (4000) | done as soon as one settles idle with no thread under it at work, with its answer; changed when a follow-up is missing or a turn is interrupted, ends incomplete, fails, is archived, waits for approval, as does a thread under it, or is gone (404, or too long to read), or when a working thread may be under it; bound (none in time) |
 | `thread_read` | `thread` (operand), `chars` (at most 100000), `timeout_ms` (60000) | done: its state and last answer, or its words so far; changed (interrupted, incomplete, failed, archived, missing follow-up or gone, or a working thread may be under it); bound (Amp did not answer in time) |
 | `thread_halt` | `thread` (operand; without it, all of the session's), `timeout_ms` (60000) | done: Amp has shown all idle for 10 s; refused (not a thread of this session, nor under one; none started); changed (some may still work, or are yet to start, named); bound (none works, but the time was too short to tell) |
 | `threads` | | done: the ledger, with no request to Amp |
 | `stop` | | done: the daemon ends; the threads keep running |
+
+`provider` is where the orb runs: `builtin`, or the name or id of a self-hosted provider, whose own sizes `size` then takes.
+`effort` is how hard the model reasons: `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`.
 
 Exit codes: 0 done, 2 changed or bound, 1 error, 64 refused.
 

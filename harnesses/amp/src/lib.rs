@@ -202,7 +202,9 @@ before gives that thread back and sends nothing.",
             .field(Field::line("project", "The project, `namespace/name`.", 1, 200).required())
             .field(Field::line("key", "A name for this task, unique in the project among all the account's sessions. Use it again only to find the thread it started.", 1, 64).required())
             .field(Field::line("size", "The orb's size, such as `a1.small`, `a1.medium` or `a1.large`; the project's default if not given.", 1, 40))
+            .field(Field::line("provider", "Where the orb runs: `builtin` for Amp's own, or the name or id of a self-hosted provider; the project's or owner's default if not given.", 1, 64))
             .field(Field::line("model", "The model, such as `anthropic/claude-opus-5-5`; the owner's default if not given.", 1, 100))
+            .field(Field::choice("effort", "How hard the model reasons, if it supports that level; its default if not given.", &["none", "minimal", "low", "medium", "high", "xhigh", "max"]))
             .field(Field::line("title", "The thread's title; Amp makes one if not given.", 1, 200))
             .operand("prompt"),
             Spec::new(
@@ -668,7 +670,9 @@ policy's most at once is {most}: {next}",
         let extra = [
             ("title", args.text("title").map(str::to_owned)),
             ("orbSize", args.text("size").map(str::to_owned)),
+            ("orbProvider", args.text("provider").map(str::to_owned)),
             ("model", args.text("model").map(str::to_owned)),
+            ("reasoningEffort", args.text("effort").map(str::to_owned)),
             ("orbSandbox", self.policy.sandbox.clone()),
         ];
         for (name, value) in extra {
