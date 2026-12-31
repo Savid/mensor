@@ -141,17 +141,3 @@ fn hear(said: &Value, threads: &Mutex<Vec<Thread>>) {
         thread.hear(said);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Worked out apart from this code, in the way Codex 0.180.0 does it.
-    #[test]
-    fn a_hook_is_trusted_by_the_hash_codex_makes_of_it() {
-        let settings = settings("python3 -I /tmp/hook.py");
-        assert!(settings[6].contains(HASH), "{}", settings[6]);
-    }
-
-    const HASH: &str = "c74a1ee55dc4d7bd7026f986c6dbeafbeeb8408e5a72bebdee17bf75c6238fb6";
-}

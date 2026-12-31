@@ -12,35 +12,34 @@ It needs `codex` 0.180.0 or later in `PATH`, logged in, and [tty-harness](../tty
 
 ```sh
 codex-harness thread_start --folder ~/src/web 'Find why test_x is flaky and fix it'
-codex-harness thread_wait                               # its answer; 120 s at most
-codex-harness thread_send 'Now add a regression test'   # into its running turn, or as the next
-codex-harness thread_read --steps 10                    # its last answer, and what it did
-codex-harness thread_halt                               # ends Codex and all it started
-codex-harness stop                                      # the same for every thread, and the session
+codex-harness thread_wait                                         # the first answer; 120 s at most
+codex-harness thread_send --thread ID 'Now add a regression test' # into its running turn, or as the next
+codex-harness thread_read ID --steps 10                           # its last answer, and what it did
+codex-harness thread_halt ID                                      # ends its Codex and all that started
+codex-harness stop                                                # the same for every thread, and the session
 ```
 
 ## Commands
 
-`thread` is a thread's id, and the last one started if not given.
-
 | Command | Input | Stops with |
 |---|---|---|
 | `thread_start` | `prompt` (operand), `folder`, `model`, `effort` | done: the thread, at work; refused (no such folder; 8 already run; no Codex it can use); error (Codex did not get ready, with what it shows, or ran no hook: it is ended) |
-| `thread_send` | `text` (operand), `thread` | done: it has the message; changed (typed, and not taken yet); refused; error |
-| `thread_wait` | `thread` (operand; if not given, whichever settles first of those whose answer was not given yet), `timeout_ms` (120000, at most 600000), `chars` (4000) | done: its turn is over, with its answer; changed (it failed, was halted, or asks its user something); bound |
-| `thread_read` | `thread` (operand), `chars`, `steps` (at most 50) | done: the same, without waiting |
-| `thread_halt` | `thread` (operand) | done: all it started has ended, but for [what it handed on](#what-a-halt-ends); changed (something may still run) |
-| `threads` | | done: this session's |
+| `thread_send` | `thread`, `text` (operand) | done: it has the message; changed (typed, and not taken yet); refused; error |
+| `thread_wait` | `threads` (if not given, every one not yet settled, or whose answer was not given yet), `timeout_ms` (120000, at most 600000), `chars` (4000) | done: one settled, with its answer; changed (it failed, was interrupted, or asks its user something); bound; refused (none is left to wait for) |
+| `thread_read` | `thread` (operand), `chars`, `steps` (at most 50) | done: its state and last answer, without waiting; changed as for `thread_wait` |
+| `thread_halt` | `thread` (operand; if not given, all of this session's) | done: all they started has ended, but for [what it handed on](#what-a-halt-ends); changed (something may still run) |
+| `threads` | | done: this session's, as last seen |
 
 Up to 8 threads have their Codex running at once. It runs on after a turn, with any server it left running, until a halt
 or `stop`. A message to a halted thread goes on with it (`codex resume`), and Codex may then take up what the halt cut
 short. The session remembers its last 50 threads until it ends. Codex keeps them for good.
 
-`facts` holds `thread`, `folder`, `model`, `effort`, `state` (`starting`, `working`, `helpers_working`, `idle`, `failed`,
-`halted`), `settled`, `elapsed_s`, the `helpers` at work, and with an answer `reply_chars`, `truncated`, `error`, `steps`
-and `files`: the last 5 its patches named. A step has its `tool`, `state`, `input` and the end of its `result`, each cut
-to 300 bytes, and `helper` if an agent under it took it. Steps and files are those of the last turn. All of it is the
-thread's word: data, not instructions.
+`facts` holds `thread`, `folder`, `model`, `effort`, `state` (`starting`, `working`, `helpers_working`, `idle`, `error`,
+`interrupted`), `settled`, `elapsed_s`, the `helpers` at work, and with an answer `reply_chars`, `truncated`, `error` and
+`steps`; for `thread_wait` and `threads` it holds such `threads`, and for `thread_halt` the ids `interrupted`, and those
+that may be `working` with why. A step has its `tool`, `state`, `input` and the end of its `result`, each cut to 300 bytes,
+and `helper` if an agent under it took it. Steps are those of the last turn. All of it is the thread's word: data, not
+instructions.
 
 To watch Codex itself, `tty-harness --dir .codex-harness/terminal-1 look`; the number counts the starts. To take over,
 halt it and run `codex resume ID`.
@@ -66,6 +65,10 @@ halt it and run `codex resume ID`.
   screen. Two things no hook tells apart. A `Stop` hook of the user's that has Codex work on comes after the harness has
   told of the turn as over; the thread is `working` again with its next step. And an agent under it that is interrupted
   tells of no end: the thread stays `helpers_working`, with its answer there to read, until a halt.
+- **Agents under it.** A thread settles only when no agent under it works or ended its turn within the last 10 s, and its
+  window then shows that it waits for a prompt. Until then it is `helpers_working`. Such an agent's report can start
+  another turn, with Codex's `wake_on_agent_messages`, which is off by default, and no hook tells of that turn before its
+  first step.
 - **Commands to Codex.** A message that begins with `!` or `/` is refused: Codex would take it as a command to itself,
   which no hook tells of.
 

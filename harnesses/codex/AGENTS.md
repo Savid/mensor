@@ -4,8 +4,8 @@ Follow harness-kit's `HARNESS.md` and `AGENTS.md`: mechanism, not policy; stop w
 every input and every wait; no `unsafe`, no `unwrap` or `expect` outside tests.
 
 Codex is told by keys and read by its hooks. The screen is read only for what no hook tells: that Codex is ready, that
-a turn ended without an answer, and that it asks its user something. Never read an answer off the screen, and never give
-one there that Codex would save among the user's settings.
+a turn ended without an answer, that a helper's report started none, and that it asks its user something. Never read an
+answer off the screen, and never give one there that Codex would save among the user's settings.
 
 The hooks only tell. They print nothing, succeed always, and are the only ones whose trust is given.
 

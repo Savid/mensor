@@ -15,10 +15,8 @@ use crate::terminal::Terminal;
 const CUT: usize = 300;
 /// The most steps of a turn that are kept.
 pub(crate) const STEPS: usize = 50;
-/// How many files are told of: the last ones.
-const FILES: usize = 5;
 
-/// What a thread does, or how it came to rest.
+/// What a thread does, or how it came to rest, as the hooks tell it when it happens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum State {
@@ -28,9 +26,9 @@ pub(crate) enum State {
     /// Its turn is over, and it has answered.
     Idle,
     /// Its turn is over with no answer.
-    Failed,
+    Error,
     /// It was ended before its turn was over.
-    Halted,
+    Interrupted,
 }
 
 /// A tool call.
@@ -82,9 +80,10 @@ pub(crate) struct Thread {
     /// Why there is none.
     pub(crate) error: String,
     pub(crate) steps: VecDeque<Step>,
-    pub(crate) files: VecDeque<String>,
     /// The agents it started that still work.
     pub(crate) helpers: BTreeSet<String>,
+    /// The last of them to end its turn, and when, until its report can wake this thread no more.
+    pub(crate) reports: Option<(String, Instant)>,
     /// When its turn began, and how long that took.
     began: Instant,
     took: Option<Duration>,
@@ -105,8 +104,8 @@ impl Thread {
             reply: String::new(),
             error: String::new(),
             steps: VecDeque::new(),
-            files: VecDeque::new(),
             helpers: BTreeSet::new(),
+            reports: None,
             began: Instant::now(),
             took: None,
         }
@@ -117,9 +116,9 @@ impl Thread {
         self.typed || matches!(self.state, State::Starting | State::Working)
     }
 
-    /// Whether its turn is over, and that of every helper.
+    /// Whether its turn is over, and that of every helper, and no report of one may start another.
     pub(crate) fn settled(&self) -> bool {
-        !self.open() && self.helpers.is_empty()
+        !self.open() && self.helpers.is_empty() && self.reports.is_none()
     }
 
     /// Its state in a word.
@@ -128,10 +127,10 @@ impl Thread {
             State::Starting => "starting",
             State::Working => "working",
             _ if self.typed => "working",
-            _ if !self.helpers.is_empty() => "helpers_working",
+            _ if !self.settled() => "helpers_working",
             State::Idle => "idle",
-            State::Failed => "failed",
-            State::Halted => "halted",
+            State::Error => "error",
+            State::Interrupted => "interrupted",
         }
     }
 
@@ -152,7 +151,6 @@ impl Thread {
                     self.work();
                     self.reply.clear();
                     self.steps.clear();
-                    self.files.clear();
                     self.began = Instant::now();
                 }
             }
@@ -178,11 +176,10 @@ impl Thread {
                     step.state = "done";
                     step.result = end(&plain(&said["tool_response"]));
                 }
-                if text("tool_name") == "apply_patch" {
-                    self.patched(&action(&said["tool_input"]));
-                }
             }
             "Stop" => {
+                // It may have worked on after an earlier end.
+                self.took = None;
                 text("last_assistant_message").clone_into(&mut self.reply);
                 self.over(State::Idle);
             }
@@ -191,6 +188,7 @@ impl Thread {
             }
             "SubagentStop" => {
                 self.helpers.remove(helper);
+                self.reports = Some((helper.to_owned(), Instant::now()));
             }
             _ => {}
         }
@@ -207,7 +205,7 @@ impl Thread {
     pub(crate) fn fail(&mut self, why: String) {
         self.typed = false;
         self.reply.clear();
-        self.over(State::Failed);
+        self.over(State::Error);
         self.error = why;
     }
 
@@ -230,27 +228,11 @@ impl Thread {
         self.typed = false;
         self.doubted = None;
         self.helpers.clear();
+        self.reports = None;
         if cut {
-            self.over(State::Halted);
+            self.over(State::Interrupted);
         }
         cut
-    }
-
-    /// The files that a patch names.
-    fn patched(&mut self, patch: &str) {
-        let named = patch.lines().filter_map(|line| {
-            ["*** Add File: ", "*** Update File: ", "*** Move to: "]
-                .iter()
-                .find_map(|mark| line.strip_prefix(mark))
-        });
-        for file in named {
-            let file = clip(file, CUT);
-            self.files.retain(|f| f != file);
-            self.files.push_back(file.to_owned());
-        }
-        while self.files.len() > FILES {
-            self.files.pop_front();
-        }
     }
 }
 

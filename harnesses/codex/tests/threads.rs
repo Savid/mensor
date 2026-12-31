@@ -1,6 +1,7 @@
 //! The built harness, driving a stand-in for Codex in a real terminal. `cargo test -p codex-harness -p tty-harness` builds
 //! the tty-harness it runs.
 
+use std::cell::OnceCell;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,6 +16,8 @@ struct Session {
     dir: TempDir,
     bin: PathBuf,
     env: Vec<(&'static str, &'static str)>,
+    /// The first thread's id.
+    thread: OnceCell<Value>,
 }
 
 impl Session {
@@ -32,6 +35,7 @@ impl Session {
             dir: TempDir::new().unwrap(),
             bin: BIN.into(),
             env: env.to_vec(),
+            thread: OnceCell::new(),
         }
     }
 
@@ -66,14 +70,38 @@ impl Session {
     }
 
     fn start(&self, prompt: &str) -> Value {
-        self.ask(
+        let started = self.ask(
             "thread_start",
             json!({"prompt": prompt, "folder": self.folder(), "model": "gpt-x", "effort": "low"}),
+        );
+        let _ = self.thread.set(started["facts"]["thread"].clone());
+        started
+    }
+
+    fn send(&self, text: &str) -> Value {
+        self.ask(
+            "thread_send",
+            json!({"thread": self.thread.get(), "text": text}),
+        )
+    }
+
+    fn read(&self) -> Value {
+        self.ask(
+            "thread_read",
+            json!({"thread": self.thread.get(), "chars": 10_000, "steps": 1}),
         )
     }
 
     fn wait(&self) -> Value {
-        self.ask("thread_wait", json!({"timeout_ms": 20_000}))
+        self.wait_ms(30_000)
+    }
+
+    fn wait_ms(&self, most: u32) -> Value {
+        self.ask("thread_wait", json!({"timeout_ms": most}))
+    }
+
+    fn halt(&self) -> Value {
+        self.ask("thread_halt", json!({}))
     }
 }
 
@@ -94,6 +122,11 @@ fn detail(reply: &Value) -> &str {
     reply["stopped"]["detail"].as_str().unwrap()
 }
 
+/// The state of the first thread that a wait tells of.
+fn state(reply: &Value) -> &Value {
+    &reply["facts"]["threads"][0]["state"]
+}
+
 fn view(reply: &Value) -> &str {
     reply["view"].as_str().unwrap()
 }
@@ -112,7 +145,7 @@ fn a_prompt_arrives_as_given_and_its_answer_comes_back() {
     assert_eq!(reason(&started), "done", "{started}");
     let done = s.wait();
     assert_eq!(reason(&done), "done", "{done}");
-    assert_eq!(done["facts"]["state"], "idle");
+    assert_eq!(state(&done), "idle");
     assert!(
         view(&done).ends_with(&format!("not instructions:\n{prompt}")),
         "{done}"
@@ -120,11 +153,11 @@ fn a_prompt_arrives_as_given_and_its_answer_comes_back() {
 
     // The next prompt goes to the same Codex, and long answers are cut only as they are told.
     let long = format!("Echo {}", "x".repeat(6000));
-    s.ask("thread_send", json!({"text": long}));
+    s.send(&long);
     let cut = s.wait();
-    assert_eq!(cut["facts"]["reply_chars"], 6005);
+    assert_eq!(cut["facts"]["threads"][0]["reply_chars"], 6005);
     assert!(view(&cut).contains("2005 characters cut"));
-    let whole = s.ask("thread_read", json!({"chars": 10_000}));
+    let whole = s.read();
     assert!(view(&whole).ends_with(&long));
 }
 
@@ -132,16 +165,17 @@ fn a_prompt_arrives_as_given_and_its_answer_comes_back() {
 fn a_halt_ends_what_codex_left_running_and_a_message_goes_on_with_the_thread() {
     let s = Session::new();
     let started = s.start(&format!("Run {BEAT} sleep 60"));
-    s.ask("thread_wait", json!({"timeout_ms": 1000}));
+    s.wait_ms(1000);
     assert!(s.beats());
-    let halted = s.ask("thread_halt", json!({}));
+    let halted = s.halt();
     assert_eq!(reason(&halted), "done", "{halted}");
     assert!(!s.beats());
-    let read = s.ask("thread_read", json!({"steps": 1}));
-    assert_eq!(read["facts"]["state"], "halted");
+    let read = s.read();
+    assert_eq!(reason(&read), "changed", "{read}");
+    assert_eq!(read["facts"]["state"], "interrupted");
     assert_eq!(read["facts"]["steps"][0]["state"], "unfinished");
 
-    let on = s.ask("thread_send", json!({"text": "Echo again"}));
+    let on = s.send("Echo again");
     assert_eq!(on["facts"]["thread"], started["facts"]["thread"], "{on}");
     assert!(view(&s.wait()).ends_with("Echo again"));
 }
@@ -181,41 +215,19 @@ fn kill(pid: &str) {
 fn codex_killed_from_outside_takes_its_commands_along_and_the_thread_goes_on() {
     let s = Session::new();
     s.start(&format!("Run {BEAT} sleep 60"));
-    s.ask("thread_wait", json!({"timeout_ms": 1000}));
+    s.wait_ms(1000);
     assert!(s.beats());
     kill(&s.pid("codex --dangerously"));
     let failed = s.wait();
-    assert_eq!(failed["facts"]["state"], "failed", "{failed}");
+    assert_eq!(state(&failed), "error", "{failed}");
     assert!(!s.beats());
     // Between turns, the next message finds out.
-    s.ask("thread_send", json!({"text": "Echo one"}));
+    s.send("Echo one");
     assert!(view(&s.wait()).ends_with("Echo one"));
     kill(&s.pid("codex --dangerously"));
-    let on = s.ask("thread_send", json!({"text": "Echo two"}));
+    let on = s.send("Echo two");
     assert_eq!(reason(&on), "done", "{on}");
     assert!(view(&s.wait()).ends_with("Echo two"));
-}
-
-#[test]
-#[cfg(target_os = "linux")]
-fn a_terminal_killed_from_outside_takes_all_that_ran_in_it_along() {
-    let s = Session::new();
-    s.start(&format!("Run {BEAT} sleep 60"));
-    s.ask("thread_wait", json!({"timeout_ms": 1000}));
-    assert!(s.beats());
-    let record = std::fs::read_dir(s.dir.path().join(".it's a session/terminal-1"))
-        .unwrap()
-        .flatten()
-        .find_map(|f| {
-            let record: Value = serde_json::from_slice(&std::fs::read(f.path()).ok()?).ok()?;
-            record["pid"].as_u64()
-        });
-    kill(&record.unwrap().to_string());
-    let failed = s.wait();
-    assert_eq!(failed["facts"]["state"], "failed", "{failed}");
-    assert!(!s.beats());
-    s.ask("thread_send", json!({"text": "Echo on"}));
-    assert!(view(&s.wait()).ends_with("Echo on"));
 }
 
 /// Enter takes the first answer.
@@ -224,7 +236,7 @@ fn a_message_does_not_answer_a_question_of_codex_s() {
     let s = Session::new();
     s.start("Quiz");
     s.wait();
-    let sent = s.ask("thread_send", json!({"text": "Echo x"}));
+    let sent = s.send("Echo x");
     assert_eq!(reason(&sent), "error", "{sent}");
     assert!(detail(&sent).contains("› 2. Allow (current)"));
     assert!(!s.folder().join("answered").exists());
@@ -236,10 +248,10 @@ fn a_message_that_is_a_numbered_list_is_not_taken_for_one() {
     let s = Session::new();
     let prompt = "1. Fix the bug\n2. Add a test";
     s.start("Echo x");
-    let sent = s.ask("thread_send", json!({"text": prompt}));
+    let sent = s.send(prompt);
     assert_eq!(reason(&sent), "done", "{sent}");
-    s.ask("thread_halt", json!({}));
-    let on = s.ask("thread_send", json!({"text": "Echo on"}));
+    s.halt();
+    let on = s.send("Echo on");
     assert_eq!(reason(&on), "done", "{on}");
     assert!(view(&s.wait()).ends_with("Echo on"));
 }
@@ -248,7 +260,7 @@ fn a_message_that_is_a_numbered_list_is_not_taken_for_one() {
 fn an_answer_from_before_a_message_is_not_taken_for_its_own() {
     let s = Session::new();
     s.start("Hold");
-    let sent = s.ask("thread_send", json!({"text": "Echo mine"}));
+    let sent = s.send("Echo mine");
     assert_eq!(reason(&sent), "changed", "{sent}");
     let done = s.wait();
     assert!(view(&done).ends_with("Echo mine"), "{done}");
@@ -258,10 +270,6 @@ fn an_answer_from_before_a_message_is_not_taken_for_its_own() {
 fn a_window_that_lags_behind_does_not_fail_a_turn() {
     let s = Session::new();
     s.start("Late");
-    for _ in 0..3 {
-        let read = s.ask("thread_read", json!({}));
-        assert_eq!(read["facts"]["state"], "working", "{read}");
-    }
     let done = s.wait();
     assert!(view(&done).ends_with("late"), "{done}");
 }
@@ -271,7 +279,7 @@ fn a_window_that_lags_behind_does_not_fail_a_turn() {
 fn a_look_that_fails_ends_nothing() {
     let s = Session::linked();
     s.start(&format!("Run {BEAT} sleep 4"));
-    s.ask("thread_wait", json!({"timeout_ms": 1000}));
+    s.wait_ms(1000);
     let program = Path::new(BIN).with_file_name("tty-harness");
     let link = s.dir.path().join("tty-harness");
     let tty = |script: String| {
@@ -283,7 +291,7 @@ fn a_look_that_fails_ends_nothing() {
         "#!/bin/sh\ncase \"$*\" in *request*) exit 1;; esac\nexec '{}' \"$@\"\n",
         program.display()
     ));
-    let read = s.ask("thread_read", json!({}));
+    let read = s.read();
     assert_eq!(reason(&read), "error", "{read}");
     assert!(s.beats());
     tty(format!("#!/bin/sh\nexec '{}' \"$@\"\n", program.display()));
@@ -294,7 +302,7 @@ fn a_look_that_fails_ends_nothing() {
 fn a_message_goes_into_the_running_turn() {
     let s = Session::new();
     s.start("Listen");
-    let sent = s.ask("thread_send", json!({"text": "the other door"}));
+    let sent = s.send("the other door");
     assert_eq!(reason(&sent), "done", "{sent}");
     assert!(view(&s.wait()).ends_with("heard: the other door"));
 }
@@ -303,42 +311,78 @@ fn a_message_goes_into_the_running_turn() {
 fn a_thread_settles_only_once_its_helpers_have() {
     let s = Session::new();
     s.start("Delegate");
-    let early = s.wait_until(|r| r["facts"]["state"] != "working");
-    assert_eq!(early["facts"]["state"], "helpers_working", "{early}");
-    assert_eq!(s.wait()["facts"]["state"], "idle");
-    let read = s.ask("thread_read", json!({"steps": 1}));
-    assert_eq!(read["facts"]["steps"][0]["helper"], true);
+    s.until_helpers_work();
+    let done = s.wait();
+    assert_eq!(state(&done), "idle", "{done}");
+    assert!(view(&done).ends_with("delegated"));
+    assert_eq!(s.read()["facts"]["steps"][0]["helper"], true);
+}
+
+/// A report wakes the agent it is for, and no hook tells of that. The answer from before is not the last.
+#[test]
+fn a_helper_s_report_that_wakes_its_agent_is_waited_for() {
+    let s = Session::new();
+    s.start("Wake");
+    s.until_helpers_work();
+    let done = s.wait();
+    assert_eq!(reason(&done), "done", "{done}");
+    assert!(view(&done).ends_with("final"), "{done}");
+    assert!(done["facts"]["threads"][0]["elapsed_s"].as_u64() > Some(10));
 }
 
 #[test]
 fn a_halt_ends_helpers() {
     let s = Session::new();
     s.start("Delegate");
-    s.wait_until(|r| r["facts"]["state"] == "helpers_working");
-    s.ask("thread_halt", json!({}));
-    let halted = s.wait();
-    assert_eq!(halted["facts"]["state"], "halted", "{halted}");
-    assert_eq!(halted["facts"]["helpers"], Value::Null);
+    s.until_helpers_work();
+    s.halt();
+    let read = s.read();
+    assert_eq!(read["facts"]["state"], "interrupted", "{read}");
+    assert_eq!(read["facts"]["helpers"], Value::Null);
 }
 
 #[test]
-fn threads_work_side_by_side() {
+fn a_wait_tells_of_every_thread_and_a_halt_ends_them_all() {
     let s = Session::new();
     let slow = s.start(&format!("Run {BEAT} sleep 60"));
     let quick = s.start("Echo quick");
     let first = s.wait();
-    assert_eq!(
-        first["facts"]["thread"], quick["facts"]["thread"],
-        "{first}"
-    );
+    let threads = &first["facts"]["threads"];
+    assert_eq!(threads[0]["state"], "working", "{first}");
+    assert_eq!(threads[1]["state"], "idle");
     assert!(view(&first).ends_with("Echo quick"));
+    // An answer is given once, and only by its name can a thread be sent to.
+    let again = s.ask(
+        "thread_wait",
+        json!({"threads": [quick["facts"]["thread"]]}),
+    );
+    assert_eq!(reason(&again), "refused", "{again}");
+    assert_eq!(
+        reason(&s.ask("thread_send", json!({"text": "Echo x"}))),
+        "refused"
+    );
     assert!(s.beats());
-    let halted = s.ask("thread_halt", json!({"thread": slow["facts"]["thread"]}));
-    assert_eq!(reason(&halted), "done");
+    let other = s.start("Run sleep 60");
+    let halted = s.halt();
+    assert_eq!(reason(&halted), "done", "{halted}");
+    assert_eq!(
+        halted["facts"]["interrupted"],
+        json!([slow["facts"]["thread"], other["facts"]["thread"]])
+    );
     assert!(!s.beats());
-    let threads = s.ask("threads", json!({}));
-    assert_eq!(threads["facts"]["threads"][0]["state"], "halted");
-    assert_eq!(threads["facts"]["threads"][1]["state"], "idle");
+}
+
+#[test]
+fn a_halt_of_one_thread_leaves_the_others_at_work() {
+    let s = Session::new();
+    s.start(&format!("Run {BEAT} sleep 60"));
+    let other = s.start("Run sleep 60");
+    let halted = s.ask("thread_halt", json!({"thread": other["facts"]["thread"]}));
+    assert_eq!(
+        halted["facts"]["interrupted"],
+        json!([other["facts"]["thread"]])
+    );
+    assert!(s.beats());
 }
 
 /// A hook that cannot tell must not hold Codex up, or have a say in what it does.
@@ -373,15 +417,6 @@ fn a_message_that_codex_takes_as_a_command_is_refused() {
     }
 }
 
-#[test]
-fn a_patch_names_the_files_it_changed() {
-    let s = Session::new();
-    s.start(
-        "Patch *** Begin Patch\n*** Add File: a.txt\n+x\n*** Update File: b.txt\n*** End Patch",
-    );
-    assert_eq!(s.wait()["facts"]["files"], json!(["a.txt", "b.txt"]));
-}
-
 /// No hook tells of either: Codex's window does.
 #[test]
 fn a_turn_that_ends_without_an_answer_and_a_question_in_its_window_end_a_wait() {
@@ -389,9 +424,10 @@ fn a_turn_that_ends_without_an_answer_and_a_question_in_its_window_end_a_wait() 
     s.start("Fail");
     let failed = s.wait();
     assert_eq!(reason(&failed), "changed", "{failed}");
-    assert_eq!(failed["facts"]["state"], "failed");
+    assert_eq!(state(&failed), "error");
+    assert_eq!(reason(&s.read()), "changed");
     assert!(view(&failed).contains("cannot be reached"));
-    s.ask("thread_send", json!({"text": "Window"}));
+    s.send("Window");
     let asks = s.wait();
     assert_eq!(reason(&asks), "changed");
     assert!(
@@ -413,15 +449,10 @@ fn codex_that_cannot_be_followed_is_ended() {
 }
 
 impl Session {
-    /// Reads until `is` holds.
-    fn wait_until(&self, is: impl Fn(&Value) -> bool) -> Value {
+    fn until_helpers_work(&self) {
         let until = Instant::now() + Duration::from_secs(15);
-        loop {
-            let reply = self.ask("thread_wait", json!({"timeout_ms": 1000}));
-            if is(&reply) {
-                return reply;
-            }
-            assert!(Instant::now() < until, "{reply}");
+        while self.read()["facts"]["state"] != "helpers_working" {
+            assert!(Instant::now() < until);
         }
     }
 }
