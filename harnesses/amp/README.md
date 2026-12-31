@@ -59,7 +59,7 @@ A 429 from Amp (such as more than 100 creates or messages a minute) is refused: 
 work. `thread_wait` waits it out instead.
 `facts` holds a thread's `thread`, `key`, `url`, `project`, `model` (if Amp gave it), `state` (a `Known`: `seen` by
 this call, or `remembered` from an earlier one, `at` ms since the ledger began), `error` (why it failed, in Amp's words,
-if Amp gave them), `settled`, `archived`, `woken` (it works again
+if Amp gave them), `settled`, `woken` (it works again
 though it had settled and this session sent it nothing), `helpers` (once its own turn is over, the threads under it
 that keep it from settling), `unresolved` (threads that may be, and why that cannot be told), `under` (for a thread this session's started, instead of `key`), `elapsed_s` from the
 message it is answering until it settled, or until now, and on an answer `reply_chars`, its whole length, and
@@ -126,17 +126,17 @@ not count it.
 worked for 10 s, or at its deadline, when it names what may still work. The end of a session leaves its threads running,
 and spending credits, so halt them before `stop`.
 
-With `archive`, a halt that finds all idle then archives them, the furthest down first. One archived takes no message,
-nor runs on a schedule, until someone unarchives it in Amp. It finds those under the thread among the 200 threads that
-the owner's list shows first: one further down stays as it is, unnamed. The key needs `amp.api:threads.meta:write`, and
-Amp calls the request experimental.
-
 These count as working too:
 
 - A thread that has not reported yet, for ten minutes from its start. The live list lacks it; it is looked for among the
   50 threads that the plain list (`GET /user/threads`) shows first. One not listed there yet is missed.
 - A thread of this session that has not taken up its last message, for a minute.
 - When all are halted, a start that Amp did not answer, for two minutes.
+
+With `archive`, a halt that finds all idle then archives them, the furthest down first. One archived takes no message,
+nor runs on a schedule, until someone unarchives it in Amp. It finds those under the thread among the 200 threads that
+the owner's list shows first: one further down stays as it is, unnamed. The key needs `amp.api:threads.meta:write`, and
+Amp calls the request experimental.
 
 `done` says that all are idle, not that they stay so:
 

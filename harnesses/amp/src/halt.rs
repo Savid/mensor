@@ -51,8 +51,8 @@ pub(crate) struct Halt {
     pub idle: bool,
     /// The threads archived after it, if that was asked for.
     pub archived: Option<Vec<String>>,
-    /// Those that were not, or may be among them, and why.
-    pub kept: Unsure,
+    /// Those that were not, and why.
+    pub kept: BTreeMap<String, String>,
 }
 
 impl Halt {
@@ -99,7 +99,7 @@ impl Halt {
         let archived = self.archived.insert(Vec::new());
         match tree.all(api, targets, until) {
             Ok((all, unsure)) => {
-                self.kept = unsure;
+                self.unresolved = unsure;
                 for id in all {
                     match api.archive(&id, until) {
                         Ok(()) => archived.push(id),

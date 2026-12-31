@@ -1326,12 +1326,20 @@ fn a_halt_archives_a_thread_and_all_under_it_only_when_asked_and_names_what_it_c
     let left = reply["facts"]["not_archived"].as_object().unwrap();
     assert_eq!(left.keys().collect::<Vec<_>>(), ["T-old"], "{reply}");
 
+    // One that may be anyone's is not said to be of these.
+    let mut idle = child("T-unread", "T-x");
+    idle.state = Some(("idle".into(), "2026-12-01T00:00:00Z".into()));
+    fake.state().threads.push(idle);
+    unread(&fake, "GET /T-unread/metadata", 503);
+    let reply = run(&mut amp, "thread_halt", input.clone());
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert_eq!(reply["facts"]["archived"], json!(["T-old"]));
+    assert_eq!(reply["facts"]["not_archived"], json!({}));
+    assert!(view(&reply).contains("T-x may be one of these"), "{reply}");
+    fake.state().threads.retain(|t| t.id != "T-x");
     let reply = run(&mut amp, "thread_halt", input);
     assert_eq!(reason(&reply), "done", "{reply}");
-    assert_eq!(reply["facts"]["archived"], json!(["T-old"]));
-    let reply = run(&mut amp, "thread_read", json!({"thread": root}));
-    assert_eq!(reply["facts"]["archived"], true, "{reply}");
-    assert_eq!(reply["facts"]["state"]["value"], "idle", "{reply}");
+    assert!(!view(&reply).contains("woken again"), "{reply}");
 }
 
 #[test]

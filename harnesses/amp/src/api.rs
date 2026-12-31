@@ -333,7 +333,7 @@ impl Api {
     }
 
     /// The error that stopped the agent of `thread`, in Amp's words, as the thread's events tell it after `event`; empty
-    /// if none did. Amp gives it nowhere else.
+    /// if none did. Amp gives it nowhere else. It repeats it on every connect, though its documentation does not say so.
     pub(crate) fn error(
         &self,
         thread: &str,

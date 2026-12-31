@@ -123,7 +123,6 @@ struct Look {
     tool: String,
     /// What stopped its agent, in Amp's words.
     error: String,
-    archived: bool,
     /// The threads under it that work, or have just ended a turn, whose report may be on its way.
     helpers: Vec<Helper>,
     /// Those that may be.
@@ -167,8 +166,6 @@ struct Seen<'a> {
     error: &'a str,
     settled: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    archived: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     woken: bool,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     helpers: &'a [Helper],
@@ -188,7 +185,6 @@ impl<'a> Seen<'a> {
     fn with(self, look: &'a Look) -> Seen<'a> {
         Seen {
             error: &look.error,
-            archived: look.archived,
             helpers: &look.helpers,
             unresolved: Some(&look.unresolved).filter(|u| !u.is_empty()),
             reply_chars: Some(look.chars),
@@ -425,7 +421,6 @@ impl Amp {
             .saturating_sub(entry.sent)
                 / 1000,
             error: "",
-            archived: false,
             external_prompt: false,
             reply_chars: None,
             truncated: false,
@@ -1004,7 +999,6 @@ policy's most at once is {most}: {next}",
         let reported = meta.state_at.unwrap_or(0);
         let mut look = Look {
             reported,
-            archived: meta.archived,
             ..Look::default()
         };
         if meta.archived || matches!(state.as_str(), "idle" | "error" | "awaiting_approval") {
@@ -1508,8 +1502,9 @@ fn halted(halt: &Halt, starts: usize) -> Reply {
     for (id, why) in &halt.working {
         let _ = write!(view, "\n{id} may still work: {why}");
     }
+    let may = if halt.idle { "is not archived" } else { "work" };
     for (id, why) in &halt.unresolved {
-        let _ = write!(view, "\n{id} may be one of these and work: {why}");
+        let _ = write!(view, "\n{id} may be one of these and {may}: {why}");
     }
     for id in halt.archived.iter().flatten() {
         let _ = write!(view, "\n{id}: archived");
@@ -1522,14 +1517,15 @@ fn halted(halt: &Halt, starts: usize) -> Reply {
         let why = "all threads known are idle, but Amp did not answer so many starts of the last two minutes, which may \
 have made threads: the same start again finds one";
         Reply::new(Reason::Changed, format!("{why} ({starts})"))
-    } else if !halt.kept.is_empty() {
-        let why = format!(
-            "all are idle, but {} threads are not archived",
-            halt.kept.len()
-        );
+    } else if halt.idle && left + halt.kept.len() > 0 {
+        let why = "all are idle, but not all are archived, or that cannot be told";
         Reply::new(Reason::Changed, why)
     } else if halt.idle {
-        view.push_str("\nall are idle now; one may be woken again, as by a schedule of its own");
+        view.push_str(if halt.archived.is_some() {
+            "\nall are idle and archived"
+        } else {
+            "\nall are idle now; one may be woken again, as by a schedule of its own"
+        });
         Reply::new(Reason::Done, "")
     } else if let Some(failure) = halt.blind.as_ref().filter(|f| **f != Failure::Late) {
         let mut why = format!("what works now cannot be told: {}", failure.describe());
@@ -1571,9 +1567,6 @@ fn shown(status: &[String], answers: &[(&str, &Look)]) -> String {
         }
         if !look.error.is_empty() {
             let _ = write!(view, "\n{thread} failed: {}", look.error);
-        }
-        if look.archived {
-            let _ = write!(view, "\n{thread} is archived");
         }
         for helper in &look.helpers {
             let _ = write!(
