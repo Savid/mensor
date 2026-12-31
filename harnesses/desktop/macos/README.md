@@ -106,7 +106,9 @@ can start a terminal and run commands.
   commands only: a click can reach the Dock.
   macOS leaves an application behind if a key is pressed elsewhere while it
   starts, so it is then activated once more. If another one is still in front,
-  the answer is `bound` and names it.
+  the answer is `bound` and names it: use `focus` then, as a second `navigate`
+  can open another tab. Nothing is activated over a question of macOS's.
+  Both can take the front from a person typing elsewhere, unless the caller pauses.
 - **Waiting.** Between requests the helper listens for changes of focus, of
   accessible elements and, with image permission, of a reduced copy of the
   screen that it does not keep. An action reports `workspace_changes` and

@@ -28,7 +28,7 @@ impl Harness {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let policy = json!({"backend":"macos","launch":["com.apple.systempreferences","com.apple.Safari","org.example.slow","org.example.behind"]});
+        let policy = json!({"backend":"macos","launch":["com.apple.systempreferences","com.apple.Safari","org.example.slow","org.example.behind","org.example.asks"]});
         let mut command = Command::new(self.0.path().join("desktop-harness"));
         command
             .args(["--json", "--policy", &policy.to_string(), "--dir"])
@@ -317,7 +317,7 @@ fn it_asks_for_access_then_works_the_screen_as_no_person_would_and_stops_with_it
 
 /// macOS leaves an application behind that someone typed elsewhere during the start of. Another cannot come to the front.
 fn a_launch_waits_for_the_front_or_says_who_has_it(harness: &Harness) {
-    for id in ["slow", "behind"] {
+    for id in ["slow", "behind", "asks"] {
         let app = PathBuf::from(format!("/Applications/{id}.app/Contents"));
         fs::create_dir_all(app.join("MacOS")).unwrap();
         let info = format!(
@@ -332,39 +332,76 @@ fn a_launch_waits_for_the_front_or_says_who_has_it(harness: &Harness) {
             .status();
         assert!(built.unwrap().success());
     }
-    let slow = harness
-        .command(&["launch", "org.example.slow"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // Spaces, as a keyboard would, until just before it has started.
-    ask_macos(
-        "for (let i = 0; i < 20; i++) { \
-             for (const down of [true, false]) $.CGEventPost(0, $.CGEventCreateKeyboardEvent($(), 49, down)); \
-             delay(0.1) }",
-    );
-    let slow: Value = serde_json::from_slice(&slow.wait_with_output().unwrap().stdout).unwrap();
+    let slow = launch_while(harness, "slow", type_spaces);
     assert_eq!(slow["code"], 0, "{}", slow["stopped"]);
     assert_eq!(slow["facts"]["frontmost_app"], "org.example.slow");
     let behind = harness.run(&["launch", "org.example.behind"]);
     assert_eq!(behind["stopped"]["reason"], "bound");
     let why = behind["stopped"]["detail"].as_str().unwrap();
     assert!(why.contains("org.example.slow is still in front"), "{why}");
+    assert!(why.contains("use focus"), "{why}");
+
+    // Nothing is brought forward while macOS asks something.
+    let asking = launch_while(harness, "asks", || {
+        eventually(asks);
+        type_spaces();
+    });
+    let front = ask_macos(
+        "ObjC.import('AppKit'); $.NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier.js",
+    );
+    assert_eq!(asking["stopped"]["reason"], "guard");
+    assert_eq!(asking["facts"]["sent"], "launch");
+    assert_eq!(front.trim(), "org.example.slow");
+    dismiss();
+}
+
+/// Does something as soon as an application has begun to start.
+fn launch_while(harness: &Harness, app: &str, act: impl FnOnce()) -> Value {
+    let launch = harness
+        .command(&["launch", &format!("org.example.{app}")])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let program = format!("/Applications/{app}.app/");
+    eventually(|| {
+        let found = Command::new("/usr/bin/pgrep")
+            .args(["-f", &program])
+            .stdout(Stdio::null())
+            .status();
+        found.unwrap().success()
+    });
+    act();
+    let mut reply: Value =
+        serde_json::from_slice(&launch.wait_with_output().unwrap().stdout).unwrap();
+    reply.as_object_mut().unwrap().remove("media");
+    eprintln!("launch {app} meanwhile: {reply}");
+    reply
+}
+
+/// Spaces, as a keyboard types them.
+fn type_spaces() {
+    ask_macos(
+        "for (let i = 0; i < 10; i++) { \
+             for (const down of [true, false]) $.CGEventPost(0, $.CGEventCreateKeyboardEvent($(), 49, down)); \
+             delay(0.1) }",
+    );
 }
 
 /// A page's controls can be of another process than the browser, whose window they are in.
 fn a_link_in_safari_works(harness: &Harness) {
     harness.run(&["navigate", "--app", "com.apple.Safari", &site()]);
     let began = Instant::now();
-    let onwards = loop {
+    // Until the page has settled, its link can be refused for that.
+    loop {
         let page = harness.run(&["browser_state"]);
         let mut rows = page["view"].as_str().unwrap().lines();
-        if let Some(row) = rows.find(|row| row.contains("\"Onwards\" activate")) {
-            break row.split(' ').next().unwrap().to_owned();
+        if let Some(row) = rows.find(|row| row.contains("\"Onwards\" activate"))
+            && harness.run(&["activate", row.split(' ').next().unwrap()])["code"] == 0
+        {
+            break;
         }
         assert!(began.elapsed() < Duration::from_secs(30), "no link");
-    };
-    assert_eq!(harness.run(&["activate", &onwards])["code"], 0);
+    }
     eventually(|| {
         let page = harness.run(&["browser_state"]);
         page["view"].as_str().unwrap().contains("Arrived")

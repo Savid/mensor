@@ -272,14 +272,18 @@ final class Desktop {
         }
         // It has started by now. macOS leaves it behind for good if a key was pressed elsewhere meanwhile.
         await wait(.milliseconds(500), for: isInFront)
-        if !isInFront(), !gone(), opened.activate(options: []) { await wait(.seconds(3), for: isInFront) }
+        // Not over a question of macOS's or a lock, which would lose what a person types to it.
+        if !isInFront(), .now < requestDeadline, !gone(), (try? windows()) != nil, opened.activate(options: []) {
+            await wait(.seconds(3), for: isInFront)
+        }
         // Its first window can come later still.
         if isInFront() { await wait(.milliseconds(900)) { (try? current())?.pid == opened.processIdentifier } }
         var result = await after(facts, destination: destination)
         if !isInFront(), result["reason"] as? String == "done" {
             let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "another application"
             result["reason"] = "bound"
-            result["detail"] = "It was opened, but \(front) is still in front and would get the keys. Check state."
+            result["detail"] = "It was opened, but \(front) is still in front and would get the keys. " +
+                "Do not open it again: use focus with its window from state."
         }
         return result
     }

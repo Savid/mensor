@@ -1,4 +1,5 @@
-// An application that takes a while to start, and as `org.example.behind` one that cannot come to the front.
+// An application that takes a while to start. As `org.example.behind` it cannot come to the front, and as
+// `org.example.asks` macOS asks a person something meanwhile.
 import AppKit
 
 final class Slow: NSObject, NSApplicationDelegate {
@@ -8,9 +9,11 @@ final class Slow: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) { window.makeKeyAndOrderFront(nil) }
 }
 
-sleep(3)
+let id = Bundle.main.bundleIdentifier
+if id == "org.example.asks" { _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) }
+sleep(5)
 let app = NSApplication.shared
 let slow = Slow()
-app.setActivationPolicy(Bundle.main.bundleIdentifier == "org.example.behind" ? .prohibited : .regular)
+app.setActivationPolicy(id == "org.example.behind" ? .prohibited : .regular)
 app.delegate = slow
 app.run()
