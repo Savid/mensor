@@ -1,74 +1,83 @@
-# macOS desktop adapter
+# desktop-harness on a Mac
 
-The Rust `desktop-harness` daemon runs on Linux. Its macOS backend uses a
-private, long-lived byte stream to a Swift process in a logged-in macOS
-session. The Swift process uses AppKit, Accessibility, ScreenCaptureKit
-and Core Graphics. It opens no network listener. Mensor's model and
-credentials stay on the controller.
+`desktop-harness` runs on the Mac it works, macOS 14.2 or later, for the person
+logged in at its screen. Its Swift helper, `desktop-harness.app`, uses AppKit,
+Accessibility, ScreenCaptureKit and Core Graphics, and opens no network
+listener.
 
 ## Set up
 
-1. On a Mac with the Command Line Tools, run `make test-macos` from the
-   workspace root. It runs display-free checks and builds
-   `target/macos/desktop-macos` for the local architecture and macOS 14 or
-   later. The default signature is ad hoc for tests. For a persistent guest,
-   set `CODESIGN_IDENTITY` to a stable signing identity before building.
-   Install the signed binary at a fixed path with mode 0700.
-2. Run the helper in the logged-in user's GUI session. Prefer a dedicated
-   per-user LaunchAgent in the guest that owns an authenticated transport
-   and starts one helper per connection. The operator supplies this service.
-   Grant only the necessary permissions to its verified identity. Check the
-   [responsible process](https://developer.apple.com/forums/thread/678819)
-   displayed by macOS after installation and updates.
-3. Build the Linux controller with
-   `cargo build --locked --profile harness -p desktop-harness`. Place an
-   executable named `desktop-macos` beside the resolved `desktop-harness`
-   binary. A symlink to the controller does not move this lookup. This
-   sibling is the operator's fixed transport to the guest service. Protect
-   both binaries from modification by the agent. Forward stdin and stdout
-   unchanged, without a terminal. Keep credentials out of stderr, which
-   can reach the daemon log.
-4. Set an absolute `screen_lock` or `XDG_RUNTIME_DIR` on the controller.
-   Use a common lock path for all sessions targeting a given display.
-   Locks do not coordinate separate controllers or physical input.
+1. With the Command Line Tools and Rust, from the workspace root:
 
-**SSH permissions.** Starting the helper directly from an SSH shell can
-put it outside the desktop session. macOS may attribute Accessibility or
-Screen Recording to `sshd-keygen-wrapper`. Approving the SSH service can
-extend that access to other SSH sessions. File permissions on the helper
-cannot limit such a grant. If using SSH, tunnel to the dedicated guest
-service instead. Start with a non-interactive permission check.
+   ```sh
+   cargo build --locked --profile harness -p desktop-harness
+   harnesses/desktop/macos/build.sh target/harness
+   ```
 
-```sh
-./desktop-harness --dir ./inspect --json --policy '{"backend":"macos","read_only":true,"no_images":true}' status
-./desktop-harness --dir ./inspect --json state
-./desktop-harness --dir ./inspect stop
-```
+   `make build-harnesses` does both, for every harness. `desktop-harness` starts
+   the `desktop-harness.app` that lies beside it.
+2. Ask for something. It answers `guard`, and macOS asks a person:
 
-A new session can limit bundle IDs accepted by `launch` and `navigate`.
-This list is **not an application sandbox**. Clicks can target the Dock,
-menus or another window. Raw input can start a terminal and run commands.
-Use a disposable guest and `read_only` for observation-only access.
+   ```sh
+   target/harness/desktop-harness --policy '{"backend":"macos","launch":["com.apple.TextEdit"]}' state
+   ```
+3. Turn on `desktop-harness` in System Settings, Privacy & Security, under
+   **Accessibility** and under **Screen & System Audio Recording**, and ask
+   again. With `no_images` it needs Accessibility alone.
 
-```sh
-./desktop-harness --dir ./text --json --policy '{"backend":"macos","launch":["com.apple.TextEdit"]}' apps
-./desktop-harness --dir ./text --json launch --app com.apple.TextEdit
-./desktop-harness --dir ./text --json state
-./desktop-harness --dir ./text stop
-```
+   **From macOS 27.3 on** Accessibility is for assistive programs, and others are
+   under [System & App Protection Override](https://developer.apple.com/documentation/macos-release-notes/macos-27_3-release-notes),
+   where Apple guides a person to allow single applications. Sending keys and
+   clicks may need more than that: as long as macOS withholds it, everything is a
+   `guard`, unless the policy is `read_only`. What was allowed before stays. This
+   has not been tried on 27.3.
 
-Two things stop an unattended Mac. Replacing an ad hoc signed helper loses its
-Screen Recording permission, so sign with a stable identity. And macOS 15 and
-later ask again, about monthly, whether the program may bypass the private
-window picker: until someone answers, every look and action is a `guard`. A managed Mac
-can set [`forceBypassScreenCaptureAlert`](https://developer.apple.com/documentation/macos-release-notes/macos-15_1-release-notes).
+macOS shows one question at a time: for the screen once Accessibility is on, and
+each once a session. Until both are on, every command but `status`, `apps`
+and `release` is a `guard` that names what is missing; `status` says what there
+is and never asks.
+
+**After a rebuild** of the helper the access is gone, though System Settings
+still shows it as on: without a signing identity macOS knows it by its exact
+bytes. Remove its entry with − and add the new `desktop-harness.app` with +, or
+set `CODESIGN_IDENTITY` for `build.sh`, the same each time. Then whatever is
+signed with that identity and the same identifier has the access, older helpers
+too. A rebuilt `desktop-harness` alone changes nothing.
+
+macOS 15 and later also ask at the first picture, and again about monthly,
+whether it may bypass the private window picker: until someone answers,
+everything is a `guard`. A managed Mac can set
+[`forceBypassScreenCaptureAlert`](https://developer.apple.com/documentation/macos-release-notes/macos-15_1-release-notes).
+
+## Who can use the access
+
+The access is the helper's own: not the terminal's, nor that of the program that
+runs `desktop-harness`. The helper has the hardened runtime and starts with no
+environment, so no library is loaded into it, and a program put in its place has
+no access.
+
+What stays open: any program that runs as you can start `desktop-harness`, or
+the helper, and see your screen and work it through that. A policy does not stop
+it, as whoever starts it gives the policy, and ending one caller does not stop
+another.
+
+`launch` limits what the commands `launch` and `navigate` open. It is **not an
+application sandbox**: clicks reach the Dock, menus and other windows, and keys
+can start a terminal and run commands.
 
 ## What differs from Linux
 
 - **System prompts.** A macOS consent or authentication window, on any layer,
   stops every action with `guard` and `human_action_required`, and drops earlier
   frames and IDs. Only a person should answer it. It is recognised by the owner
-  of its window, so a prompt an application draws itself is not.
+  of its window. Input is also refused where it would go to a window of a part
+  of macOS that is not known to ask nothing, so a new kind of prompt is not
+  answered. That goes for notifications and for widgets of Notification Center
+  too. A prompt an application draws itself is not recognised.
+- **System Settings** can be opened and read, but takes no input, on any page:
+  it could switch permissions on. A click counts for the window that macOS would
+  give it to: an overlay that lets clicks through hides nothing, and another
+  window over System Settings works as usual.
 - **Windows.** `state` lists windows apart from `running_apps`, which may have
   none, and adds `frontmost_app`, `menu_bar`, `focused_role` and a `dialog` or
   sheet. Titles can be missing without Screen Recording. `close` presses the
@@ -79,15 +88,27 @@ can set [`forceBypassScreenCaptureAlert`](https://developer.apple.com/documentat
   fields. Only a link that is exposed at one of five points can be activated.
   An open dialog answers `dialog_present` with no links; `look` shows its
   controls.
-- **Input.** Coordinates are of the main display. Other displays are not seen.
-  A pointer action also needs the same stack of windows over its target, and a
-  key or line the same focused element, unchanged but for a caret. Return needs
-  the whole window so. Chords use US key positions, with `primary` as Command.
+- **Displays.** Only the main one is seen, and coordinates are of it. Keys are
+  refused while the focused window is wholly on another.
+- **Not a person's input.** A program can tell that a person took over: what the
+  helper posts leaves `CGEventSource`'s clocks of the hardware
+  (`hidSystemState`) alone for each kind of input, such as `keyDown`,
+  `leftMouseDown`, `mouseMoved` and `scrollWheel`. The clock of any kind
+  (`kCGAnyInputEventType`) starts again at what programs post too: do not ask it.
+  Trackpad gestures other than scrolling, and media keys, have no clock.
+- **Input.** A pointer action also needs the same stack of windows over its
+  target, and a key or line the same focused element, unchanged but for a caret.
+  Return needs the whole window so. Chords use US key positions, with `primary` as Command.
   Log out, lock and Force Quit are refused; other global shortcuts, such as
   Command-Space, are not. There is no `drag`.
 - **Launching.** `launch` and `navigate` take a bundle ID from `apps`, or a name
   that fits exactly one permitted application. The list limits these two
   commands only: a click can reach the Dock.
+  macOS leaves an application behind if a key is pressed elsewhere while it
+  starts, so it is then activated once more. If another one is still in front,
+  the answer is `bound` and names it: use `focus` then, as a second `navigate`
+  can open another tab. Nothing is activated over a question of macOS's.
+  Both can take the front from a person typing elsewhere, unless the caller pauses.
 - **Waiting.** Between requests the helper listens for changes of focus, of
   accessible elements and, with image permission, of a reduced copy of the
   screen that it does not keep. An action reports `workspace_changes` and

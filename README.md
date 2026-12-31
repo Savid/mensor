@@ -442,7 +442,7 @@ The harnesses are programs of their own, in `harnesses/`, built with
 | [tty-harness](harnesses/tty) | Any program in a pseudo-terminal |
 | [watch-harness](harnesses/watch) | Several commands at once, such as services, log followers and probes: one timeline, and a wait for the first line that matters |
 | [android-harness](harnesses/android) | An Android device's screen, from the device itself: `make build-android` |
-| [desktop-harness](harnesses/desktop) | Linux and experimental [macOS](harnesses/desktop/macos/README.md) desktops through accessibility, screenshots and input. Use `make test-desktop` for isolated Linux sessions or `make test-macos` on a Mac. |
+| [desktop-harness](harnesses/desktop) | Linux and [macOS](harnesses/desktop/macos/README.md) desktops through accessibility, screenshots and input |
 | [browser-harness](harnesses/browser) | A headless Chromium it owns |
 | [amp-harness](harnesses/amp) | Amp threads, through the Threads API |
 | [mind-harness](harnesses/mind) | Other mensor minds, through a host's API: ask one, wait for it, read it |

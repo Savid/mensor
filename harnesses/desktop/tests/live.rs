@@ -1,0 +1,409 @@
+//! The harness on the very Mac it runs on, which has to be one that nobody uses, such as CI's.
+#![cfg(target_os = "macos")]
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+/// The program and its helper in a folder of their own, so that macOS has not met them before.
+struct Harness(tempfile::TempDir);
+
+impl Harness {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = std::env::var_os("DESKTOP_HARNESS_APP").expect("the built helper's path");
+        let copied = Command::new("/bin/cp")
+            .arg("-R")
+            .args([&helper, dir.path().as_os_str()])
+            .status();
+        assert!(copied.unwrap().success());
+        let program = env!("CARGO_BIN_EXE_desktop-harness");
+        fs::copy(program, dir.path().join("desktop-harness")).unwrap();
+        Self(dir)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let policy = json!({"backend":"macos","launch":["com.apple.systempreferences","com.apple.Safari","org.example.slow","org.example.behind","org.example.asks"]});
+        let mut command = Command::new(self.0.path().join("desktop-harness"));
+        command
+            .args(["--json", "--policy", &policy.to_string(), "--dir"])
+            .arg(self.0.path().join("s"))
+            .args(args);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Value {
+        let out = self.command(args).output().unwrap();
+        let mut reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        reply.as_object_mut().unwrap().remove("media");
+        eprintln!("{args:?}: {reply}");
+        reply
+    }
+
+    /// Runs `command` on the newest picture until it is done: something on the screen may still move.
+    fn act(&self, command: &[&str]) -> Value {
+        for _ in 0..10 {
+            let shown = self.run(&["screenshot"]);
+            let Some(frame) = shown["facts"]["frame"].as_str() else {
+                dismiss();
+                continue;
+            };
+            let reply = self.run(&[&[command[0], "--frame", frame], &command[1..]].concat());
+            if reply["code"] == 0 {
+                return reply;
+            }
+        }
+        panic!("{command:?} was never done");
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.run(&["stop"]);
+    }
+}
+
+/// Runs a script of `osascript`'s with Core Graphics.
+fn ask_macos(script: &str) -> String {
+    let out = Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", "ObjC.import('CoreGraphics')"])
+        .args(["-e", script])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Whether macOS asks for an access on the screen: its program runs a moment before its window is there.
+fn asks() -> bool {
+    let script = "ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1, 0))) \
+                  .some(window => window.kCGWindowOwnerName == 'universalAccessAuthWarn')";
+    ask_macos(script).trim() == "true"
+}
+
+/// Closes macOS's questions, which come when they like, outlive the helper that asked and stop everything.
+fn dismiss() {
+    let _ = Command::new("/usr/bin/killall")
+        .args(["universalAccessAuthWarn", "UserNotificationCenter"])
+        .stderr(Stdio::null())
+        .status();
+    std::thread::sleep(Duration::from_millis(500));
+}
+
+/// Lets the helper have an access, as a person would in System Settings.
+fn allow(service: &str) {
+    let row = format!(
+        "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version) \
+         VALUES ('kTCCService{service}', 'io.github.savid.desktop-harness', 0, 2, 4, 1)"
+    );
+    let settings = "/Library/Application Support/com.apple.TCC/TCC.db";
+    let done = Command::new("sudo")
+        .args(["-n", "sqlite3", settings, &row])
+        .status();
+    assert!(done.unwrap().success());
+}
+
+/// From macOS 15 on it also asks at the first picture, and each month, whether the helper may go
+/// without the system's window picker. CI's own image answers that for its agent in the same way.
+fn allow_going_without_the_picker(helper: &Path) {
+    let answers = "Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist";
+    let answers = Path::new(&std::env::var_os("HOME").unwrap()).join(answers);
+    fs::create_dir_all(answers.parent().unwrap()).unwrap();
+    let done = Command::new("/usr/bin/defaults")
+        .arg("write")
+        .arg(answers)
+        .arg(helper.canonicalize().unwrap())
+        .args(["-date", "3024-01-01 00:00:00 +0000"])
+        .status();
+    assert!(done.unwrap().success());
+    for keeper in ["cfprefsd", "replayd"] {
+        let _ = Command::new("/usr/bin/killall")
+            .arg(keeper)
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// How long ago macOS says a keyboard, mouse or trackpad was used, and how long ago there was input of any kind.
+/// The first is asked for each kind of input: the clock of any kind also starts again at what a program posts.
+fn idle() -> [Duration; 2] {
+    let said = ask_macos(
+        "const since = (of, kind) => $.CGEventSourceSecondsSinceLastEventType(of, kind); \
+         const kinds = [1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 22, 25, 26, 27]; \
+         [Math.min(...kinds.map(kind => since(1, kind))), since(0, 0xffffffff)].join(' ')",
+    );
+    let mut said = said
+        .split_whitespace()
+        .map(|seconds| Duration::from_secs_f64(seconds.parse().unwrap()));
+    [said.next().unwrap(), said.next().unwrap()]
+}
+
+/// A window with a line of text: see `live.swift`.
+struct Line {
+    app: Child,
+    said: PathBuf,
+}
+
+impl Line {
+    fn new(dir: &Path) -> Self {
+        let (program, said) = (dir.join("line"), dir.join("said"));
+        let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/live.swift");
+        let built = Command::new("xcrun")
+            .args(["swiftc", "-swift-version", "5", source, "-o"])
+            .arg(&program)
+            .status();
+        assert!(built.unwrap().success());
+        let app = Command::new(program).arg(&said).spawn().unwrap();
+        let line = Self { app, said };
+        eventually(|| line.said.exists());
+        line
+    }
+
+    fn text(&self) -> String {
+        fs::read_to_string(&self.said).unwrap()
+    }
+}
+
+impl Drop for Line {
+    fn drop(&mut self) {
+        let _ = self.app.kill();
+        let _ = self.app.wait();
+    }
+}
+
+fn eventually(done: impl Fn() -> bool) {
+    let began = Instant::now();
+    while !done() {
+        assert!(began.elapsed() < Duration::from_secs(30), "it never came");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A page with a link to another, for as long as the test runs.
+fn site() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let site = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let second = Some(Duration::from_secs(1));
+            stream.set_read_timeout(second).unwrap();
+            let mut asked = String::new();
+            // Safari also opens connections that it asks nothing on.
+            if BufReader::new(&stream).read_line(&mut asked).is_err() || asked.is_empty() {
+                continue;
+            }
+            let page = if asked.starts_with("GET / ") {
+                "<title>First</title><h1>First</h1><a href='/next'>Onwards</a>"
+            } else {
+                "<title>Next</title><h1>Arrived</h1>"
+            };
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close";
+            let _ = write!(
+                stream,
+                "{head}\r\nContent-Length: {}\r\n\r\n{page}",
+                page.len()
+            );
+        }
+    });
+    site
+}
+
+#[test]
+#[ignore = "takes the screen of a Mac that nobody uses, and sudo"]
+fn it_asks_for_access_then_works_the_screen_as_no_person_would_and_stops_with_its_caller() {
+    let harness = Harness::new();
+    let asked = harness.run(&["state"]);
+    assert_eq!(asked["stopped"]["reason"], "guard");
+    let withheld = json!(["Accessibility", "Screen Recording"]);
+    assert_eq!(asked["facts"]["missing_permissions"], withheld);
+
+    assert_eq!(asked["facts"]["asked"], "Accessibility");
+
+    // macOS shows one question at a time, and each stays when the helper has gone.
+    eventually(asks);
+    allow("Accessibility");
+    let asked = harness.run(&["state"]);
+    let withheld = json!(["Screen Recording"]);
+    assert_eq!(asked["facts"]["missing_permissions"], withheld);
+    // The first is still there, so the second would be lost.
+    assert_eq!(asked["facts"]["asked"], Value::Null);
+    dismiss();
+    assert!(!asks());
+    assert_eq!(
+        harness.run(&["state"])["facts"]["asked"],
+        "Screen Recording"
+    );
+    eventually(asks);
+    allow("ScreenCapture");
+    let helper = "desktop-harness.app/Contents/MacOS/desktop-macos";
+    allow_going_without_the_picker(&harness.0.path().join(helper));
+    eventually(|| {
+        dismiss();
+        harness.run(&["state"])["stopped"]["reason"] == "done"
+    });
+    let line = Line::new(harness.0.path());
+    let began = Instant::now();
+    for command in [
+        &["insert", "typed"][..],
+        &["key", "a"],
+        &["move", "--x", "300", "--y", "300"],
+        &["scroll", "--x", "310", "--y", "300", "--direction", "down"],
+        // The menu bar is a part of macOS that asks nothing.
+        &["click", "--x", "700", "--y", "5"],
+    ] {
+        let sent = Instant::now();
+        harness.act(command);
+        let [person, any] = idle();
+        assert!(any < sent.elapsed(), "{command:?} did not arrive");
+        assert!(
+            person > began.elapsed(),
+            "{command:?} passes for a person's"
+        );
+    }
+    eventually(|| line.text() == "typeda");
+
+    // Its caller goes in the middle of a line.
+    let shown = harness.run(&["screenshot"]);
+    let frame = shown["facts"]["frame"].as_str().unwrap();
+    let mut caller = harness
+        .command(&["insert", "--submit", "--frame", frame, &"x".repeat(4000)])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    eventually(|| line.text().len() > 50);
+    caller.kill().unwrap();
+    let seen = line.text().len();
+    caller.wait().unwrap();
+    harness.act(&["insert", "--submit", "end"]);
+    eventually(|| line.text().ends_with('\n'));
+    let text = line.text();
+    let sent = text.strip_prefix("typeda").unwrap();
+    let sent = sent.strip_suffix("end\n").unwrap();
+    assert!(
+        sent.len() < seen + 400 && sent.bytes().all(|c| c == b'x'),
+        "{text}"
+    );
+
+    // Where access is given is for a person.
+    let settings = "com.apple.systempreferences";
+    harness.run(&["launch", settings]);
+    eventually(|| harness.run(&["state"])["facts"]["frontmost_app"] == settings);
+    eventually(|| {
+        let shown = harness.run(&["screenshot"]);
+        let Some(frame) = shown["facts"]["frame"].as_str() else {
+            return false;
+        };
+        // Until its window has settled, it can be refused for that, or for a change.
+        let refused = harness.run(&["key", "--frame", frame, "Tab"]);
+        assert_ne!(refused["code"], 0);
+        let why = refused["stopped"]["detail"].as_str().unwrap();
+        why.starts_with("System Settings")
+    });
+    // Nor a click through the tint over it.
+    let shown = harness.run(&["screenshot"]);
+    let frame = shown["facts"]["frame"].as_str().unwrap();
+    let refused = harness.run(&["click", "--frame", frame, "--x", "512", "--y", "400"]);
+    let why = refused["stopped"]["detail"].as_str().unwrap();
+    assert!(why.starts_with("System Settings"), "{why}");
+    a_launch_waits_for_the_front_or_says_who_has_it(&harness);
+    drop(line);
+    a_link_in_safari_works(&harness);
+}
+
+/// macOS leaves an application behind that someone typed elsewhere during the start of. Another cannot come to the front.
+fn a_launch_waits_for_the_front_or_says_who_has_it(harness: &Harness) {
+    for id in ["slow", "behind", "asks"] {
+        let app = PathBuf::from(format!("/Applications/{id}.app/Contents"));
+        fs::create_dir_all(app.join("MacOS")).unwrap();
+        let info = format!(
+            "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>org.example.{id}</string>\
+             <key>CFBundleExecutable</key><string>slow</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>"
+        );
+        fs::write(app.join("Info.plist"), info).unwrap();
+        let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/slow.swift");
+        let built = Command::new("xcrun")
+            .args(["swiftc", "-swift-version", "5", source, "-o"])
+            .arg(app.join("MacOS/slow"))
+            .status();
+        assert!(built.unwrap().success());
+    }
+    let slow = launch_while(harness, "slow", type_spaces);
+    assert_eq!(slow["code"], 0, "{}", slow["stopped"]);
+    assert_eq!(slow["facts"]["frontmost_app"], "org.example.slow");
+    let behind = harness.run(&["launch", "org.example.behind"]);
+    assert_eq!(behind["stopped"]["reason"], "bound");
+    let why = behind["stopped"]["detail"].as_str().unwrap();
+    assert!(why.contains("org.example.slow is still in front"), "{why}");
+    assert!(why.contains("use focus"), "{why}");
+
+    // Nothing is brought forward while macOS asks something.
+    let asking = launch_while(harness, "asks", || {
+        eventually(asks);
+        type_spaces();
+    });
+    let front = ask_macos(
+        "ObjC.import('AppKit'); $.NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier.js",
+    );
+    assert_eq!(asking["stopped"]["reason"], "guard");
+    assert_eq!(asking["facts"]["sent"], "launch");
+    assert_eq!(front.trim(), "org.example.slow");
+    dismiss();
+}
+
+/// Does something as soon as an application has begun to start.
+fn launch_while(harness: &Harness, app: &str, act: impl FnOnce()) -> Value {
+    let launch = harness
+        .command(&["launch", &format!("org.example.{app}")])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let program = format!("/Applications/{app}.app/");
+    eventually(|| {
+        let found = Command::new("/usr/bin/pgrep")
+            .args(["-f", &program])
+            .stdout(Stdio::null())
+            .status();
+        found.unwrap().success()
+    });
+    act();
+    let mut reply: Value =
+        serde_json::from_slice(&launch.wait_with_output().unwrap().stdout).unwrap();
+    reply.as_object_mut().unwrap().remove("media");
+    eprintln!("launch {app} meanwhile: {reply}");
+    reply
+}
+
+/// Spaces, as a keyboard types them.
+fn type_spaces() {
+    ask_macos(
+        "for (let i = 0; i < 10; i++) { \
+             for (const down of [true, false]) $.CGEventPost(0, $.CGEventCreateKeyboardEvent($(), 49, down)); \
+             delay(0.1) }",
+    );
+}
+
+/// A page's controls can be of another process than the browser, whose window they are in.
+fn a_link_in_safari_works(harness: &Harness) {
+    harness.run(&["navigate", "--app", "com.apple.Safari", &site()]);
+    let began = Instant::now();
+    // Until the page has settled, its link can be refused for that.
+    loop {
+        let page = harness.run(&["browser_state"]);
+        let mut rows = page["view"].as_str().unwrap().lines();
+        if let Some(row) = rows.find(|row| row.contains("\"Onwards\" activate"))
+            && harness.run(&["activate", row.split(' ').next().unwrap()])["code"] == 0
+        {
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(30), "no link");
+    }
+    eventually(|| {
+        let page = harness.run(&["browser_state"]);
+        page["view"].as_str().unwrap().contains("Arrived")
+    });
+}

@@ -201,8 +201,8 @@ or the application can freeze.
 
 Input stops when its caller goes, as when a person takes the desktop back: a
 line between two characters, without its Return, and a drag where it began. No
-key or button stays down, and the session goes on. X11 sends 32 characters at
-once, and Sway and Hyprland 16 in some 70 ms, which still arrive.
+key or button stays down, and the session goes on. A Mac sends 16 characters at
+once, X11 32, and Sway and Hyprland 16 in some 70 ms, which still arrive.
 
 `wait` ends when a title, label or terminal shows the text, or, without a text,
 when anything changes. It also ends at another window or a dialog the caller has
@@ -220,7 +220,7 @@ windows to close, one by one, and stops at the first that does not.
 | `allow` | Only these applications, by the name they give AT-SPI. No screenshots, raw input or launches. Not on macOS. |
 | `launch`, `launch_installed` | The desktop files or bundle IDs that `launch` and `navigate` may open, or all in the menu. None by default. |
 | `remember_consent` | Portal only. The file that keeps a person's permission to see and control the screen. Without it each session asks. |
-| `screen_lock` | The lock file sessions on one screen share. Default `$XDG_RUNTIME_DIR/desktop.lock`. |
+| `screen_lock` | The lock file sessions on one screen share. Default `$XDG_RUNTIME_DIR/desktop.lock`, or on a Mac `desktop.lock` in the user's temporary folder. |
 | `screen_idle_ms` | How long an idle session keeps the screen, its frames and its IDs. Default 60 s. |
 | `wait_limit_ms` | The longest a `wait` may take. Default 15 s. |
 | `image_size` | The longest edge of a screenshot. Default 1600. |

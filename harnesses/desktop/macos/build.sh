@@ -1,5 +1,7 @@
 #!/bin/bash
-# Build on a Mac with the Command Line Tools. No package manager or network required.
+# Builds desktop-harness.app, the helper, into a folder: on a Mac with the Command Line Tools, no
+# package manager or network. It is a bundle as macOS 26.1 and later list no bare program among those
+# that a person can give access, and has the hardened runtime so that no code is loaded into it.
 set -eu
 out=${1:?"usage: build.sh OUTPUT_DIRECTORY"}
 mkdir -p "$out"
@@ -8,10 +10,15 @@ cd "$(dirname "$0")"
 work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT
 arch=$(uname -m)
-flags=(-parse-as-library -target "$arch-apple-macosx14.0" -warnings-as-errors)
+flags=(-parse-as-library -target "$arch-apple-macosx14.2" -warnings-as-errors)
 xcrun swiftc "${flags[@]}" -D TESTING ./*.swift -o "$work/check"
 "$work/check"
-xcrun swiftc "${flags[@]}" -O ./*.swift -o "$work/desktop-macos"
-codesign --force --sign "${CODESIGN_IDENTITY:--}" "$work/desktop-macos"
-codesign --verify "$work/desktop-macos"
-install -m 700 "$work/desktop-macos" "$out/desktop-macos"
+app=$work/desktop-harness.app
+mkdir -p "$app/Contents/MacOS"
+cp Info.plist "$app/Contents/Info.plist"
+xcrun swiftc "${flags[@]}" -O ./*.swift -o "$app/Contents/MacOS/desktop-macos"
+codesign --force --options runtime --sign "${CODESIGN_IDENTITY:--}" "$app"
+codesign --verify --strict "$app"
+# Moved in whole, as macOS kills a program whose file was written over.
+if [ -e "$out/desktop-harness.app" ]; then mv "$out/desktop-harness.app" "$work/old"; fi
+mv "$app" "$out/desktop-harness.app"

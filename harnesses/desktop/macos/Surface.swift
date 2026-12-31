@@ -11,6 +11,7 @@ struct SystemPanel: Error {
              "com.apple.securityagent", "com.apple.authorizationhost", "com.apple.coreservices.uiagent",
              "com.apple.coreservicesuiagent", "com.apple.localauthentication.uiagent",
              "com.apple.localauthenticationremoteuiservice", "com.apple.tccui",
+             "com.apple.accessibility.universalaccessauthwarn", "universalaccessauthwarn",
              "usernotificationcenter", "securityagent", "authorizationhost", "coreservicesuiagent",
              "localauthenticationremoteuiservice", "tccui": return true
         default: return false

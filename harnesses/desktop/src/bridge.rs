@@ -60,7 +60,8 @@ fn failed(e: &std::io::Error) -> String {
 }
 
 impl Bridge {
-    pub(super) fn start(policy: &Value) -> Result<Self, String> {
+    /// Starts the helper of the policy's backend. On a Mac it asks a person for the access it lacks, but no question in `asked`.
+    pub(super) fn start(policy: &Value, asked: &[Value]) -> Result<Self, String> {
         let (socket, other) = UnixStream::pair().map_err(|e| failed(&e))?;
         socket
             .set_write_timeout(Some(Duration::from_secs(4)))
@@ -68,33 +69,35 @@ impl Bridge {
         let (seen, tell) = std::io::pipe().map_err(|e| failed(&e))?;
         let mac = policy["backend"] == "macos";
         let mut command = if mac {
-            // The operator installs this sibling as a fixed transport to a Mac.
-            // No host, command or credentials travel in the agent's requests.
-            let exe = std::env::current_exe().map_err(|e| failed(&e))?;
-            Command::new(exe.with_file_name("desktop-macos"))
+            // The helper lies beside the program itself, not beside a link to it.
+            let exe = std::env::current_exe().and_then(|exe| exe.canonicalize());
+            let exe = exe.map_err(|e| failed(&e))?;
+            let mut helper = Command::new(
+                exe.with_file_name("desktop-harness.app/Contents/MacOS/desktop-macos"),
+            );
+            // Nothing in it can lead code into the helper, which has access to the screen.
+            helper.env_clear();
+            helper
         } else {
             let mut python = Command::new("/usr/bin/python3");
             python.args(["-I", "-u", "-c", include_str!("../linux/driver.py")]);
             python
         };
-        // A Mac's transport answers on its standard output. The Linux helper does on the socket it is asked on, and
-        // has the end of `Gone` there.
-        let output = if mac {
-            other.try_clone().map(OwnedFd::from)
-        } else {
-            seen.try_clone().map(OwnedFd::from)
-        };
         let child = command
+            // It answers there too, and has the end of `Gone` as its standard output.
             .stdin(OwnedFd::from(other))
-            .stdout(output.map_err(|e| failed(&e))?)
+            .stdout(seen.try_clone().map_err(|e| failed(&e))?)
             // The helper's own diagnostics go to the daemon log, separate from replies.
             .stderr(Stdio::inherit())
             .spawn()
             .map_err(|e| {
-                format!(
-                    "cannot start {}: {e}",
-                    command.get_program().to_string_lossy()
-                )
+                let program = command.get_program().to_string_lossy();
+                let build = if mac && e.kind() == std::io::ErrorKind::NotFound {
+                    ". Build it with harnesses/desktop/macos/build.sh, into the folder of desktop-harness"
+                } else {
+                    ""
+                };
+                format!("cannot start {program}: {e}{build}")
             })?;
         let mut bridge = Self {
             child,
@@ -107,7 +110,7 @@ impl Bridge {
             },
         };
         if mac {
-            bridge.send(&json!({"policy":policy}))?;
+            bridge.send(&json!({"policy":policy, "asked":asked}))?;
         } else {
             bridge.send(&json!({
                 "policy":policy,

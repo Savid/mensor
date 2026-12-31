@@ -20,7 +20,8 @@ Mutter and X11 integration tests in Docker. Record which native backends
 were exercised when changing compositor-specific behavior.
 
 For macOS changes run `make test-macos` on a Mac. Keep those tests free of
-WindowServer, input events and permission prompts. Test live behavior only
-inside a disposable guest. For Swift pixel comparisons validate pixel
+WindowServer, input events and permission prompts. `tests/live.rs` has them
+all, and `make test-macos-screen` runs it: only on CI's Mac or another
+disposable one, as it takes the screen and changes privacy settings. For Swift pixel comparisons validate pixel
 format, stride and buffer length before reading rows. Keep pointers inside
 the lifetime of the backing data or the locked pixel buffer.
