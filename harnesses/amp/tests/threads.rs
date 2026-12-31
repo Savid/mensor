@@ -1273,6 +1273,19 @@ fn a_lookup_or_a_list_with_no_answer_keeps_no_helper_from_its_interrupt() {
 }
 
 #[test]
+fn a_working_helper_not_found_once_is_still_stopped() {
+    let (fake, _dir, mut amp, root) = begun();
+    fake.answer(&root, "I started one");
+    fake.state().threads.push(child(&root, "T-child"));
+    fake.state().unlisted = vec!["T-child"];
+    let trouble = Trouble::Status(404, "not found".into());
+    fake.fail("GET /T-child/metadata", trouble);
+    let reply = halt(&mut amp, &root);
+    assert_eq!(reason(&reply), "done", "{reply}");
+    assert_eq!(interrupts(&fake), ["T-child"]);
+}
+
+#[test]
 fn a_thread_under_one_that_amp_does_not_show_is_not_this_session_s() {
     let (fake, _dir, mut amp, root) = begun();
     fake.answer(&root, "done");

@@ -99,8 +99,9 @@ impl Tree {
                 Ok(meta) => {
                     self.above.insert(id, meta.parent);
                 }
-                // One that the key cannot read is not this session's: that runs its threads as the key's owner.
-                Err(Failure::Status(404, _)) => {
+                // One above that the key cannot read is not this session's: that runs its threads as the key's owner.
+                // Amp listed those of `ids` to the key, so of them it says nothing.
+                Err(Failure::Status(404, _)) if !ids.contains(&&id) => {
                     self.above.insert(id, None);
                 }
                 Err(failure) => {
