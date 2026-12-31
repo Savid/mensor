@@ -134,9 +134,9 @@ These count as working too:
 - When all are halted, a start that Amp did not answer, for two minutes.
 
 With `archive`, a halt that finds all idle then archives them, the furthest down first. One archived takes no message,
-nor runs on a schedule, until someone unarchives it in Amp. It finds those under the thread among the 200 threads that
-the owner's list shows first: one further down stays as it is, unnamed. The key needs `amp.api:threads.meta:write`, and
-Amp calls the request experimental.
+nor runs on a schedule, until someone unarchives it in Amp. It looks for them in its ledger and in four pages of the
+owner's list, back to when the thread began. If that does not go back so far, or a thread was not archived, the halt is
+`changed` and says so. The key needs `amp.api:threads.meta:write`, and Amp calls the request experimental.
 
 `done` says that all are idle, not that they stay so:
 

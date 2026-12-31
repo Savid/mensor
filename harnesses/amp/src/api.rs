@@ -99,6 +99,8 @@ pub struct Meta {
     pub state_at: Option<u64>,
     /// When the thread was created, in ms since the epoch.
     pub created: Option<u64>,
+    /// When it was last updated, in ms since the epoch.
+    pub updated: Option<u64>,
     /// Its direct parent as reported by Amp, if any.
     pub parent: Option<String>,
     /// Whether it is archived: its agent is stopped and it takes no message.
@@ -120,6 +122,7 @@ impl Meta {
             state: state["state"].as_str().map(str::to_owned),
             state_at: state["updatedAt"].as_str().and_then(crate::time::parse),
             created: value["createdAt"].as_str().and_then(crate::time::parse),
+            updated: value["updatedAt"].as_str().and_then(crate::time::parse),
             parent,
             archived: value["archived"] == true,
             labels: value["labels"].as_array().map(|l| {

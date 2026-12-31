@@ -922,23 +922,36 @@ policy's most at once is {most}: {next}",
         }
         let mut halt = self.halt_under(&targets, until);
         if args.flag("archive") && halt.idle && starts == 0 {
-            halt.archive(&self.api, &mut self.tree, &targets, until);
+            // A thread named is expected to be there.
+            let lost = |e: &Entry| e.state == GONE && args.text("thread") != Some(&e.thread);
+            let entries: Vec<_> = self.below(&targets).collect();
+            let known = entries.iter().map(|e| (e.thread.clone(), lost(e)));
+            let known: BTreeMap<_, _> = known.collect();
+            // What is under a thread was updated after that began, give or take what the clocks differ.
+            let began = entries.iter().map(|e| e.started).min().unwrap_or(0);
+            let since = began.saturating_sub(LOST_MS);
+            halt.archive(&self.api, &mut self.tree, &targets, known, since, until);
         }
         halted(&halt, starts)
+    }
+
+    /// The ledger's threads that are among or under `targets`.
+    fn below<'a>(&'a self, targets: &'a BTreeSet<String>) -> impl Iterator<Item = &'a Entry> {
+        let above = |e: &&Entry| {
+            let at = self.ledger.by_thread(e.under.as_deref()?)?;
+            Some(&self.ledger.threads[at])
+        };
+        (self.ledger.threads.iter()).filter(move |e| {
+            std::iter::successors(Some(*e), above).any(|e| targets.contains(&e.thread))
+        })
     }
 
     /// The unsettled threads among or under `targets` that may not have taken up their last message, and when it was
     /// sent.
     fn due(&self, targets: &BTreeSet<String>) -> BTreeMap<String, u64> {
         let now = time::now();
-        let above = |e: &&Entry| {
-            let at = self.ledger.by_thread(e.under.as_deref()?)?;
-            Some(&self.ledger.threads[at])
-        };
-        let ours =
-            |e| std::iter::successors(Some(e), above).any(|e: &Entry| targets.contains(&e.thread));
-        (self.ledger.unsettled())
-            .filter(|e| now < e.sent.saturating_add(LOST_MS) && ours(e))
+        self.below(targets)
+            .filter(|e| !e.settled && now < e.sent.saturating_add(LOST_MS))
             .map(|e| (e.thread.clone(), e.sent))
             .collect()
     }

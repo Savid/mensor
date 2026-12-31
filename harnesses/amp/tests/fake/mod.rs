@@ -355,6 +355,8 @@ fn meta(t: &Thread) -> Value {
     if let Some(parent) = t.body.get("parentThreadID") {
         m["parentThreadID"] = parent.clone();
     }
+    let reported = t.state.as_ref().map_or("", |(_, at)| at);
+    m["updatedAt"] = json!(reported.max(&t.created));
     if let Some((state, at)) = t.trails.as_ref().or(t.state.as_ref()) {
         m["agentState"] = json!({"state": state, "updatedAt": at});
     }

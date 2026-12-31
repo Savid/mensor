@@ -1343,6 +1343,65 @@ fn a_halt_archives_a_thread_and_all_under_it_only_when_asked_and_names_what_it_c
 }
 
 #[test]
+fn a_halt_archives_what_it_knows_past_the_end_of_the_list() {
+    let (fake, _dir, mut amp, root) = begun();
+    (fake.state().threads).extend([child(&root, "T-known"), child(&root, "T-caught")]);
+    fake.state().unlisted = vec!["T-known", "T-caught"];
+    fake.answer("T-known", "my part");
+    fake.answer(&root, "I started two");
+    run(&mut amp, "thread_read", json!({"thread": "T-known"}));
+    let input = json!({"thread": root, "archive": true});
+    let reply = run(&mut amp, "thread_halt", input);
+    assert_eq!(reason(&reply), "done", "{reply}");
+    let archived = &reply["facts"]["archived"];
+    assert_eq!(archived, &json!(["T-known", "T-caught", root]));
+}
+
+#[test]
+fn a_halt_that_could_not_look_through_the_list_does_not_say_that_all_is_archived() {
+    let (fake, _dir, mut amp, root) = begun();
+    fake.answer(&root, "done");
+    let input = json!({"thread": root, "archive": true});
+    let idle = |id: &str| {
+        let mut idle = child("", id);
+        idle.body = json!({});
+        idle.state = Some(("idle".into(), "2026-12-01T00:00:00Z".into()));
+        idle
+    };
+    // Those not updated since the thread began cannot be under it, however many there are.
+    let old = |n| fake::Thread {
+        created: "2026-12-01T00:00:00Z".into(),
+        ..idle(&format!("T-old{n}"))
+    };
+    fake.state().threads.splice(0..0, (0..6).map(old));
+    fake.state().page = Some(1);
+    let reply = run(&mut amp, "thread_halt", input.clone());
+    assert_eq!(reason(&reply), "done", "{reply}");
+
+    fake.state().thread(&root).archived = false;
+    let new = (0..6).map(|n| idle(&format!("T-new{n}")));
+    fake.state().threads.extend(new);
+    let reply = run(&mut amp, "thread_halt", input);
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert_eq!(reply["facts"]["archived"], json!([root]));
+    assert!(view(&reply).contains("pages of the owner's"), "{reply}");
+}
+
+#[test]
+fn a_thread_to_archive_that_is_not_found_once_is_named() {
+    let (fake, _dir, mut amp, root) = begun();
+    fake.answer(&root, "done");
+    assert_eq!(reason(&run(&mut amp, "thread_wait", json!({}))), "done");
+    fake.state().unlisted = vec!["T-fake1"];
+    let input = json!({"thread": root, "archive": true});
+    fake.fail("GET /metadata", Trouble::Status(404, "not found".into()));
+    let reply = run(&mut amp, "thread_halt", input);
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    let left = reply["facts"]["not_archived"].as_object().unwrap();
+    assert_eq!(left.keys().collect::<Vec<_>>(), [&root], "{reply}");
+}
+
+#[test]
 fn a_halt_that_is_not_done_archives_nothing() {
     let (fake, _dir, mut amp, root) = begun();
     fake.report(&root, "working", &fake::now());

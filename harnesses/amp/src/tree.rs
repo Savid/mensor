@@ -7,7 +7,7 @@ use std::time::Instant;
 use crate::api::{Api, Failure, Meta, Turn};
 use crate::halt::Pace;
 use crate::time;
-use crate::{LOOKUP_PAGES, STARTING, gone};
+use crate::{LOOKUP_PAGES, STARTING};
 
 /// How long a thread that has never reported is taken to be starting. After that it will not.
 const START_MS: u64 = 600_000;
@@ -77,53 +77,36 @@ impl Tree {
         Ok((live, unsure))
     }
 
-    /// The threads that are `targets` or under them and not archived, the furthest down first, and those that may be: of
-    /// all that the owner's list shows first.
-    pub(crate) fn all(
+    /// The account's threads that were updated from `since` on, as far as its list is read, and why there may be more.
+    pub(crate) fn list(
         &mut self,
         api: &Api,
-        targets: &BTreeSet<String>,
+        since: u64,
         until: Instant,
-    ) -> Result<(Vec<String>, Unsure), Failure> {
-        let (mut ids, mut unsure) = (BTreeSet::new(), Unsure::new());
+    ) -> (BTreeSet<String>, Option<String>) {
+        let mut ids = BTreeSet::new();
         let mut cursor = None;
         for _ in 0..LOOKUP_PAGES {
-            let page = api.threads(cursor.as_deref(), until)?;
+            let page = match api.threads(cursor.as_deref(), until) {
+                Ok(page) => page,
+                Err(failure) => return (ids, Some(failure.describe())),
+            };
+            let last = page.items.last().and_then(|meta| meta.updated);
             for meta in page.items {
                 ids.insert(meta.id.clone());
                 self.note(meta);
             }
             cursor = page.next;
-            if cursor.is_none() {
-                break;
+            if cursor.is_none() || last.is_some_and(|at| at < since) {
+                return (ids, None);
             }
         }
-        for id in targets.difference(&ids.clone()) {
-            match api.glance(id, until) {
-                Ok(meta) if meta.archived => {}
-                Err(failure) if gone(&failure) => {}
-                _ => {
-                    ids.insert(id.clone());
-                }
-            }
-        }
-        self.learn(api, ids.iter(), until);
-        let mut found = Vec::new();
-        for id in ids {
-            match self.whose(&id, |at| targets.contains(at)) {
-                Whose::Ours(_, depth) => found.push((depth, id)),
-                Whose::Others => {}
-                Whose::Unsure(why) => {
-                    unsure.insert(id, why);
-                }
-            }
-        }
-        found.sort_by(|a, b| b.cmp(a));
-        Ok((found.into_iter().map(|(_, id)| id).collect(), unsure))
+        let why = format!("only the first {LOOKUP_PAGES} pages of the owner's threads were read");
+        (ids, Some(why))
     }
 
     /// Keeps what `meta` says is above its thread. Amp gives no parent once that is deleted.
-    fn note(&mut self, meta: Meta) {
+    pub(crate) fn note(&mut self, meta: Meta) {
         let above = self.above.entry(meta.id).or_default();
         *above = meta.parent.or(above.take());
     }

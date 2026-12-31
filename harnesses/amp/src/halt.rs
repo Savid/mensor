@@ -88,30 +88,62 @@ impl Halt {
         }
     }
 
-    /// Archives `targets` and all under them, the furthest down first.
+    /// Archives `targets` and all under them, the furthest down first: those `known`, each with whether Amp no longer had
+    /// it, those interrupted, and those that the account's list shows from `since` on.
     pub(crate) fn archive(
         &mut self,
         api: &Api,
         tree: &mut Tree,
         targets: &BTreeSet<String>,
+        mut known: BTreeMap<String, bool>,
+        since: u64,
         until: Instant,
     ) {
-        let archived = self.archived.insert(Vec::new());
-        match tree.all(api, targets, until) {
-            Ok((all, unsure)) => {
-                self.unresolved = unsure;
-                for id in all {
-                    match api.archive(&id, until) {
-                        Ok(()) => archived.push(id),
-                        Err(failure) => {
-                            self.kept.insert(id, failure.describe());
-                        }
-                    }
+        let (mut ids, cut) = tree.list(api, since, until);
+        if let Some(why) = cut {
+            self.unresolved.insert("a thread not found".to_owned(), why);
+        }
+        for id in targets.iter().chain(self.interrupted.keys()) {
+            known.entry(id.clone()).or_default();
+        }
+        for (id, lost) in known
+            .iter()
+            .filter(|(id, _)| !ids.contains(*id))
+            .collect::<Vec<_>>()
+        {
+            match api.metadata(id, until) {
+                Ok(meta) if meta.archived => {}
+                Ok(meta) => {
+                    ids.insert(id.clone());
+                    tree.note(meta);
+                }
+                Err(Failure::Status(404, _)) if *lost => {}
+                Err(failure) => {
+                    self.kept.insert(id.clone(), failure.describe());
                 }
             }
-            Err(failure) => {
-                let why = failure.describe();
-                self.kept = targets.iter().map(|id| (id.clone(), why.clone())).collect();
+        }
+        tree.learn(api, ids.iter(), until);
+        let mut found = Vec::new();
+        for id in ids {
+            match tree.whose(&id, |at| targets.contains(at)) {
+                Whose::Ours(_, depth) => found.push((depth, id)),
+                // The thread between may be deleted since.
+                _ if known.contains_key(&id) => found.push((1, id)),
+                Whose::Others => {}
+                Whose::Unsure(why) => {
+                    self.unresolved.insert(id, why);
+                }
+            }
+        }
+        found.sort_by(|a, b| b.cmp(a));
+        let archived = self.archived.insert(Vec::new());
+        for (_, id) in found {
+            match api.archive(&id, until) {
+                Ok(()) => archived.push(id),
+                Err(failure) => {
+                    self.kept.insert(id, failure.describe());
+                }
             }
         }
     }
