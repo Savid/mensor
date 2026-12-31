@@ -102,7 +102,6 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
             "moves" => ("", "form.user.focus()", ""),
             "alerts" => ("", "", "alert('Wrong password'); return false"),
             "asks" => ("alert('Caps lock?')", "", "return false"),
-            "sends" => ("form.submit()", "", ""),
             _ => ("", "", ""),
         };
         let buttons = [
@@ -1497,10 +1496,91 @@ fn a_secret_does_not_stay_in_a_field() {
     assert!(refused.stopped.detail.contains("another tab"));
     h.ok("tab", json!({"id": "t1"}));
     h.expect(Reason::Done, "dialog", json!({}));
-    // One the page sends by itself is as good as sent.
-    let given = h.asked(port, "/login?sends");
-    let sent = h.expect(Reason::Done, "fill", given);
-    assert!(sent.view.contains("heading \"In\""), "{}", sent.view);
+}
+
+#[test]
+fn a_page_that_goes_before_enter_is_not_said_to_have_sent_the_secret() {
+    needs_chromium();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Those that lead to another page hold up their scripts until it is there to take their place.
+    serve_on(listener, |_, path| {
+        let held = "const got = new XMLHttpRequest(); got.open('GET', '/slow', false); got.send()";
+        let page = |on: &str, goes: &str| {
+            format!(
+                "<form action=\"/next\"><input type=\"password\" name=\"pass\" aria-label=\"Pass\" \
+                 {on}=\"if (value && (!event.key || event.key == 'Enter')) {{ {goes}; {held} }}\"></form>"
+            )
+        };
+        let body = match path {
+            "/" => "<button onclick=\"window.open('/closes')\">Log in</button>".to_owned(),
+            "/leaves" => page("oninput", "location = '/next'"),
+            "/sends" => page(
+                "oninput",
+                "location = '/next?pass=' + encodeURIComponent(value)",
+            ),
+            "/submits" => page("oninput", "form.submit()"),
+            "/enters" => page("onkeydown", "form.submit()"),
+            "/closes" => {
+                "<input type=\"password\" aria-label=\"Pass\" onkeydown=\"window.close()\">"
+                    .to_owned()
+            }
+            "/slow" => {
+                std::thread::sleep(Duration::from_millis(150));
+                String::new()
+            }
+            _ => "<h1>Next</h1>".to_owned(),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let mut h = Harnessed::new(json!({"secrets": true}));
+    let mut said = Vec::new();
+    for (path, reason, why) in [
+        ("/leaves", Reason::Changed, "before Enter was sent"),
+        ("/sends", Reason::Changed, "before Enter was sent"),
+        ("/submits", Reason::Changed, "before Enter was sent"),
+        ("/enters", Reason::Done, ""),
+    ] {
+        let given = h.asked(port, path);
+        let filled = h.expect(reason, "fill", given);
+        assert!(
+            filled.view.contains("heading \"Next\""),
+            "{path}: {}",
+            filled.view
+        );
+        let detail = &filled.stopped.detail;
+        assert!(detail.contains(why), "{path}: {detail}");
+        assert_eq!(detail.is_empty(), why.is_empty(), "{path}: {detail}");
+        said.push(filled);
+    }
+    // A window that closes itself at Enter mostly takes the answer to the key with it, and now and then leaves it out.
+    let site = format!("http://127.0.0.1:{port}");
+    for window in ["t2", "t4", "t6"] {
+        let page = h.ok("open", json!({"url": format!("{site}/")}));
+        let button = ref_of(&page, "button \"Log in\"");
+        let opened = h.expect(Reason::Changed, "click", json!({"ref": button}));
+        assert!(
+            opened.stopped.detail.contains(window),
+            "{:?}",
+            opened.stopped
+        );
+        h.ok("tab", json!({"id": window}));
+        let pass = ref_of(&h.ok("snapshot", json!({})), "textbox \"Pass\"");
+        let told = h.expect(Reason::Done, "field", json!({"ref": pass}));
+        let given =
+            json!({"mark": told.facts["mark"], "site": site, "secret": SECRET, "timeout_ms": 1500});
+        let filled = h.call("fill", given);
+        assert!(
+            !filled.stopped.detail.contains("before Enter"),
+            "{:?}",
+            filled.stopped
+        );
+        said.push(filled);
+    }
+    say_no_secret(&said);
 }
 
 #[test]
