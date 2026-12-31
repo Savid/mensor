@@ -89,9 +89,10 @@ build: ## The release binaries, at target/release: mensor, mensor-mind and menso
 	cargo build --release --locked -p mensor
 
 .PHONY: build-harnesses
-build-harnesses: ## The harnesses' binaries, at target/harness
+build-harnesses: ## The harnesses' binaries, at target/harness, and on a Mac desktop-harness.app
 	$(NEED_HARNESSES)
 	cargo build --profile harness --locked $(HARNESSES)
+	[ "$$(uname)" != Darwin ] || harnesses/desktop/macos/build.sh target/harness
 
 .PHONY: build-android
 build-android: ## android-harness for the phone, static aarch64, at target/aarch64-unknown-linux-musl/harness (needs rustup's aarch64-unknown-linux-musl)

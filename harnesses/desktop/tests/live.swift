@@ -1,5 +1,5 @@
 // A window with one line of text, which it writes to the file it is given at each change. Return
-// adds a line break there.
+// adds a line break there. A tint over the whole screen lets every click through.
 import AppKit
 
 final class Line: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
@@ -7,7 +7,14 @@ final class Line: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     let window = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 600, height: 300),
                           styleMask: [.titled], backing: .buffered, defer: false)
 
+    let tint = NSWindow(contentRect: NSScreen.main!.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        tint.isOpaque = false
+        tint.backgroundColor = NSColor(white: 0, alpha: 0.1)
+        tint.level = .floating
+        tint.ignoresMouseEvents = true
+        tint.orderFrontRegardless()
         field.delegate = self
         field.target = self
         field.action = #selector(submit)

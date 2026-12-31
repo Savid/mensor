@@ -162,6 +162,8 @@ struct Tests {
         }
         precondition(refused("com.apple.systempreferences", "/System/Applications/System Settings.app/Contents/MacOS/System Settings", regular: true))
         precondition(refused(nil, "/System/Library/CoreServices/NewPrompt.app/Contents/MacOS/NewPrompt", regular: false))
+        precondition(refused(nil, "/System/Library/CoreServices/NotificationCenter.app/Contents/MacOS/NotificationCenter", regular: false))
+        precondition(!refused("com.apple.dock", "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock", regular: false))
         precondition(refused(nil, "", regular: true))
         precondition(!refused("com.apple.TextEdit", "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit", regular: true))
         precondition(!refused("org.example.menu", "/Applications/Menu.app/Contents/MacOS/Menu", regular: false))

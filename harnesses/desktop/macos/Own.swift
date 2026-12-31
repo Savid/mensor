@@ -37,8 +37,9 @@ enum Own {
 // window the input would go to.
 enum Protected {
     // Parts of the system that ask nothing: the bar, the Dock, the switchers and the panels of apps.
+    // Not NotificationCenter, whose banners have Allow and Accept buttons.
     static let harmless: Set = [
-        "WindowServer", "Dock", "SystemUIServer", "ControlCenter", "NotificationCenter", "WindowManager", "Spotlight",
+        "WindowServer", "Dock", "SystemUIServer", "ControlCenter", "WindowManager", "Spotlight",
         "TextInputMenuAgent", "TextInputSwitcher", "CursorUIViewService", "CharacterPalette", "WallpaperAgent",
         "com.apple.appkit.xpc.openAndSavePanelService", "QuickLookUIService"
     ]
@@ -48,26 +49,47 @@ enum Protected {
             return "System Settings can change what macOS allows. Only a person may use it."
         }
         let name = (program as NSString).lastPathComponent
+        if program.hasPrefix("/System/"), harmless.contains(name) { return nil }
         let system = ["/System/", "/usr/"].contains { program.hasPrefix($0) }
         if program.isEmpty || system && !regular {
-            return "This window is of \(program.isEmpty ? "an unknown program" : name), a part of macOS that may be asking a person."
+            return "This is of \(program.isEmpty ? "an unknown program" : name), a part of macOS that may be asking a person."
         }
         return nil
     }
 
-    /// Refuses input into the first of these processes' windows, from the front, that is not harmless.
-    /// The Dock has a window over the whole screen, whatever is below it.
-    static func check(_ pids: [pid_t]) throws {
-        for pid in pids {
-            var path = [UInt8](repeating: 0, count: 4096)
-            let length = max(0, Int(proc_pidpath(pid, &path, UInt32(path.count))))
-            let program = String(decoding: path.prefix(length), as: UTF8.self)
-            if program.hasPrefix("/System/"), harmless.contains((program as NSString).lastPathComponent) { continue }
-            let app = NSRunningApplication(processIdentifier: pid)
-            if let why = why(app: app?.bundleIdentifier, program: program, regular: app?.activationPolicy == .regular) {
-                throw Refusal(why + " No input sent.")
-            }
-            return
+    static func check(_ pid: pid_t) throws {
+        var path = [UInt8](repeating: 0, count: 4096)
+        let length = max(0, Int(proc_pidpath(pid, &path, UInt32(path.count))))
+        let program = String(decoding: path.prefix(length), as: UTF8.self)
+        let app = NSRunningApplication(processIdentifier: pid)
+        if let why = why(app: app?.bundleIdentifier, program: program, regular: app?.activationPolicy == .regular) {
+            throw Refusal(why + " No input sent.")
         }
+    }
+
+    /// A control can be of another process than the window it is in.
+    static func check(_ node: AXUIElement) throws {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(node, &pid) == .success else {
+            throw Refusal("Cannot tell whose control this is. No input sent.")
+        }
+        try check(pid)
+    }
+
+    /// Checks the window that takes a click at `point`. AppKit passes over those that let it through, as an overlay or
+    /// the Dock's window over the whole screen does, so none of them hides what is below.
+    @MainActor static func check(at point: CGPoint) throws {
+        let screen = CGDisplayBounds(CGMainDisplayID())
+        guard NSScreen.screens.first?.frame.size == screen.size else {
+            throw Refusal("The display has changed. Use release, then look again. No input sent.")
+        }
+        let place = NSPoint(x: point.x, y: screen.height - point.y - 0.5)
+        let number = NSWindow.windowNumber(at: place, belowWindowWithWindowNumber: 0)
+        guard number > 0,
+              let rows = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(number)) as? [Object],
+              let pid = rows.first?[kCGWindowOwnerPID as String] as? pid_t else {
+            throw Refusal("macOS does not say which window is there. No input sent.")
+        }
+        try check(pid)
     }
 }

@@ -60,8 +60,8 @@ fn failed(e: &std::io::Error) -> String {
 }
 
 impl Bridge {
-    /// Starts the helper of the policy's backend. With `ask`, a Mac may ask a person once for the access it lacks.
-    pub(super) fn start(policy: &Value, ask: bool) -> Result<Self, String> {
+    /// Starts the helper of the policy's backend. On a Mac it asks a person for access it lacks that is not in `asked`.
+    pub(super) fn start(policy: &Value, asked: &[Value]) -> Result<Self, String> {
         let (socket, other) = UnixStream::pair().map_err(|e| failed(&e))?;
         socket
             .set_write_timeout(Some(Duration::from_secs(4)))
@@ -69,7 +69,9 @@ impl Bridge {
         let (seen, tell) = std::io::pipe().map_err(|e| failed(&e))?;
         let mac = policy["backend"] == "macos";
         let mut command = if mac {
-            let exe = std::env::current_exe().map_err(|e| failed(&e))?;
+            // The helper lies beside the program itself, not beside a link to it.
+            let exe = std::env::current_exe().and_then(|exe| exe.canonicalize());
+            let exe = exe.map_err(|e| failed(&e))?;
             let mut helper = Command::new(
                 exe.with_file_name("desktop-harness.app/Contents/MacOS/desktop-macos"),
             );
@@ -89,10 +91,13 @@ impl Bridge {
             .stderr(Stdio::inherit())
             .spawn()
             .map_err(|e| {
-                format!(
-                    "cannot start {}: {e}",
-                    command.get_program().to_string_lossy()
-                )
+                let program = command.get_program().to_string_lossy();
+                let build = if mac && e.kind() == std::io::ErrorKind::NotFound {
+                    ". Build it with harnesses/desktop/macos/build.sh, into the folder of desktop-harness"
+                } else {
+                    ""
+                };
+                format!("cannot start {program}: {e}{build}")
             })?;
         let mut bridge = Self {
             child,
@@ -105,7 +110,7 @@ impl Bridge {
             },
         };
         if mac {
-            bridge.send(&json!({"policy":policy, "ask":ask}))?;
+            bridge.send(&json!({"policy":policy, "asked":asked}))?;
         } else {
             bridge.send(&json!({
                 "policy":policy,

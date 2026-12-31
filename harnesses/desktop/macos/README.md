@@ -14,7 +14,8 @@ listener.
    harnesses/desktop/macos/build.sh target/harness
    ```
 
-   `desktop-harness` starts the `desktop-harness.app` that lies beside it.
+   `make build-harnesses` does both, for every harness. `desktop-harness` starts
+   the `desktop-harness.app` that lies beside it.
 2. Ask for something. It answers `guard`, and macOS asks a person:
 
    ```sh
@@ -24,15 +25,24 @@ listener.
    **Accessibility** and under **Screen & System Audio Recording**, and ask
    again. With `no_images` it needs Accessibility alone.
 
-macOS asks once a session. Until both are on, every command but `status`, `apps`
+   **From macOS 27.3 on** Accessibility is for assistive programs, and others are
+   under [System & App Protection Override](https://developer.apple.com/documentation/macos-release-notes/macos-27_3-release-notes),
+   where Apple guides a person to allow single applications. Sending keys and
+   clicks may need more than that: as long as macOS withholds it, everything is a
+   `guard`, unless the policy is `read_only`. What was allowed before stays. This
+   has not been tried on 27.3.
+
+macOS shows one question at a time: for the screen once Accessibility is on, and
+each once a session. Until both are on, every command but `status`, `apps`
 and `release` is a `guard` that names what is missing; `status` says what there
 is and never asks.
 
 **After a rebuild** of the helper the access is gone, though System Settings
 still shows it as on: without a signing identity macOS knows it by its exact
 bytes. Remove its entry with − and add the new `desktop-harness.app` with +, or
-set `CODESIGN_IDENTITY` for `build.sh`, the same each time. A rebuilt
-`desktop-harness` alone changes nothing.
+set `CODESIGN_IDENTITY` for `build.sh`, the same each time. Then whatever is
+signed with that identity and the same identifier has the access, older helpers
+too. A rebuilt `desktop-harness` alone changes nothing.
 
 macOS 15 and later also ask at the first picture, and again about monthly,
 whether it may bypass the private window picker: until someone answers,
@@ -47,8 +57,9 @@ environment, so no library is loaded into it, and a program put in its place has
 no access.
 
 What stays open: any program that runs as you can start `desktop-harness`, or
-the helper, and work your screen through it. A policy does not stop that, as
-whoever starts it gives the policy.
+the helper, and see your screen and work it through that. A policy does not stop
+it, as whoever starts it gives the policy, and ending one caller does not stop
+another.
 
 `launch` limits what the commands `launch` and `navigate` open. It is **not an
 application sandbox**: clicks reach the Dock, menus and other windows, and keys
@@ -61,9 +72,12 @@ can start a terminal and run commands.
   frames and IDs. Only a person should answer it. It is recognised by the owner
   of its window. Input is also refused where it would go to a window of a part
   of macOS that is not known to ask nothing, so a new kind of prompt is not
-  answered. A prompt an application draws itself is not recognised.
+  answered. That goes for notifications and for widgets of Notification Center
+  too. A prompt an application draws itself is not recognised.
 - **System Settings** can be opened and read, but takes no input, on any page:
-  it could switch permissions on.
+  it could switch permissions on. A click counts for the window that macOS would
+  give it to: an overlay that lets clicks through hides nothing, and another
+  window over System Settings works as usual.
 - **Windows.** `state` lists windows apart from `running_apps`, which may have
   none, and adds `frontmost_app`, `menu_bar`, `focused_role` and a `dialog` or
   sheet. Titles can be missing without Screen Recording. `close` presses the
@@ -81,6 +95,7 @@ can start a terminal and run commands.
   (`hidSystemState`) alone for each kind of input, such as `keyDown`,
   `leftMouseDown`, `mouseMoved` and `scrollWheel`. The clock of any kind
   (`kCGAnyInputEventType`) starts again at what programs post too: do not ask it.
+  Trackpad gestures other than scrolling, and media keys, have no clock.
 - **Input.** A pointer action also needs the same stack of windows over its
   target, and a key or line the same focused element, unchanged but for a caret.
   Return needs the whole window so. Chords use US key positions, with `primary` as Command.

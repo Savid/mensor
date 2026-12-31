@@ -55,6 +55,10 @@ extension Desktop {
         }
         let observed = listed
         let buttons = closeable
+        for id in ids {
+            if let window = observed.first(where: { $0.id == id }) { try Protected.check(window.pid) }
+            if let button = buttons[id] { try Protected.check(button) }
+        }
         reset()
         var closed: [String] = []
         var pending: [String] = []

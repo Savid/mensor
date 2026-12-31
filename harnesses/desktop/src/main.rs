@@ -16,8 +16,8 @@ struct Desktop {
     policy: Value,
     screen: Option<Screen>,
     bridge: Option<Bridge>,
-    /// Whether a person was asked for the access that macOS withholds: once a session.
-    asked: bool,
+    /// What a person was asked for, of the access that macOS withholds: each once a session, the first one missing first.
+    asked: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -210,7 +210,7 @@ impl Desktop {
 
     fn request(&mut self, cmd: &str, args: &Args, fresh: bool) -> Result<Answer, String> {
         if self.bridge.is_none() {
-            self.bridge = Some(Bridge::start(&self.policy, !self.asked)?);
+            self.bridge = Some(Bridge::start(&self.policy, &self.asked)?);
         }
         let bridge = self.bridge.as_mut().ok_or("desktop helper unavailable")?;
         // Only the Linux portal may wait for an interactive capture grant.
@@ -254,7 +254,7 @@ that activate opened is still open: answer it first.";
             policy: policy.to_value(),
             screen,
             bridge: None,
-            asked: false,
+            asked: Vec::new(),
         })
     }
 
@@ -303,7 +303,10 @@ that activate opened is still open: answer it first.";
         match result {
             Ok(answer) if answer.facts.contains_key("missing_permissions") => {
                 // Only a helper that starts later is sure to see what a person then allows.
-                self.asked = true;
+                let asked = &answer.facts["missing_permissions"][0];
+                if !self.asked.contains(asked) {
+                    self.asked.push(asked.clone());
+                }
                 self.release(true);
                 answer.reply()
             }

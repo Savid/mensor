@@ -213,13 +213,14 @@ extension Desktop {
     func accessibleAction(_ cmd: String, _ args: Object) throws -> Bool {
         guard let id = args["element"] as? String, let previous = controls[id],
               let front = observed, try current() == front else { throw Refusal("Stale element. Look again.") }
-        try Protected.check([front.pid])
+        try Protected.check(front.pid)
         reset()
         let (items, truncated) = try scan(front)
         guard !truncated, let target = items.first(where: { CFEqual($0.node, previous.node) }),
               target.label == previous.label, target.role == previous.role, target.enabled,
               !secure(target.node), try current() == front, ContinuousClock.now < requestDeadline
         else { throw Refusal("Control changed. Look again.") }
+        try Protected.check(target.node)
         try wanted()
         let result: AXError
         if cmd == "activate", previous.press && target.press {

@@ -253,6 +253,8 @@ extension Desktop {
               attribute(page.root, "AXURL") as? URL == old.url, try current() == old.window else {
             throw Refusal("Link, document or visible target changed. No input sent.")
         }
+        try Protected.check(old.window.pid)
+        try Protected.check(target.node)
         guard ContinuousClock.now < requestDeadline else { throw Refusal("Link check timed out") }
         try wanted()
         return try acknowledged(AXUIElementPerformAction(target.node, kAXPressAction as CFString))

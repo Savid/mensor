@@ -44,8 +44,12 @@ impl Mac {
     }
 
     fn request(&self, policy: &Value, command: &str) -> Value {
+        self.request_by("desktop-harness", policy, command)
+    }
+
+    fn request_by(&self, program: &str, policy: &Value, command: &str) -> Value {
         let dir = self.dir.path();
-        let out = Command::new(dir.join("desktop-harness"))
+        let out = Command::new(dir.join(program))
             .env_clear()
             .env("XDG_RUNTIME_DIR", dir)
             .current_dir(dir)
@@ -88,7 +92,7 @@ fn the_helper_gets_only_policy_then_requests_with_lease_freshness() {
     let mac = Mac::new();
     mac.helper(
         r#"
-assert setup == {"policy":{"backend":"macos","read_only":True},"ask":True}
+assert setup == {"policy":{"backend":"macos","read_only":True},"asked":[]}
 assert request == {"cmd":"state","args":{},"fresh":True}
 print(json.dumps({"reason":"done"}), flush=True)
 request = json.loads(sys.stdin.readline())
@@ -103,19 +107,42 @@ print(json.dumps({"reason":"done","facts":{"title":"Synthetic"}}))
 }
 
 #[test]
-fn a_person_is_asked_for_access_once_a_session_and_what_they_allow_is_seen() {
+fn a_person_is_asked_for_each_access_once_a_session_and_what_they_allow_is_seen() {
     let mac = Mac::new();
-    let withheld =
-        r#"'{"reason":"guard","detail":"off","facts":{"missing_permissions":["Accessibility"]}}'"#;
-    mac.helper(&format!("assert setup['ask']\nprint({withheld})"));
     let policy = json!({"backend":"macos"});
-    let reply = mac.request(&policy, "state");
-    assert_eq!(reply["stopped"]["reason"], "guard", "{reply}");
-    mac.helper(&format!("assert not setup['ask']\nprint({withheld})"));
-    let reply = mac.request(&policy, "state");
-    assert_eq!(reply["stopped"]["reason"], "guard", "{reply}");
+    for (asked, missing) in [
+        (json!([]), json!(["Accessibility", "Screen Recording"])),
+        (
+            json!(["Accessibility"]),
+            json!(["Accessibility", "Screen Recording"]),
+        ),
+        (json!(["Accessibility"]), json!(["Screen Recording"])),
+        (
+            json!(["Accessibility", "Screen Recording"]),
+            json!(["Screen Recording"]),
+        ),
+    ] {
+        let withheld =
+            json!({"reason":"guard","detail":"off","facts":{"missing_permissions":missing}});
+        mac.helper(&format!(
+            "assert setup['asked'] == {asked}\nprint('{withheld}')"
+        ));
+        let reply = mac.request(&policy, "state");
+        assert_eq!(reply["stopped"]["reason"], "guard", "{reply}");
+    }
     mac.helper(r#"print('{"reason":"done"}')"#);
     assert_eq!(mac.request(&policy, "state")["code"], 0);
+}
+
+#[test]
+fn a_link_to_the_harness_finds_the_helper_beside_the_harness() {
+    let mac = Mac::new();
+    mac.helper(r#"print('{"reason":"done"}')"#);
+    let bin = mac.dir.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    std::os::unix::fs::symlink("../desktop-harness", bin.join("desktop-harness")).unwrap();
+    let reply = mac.request_by("bin/desktop-harness", &json!({"backend":"macos"}), "state");
+    assert_eq!(reply["code"], 0, "{reply}");
 }
 
 #[test]

@@ -66,6 +66,11 @@ impl Drop for Harness {
     }
 }
 
+fn is_running(program: &str) -> bool {
+    let found = Command::new("/usr/bin/pgrep").arg(program).output();
+    found.unwrap().status.success()
+}
+
 /// Closes macOS's questions, which come when they like, outlive the helper that asked and stop everything.
 fn dismiss() {
     let _ = Command::new("/usr/bin/killall")
@@ -75,21 +80,22 @@ fn dismiss() {
     std::thread::sleep(Duration::from_millis(500));
 }
 
-/// Lets the helper see the screen and use it, as a person would in System Settings.
-fn allow(helper: &Path) {
-    for service in ["Accessibility", "ScreenCapture"] {
-        let row = format!(
-            "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version) \
-             VALUES ('kTCCService{service}', 'io.github.savid.desktop-harness', 0, 2, 4, 1)"
-        );
-        let settings = "/Library/Application Support/com.apple.TCC/TCC.db";
-        let done = Command::new("sudo")
-            .args(["-n", "sqlite3", settings, &row])
-            .status();
-        assert!(done.unwrap().success());
-    }
-    // From macOS 15 on it also asks at the first picture, and each month, whether the helper may go
-    // without the system's window picker. CI's own image answers that for its agent in the same way.
+/// Lets the helper have an access, as a person would in System Settings.
+fn allow(service: &str) {
+    let row = format!(
+        "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version) \
+         VALUES ('kTCCService{service}', 'io.github.savid.desktop-harness', 0, 2, 4, 1)"
+    );
+    let settings = "/Library/Application Support/com.apple.TCC/TCC.db";
+    let done = Command::new("sudo")
+        .args(["-n", "sqlite3", settings, &row])
+        .status();
+    assert!(done.unwrap().success());
+}
+
+/// From macOS 15 on it also asks at the first picture, and each month, whether the helper may go
+/// without the system's window picker. CI's own image answers that for its agent in the same way.
+fn allow_going_without_the_picker(helper: &Path) {
     let answers = "Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist";
     let answers = Path::new(&std::env::var_os("HOME").unwrap()).join(answers);
     fs::create_dir_all(answers.parent().unwrap()).unwrap();
@@ -176,12 +182,19 @@ fn it_asks_for_access_then_works_the_screen_as_no_person_would_and_stops_with_it
     let withheld = json!(["Accessibility", "Screen Recording"]);
     assert_eq!(asked["facts"]["missing_permissions"], withheld);
 
-    allow(
-        &harness
-            .0
-            .path()
-            .join("desktop-harness.app/Contents/MacOS/desktop-macos"),
-    );
+    // macOS shows one question at a time, and each stays when the helper has gone.
+    let question = || is_running("universalAccessAuthWarn");
+    eventually(question);
+    allow("Accessibility");
+    dismiss();
+    assert!(!question());
+    let asked = harness.run(&["state"]);
+    let withheld = json!(["Screen Recording"]);
+    assert_eq!(asked["facts"]["missing_permissions"], withheld);
+    eventually(question);
+    allow("ScreenCapture");
+    let helper = "desktop-harness.app/Contents/MacOS/desktop-macos";
+    allow_going_without_the_picker(&harness.0.path().join(helper));
     eventually(|| {
         dismiss();
         harness.run(&["state"])["stopped"]["reason"] == "done"
@@ -217,6 +230,7 @@ fn it_asks_for_access_then_works_the_screen_as_no_person_would_and_stops_with_it
         .unwrap();
     eventually(|| line.text().len() > 50);
     caller.kill().unwrap();
+    let seen = line.text().len();
     caller.wait().unwrap();
     harness.act(&["insert", "--submit", "end"]);
     eventually(|| line.text().ends_with('\n'));
@@ -224,7 +238,7 @@ fn it_asks_for_access_then_works_the_screen_as_no_person_would_and_stops_with_it
     let sent = text.strip_prefix("typeda").unwrap();
     let sent = sent.strip_suffix("end\n").unwrap();
     assert!(
-        sent.len() < 4000 && sent.bytes().all(|c| c == b'x'),
+        sent.len() < seen + 400 && sent.bytes().all(|c| c == b'x'),
         "{text}"
     );
 
@@ -243,4 +257,10 @@ fn it_asks_for_access_then_works_the_screen_as_no_person_would_and_stops_with_it
         let why = refused["stopped"]["detail"].as_str().unwrap();
         why.starts_with("System Settings")
     });
+    // Nor a click through the tint over it.
+    let shown = harness.run(&["screenshot"]);
+    let frame = shown["facts"]["frame"].as_str().unwrap();
+    let refused = harness.run(&["click", "--frame", frame, "--x", "512", "--y", "400"]);
+    let why = refused["stopped"]["detail"].as_str().unwrap();
+    assert!(why.starts_with("System Settings"), "{why}");
 }

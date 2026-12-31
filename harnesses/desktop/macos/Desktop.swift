@@ -29,7 +29,7 @@ struct Window: Equatable {
 @MainActor
 final class Desktop {
     let policy: Object
-    private var ask: Bool
+    private var asked: [String]
     let events = Observation()
     // Whether nobody waits for the request under way, by the daemon's word: see `Gone` in bridge.rs.
     var gone: () -> Bool = {
@@ -51,9 +51,10 @@ final class Desktop {
     var readOnly: Bool { policy["read_only"] as? Bool == true }
     var images: Bool { policy["no_images"] as? Bool != true }
 
-    init(_ policy: Object, ask: Bool = false) {
+    /// Asks a person for no access in `asked`.
+    init(_ policy: Object, asked: [String] = []) {
         self.policy = policy
-        self.ask = ask
+        self.asked = asked
     }
 
     func resetTargets() {
@@ -262,7 +263,7 @@ final class Desktop {
         if let expected = facts["app"] as? String {
             // LaunchServices can return before the first window is on screen.
             let end = ContinuousClock.now + .milliseconds(900)
-            while (try? current())?.app != expected && ContinuousClock.now < end {
+            while (try? current())?.app != expected && ContinuousClock.now < end && !gone() {
                 await events.next(since: events.revision, until: min(end, .now + .milliseconds(250)))
             }
         }
@@ -275,9 +276,9 @@ final class Desktop {
             if images { result["capture_skipped"] = "deadline" }
             return reply(result)
         }
-        guard .now < requestDeadline else { return expired(sent) }
+        guard .now < requestDeadline, !gone() else { return expired(sent) }
         await events.settle(since: beforeInput)
-        guard .now < requestDeadline else { return expired(sent) }
+        guard .now < requestDeadline, !gone() else { return expired(sent) }
         var facts = (try? state()) ?? [:]
         facts.merge(sent) { _, new in new }
         if let destination {
@@ -294,7 +295,7 @@ final class Desktop {
                 }
                 resetTargets()
                 await events.next(since: revision, until: min(end, .now + .milliseconds(300)))
-            } while ContinuousClock.now < end
+            } while ContinuousClock.now < end && !gone()
             // A redirect or a slow load is not confirmation of the requested URL.
             if facts["navigation"] as? String != "url_matched", let current = try? state() {
                 facts.merge(current) { _, new in new }
@@ -303,7 +304,7 @@ final class Desktop {
                   let page = try? browserState() {
             facts.merge(page) { _, new in new }
         }
-        guard .now < requestDeadline else { return expired(facts) }
+        guard .now < requestDeadline, !gone() else { return expired(facts) }
         if images && CGPreflightScreenCaptureAccess() {
             if let result = try? await snapshot([:], facts) { return result }
             // A window opened or took focus during the capture.
@@ -372,23 +373,36 @@ final class Desktop {
         }
     }
 
-    // The dialogs outlive the request, so nothing waits for them.
+    // From macOS 27.3 on, Accessibility is for assistive programs, and others are listed under the first name.
+    static let control = ProcessInfo.processInfo.isOperatingSystemAtLeast(.init(majorVersion: 27, minorVersion: 3, patchVersion: 0))
+        ? "System & App Protection Override or Accessibility" : "Accessibility"
+
+    // The dialogs outlive the helper, so nothing waits for the answers.
     private func withheld() -> Object? {
         var missing: [String] = []
-        if !AXIsProcessTrusted() {
-            missing.append("Accessibility")
-            if ask { _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) }
+        let trusted = AXIsProcessTrusted()
+        // macOS can let a program use some applications' controls, and still drop the keys and clicks it posts.
+        let posts = readOnly || !images || CGPreflightPostEventAccess()
+        if !trusted || !posts {
+            missing.append(Self.control)
         }
-        if images && !CGPreflightScreenCaptureAccess() {
-            missing.append("Screen Recording")
-            if ask { DispatchQueue.global().async { CGRequestScreenCaptureAccess() } }
+        if images && !CGPreflightScreenCaptureAccess() { missing.append("Screen Recording") }
+        guard let first = missing.first else { return nil }
+        // macOS shows one of these questions at a time and drops a second one, so that waits for the first access.
+        if !asked.contains(first) {
+            asked.append(first)
+            if first != Self.control { CGRequestScreenCaptureAccess() }
+            else if trusted { CGRequestPostEventAccess() }
+            else { _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) }
         }
-        ask = false
-        guard !missing.isEmpty else { return nil }
-        return reply(["missing_permissions": missing, "human_action_required": true, "input_sent": false], "guard",
-                     "macOS withholds \(missing.joined(separator: " and ")) from desktop-harness. A person allows it in " +
-                         "System Settings, Privacy & Security. If it is on there already, desktop-harness was rebuilt: " +
-                         "remove its entry with - and add desktop-harness.app again.")
+        return Self.withheld(missing, trusted && !posts ? "It may use some applications, but not send keys and clicks. " : "")
+    }
+
+    static func withheld(_ missing: [String], _ more: String = "") -> Object {
+        reply(["missing_permissions": missing, "human_action_required": true, "input_sent": false], "guard",
+              "macOS withholds \(missing.joined(separator: " and ")) from desktop-harness. \(more)A person allows it in " +
+                  "System Settings, Privacy & Security. If it is on there already, desktop-harness was rebuilt: " +
+                  "remove its entry with - and add desktop-harness.app again.")
     }
 
     // NSScreen keeps the count from when the helper started.
@@ -456,15 +470,13 @@ final class Desktop {
 @main
 struct Helper {
     @MainActor static func main() async {
-        guard Own.answersForItself() else {
-            FileHandle.standardError.write(Data("macOS would hold another program responsible for this one\n".utf8))
-            exit(1)
-        }
+        // Before a line is read, as the program that takes this one's place has to read them.
+        let own = Own.answersForItself()
         guard let line = readLine(), let setup = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? Object,
               let policy = setup["policy"] as? Object, policy["backend"] as? String == "macos" else { return }
-        guard let ask = setup["ask"] as? Bool, setup.count == 2,
+        guard let asked = setup["asked"] as? [String], setup.count == 2,
               AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.10) == .success else { return }
-        let desktop = Desktop(policy, ask: ask)
+        let desktop = Desktop(policy, asked: asked)
         while let line = await Task.detached(operation: { readLine() }).value {
             // ScreenCaptureKit can stall indefinitely on service disconnect.
             let watchdog = DispatchWorkItem { exit(1) }
@@ -475,7 +487,13 @@ struct Helper {
                 guard let request = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? Object else {
                     throw Refusal("Malformed request")
                 }
+                guard own else {
+                    throw Refusal("This macOS does not let the helper answer for itself, so the access would be another program's. Nothing ran.")
+                }
                 answer = try await desktop.handle(request)
+            } catch let e as SCStreamError where e.code == .userDeclined || e.code == .missingEntitlements {
+                desktop.reset()
+                answer = Desktop.withheld(["Screen Recording"])
             } catch is CaptureTimeout {
                 desktop.reset()
                 answer = reply([:], "bound", "Capture deadline expired")

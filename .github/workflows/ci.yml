@@ -45,6 +45,7 @@ jobs:
           needs harnesses "$all|deny\.toml|rustfmt\.toml|harnesses/|shared/"
           needs desktop "$all|harnesses/(desktop|kit)/"
           needs macos 'harnesses/desktop/(macos/.*\.(swift|sh|plist)|src/|tests/.*\.(rs|swift)|Cargo\.toml)|harnesses/(kit|tty)/|rust-toolchain|shared/coalition/|crates/hand-host/(Cargo\.toml|src/capabilities/(commands|capture))|crates/mensor/src/lib\.rs'
+          needs mac-screen 'harnesses/(desktop|kit)/|shared/coalition/'
           needs android "$all|harnesses/(android|kit)/"
           needs cloudflare "$all|\.node-version|crates/(protocol|mind|hand|model|api|object|cloudflare)/"
           needs postgres "$all|crates/(protocol|mind|mind-host|store-postgres|mensor)/"
@@ -142,7 +143,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: make test-macos
-      - run: make test-macos-screen
+      - if: contains(needs.changes.outputs.jobs, 'mac-screen')
+        run: make test-macos-screen
       # The tests that need sudo.
       - run: cargo test -p coalition -p mensor-hand-host -p harness-kit --locked -- --ignored refuses
 

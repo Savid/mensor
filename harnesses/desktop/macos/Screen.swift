@@ -285,13 +285,13 @@ extension Desktop {
         for index in 0..<(chunks.count + (submit ? 1 : 0)) {
             let enter = index == chunks.count
             if enter { await events.settle(since: beforeInput, milliseconds: 90) }
-            guard !gone() else { return stopped("bound", "Nobody waits any more.") }
             let ready = ContinuousClock.now < requestDeadline && focused()
             guard .now < requestDeadline else { return stopped("bound", "Insert deadline reached.") }
             guard ready else {
                 if sent == 0 { return try await changed() }
                 return stopped("changed", "Focus changed.")
             }
+            guard !gone() else { return stopped("bound", "Nobody waits any more.") }
             do {
                 if enter {
                     beforeInput = events.revision
@@ -345,8 +345,8 @@ extension Desktop {
         if ["key", "page"].contains(cmd), !focused() { return try await changed() }
         let live = try surface()
         let rows = try live.checked()
-        try Protected.check(typing ? previous.front.map { [$0.pid] } ?? []
-            : live.stack.covering(previous.point(args)).map(\.pid))
+        if !typing { try Protected.check(at: previous.point(args)) }
+        else if let front = previous.front { try Protected.check(front.pid) }
         guard .now < requestDeadline, !gone() else {
             return reply(["input_sent": false], "bound", "Nobody waits any more, or the deadline was reached. No input sent.")
         }
@@ -390,7 +390,8 @@ extension Desktop {
                     if index > 0 {
                         guard let latest = try? surface(), let rows = try? latest.checked(),
                               foreground(rows) == previous.front, regularOwner == previous.desktopOwner,
-                              (try? latest.stack.covering(pt)) == stack, !gone() else {
+                              (try? latest.stack.covering(pt)) == stack, (try? Protected.check(at: pt)) != nil,
+                              !gone() else {
                             return reply(["sent": cmd, "button": button, "double": false], "changed",
                                          "Target changed after first click. Second click withheld.")
                         }
