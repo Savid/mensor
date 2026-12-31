@@ -131,12 +131,19 @@ impl Meta {
     }
 }
 
-/// A turn that has not ended: `working` or `awaiting_approval`.
+/// What a thread's agent last reported.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Turn {
     pub state: String,
-    /// When the agent last reported it, in ms since the epoch.
+    /// When, in ms since the epoch.
     pub at: u64,
+}
+
+impl Turn {
+    /// Whether the turn has not ended.
+    pub(crate) fn works(&self) -> bool {
+        !matches!(self.state.as_str(), "idle" | "error")
+    }
 }
 
 /// A thread just created.
@@ -224,8 +231,17 @@ impl Api {
 
     /// `GET /threads/{id}/metadata`.
     pub fn metadata(&self, thread: &str, until: Instant) -> Result<Meta, Failure> {
+        self.meta(thread, until, RETRIES)
+    }
+
+    /// The same, asked for once, by who looks again anyway.
+    pub(crate) fn glance(&self, thread: &str, until: Instant) -> Result<Meta, Failure> {
+        self.meta(thread, until, 0)
+    }
+
+    fn meta(&self, thread: &str, until: Instant, retries: u32) -> Result<Meta, Failure> {
         let path = format!("/threads/{thread}/metadata");
-        let answer = self.call("GET", &path, None, until, RETRIES)?;
+        let answer = self.call("GET", &path, None, until, retries)?;
         Meta::from(&answer)
             .filter(|meta| meta.id == thread)
             .ok_or_else(|| {
@@ -273,8 +289,9 @@ impl Api {
         })
     }
 
-    /// The owner's threads that work now, by id: the snapshot that `GET /user/threads/events` opens with. Unlike the
-    /// metadata and the plain list it does not trail the agent.
+    /// What the agents of the owner's threads do now, by id: the snapshot that `GET /user/threads/events` opens with.
+    /// Unlike the metadata and the plain list it does not trail them. A thread is not on it before its first report, nor
+    /// once archived.
     pub(crate) fn live(&self, until: Instant) -> Result<BTreeMap<String, Turn>, Failure> {
         let curl = self.curl.as_ref().ok_or(Failure::NoKey)?;
         let mut tries = 0;
@@ -382,7 +399,7 @@ fn snapshot(stream: impl BufRead) -> Result<BTreeMap<String, Turn>, Failure> {
                 let Some((meta, state)) = meta.and_then(|m| Some((m.clone(), m.state?))) else {
                     return Err(broken("holds a thread with no id or state"));
                 };
-                if meta.archived || matches!(state.as_str(), "idle" | "error") {
+                if meta.archived {
                     live.remove(&meta.id);
                 } else {
                     let at = meta.state_at.unwrap_or(0);

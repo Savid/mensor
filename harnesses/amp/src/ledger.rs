@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 const FILE: &str = "ledger.json";
-/// The most threads kept; past it, the oldest settled ones go.
+/// The most threads kept; past it, settled ones go.
 const KEPT: usize = 200;
 
 /// What this session started, kept in its folder so a key used again finds its thread.
@@ -88,10 +88,15 @@ impl Ledger {
         Ok(ledger)
     }
 
-    /// Adds a thread, first dropping the oldest settled ones past the most kept.
+    /// Adds a thread, first dropping settled ones past the most kept: the oldest helpers, then, but not for a helper, the
+    /// oldest threads.
     pub fn add(&mut self, entry: Entry) -> usize {
         while self.threads.len() >= KEPT {
-            let Some(at) = self.threads.iter().position(|e| e.settled) else {
+            let oldest = |helper: bool| {
+                (self.threads.iter()).position(|e| e.settled && (e.under.is_some() || !helper))
+            };
+            let Some(at) = oldest(true).or_else(|| oldest(false).filter(|_| entry.under.is_none()))
+            else {
                 break;
             };
             self.threads.remove(at);
@@ -146,6 +151,20 @@ impl Ledger {
     }
 }
 
+impl Entry {
+    /// Notes what its messages say of the follow-ups sent; true if that is news.
+    pub(crate) fn follow(
+        &mut self,
+        pending: BTreeSet<String>,
+        after: Option<String>,
+        cursor: Option<String>,
+    ) -> bool {
+        let news = self.pending != pending || self.after != after || self.cursor != cursor;
+        (self.pending, self.after, self.cursor) = (pending, after, cursor);
+        news
+    }
+}
+
 /// FNV-1a, 64 bits: a stable hash for labels and idempotency keys, the same in every build.
 fn hash(parts: &[&str]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -176,4 +195,38 @@ pub fn message_id(thread: &str, n: u32, text: &str) -> String {
         v /= 62;
     }
     id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settled(thread: String, under: Option<&str>) -> Entry {
+        Entry {
+            thread,
+            under: under.map(str::to_owned),
+            settled: true,
+            ..Entry::default()
+        }
+    }
+
+    #[test]
+    fn helpers_make_way_for_each_other_and_for_threads_and_never_a_thread_for_a_helper() {
+        let mut ledger = Ledger::default();
+        ledger.add(settled("T-root".into(), None));
+        for n in 0..KEPT * 2 {
+            ledger.add(settled(format!("T-helper{n}"), Some("T-root")));
+        }
+        assert_eq!(ledger.threads.len(), KEPT);
+        assert_eq!(ledger.by_thread("T-root"), Some(0));
+        for n in 1..KEPT {
+            ledger.add(settled(format!("T-{n}"), None));
+        }
+        ledger.add(settled("T-helper".into(), Some("T-root")));
+        assert_eq!(ledger.by_thread("T-root"), Some(0));
+        ledger.add(settled("T-new".into(), None));
+        assert_eq!(ledger.threads.len(), KEPT);
+        assert_eq!(ledger.by_thread("T-helper"), None);
+        assert_eq!(ledger.by_thread("T-root"), None);
+    }
 }

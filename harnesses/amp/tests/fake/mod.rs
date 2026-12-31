@@ -9,6 +9,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+/// How long the report of a thread takes to the one that started it.
+pub(crate) const REPORT: Duration = Duration::from_millis(100);
+
 #[derive(Debug, Clone)]
 pub(crate) struct Request {
     pub method: String,
@@ -134,7 +137,8 @@ impl Fake {
             .count()
     }
 
-    /// The agent answers `thread`'s last message with `text` and goes idle, reporting now.
+    /// The agent answers `thread`'s last message with `text` and goes idle, reporting now. A moment later its report wakes
+    /// the thread that started it.
     pub(crate) fn answer(&self, thread: &str, text: &str) {
         self.answer_at(thread, text, &now());
     }
@@ -148,6 +152,18 @@ impl Fake {
             "content": [{"type": "thinking", "thinking": "hm"}, {"type": "text", "text": text}]}),
         );
         t.state = Some(("idle".into(), at.into()));
+        let above = t.body["parentThreadID"].as_str().map(str::to_owned);
+        let has = |id: &String| state.threads.iter().any(|t| t.id == *id && !t.archived);
+        if let Some(above) = above.filter(has) {
+            let (state, report) = (Arc::clone(&self.state), text.to_owned());
+            std::thread::spawn(move || {
+                std::thread::sleep(REPORT);
+                let mut state = state.lock().unwrap();
+                if state.threads.iter().any(|t| t.id == above) {
+                    state.wake(&above, &report);
+                }
+            });
+        }
     }
 
     /// The agent is mid-turn: it said something and ran a tool, and someone else wrote to the thread meanwhile.

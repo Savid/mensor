@@ -1,22 +1,25 @@
 //! Stopping threads and all that they started: look at what works, interrupt it, and look again until nothing has worked
-//! for a while. A helper is interrupted before the thread that started it, which its report would wake.
+//! for a while. A helper is interrupted before the thread that started it, which its report would wake. What cannot be
+//! told, or has yet to start, keeps a halt from saying that all are idle.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use harness_kit::caller;
 
-use crate::api::{Api, Failure};
-use crate::tree::Tree;
+use crate::SKEW_MS;
+use crate::api::{Api, Failure, Turn};
+use crate::tree::{Tree, Unsure, Whose};
 
 /// The most interrupts one halt sends one thread, each for work seen after the last. One stopped before those it started
 /// is woken once by each report still on its way. Past five something else starts its turns, such as a person, which a
 /// halt names and does not fight.
 const MOST: u32 = 5;
-/// How a halt looks at what works.
+/// How the harness looks at what works.
 pub(crate) const PACE: Pace = Pace {
     pause: Duration::from_secs(2),
     quiet: Duration::from_secs(10),
+    ask: Duration::from_secs(3),
     interrupt: Duration::from_secs(5),
 };
 
@@ -27,6 +30,8 @@ pub(crate) struct Pace {
     /// Time for a thread just started, or woken by a report, to show as working. Amp gives ten seconds as the most its
     /// thread list trails an agent, and says that the live list, which is read here, does not.
     pub quiet: Duration,
+    /// How long one look may ask whose the threads are, before it goes by what it knows.
+    pub ask: Duration,
     /// How long one interrupt may take, so that one with no answer does not keep the others running.
     pub interrupt: Duration,
 }
@@ -34,30 +39,37 @@ pub(crate) struct Pace {
 /// What came of a halt.
 #[derive(Default)]
 pub(crate) struct Halt {
-    /// How often each thread was interrupted, and when Amp said it worked, as of the last time.
+    /// How many interrupts of each thread Amp took, and when it said the thread worked, as of the last one sent.
     pub interrupted: BTreeMap<String, (u32, u64)>,
-    /// The threads that worked at the last look, and what came of interrupting them.
+    /// The threads that worked at the last look, or are about to, and what came of interrupting them.
     pub working: BTreeMap<String, String>,
-    /// Working threads that may be among them, and why that cannot be told.
-    pub unresolved: BTreeMap<String, String>,
+    /// What may be among them and at work, and why that cannot be told.
+    pub unresolved: Unsure,
     /// Why the last look saw nothing.
     pub blind: Option<Failure>,
     /// A look has shown what works.
     seen: bool,
+    /// Threads whose agent has not been seen to take up its last message, and when that was sent.
+    due: BTreeMap<String, u64>,
     /// Nothing worked for the time it takes to tell.
     pub idle: bool,
 }
 
 impl Halt {
-    /// Halts `targets` and all under them by `until`, or until its caller has gone.
+    /// Halts `targets` and all under them by `until`, or until its caller has gone. Those `due` have been sent a message
+    /// that no report has followed yet: 0 for the first.
     pub(crate) fn run(
         api: &Api,
         tree: &mut Tree,
         targets: &BTreeSet<String>,
-        pace: Pace,
+        due: BTreeMap<String, u64>,
+        pace: &Pace,
         until: Instant,
     ) -> Halt {
-        let mut halt = Halt::default();
+        let mut halt = Halt {
+            due,
+            ..Halt::default()
+        };
         let mut quiet = Instant::now();
         loop {
             halt.look(api, tree, targets, pace, until);
@@ -82,25 +94,27 @@ impl Halt {
         api: &Api,
         tree: &mut Tree,
         targets: &BTreeSet<String>,
-        pace: Pace,
+        pace: &Pace,
         until: Instant,
     ) {
         let mut found = Vec::new();
-        match api.live(until) {
+        match tree.live(api, pace, until) {
             Ok(live) => {
                 self.seen = true;
                 self.blind = None;
                 self.working.clear();
                 self.unresolved.clear();
-                for (id, turn) in live {
-                    match tree.up(api, &id, |at| targets.contains(at), until) {
-                        Ok(Some((_, depth))) => found.push((depth, id, turn.at)),
-                        Ok(None) => {}
-                        Err(failure) => {
-                            self.unresolved.insert(id, failure.describe());
+                for (id, turn) in live.iter().filter(|(_, turn)| turn.works()) {
+                    match tree.whose(id, |at| targets.contains(at)) {
+                        Whose::Ours(_, depth) => found.push((depth, id.clone(), turn.at)),
+                        Whose::Others => {}
+                        Whose::Unsure(why) => {
+                            self.unresolved.insert(id.clone(), why);
                         }
                     }
                 }
+                self.interrupt(api, found, pace, until);
+                self.expect(api, &live, pace, until);
             }
             // An interrupt of a thread that does not work does nothing, so those named are still stopped, once. What an
             // earlier look saw stands.
@@ -110,8 +124,19 @@ impl Halt {
                     found.extend(named.map(|id| (0, id.clone(), 0)));
                 }
                 self.blind = Some(failure);
+                self.interrupt(api, found, pace, until);
             }
         }
+    }
+
+    /// Interrupts each of `found`: how far down it is, its id, and when Amp said it works.
+    fn interrupt(
+        &mut self,
+        api: &Api,
+        mut found: Vec<(usize, String, u64)>,
+        pace: &Pace,
+        until: Instant,
+    ) {
         found.sort_by(|a, b| b.cmp(a));
         for (_, id, at) in found {
             let (times, _) = self.interrupted.get(&id).copied().unwrap_or_default();
@@ -119,19 +144,43 @@ impl Halt {
                 format!("it still works after {times} interrupts")
             } else {
                 match api.interrupt(&id, until.min(Instant::now() + pace.interrupt)) {
+                    Ok(()) => {
+                        self.interrupted.insert(id.clone(), (times + 1, at));
+                        "interrupted, and not seen idle since".to_owned()
+                    }
                     Err(failure) if failure.answered() => {
                         format!("not interrupted: {}", failure.describe())
                     }
-                    outcome => {
-                        self.interrupted.insert(id.clone(), (times + 1, at));
-                        outcome.map_or_else(
-                            |f| format!("perhaps interrupted: {}", f.describe()),
-                            |()| "interrupted, and not seen idle since".to_owned(),
-                        )
+                    Err(failure) => {
+                        self.interrupted.insert(id.clone(), (times, at));
+                        format!("perhaps interrupted: {}", failure.describe())
                     }
                 }
             };
             self.working.insert(id, why);
+        }
+    }
+
+    /// Counts as working each thread that has yet to take up its last message, and forgets those that have.
+    fn expect(&mut self, api: &Api, live: &BTreeMap<String, Turn>, pace: &Pace, until: Instant) {
+        for (id, sent) in std::mem::take(&mut self.due) {
+            let took = |at: u64| at.saturating_add(SKEW_MS) >= sent;
+            let shown = live.get(&id).is_some_and(|t| t.works() || took(t.at));
+            if shown || self.interrupted.contains_key(&id) {
+                continue;
+            }
+            match api.glance(&id, until.min(Instant::now() + pace.ask)) {
+                Ok(meta) if meta.archived || meta.state_at.is_some_and(took) => continue,
+                Err(failure) if crate::gone(&failure) => continue,
+                Ok(_) => {
+                    let why = "it has not taken up its last message yet".to_owned();
+                    self.working.insert(id.clone(), why);
+                }
+                Err(failure) => {
+                    self.unresolved.insert(id.clone(), failure.describe());
+                }
+            }
+            self.due.insert(id, sent);
         }
     }
 }
