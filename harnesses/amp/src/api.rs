@@ -7,12 +7,12 @@ use std::io::{BufRead, BufReader, Read};
 use std::time::{Duration, Instant};
 
 use harness_kit::curl::{self, ANSWER_MAX, Curl};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// A request that may be sent again is, this many more times, this far apart.
 const RETRIES: u32 = 2;
 const RETRY_DELAY: Duration = Duration::from_secs(1);
-/// How long one look at the live list may take.
+/// How long reading what an event stream opens with may take.
 const LIVE: Duration = Duration::from_secs(10);
 
 /// Why a request got no answer it could use.
@@ -160,6 +160,8 @@ pub struct Created {
 pub(crate) struct Page<T> {
     pub items: Vec<T>,
     pub next: Option<String>,
+    /// Of a thread's messages: the thread's last event as of this page.
+    pub event: Option<u64>,
 }
 
 /// Amp's API at one base URL, asked with one key, through `curl`.
@@ -229,6 +231,19 @@ impl Api {
         self.call("POST", &path, None, until, 0).map(drop)
     }
 
+    /// Archives a thread, by `PATCH /experimental/threads/{id}`: that stops its agent, and its schedules wake it no more.
+    pub(crate) fn archive(&self, thread: &str, until: Instant) -> Result<(), Failure> {
+        let path = format!("/experimental/threads/{thread}");
+        self.call(
+            "PATCH",
+            &path,
+            Some(&json!({"archived": true})),
+            until,
+            RETRIES,
+        )
+        .map(drop)
+    }
+
     /// `GET /threads/{id}/metadata`.
     pub fn metadata(&self, thread: &str, until: Instant) -> Result<Meta, Failure> {
         self.meta(thread, until, RETRIES)
@@ -269,6 +284,7 @@ impl Api {
         Ok(Page {
             items,
             next: next(&answer)?,
+            event: answer["eventCursor"].as_u64(),
         })
     }
 
@@ -286,6 +302,7 @@ impl Api {
         Ok(Page {
             items,
             next: next(&answer)?,
+            event: None,
         })
     }
 
@@ -293,19 +310,67 @@ impl Api {
     /// Unlike the metadata and the plain list it does not trail them. A thread is not on it before its first report, nor
     /// once archived.
     pub(crate) fn live(&self, until: Instant) -> Result<BTreeMap<String, Turn>, Failure> {
+        self.snapshot(
+            "/user/threads/events",
+            until,
+            |live: &mut BTreeMap<_, _>, event| {
+                if event["type"] != "thread" {
+                    return Ok(());
+                }
+                let meta = Meta::from(&event["thread"]);
+                let Some((meta, state)) = meta.and_then(|m| Some((m.clone(), m.state?))) else {
+                    return Err(broken("holds a thread with no id or state"));
+                };
+                if meta.archived {
+                    live.remove(&meta.id);
+                } else {
+                    let at = meta.state_at.unwrap_or(0);
+                    live.insert(meta.id, Turn { state, at });
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// The error that stopped the agent of `thread`, in Amp's words, as the thread's events tell it after `event`; empty
+    /// if none did. Amp gives it nowhere else.
+    pub(crate) fn error(
+        &self,
+        thread: &str,
+        event: Option<u64>,
+        until: Instant,
+    ) -> Result<String, Failure> {
+        let path = format!("/threads/{thread}/events?cursor={}", event.unwrap_or(0));
+        let until = until.min(Instant::now() + LIVE);
+        self.snapshot(&path, until, |error: &mut String, event| {
+            if event["type"] == "agent_state" {
+                let said = event["error"].as_str().unwrap_or_default();
+                harness_kit::reply::clip(said, 300).clone_into(error);
+            }
+            Ok(())
+        })
+    }
+
+    /// What `take` makes of the events that the stream at `path` opens with.
+    fn snapshot<T: Default>(
+        &self,
+        path: &str,
+        until: Instant,
+        take: impl Fn(&mut T, &Value) -> Result<(), Failure>,
+    ) -> Result<T, Failure> {
         let curl = self.curl.as_ref().ok_or(Failure::NoKey)?;
         let mut tries = 0;
         loop {
             let mut child = curl.spawn(
                 "GET",
-                "/user/threads/events",
+                path,
                 None,
                 until.min(Instant::now() + LIVE),
                 &["--no-buffer", "--write-out", "\n%{http_code}"],
             )?;
             let answer = child.stdout.take().map_or_else(
                 || Err(Failure::Unreached("curl gave no output".to_owned())),
-                |pipe| snapshot(BufReader::new(pipe.take(ANSWER_MAX))),
+                |pipe| opening(BufReader::new(pipe.take(ANSWER_MAX)), &take),
             );
             // The stream goes on after its snapshot.
             let _ = child.kill();
@@ -379,10 +444,16 @@ fn refusal(code: u16, body: &[u8]) -> Failure {
     Failure::Status(code, why)
 }
 
-/// Reads the live list's events up to `ready`, which ends its snapshot. An error's body and status come instead of it.
-fn snapshot(stream: impl BufRead) -> Result<BTreeMap<String, Turn>, Failure> {
-    let broken = |why: &str| Failure::Unreached(format!("the live list {why}"));
-    let mut live = BTreeMap::new();
+fn broken(why: &str) -> Failure {
+    Failure::Unreached(format!("Amp's event stream {why}"))
+}
+
+/// Reads a stream's events up to `ready`, which ends its snapshot. An error's body and status come instead of it.
+fn opening<T: Default>(
+    stream: impl BufRead,
+    take: impl Fn(&mut T, &Value) -> Result<(), Failure>,
+) -> Result<T, Failure> {
+    let mut taken = T::default();
     let (mut body, mut last) = (String::new(), String::new());
     for read in stream.lines() {
         let read = read.map_err(|e| broken(&format!("was not read: {e}")))?;
@@ -392,22 +463,10 @@ fn snapshot(stream: impl BufRead) -> Result<BTreeMap<String, Turn>, Failure> {
         };
         let event: Value = serde_json::from_slice(&mended(data.trim().as_bytes()))
             .map_err(|_| broken("holds an event that is not JSON"))?;
-        match event["type"].as_str() {
-            Some("ready") => return Ok(live),
-            Some("thread") => {
-                let meta = Meta::from(&event["thread"]);
-                let Some((meta, state)) = meta.and_then(|m| Some((m.clone(), m.state?))) else {
-                    return Err(broken("holds a thread with no id or state"));
-                };
-                if meta.archived {
-                    live.remove(&meta.id);
-                } else {
-                    let at = meta.state_at.unwrap_or(0);
-                    live.insert(meta.id, Turn { state, at });
-                }
-            }
-            _ => {}
+        if event["type"] == "ready" {
+            return Ok(taken);
         }
+        take(&mut taken, &event)?;
     }
     match last.parse() {
         Ok(code @ 300..) => Err(refusal(code, body.as_bytes())),

@@ -1286,6 +1286,79 @@ fn a_working_helper_not_found_once_is_still_stopped() {
 }
 
 #[test]
+fn a_helper_under_an_idle_thread_not_found_once_is_still_stopped() {
+    let (fake, _dir, mut amp, root) = begun();
+    fake.answer(&root, "I started one");
+    let mut mid = child(&root, "T-mid");
+    mid.state = Some(("idle".into(), "2026-12-01T00:00:00Z".into()));
+    (fake.state().threads).extend([mid, child("T-mid", "T-deep")]);
+    fake.state().unlisted = vec!["T-mid"];
+    let trouble = Trouble::Status(404, "not found".into());
+    fake.fail("GET /T-mid/metadata", trouble);
+    assert_eq!(reason(&halt(&mut amp, &root)), "done");
+    assert_eq!(interrupts(&fake), ["T-deep"]);
+}
+
+#[test]
+fn a_halt_archives_a_thread_and_all_under_it_only_when_asked_and_names_what_it_could_not() {
+    let (fake, _dir, mut amp, root) = begun();
+    fake.answer(&root, "done");
+    let mut old = child(&root, "T-old");
+    old.state = Some(("idle".into(), "2026-12-01T00:00:00Z".into()));
+    (fake.state().threads).extend([old, child("T-old", "T-deep")]);
+    fake.state().threads.extend(strangers());
+    let archived = || {
+        let state = fake.state();
+        let all = state.requests.iter().filter(|r| r.method == "PATCH");
+        all.map(|r| r.path.rsplit('/').next().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(reason(&halt(&mut amp, &root)), "done");
+    assert_eq!(archived(), [""; 0]);
+
+    let trouble = Trouble::Status(403, "missing scope".into());
+    fake.fail("PATCH /T-old", trouble);
+    let input = json!({"thread": root, "archive": true});
+    let reply = run(&mut amp, "thread_halt", input.clone());
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert_eq!(archived(), ["T-deep", "T-old", &root]);
+    assert_eq!(reply["facts"]["archived"], json!(["T-deep", root]));
+    let left = reply["facts"]["not_archived"].as_object().unwrap();
+    assert_eq!(left.keys().collect::<Vec<_>>(), ["T-old"], "{reply}");
+
+    let reply = run(&mut amp, "thread_halt", input);
+    assert_eq!(reason(&reply), "done", "{reply}");
+    assert_eq!(reply["facts"]["archived"], json!(["T-old"]));
+    let reply = run(&mut amp, "thread_read", json!({"thread": root}));
+    assert_eq!(reply["facts"]["archived"], true, "{reply}");
+    assert_eq!(reply["facts"]["state"]["value"], "idle", "{reply}");
+}
+
+#[test]
+fn a_halt_that_is_not_done_archives_nothing() {
+    let (fake, _dir, mut amp, root) = begun();
+    fake.report(&root, "working", &fake::now());
+    fake.state().thread(&root).body["stubborn"] = json!(true);
+    let input = json!({"thread": root, "archive": true, "timeout_ms": 1500});
+    let reply = run(&mut amp, "thread_halt", input);
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    assert!(reply["facts"]["archived"].is_null(), "{reply}");
+    assert!(!fake.state().thread(&root).archived);
+}
+
+#[test]
+fn a_failed_thread_is_told_with_amp_s_reason() {
+    let (fake, _dir, mut amp, root) = begun();
+    fake.state().thread(&root).body["error"] = json!("Unknown model provider: none");
+    fake.report(&root, "error", &fake::now());
+    let reply = run(&mut amp, "thread_wait", json!({}));
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    let fact = &reply["facts"]["threads"][0];
+    assert_eq!(fact["error"], "Unknown model provider: none", "{reply}");
+    assert!(view(&reply).contains("Unknown model provider"), "{reply}");
+}
+
+#[test]
 fn a_thread_under_one_that_amp_does_not_show_is_not_this_session_s() {
     let (fake, _dir, mut amp, root) = begun();
     fake.answer(&root, "done");

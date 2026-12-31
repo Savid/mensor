@@ -48,6 +48,8 @@ pub struct Tail {
     pub tool: String,
     /// The cursor of the page holding the last message sent, to start the next read there.
     pub cursor: Option<String>,
+    /// The thread's last event as of these messages.
+    pub event: Option<u64>,
 }
 
 /// Anchor the answer at the last visible send in transcript order, even when a queue is overtaken.
@@ -148,6 +150,7 @@ fn since(
     let mut since = Vec::new();
     for _ in 0..PAGES {
         let page = api.messages(&entry.thread, cursor.as_deref(), until)?;
+        tail.event = page.event;
         for message in page.items {
             if let Some(id) = message["messageID"].as_str()
                 && tail.missing.remove(id)

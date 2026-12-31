@@ -46,7 +46,7 @@ An exchange, against the test suite's stand-in for Amp's API:
 | `thread_send` | `thread`, `text` (operand), `queue` | done; refused (not a thread of this session, nor under one; a settled thread while the concurrent count is reached; 409, the thread archived) |
 | `thread_wait` | `threads`, `timeout_ms` (120000, at most 600000), `chars` (4000) | done as soon as one settles idle, with its answer; changed when one ends in another way, waits for approval or is gone, or cannot be told to be over; bound (none in time) |
 | `thread_read` | `thread` (operand), `chars` (at most 100000), `timeout_ms` (60000) | done: its state and last answer, or its words so far; changed (its turn ended in another way, it is gone, or it cannot be told to be over); bound (Amp did not answer in time) |
-| `thread_halt` | `thread` (operand; without it, all of the session's), `timeout_ms` (60000) | done: all idle for 10 s; refused (not a thread of this session, nor under one; none started); changed (some may still work, named); bound (none seen at work last, but the time was too short to tell) |
+| `thread_halt` | `thread` (operand; without it, all of the session's), `archive`, `timeout_ms` (60000) | done: all idle for 10 s; refused (not a thread of this session, nor under one; none started); changed (some may still work, or are not archived, named); bound (none seen at work last, but the time was too short to tell) |
 | `threads` | | done: the ledger, with no request to Amp |
 | `stop` | | done: the daemon ends; the threads keep running |
 
@@ -58,18 +58,19 @@ Exit codes: 0 done, 2 changed or bound, 1 error, 64 refused.
 A 429 from Amp (such as more than 100 creates or messages a minute) is refused: nothing was done, and trying later may
 work. `thread_wait` waits it out instead.
 `facts` holds a thread's `thread`, `key`, `url`, `project`, `model` (if Amp gave it), `state` (a `Known`: `seen` by
-this call, or `remembered` from an earlier one, `at` ms since the ledger began), `settled`, `woken` (it works again
+this call, or `remembered` from an earlier one, `at` ms since the ledger began), `error` (why it failed, in Amp's words,
+if Amp gave them), `settled`, `archived`, `woken` (it works again
 though it had settled and this session sent it nothing), `helpers` (once its own turn is over, the threads under it
 that keep it from settling), `unresolved` (threads that may be, and why that cannot be told), `under` (for a thread this session's started, instead of `key`), `elapsed_s` from the
 message it is answering until it settled, or until now, and on an answer `reply_chars`, its whole length, and
 `truncated`.
 `thread_wait` and `threads` give `{"threads": […]}`. A halt gives `interrupted`, those it sent an interrupt; `working`,
-those that may still work, and why; and `unresolved`. Other replies give one thread's facts.
+those that may still work, and why; `unresolved`; and with `archive`, `archived` and `not_archived`, and why. Other replies give one thread's facts.
 
 A thread with more than 40 pages of messages since the last one sent is not read to its end, and does not settle: a wait
 is `bound` on it unless another thread is ready.
-Every status line comes first, then each answer under its thread's id. A thread Amp no longer has, or answers too
-long to read, is `gone`: reported once, then settled, and counted against no cap.
+Every status line comes first, then each answer under its thread's id. A thread that was deleted, that the key cannot
+read any more, or whose answers are too long to read, is `gone`: reported once, then settled, and counted against no cap.
 
 ## Keys
 
@@ -124,6 +125,11 @@ not count it.
 [interrupts](https://ampcode.com/api/external#threads-interrupt) that, the furthest down first. It ends once nothing has
 worked for 10 s, or at its deadline, when it names what may still work. The end of a session leaves its threads running,
 and spending credits, so halt them before `stop`.
+
+With `archive`, a halt that finds all idle then archives them, the furthest down first. One archived takes no message,
+nor runs on a schedule, until someone unarchives it in Amp. It finds those under the thread among the 200 threads that
+the owner's list shows first: one further down stays as it is, unnamed. The key needs `amp.api:threads.meta:write`, and
+Amp calls the request experimental.
 
 These count as working too:
 

@@ -49,6 +49,10 @@ pub(crate) struct Halt {
     due: BTreeMap<String, u64>,
     /// Nothing worked for the time it takes to tell.
     pub idle: bool,
+    /// The threads archived after it, if that was asked for.
+    pub archived: Option<Vec<String>>,
+    /// Those that were not, or may be among them, and why.
+    pub kept: Unsure,
 }
 
 impl Halt {
@@ -80,6 +84,34 @@ impl Halt {
             let left = until.saturating_duration_since(Instant::now());
             if hopeless || left < pace.pause * 2 || caller::wait(pace.pause) {
                 return halt;
+            }
+        }
+    }
+
+    /// Archives `targets` and all under them, the furthest down first.
+    pub(crate) fn archive(
+        &mut self,
+        api: &Api,
+        tree: &mut Tree,
+        targets: &BTreeSet<String>,
+        until: Instant,
+    ) {
+        let archived = self.archived.insert(Vec::new());
+        match tree.all(api, targets, until) {
+            Ok((all, unsure)) => {
+                self.kept = unsure;
+                for id in all {
+                    match api.archive(&id, until) {
+                        Ok(()) => archived.push(id),
+                        Err(failure) => {
+                            self.kept.insert(id, failure.describe());
+                        }
+                    }
+                }
+            }
+            Err(failure) => {
+                let why = failure.describe();
+                self.kept = targets.iter().map(|id| (id.clone(), why.clone())).collect();
             }
         }
     }

@@ -289,8 +289,8 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
             );
             return;
         }
-        None if path == "/user/threads/events" => {
-            let text = snapshot(&s);
+        None if path.ends_with("/events") => {
+            let text = snapshot(&s, &path);
             happen(&mut s, &method, &path);
             drop(s);
             let mut stream = stream;
@@ -319,8 +319,16 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
 }
 
 /// The live list's first events. A thread is on it once its agent has reported.
-fn snapshot(s: &State) -> String {
+fn snapshot(s: &State, path: &str) -> String {
     let mut text = String::new();
+    if let Some(t) = s.threads.iter().find(|t| path.contains(&t.id)) {
+        // As Amp does on every connect: a state from before, then the one now, with its error.
+        for error in [Value::Null, t.body["error"].clone()] {
+            let event = json!({"type": "agent_state", "state": "error", "error": error});
+            let _ = write!(text, "data: {event}\n\n");
+        }
+        return text + "data: {\"type\":\"ready\"}\n\n";
+    }
     for t in &s.threads {
         if let Some((state, at)) = &t.state {
             let thread = json!({"id": t.id, "archived": t.archived, "updatedAt": at, "unread": false,
@@ -416,6 +424,13 @@ fn route(s: &mut State, method: &str, path: &str, query: &str, body: &Value) -> 
                         "content": [{"type": "tool_result", "run": {"status": "cancelled"}}]}));
                 }
             }
+            (204, Value::Null)
+        }
+        ("PATCH", ["experimental", "threads", id]) => {
+            let Some(t) = s.threads.iter_mut().find(|t| t.id == *id) else {
+                return (404, json!({"error": "no thread"}));
+            };
+            t.archived = body["archived"] == true;
             (204, Value::Null)
         }
         ("POST", ["threads", id, "messages"]) => {
