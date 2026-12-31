@@ -869,6 +869,25 @@ fn amps_refusals_map_to_codes() {
 }
 
 #[test]
+fn a_size_amp_refuses_is_told_in_its_words_and_leaves_the_key_free() {
+    let fake = Fake::start();
+    let dir = session_dir();
+    let mut amp = open(dir.path(), &fake, policy());
+    let why = "Unknown orb type: a1.huge";
+    fake.fail("POST /threads", Trouble::Status(403, why.into()));
+    let mut input = json!({"prompt": "p", "project": "acme/web", "key": "k", "size": "a1.huge"});
+    let reply = run(&mut amp, "thread_start", input.clone());
+    assert_eq!(reason(&reply), "error", "{reply}");
+    let detail = reply["stopped"]["detail"].as_str().unwrap();
+    assert!(detail.contains(why), "{detail}");
+
+    input["size"] = json!("a1.small");
+    let reply = run(&mut amp, "thread_start", input);
+    assert_eq!(reason(&reply), "done", "{reply}");
+    assert_eq!(fake.state().threads[0].body["orbSize"], "a1.small");
+}
+
+#[test]
 fn curl_reads_no_curlrc_globs_nothing_and_has_no_key_in_its_arguments() {
     let fake = Fake::start();
     let dir = session_dir();
@@ -1012,6 +1031,7 @@ fn a_halt_stops_all_under_a_thread_before_it_and_nothing_else() {
     assert_eq!(reason(&reply), "done", "{reply}");
     assert_eq!(interrupts(&fake), ["T-deep", "T-child", &root]);
     assert_eq!(reply["facts"]["working"], json!({}));
+    assert!(view(&reply).contains("may still run in its orb"), "{reply}");
 }
 
 #[test]
@@ -1340,6 +1360,7 @@ fn a_halt_archives_a_thread_and_all_under_it_only_when_asked_and_names_what_it_c
     let reply = run(&mut amp, "thread_halt", input);
     assert_eq!(reason(&reply), "done", "{reply}");
     assert!(!view(&reply).contains("woken again"), "{reply}");
+    assert!(view(&reply).contains("may still run in its orb"), "{reply}");
     let reply = run(&mut amp, "thread_read", json!({"thread": root}));
     assert!(view(&reply).contains("is archived, and idle"), "{reply}");
 }
@@ -1621,6 +1642,7 @@ fn a_thread_whose_last_helper_has_ended_waits_for_its_report() {
     let reply = run(&mut amp, "thread_read", json!({"thread": root}));
     assert_eq!(reply["facts"]["settled"], false, "{reply}");
     assert_eq!(reply["facts"]["helpers"][0]["state"], "idle", "{reply}");
+    assert!(view(&reply).contains("report may be on its way"), "{reply}");
     std::thread::sleep(fake::REPORT * 4);
     let reply = run(&mut amp, "thread_read", json!({"thread": root}));
     assert_eq!(reply["facts"]["settled"], false, "{reply}");

@@ -271,7 +271,7 @@ thread too: someone may have written to it since.")
                 "thread_halt",
                 "Stop a thread and every thread under it: interrupt what works, whatever started its turn, until Amp has \
 shown them all idle for 10 s, which is the least a halt that ends `done` takes. One started so lately that Amp does not list it yet is missed. Without `thread`, all of this session's. Messages still queued stay queued, and a thread may \
-be woken again later, as by a schedule of its own.",
+be woken again later, as by a schedule of its own. A command that one had started may still run in its orb.",
             )
             .field(Field::line("thread", "The thread, `T-…`.", 3, 80))
             .field(Field::flag("archive", "Once a halt is `done`, archive them too, the furthest down first. One archived takes no message, nor runs on a schedule, until someone unarchives it in Amp."))
@@ -1572,6 +1572,9 @@ have made threads: the same start again finds one";
 longer timeout_ms",
         )
     };
+    if halt.idle {
+        view.push_str("\na command that one had started may still run in its orb");
+    }
     let mut facts = json!({
         "interrupted": ids, "working": halt.working, "unresolved": halt.unresolved,
     });
@@ -1596,9 +1599,14 @@ fn shown(status: &[String], answers: &[(&str, &Look)]) -> String {
             let _ = write!(view, "\n{thread} failed: {}", story::line(&look.error));
         }
         for helper in &look.helpers {
+            let just = if helper.state == "idle" {
+                " since a moment ago, and its report may be on its way"
+            } else {
+                ""
+            };
             let _ = write!(
                 view,
-                "\n{} under it is {}: {}",
+                "\n{} under it is {}{just}: {}",
                 helper.thread, helper.state, helper.url
             );
         }
