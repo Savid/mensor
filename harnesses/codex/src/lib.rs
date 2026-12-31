@@ -10,19 +10,17 @@ mod thread;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
-use harness_kit::reply::clip;
 use harness_kit::{Args, Field, Harness, Reason, Reply, Sessions, Spec};
 use serde_json::{Value, json};
 
 use hooks::Desk;
-use terminal::{Screen, Terminal};
+use terminal::Terminal;
 use thread::{STEPS, State, Thread};
 
-/// The first Codex known to work so: earlier ones may lack a hook, or trust one by another hash.
-const OLDEST: [u32; 3] = [0, 180, 0];
+/// Said when Codex does not start as it should.
+const NEEDS: &str = "this harness needs Codex 0.180.0 or later";
 /// How long Codex may take until it waits for a prompt, and then to take one.
 const START: Duration = Duration::from_secs(40);
 const TAKE: Duration = Duration::from_secs(10);
@@ -34,8 +32,6 @@ const WAIT_MS: u64 = 120_000;
 /// How much of an answer a reply holds unless told, and the most.
 const REPLY_CHARS: u64 = 4000;
 const REPLY_MAX: u64 = 100_000;
-/// How much of the screen an error quotes, in bytes.
-const SCREEN: usize = 1500;
 /// The most threads whose Codex runs, and the most remembered.
 const LIVE: usize = 8;
 const THREADS: usize = 50;
@@ -48,6 +44,8 @@ pub struct Codex {
     /// How many terminals were made for them.
     terminals: usize,
     desk: Desk,
+    /// What Codex runs as its hook, a line for the shell.
+    hook: String,
 }
 
 impl Harness for Codex {
@@ -111,7 +109,7 @@ until `timeout_ms`.",
             Spec::new(
                 "thread_halt",
                 "Stop a thread: end its Codex and all that it or its agents started, servers it left running too. `done` means \
-that none of that runs any more. `thread_send` has it go on.",
+that all of that has ended; work handed to a service that already ran (tmux, systemd, docker) may go on. `thread_send` has the thread go on.",
             )
             .field(thread())
             .operand("thread"),
@@ -126,12 +124,14 @@ that none of that runs any more. `thread_send` has it go on.",
 
     fn open(dir: &Path, _: &Args) -> Result<Codex, String> {
         let dir = std::path::absolute(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let desk =
-            Desk::open(dir.join("hooks")).map_err(|e| format!("cannot hear Codex's hooks: {e}"))?;
+        let socket = dir.join("hooks");
+        let hook = hook(&socket)?;
+        let desk = Desk::open(&socket).map_err(|e| format!("cannot hear Codex's hooks: {e}"))?;
         Ok(Codex {
             dir,
             terminals: 0,
             desk,
+            hook,
         })
     }
 
@@ -182,7 +182,7 @@ that none of that runs any more. `thread_send` has it go on.",
 impl Codex {
     fn start(&mut self, args: &Args) -> Reply {
         let prompt = args.text("prompt").unwrap_or_default();
-        if let Err(why) = usable(prompt).and_then(|()| version()) {
+        if let Err(why) = usable(prompt) {
             return Reply::refused(why);
         }
         let folder = PathBuf::from(args.text("folder").unwrap_or_default());
@@ -211,7 +211,11 @@ impl Codex {
         match self.run(at, prompt) {
             Ok(left_out) => self.told(at, "started", left_out),
             Err(why) => {
-                self.desk.threads().remove(at);
+                let mut threads = self.desk.threads();
+                // One that could not be ended stays, to be halted.
+                if threads[at].terminal.is_none() {
+                    threads.remove(at);
+                }
                 Reply::error(why)
             }
         }
@@ -225,10 +229,7 @@ impl Codex {
         if let Err(why) = self.watch(at) {
             return Reply::error(why);
         }
-        let (terminal, settled) = {
-            let threads = self.desk.threads();
-            (threads[at].terminal.clone(), threads[at].settled())
-        };
+        let terminal = self.desk.threads()[at].terminal.clone();
         let Some(terminal) = terminal else {
             if let Err(why) = self.room() {
                 return Reply::refused(why);
@@ -242,11 +243,7 @@ impl Codex {
             Ok(true) => self.told(at, "has the message", false),
             Ok(false) => Reply::new(
                 Reason::Changed,
-                if settled {
-                    "the message was typed, but Codex did not take it: `thread_halt`, then send it again"
-                } else {
-                    "the message was typed, and Codex has not taken it yet"
-                },
+                "the message was typed, and Codex has not taken it yet: `thread_wait` tells",
             ),
             Err(why) => Reply::error(why),
         }
@@ -271,9 +268,8 @@ impl Codex {
         let (folder, argv) = {
             let mut threads = self.desk.threads();
             let thread = &mut threads[at];
-            let argv = argv(thread, self.desk.socket())?;
             thread.terminal = Some(terminal.clone());
-            (thread.folder.clone(), argv)
+            (thread.folder.clone(), argv(thread, &self.hook))
         };
         let run = open(&terminal, &folder, &argv).and_then(|left_out| {
             let taken = self.say(at, &terminal, prompt)?;
@@ -282,7 +278,7 @@ impl Codex {
         let why = match run {
             Ok(Some(left_out)) => return Ok(left_out),
             Ok(None) => format!(
-                "Codex ran none of this harness's hooks within {} s, so it cannot be followed",
+                "Codex ran none of this harness's hooks within {} s, so it cannot be followed ({NEEDS})",
                 TAKE.as_secs()
             ),
             Err(why) => why,
@@ -296,7 +292,10 @@ impl Codex {
     /// Types `text` to the thread at `at` in its `terminal`: whether its hook has said that it took it.
     fn say(&self, at: usize, terminal: &Terminal, text: &str) -> Result<bool, String> {
         self.desk.threads()[at].typed = true;
-        terminal.say(text)?;
+        if let Err(why) = terminal.say(text) {
+            self.desk.threads()[at].typed = false;
+            return Err(why);
+        }
         let until = Instant::now() + TAKE;
         while self.desk.threads()[at].typed {
             if Instant::now() >= until || !self.desk.news(until) {
@@ -338,7 +337,6 @@ impl Codex {
             if Instant::now() < look {
                 continue;
             }
-            look = Instant::now() + WATCH;
             for &at in &among {
                 match self.watch(at) {
                     Ok(None) => {}
@@ -350,6 +348,7 @@ impl Codex {
                     Err(why) => return Reply::error(why),
                 }
             }
+            look = Instant::now() + WATCH;
         }
     }
 
@@ -360,28 +359,30 @@ impl Codex {
         let Some(terminal) = terminal else {
             return Ok(None);
         };
-        // A terminal that cannot be looked at has ended, and Codex with it.
-        let screen = terminal.look().unwrap_or_default();
+        let screen = terminal.look()?;
         if !screen.running {
             if self.end(at)? {
-                let mut threads = self.desk.threads();
-                threads[at].state = State::Failed;
-                threads[at].error = format!("Codex ended before its turn did:\n{}", quote(&screen));
+                let why = format!("Codex ended before its turn did:\n{}", screen.end());
+                self.desk.threads()[at].fail(why);
             }
             return Ok(None);
         }
         let mut threads = self.desk.threads();
         let thread = &mut threads[at];
-        let stopped = screen.ready() && matches!(thread.state, State::Starting | State::Working);
-        // The hooks may be a moment behind the screen, so it counts only once a second look finds it too.
-        let sure = thread.doubted;
-        thread.doubted = stopped || screen.asks();
-        if stopped && sure {
-            // As when it was interrupted, or could not reach its model.
-            thread.error = quote(&screen);
-            thread.over(State::Failed);
+        if !(screen.asks() || screen.ready() && thread.open()) {
+            thread.doubted = None;
+            return Ok(None);
         }
-        Ok((sure && screen.asks()).then(|| quote(&screen)))
+        // The hooks may be a moment behind the window.
+        if thread.doubted.get_or_insert_with(Instant::now).elapsed() < WATCH {
+            return Ok(None);
+        }
+        if screen.asks() {
+            return Ok(Some(screen.end().to_owned()));
+        }
+        // As when it was interrupted, or could not reach its model.
+        thread.fail(screen.end().to_owned());
+        Ok(None)
     }
 
     fn halt(&mut self, at: usize) -> Reply {
@@ -401,7 +402,8 @@ impl Codex {
                 Reply::new(
                     Reason::Done,
                     format!(
-                        "{id} {what}; nothing it started runs any more. `thread_send` has it go on"
+                        "{id} {what}, and all it started has ended. Work it handed to a service that already ran (tmux, systemd, docker) may go on. \
+`thread_send` has the thread go on"
                     ),
                 )
             }
@@ -509,7 +511,10 @@ fn open(terminal: &Terminal, folder: &Path, argv: &[String]) -> Result<bool, Str
     loop {
         let screen = terminal.look()?;
         if !screen.running {
-            return Err(format!("Codex ended as it started:\n{}", quote(&screen)));
+            return Err(format!(
+                "Codex ended as it started ({NEEDS}):\n{}",
+                screen.end()
+            ));
         }
         if screen.ready() {
             return Ok(left_out);
@@ -518,18 +523,18 @@ fn open(terminal: &Terminal, folder: &Path, argv: &[String]) -> Result<bool, Str
             // Escape has Codex go on without them, and saves nothing.
             left_out = true;
             terminal.press("\\e")?;
-        } else if screen.text.contains("› 1. ") {
+        } else if screen.asks() {
             return Err(format!(
                 "Codex asks its user something first, to be answered once by running `codex` in {}. It shows:\n{}",
                 folder.display(),
-                quote(&screen)
+                screen.end()
             ));
         }
         if Instant::now() >= until {
             return Err(format!(
                 "Codex did not get ready within {} s. It shows:\n{}",
                 START.as_secs(),
-                quote(&screen)
+                screen.end()
             ));
         }
         std::thread::sleep(LOOK);
@@ -584,15 +589,6 @@ fn cap(text: &str, max: usize) -> (String, bool) {
     )
 }
 
-/// The end of what the screen shows.
-fn quote(screen: &Screen) -> String {
-    let mut from = screen.text.len().saturating_sub(SCREEN);
-    while !screen.text.is_char_boundary(from) {
-        from += 1;
-    }
-    screen.text[from..].to_owned()
-}
-
 /// Whether Codex takes `text` as a prompt, and not as a command to itself, which no hook tells of.
 fn usable(text: &str) -> Result<(), String> {
     if text.trim_start().starts_with(['!', '/']) {
@@ -604,38 +600,20 @@ fn usable(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether the `codex` in `PATH` is one this harness can work with.
-fn version() -> Result<(), String> {
-    let out = Command::new("codex")
-        .arg("--version")
-        .output()
-        .map_err(|e| format!("`codex` cannot be run: {e}"))?;
-    let said = String::from_utf8_lossy(&out.stdout);
-    let number = said.trim().rsplit(' ').next().unwrap_or_default();
-    let mut parts = number
-        .split(['.', '-'])
-        .map(|part| part.parse().unwrap_or(0));
-    let found = [(); 3].map(|()| parts.next().unwrap_or(0));
-    if found < OLDEST {
-        return Err(format!(
-            "{:?} is not Codex 0.180.0 or later, whose hooks this harness needs",
-            clip(said.trim(), 80)
-        ));
-    }
-    Ok(())
-}
-
-/// The command line of `thread`'s Codex, whose hooks tell the desk at `socket`. Its settings count for this start only;
-/// all others are the user's.
-fn argv(thread: &Thread, socket: &Path) -> Result<Vec<String>, String> {
+/// The line that has this program tell the daemon at `socket`.
+fn hook(socket: &Path) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
-    // The hook is a line for the shell.
     let quoted = |path: &Path| -> Result<String, String> {
         let path = path.to_str().ok_or("a path that is not UTF-8")?;
         Ok(format!("'{}'", path.replace('\'', r"'\''")))
     };
-    let hook = format!("{} hook {}", quoted(&exe)?, quoted(socket)?);
-    let mut settings = hooks::settings(&hook);
+    Ok(format!("{} hook {}", quoted(&exe)?, quoted(socket)?))
+}
+
+/// The command line of `thread`'s Codex, which runs `hook` as its hooks. Its settings count for this start only; all
+/// others are the user's.
+fn argv(thread: &Thread, hook: &str) -> Vec<String> {
+    let mut settings = hooks::settings(hook);
     // What `Screen` reads.
     settings.push("tui.terminal_title=[\"activity\",\"run-state\"]".to_owned());
     // As Codex would ask of a repository it does not know, and save the answer among the user's settings.
@@ -665,5 +643,5 @@ fn argv(thread: &Thread, socket: &Path) -> Result<Vec<String>, String> {
     if !thread.id.is_empty() {
         argv.extend(["resume".to_owned(), thread.id.clone()]);
     }
-    Ok(argv)
+    argv
 }

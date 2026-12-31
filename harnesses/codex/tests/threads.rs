@@ -1,6 +1,7 @@
 //! The built harness, driving a stand-in for Codex in a real terminal. `cargo test -p codex-harness -p tty-harness` builds
 //! the tty-harness it runs.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -12,6 +13,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_codex-harness");
 
 struct Session {
     dir: TempDir,
+    bin: PathBuf,
     env: Vec<(&'static str, &'static str)>,
 }
 
@@ -28,8 +30,19 @@ impl Session {
         );
         Session {
             dir: TempDir::new().unwrap(),
+            bin: BIN.into(),
             env: env.to_vec(),
         }
+    }
+
+    /// One of a copy of the harness, whose tty-harness can be exchanged.
+    fn linked() -> Session {
+        let mut session = Session::new();
+        session.bin = session.dir.path().join("codex-harness");
+        std::fs::copy(BIN, &session.bin).unwrap();
+        let real = Path::new(BIN).with_file_name("tty-harness");
+        std::os::unix::fs::symlink(real, session.dir.path().join("tty-harness")).unwrap();
+        session
     }
 
     fn folder(&self) -> PathBuf {
@@ -40,7 +53,7 @@ impl Session {
         request["cmd"] = json!(command);
         let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake");
         let path = std::env::var("PATH").unwrap();
-        let out = Command::new(BIN)
+        let out = Command::new(&self.bin)
             .arg("--dir")
             .arg(self.dir.path().join(".it's a session"))
             .args(["--json", "request", &request.to_string()])
@@ -205,6 +218,78 @@ fn a_terminal_killed_from_outside_takes_all_that_ran_in_it_along() {
     assert!(view(&s.wait()).ends_with("Echo on"));
 }
 
+/// Enter takes the first answer.
+#[test]
+fn a_message_does_not_answer_a_question_of_codex_s() {
+    let s = Session::new();
+    s.start("Quiz");
+    s.wait();
+    let sent = s.ask("thread_send", json!({"text": "Echo x"}));
+    assert_eq!(reason(&sent), "error", "{sent}");
+    assert!(detail(&sent).contains("› 2. Allow (current)"));
+    assert!(!s.folder().join("answered").exists());
+}
+
+/// Codex shows it as it shows a question, in the row for messages and among those from before.
+#[test]
+fn a_message_that_is_a_numbered_list_is_not_taken_for_one() {
+    let s = Session::new();
+    let prompt = "1. Fix the bug\n2. Add a test";
+    s.start("Echo x");
+    let sent = s.ask("thread_send", json!({"text": prompt}));
+    assert_eq!(reason(&sent), "done", "{sent}");
+    s.ask("thread_halt", json!({}));
+    let on = s.ask("thread_send", json!({"text": "Echo on"}));
+    assert_eq!(reason(&on), "done", "{on}");
+    assert!(view(&s.wait()).ends_with("Echo on"));
+}
+
+#[test]
+fn an_answer_from_before_a_message_is_not_taken_for_its_own() {
+    let s = Session::new();
+    s.start("Hold");
+    let sent = s.ask("thread_send", json!({"text": "Echo mine"}));
+    assert_eq!(reason(&sent), "changed", "{sent}");
+    let done = s.wait();
+    assert!(view(&done).ends_with("Echo mine"), "{done}");
+}
+
+#[test]
+fn a_window_that_lags_behind_does_not_fail_a_turn() {
+    let s = Session::new();
+    s.start("Late");
+    for _ in 0..3 {
+        let read = s.ask("thread_read", json!({}));
+        assert_eq!(read["facts"]["state"], "working", "{read}");
+    }
+    let done = s.wait();
+    assert!(view(&done).ends_with("late"), "{done}");
+}
+
+/// As on a busy machine, or a full disk: a client that cannot start is no end of what it asks about.
+#[test]
+fn a_look_that_fails_ends_nothing() {
+    let s = Session::linked();
+    s.start(&format!("Run {BEAT} sleep 4"));
+    s.ask("thread_wait", json!({"timeout_ms": 1000}));
+    let program = Path::new(BIN).with_file_name("tty-harness");
+    let link = s.dir.path().join("tty-harness");
+    let tty = |script: String| {
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, script).unwrap();
+        std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    tty(format!(
+        "#!/bin/sh\ncase \"$*\" in *request*) exit 1;; esac\nexec '{}' \"$@\"\n",
+        program.display()
+    ));
+    let read = s.ask("thread_read", json!({}));
+    assert_eq!(reason(&read), "error", "{read}");
+    assert!(s.beats());
+    tty(format!("#!/bin/sh\nexec '{}' \"$@\"\n", program.display()));
+    assert_eq!(reason(&s.wait()), "done");
+}
+
 #[test]
 fn a_message_goes_into_the_running_turn() {
     let s = Session::new();
@@ -325,8 +410,6 @@ fn codex_that_cannot_be_followed_is_ended() {
             && detail(&reply).ends_with("it was ended")
     );
     assert_eq!(view(&mute.ask("threads", json!({}))), "no threads");
-    let old = Session::with(&[("FAKE_VERSION", "0.179.9")]);
-    assert_eq!(reason(&old.start("Echo x")), "refused");
 }
 
 impl Session {

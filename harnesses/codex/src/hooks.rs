@@ -5,7 +5,7 @@
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -73,14 +73,13 @@ pub(crate) struct Desk {
     threads: Arc<Mutex<Vec<Thread>>>,
     /// Readable once a hook has told something.
     news: UnixStream,
-    socket: PathBuf,
 }
 
 impl Desk {
     /// Listens at `socket`.
-    pub(crate) fn open(socket: PathBuf) -> std::io::Result<Desk> {
-        let _ = std::fs::remove_file(&socket);
-        let listener = UnixListener::bind(&socket)?;
+    pub(crate) fn open(socket: &Path) -> std::io::Result<Desk> {
+        let _ = std::fs::remove_file(socket);
+        let listener = UnixListener::bind(socket)?;
         let (news, bell) = UnixStream::pair()?;
         news.set_nonblocking(true)?;
         bell.set_nonblocking(true)?;
@@ -95,16 +94,7 @@ impl Desk {
                 }
             }
         });
-        Ok(Desk {
-            threads,
-            news,
-            socket,
-        })
-    }
-
-    /// Where it listens.
-    pub(crate) fn socket(&self) -> &Path {
-        &self.socket
+        Ok(Desk { threads, news })
     }
 
     /// The threads, oldest first.
@@ -143,7 +133,7 @@ fn hear(said: &Value, threads: &Mutex<Vec<Thread>>) {
     let mut threads = lock(threads);
     // The one that is being started has no id until its first hook gives it.
     let known = threads.iter().position(|t| t.id == id);
-    let at = known.or_else(|| threads.iter().position(|t| t.id.is_empty()));
+    let at = known.or_else(|| threads.iter().rposition(|t| t.id.is_empty()));
     if let Some(thread) = at.map(|at| &mut threads[at])
         && thread.terminal.is_some()
     {

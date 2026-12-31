@@ -29,7 +29,7 @@ codex-harness stop                                      # the same for every thr
 | `thread_send` | `text` (operand), `thread` | done: it has the message; changed (typed, and not taken yet); refused; error |
 | `thread_wait` | `thread` (operand; if not given, whichever settles first of those whose answer was not given yet), `timeout_ms` (120000, at most 600000), `chars` (4000) | done: its turn is over, with its answer; changed (it failed, was halted, or asks its user something); bound |
 | `thread_read` | `thread` (operand), `chars`, `steps` (at most 50) | done: the same, without waiting |
-| `thread_halt` | `thread` (operand) | done: nothing it started runs any more; changed (something may) |
+| `thread_halt` | `thread` (operand) | done: all it started has ended, but for [what it handed on](#what-a-halt-ends); changed (something may still run) |
 | `threads` | | done: this session's |
 
 Up to 8 threads have their Codex running at once. It runs on after a turn, with any server it left running, until a halt
@@ -56,12 +56,16 @@ halt it and run `codex resume ID`.
 - **Hooks.** Codex runs a hook only if its settings trust its hash. For its own the harness gives that hash at each start,
   made as Codex 0.180.0 makes it; it trusts no other. The hook is this program (`codex-harness hook SOCKET`): it tells the
   daemon and lets Codex go on, whether or not the daemon hears. If no hook has told of the prompt within 10 s, as with a
-  Codex that makes the hash otherwise, the thread cannot be followed: it is ended, and the start fails.
+  Codex that makes the hash otherwise or is older, the thread cannot be followed: it is ended, and the start fails.
 - **Questions.** Hooks that the user has not reviewed, the folder's or the user's own, are left out, and the reply to the
   start says so, with `hooks_left_out` in `facts`. Anything else that Codex asks as it starts, such as to log in, fails
-  the start with what the screen shows, and the user answers it by running `codex`. A question later on ends a wait.
-- **Failures.** Codex keeps its window's title at what it does. A title that says it is ready, twice, though no hook told
-  of the turn's end, is a turn that failed, as when it was interrupted: `error` quotes the screen.
+  the start with what the screen shows, and the user answers it by running `codex`. A question later on
+  ends a wait, and nothing is typed while one is open, as Enter would answer it.
+- **The turn.** The hooks decide what a thread does. When they leave a turn open, though Codex's window has said for 3 s that
+  it waits for a prompt, the turn failed, as when it was interrupted or the message was not taken: `error` quotes the
+  screen. Two things no hook tells apart. A `Stop` hook of the user's that has Codex work on comes after the harness has
+  told of the turn as over; the thread is `working` again with its next step. And an agent under it that is interrupted
+  tells of no end: the thread stays `helpers_working`, with its answer there to read, until a halt.
 - **Commands to Codex.** A message that begins with `!` or `/` is refused: Codex would take it as a command to itself,
   which no hook tells of.
 

@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 
 /// How long the end of all that runs in the terminal may take, in ms.
 const END_MS: &str = "10000";
+/// How much of a screen is quoted, in bytes.
+const SCREEN: usize = 1500;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Terminal {
@@ -31,8 +33,34 @@ impl Screen {
         self.title.ends_with("Ready") && !self.asks()
     }
 
+    /// The end of what it shows.
+    pub(crate) fn end(&self) -> &str {
+        let mut from = self.text.len().saturating_sub(SCREEN);
+        while !self.text.is_char_boundary(from) {
+            from += 1;
+        }
+        &self.text[from..]
+    }
+
     /// Codex asks its user something.
     pub(crate) fn asks(&self) -> bool {
+        // Its options stand where a message is typed otherwise. The one that Enter takes begins as that row does, and is
+        // the last to do so: messages from before do too.
+        let rows: Vec<&str> = self.text.lines().map(str::trim_start).collect();
+        let options = || {
+            let at = rows.iter().rposition(|row| row.starts_with('›'))?;
+            let (number, _) = rows[at].strip_prefix("› ")?.split_once(". ")?;
+            let number: usize = number.parse().ok()?;
+            let is = |row: &&str, number: usize| row.starts_with(&format!("{number}. "));
+            let next = rows[at..].iter().any(|row| is(row, number + 1));
+            let before = number > 1 && rows[..at].iter().any(|row| is(row, number - 1));
+            Some(next || before)
+        };
+        self.titled_so() || options() == Some(true)
+    }
+
+    /// Its title says that it does.
+    fn titled_so(&self) -> bool {
         self.title.contains("Action Required")
     }
 }
@@ -110,12 +138,27 @@ impl Terminal {
             .map(drop)
     }
 
-    /// Pastes `text` and enters it.
+    /// Pastes `text` and enters it, unless Codex asks its user something: Enter would answer that.
     pub(crate) fn say(&self, text: &str) -> Result<(), String> {
         // A space at the end closes the menu that Codex opens for a name after `@` or `$`, where Enter would take its
         // first item. Codex drops the space.
         let text = format!("{text} ");
+        let asks = |screen: &Screen| {
+            Err(format!(
+                "Codex asks its user something, to be answered in its window, so the message was not entered. It shows:\n{}",
+                screen.end()
+            ))
+        };
+        let screen = self.look()?;
+        if screen.asks() {
+            return asks(&screen);
+        }
         self.ask(&json!({"cmd": "send", "paste": text, "quiet_ms": 100, "timeout_ms": 400}))?;
+        // Now the row holds the message, which may look like options itself.
+        let screen = self.look()?;
+        if screen.titled_so() {
+            return asks(&screen);
+        }
         self.press("\\r")
     }
 

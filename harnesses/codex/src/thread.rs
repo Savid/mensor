@@ -1,4 +1,5 @@
-//! One Codex thread, as its hooks tell of it.
+//! One Codex thread, as its hooks tell of it. They decide what it does. Where they leave a turn open, though Codex's window
+//! says that it waits for a prompt and goes on saying so, the turn has ended without an answer.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -74,8 +75,8 @@ pub(crate) struct Thread {
     pub(crate) typed: bool,
     /// The caller has been given how its turn ended.
     pub(crate) told: bool,
-    /// The last look at its terminal found it other than its hooks tell, and no hook has told anything since.
-    pub(crate) doubted: bool,
+    /// Since when its window has said other than its hooks, which have told nothing since.
+    pub(crate) doubted: Option<Instant>,
     /// The answer, once its turn is over.
     pub(crate) reply: String,
     /// Why there is none.
@@ -100,7 +101,7 @@ impl Thread {
             state: State::Starting,
             typed: false,
             told: false,
-            doubted: false,
+            doubted: None,
             reply: String::new(),
             error: String::new(),
             steps: VecDeque::new(),
@@ -111,9 +112,14 @@ impl Thread {
         }
     }
 
+    /// Whether its turn goes on, or a message waits for its next.
+    pub(crate) fn open(&self) -> bool {
+        self.typed || matches!(self.state, State::Starting | State::Working)
+    }
+
     /// Whether its turn is over, and that of every helper.
     pub(crate) fn settled(&self) -> bool {
-        !matches!(self.state, State::Starting | State::Working) && self.helpers.is_empty()
+        !self.open() && self.helpers.is_empty()
     }
 
     /// Its state in a word.
@@ -121,6 +127,7 @@ impl Thread {
         match self.state {
             State::Starting => "starting",
             State::Working => "working",
+            _ if self.typed => "working",
             _ if !self.helpers.is_empty() => "helpers_working",
             State::Idle => "idle",
             State::Failed => "failed",
@@ -135,29 +142,24 @@ impl Thread {
 
     /// Takes what a hook of its says.
     pub(crate) fn hear(&mut self, said: &Value) {
-        self.doubted = false;
+        self.doubted = None;
         let text = |name: &str| said[name].as_str().unwrap_or_default();
         let helper = text("agent_id");
         match text("hook_event_name") {
             "UserPromptSubmit" if helper.is_empty() => {
                 self.typed = false;
                 if self.state != State::Working {
-                    self.state = State::Working;
-                    self.told = false;
+                    self.work();
                     self.reply.clear();
-                    self.error.clear();
                     self.steps.clear();
                     self.files.clear();
                     self.began = Instant::now();
-                    self.took = None;
                 }
             }
             "PreToolUse" => {
                 if helper.is_empty() && self.state != State::Working {
                     // It works again of its own, as after a helper's report.
-                    self.state = State::Working;
-                    self.told = false;
-                    self.took = None;
+                    self.work();
                 }
                 if self.steps.len() == STEPS {
                     self.steps.pop_front();
@@ -194,9 +196,26 @@ impl Thread {
         }
     }
 
+    fn work(&mut self) {
+        self.state = State::Working;
+        self.told = false;
+        self.error.clear();
+        self.took = None;
+    }
+
+    /// Its turn has ended with no answer.
+    pub(crate) fn fail(&mut self, why: String) {
+        self.typed = false;
+        self.reply.clear();
+        self.over(State::Failed);
+        self.error = why;
+    }
+
     /// Its turn has ended so.
-    pub(crate) fn over(&mut self, state: State) {
+    fn over(&mut self, state: State) {
         self.state = state;
+        self.told = false;
+        self.error.clear();
         self.took.get_or_insert(self.began.elapsed());
         let running = self.steps.iter_mut().filter(|s| s.state == "running");
         for step in running.filter(|s| !s.helper || state != State::Idle) {
@@ -209,7 +228,7 @@ impl Thread {
         let cut = !self.settled();
         self.terminal = None;
         self.typed = false;
-        self.doubted = false;
+        self.doubted = None;
         self.helpers.clear();
         if cut {
             self.over(State::Halted);
@@ -225,6 +244,7 @@ impl Thread {
                 .find_map(|mark| line.strip_prefix(mark))
         });
         for file in named {
+            let file = clip(file, CUT);
             self.files.retain(|f| f != file);
             self.files.push_back(file.to_owned());
         }
