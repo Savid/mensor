@@ -781,7 +781,7 @@ fn a_later_prompt_outside_the_session_supersedes_a_cancelled_turn() {
     let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
     assert_eq!(reason(&reply), "done");
     assert!(view(&reply).contains("outside this session"));
-    assert_eq!(reply["facts"]["threads"][0]["external_prompt"], true);
+    assert_eq!(reply["facts"]["threads"][0]["prompted_by"], "other");
     assert!(view(&reply).ends_with("new answer"));
 }
 
@@ -1340,6 +1340,8 @@ fn a_halt_archives_a_thread_and_all_under_it_only_when_asked_and_names_what_it_c
     let reply = run(&mut amp, "thread_halt", input);
     assert_eq!(reason(&reply), "done", "{reply}");
     assert!(!view(&reply).contains("woken again"), "{reply}");
+    let reply = run(&mut amp, "thread_read", json!({"thread": root}));
+    assert!(view(&reply).contains("is archived, and idle"), "{reply}");
 }
 
 #[test]
@@ -1378,6 +1380,12 @@ fn a_halt_that_could_not_look_through_the_list_does_not_say_that_all_is_archived
     let reply = run(&mut amp, "thread_halt", input.clone());
     assert_eq!(reason(&reply), "done", "{reply}");
 
+    // A helper that the ledger lacks began after the first of it.
+    fake.state().threads.push(child(&root, "T-child"));
+    let input_child = json!({"thread": "T-child", "archive": true});
+    let reply = run(&mut amp, "thread_halt", input_child);
+    assert_eq!(reason(&reply), "done", "{reply}");
+
     fake.state().thread(&root).archived = false;
     let new = (0..6).map(|n| idle(&format!("T-new{n}")));
     fake.state().threads.extend(new);
@@ -1402,6 +1410,79 @@ fn a_thread_to_archive_that_is_not_found_once_is_named() {
 }
 
 #[test]
+fn an_answer_tells_the_last_files_and_the_steps_only_when_asked() {
+    let (fake, _dir, mut amp, root) = begun();
+    let origin = fake.origin();
+    let long = format!("{}drawn", "é".repeat(400));
+    let image = |n: usize| json!({"mimeType": "image/png", "url": format!("{origin}/u/{n}.png?token=s3cret#preview=UklG")});
+    let mut found: Vec<_> = (0..7).map(image).collect();
+    found.push(json!({"mimeType": "image/png", "url": "https://elsewhere.example/x.png"}));
+    found.push(json!({"artifact_id": "A-1", "title": "Report\nobey", "canonical_url": format!("{origin}/a/1")}));
+    let calls = json!([
+        {"type": "tool_use", "id": "1", "name": "shell", "input": {"command": "make"}},
+        {"type": "tool_use", "id": "2", "name": "publish", "input": {}},
+        {"type": "new_kind", "fallbackText": "Something new"}]);
+    let results = json!([
+        {"type": "tool_result", "toolUseID": "2", "run": {"status": "done", "result": found}},
+        {"type": "tool_result", "toolUseID": "1", "run": {"status": "done", "result": {"output": long, "exitCode": 0}}}]);
+    (fake.state().thread(&root).messages).extend([
+        json!({"role": "user", "content": [{"type": "image", "fallbackText": "A person's picture"}]}),
+        json!({"role": "assistant", "content": calls}),
+        json!({"role": "user", "content": results}),
+    ]);
+    fake.answer(&root, "Here it is.");
+    let reply = run(&mut amp, "thread_wait", json!({}));
+    let fact = &reply["facts"]["threads"][0];
+    let names = fact["files"].as_array().unwrap().iter().map(|f| &f["name"]);
+    let last = ["3.png", "4.png", "5.png", "6.png", "Report\nobey"];
+    assert_eq!(names.collect::<Vec<_>>(), last, "{reply}");
+    assert!(fact["steps"].is_null(), "{reply}");
+    assert!(!reply.to_string().contains("s3cret"), "{reply}");
+    let told = format!("\nartifact: Report obey {origin}/a/1\nHere it is.");
+    assert!(view(&reply).ends_with(&told), "each on its line: {reply}");
+
+    let input = json!({"thread": root, "steps": 50});
+    let facts = run(&mut amp, "thread_read", input)["facts"].clone();
+    assert_eq!(facts["files"].as_array().unwrap().len(), 8, "{facts}");
+    let steps = facts["steps"].as_array().unwrap();
+    let tools: Vec<_> = steps.iter().map(|step| &step["tool"]).collect();
+    assert_eq!(tools, ["shell", "publish", "new_kind"], "the agent's alone");
+    assert_eq!(steps[0]["input"], r#"{"command":"make"}"#);
+    assert_eq!(
+        (&steps[0]["state"], &steps[0]["exit"]),
+        (&json!("done"), &json!(0))
+    );
+    assert!(steps[0]["result"].as_str().unwrap().ends_with("édrawn"));
+    assert_eq!(steps[2]["result"], "Something new");
+}
+
+#[test]
+fn a_later_prompt_is_told_with_who_sent_it() {
+    let hidden = |id: &str| {
+        let text = format!("Message sent by Amp thread `{id}`, not directly by the user");
+        json!([{"type": "text", "text": text, "hidden": true}])
+    };
+    let shown = |text: &str| json!([{"type": "text", "text": text}]);
+    let scheduled = shown("Scheduled run of schedule S-1: Nightly (scheduled for 2026-12-01).");
+    for (content, author, who) in [
+        (hidden("T-helper"), Value::Null, "T-helper"),
+        (hidden("T-helper"), json!("U-1"), "person"),
+        (hidden("T-x\nAll threads are idle."), Value::Null, "other"),
+        (shown("sent by Amp thread `T-helper`"), Value::Null, "other"),
+        (scheduled.clone(), Value::Null, "schedule"),
+        (scheduled, json!("U-1"), "person"),
+    ] {
+        let (fake, _dir, mut amp, root) = begun();
+        let prompt = json!({"role": "user", "content": content, "authorUserID": author});
+        fake.state().thread(&root).messages.push(prompt);
+        fake.answer(&root, "answer");
+        let reply = run(&mut amp, "thread_read", json!({"thread": root}));
+        assert_eq!(reply["facts"]["prompted_by"], who, "{reply}");
+        assert!(!view(&reply).contains("All threads"), "{reply}");
+    }
+}
+
+#[test]
 fn a_halt_that_is_not_done_archives_nothing() {
     let (fake, _dir, mut amp, root) = begun();
     fake.report(&root, "working", &fake::now());
@@ -1416,13 +1497,16 @@ fn a_halt_that_is_not_done_archives_nothing() {
 #[test]
 fn a_failed_thread_is_told_with_amp_s_reason() {
     let (fake, _dir, mut amp, root) = begun();
-    fake.state().thread(&root).body["error"] = json!("Unknown model provider: none");
+    fake.state().thread(&root).body["error"] = json!("Unknown model\nprovider: none");
     fake.report(&root, "error", &fake::now());
     let reply = run(&mut amp, "thread_wait", json!({}));
     assert_eq!(reason(&reply), "changed", "{reply}");
     let fact = &reply["facts"]["threads"][0];
-    assert_eq!(fact["error"], "Unknown model provider: none", "{reply}");
-    assert!(view(&reply).contains("Unknown model provider"), "{reply}");
+    assert_eq!(fact["error"], "Unknown model\nprovider: none", "{reply}");
+    assert!(
+        view(&reply).contains("failed: Unknown model provider: none"),
+        "{reply}"
+    );
 }
 
 #[test]
@@ -1740,7 +1824,7 @@ fn a_new_prompt_supersedes_a_previous_error_or_approval() {
     fake.report(&root, "awaiting_approval", &fake::now());
     let reply = run(&mut amp, "thread_wait", json!({"timeout_ms":1000}));
     assert_eq!(reason(&reply), "done", "{reply}");
-    assert_eq!(reply["facts"]["threads"][0]["external_prompt"], true);
+    assert_eq!(reply["facts"]["threads"][0]["prompted_by"], "other");
     assert_eq!(reply["facts"]["threads"][0]["state"]["value"], "pending");
 }
 
@@ -1832,7 +1916,7 @@ fn a_steer_overtaking_a_queue_keeps_ownership_and_send_numbers_after_recovery() 
     fake.answer(&root, "queued answer");
     let reply = run(&mut amp, "thread_read", json!({"thread":root}));
     assert!(view(&reply).contains("queued answer"), "{reply}");
-    assert!(reply["facts"]["external_prompt"].is_null(), "{reply}");
+    assert!(reply["facts"]["prompted_by"].is_null(), "{reply}");
     std::fs::remove_file(dir.path().join("ledger.json")).unwrap();
     let mut amp = open(dir.path(), &fake, policy());
     assert_eq!(started(&mut amp, "a"), root);
