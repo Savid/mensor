@@ -4,17 +4,28 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use harness_kit::caller;
+
 use crate::api::{Api, Failure};
 use crate::tree::Tree;
 
-/// The most interrupts one halt sends one thread, each for work seen after the last.
+/// The most interrupts one halt sends one thread, each for work seen after the last. One stopped before those it started
+/// is woken once by each report still on its way. Past five something else starts its turns, such as a person, which a
+/// halt names and does not fight.
 const MOST: u32 = 5;
+/// How a halt looks at what works.
+pub(crate) const PACE: Pace = Pace {
+    pause: Duration::from_secs(2),
+    quiet: Duration::from_secs(10),
+    interrupt: Duration::from_secs(5),
+};
 
 /// How a halt looks: every `pause`, until nothing has worked for `quiet`.
 #[derive(Clone, Copy)]
 pub(crate) struct Pace {
     pub pause: Duration,
-    /// Longer than a thread just started, or woken by a report, takes to show as working: three seconds, as seen.
+    /// Time for a thread just started, or woken by a report, to show as working. Amp gives ten seconds as the most its
+    /// thread list trails an agent, and says that the live list, which is read here, does not.
     pub quiet: Duration,
     /// How long one interrupt may take, so that one with no answer does not keep the others running.
     pub interrupt: Duration,
@@ -38,35 +49,34 @@ pub(crate) struct Halt {
 }
 
 impl Halt {
-    /// Halts `targets` and all under them by `until`, or until `cut`, which waits, says to end.
+    /// Halts `targets` and all under them by `until`, or until its caller has gone.
     pub(crate) fn run(
         api: &Api,
         tree: &mut Tree,
         targets: &BTreeSet<String>,
         pace: Pace,
         until: Instant,
-        cut: impl Fn(Duration) -> bool,
     ) -> Halt {
         let mut halt = Halt::default();
         let mut quiet = Instant::now();
         loop {
-            let spent = halt.look(api, tree, targets, pace, until);
+            halt.look(api, tree, targets, pace, until);
             if !halt.working.is_empty() || !halt.unresolved.is_empty() || halt.blind.is_some() {
                 quiet = Instant::now();
             } else if quiet.elapsed() >= pace.quiet {
                 halt.idle = true;
                 return halt;
             }
-            // Without the right to look, or with every interrupt spent, another look changes nothing.
+            // Without the right to look, another look shows nothing.
             let hopeless = halt.blind.as_ref().is_some_and(|f| !passing(f));
             let left = until.saturating_duration_since(Instant::now());
-            if spent || hopeless || left.is_zero() || cut(pace.pause.min(left)) {
+            if hopeless || left.is_zero() || caller::wait(pace.pause.min(left)) {
                 return halt;
             }
         }
     }
 
-    /// Interrupts what works now, the furthest down first. Whether all of that has had its last interrupt before.
+    /// Interrupts what works now, the furthest down first.
     fn look(
         &mut self,
         api: &Api,
@@ -74,7 +84,7 @@ impl Halt {
         targets: &BTreeSet<String>,
         pace: Pace,
         until: Instant,
-    ) -> bool {
+    ) {
         let mut found = Vec::new();
         match api.live(until) {
             Ok(live) => {
@@ -103,13 +113,11 @@ impl Halt {
             }
         }
         found.sort_by(|a, b| b.cmp(a));
-        let mut spent = !found.is_empty() && self.unresolved.is_empty();
         for (_, id, at) in found {
             let (times, _) = self.interrupted.get(&id).copied().unwrap_or_default();
             let why = if times >= MOST {
                 format!("it still works after {times} interrupts")
             } else {
-                spent = false;
                 match api.interrupt(&id, until.min(Instant::now() + pace.interrupt)) {
                     Err(failure) if failure.answered() => {
                         format!("not interrupted: {}", failure.describe())
@@ -125,7 +133,6 @@ impl Halt {
             };
             self.working.insert(id, why);
         }
-        spent
     }
 }
 

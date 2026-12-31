@@ -63,6 +63,7 @@ pub struct Entry {
     /// State timestamp before interrupting a delivered turn. A newer idle can end even a silent turn.
     pub halted: Option<u64>,
     /// It works again though it had settled and the caller sent it nothing.
+    #[serde(default)]
     pub woken: bool,
     /// The cursor of the page of its messages holding the last one sent, so a read pages from there.
     pub cursor: Option<String>,

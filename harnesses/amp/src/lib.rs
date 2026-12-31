@@ -21,7 +21,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use api::{Api, Failure};
-use halt::{Halt, Pace};
+use halt::{Halt, PACE, Pace};
 use ledger::{Entry, Ledger};
 use tree::Tree;
 
@@ -49,13 +49,6 @@ const LOOKUP_PAGES: usize = 4;
 /// How many rounds in a row `thread_wait` may fail to reach Amp before it gives up.
 const FAILURES: u32 = 3;
 
-/// How a halt looks at what works.
-const PACE: Pace = Pace {
-    pause: Duration::from_secs(2),
-    quiet: Duration::from_secs(10),
-    interrupt: Duration::from_secs(5),
-};
-
 /// The harness: Amp's API, this session's ledger and its policy.
 pub struct Amp {
     dir: PathBuf,
@@ -74,7 +67,6 @@ struct Policy {
     preamble: String,
     max_threads: Option<u64>,
     max_concurrent: Option<u64>,
-    halt_on_stop: Option<Duration>,
 }
 
 /// Said when a follow-up may have been taken.
@@ -176,8 +168,8 @@ impl Harness for Amp {
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const ABOUT: &'static str = "Amp threads, each an agent working on its own in a cloud sandbox (an orb) on a project: \
 start one, follow it up, wait for it to settle and read its answer.";
-    const STOPS: &'static str = "End this session. Every thread it started keeps running, unless the policy's \
-`halt_on_stop` halts them first.";
+    const STOPS: &'static str =
+        "End this session. Every thread it started keeps running: `thread_halt` first stops them.";
 
     fn commands() -> Vec<Spec> {
         let thread = || {
@@ -241,7 +233,7 @@ shown them all idle for 10 s. Without `thread`, all of this session's. Messages 
 be woken again later, as by a schedule of its own.",
             )
             .field(Field::line("thread", "The thread, `T-…`.", 3, 80))
-            .field(Field::int("timeout_ms", "How long the halt may take, in ms; 60000 if not given.", 1000, 600_000))
+            .field(Field::int("timeout_ms", "How long the halt may take, in ms; 60000 if not given. In 10000 or less it cannot tell that all are idle.", 1000, 600_000))
             .operand("thread"),
             Spec::new("threads", "List the threads this session started, as last seen, with no request to Amp."),
         ]
@@ -254,7 +246,6 @@ be woken again later, as by a schedule of its own.",
             .field(Field::text("preamble", "Put before every thread's first message; nothing if not given.", 1, 4000))
             .field(Field::int("max_threads", "The most threads started in one UTC day; no limit if not given.", 1, 100))
             .field(Field::int("max_concurrent", "The most threads at work at once, those they started included; no limit if not given.", 1, 20))
-            .field(Field::int("halt_on_stop", "How long `stop` may take to halt every thread first, in ms, which `stop`'s own `--timeout` must exceed; if not given, they keep running.", 1000, 590_000))
             .field(Field::line("api", "The API's base URL, such as a workspace's own domain; https://ampcode.com/api/v2 if not given.", 8, 200))
     }
 
@@ -299,18 +290,7 @@ be woken again later, as by a schedule of its own.",
     }
 
     fn stop(&mut self) -> Reply {
-        let Some(most) = self.policy.halt_on_stop else {
-            return Reply::new(Reason::Done, "stopped; threads keep running");
-        };
-        let halt = self.halt_under(&self.roots(), Instant::now() + most, |pause| {
-            std::thread::sleep(pause);
-            false
-        });
-        let mut reply = halted(&halt);
-        if reply.reason() == Reason::Done {
-            "stopped; every thread is idle".clone_into(&mut reply.stopped.detail);
-        }
-        reply
+        Reply::new(Reason::Done, "stopped; threads keep running")
     }
 }
 
@@ -334,7 +314,6 @@ impl Amp {
                 preamble: policy.text("preamble").unwrap_or_default().to_owned(),
                 max_threads: policy.int("max_threads"),
                 max_concurrent: policy.int("max_concurrent"),
-                halt_on_stop: policy.int("halt_on_stop").map(Duration::from_millis),
             },
             ledger,
             tree,
@@ -886,18 +865,13 @@ policy's most at once is {most}: {next}",
         if targets.is_empty() {
             return Reply::refused("this session has started no thread");
         }
-        halted(&self.halt_under(&targets, until, caller::wait))
+        halted(&self.halt_under(&targets, until))
     }
 
     /// Halts `targets` and all under them, and notes what that did to the ledger's threads.
-    fn halt_under(
-        &mut self,
-        targets: &BTreeSet<String>,
-        until: Instant,
-        cut: impl Fn(Duration) -> bool,
-    ) -> Halt {
+    fn halt_under(&mut self, targets: &BTreeSet<String>, until: Instant) -> Halt {
         let before = time::now();
-        let halt = Halt::run(&self.api, &mut self.tree, targets, self.pace, until, cut);
+        let halt = Halt::run(&self.api, &mut self.tree, targets, self.pace, until);
         for (id, (_, at)) in &halt.interrupted {
             if let Some(place) = self.ledger.by_thread(id) {
                 // One interrupted unseen was as it was before the halt.
@@ -1420,8 +1394,8 @@ fn under(
 fn halted(halt: &Halt) -> Reply {
     let ids: Vec<_> = halt.interrupted.keys().collect();
     let mut view = format!("interrupted {} threads", ids.len());
-    for id in &ids {
-        let _ = write!(view, "\n{id}");
+    for id in ids.iter().filter(|id| !halt.working.contains_key(**id)) {
+        let _ = write!(view, "\n{id}: interrupted");
     }
     for (id, why) in &halt.working {
         let _ = write!(view, "\n{id} may still work: {why}");
@@ -1432,31 +1406,26 @@ fn halted(halt: &Halt) -> Reply {
             "\n{id} works, and whether it is one of these cannot be told: {why}"
         );
     }
-    if let (Some(failure), false) = (&halt.blind, halt.idle) {
-        let _ = write!(view, "\nthe last look failed: {}", failure.describe());
-    }
+    let left = halt.working.len() + halt.unresolved.len();
     let reply = if halt.idle {
         view.push_str("\nall are idle now; one may be woken again, as by a schedule of its own");
         Reply::new(Reason::Done, "")
-    } else if !halt.working.is_empty() || !halt.unresolved.is_empty() {
-        let left: Vec<_> = (halt.working.keys())
-            .chain(halt.unresolved.keys())
-            .cloned()
-            .collect();
-        Reply::new(
-            Reason::Changed,
-            format!("these may still work: {}", left.join(", ")),
-        )
     } else if let Some(failure) = &halt.blind {
         let why = failure.describe();
         Reply::new(
             Reason::Changed,
-            format!("what still works cannot be told: {why}"),
+            format!("what works now cannot be told: {why}; thread_halt again"),
+        )
+    } else if left > 0 {
+        Reply::new(
+            Reason::Changed,
+            format!("{left} threads may still work: thread_halt again"),
         )
     } else {
         Reply::new(
             Reason::Bound,
-            "none works now, but the halt ended too soon to tell that all stay idle",
+            "none works now, but the halt ended too soon to tell that all stay idle: thread_halt again with a longer \
+timeout_ms",
         )
     };
     reply.view(view).facts(&json!({

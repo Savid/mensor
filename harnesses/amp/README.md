@@ -46,9 +46,9 @@ An exchange, against the test suite's stand-in for Amp's API:
 | `thread_send` | `thread`, `text` (operand), `queue` | done; refused (not a thread of this session, nor under one; a settled thread while the concurrent count is reached; 409, the thread archived) |
 | `thread_wait` | `threads`, `timeout_ms` (120000, at most 600000), `chars` (4000) | done as soon as one settles idle with no thread under it at work, with its answer; changed when a follow-up is missing or a turn is interrupted, ends incomplete, fails, is archived, waits for approval, as does a thread under it, or is gone (404, or too long to read); bound (none in time) |
 | `thread_read` | `thread` (operand), `chars` (at most 100000), `timeout_ms` (60000) | done: its state and last answer, or its words so far; changed (interrupted, incomplete, failed, archived, missing follow-up or gone); bound (Amp did not answer in time) |
-| `thread_halt` | `thread` (operand; without it, all of the session's), `timeout_ms` (60000) | done: Amp has shown all idle for 10 s; changed (some may still work, named); bound (none works, but the time was too short to tell) |
+| `thread_halt` | `thread` (operand; without it, all of the session's), `timeout_ms` (60000) | done: Amp has shown all idle for 10 s; refused (not a thread of this session, nor under one; none started); changed (some may still work, named); bound (none works, but the time was too short to tell) |
 | `threads` | | done: the ledger, with no request to Amp |
-| `stop` | | done: the daemon ends; the threads keep running, unless the policy's `halt_on_stop` halts them first |
+| `stop` | | done: the daemon ends; the threads keep running |
 
 Exit codes: 0 done, 2 changed or bound, 1 error, 64 refused.
 
@@ -108,13 +108,14 @@ ends a wait once.
 `thread_read`, `thread_send`, `thread_wait` and `thread_halt` take such a thread too: one whose `parentThreadID` leads,
 over any number of threads, to one in the ledger. Every other thread of the account is refused, and so is one whose way
 up cannot be read. Amp takes the parent from a thread whose own is deleted, which is out of reach then, unless it was
-asked for before.
+asked for before. A thread whose way up Amp refuses to show is none of this session's, whose own it does show.
 
 `thread_halt` stops a thread and all under it. It reads what works from the snapshot that
-[the live list](https://ampcode.com/api/external) opens with (`GET /user/threads/events`), which does not trail the
-agents, and [interrupts](https://ampcode.com/api/external#threads-interrupt) that, the furthest down first. It looks
+[the live list](https://ampcode.com/api/external) opens with (`GET /user/threads/events`), which by Amp's word does
+not trail the agents, and [interrupts](https://ampcode.com/api/external#threads-interrupt) that, the furthest down first. It looks
 again every 2 s and interrupts whatever works then, be it a thread just started, one woken by a report, or one whose
-interrupt failed: at most five times each. It ends once nothing has worked for 10 s, or says what may still work.
+interrupt failed: at most five times each. It ends once nothing has worked for 10 s, or at its deadline, when it says
+what may still work. The end of a session leaves its threads running, so halt them before `stop`.
 
 - `done` says that all are idle, not that they stay so. A person can write to one, and a thread can have set itself a
   [schedule](https://ampcode.com/docs/orbs/automations) or a webhook, which Amp's API neither shows nor removes.
@@ -140,7 +141,6 @@ a settled thread unless it works again: `thread_read` shows what came since.
 | `preamble` | Text put before every thread's first message, such as what it must not do. Without it, nothing. |
 | `max_threads` | The most threads started in one UTC day. Without it, no limit. |
 | `max_concurrent` | The most threads at work or not yet settled at once, those under them and a follow-up to a settled one included. It holds back this session's starts and follow-ups, not the threads an agent starts. Without it, no limit. |
-| `halt_on_stop` | How long `stop` may take to halt every thread first, in ms. `stop` waits 5 s unless given a longer `--timeout`, then kills the daemon and with it the halt, which needs over 10 s to tell that all are idle. Without it, the threads keep running. |
 | `api` | The API's base URL, for a workspace with its own domain (`https://ampcode.com/api/v2`). A thread found again gets its URL on this host. |
 
 The counts are of this session's threads, not of the account: another session, or Amp's own app, starts threads the

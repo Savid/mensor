@@ -25,8 +25,7 @@ impl Tree {
     }
 
     /// The nearest thread that `is` accepts from `id` upwards, `id` itself included, and how far up it is. The way ends
-    /// at a thread with no parent, at one Amp no longer has, whose children it gives none either, and where it would go
-    /// round.
+    /// at a thread with no parent, at one Amp does not have or show, and where it would go round.
     pub(crate) fn up(
         &mut self,
         api: &Api,
@@ -54,7 +53,8 @@ impl Tree {
         }
         let meta = match api.metadata(id, until) {
             Ok(meta) => meta,
-            Err(Failure::Status(404, _)) => return Ok(None),
+            // This key's own threads can be read, so one that Amp will not show is none of them.
+            Err(Failure::Status(400..=428 | 430..=499, _)) => return Ok(None),
             Err(failure) => return Err(failure),
         };
         let old = (meta.created).is_some_and(|at| time::now() > at.saturating_add(YOUNG_MS));

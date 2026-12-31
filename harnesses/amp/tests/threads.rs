@@ -999,20 +999,18 @@ fn a_thread_that_a_report_wakes_during_its_halt_is_stopped_again() {
 }
 
 #[test]
-fn a_halt_gives_up_on_a_thread_that_works_on_after_five_interrupts_and_names_it() {
+fn a_thread_that_works_on_gets_five_interrupts_and_is_named_at_the_end() {
     let (fake, _dir, mut amp, root) = begun();
     let mut stubborn = child(&root, "T-stubborn");
     stubborn.body["stubborn"] = json!(true);
     fake.state()
         .threads
         .extend([stubborn, child(&root, "T-other")]);
-    let reply = halt(&mut amp, &root);
+    let input = json!({"thread": root, "timeout_ms": 1500});
+    let reply = run(&mut amp, "thread_halt", input);
     assert_eq!(reason(&reply), "changed", "{reply}");
-    let detail = reply["stopped"]["detail"].as_str().unwrap();
-    assert!(
-        detail.contains("T-stubborn") && !detail.contains("T-other"),
-        "{detail}"
-    );
+    let working = reply["facts"]["working"].as_object().unwrap();
+    assert_eq!(working.keys().collect::<Vec<_>>(), ["T-stubborn"]);
     let sent = interrupts(&fake);
     assert_eq!(sent.iter().filter(|id| *id == "T-stubborn").count(), 5);
     assert_eq!(sent.iter().filter(|id| *id == "T-other").count(), 1);
@@ -1061,8 +1059,8 @@ fn a_halt_that_cannot_see_what_works_stops_the_thread_named_and_says_so() {
     let reply = halt(&mut amp, &root);
     assert_eq!(reason(&reply), "changed", "{reply}");
     let detail = reply["stopped"]["detail"].as_str().unwrap();
-    assert!(detail.contains(&root), "{detail}");
-    assert!(view(&reply).contains("missing scope"), "{reply}");
+    assert!(detail.contains("missing scope"), "{detail}");
+    assert!(reply["facts"]["working"][&root].is_string(), "{reply}");
     assert_eq!(interrupts(&fake), [root]);
 }
 
@@ -1073,7 +1071,7 @@ fn a_halt_names_a_working_thread_whose_parent_cannot_be_read_and_leaves_it_alone
     for _ in 0..60 {
         fake.fail(
             "GET /T-unread/metadata",
-            Trouble::Status(403, "not now".into()),
+            Trouble::Status(503, "not now".into()),
         );
     }
     let input = json!({"thread": root, "timeout_ms": 1000});
@@ -1084,26 +1082,52 @@ fn a_halt_names_a_working_thread_whose_parent_cannot_be_read_and_leaves_it_alone
 }
 
 #[test]
-fn a_halt_of_no_thread_named_and_a_stop_whose_policy_halts_stop_all_of_the_session() {
-    for stop in [false, true] {
-        let (fake, dir) = (Fake::start(), session_dir());
-        let mut amp = open(dir.path(), &fake, json!({"halt_on_stop": 5000}));
-        let (a, b) = (started(&mut amp, "a"), started(&mut amp, "b"));
-        fake.report(&a, "working", &fake::now());
-        fake.answer(&b, "I started one");
-        fake.state()
-            .threads
-            .extend([child(&b, "T-b1"), child("T-space", "T-another")]);
-        let reply = if stop {
-            serde_json::to_value(amp.stop()).unwrap()
-        } else {
-            run(&mut amp, "thread_halt", json!({}))
-        };
-        assert_eq!(reason(&reply), "done", "{reply}");
-        let mut sent = interrupts(&fake);
-        sent.sort();
-        assert_eq!(sent, ["T-b1", &a]);
+fn a_halt_that_names_no_thread_stops_all_of_the_session() {
+    let (fake, _dir, mut amp, a) = begun();
+    let b = started(&mut amp, "b");
+    fake.report(&a, "working", &fake::now());
+    fake.answer(&b, "I started one");
+    fake.state()
+        .threads
+        .extend([child(&b, "T-b1"), child("T-space", "T-another")]);
+    let reply = run(&mut amp, "thread_halt", json!({}));
+    assert_eq!(reason(&reply), "done", "{reply}");
+    let mut sent = interrupts(&fake);
+    sent.sort();
+    assert_eq!(sent, ["T-b1", &a]);
+}
+
+#[test]
+fn a_thread_of_another_s_that_amp_does_not_show_holds_nothing_up_and_stays_out_of_reach() {
+    let (fake, dir) = (Fake::start(), session_dir());
+    let mut amp = open(dir.path(), &fake, json!({"max_concurrent": 2}));
+    let root = started(&mut amp, "a");
+    fake.answer(&root, "done");
+    fake.state().threads.push(child("T-closed", "T-another"));
+    for _ in 0..40 {
+        let refusal = Trouble::Status(403, "not yours".into());
+        fake.fail("GET /T-closed/metadata", refusal);
     }
+    let reply = run(&mut amp, "thread_wait", json!({"timeout_ms": 1000}));
+    assert_eq!(reason(&reply), "done", "{reply}");
+    assert_eq!(reason(&start(&mut amp, "b")), "done");
+    assert_eq!(reason(&halt(&mut amp, &root)), "done");
+    assert_eq!(reason(&halt(&mut amp, "T-another")), "refused");
+    assert_eq!(interrupts(&fake), [""; 0]);
+}
+
+#[test]
+fn a_ledger_written_before_threads_could_wake_is_read() {
+    let (fake, dir, _, root) = begun();
+    let path = dir.path().join("ledger.json");
+    let mut kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entry = kept["threads"][0].as_object_mut().unwrap();
+    entry.remove("woken");
+    entry.remove("under");
+    std::fs::write(&path, kept.to_string()).unwrap();
+    let mut amp = open(dir.path(), &fake, policy());
+    let reply = run(&mut amp, "threads", json!({}));
+    assert_eq!(reply["facts"]["threads"][0]["thread"], root.as_str());
 }
 
 #[test]
