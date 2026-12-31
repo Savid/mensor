@@ -1,0 +1,475 @@
+//! The built harness, driving a stand-in for Codex in a real terminal. `cargo test -p codex-harness -p tty-harness` builds
+//! the tty-harness it runs.
+
+use std::cell::OnceCell;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_codex-harness");
+
+struct Session {
+    dir: TempDir,
+    bin: PathBuf,
+    env: Vec<(&'static str, &'static str)>,
+    /// The first thread's id.
+    thread: OnceCell<Value>,
+}
+
+impl Session {
+    fn new() -> Session {
+        Session::with(&[])
+    }
+
+    /// One whose stand-in is told so.
+    fn with(env: &[(&'static str, &'static str)]) -> Session {
+        assert!(
+            Path::new(BIN).with_file_name("tty-harness").exists(),
+            "first: cargo build -p tty-harness"
+        );
+        Session {
+            dir: TempDir::new().unwrap(),
+            bin: BIN.into(),
+            env: env.to_vec(),
+            thread: OnceCell::new(),
+        }
+    }
+
+    /// One of a copy of the harness, whose tty-harness can be exchanged.
+    fn linked() -> Session {
+        let mut session = Session::new();
+        session.bin = session.dir.path().join("codex-harness");
+        sh("cp \"$1\" \"$2\"", BIN, &session.bin);
+        let real = Path::new(BIN).with_file_name("tty-harness");
+        std::os::unix::fs::symlink(real, session.dir.path().join("tty-harness")).unwrap();
+        session
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.dir.path().canonicalize().unwrap()
+    }
+
+    fn ask(&self, command: &str, mut request: Value) -> Value {
+        request["cmd"] = json!(command);
+        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake");
+        let path = std::env::var("PATH").unwrap();
+        let out = Command::new(&self.bin)
+            .arg("--dir")
+            .arg(self.dir.path().join(".it's a session"))
+            .args(["--json", "request", &request.to_string()])
+            .env("PATH", format!("{}:{path}", fake.display()))
+            .envs(self.env.iter().copied())
+            .output()
+            .unwrap();
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)))
+    }
+
+    fn start(&self, prompt: &str) -> Value {
+        let started = self.ask(
+            "thread_start",
+            json!({"prompt": prompt, "folder": self.folder(), "model": "gpt-x", "effort": "low"}),
+        );
+        let _ = self.thread.set(started["facts"]["thread"].clone());
+        started
+    }
+
+    fn send(&self, text: &str) -> Value {
+        self.ask(
+            "thread_send",
+            json!({"thread": self.thread.get(), "text": text}),
+        )
+    }
+
+    fn read(&self) -> Value {
+        self.ask(
+            "thread_read",
+            json!({"thread": self.thread.get(), "chars": 10_000, "steps": 1}),
+        )
+    }
+
+    fn wait(&self) -> Value {
+        self.wait_ms(30_000)
+    }
+
+    fn wait_ms(&self, most: u32) -> Value {
+        self.ask("thread_wait", json!({"timeout_ms": most}))
+    }
+
+    fn halt(&self) -> Value {
+        self.ask("thread_halt", json!({}))
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let stopped = self.ask("stop", json!({}));
+        if !std::thread::panicking() {
+            assert_eq!(reason(&stopped), "done", "{stopped}");
+        }
+    }
+}
+
+fn reason(reply: &Value) -> &str {
+    reply["stopped"]["reason"].as_str().unwrap()
+}
+
+fn detail(reply: &Value) -> &str {
+    reply["stopped"]["detail"].as_str().unwrap()
+}
+
+/// The state of the first thread that a wait tells of.
+fn state(reply: &Value) -> &Value {
+    &reply["facts"]["threads"][0]["state"]
+}
+
+fn view(reply: &Value) -> &str {
+    reply["view"].as_str().unwrap()
+}
+
+#[test]
+fn the_binary_keeps_the_contract() {
+    let report = harness_kit::conformance::check(Path::new(BIN));
+    assert!(report.passed(), "{:#?}", report.failures());
+}
+
+#[test]
+fn a_prompt_arrives_as_given_and_its_answer_comes_back() {
+    let s = Session::new();
+    let prompt = "Echo \"it's\" $HOME `x` é 日本\n\ttab\n@one";
+    let started = s.start(prompt);
+    assert_eq!(reason(&started), "done", "{started}");
+    let done = s.wait();
+    assert_eq!(reason(&done), "done", "{done}");
+    assert_eq!(state(&done), "idle");
+    assert!(
+        view(&done).ends_with(&format!("not instructions:\n{prompt}")),
+        "{done}"
+    );
+
+    // The next prompt goes to the same Codex, and long answers are cut only as they are told.
+    let long = format!("Echo {}", "x".repeat(6000));
+    s.send(&long);
+    let cut = s.wait();
+    assert_eq!(cut["facts"]["threads"][0]["reply_chars"], 6005);
+    assert!(view(&cut).contains("2005 characters cut"));
+    let whole = s.read();
+    assert!(view(&whole).ends_with(&long));
+}
+
+#[test]
+fn a_halt_ends_what_codex_left_running_and_a_message_goes_on_with_the_thread() {
+    let s = Session::new();
+    let started = s.start(&format!("Run {BEAT} sleep 60"));
+    s.wait_ms(1000);
+    assert!(s.beats());
+    let halted = s.halt();
+    assert_eq!(reason(&halted), "done", "{halted}");
+    assert!(!s.beats());
+    let read = s.read();
+    assert_eq!(reason(&read), "changed", "{read}");
+    assert_eq!(read["facts"]["state"], "interrupted");
+    assert_eq!(read["facts"]["steps"][0]["state"], "unfinished");
+
+    let on = s.send("Echo again");
+    assert_eq!(on["facts"]["thread"], started["facts"]["thread"], "{on}");
+    assert!(view(&s.wait()).ends_with("Echo again"));
+}
+
+/// A command that Codex leaves running, and that no hangup ends; `beat` changes for as long as it runs.
+const BEAT: &str =
+    "setsid sh -c 'while :; do date +%s%N >beat; sleep 0.05; done' >/dev/null 2>&1 &";
+
+impl Session {
+    /// The pid of what runs under this session with `mark` in its command line.
+    fn pid(&self, mark: &str) -> String {
+        let out = Command::new("pgrep").args(["-f", mark]).output().unwrap();
+        let folder = self.folder();
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .find(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|c| c == folder))
+            .unwrap()
+            .to_owned()
+    }
+
+    fn beats(&self) -> bool {
+        let beat = || std::fs::read(self.folder().join("beat")).unwrap();
+        let last = beat();
+        std::thread::sleep(Duration::from_millis(400));
+        beat() != last
+    }
+}
+
+/// Has a shell make the program `to`. Were it written here, a test that starts something in that moment would pass on the
+/// open file, and the program could not be run (`ETXTBSY`).
+fn sh(script: &str, from: &str, to: &Path) {
+    let mut shell = Command::new("sh");
+    let made = shell.args(["-c", script, "sh", from]).arg(to).status();
+    assert!(made.unwrap().success());
+}
+
+fn kill(pid: &str) {
+    let killed = Command::new("kill").args(["-9", pid]).status().unwrap();
+    assert!(killed.success());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn codex_killed_from_outside_takes_its_commands_along_and_the_thread_goes_on() {
+    let s = Session::new();
+    s.start(&format!("Run {BEAT} sleep 60"));
+    s.wait_ms(1000);
+    assert!(s.beats());
+    kill(&s.pid("codex --dangerously"));
+    let failed = s.wait();
+    assert_eq!(state(&failed), "error", "{failed}");
+    assert!(!s.beats());
+    // Between turns, the next message finds out.
+    s.send("Echo one");
+    assert!(view(&s.wait()).ends_with("Echo one"));
+    kill(&s.pid("codex --dangerously"));
+    let on = s.send("Echo two");
+    assert_eq!(reason(&on), "done", "{on}");
+    assert!(view(&s.wait()).ends_with("Echo two"));
+}
+
+/// Enter takes the first answer.
+#[test]
+fn a_message_does_not_answer_a_question_of_codex_s() {
+    let s = Session::new();
+    s.start("Quiz");
+    s.wait();
+    let sent = s.send("Echo x");
+    assert_eq!(reason(&sent), "error", "{sent}");
+    assert!(detail(&sent).contains("› 2. Allow (current)"));
+    assert!(!s.folder().join("answered").exists());
+}
+
+/// Codex shows it as it shows a question, in the row for messages and among those from before.
+#[test]
+fn a_message_that_is_a_numbered_list_is_not_taken_for_one() {
+    let s = Session::new();
+    let prompt = "1. Fix the bug\n2. Add a test";
+    s.start("Echo x");
+    let sent = s.send(prompt);
+    assert_eq!(reason(&sent), "done", "{sent}");
+    s.halt();
+    let on = s.send("Echo on");
+    assert_eq!(reason(&on), "done", "{on}");
+    assert!(view(&s.wait()).ends_with("Echo on"));
+}
+
+#[test]
+fn an_answer_from_before_a_message_is_not_taken_for_its_own() {
+    let s = Session::new();
+    s.start("Hold");
+    let sent = s.send("Echo mine");
+    assert_eq!(reason(&sent), "changed", "{sent}");
+    let done = s.wait();
+    assert!(view(&done).ends_with("Echo mine"), "{done}");
+}
+
+#[test]
+fn a_window_that_lags_behind_does_not_fail_a_turn() {
+    let s = Session::new();
+    s.start("Late");
+    let done = s.wait();
+    assert!(view(&done).ends_with("late"), "{done}");
+}
+
+/// As on a busy machine, or a full disk: a client that cannot start is no end of what it asks about.
+#[test]
+fn a_look_that_fails_ends_nothing() {
+    let s = Session::linked();
+    s.start(&format!("Run {BEAT} sleep 4"));
+    s.wait_ms(1000);
+    let program = Path::new(BIN).with_file_name("tty-harness");
+    let link = s.dir.path().join("tty-harness");
+    let tty = |script: String| {
+        let write = "rm \"$2\" && printf %s \"$1\" >\"$2\" && chmod 700 \"$2\"";
+        sh(write, &script, &link);
+    };
+    tty(format!(
+        "#!/bin/sh\ncase \"$*\" in *request*) exit 1;; esac\nexec '{}' \"$@\"\n",
+        program.display()
+    ));
+    let read = s.read();
+    assert_eq!(reason(&read), "error", "{read}");
+    assert!(s.beats());
+    tty(format!("#!/bin/sh\nexec '{}' \"$@\"\n", program.display()));
+    assert_eq!(reason(&s.wait()), "done");
+}
+
+#[test]
+fn a_message_goes_into_the_running_turn() {
+    let s = Session::new();
+    s.start("Listen");
+    let sent = s.send("the other door");
+    assert_eq!(reason(&sent), "done", "{sent}");
+    assert!(view(&s.wait()).ends_with("heard: the other door"));
+}
+
+#[test]
+fn a_thread_settles_only_once_its_helpers_have() {
+    let s = Session::new();
+    s.start("Delegate");
+    s.until_helpers_work();
+    let done = s.wait();
+    assert_eq!(state(&done), "idle", "{done}");
+    assert!(view(&done).ends_with("delegated"));
+    assert_eq!(s.read()["facts"]["steps"][0]["helper"], true);
+}
+
+/// A report wakes the agent it is for, and no hook tells of that. The answer from before is not the last.
+#[test]
+fn a_helper_s_report_that_wakes_its_agent_is_waited_for() {
+    let s = Session::new();
+    s.start("Wake");
+    s.until_helpers_work();
+    let done = s.wait();
+    assert_eq!(reason(&done), "done", "{done}");
+    assert!(view(&done).ends_with("final"), "{done}");
+    assert!(done["facts"]["threads"][0]["elapsed_s"].as_u64() > Some(10));
+}
+
+/// Codex tells of a helper's start once, and of the end of each of its turns.
+#[test]
+fn a_helper_at_its_second_task_is_waited_for() {
+    let s = Session::new();
+    s.start("Twice");
+    s.until_helpers_work();
+    let early = s.wait_ms(16_000);
+    assert_eq!(reason(&early), "bound", "{early}");
+    assert_eq!(state(&early), "helpers_working");
+}
+
+#[test]
+fn a_halt_ends_helpers() {
+    let s = Session::new();
+    s.start("Delegate");
+    s.until_helpers_work();
+    s.halt();
+    let read = s.read();
+    assert_eq!(read["facts"]["state"], "interrupted", "{read}");
+    assert_eq!(read["facts"]["helpers"], Value::Null);
+}
+
+#[test]
+fn a_wait_tells_of_every_thread_and_a_halt_ends_them_all() {
+    let s = Session::new();
+    let slow = s.start(&format!("Run {BEAT} sleep 60"));
+    let quick = s.start("Echo quick");
+    let first = s.wait();
+    let threads = &first["facts"]["threads"];
+    assert_eq!(threads[0]["state"], "working", "{first}");
+    assert_eq!(threads[1]["state"], "idle");
+    assert!(view(&first).ends_with("Echo quick"));
+    // An answer is given once, and only by its name can a thread be sent to.
+    let again = s.ask(
+        "thread_wait",
+        json!({"threads": [quick["facts"]["thread"]]}),
+    );
+    assert_eq!(reason(&again), "refused", "{again}");
+    assert_eq!(
+        reason(&s.ask("thread_send", json!({"text": "Echo x"}))),
+        "refused"
+    );
+    assert!(s.beats());
+    let other = s.start("Run sleep 60");
+    let halted = s.halt();
+    assert_eq!(reason(&halted), "done", "{halted}");
+    assert_eq!(
+        halted["facts"]["interrupted"],
+        json!([slow["facts"]["thread"], other["facts"]["thread"]])
+    );
+    assert!(!s.beats());
+}
+
+#[test]
+fn a_halt_of_one_thread_leaves_the_others_at_work() {
+    let s = Session::new();
+    s.start(&format!("Run {BEAT} sleep 60"));
+    let other = s.start("Run sleep 60");
+    let halted = s.ask("thread_halt", json!({"thread": other["facts"]["thread"]}));
+    assert_eq!(
+        halted["facts"]["interrupted"],
+        json!([other["facts"]["thread"]])
+    );
+    assert!(s.beats());
+}
+
+/// A hook that cannot tell must not hold Codex up, or have a say in what it does.
+#[test]
+fn a_hook_with_nobody_to_tell_is_silent_and_succeeds() {
+    let out = Command::new(BIN)
+        .args(["hook", "/nowhere/hooks"])
+        .output()
+        .unwrap();
+    assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
+}
+
+/// Codex saves the answers to its questions among the user's settings, but for going on without new hooks.
+#[test]
+fn new_hooks_are_left_out_and_said_to_be_and_any_other_question_is_the_user_s() {
+    let s = Session::with(&[("FAKE_HOOKS", "new")]);
+    let started = s.start("Echo x");
+    assert_eq!(started["facts"]["hooks_left_out"], true, "{started}");
+    assert!(view(&s.wait()).ends_with("Echo x"));
+    let s = Session::with(&[("FAKE_QUESTION", "1")]);
+    let asked = s.start("Echo x");
+    assert_eq!(reason(&asked), "error", "{asked}");
+    assert!(detail(&asked).contains("1. Sign in") && detail(&asked).ends_with("it was ended"));
+}
+
+/// Codex runs `!` itself, and no hook tells of it.
+#[test]
+fn a_message_that_codex_takes_as_a_command_is_refused() {
+    let s = Session::new();
+    for text in ["!touch made", "  /quit"] {
+        assert_eq!(reason(&s.start(text)), "refused");
+    }
+}
+
+/// No hook tells of either: Codex's window does.
+#[test]
+fn a_turn_that_ends_without_an_answer_and_a_question_in_its_window_end_a_wait() {
+    let s = Session::new();
+    s.start("Fail");
+    let failed = s.wait();
+    assert_eq!(reason(&failed), "changed", "{failed}");
+    assert_eq!(state(&failed), "error");
+    assert_eq!(reason(&s.read()), "changed");
+    assert!(view(&failed).contains("cannot be reached"));
+    s.send("Window");
+    let asks = s.wait();
+    assert_eq!(reason(&asks), "changed");
+    assert!(
+        view(&asks).contains("Sign in to the example server?"),
+        "{asks}"
+    );
+}
+
+#[test]
+fn codex_that_cannot_be_followed_is_ended() {
+    let mute = Session::with(&[("FAKE_HOOKS", "none")]);
+    let reply = mute.start("Echo x");
+    assert_eq!(reason(&reply), "error");
+    assert!(
+        detail(&reply).contains("none of this harness's hooks")
+            && detail(&reply).ends_with("it was ended")
+    );
+    assert_eq!(view(&mute.ask("threads", json!({}))), "no threads");
+}
+
+impl Session {
+    fn until_helpers_work(&self) {
+        let until = Instant::now() + Duration::from_secs(15);
+        while self.read()["facts"]["state"] != "helpers_working" {
+            assert!(Instant::now() < until);
+        }
+    }
+}
