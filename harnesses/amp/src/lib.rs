@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use api::{Api, Failure};
 use halt::{Halt, PACE, Pace};
 use ledger::{Entry, Ledger};
-use tree::{Live, START_MS, Tree, Unsure, Whose};
+use tree::{Live, Tree, Unsure, Whose};
 
 /// The API every thread is started through unless the policy names another, such as a workspace's own domain.
 pub const API: &str = "https://ampcode.com/api/v2";
@@ -234,11 +234,11 @@ thread too: someone may have written to it since.")
             Spec::new(
                 "thread_halt",
                 "Stop a thread and every thread under it: interrupt what works, whatever started its turn, until Amp has \
-shown them all idle for 10 s, but for one started so lately that Amp does not list it yet. Without `thread`, all of this session's. Messages still queued stay queued, and a thread may \
+shown them all idle for 10 s, which is the least a halt that ends `done` takes. One started so lately that Amp does not list it yet is missed. Without `thread`, all of this session's. Messages still queued stay queued, and a thread may \
 be woken again later, as by a schedule of its own.",
             )
             .field(Field::line("thread", "The thread, `T-…`.", 3, 80))
-            .field(Field::int("timeout_ms", "How long the halt may take, in ms; 60000 if not given. In 10000 or less it cannot tell that all are idle.", 1000, 600_000))
+            .field(Field::int("timeout_ms", "How long the halt may take, in ms; 60000 if not given. In less than 15000 it may end too soon to tell that all are idle.", 1000, 600_000))
             .operand("thread"),
             Spec::new("threads", "List the threads this session started, as last seen, with no request to Amp."),
         ]
@@ -266,7 +266,6 @@ be woken again later, as by a schedule of its own.",
 
     fn handle(&mut self, command: &str, args: &Args) -> Reply {
         let thread = args.text("thread").unwrap_or_default();
-        self.tree.forget();
         match command {
             "thread_start" => self.start(args),
             "thread_send" => self.send(
@@ -895,38 +894,27 @@ policy's most at once is {most}: {next}",
     }
 
     /// The unsettled threads among or under `targets` that may not have taken up their last message, and when it was
-    /// sent: 0 for a thread that has never reported. Then those that never did and will not.
-    fn due(&self, targets: &BTreeSet<String>) -> (BTreeMap<String, u64>, Vec<String>) {
+    /// sent.
+    fn due(&self, targets: &BTreeSet<String>) -> BTreeMap<String, u64> {
         let now = time::now();
         let above = |e: &&Entry| {
             let at = self.ledger.by_thread(e.under.as_deref()?)?;
             Some(&self.ledger.threads[at])
         };
-        let (mut due, mut silent) = (BTreeMap::new(), Vec::new());
-        for e in self.ledger.unsettled() {
-            let mut way = std::iter::successors(Some(e), above);
-            if !way.any(|e| targets.contains(&e.thread)) {
-                continue;
-            }
-            if e.state != STARTING {
-                if now < e.sent.saturating_add(LOST_MS) {
-                    due.insert(e.thread.clone(), e.sent);
-                }
-            } else if now < e.started.saturating_add(START_MS) {
-                due.insert(e.thread.clone(), 0);
-            } else {
-                silent.push(e.thread.clone());
-            }
-        }
-        (due, silent)
+        let ours =
+            |e| std::iter::successors(Some(e), above).any(|e: &Entry| targets.contains(&e.thread));
+        (self.ledger.unsettled())
+            .filter(|e| now < e.sent.saturating_add(LOST_MS) && ours(e))
+            .map(|e| (e.thread.clone(), e.sent))
+            .collect()
     }
 
     /// Halts `targets` and all under them, and notes what that did to the ledger's threads.
     fn halt_under(&mut self, targets: &BTreeSet<String>, until: Instant) -> Halt {
         let before = time::now();
-        let (due, silent) = self.due(targets);
-        let mut halt = Halt::run(&self.api, &mut self.tree, targets, due, &self.pace, until);
-        for (id, (_, at)) in &halt.interrupted {
+        let due = self.due(targets);
+        let halt = Halt::run(&self.api, &mut self.tree, targets, due, &self.pace, until);
+        for (id, at) in &halt.interrupted {
             if let Some(place) = self.ledger.by_thread(id) {
                 // One interrupted unseen was as it was before the halt.
                 let at = if *at == 0 { before - 1 } else { *at };
@@ -946,10 +934,6 @@ policy's most at once is {most}: {next}",
             }
         }
         let _ = self.save_if_changed();
-        // One may have reported since the ledger last saw it.
-        halt.silent = silent;
-        halt.silent
-            .retain(|id| !halt.interrupted.contains_key(id) && !halt.working.contains_key(id));
         halt
     }
 
@@ -1498,12 +1482,6 @@ fn halted(halt: &Halt, starts: usize) -> Reply {
     for (id, why) in &halt.unresolved {
         let _ = write!(view, "\n{id} may be one of these and work: {why}");
     }
-    for id in &halt.silent {
-        let _ = write!(
-            view,
-            "\n{id} has not reported in the 10 minutes since its start, and is taken as idle"
-        );
-    }
     let left = halt.working.len() + halt.unresolved.len();
     let reply = if halt.idle && starts > 0 {
         let why = "all threads known are idle, but Amp did not answer so many starts of the last two minutes, which may \
@@ -1512,9 +1490,7 @@ have made threads: the same start again finds one";
     } else if halt.idle {
         view.push_str("\nall are idle now; one may be woken again, as by a schedule of its own");
         Reply::new(Reason::Done, "")
-    } else if let Some(failure) =
-        (halt.blind.as_ref()).filter(|f| left == 0 || **f != Failure::Late)
-    {
+    } else if let Some(failure) = halt.blind.as_ref().filter(|f| **f != Failure::Late) {
         let mut why = format!("what works now cannot be told: {}", failure.describe());
         if halt::passing(failure) {
             why.push_str("; thread_halt again");
@@ -1528,8 +1504,8 @@ have made threads: the same start again finds one";
     } else {
         Reply::new(
             Reason::Bound,
-            "none works now, but the halt ended too soon to tell that all stay idle: thread_halt again with a longer \
-timeout_ms",
+            "none was seen at work last, but the halt ended too soon to tell that all are idle: thread_halt again with a \
+longer timeout_ms",
         )
     };
     reply.view(view).facts(&json!({

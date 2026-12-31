@@ -11,10 +11,6 @@ use crate::api::{Api, Failure, Turn};
 use crate::tree::{Tree, Unsure, Whose};
 use crate::{SKEW_MS, STARTING};
 
-/// The most interrupts one halt sends one thread, each for work seen after the last. One stopped before those it started
-/// is woken once by each report still on its way. Past five something else starts its turns, such as a person, which a
-/// halt names and does not fight.
-const MOST: u32 = 5;
 /// How the harness looks at what works.
 pub(crate) const PACE: Pace = Pace {
     pause: Duration::from_secs(2),
@@ -39,8 +35,8 @@ pub(crate) struct Pace {
 /// What came of a halt.
 #[derive(Default)]
 pub(crate) struct Halt {
-    /// How many interrupts of each thread Amp took, and when it said the thread worked, as of the last one sent.
-    pub interrupted: BTreeMap<String, (u32, u64)>,
+    /// The threads sent an interrupt, and when Amp said each worked, as of the last one: 0 if it did not say.
+    pub interrupted: BTreeMap<String, u64>,
     /// The threads that worked at the last look, or are about to, and what came of interrupting them.
     pub working: BTreeMap<String, String>,
     /// What may be among them and at work, and why that cannot be told.
@@ -53,13 +49,11 @@ pub(crate) struct Halt {
     due: BTreeMap<String, u64>,
     /// Nothing worked for the time it takes to tell.
     pub idle: bool,
-    /// Threads that never reported, so long after their start that they are taken as idle.
-    pub silent: Vec<String>,
 }
 
 impl Halt {
-    /// Halts `targets` and all under them by `until`, or until its caller has gone. Those `due` have been sent a message
-    /// that no report has followed yet: 0 for the first.
+    /// Halts `targets` and all under them by `until`, or until its caller has gone. Those `due` were sent a message
+    /// then that no report has followed yet.
     pub(crate) fn run(
         api: &Api,
         tree: &mut Tree,
@@ -81,10 +75,10 @@ impl Halt {
                 halt.idle = true;
                 return halt;
             }
-            // Without the right to look, another look shows nothing.
+            // Without the right to look, another look shows nothing, and one cut short would tell less than this one.
             let hopeless = halt.blind.as_ref().is_some_and(|f| !passing(f));
             let left = until.saturating_duration_since(Instant::now());
-            if hopeless || left.is_zero() || caller::wait(pace.pause.min(left)) {
+            if hopeless || left < pace.pause * 2 || caller::wait(pace.pause) {
                 return halt;
             }
         }
@@ -144,24 +138,17 @@ impl Halt {
     ) {
         found.sort_by(|a, b| b.cmp(a));
         for (_, id, at) in found {
-            let (times, _) = self.interrupted.get(&id).copied().unwrap_or_default();
-            let why = if times >= MOST {
-                format!("it still works after {times} interrupts")
-            } else {
-                match api.interrupt(&id, until.min(Instant::now() + pace.interrupt)) {
-                    Ok(()) => {
-                        self.interrupted.insert(id.clone(), (times + 1, at));
-                        "interrupted, and not seen idle since".to_owned()
-                    }
-                    Err(failure) if failure.answered() => {
-                        format!("not interrupted: {}", failure.describe())
-                    }
-                    Err(failure) => {
-                        self.interrupted.insert(id.clone(), (times, at));
-                        format!("perhaps interrupted: {}", failure.describe())
-                    }
+            let sent = api.interrupt(&id, until.min(Instant::now() + pace.interrupt));
+            let why = match &sent {
+                Ok(()) => "interrupted, and not seen idle since".to_owned(),
+                Err(failure) if failure.answered() => {
+                    format!("not interrupted: {}", failure.describe())
                 }
+                Err(failure) => format!("perhaps interrupted: {}", failure.describe()),
             };
+            if !sent.is_err_and(|failure| failure.answered()) {
+                self.interrupted.insert(id.clone(), at);
+            }
             self.working.insert(id, why);
         }
     }
@@ -170,9 +157,9 @@ impl Halt {
     fn expect(&mut self, api: &Api, live: &BTreeMap<String, Turn>, pace: &Pace, until: Instant) {
         for (id, sent) in std::mem::take(&mut self.due) {
             let took = |at: u64| at.saturating_add(SKEW_MS) >= sent;
-            let shown = live.get(&id).filter(|t| t.state != STARTING);
+            let shown = live.get(&id);
             // One sent blind, at 0, may have come before the turn.
-            let stopped = self.interrupted.get(&id).is_some_and(|(_, at)| *at > 0);
+            let stopped = self.interrupted.get(&id).is_some_and(|at| *at > 0);
             if stopped || shown.is_some_and(|t| t.works() || took(t.at)) {
                 continue;
             }

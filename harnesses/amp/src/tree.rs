@@ -1,29 +1,16 @@
 //! Whose the threads are that work now. One that Amp leads back to a thread of this session's is one of its helpers. One
 //! whose way up ends elsewhere is not. For any other it cannot be told, which is never taken for either.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::collections::BTreeMap;
+use std::time::Instant;
 
 use crate::STARTING;
-use crate::api::{Api, Failure, Meta, Turn};
+use crate::api::{Api, Failure, Turn};
 use crate::halt::Pace;
 use crate::time;
 
-/// How old a thread is before Amp's word that nothing started it is kept.
-const YOUNG_MS: u64 = 60_000;
 /// How long a thread that has never reported is taken to be starting. After that it will not.
-pub(crate) const START_MS: u64 = 600_000;
-/// How many threads are asked for at once.
-const AT_ONCE: usize = 16;
-
-/// What Amp said is above a thread.
-enum Above {
-    /// The thread that started it, which never changes.
-    Thread(String),
-    Nothing,
-    /// It did not say: why not.
-    Unread(String),
-}
+const START_MS: u64 = 600_000;
 
 /// Whose a thread is.
 pub(crate) enum Whose {
@@ -42,31 +29,28 @@ pub(crate) type Live = (BTreeMap<String, Turn>, Unsure);
 
 #[derive(Default)]
 pub(crate) struct Tree {
-    above: BTreeMap<String, Above>,
-    /// When to ask again for what may change, and how often it was asked for.
-    again: BTreeMap<String, (Instant, u32)>,
+    /// The thread that started each, if one of the account's did. It never changes.
+    above: BTreeMap<String, Option<String>>,
+    /// The threads of which Amp did not say, and why not.
+    unread: BTreeMap<String, String>,
     /// The threads that had yet to report when the plain list was last read.
     starting: BTreeMap<String, Turn>,
 }
 
 impl Tree {
-    /// Asks anew for all that may change, at the start of a command.
-    pub(crate) fn forget(&mut self) {
-        for id in std::mem::take(&mut self.again).keys() {
-            self.above.remove(id);
-        }
-    }
-
     /// The account's threads that work, those that are starting, and those whose turn ended so short a time ago that its
     /// report may still be on its way. The way up from each has been asked for.
     pub(crate) fn live(&mut self, api: &Api, pace: &Pace, until: Instant) -> Result<Live, Failure> {
         let mut live = api.live(until)?;
+        // What works is interrupted after all this, so no part of it may take all the time left.
+        let brief = || {
+            let left = until.saturating_duration_since(Instant::now());
+            Instant::now() + pace.ask.min(left / 2)
+        };
         let now = time::now();
         let mut unsure = Unsure::new();
-        // The live list has a thread from its first report on, the plain list, which trails, before that. What works is
-        // interrupted after this, so it never takes all the time left.
-        let left = until.saturating_duration_since(Instant::now());
-        match api.threads(None, Instant::now() + pace.ask.min(left / 2)) {
+        // The live list has a thread from its first report on, the plain list, which trails, before that.
+        match api.threads(None, brief()) {
             Ok(list) => {
                 self.starting.clear();
                 for meta in list.items {
@@ -75,10 +59,9 @@ impl Tree {
                         let state = STARTING.to_owned();
                         self.starting.insert(meta.id.clone(), Turn { state, at });
                     }
-                    // A parent stays the parent when it is deleted, though Amp then gives none.
-                    if !matches!(self.above.get(&meta.id), Some(Above::Thread(_))) {
-                        self.note(&meta.id, up(&meta));
-                    }
+                    // Amp gives no parent once that is deleted.
+                    let above = self.above.entry(meta.id).or_default();
+                    *above = meta.parent.or(above.take());
                 }
             }
             Err(failure) => {
@@ -92,55 +75,41 @@ impl Tree {
         live.retain(|_, turn| {
             turn.works() || turn.state == "idle" && u128::from(now.abs_diff(turn.at)) < quiet
         });
-        self.learn(api, live.keys(), until.min(Instant::now() + pace.ask));
+        self.learn(api, live.keys(), brief());
         Ok((live, unsure))
     }
 
-    /// Asks Amp for the way up from each of `ids`, as far as it is not known. What Amp did not say is asked for again
-    /// after 1 s, then 2 s, and so on to 32 s.
+    /// Asks Amp for the way up from each of `ids`, as far as it is not known. A thread it said nothing of before is asked
+    /// for last, so that one with no answer keeps no other from its own for long.
     pub(crate) fn learn<'a>(
         &mut self,
         api: &Api,
         ids: impl Iterator<Item = &'a String>,
         until: Instant,
     ) {
-        let now = Instant::now();
-        for (id, _) in self.again.iter().filter(|(_, (at, _))| *at <= now) {
-            self.above.remove(id);
-        }
         let ids: Vec<_> = ids.collect();
-        loop {
-            let next = ids.iter().filter_map(|id| self.walk(id, |_| false).err());
-            let ask: Vec<_> = next.collect::<BTreeSet<_>>().into_iter().collect();
-            if ask.is_empty() {
-                return;
-            }
-            for some in ask.chunks(AT_ONCE) {
-                let told: Vec<_> = std::thread::scope(|scope| {
-                    let ask = |id| scope.spawn(move || api.glance(id, until));
-                    let asked: Vec<_> = some.iter().map(String::as_str).map(ask).collect();
-                    asked.into_iter().map(|one| one.join().ok()).collect()
-                });
-                for (id, told) in some.iter().zip(told) {
-                    let unread = |why| (Above::Unread(why), false);
-                    let told = told
-                        .map(|told| told.map_or_else(|f| unread(f.describe()), |meta| up(&meta)));
-                    self.note(id, told.unwrap_or_else(|| unread("not asked".to_owned())));
+        let mut before = std::mem::take(&mut self.unread);
+        while Instant::now() < until {
+            let unknown = ids.iter().filter_map(|id| self.walk(id, |_| false).err());
+            let Some(id) = unknown.min_by_key(|id| before.contains_key(id)) else {
+                break;
+            };
+            before.remove(&id);
+            match api.glance(&id, until) {
+                Ok(meta) => {
+                    self.above.insert(id, meta.parent);
+                }
+                // One that the key cannot read is not this session's: that runs its threads as the key's owner.
+                Err(Failure::Status(404, _)) => {
+                    self.above.insert(id, None);
+                }
+                Err(failure) => {
+                    self.unread.insert(id, failure.describe());
                 }
             }
         }
-    }
-
-    /// Keeps what is above `id`, for good or until it is time to ask again.
-    fn note(&mut self, id: &str, (above, keep): (Above, bool)) {
-        if keep {
-            self.again.remove(id);
-        } else {
-            let tries = self.again.get(id).map_or(0, |(_, tries)| *tries);
-            let at = Instant::now() + Duration::from_secs(1 << tries.min(5));
-            self.again.insert(id.to_owned(), (at, tries + 1));
-        }
-        self.above.insert(id.to_owned(), above);
+        before.append(&mut self.unread);
+        self.unread = before;
     }
 
     /// Whose `id` is: that of the nearest thread that `is` accepts from it upwards, itself included.
@@ -158,20 +127,13 @@ impl Tree {
                 return Ok(Whose::Ours(at.to_owned(), way.len() - 1));
             }
             match self.above.get(at) {
-                None => return Err(at.to_owned()),
-                Some(Above::Unread(why)) => return Ok(Whose::Unsure(format!("{at}: {why}"))),
-                Some(Above::Thread(parent)) if !way.contains(&parent.as_str()) => way.push(parent),
-                Some(Above::Thread(_) | Above::Nothing) => return Ok(Whose::Others),
+                Some(Some(parent)) if !way.contains(&parent.as_str()) => way.push(parent),
+                Some(_) => return Ok(Whose::Others),
+                None => match self.unread.get(at) {
+                    Some(why) => return Ok(Whose::Unsure(format!("{at}: {why}"))),
+                    None => return Err(at.to_owned()),
+                },
             }
         }
     }
-}
-
-/// What `meta` says is above its thread, and whether that stays so.
-fn up(meta: &Meta) -> (Above, bool) {
-    if let Some(parent) = &meta.parent {
-        return (Above::Thread(parent.clone()), true);
-    }
-    let old = |at: u64| time::now() > at.saturating_add(YOUNG_MS);
-    (Above::Nothing, meta.created.is_some_and(old))
 }
