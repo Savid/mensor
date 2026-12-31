@@ -44,7 +44,7 @@ jobs:
           needs mensor 'harnesses/(tty|kit)/|(?!harnesses/|docs/|[^/]+\.md$|LICENSE|Dockerfile|\.dockerignore)'
           needs harnesses "$all|deny\.toml|rustfmt\.toml|harnesses/|shared/"
           needs desktop "$all|harnesses/(desktop|kit)/"
-          needs macos 'harnesses/desktop/macos/.*\.(swift|sh)|harnesses/(kit|tty)/|rust-toolchain|shared/coalition/|crates/hand-host/(Cargo\.toml|src/capabilities/(commands|capture))|crates/mensor/src/lib\.rs'
+          needs macos 'harnesses/desktop/(macos/.*\.(swift|sh|plist)|src/|tests/.*\.(rs|swift)|Cargo\.toml)|harnesses/(kit|tty)/|rust-toolchain|shared/coalition/|crates/hand-host/(Cargo\.toml|src/capabilities/(commands|capture))|crates/mensor/src/lib\.rs'
           needs android "$all|harnesses/(android|kit)/"
           needs cloudflare "$all|\.node-version|crates/(protocol|mind|hand|model|api|object|cloudflare)/"
           needs postgres "$all|crates/(protocol|mind|mind-host|store-postgres|mensor)/"
@@ -121,9 +121,9 @@ jobs:
       - uses: ./.github/actions/setup-rust
       - run: make test-desktop
 
-  # The hand's commands, over real launchd jobs, and the Swift helper, without
-  # screen or input permissions. GitHub is short of Macs, and cancels a job
-  # that gets none in 15 minutes: only a change to either waits for one.
+  # The hand's commands, over real launchd jobs, and the harnesses, with
+  # desktop-harness on the runner's own screen. GitHub is short of Macs, and
+  # cancels a job that gets none in 15 minutes: only a change to these waits.
   macos:
     needs: changes
     if: contains(needs.changes.outputs.jobs, 'macos')
@@ -142,6 +142,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: make test-macos
+      - run: make test-macos-screen
       # The tests that need sudo.
       - run: cargo test -p coalition -p mensor-hand-host -p harness-kit --locked -- --ignored refuses
 

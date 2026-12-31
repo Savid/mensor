@@ -8,12 +8,12 @@ pub(super) fn policy() -> Spec {
     )
     .field(Field::choice(
         "backend",
-        "wayland uses the user portal. mutter-test requires an isolated Docker or KVM lab. macos uses the installed desktop-macos transport beside the resolved harness executable.",
+        "wayland uses the user portal. mutter-test requires an isolated Docker or KVM lab. macos needs desktop-harness.app beside this program.",
         &["wayland", "x11", "mutter-test", "hyprland", "sway", "macos"],
     ))
     .field(Field::line(
         "screen_lock",
-        "Absolute cooperative lock path, defaults to desktop.lock in XDG_RUNTIME_DIR.",
+        "Absolute cooperative lock path, defaults to desktop.lock in XDG_RUNTIME_DIR, or on a Mac in the user's temporary folder.",
         1,
         1024,
     ))

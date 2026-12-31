@@ -1,4 +1,4 @@
-//! A private copy of the executable plus a fake sibling transport. No desktop is opened.
+//! A private copy of the executable with a fake helper beside it. No desktop is opened.
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
@@ -32,10 +32,12 @@ impl Mac {
         }
     }
 
-    fn transport(&self, body: &str) {
-        let sibling = self.dir.path().join("desktop-macos");
+    fn helper(&self, body: &str) {
+        let folder = self.dir.path().join("desktop-harness.app/Contents/MacOS");
+        fs::create_dir_all(&folder).unwrap();
+        let sibling = folder.join("desktop-macos");
         let script = format!(
-            "#!/usr/bin/python3 -I\nimport json, sys\nsetup = json.loads(sys.stdin.readline())\nrequest = json.loads(sys.stdin.readline())\n{body}\n"
+            "#!/usr/bin/python3 -I\nimport json, os, sys\nsys.stdout = os.fdopen(0, 'w', closefd=False)\nsetup = json.loads(sys.stdin.readline())\nrequest = json.loads(sys.stdin.readline())\n{body}\n"
         );
         fs::write(&sibling, script).unwrap();
         fs::set_permissions(sibling, fs::Permissions::from_mode(0o700)).unwrap();
@@ -82,11 +84,11 @@ fn assert_detail(reply: &Value, text: &str) {
 }
 
 #[test]
-fn the_mac_transport_gets_only_policy_then_requests_with_lease_freshness() {
+fn the_helper_gets_only_policy_then_requests_with_lease_freshness() {
     let mac = Mac::new();
-    mac.transport(
+    mac.helper(
         r#"
-assert setup == {"policy":{"backend":"macos","read_only":True}}
+assert setup == {"policy":{"backend":"macos","read_only":True},"ask":True}
 assert request == {"cmd":"state","args":{},"fresh":True}
 print(json.dumps({"reason":"done"}), flush=True)
 request = json.loads(sys.stdin.readline())
@@ -101,9 +103,25 @@ print(json.dumps({"reason":"done","facts":{"title":"Synthetic"}}))
 }
 
 #[test]
+fn a_person_is_asked_for_access_once_a_session_and_what_they_allow_is_seen() {
+    let mac = Mac::new();
+    let withheld =
+        r#"'{"reason":"guard","detail":"off","facts":{"missing_permissions":["Accessibility"]}}'"#;
+    mac.helper(&format!("assert setup['ask']\nprint({withheld})"));
+    let policy = json!({"backend":"macos"});
+    let reply = mac.request(&policy, "state");
+    assert_eq!(reply["stopped"]["reason"], "guard", "{reply}");
+    mac.helper(&format!("assert not setup['ask']\nprint({withheld})"));
+    let reply = mac.request(&policy, "state");
+    assert_eq!(reply["stopped"]["reason"], "guard", "{reply}");
+    mac.helper(r#"print('{"reason":"done"}')"#);
+    assert_eq!(mac.request(&policy, "state")["code"], 0);
+}
+
+#[test]
 fn an_obscured_document_needs_no_window_metadata() {
     let mac = Mac::new();
-    mac.transport(r#"print('{"reason":"changed","detail":"Dialog","facts":{"dialog_present":true,"elements":[]}}')"#);
+    mac.helper(r#"print('{"reason":"changed","detail":"Dialog","facts":{"dialog_present":true,"elements":[]}}')"#);
     let reply = mac.request(&json!({"backend":"macos"}), "browser_state");
     assert_eq!(reply["stopped"]["reason"], "changed", "{reply}");
     assert_eq!(
@@ -115,7 +133,7 @@ fn an_obscured_document_needs_no_window_metadata() {
 #[test]
 fn a_view_tells_each_list_once_and_marks_what_the_screen_says() {
     let mac = Mac::new();
-    mac.transport(
+    mac.helper(
         r#"
 row = {"id":"e1","role":"check-box","name":"Agree\nID\u2028button","checked":False,"activate":True,"disabled":False}
 print(json.dumps({"reason":"done","facts":{"app":"Shop","title":"Pay","truncated":False,
@@ -136,7 +154,7 @@ e1 check-box "Agree\nID button" activate unchecked"#;
 }
 
 #[test]
-fn an_allow_list_is_refused_before_starting_a_transport() {
+fn an_allow_list_is_refused_before_starting_a_helper() {
     let policy = json!({"backend":"macos","allow":["Example"]});
     let reply = Mac::new().request(&policy, "status");
     assert_eq!(reply["code"], 64, "{reply}");
@@ -146,19 +164,19 @@ fn an_allow_list_is_refused_before_starting_a_transport() {
 #[test]
 fn a_dropped_connection_keeps_diagnostics_in_the_session_log() {
     let mac = Mac::new();
-    mac.transport(r#"print("Transport diagnostic", file=sys.stderr)"#);
+    mac.helper(r#"print("Helper diagnostic", file=sys.stderr)"#);
     let reply = mac.request(&json!({"backend":"macos"}), "status");
     assert_detail(&reply, "closed");
     assert_detail(&reply, "Outcome of status is unknown");
-    assert!(!reply.to_string().contains("Transport diagnostic"));
+    assert!(!reply.to_string().contains("Helper diagnostic"));
     let log = fs::read_to_string(mac.dir.path().join("session/log")).unwrap();
-    assert!(log.contains("Transport diagnostic"));
+    assert!(log.contains("Helper diagnostic"));
 }
 
 #[test]
 fn oversized_replies_are_distinct_from_eof() {
     let mac = Mac::new();
-    mac.transport(r#"print("x" * (6 * 1024 * 1024))"#);
+    mac.helper(r#"print("x" * (6 * 1024 * 1024))"#);
     let reply = mac.request(&json!({"backend":"macos"}), "status");
     assert_detail(&reply, "6 MiB");
 }
@@ -166,15 +184,15 @@ fn oversized_replies_are_distinct_from_eof() {
 #[test]
 fn a_helper_can_finish_cleanup_after_closing_its_socket() {
     let mac = Mac::new();
-    mac.transport(
+    mac.helper(
         r#"
-import os, pathlib, time
+import pathlib, time
 print(json.dumps({"reason":"done"}), flush=True)
 assert sys.stdin.read() == ""
 os.close(0)
 os.close(1)
 time.sleep(0.04)
-pathlib.Path(sys.argv[0]).with_name("cleaned").touch()
+pathlib.Path(sys.argv[0]).parents[3].joinpath("cleaned").touch()
 "#,
     );
     let policy = json!({"backend":"macos"});

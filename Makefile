@@ -131,7 +131,7 @@ test-mensor-harness: ## mensor-harness running a real mensor deployment with a t
 	cargo test --locked -p mensor-harness --test serve -- --ignored
 
 .PHONY: test-macos
-test-macos: test-macos-commands test-macos-harnesses ## What needs a Mac: the hand's commands, harness-kit and tty-harness on it, and desktop-harness's display-free Swift tests
+test-macos: test-macos-commands test-macos-harnesses ## What needs a Mac: the hand's commands, and harness-kit, tty-harness and desktop-harness on it, with no display
 	xcrun swiftc --version
 	harnesses/desktop/macos/build.sh target/macos
 
@@ -145,8 +145,14 @@ test-macos-commands:
 
 .PHONY: test-macos-harnesses
 test-macos-harnesses:
-	cargo clippy -p harness-kit -p tty-harness --all-targets --locked -- -D warnings
-	cargo test -p harness-kit -p tty-harness --locked
+	cargo clippy -p harness-kit -p tty-harness -p desktop-harness --all-targets --locked -- -D warnings
+	cargo test -p harness-kit -p tty-harness -p desktop-harness --locked
+
+.PHONY: test-macos-screen
+test-macos-screen: ## desktop-harness on the screen of a disposable Mac, such as CI's, whose privacy settings it changes with sudo
+	harnesses/desktop/macos/build.sh target/macos
+	DESKTOP_HARNESS_APP="$(CURDIR)/target/macos/desktop-harness.app" \
+	  cargo test -p desktop-harness --locked --test live -- --ignored --nocapture
 
 .PHONY: test-desktop
 test-desktop: ## Exercise desktop-harness on disposable Wayland and X11 desktops in Docker

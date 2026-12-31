@@ -86,6 +86,7 @@ struct Tests {
             _ = try Keyboard.chunks("e" + String(repeating: "\u{301}", count: 16))
         }
         let desktop = Desktop([:])
+        desktop.gone = { false }
         var posted = 0
         let partial = try await desktop.insert(String(repeating: "x", count: 17), submit: true, focused: { true }) { _, units in
             precondition(units?.count == 16)
@@ -106,6 +107,14 @@ struct Tests {
             posted += 1
         }
         precondition(changed["reason"] as? String == "changed" && posted == 2)
+        desktop.gone = { posted == 4 }
+        let left = try await desktop.insert(String(repeating: "x", count: 100), submit: true, focused: { true }) { _, units in
+            precondition(units?.count == 16)
+            posted += 1
+        }
+        let typed = left["facts"] as! Object
+        precondition(left["reason"] as? String == "bound" && posted == 4)
+        precondition(typed["characters_sent"] as? Int == 32 && typed["submitted"] as? Bool == false)
         do {
             _ = try await boundedCapture(until: .now + .milliseconds(10)) {
                 try await Task.sleep(for: .seconds(2))
@@ -148,6 +157,14 @@ struct Tests {
                 precondition(panel.owner == owner && blocked.windows.count == 1)
             }
         }
+        func refused(_ app: String?, _ program: String, regular: Bool) -> Bool {
+            Protected.why(app: app, program: program, regular: regular) != nil
+        }
+        precondition(refused("com.apple.systempreferences", "/System/Applications/System Settings.app/Contents/MacOS/System Settings", regular: true))
+        precondition(refused(nil, "/System/Library/CoreServices/NewPrompt.app/Contents/MacOS/NewPrompt", regular: false))
+        precondition(refused(nil, "", regular: true))
+        precondition(!refused("com.apple.TextEdit", "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit", regular: true))
+        precondition(!refused("org.example.menu", "/Applications/Menu.app/Contents/MacOS/Menu", regular: false))
         let allowed = Desktop.decodeSurface([overlay, front]) { $0 == 2 ? "com.apple.notificationcenterui" : "fixture" }
         let windows = try allowed.checked()
         precondition(windows.count == 1)

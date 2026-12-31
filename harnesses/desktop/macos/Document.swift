@@ -254,6 +254,7 @@ extension Desktop {
             throw Refusal("Link, document or visible target changed. No input sent.")
         }
         guard ContinuousClock.now < requestDeadline else { throw Refusal("Link check timed out") }
+        try wanted()
         return try acknowledged(AXUIElementPerformAction(target.node, kAXPressAction as CFString))
     }
 }

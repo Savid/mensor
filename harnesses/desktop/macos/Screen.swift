@@ -180,6 +180,10 @@ enum Keyboard {
         return chunks
     }
 
+    // Not where the hardware's events come in, `cghidEventTap`: what is posted there counts as the
+    // use of a keyboard or mouse, so nobody could tell that a person took over.
+    static func post(_ event: CGEvent) { event.post(tap: .cgSessionEventTap) }
+
     static func tap(_ code: CGKeyCode, _ flags: CGEventFlags = [], text: [UInt16]? = nil) throws {
         guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
               let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
@@ -188,7 +192,7 @@ enum Keyboard {
         for event in [down, up] {
             event.flags = flags
             if let text { event.keyboardSetUnicodeString(stringLength: text.count, unicodeString: text) }
-            event.post(tap: .cghidEventTap)
+            Self.post(event)
         }
     }
 }
@@ -281,6 +285,7 @@ extension Desktop {
         for index in 0..<(chunks.count + (submit ? 1 : 0)) {
             let enter = index == chunks.count
             if enter { await events.settle(since: beforeInput, milliseconds: 90) }
+            guard !gone() else { return stopped("bound", "Nobody waits any more.") }
             let ready = ContinuousClock.now < requestDeadline && focused()
             guard .now < requestDeadline else { return stopped("bound", "Insert deadline reached.") }
             guard ready else {
@@ -340,7 +345,11 @@ extension Desktop {
         if ["key", "page"].contains(cmd), !focused() { return try await changed() }
         let live = try surface()
         let rows = try live.checked()
-        guard .now < requestDeadline else { return reply(["input_sent": false], "bound", "Input deadline reached.") }
+        try Protected.check(typing ? previous.front.map { [$0.pid] } ?? []
+            : live.stack.covering(previous.point(args)).map(\.pid))
+        guard .now < requestDeadline, !gone() else {
+            return reply(["input_sent": false], "bound", "Nobody waits any more, or the deadline was reached. No input sent.")
+        }
         beforeInput = events.revision
         switch cmd {
         case "key", "page":
@@ -381,19 +390,19 @@ extension Desktop {
                     if index > 0 {
                         guard let latest = try? surface(), let rows = try? latest.checked(),
                               foreground(rows) == previous.front, regularOwner == previous.desktopOwner,
-                              (try? latest.stack.covering(pt)) == stack else {
+                              (try? latest.stack.covering(pt)) == stack, !gone() else {
                             return reply(["sent": cmd, "button": button, "double": false], "changed",
                                          "Target changed after first click. Second click withheld.")
                         }
                     }
                     for e in pair {
                         e.setIntegerValueField(.mouseEventClickState, value: Int64(index + 1))
-                        e.post(tap: .cghidEventTap)
+                        Keyboard.post(e)
                     }
                 }
                 return await after(["sent": cmd, "button": button, "double": twice])
             } else if cmd == "move" {
-                try event(.mouseMoved).post(tap: .cghidEventTap)
+                Keyboard.post(try event(.mouseMoved))
             } else {
                 let dir = args["direction"] as? String
                 let ticks = Int32(args["ticks"] as? Int ?? 3)
@@ -401,9 +410,9 @@ extension Desktop {
                     wheel1: dir == "up" ? ticks : dir == "down" ? -ticks : 0,
                     wheel2: dir == "left" ? ticks : dir == "right" ? -ticks : 0, wheel3: 0)
                     else { throw CocoaError(.featureUnsupported) }
-                try event(.mouseMoved).post(tap: .cghidEventTap)
+                Keyboard.post(try event(.mouseMoved))
                 scroll.location = pt
-                scroll.post(tap: .cghidEventTap)
+                Keyboard.post(scroll)
             }
         }
         return await after(["sent": cmd])

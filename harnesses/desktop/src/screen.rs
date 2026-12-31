@@ -23,7 +23,10 @@ impl Screen {
             .text("screen_lock")
             .map(PathBuf::from)
             .or_else(|| {
-                std::env::var_os("XDG_RUNTIME_DIR").map(|s| PathBuf::from(s).join("desktop.lock"))
+                let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+                // On a Mac this is a folder of the user's own.
+                let own = || cfg!(target_os = "macos").then(std::env::temp_dir);
+                Some(runtime.or_else(own)?.join("desktop.lock"))
             })
             .filter(|p| p.is_absolute())
             .ok_or("set an absolute screen_lock or XDG_RUNTIME_DIR")?;

@@ -16,6 +16,8 @@ struct Desktop {
     policy: Value,
     screen: Option<Screen>,
     bridge: Option<Bridge>,
+    /// Whether a person was asked for the access that macOS withholds: once a session.
+    asked: bool,
 }
 
 #[derive(Deserialize)]
@@ -208,7 +210,7 @@ impl Desktop {
 
     fn request(&mut self, cmd: &str, args: &Args, fresh: bool) -> Result<Answer, String> {
         if self.bridge.is_none() {
-            self.bridge = Some(Bridge::start(&self.policy)?);
+            self.bridge = Some(Bridge::start(&self.policy, !self.asked)?);
         }
         let bridge = self.bridge.as_mut().ok_or("desktop helper unavailable")?;
         // Only the Linux portal may wait for an interactive capture grant.
@@ -252,6 +254,7 @@ that activate opened is still open: answer it first.";
             policy: policy.to_value(),
             screen,
             bridge: None,
+            asked: false,
         })
     }
 
@@ -272,6 +275,9 @@ that activate opened is still open: answer it first.";
                 Reply::refused("Set backend in the startup policy first.")
             };
         };
+        if cfg!(target_os = "macos") && self.policy["backend"] != "macos" {
+            return Reply::refused("A Mac has only the macos backend");
+        }
         if self.policy["backend"] == "macos"
             && self.policy["allow"]
                 .as_array()
@@ -295,6 +301,12 @@ that activate opened is still open: answer it first.";
         };
         let result = self.request(command, args, fresh);
         match result {
+            Ok(answer) if answer.facts.contains_key("missing_permissions") => {
+                // Only a helper that starts later is sure to see what a person then allows.
+                self.asked = true;
+                self.release(true);
+                answer.reply()
+            }
             Ok(answer) => {
                 if !(fresh
                     && (command == "status"

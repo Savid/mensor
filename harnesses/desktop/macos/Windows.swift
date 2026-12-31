@@ -63,7 +63,7 @@ extension Desktop {
             guard ContinuousClock.now < deadline,
                   let target = observed.first(where: { $0.id == id }),
                   let prior = buttons[id], let button = target.closeButton(until: deadline), CFEqual(button, prior),
-                  (try? windows())?.contains(target) == true, ContinuousClock.now < deadline else { break }
+                  (try? windows())?.contains(target) == true, ContinuousClock.now < deadline, !gone() else { break }
             pending = [id]
             // Closing the last window can terminate the app before AX replies.
             // Verify disappearance even then, but never send a second press.

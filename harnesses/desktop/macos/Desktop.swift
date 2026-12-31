@@ -29,7 +29,13 @@ struct Window: Equatable {
 @MainActor
 final class Desktop {
     let policy: Object
+    private var ask: Bool
     let events = Observation()
+    // Whether nobody waits for the request under way, by the daemon's word: see `Gone` in bridge.rs.
+    var gone: () -> Bool = {
+        var end = pollfd(fd: 1, events: Int16(POLLIN), revents: 0)
+        return poll(&end, 1, 0) == 1
+    }
     var requestDeadline = ContinuousClock.now + .seconds(15)
     var baseline: UInt64 = 0
     var beforeInput: UInt64 = 0
@@ -45,7 +51,10 @@ final class Desktop {
     var readOnly: Bool { policy["read_only"] as? Bool == true }
     var images: Bool { policy["no_images"] as? Bool != true }
 
-    init(_ policy: Object) { self.policy = policy }
+    init(_ policy: Object, ask: Bool = false) {
+        self.policy = policy
+        self.ask = ask
+    }
 
     func resetTargets() {
         controls.removeAll()
@@ -132,7 +141,7 @@ final class Desktop {
             } else if text == nil, first != front || baseline != revision {
                 return reply(try state(), "changed", "Desktop activity observed")
             }
-            guard ContinuousClock.now < end else { break }
+            guard ContinuousClock.now < end, !gone() else { break }
             // Some apps omit AX notifications. Bound the fallback to this request.
             await events.next(since: revision, until: min(end, .now + .milliseconds(400)))
         } while true
@@ -145,6 +154,11 @@ final class Desktop {
         return result
     }
 
+    /// Asked right before anything is done, as what comes first can take a while.
+    func wanted() throws {
+        guard !gone() else { throw Refusal("Nobody waits for this any more") }
+    }
+
     func focus(_ args: Object) async throws -> Object {
         guard let id = args["window"] as? String, let target = listed.first(where: { $0.id == id }),
               let app = NSRunningApplication(processIdentifier: target.pid) else {
@@ -154,12 +168,14 @@ final class Desktop {
         guard siblings.contains(target) else { throw Refusal("Window changed. Check state.") }
         // Activating an app brings back the window it had in front, so raise this one first.
         if siblings.count > 1 {
-            guard let window = target.accessible(until: requestDeadline),
-                  AXUIElementPerformAction(window, kAXRaiseAction as CFString) == .success else {
+            let window = target.accessible(until: requestDeadline)
+            try wanted()
+            guard let window, AXUIElementPerformAction(window, kAXRaiseAction as CFString) == .success else {
                 throw Refusal("Cannot tell this window from the app's others. Click it in a screenshot.")
             }
         }
         reset()
+        try wanted()
         guard app.activate(options: []) else { throw Refusal("App declined focus") }
         var result = await after(["sent": "focus"])
         if (try? current()) != target {
@@ -231,6 +247,7 @@ final class Desktop {
                   }) else { throw Refusal("No permitted browser for this URL") }
             reset()
             _ = try windows()
+            try wanted()
             _ = try await workspace.open([url], withApplicationAt: app, configuration: config)
             facts["app"] = chosen
             facts["navigation"] = "submitted"
@@ -239,6 +256,7 @@ final class Desktop {
             guard let app = apps[id] else { throw Refusal("App outside startup policy") }
             reset()
             _ = try windows()
+            try wanted()
             _ = try await workspace.openApplication(at: app, configuration: config)
         }
         if let expected = facts["app"] as? String {
@@ -316,6 +334,7 @@ final class Desktop {
         let inspect = ["state", "look", "browser_state", "wait", "screenshot"].contains(cmd)
         let action = !readOnly && !["status", "apps"].contains(cmd)
         let watching = inspect || action
+        if watching, let answer = withheld() { return answer }
         if watching { await events.start(visual: images, until: requestDeadline) }
         beforeInput = events.revision
         defer {
@@ -351,6 +370,25 @@ final class Desktop {
             if fresh { stopObserving() }
             throw error
         }
+    }
+
+    // The dialogs outlive the request, so nothing waits for them.
+    private func withheld() -> Object? {
+        var missing: [String] = []
+        if !AXIsProcessTrusted() {
+            missing.append("Accessibility")
+            if ask { _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) }
+        }
+        if images && !CGPreflightScreenCaptureAccess() {
+            missing.append("Screen Recording")
+            if ask { DispatchQueue.global().async { CGRequestScreenCaptureAccess() } }
+        }
+        ask = false
+        guard !missing.isEmpty else { return nil }
+        return reply(["missing_permissions": missing, "human_action_required": true, "input_sent": false], "guard",
+                     "macOS withholds \(missing.joined(separator: " and ")) from desktop-harness. A person allows it in " +
+                         "System Settings, Privacy & Security. If it is on there already, desktop-harness was rebuilt: " +
+                         "remove its entry with - and add desktop-harness.app again.")
     }
 
     // NSScreen keeps the count from when the helper started.
@@ -395,6 +433,7 @@ final class Desktop {
         default: break
         }
         guard !readOnly else { throw Refusal("Read-only session") }
+        try wanted()
         switch cmd {
         case "launch", "navigate": return try await open(cmd, args)
         case "focus": return try await focus(args)
@@ -417,11 +456,15 @@ final class Desktop {
 @main
 struct Helper {
     @MainActor static func main() async {
+        guard Own.answersForItself() else {
+            FileHandle.standardError.write(Data("macOS would hold another program responsible for this one\n".utf8))
+            exit(1)
+        }
         guard let line = readLine(), let setup = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? Object,
               let policy = setup["policy"] as? Object, policy["backend"] as? String == "macos" else { return }
-        guard setup.count == 1,
+        guard let ask = setup["ask"] as? Bool, setup.count == 2,
               AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.10) == .success else { return }
-        let desktop = Desktop(policy)
+        let desktop = Desktop(policy, ask: ask)
         while let line = await Task.detached(operation: { readLine() }).value {
             // ScreenCaptureKit can stall indefinitely on service disconnect.
             let watchdog = DispatchWorkItem { exit(1) }
@@ -444,7 +487,8 @@ struct Helper {
             }
             guard var data = try? JSONSerialization.data(withJSONObject: answer) else { break }
             data.append(10)
-            do { try FileHandle.standardOutput.write(contentsOf: data) } catch { break }
+            // It is asked and answers on one socket. Standard output is the end that `gone` looks at.
+            do { try FileHandle.standardInput.write(contentsOf: data) } catch { break }
         }
     }
 }
