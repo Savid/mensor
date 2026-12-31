@@ -102,7 +102,6 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
             "moves" => ("", "form.user.focus()", ""),
             "alerts" => ("", "", "alert('Wrong password'); return false"),
             "asks" => ("alert('Caps lock?')", "", "return false"),
-            "sends" => ("form.submit()", "", ""),
             _ => ("", "", ""),
         };
         let buttons = [
@@ -1497,10 +1496,57 @@ fn a_secret_does_not_stay_in_a_field() {
     assert!(refused.stopped.detail.contains("another tab"));
     h.ok("tab", json!({"id": "t1"}));
     h.expect(Reason::Done, "dialog", json!({}));
-    // One the page sends by itself is as good as sent.
-    let given = h.asked(port, "/login?sends");
-    let sent = h.expect(Reason::Done, "fill", given);
-    assert!(sent.view.contains("heading \"In\""), "{}", sent.view);
+}
+
+#[test]
+fn a_page_that_goes_before_enter_is_not_said_to_have_sent_the_secret() {
+    needs_chromium();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Each goes as something is typed, and holds up its scripts until the next page is there to take its place.
+    serve_on(listener, |_, path| {
+        let held = "const got = new XMLHttpRequest(); got.open('GET', '/slow', false); got.send()";
+        let page = |on: &str, goes: &str| {
+            format!(
+                "<input type=\"password\" aria-label=\"Pass\" {on}=\"if (value && (!event.key || event.key == 'Enter')) \
+                 {{ location = {goes}; {held} }}\">"
+            )
+        };
+        let body = match path {
+            "/leaves" => page("oninput", "'/next'"),
+            "/sends" => page("oninput", "'/next?pass=' + encodeURIComponent(value)"),
+            "/enters" => page("onkeydown", "'/next?pass=' + encodeURIComponent(value)"),
+            "/slow" => {
+                std::thread::sleep(Duration::from_millis(150));
+                String::new()
+            }
+            _ => "<h1>Next</h1>".to_owned(),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let mut h = Harnessed::new(json!({"secrets": true}));
+    let mut said = Vec::new();
+    for (path, reason, why) in [
+        ("/leaves", Reason::Changed, "before Enter was pressed"),
+        ("/sends", Reason::Changed, "before Enter was pressed"),
+        ("/enters", Reason::Done, ""),
+    ] {
+        let given = h.asked(port, path);
+        let filled = h.expect(reason, "fill", given);
+        assert!(
+            filled.view.contains("heading \"Next\""),
+            "{path}: {}",
+            filled.view
+        );
+        let detail = &filled.stopped.detail;
+        assert!(detail.contains(why), "{path}: {detail}");
+        assert_eq!(detail.is_empty(), why.is_empty(), "{path}: {detail}");
+        said.push(filled);
+    }
+    say_no_secret(&said);
 }
 
 #[test]

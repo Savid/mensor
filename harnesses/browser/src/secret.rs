@@ -424,9 +424,12 @@ impl Session {
         });
         trace.push("fill", &target.to_string());
         let mut out = Outcome::default();
+        let mut pressed = false;
         let put = self.on_node(&mut watch, &tab, target, &put, CallArgument::Value(&given));
         let done = match put {
-            Ok(Some(put)) if put == "put" => self.enter(&mut watch, &tab, &asked, &mut out, trace),
+            Ok(Some(put)) if put == "put" => {
+                self.enter(&mut watch, &tab, &asked, &mut out, &mut pressed, trace)
+            }
             // What it was to be run on had gone.
             Ok(Some(_)) | Err(Fail(Reason::Refused, _)) => {
                 self.filled = None;
@@ -436,10 +439,17 @@ impl Session {
             Err(fail) => Err(fail),
         };
         let done = match done {
-            // The page took it, and went. What is asked of the field next then fails, or finds no such field any more.
+            // The page went. What is asked of the field next then fails, or finds no such field any more.
             Err(Fail(Reason::Error | Reason::Refused, _))
                 if self.moved_on(&asked.tab, &asked.loader) =>
             {
+                if !pressed {
+                    out.stop(
+                        Reason::Changed,
+                        "it was filled in, but the page went elsewhere before Enter was pressed: whether it sent the \
+                         secret is not known",
+                    );
+                }
                 Ok(self.settle(&mut watch, &tab, SETTLE))
             }
             done => done,
@@ -466,12 +476,14 @@ impl Session {
     }
 
     /// Presses Enter in the field of `asked`, which has just been filled in, and waits until the page is done with it.
+    /// `pressed` is set once Enter is on its way, however this ends.
     fn enter(
         &self,
         watch: &mut Watch,
         tab: &Tab,
         asked: &Asked,
         out: &mut Outcome,
+        pressed: &mut bool,
         trace: &mut Trace,
     ) -> Result<Settled, Fail> {
         match self.takes(watch, tab, asked.target)?.as_deref() {
@@ -505,6 +517,7 @@ impl Session {
         }
         trace.push("key", "Enter");
         let enter = keys::key("Enter").ok_or_else(|| "Enter is not a key".to_owned())?;
+        *pressed = true;
         if !self.press(watch, tab, &enter, 0, &[])? {
             return Ok(Settled::Dialog);
         }
