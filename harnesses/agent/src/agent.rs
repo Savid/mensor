@@ -200,16 +200,21 @@ pub(crate) enum Event {
     /// A tool call begins.
     Step(Call),
     /// A tool call was answered.
-    Stepped {
-        id: String,
-        tool: String,
-        result: Value,
-        did: Option<Did>,
-    },
+    Stepped(Done),
     /// It asks this, and its hook waits for the answer.
     Asks(Vec<Question>),
     /// The turn is over, with this answer, which for a helper is a report to whoever started it if it `reports`.
     Over { reply: String, reports: bool },
+}
+
+/// What came of a tool call, and what it `did` to a helper.
+#[derive(Debug)]
+pub(crate) struct Done {
+    pub(crate) id: String,
+    pub(crate) does: Does,
+    pub(crate) tool: String,
+    pub(crate) result: Value,
+    pub(crate) did: Option<Did>,
 }
 
 #[derive(Debug)]

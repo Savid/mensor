@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::agent::{
-    About, Agent, Call, Did, Does, Event, Heard, Model, Setting, Shown, Skip, Start,
+    About, Agent, Call, Did, Does, Done, Event, Heard, Model, Setting, Shown, Skip, Start,
 };
 use crate::questions::{Answer, Choice, Kind, Question};
 use crate::terminal::Screen;
@@ -211,12 +211,13 @@ impl Agent for Codex {
                     starts,
                 })
             }
-            "PostToolUse" => Event::Stepped {
+            "PostToolUse" => Event::Stepped(Done {
+                does: does(&tool, &input).0,
                 did: did(&id, &tool, &input, &result),
                 id,
                 tool,
                 result,
-            },
+            }),
             "Stop" | "SubagentStop" => Event::Over {
                 reply: text("last_assistant_message"),
                 // A thread that Codex's window started has nobody to report to.
