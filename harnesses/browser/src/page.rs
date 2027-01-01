@@ -523,15 +523,14 @@ impl Session {
             .ok_or_else(|| left(target))
     }
 
-    /// What the function `says`, `given` that, answers of each of `documents` in `tab`, such as its [`TEXT`], a line each,
-    /// its spaces and lines each one space, if all could be read before a dialog held up the page.
+    /// What the function `says` gives of each of `documents` in `tab`, such as its [`TEXT`], a line each, its spaces and
+    /// lines each one space, if all could be read before a dialog held up the page.
     pub(crate) fn laid_out(
         &self,
         watch: &mut Watch,
         tab: &Tab,
         documents: &[Ref],
         says: &str,
-        given: &str,
     ) -> Option<String> {
         let until = Instant::now() + self.reading();
         let left = || until.saturating_duration_since(Instant::now());
@@ -545,7 +544,7 @@ impl Session {
                 let text = CallFunctionOn {
                     function_declaration: says,
                     object_id: &object,
-                    arguments: [CallArgument::Value(given)],
+                    arguments: [CallArgument::Value("")],
                     return_by_value: true,
                     user_gesture: false,
                 };

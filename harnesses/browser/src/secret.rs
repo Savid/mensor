@@ -14,12 +14,13 @@ use serde_json::{Value, json};
 use crate::blank::BLANK;
 use crate::keys::{self, Key};
 use crate::methods::{
-    Area, CallArgument, Clip, DisableSecurity, EnableSecurity, Evaluate, Focus, GetLayoutMetrics,
-    GetNodeForLocation, VisibleSecurityState, VisualViewport,
+    Area, CallArgument, CallFunctionOn, Clip, DescribeObject, DisableSecurity, EnableSecurity,
+    Evaluate, Focus, GetLayoutMetrics, GetNodeForLocation, ReleaseObjectGroup,
+    VisibleSecurityState, VisualViewport,
 };
 use crate::outcome::{Fail, Outcome, refused};
-use crate::page::{Said, named};
-use crate::session::{HIT, LOOK_AGAIN, Session};
+use crate::page::named;
+use crate::session::{HIT, LOOK_AGAIN, OURS, READ_LATE, Session};
 use crate::settle::{Asked as Answered, SETTLE, Settled, Watch};
 use crate::snapshot::Ref;
 use crate::watch::Tab;
@@ -124,24 +125,30 @@ const SHOWN: &str = "function () {
 
 /// All that the field holds, a password too, which a key would change in the document, or the element, it is run on: none
 /// if that has no focus in a field. Given "line", only if Enter would put a new line in it; given "number", only if it is
-/// one, which the wheel or a click may count up or down; given "empty", what it holds once it was emptied, if it is an
-/// input. Throws when a closed component keeps what has the focus to itself.
-const EDITED: &str = "function (key) {
+/// one, which the wheel may count up or down; given "empty", what it holds once it was emptied, if it is an input. Gives
+/// the element itself when that is a frame, or may keep what has the focus in a closed shadow root.
+const EDITED: &str = "function (given) {
     const focus = this.getRootNode().activeElement;
     let on = focus && this.contains(focus) ? focus : this;
     while (on.shadowRoot?.activeElement) on = on.shadowRoot.activeElement;
-    if (key === 'number' && on.type !== 'number') return '';
-    if (on.isContentEditable) {
-        while (on.parentElement?.isContentEditable) on = on.parentElement;
-        return on.innerText;
+    const field = ['input', 'textarea', 'select'].includes(on.localName);
+    if (!field && !on.editContext) {
+        if (on.isContentEditable && on.localName !== 'iframe') {
+            while (on.parentElement?.isContentEditable) on = on.parentElement;
+            return given === 'number' ? '' : on.innerText;
+        }
+        return on.nodeType === 1 && !on.shadowRoot ? on : '';
     }
-    if (on.localName?.includes('-') && !on.shadowRoot) throw new Error('what has the focus is in a closed component');
-    if (key === 'empty' && ['input', 'textarea'].includes(on.localName)) {
+    if (given === 'number' && on.type !== 'number' || given === 'line' && on.localName === 'input') return '';
+    if (given === 'empty' && ['input', 'textarea'].includes(on.localName)) {
         on.value = '';
         on.dispatchEvent(new Event('input', {bubbles: true}));
     }
-    return key === 'line' && on.localName === 'input' ? '' : String(on.value ?? on.editContext?.text ?? '');
+    return field ? on.value : on.editContext.text;
 }";
+
+/// What the element it is run on holds, if it is a number: a click where its arrows are counts it up or down.
+const COUNTED: &str = "function () { return this.type === 'number' ? this.value : ''; }";
 
 /// What [`LOOK`] says of an input.
 #[derive(Deserialize)]
@@ -466,6 +473,7 @@ impl Session {
             await_promise: false,
             user_gesture: false,
             context_id: Some(filled.world),
+            object_group: None,
         };
         // A page that used up the time may still answer.
         let until = Instant::now() + self.reading();
@@ -670,10 +678,10 @@ impl Session {
         if self.secrets.none() {
             return Ok(());
         }
-        // Of what is selected, which may be a part: Ctrl or Meta, and C or X.
-        if modifiers & 6 != 0 && matches!(key.virtual_code, 0x43 | 0x58) {
+        // Ctrl or Meta, and C, V or X. What is pasted may be there by a button of the page's.
+        if modifiers & 6 != 0 && matches!(key.virtual_code, 0x43 | 0x56 | 0x58) {
             return Err(refused(
-                "once a secret was filled in, nothing is copied or cut: a part of it would not be known for one",
+                "once a secret was filled in, nothing is copied, cut or pasted: a part of it would not be known for one",
             ));
         }
         let given = match key.dom.as_str() {
@@ -681,43 +689,46 @@ impl Session {
             "Enter" => "line",
             _ => "",
         };
-        let (said, held) = self.says(tab, EDITED, given)?;
-        if held.as_ref().is_some_and(|held| held.contains(BLANK)) {
-            return Err(refused(
-                "what has the focus holds a secret, a part of which would not be known for one: only Tab, Escape and, \
-                 in a field of one line, Enter are pressed there",
-            ));
+        let why = match self.held(&mut self.watch(), tab, None, given) {
+            Some(held) if !held.contains(BLANK) => return Ok(()),
+            Some(_) => "holds a secret, a part of which would not be known for one",
+            None => "could not be read, and may hold a secret",
+        };
+        Err(refused(format!(
+            "what has the focus {why}: only Tab, Escape and, in a field of one line, Enter are pressed there, but type \
+             with submit still works"
+        )))
+    }
+
+    /// Fails if a turn of the wheel in `tab` may count a secret the daemon was given up or down, as Chromium does with a
+    /// number that has the focus.
+    pub(crate) fn no_secret_scrolled(&self, tab: &Tab) -> Result<(), Fail> {
+        if self.secrets.none() {
+            return Ok(());
         }
-        if !said.page.whole || held.is_none() {
+        let held = self.held(&mut self.watch(), tab, None, "number");
+        if held.is_some_and(|held| held.contains(BLANK)) {
             return Err(refused(
-                "not all of the page could be read, and what has the focus may hold a secret: only Tab and Escape are \
-                 pressed there",
+                "the number that has the focus is a secret, which scrolling may change: give something else the focus first",
             ));
         }
         Ok(())
     }
 
-    /// Fails if a turn of the wheel in `tab`, or a click on `target`, may count a secret the daemon was given up or down:
-    /// Chromium does so with a number that has the focus, and where its arrows are.
-    pub(crate) fn no_secret_counted(&mut self, tab: &Tab, target: Option<Ref>) -> Result<(), Fail> {
+    /// Fails if a click on `hit`, which is under the pointer, may count a secret the daemon was given up or down.
+    pub(crate) fn no_secret_clicked(
+        &self,
+        watch: &mut Watch,
+        tab: &Tab,
+        hit: Ref,
+    ) -> Result<(), Fail> {
         if self.secrets.none() {
             return Ok(());
         }
-        let held = if let Some(target) = target {
-            let mut watch = self.watch();
-            self.on_node(
-                &mut watch,
-                tab,
-                target,
-                EDITED,
-                CallArgument::Value("number"),
-            )?
-        } else {
-            self.says(tab, EDITED, "number")?.1
-        };
+        let held = self.on_node(watch, tab, hit, COUNTED, CallArgument::Value(""))?;
         if held.is_some_and(|held| self.secrets.clean(&held).contains(BLANK)) {
             return Err(refused(
-                "a secret is in a number, which a click on it, or scrolling while it has the focus, may change",
+                "a number there is a secret, which the click may change",
             ));
         }
         Ok(())
@@ -736,27 +747,93 @@ impl Session {
             return Ok(());
         }
         let mut holds = |given| {
-            let held = self.on_node(watch, tab, target, EDITED, CallArgument::Value(given))?;
-            Ok::<_, Fail>(held.is_some_and(|held| self.secrets.clean(&held).contains(BLANK)))
+            let held = self.held(watch, tab, Some(target), given);
+            held.is_none_or(|held| held.contains(BLANK))
         };
-        if holds("")? && (append || holds("empty")?) {
+        if holds("") && (append || holds("empty")) {
             return Err(refused(format!(
-                "{target} holds a secret, a part of which would not be known for one: nothing was typed"
+                "{target} holds a secret, or may, a part of which would not be known for one: nothing was typed"
             )));
         }
         Ok(())
     }
 
-    /// What the page in `tab` says, and what the function `says` gives of its documents, as [`Session::laid_out`] does.
-    fn says(&mut self, tab: &Tab, says: &str, given: &str) -> Result<(Said, Option<String>), Fail> {
-        let mut out = Outcome::default();
-        let (said, _) = self.look(&mut out, tab, &mut Trace::new())?;
-        // The next reply tells them.
-        self.shared
-            .change(|state| state.notes.splice(0..0, out.facts.notes).count());
-        let mut watch = self.watch();
-        let laid = self.laid_out(&mut watch, tab, &said.documents, says, given);
-        Ok((said, laid))
+    /// What [`EDITED`] gives of what has the focus in `tab`, or in `target`, each secret blanked: followed from there down
+    /// through the frames and the closed shadow roots it is in. None if it ends in what could not be read.
+    fn held(
+        &self,
+        watch: &mut Watch,
+        tab: &Tab,
+        target: Option<Ref>,
+        given: &str,
+    ) -> Option<String> {
+        let until = Instant::now() + READ_LATE;
+        let left = || until.saturating_duration_since(Instant::now());
+        let document = |session: &str, frame: &str| {
+            let script = Evaluate {
+                expression: "document",
+                return_by_value: false,
+                await_promise: false,
+                user_gesture: false,
+                context_id: Some(self.world(session, frame, left()).ok()?),
+                object_group: Some(OURS),
+            };
+            let document = self.client.send_within(Some(session), &script, left());
+            document.ok()?.result.object_id
+        };
+        let release = |session: &str| {
+            let release = ReleaseObjectGroup { object_group: OURS };
+            self.client.post(Some(session), &release);
+        };
+        let mut session = tab.session.clone();
+        let mut object = if let Some(target) = target {
+            session = self.session_of(tab, target).ok()?;
+            self.object(&session, target, left()).ok()?
+        } else {
+            document(&session, &self.shown_by(&session).ok()?)?
+        };
+        loop {
+            let call = CallFunctionOn {
+                function_declaration: EDITED,
+                object_id: &object,
+                arguments: [CallArgument::Value(given)],
+                return_by_value: false,
+                user_gesture: false,
+            };
+            let Ok(Answered::Answer(done)) = self.ask_in(watch, tab, &session, &call, until) else {
+                return None;
+            };
+            let Some(inner) = done.result.object_id else {
+                release(&session);
+                return Some(self.secrets.clean(done.result.value?.as_str()?));
+            };
+            let inner = DescribeObject { object_id: &inner };
+            let inner = self.client.send_within(Some(&session), &inner, left());
+            let inner = inner.ok()?.node;
+            // Not the browser's own, as a video has.
+            let mut roots = inner.shadow_roots.iter();
+            let root = roots.find(|root| root.shadow_root_type != "user-agent");
+            object = if let Some(frame) = inner.frame_id {
+                let state = self.shared.state();
+                let apart = state.frames.iter().find(|apart| apart.id == frame);
+                let apart = apart.map(|apart| apart.session.clone());
+                drop(state);
+                if let Some(apart) = apart {
+                    release(&session);
+                    session = apart;
+                }
+                document(&session, &frame)?
+            } else if let Some(root) = root {
+                let root = Ref {
+                    frame: 0,
+                    node: root.backend_node_id,
+                };
+                self.object(&session, root, left()).ok()?
+            } else {
+                release(&session);
+                return Some(String::new());
+            };
+        }
     }
 
     /// Fails if the page in `tab` shows a secret the daemon was given, or may: a picture cannot be blanked.
@@ -764,7 +841,13 @@ impl Session {
         if self.secrets.none() {
             return Ok(());
         }
-        let (said, laid) = self.says(tab, SHOWN, "")?;
+        let mut out = Outcome::default();
+        let (said, _) = self.look(&mut out, tab, &mut Trace::new())?;
+        // The next reply tells them.
+        self.shared
+            .change(|state| state.notes.splice(0..0, out.facts.notes).count());
+        let mut watch = self.watch();
+        let laid = self.laid_out(&mut watch, tab, &said.documents, SHOWN);
         let shows = |text: &String| text.contains(BLANK);
         if shows(&said.page.said) || laid.as_ref().is_some_and(shows) {
             return Err(refused(

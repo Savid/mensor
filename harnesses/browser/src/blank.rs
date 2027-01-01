@@ -44,14 +44,23 @@ pub(crate) struct Secrets(Mutex<Vec<Form>>);
 impl Secrets {
     /// Blanks `secret` in all the browser says from now on.
     pub(crate) fn keep(&self, secret: &str) {
-        let plain = [secret.to_owned(), clean(secret)].map(|secret| Form {
+        let plain = |secret: String| Form {
             bytes: secret.bytes().map(Some).collect(),
             base64: false,
             more: false,
-        });
+        };
+        // An input of numbers, or a slider, tells one as an `f32`.
+        let digits = secret.bytes().all(|byte| byte.is_ascii_digit());
+        let rounded = secret.parse::<f32>().ok().filter(|_| digits);
+        let rounded = rounded.map(|number| f64::from(number).to_string());
+        let rounded = rounded.filter(|number| number.len() >= secret.len());
         let base64 = [0, 1, 2].map(|before| Form::base64(secret.as_bytes(), before));
         let mut forms = lock(&self.0);
-        for form in plain.into_iter().chain(base64) {
+        let plain = [secret.to_owned(), clean(secret)]
+            .into_iter()
+            .chain(rounded)
+            .map(plain);
+        for form in plain.chain(base64) {
             if !forms.contains(&form) {
                 forms.push(form);
             }
@@ -70,7 +79,9 @@ impl Secrets {
     /// `text` with each secret blanked.
     pub(crate) fn blank(&self, text: String) -> String {
         let forms = lock(&self.0);
-        if forms.is_empty() {
+        // No way of writing one is shorter.
+        let shortest = forms.iter().map(|form| form.bytes.len()).min();
+        if shortest.is_none_or(|shortest| text.len() < shortest) {
             return text;
         }
         let bytes = text.as_bytes();
@@ -278,6 +289,12 @@ mod tests {
             "\"cl%C3%A9%F0%9F%90%8E+50%2525\"",
         ] {
             assert_eq!(secrets.blank(written.to_owned()), "\"[secret]\"");
+        }
+
+        // A number, as an input of numbers tells it.
+        secrets.keep("12345678901");
+        for written in ["12345678901", "12345678848"] {
+            assert_eq!(secrets.blank(written.to_owned()), BLANK);
         }
     }
 }

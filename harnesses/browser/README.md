@@ -151,19 +151,19 @@ From then on, until the daemon ends, it is `[secret]` in all the browser says: a
 input, is not pictured: `screenshot` and `field` are refused. So they are when not all of the page could be read, such as a
 frame that does not answer.
 
-A part of a secret is not known for one, so the mind cannot make one. While what has the focus holds a secret, `key` takes
-only Tab, Escape and, in a field of one line, Enter. `type` takes the place of all an input holds, but adds nothing to it
-(`append`), and changes no other element that holds one. A secret in an input of numbers is not clicked, nor is anything
-scrolled while it has the focus: either may count it up or down. And once a secret was filled in, `key` copies and cuts
-nothing (`ctrl` or `meta` with `c` or `x`).
+A part of a secret is not known for one, so the mind cannot make one. While what has the focus holds a secret, or cannot be
+read, `key` takes only Tab, Escape and, in a field of one line, Enter. `type` takes the place of all an input holds, but adds
+nothing to it (`append`), and changes no other element that holds one. An input of numbers that holds one is not clicked, nor
+is anything scrolled while it has the focus: either may count it up or down. And once a secret was filled in, `key` copies,
+cuts and pastes nothing (`ctrl` or `meta` with `c`, `x` or `v`).
 
 What is not covered:
 
 - A page is given the secret, so its scripts may send it anywhere.
 - A page may show it, in text and in a picture, in a way this does not know: backwards, in capitals its style sheet makes
   (`text-transform`), with something between its letters, split over several elements, in hexadecimal, as HTML (`&amp;`),
-  percent-encoded three times, or encoded in two of these ways, such as JSON in an address. A number past 16 million in an
-  input of numbers is told rounded.
+  percent-encoded three times, or encoded in two of these ways, such as JSON in an address. A number past 16 million that
+  is not digits alone, such as one with a point, is told rounded by an input of numbers and by a slider.
 - A picture may show it where its text is not read: in an image or a canvas, and, if the page keeps them from assistive
   tools, in a frame, in the text of a web component or in what the style sheet adds (`content`).
 - What is blanked is forgotten with the daemon, which `stop` ends: with a `profile`, what a page stored may show in the next

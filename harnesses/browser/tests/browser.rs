@@ -102,7 +102,9 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
     if let Some(query) = path.strip_prefix("/settings?") {
         let settings = format!(
             "<input aria-label=\"Name\"><input aria-label=\"Key\"><input type=\"password\" aria-label=\"Token\">\
-             <input type=\"number\" aria-label=\"Pin\"><textarea aria-label=\"Note\"></textarea><div contenteditable role=\"textbox\" aria-label=\"Page\"></div>\
+             <input type=\"number\" aria-label=\"Pin\">\
+             <span role=\"button\" aria-label=\"Box\" style=\"display: inline-block\"><input type=\"number\"></span>\
+             <textarea aria-label=\"Note\"></textarea><div contenteditable role=\"textbox\" aria-label=\"Page\"></div>\
              <x-open></x-open><x-closed></x-closed><iframe src=\"http://localhost:{port}/setting?{query}\"></iframe><script>\
              const said = new URLSearchParams(location.search).get('pass'); \
              for (const mode of ['open', 'closed']) {{ \
@@ -112,6 +114,16 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
              document.querySelector('div').textContent = said; addEventListener('wheel', () => {{}})</script>"
         );
         return ok(page("Settings", &settings));
+    }
+    // What was sent is in a frame that assistive tools are not told of. Another frame answers nothing.
+    if let Some(query) = path.strip_prefix("/around?") {
+        let around = format!(
+            "<input aria-label=\"Code\"><iframe aria-hidden=\"true\" src=\"/setting?{query}\"></iframe>\
+             <x-plain tabindex=\"0\" role=\"button\" aria-label=\"Plain\">Plain</x-plain>\
+             <iframe id=\"stuck\" src=\"http://localhost:{port}/spins\"></iframe>\
+             <button onclick=\"stuck.focus()\">Into it</button>"
+        );
+        return ok(page("Around", &around));
     }
     if path.starts_with("/setting?") {
         return ok(page(
@@ -1515,7 +1527,7 @@ fn a_secret_in_a_field_is_not_taken_apart() {
         ("\"Key\"", false),
         ("\"Token\"", false),
         ("\"Part open\"", false),
-        ("\"Part closed\"", true),
+        ("\"Part closed\"", false),
         ("\"Framed\"", false),
         ("\"Note\"", true),
         ("\"Page\"", true),
@@ -1537,10 +1549,10 @@ fn a_secret_in_a_field_is_not_taken_apart() {
         // A password is told in dots.
         replaced += usize::from(input && label != "\"Token\"");
     }
-    // Nor is a part of it copied, from wherever that is.
+    // Nor is a part of it copied, from wherever that is, or pasted.
     let name = ref_of(&page, "\"Name\"");
     h.ok("click", json!({"ref": name}));
-    for (key, held) in [("c", "ctrl"), ("X", "meta")] {
+    for (key, held) in [("c", "ctrl"), ("X", "meta"), ("v", "ctrl")] {
         let copy = json!({"key": key, "modifiers": [held]});
         h.expect(Reason::Refused, "key", copy);
     }
@@ -1555,6 +1567,26 @@ fn a_secret_in_a_field_is_not_taken_apart() {
 }
 
 #[test]
+fn a_key_is_refused_only_where_the_focus_is_in_a_secret_or_cannot_be_read() {
+    needs_chromium();
+    let (mut h, port) = guarded();
+    let given = h.asked(port, "/login");
+    h.expect(Reason::Done, "fill", given);
+    let url = format!("http://127.0.0.1:{port}/around?pass=made-up+horse/%223%22");
+    let page = h.ok("open", json!({"url": url}));
+    for label in ["\"Code\"", "\"Plain\""] {
+        h.ok("click", json!({"ref": ref_of(&page, label)}));
+        h.ok("key", json!({"key": "x"}));
+    }
+    // Into the frame before it, which the snapshot does not tell of.
+    h.ok("key", json!({"key": "Tab", "modifiers": ["shift"]}));
+    h.expect(Reason::Refused, "key", json!({"key": "Delete"}));
+    h.ok("click", json!({"ref": ref_of(&page, "\"Into it\"")}));
+    let told = h.expect(Reason::Refused, "key", json!({"key": "x"}));
+    assert!(told.stopped.detail.contains("submit"), "{told:?}");
+}
+
+#[test]
 fn a_secret_number_is_not_counted_up_or_down() {
     needs_chromium();
     let (mut h, port) = guarded();
@@ -1564,11 +1596,14 @@ fn a_secret_number_is_not_counted_up_or_down() {
     let url = format!("http://127.0.0.1:{port}/settings?pass=10417264");
     let page = h.ok("open", json!({"url": url}));
     let pin = json!({"ref": ref_of(&page, "\"Pin\"")});
-    h.expect(Reason::Refused, "click", pin.clone());
+    for number in ["\"Pin\"", "\"Box\""] {
+        let number = json!({"ref": ref_of(&page, number)});
+        h.expect(Reason::Refused, "click", number);
+    }
     h.ok("click", json!({"ref": ref_of(&page, "\"Token\"")}));
     h.ok("key", json!({"key": "Tab"}));
     h.expect(Reason::Refused, "scroll", pin.clone());
-    h.ok("key", json!({"key": "Tab"}));
+    h.ok("click", json!({"ref": ref_of(&page, "\"Name\"")}));
     h.ok("scroll", pin);
     let after = h.expect(Reason::Done, "snapshot", json!({}));
     assert!(!after.view.contains("1041726"), "{}", after.view);
