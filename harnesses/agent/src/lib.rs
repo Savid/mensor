@@ -313,15 +313,18 @@ impl Agents {
 
     /// Types `entry` to the thread at `at` in its `terminal`: whether its hook has said that it took it.
     fn say(&self, at: usize, terminal: &Terminal, entry: &str) -> Result<bool, String> {
-        let agent = {
+        let (agent, mut draft) = {
             let thread = &mut self.desk.threads()[at];
             thread.typed = true;
-            thread.agent
+            (thread.agent, thread.draft.take())
         };
-        if let Err(why) = terminal.say(agent, entry) {
-            self.desk.threads()[at].typed = false;
-            return Err(why);
+        let said = terminal.say(agent, entry, &mut draft);
+        {
+            let thread = &mut self.desk.threads()[at];
+            thread.draft = draft;
+            thread.typed &= said.is_ok();
         }
+        said?;
         let until = Instant::now() + TAKE;
         while self.desk.threads()[at].typed {
             if Instant::now() >= until || !self.desk.news(until) {

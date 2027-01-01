@@ -89,6 +89,8 @@ pub(crate) struct Thread {
     pub(crate) state: State,
     /// A message was typed that it has not taken yet.
     pub(crate) typed: bool,
+    /// The empty row for messages, if what was pasted there may not have been entered.
+    pub(crate) draft: Option<String>,
     /// The caller has been given how its turn ended.
     pub(crate) told: bool,
     /// Since when its window has said other than its hooks, which have told nothing since.
@@ -131,6 +133,7 @@ impl Thread {
             number: 0,
             state: State::Starting,
             typed: false,
+            draft: None,
             told: false,
             doubted: None,
             reply: String::new(),
@@ -401,6 +404,7 @@ impl Thread {
         self.terminal = None;
         self.unseen = None;
         self.typed = false;
+        self.draft = None;
         self.doubted = None;
         self.reports = None;
         let working: Vec<_> = self.working().map(|helper| helper.id.clone()).collect();

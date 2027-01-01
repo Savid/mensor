@@ -4,7 +4,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::channel;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -13,6 +13,8 @@ use crate::agent::Agent;
 /// How long an answer may take, and that to a start.
 const ANSWER: Duration = Duration::from_secs(5);
 const STARTED: Duration = Duration::from_secs(20);
+/// How long the agent may take to empty its row for messages.
+const CLEAR: Duration = Duration::from_secs(2);
 /// How long the end of all that runs in the terminal may take, in ms.
 const END_MS: &str = "10000";
 /// How much of a screen is quoted, in bytes.
@@ -116,8 +118,14 @@ impl Terminal {
         .map(drop)
     }
 
-    /// Pastes `entry` and enters it, unless the `agent` in it asks its user something: Enter would answer that.
-    pub(crate) fn say(&self, agent: &dyn Agent, entry: &str) -> Result<(), String> {
+    /// Pastes `entry` and enters it, unless the `agent` in it asks its user something: Enter would answer that. If it may not
+    /// have been entered, `draft` is the row for messages as it was without it, and the next begins by emptying that.
+    pub(crate) fn say(
+        &self,
+        agent: &dyn Agent,
+        entry: &str,
+        draft: &mut Option<String>,
+    ) -> Result<(), String> {
         let free = |typed: bool| {
             let screen = self.look()?;
             if agent.screen(&screen, typed).asks() {
@@ -127,15 +135,33 @@ impl Terminal {
                     screen.end()
                 ));
             }
-            Ok(())
+            Ok(agent.row(&screen).to_owned())
         };
-        free(false)?;
+        let mut row = free(draft.is_some())?;
+        if let Some(empty) = draft {
+            let (key, times) = agent.about().clear;
+            self.press(&key.repeat(times))?;
+            let until = Instant::now() + CLEAR;
+            loop {
+                row = free(true)?;
+                if row == *empty {
+                    break;
+                }
+                if Instant::now() >= until {
+                    return Err("a message from before still stands in its window, not entered: `thread_halt` ends that, and a message goes on with the thread".to_owned());
+                }
+                std::thread::sleep(CLEAR / 10);
+            }
+        }
+        *draft = Some(row);
         self.ask(
             &json!({"cmd": "send", "paste": entry, "quiet_ms": 100, "timeout_ms": 400}),
             ANSWER,
         )?;
         free(true)?;
-        self.press("\\r")
+        self.press("\\r")?;
+        *draft = None;
+        Ok(())
     }
 
     /// Ends all that runs in it: once this is `Ok`, nothing does.

@@ -38,6 +38,8 @@ impl Agent for Codex {
         &About {
             name: "Codex",
             needs: "Codex 0.180.0 or later",
+            // Ctrl-U: what stands before it on the line, or the line's start. Codex keeps more than 1000 characters as one.
+            clear: ("\\x15", 2000),
         }
     }
 
@@ -97,6 +99,12 @@ impl Agent for Codex {
         // A space at the end closes the menu that Codex opens for a name after `@` or `$`, where Enter would take its
         // first item. Codex drops the space.
         Ok(format!("{text} "))
+    }
+
+    fn row<'a>(&self, screen: &'a Screen) -> &'a str {
+        // Messages from before begin so too.
+        let mut rows = screen.text.lines().map(str::trim);
+        rows.rfind(|row| row.starts_with('›')).unwrap_or_default()
     }
 
     fn hear(&self, mut said: Value) -> Option<Heard> {
