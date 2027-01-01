@@ -14,6 +14,7 @@ mod thread;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -49,7 +50,11 @@ const ANSWERS: usize = 10;
 const PAGE: u64 = 20_000;
 const PAGE_MAX: u64 = 1_000_000;
 /// Where the terminals' sessions are, each in a folder of its own.
-const TERMINALS: &str = "terminals";
+const TERMINALS: &str = "tty";
+/// So many have room for their sockets' paths.
+const TERMINALS_MAX: usize = 999_999;
+/// Said when what was asked for is not done, as nobody would know of it.
+const GONE: &str = "its caller has gone, or the session is being stopped";
 /// Said when a request names a thread that is not here.
 const UNKNOWN: &str = "no such thread of this session: `threads` lists them";
 
@@ -145,6 +150,10 @@ handed to a service that already ran (tmux, systemd, docker) may go on. `thread_
 
     fn open(dir: &Path, _: &Args) -> Result<Agents, String> {
         let dir = std::path::absolute(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        // That of a terminal is the longest, and would only be found too long as a thread starts.
+        let longest = terminal(&dir, TERMINALS_MAX).join("sock");
+        SocketAddr::from_pathname(&longest)
+            .map_err(|_| format!("{} is too long a path for a session", dir.display()))?;
         let socket = dir.join("hooks");
         let hook = hook(&socket)?;
         let desk =
@@ -234,7 +243,15 @@ impl Agents {
             ));
             threads.len() - 1
         };
-        match self.run(at, &entry) {
+        let run = match self.run(at, &entry) {
+            // Nobody has its id, so nobody could follow or halt it.
+            Ok(_) if caller::gone() => Err(match self.end(at, None) {
+                Ok(_) => GONE.to_owned(),
+                Err(still) => format!("{GONE}; and it could not be ended: {still}"),
+            }),
+            run => run,
+        };
+        match run {
             Ok(skipped) => self.told(at, "started", skipped),
             Err(why) => {
                 let mut threads = self.desk.threads();
@@ -281,7 +298,7 @@ impl Agents {
     /// does not take the prompt, all is ended again.
     fn run(&mut self, at: usize, entry: &str) -> Result<Option<Skip>, String> {
         self.terminals += 1;
-        let terminal = Terminal::new((self.dir.join(TERMINALS)).join(self.terminals.to_string()));
+        let terminal = Terminal::new(terminal(&self.dir, self.terminals));
         let (agent, folder, argv) = {
             let mut threads = self.desk.threads();
             let thread = &mut threads[at];
@@ -313,6 +330,9 @@ impl Agents {
 
     /// Types `entry` to the thread at `at` in its `terminal`: whether its hook has said that it took it.
     fn say(&self, at: usize, terminal: &Terminal, entry: &str) -> Result<bool, String> {
+        if caller::wait(Duration::ZERO) {
+            return Err(GONE.to_owned());
+        }
         let (agent, mut draft) = {
             let thread = &mut self.desk.threads()[at];
             thread.typed = true;
@@ -699,6 +719,11 @@ fn tell(thread: &mut Thread, asked: Option<&str>, args: &Args, helpers: bool) ->
     (data, facts)
 }
 
+/// Where the session of the terminal `number` is.
+fn terminal(dir: &Path, number: usize) -> PathBuf {
+    dir.join(TERMINALS).join(number.to_string())
+}
+
 /// Starts `agent` in `terminal`, and waits until it waits for a prompt: what it asked and went on without.
 fn open(
     agent: &dyn Agent,
@@ -738,7 +763,9 @@ fn open(
                 screen.end()
             ));
         }
-        std::thread::sleep(LOOK);
+        if caller::wait(LOOK) {
+            return Err(GONE.to_owned());
+        }
     }
 }
 

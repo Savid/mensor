@@ -557,7 +557,7 @@ fn a_thread_whose_terminal_does_not_answer_holds_up_no_other() {
         s.start("Run sleep 2; echo two");
         let program = Path::new(BIN).with_file_name("tty-harness");
         let script = format!(
-            "#!/bin/sh\ncase \"$*\" in *terminals/1*request*) {broken};; esac\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\ncase \"$*\" in *tty/1*request*) {broken};; esac\nexec '{}' \"$@\"\n",
             program.display()
         );
         s.exchange(&script);
@@ -578,7 +578,7 @@ fn an_answer_whose_caller_has_gone_is_given_to_the_next() {
     s.start("Run sleep 2; echo two");
     let program = Path::new(BIN).with_file_name("tty-harness");
     s.exchange(&format!(
-        "#!/bin/sh\ncase \"$*\" in *terminals/1*request*) exec sleep 60;; esac\nexec '{}' \"$@\"\n",
+        "#!/bin/sh\ncase \"$*\" in *tty/1*request*) exec sleep 60;; esac\nexec '{}' \"$@\"\n",
         program.display()
     ));
     let mut gone = s.client("thread_wait", json!({})).spawn().unwrap();
@@ -587,6 +587,61 @@ fn an_answer_whose_caller_has_gone_is_given_to_the_next() {
     gone.wait().unwrap();
     let done = s.wait();
     assert!(view(&done).ends_with("two"), "{done}");
+}
+
+/// It would work with all its user's rights, and nobody would have its id.
+#[test]
+fn a_start_whose_caller_has_gone_leaves_nothing_at_work() {
+    let s = Session::new();
+    s.ask("threads", json!({}));
+    for ms in [100, 400, 700] {
+        let prompt = format!("Run {BEAT} sleep 60");
+        let request = json!({"prompt": prompt, "folder": s.folder()});
+        let mut gone = s.client("thread_start", request).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(ms));
+        gone.kill().unwrap();
+        gone.wait().unwrap();
+        assert_eq!(view(&s.ask("threads", json!({}))), "no threads", "{ms}");
+        assert!(!s.folder().join("beat").exists());
+    }
+}
+
+#[test]
+fn a_message_whose_caller_has_gone_is_not_typed() {
+    let s = Session::linked();
+    s.start("Echo x");
+    s.wait();
+    let program = Path::new(BIN).with_file_name("tty-harness");
+    s.exchange(&format!(
+        "#!/bin/sh\ncase \"$*\" in *request*) sleep 1;; esac\nexec '{}' \"$@\"\n",
+        program.display()
+    ));
+    let request = json!({"thread": s.thread.get(), "text": "Echo late"});
+    let mut gone = s.client("thread_send", request).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    gone.kill().unwrap();
+    gone.wait().unwrap();
+    let prompts = those(&s.record(20_000), &json!({"state": "working"})).len();
+    assert_eq!(prompts, 1);
+}
+
+/// A terminal's own folder needs more room than the session's.
+#[test]
+fn a_session_s_path_with_no_room_for_its_terminals_is_refused_at_once() {
+    let most = if cfg!(target_os = "linux") { 107 } else { 103 };
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    for (room, holds) in [("/sock", false), ("/tty/999999/sock", true)] {
+        let name = most - room.len() - dir.path().as_os_str().len() - 1;
+        let out = Command::new(BIN)
+            .arg("--dir")
+            .arg(dir.path().join("d".repeat(name)))
+            .args(["--json", "threads"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert_eq!(out.status.success(), holds, "{said}");
+        assert_eq!(said.contains("too long"), !holds, "{said}");
+    }
 }
 
 /// The key that enters it fails, as on a busy machine, so it still stands where the next is pasted.
@@ -627,7 +682,7 @@ fn a_session_leaves_no_terminal_s_folder() {
     let left = std::fs::read_dir(s.folder().join(".it's a session")).unwrap();
     let left: Vec<_> = left.map(|file| file.unwrap().file_name()).collect();
     assert!(
-        !(left.iter()).any(|name| name.to_str().unwrap().starts_with("terminal")),
+        !(left.iter()).any(|name| name.to_str().unwrap().starts_with("t")),
         "{left:?}"
     );
 }
