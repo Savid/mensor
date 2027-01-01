@@ -8,7 +8,8 @@ kit that changes the contract changes `HARNESS.md` in the same commit, and `conf
 - `#![forbid(unsafe_code)]`; no `unwrap` or `expect` outside tests; std, serde, serde_json and rustix only, and on macOS
   nix and `shared/coalition`.
 - No async, no polling, no idle wakeups; the monotonic clock for durations; fixed buffers reused across requests.
-- What differs between Linux and macOS is in `system`: the same functions, in a file for each.
+- What differs between Linux and macOS is in `system`: the same functions, in a file for each. Only Linux has
+  `kill_once` and `session_left`, as watch-harness, which alone needs them, runs only there.
 - Small, flat modules. Comments say what code does or why a constraint exists.
 
 Verify with `make check-harnesses` from the repository's root.

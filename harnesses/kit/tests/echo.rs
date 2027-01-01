@@ -409,6 +409,42 @@ fn a_wait_ends_when_its_caller_goes_or_a_stop_comes() {
 }
 
 #[test]
+fn a_client_goes_with_whoever_reads_it_but_not_for_a_late_one() {
+    let dir = session_dir();
+    let run = |script: &str| {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).arg(echo()).arg(dir.path());
+        command.stdout(Stdio::piped()).spawn().unwrap()
+    };
+    assert!(
+        run("\"$0\" --dir \"$1\" say hello")
+            .wait()
+            .unwrap()
+            .success()
+    );
+    let began = std::time::Instant::now();
+    let mut left = run("exec \"$0\" --dir \"$1\" wait --ms 60000");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    drop(left.stdout.take());
+    assert_eq!(left.wait().unwrap().code(), Some(6));
+    // Its reader takes nothing until long after the reply, and its pipe is full.
+    let late = run("dd if=/dev/zero bs=65536 count=1 2> /dev/null
+        exec \"$0\" --dir \"$1\" wait --ms 100");
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let late = late.wait_with_output().unwrap();
+    assert_eq!(
+        (late.status.code(), late.stdout.len()),
+        (Some(0), 65536 + 6)
+    );
+    assert!(began.elapsed() < std::time::Duration::from_secs(20));
+    // A `stop` ends the session though nobody hears of it.
+    let mut stop = run("sleep 0.3; exec \"$0\" --dir \"$1\" stop");
+    drop(stop.stdout.take());
+    stop.wait().unwrap();
+    assert!(!dir.path().join("daemon.json").exists());
+}
+
+#[test]
 fn a_session_inside_another_ends_with_it_and_cleans_up() {
     let (outer, inner) = (session_dir(), session_dir());
     let at = inner.path();
@@ -441,6 +477,111 @@ fn a_session_inside_another_ends_with_it_and_cleans_up() {
     assert_eq!(running(&mine), 0);
     assert!(!at.join("scratch").exists() && !at.join("daemon.json").exists());
     client.wait().unwrap();
+}
+
+#[test]
+fn stop_ends_the_sessions_inside_one_whose_keeper_was_killed_too_and_no_other() {
+    let (outer, inner, beside) = (session_dir(), session_dir(), session_dir());
+    let sleeps = format!("60.{}", std::process::id());
+    let hang = |dir: &tempfile::TempDir, script: &str| {
+        let mut client = Command::new(echo());
+        client.env("ECHO_HARNESS_HANG", script).arg("--dir");
+        client.arg(dir.path()).arg("hang").stderr(Stdio::null());
+        client.spawn().unwrap()
+    };
+    // Nothing in the one beside tells of it but its keeper and daemon.
+    let mut client = hang(
+        &outer,
+        &format!(
+            // Its shell is not taken for one of their processes.
+            "beside={beside}; inner={inner}; \"{echo}\" --dir \"$beside\" look; mkdir \"$beside/scratch\"
+            ECHO_HARNESS_HANG='exec sleep {sleeps}' \"{echo}\" --dir \"$inner\" hang",
+            echo = echo().display(),
+            beside = beside.path().display(),
+            inner = inner.path().display(),
+        ),
+    );
+    let of = |dir: &tempfile::TempDir| {
+        let dir = dir.path().canonicalize().unwrap();
+        running(&format!("--dir {} ", dir.display()))
+    };
+    eventually("the sessions run", || {
+        sleeping(&sleeps) == 1 && of(&beside) == PROCESSES && beside.path().join("scratch").exists()
+    });
+    let pid = |dir: &tempfile::TempDir| {
+        let record = std::fs::read_to_string(dir.path().join("daemon.json")).unwrap();
+        let record: Value = serde_json::from_str(&record).unwrap();
+        (record["pid"].as_u64().unwrap(), record)
+    };
+    let kill_both = |dir: &tempfile::TempDir| {
+        let (pid, record) = pid(dir);
+        kill(&record, &["keeper", "pid"]);
+        eventually("the daemon has ended", || !alive(pid));
+    };
+    let stop = |dir: &tempfile::TempDir| {
+        let mut stop = Command::new(echo());
+        stop.arg("--dir").arg(dir.path()).arg("stop");
+        let out = stop.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    kill_both(&inner);
+    stop(&inner);
+    assert_eq!(sleeping(&sleeps), 0);
+    assert!(alive(pid(&outer).0));
+    assert_eq!(of(&beside), PROCESSES);
+    kill_both(&outer);
+    stop(&outer);
+    assert_eq!(of(&beside), 0);
+    for left in ["scratch", "daemon.json"] {
+        assert!(!beside.path().join(left).exists(), "{left}");
+    }
+    client.wait().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_whose_first_thread_has_ended_ends_as_any() {
+    let dir = session_dir();
+    let at = |name: &str| dir.path().join(name);
+    let program = "import ctypes, threading, time
+threading.Thread(target=time.sleep, args=(60,)).start()
+ctypes.CDLL(None).pthread_exit(None)";
+    std::fs::write(at("program.py"), program).unwrap();
+    // Linux then shows it as a zombie, which one that has ended may stay.
+    let is_one = |pid: &str| {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+        let threads = std::fs::read_dir(format!("/proc/{pid}/task"));
+        stat.is_ok_and(|stat| stat.contains(") Z ")) && threads.is_ok_and(|all| all.count() > 1)
+    };
+    let mut alone = Command::new("setsid");
+    let mut alone = alone.arg("python3").arg(at("program.py")).spawn().unwrap();
+    eventually("its first thread has ended", || {
+        is_one(&alone.id().to_string())
+    });
+    harness_kit::session::kill_session(rustix::process::Pid::from_child(&alone));
+    assert!(alone.try_wait().unwrap().is_some());
+
+    let script = "cd \"$DIR\"; echo $$ > pid; exec python3 program.py";
+    let mut client = Command::new(echo())
+        .env("ECHO_HARNESS_HANG", script)
+        .env("DIR", dir.path())
+        .arg("--dir")
+        .arg(dir.path())
+        .arg("hang")
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = || std::fs::read_to_string(at("pid")).unwrap_or_default();
+    eventually("its first thread has ended", || is_one(pid().trim()));
+    let record = std::fs::read_to_string(at("daemon.json")).unwrap();
+    let record: Value = serde_json::from_str(&record).unwrap();
+    let pid = pid();
+    kill(&record, &["keeper", "pid"]);
+    client.wait().unwrap();
+    let mut stop = Command::new(echo());
+    let stopped = stop.arg("--dir").arg(dir.path()).arg("stop").output();
+    assert!(stopped.unwrap().status.success());
+    eventually("it has ended", || !is_one(pid.trim()));
 }
 
 #[test]

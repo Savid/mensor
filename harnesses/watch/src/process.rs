@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use harness_kit::session::{kill_once, kill_session, session_left};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{Errno, ioctl_fionbio, ioctl_fionread};
 use rustix::process::{
@@ -22,9 +23,8 @@ use rustix::process::{
 pub(crate) const GRACE: Duration = Duration::from_secs(2);
 /// How long a line may be without its end before it is taken as it is, as a prompt is.
 const UNENDED: Duration = Duration::from_millis(500);
-/// How often it is looked whether what a command left has ended, and how often what will not die is killed.
+/// How often it is looked whether what a command left has ended.
 const LOOK: Duration = Duration::from_millis(20);
-const KILLS: usize = 50;
 /// Most bytes read once everything a command started is dead: more than a pipe holds.
 const DRAIN_MAX: usize = 2 * 1024 * 1024;
 /// Bytes read at a time: as many as a pipe holds, so that one read takes all there is.
@@ -90,45 +90,11 @@ pub(crate) fn unknown(program: &str) -> Option<String> {
         .then(|| "a source needs the setsid program, of util-linux or busybox".to_owned())
 }
 
-/// Kills the command `pid`, which is not reaped, and every process in its session.
+/// Kills the command `pid`, which is not reaped, and every process in its session, without waiting for them to end.
 pub(crate) fn kill(pid: Pid) {
-    // Its own group at once, so that none of it slips past by forking.
-    let _ = kill_process_group(pid, Signal::KILL);
-    for (other, group) in others(pid) {
-        let _ = kill_process_group(group, Signal::KILL);
-        let _ = kill_process(other, Signal::KILL);
-    }
+    // By itself too: it leads that session only once the `setsid` program has made it.
     let _ = kill_process(pid, Signal::KILL);
-}
-
-/// The processes of `session` that are alive, but for its leader, each with its group.
-fn others(session: Pid) -> Vec<(Pid, Pid)> {
-    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
-    all.filter_map(|entry| {
-        let pid = Pid::from_raw(entry.file_name().to_str()?.parse().ok()?)?;
-        let group = member(&entry.path(), session)?;
-        (pid != session).then_some((pid, group))
-    })
-    .collect()
-}
-
-/// The group of the process whose folder in `/proc` this is, if it is of `session` and has a thread that has not ended.
-fn member(process: &Path, session: Pid) -> Option<Pid> {
-    // Its name is of any bytes, and may be cut within a character.
-    let stat = std::fs::read(process.join("stat")).ok()?;
-    let stat = String::from_utf8_lossy(&stat);
-    // Past its name, which may hold anything: its state, parent, group and session.
-    let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_whitespace();
-    let state = fields.next()?;
-    let group = fields.nth(1)?.parse().ok()?;
-    if fields.next()? != session.as_raw_nonzero().to_string() {
-        return None;
-    }
-    // Of one that is being reaped, Linux says -1 for both, so its group is no id.
-    let group = Pid::from_raw(group)?;
-    // One whose first thread has ended is a zombie while the others run.
-    let threads = || std::fs::read_dir(process.join("task")).map_or(0, Iterator::count);
-    (!matches!(state, "Z" | "X") || threads() > 1).then_some(group)
+    kill_once(pid);
 }
 
 /// What a run's follower shares with the rest: the end of its output, which a wait asks whether it has all been read.
@@ -311,12 +277,12 @@ impl Running {
         open = open && self.drain(&mut buf, &mut unended, take);
         take(Printed::Exited(self.exit()));
         // What it left running is asked to end, and killed after a grace.
-        let mut left = others(self.pid);
-        if !left.is_empty() {
+        let is_left = || !session_left(self.pid).is_empty();
+        if is_left() {
             self.out.terminate();
         }
         let until = Instant::now() + GRACE;
-        while !left.is_empty() && Instant::now() < until {
+        while is_left() && Instant::now() < until {
             if open {
                 let mut fds = [PollFd::new(&self.out.pipe, PollFlags::IN)];
                 let _ = poll(&mut fds, Some(&time_to(Instant::now() + LOOK)));
@@ -324,23 +290,15 @@ impl Running {
             } else {
                 std::thread::sleep(LOOK);
             }
-            left = others(self.pid);
         }
         // In any case: what forks all the while can slip past a look, but not out of its group.
         let _ = kill_process_group(self.pid, Signal::KILL);
-        for _ in 0..KILLS {
-            if left.is_empty() {
-                break;
-            }
-            kill(self.pid);
-            std::thread::sleep(LOOK);
-            left = others(self.pid);
-        }
+        kill_session(self.pid);
         if open {
             self.drain(&mut buf, &mut unended, take);
         }
         take(Printed::Unended);
-        left.into_iter().map(|(pid, _)| pid).collect()
+        session_left(self.pid)
     }
 
     /// Reads what is there, without waiting for more: whether more can come.

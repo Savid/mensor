@@ -329,8 +329,8 @@ fn client<H: Harness>(args: &Args, request: &Value) -> i32 {
     }
     let line = match ask(args, request) {
         Ok(line) => line,
-        Err(why) => {
-            let code = fail::<H>(format_args!("{why}"));
+        Err((code, why)) => {
+            let _ = fail::<H>(format_args!("{why}"));
             if args.json {
                 print_reply(&Reply::error(why));
             }
@@ -376,23 +376,36 @@ pub fn human(reply: &Reply) -> String {
     text
 }
 
-/// Sends one request and reads its reply line, starting a daemon if none answers.
-fn ask(args: &Args, request: &Value) -> Result<String, String> {
+/// Sends one request and reads its reply line, starting a daemon if none answers. Without one, it gives the exit status
+/// and why.
+fn ask(args: &Args, request: &Value) -> Result<String, (i32, String)> {
     let paths = Paths::new(&args.dir);
     // What the log held before is no part of why this request fails.
     let before = std::fs::metadata(&paths.log).map_or(0, |log| log.len());
-    let stream = connect(args).map_err(|e| format!("cannot reach the daemon: {e}"))?;
-    exchange(&stream, args, request, REPLY_TIMEOUT).map_err(|why| match why {
-        Exchange::Closed => format!(
-            "the daemon closed the connection without a reply; its log since: {}",
-            log_tail(&paths.log, before)
+    let stream = connect(args).map_err(|e| (UNREACHED, format!("cannot reach the daemon: {e}")))?;
+    let reply = exchange(&stream, args, request, REPLY_TIMEOUT, true);
+    reply.map_err(|why| match why {
+        Exchange::Closed => (
+            UNREACHED,
+            format!(
+                "the daemon closed the connection without a reply; its log since: {}",
+                log_tail(&paths.log, before)
+            ),
         ),
-        Exchange::Late => format!(
-            "the daemon did not answer within {} s; its log since: {}",
-            REPLY_TIMEOUT.as_secs(),
-            log_tail(&paths.log, before)
+        Exchange::Late => (
+            UNREACHED,
+            format!(
+                "the daemon did not answer within {} s; its log since: {}",
+                REPLY_TIMEOUT.as_secs(),
+                log_tail(&paths.log, before)
+            ),
         ),
-        Exchange::Failed(why) => why,
+        Exchange::Unread => (
+            UNPRINTED,
+            "nobody can read the reply any more, so it is not waited for; the action may be done, or not have begun"
+                .to_owned(),
+        ),
+        Exchange::Failed(why) => (UNREACHED, why),
     })
 }
 
@@ -409,21 +422,26 @@ fn line(request: &Value, policy: Option<&Value>) -> String {
 enum Exchange {
     Closed,
     Late,
+    /// Whoever would read it has gone.
+    Unread,
     Failed(String),
 }
 
-/// Sends `request`, with the client's policy, on `stream` and reads the reply line within `wait`.
+/// Sends `request`, with the client's policy, on `stream` and reads the reply line within `wait`. If it is
+/// `to_print`, it is waited for only while somebody has this process's standard output open to read.
 fn exchange(
     stream: &UnixStream,
     args: &Args,
     request: &Value,
     wait: Duration,
+    to_print: bool,
 ) -> Result<String, Exchange> {
     // The daemon went: what it logged says why.
     let went =
         |e: &std::io::Error| matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset);
     let line = line(request, args.policy.as_ref());
-    let wait = Some(wait.max(Duration::from_millis(1)));
+    let most = wait.max(Duration::from_millis(1));
+    let wait = Some(most);
     bounded(stream.set_write_timeout(wait))
         .and_then(|()| (&*stream).write_all(line.as_bytes()))
         .map_err(|e| {
@@ -434,10 +452,19 @@ fn exchange(
             }
         })?;
     let mut reply = Vec::new();
-    // One more byte than a reply may hold, to tell a reply at the bound from one past it.
-    let read = bounded(stream.set_read_timeout(wait)).and_then(|()| {
-        BufReader::new(stream.take(REPLY_MAX as u64 + 1)).read_until(b'\n', &mut reply)
-    });
+    let is_wanted = if to_print {
+        system::answered(stream, most)
+    } else {
+        Ok(true)
+    };
+    let read = match is_wanted {
+        Ok(false) => return Err(Exchange::Unread),
+        // One more byte than a reply may hold, to tell a reply at the bound from one past it.
+        Ok(true) => bounded(stream.set_read_timeout(wait)).and_then(|()| {
+            BufReader::new(stream.take(REPLY_MAX as u64 + 1)).read_until(b'\n', &mut reply)
+        }),
+        Err(e) => Err(e),
+    };
     match read {
         Ok(0) => Err(Exchange::Closed),
         Ok(_) if reply.len() > REPLY_MAX => Err(Exchange::Failed(format!(
@@ -453,9 +480,9 @@ fn exchange(
     }
 }
 
-/// `stop`: asks the daemon to end and waits up to the request's `timeout` for it to go; past that, kills its
-/// process group if its record checks out. Prints the outcome and exits 0 once no daemon remains and nothing that it
-/// started, 1 when it cannot make sure.
+/// `stop`: asks the daemon to end and waits up to the request's `timeout` for it to go; past that, kills that one
+/// process if its record checks out, and its keeper ends the rest. Prints the outcome and exits 0 once no daemon remains
+/// and nothing that it started, 1 when it cannot make sure.
 fn stop<H: Harness>(args: &Args, request: &Value) -> i32 {
     let started = Instant::now();
     let timeout = request
@@ -555,7 +582,9 @@ fn asked(args: &Args, request: &Value, deadline: Instant) -> Option<String> {
                 Err(_) => return,
             }
         };
-        let _ = tell.send(exchange(&stream, &args, &request, left()).ok());
+        // Whether or not anyone hears of it, the daemon is to end.
+        let reply = exchange(&stream, &args, &request, left(), false);
+        let _ = tell.send(reply.ok());
     });
     told.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .ok()
@@ -762,6 +791,7 @@ mod tests {
             &args,
             &json!({"cmd": "say"}),
             Duration::from_secs(10),
+            false,
         );
         drop(client);
         let written = writer.join().unwrap();
@@ -771,7 +801,9 @@ mod tests {
         );
         match read {
             Err(Exchange::Failed(why)) => assert!(why.contains("longer than"), "{why}"),
-            Err(Exchange::Closed | Exchange::Late) => panic!("the reply was not read"),
+            Err(Exchange::Closed | Exchange::Late | Exchange::Unread) => {
+                panic!("the reply was not read")
+            }
             Ok(line) => panic!("a reply of {} bytes was taken", line.len()),
         }
     }

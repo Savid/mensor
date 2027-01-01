@@ -16,7 +16,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
-use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
+use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
 use rustix::fs::inotify;
 use rustix::io::Errno;
 use rustix::net::sockopt::socket_peercred;
@@ -31,11 +31,12 @@ use crate::cli::Args;
 use crate::daemon::{Paths, log, serving};
 use crate::session::{Left, Record, SESSION_WAIT, Settled, nonce};
 
-/// The variable that marks what a session starts with the record's nonce.
+/// The variable that marks what a session starts: the nonces of the sessions it is in, joined with `:`, the outermost
+/// first and its own last.
 const MARK: &str = "HARNESS_SESSION";
 
-/// How long what the daemon left is killed for, before the keeper gives up on what does not die, such as another
-/// user's process: less than `stop` waits.
+/// How long what the daemon left is killed for, before whoever does it gives up on what does not die, such as another
+/// user's process: less than `stop` waits. A keeper among it is killed after half of that.
 const SWEEP: Duration = Duration::from_secs(4);
 
 /// What may keep a daemon from starting, for whoever waits.
@@ -47,20 +48,39 @@ const LISTS: usize = 8;
 /// The name a keeper gives itself.
 const KEEPER: &str = "harness-keeper";
 
+/// What comes first in the arguments of a keeper and a daemon, and the session's directory after it.
+const DIR: &str = "--dir";
+
 /// Does what a harness's process does before anything else, and gives its arguments.
 ///
 /// It is closed to its user's others: a key in its environment is not theirs to read there. What it runs is not closed.
 #[expect(clippy::unnecessary_wraps, reason = "on macOS it may fail")]
-pub(crate) fn enter(args: Vec<String>) -> io::Result<Vec<String>> {
+pub(crate) fn enter(mut args: Vec<String>) -> io::Result<Vec<String>> {
     let _ = set_dumpable_behavior(DumpableBehavior::NotDumpable);
+    // The mark a keeper or daemon was given, for others to read. No command has such a name.
+    if let [dir, _, mark, ..] = args.as_slice()
+        && dir == DIR
+        && mark.strip_prefix(MARK).is_some_and(|m| m.starts_with('='))
+    {
+        args.remove(2);
+    }
     Ok(args)
 }
 
-/// Runs this program's `command` in the session of `args`, under its policy, which goes in on standard input: another
-/// user can read a process's arguments, and a policy may hold a password.
-fn spawn(command: &mut Command, name: &str, args: &Args) -> io::Result<Child> {
+/// The nonces of the sessions this process is in, as [`MARK`] has them; empty in none.
+fn marks() -> String {
+    std::env::var(MARK).unwrap_or_default()
+}
+
+/// Runs this program's `command` in the session of `args`, inside those of `marks`, under its policy, which goes in on
+/// standard input: another user can read a process's arguments, and a policy may hold a password.
+fn spawn(command: &mut Command, name: &str, args: &Args, marks: &str) -> io::Result<Child> {
     // The daemon outlives this client's working directory, so it gets the session's real path.
-    command.arg("--dir").arg(args.dir.canonicalize()?);
+    command.arg(DIR).arg(args.dir.canonicalize()?);
+    // Its environment is closed, so this is how the end of a session around it finds it.
+    if !marks.is_empty() {
+        command.arg(format!("{MARK}={marks}"));
+    }
     let Some(policy) = &args.policy else {
         return command.stdin(Stdio::null()).arg(name).spawn();
     };
@@ -78,7 +98,8 @@ fn spawn(command: &mut Command, name: &str, args: &Args) -> io::Result<Child> {
 /// Starts the keeper of a daemon for `args`, with this process's environment.
 pub(crate) fn spawn_keeper(args: &Args, stdout: Stdio, stderr: Stdio) -> io::Result<Child> {
     let mut command = Command::new(std::env::current_exe()?);
-    spawn(command.stdout(stdout).stderr(stderr), "serve", args)
+    let command = command.stdout(stdout).stderr(stderr);
+    spawn(command, "serve", args, &marks())
 }
 
 /// The daemon, as its keeper has it.
@@ -92,8 +113,12 @@ impl Daemon {
         let _ = rustix::thread::set_name(&CString::new(KEEPER)?);
         set_child_subreaper(Some(getpid()))?;
         let mut command = Command::new(std::env::current_exe()?);
-        // What it starts is marked with the record's nonce.
-        let daemon = spawn(command.env(MARK, nonce()), "daemon", args)?;
+        // What it starts is marked with the record's nonce, and with those of the sessions around this one.
+        let marks = match marks() {
+            outer if outer.is_empty() => nonce(),
+            outer => format!("{outer}:{}", nonce()),
+        };
+        let daemon = spawn(command.env(MARK, &marks), "daemon", args, &marks)?;
         Ok(Daemon(Pid::from_child(&daemon)))
     }
 
@@ -188,7 +213,10 @@ pub(crate) fn become_daemon() {
 
 /// The nonce of this daemon's session, and its keeper's pid.
 pub(crate) fn mine() -> (String, u32) {
-    let nonce = std::env::var(MARK).unwrap_or_else(|_| nonce());
+    let nonce = match marks().rsplit(':').next() {
+        None | Some("") => nonce(),
+        Some(own) => own.to_owned(),
+    };
     (nonce, std::os::unix::process::parent_id())
 }
 
@@ -300,7 +328,10 @@ struct Process {
     pid: i32,
     /// Its name, at most 15 bytes.
     name: String,
+    /// Whether it has ended and is not reaped yet.
     zombie: bool,
+    /// Whether its first thread has ended, for which Linux shows it as a zombie, and others run.
+    headless: bool,
     parent: i32,
     group: i32,
     session: i32,
@@ -311,10 +342,34 @@ impl Process {
         self.pid == Pid::as_raw(Some(getpid()))
     }
 
-    /// Whether its environment has `variable`, as `NAME=value`.
-    fn has(&self, variable: &str) -> bool {
-        std::fs::read(format!("/proc/{}/environ", self.pid))
-            .is_ok_and(|all| all.split(|b| *b == 0).any(|one| one == variable.as_bytes()))
+    /// Whether it is marked as started in the session whose record has `nonce`, or in one inside that.
+    fn is_of(&self, nonce: &str) -> bool {
+        let process = PathBuf::from(format!("/proc/{}", self.pid));
+        let read = |what| {
+            if !self.headless {
+                return std::fs::read(process.join(what));
+            }
+            // Its first thread has nothing to show.
+            let mut threads = std::fs::read_dir(process.join("task"))?.flatten();
+            let of_another = threads.find_map(|thread| {
+                let read = std::fs::read(thread.path().join(what));
+                read.ok().filter(|all| !all.is_empty())
+            });
+            of_another.ok_or_else(|| ErrorKind::NotFound.into())
+        };
+        let is_marked = |all: Vec<u8>| {
+            let marks = (all.split(|b| *b == 0))
+                .filter_map(|one| one.strip_prefix(MARK.as_bytes())?.strip_prefix(b"="));
+            let mut nonces = marks.flat_map(|marks| marks.split(|b| *b == b':'));
+            nonces.any(|one| one == nonce.as_bytes())
+        };
+        // A keeper's and a daemon's environment is closed, but not their arguments. Nor are another user's, who could
+        // have copied the mark from there.
+        let is_mine = || Pid::from_raw(self.pid).is_some_and(|pid| test_kill_process(pid).is_ok());
+        match read("environ") {
+            Ok(all) => is_marked(all),
+            Err(_) => read("cmdline").is_ok_and(is_marked) && is_mine(),
+        }
     }
 
     fn left(self) -> Option<Left> {
@@ -352,12 +407,15 @@ fn processes() -> impl Iterator<Item = Process> {
         let (name, rest) = text.rsplit_once(')')?;
         let name = name.split_once('(')?.1.to_owned();
         let mut fields = rest.split_whitespace();
-        let zombie = fields.next()? == "Z";
+        let first_ended = matches!(fields.next()?, "Z" | "X");
+        let threads = || std::fs::read_dir(format!("/proc/{pid}/task")).map_or(0, Iterator::count);
+        let headless = first_ended && threads() > 1;
         let mut next = || fields.next()?.parse().ok();
         Some(Process {
             pid,
             name,
-            zombie,
+            zombie: first_ended && !headless,
+            headless,
             parent: next()?,
             group: next()?,
             session: next()?,
@@ -386,23 +444,31 @@ fn kill_all(found: impl IntoIterator<Item = Process>) {
     }
 }
 
+/// The processes in `session` that have not ended.
+pub fn session_left(session: Pid) -> Vec<Pid> {
+    let left = in_session(session);
+    left.filter_map(|process| Pid::from_raw(process.pid))
+        .collect()
+}
+
+fn in_session(session: Pid) -> impl Iterator<Item = Process> {
+    processes().filter(move |p| p.session == session.as_raw_nonzero().get() && !p.zombie)
+}
+
+/// Kills what one look finds in `session`, as [`kill_session`] does, and waits for nothing: whether there was any.
+pub fn kill_once(session: Pid) -> bool {
+    let mut left = in_session(session).peekable();
+    let is_any = left.peek().is_some();
+    kill_all(left);
+    is_any
+}
+
 /// Kills every process in `session`, a shell's background jobs in groups of their own included, and waits for them to
 /// be gone, looking again for what started meanwhile. Only while its leader is unreaped, so its id cannot name another.
 pub fn kill_session(session: Pid) {
-    let id = session.as_raw_nonzero().get();
     let until = Instant::now() + SESSION_WAIT;
     let mut pause = Duration::from_millis(1);
-    loop {
-        let mut left = processes()
-            .filter(|p| p.session == id && !p.zombie)
-            .peekable();
-        if left.peek().is_none() {
-            return;
-        }
-        kill_all(left);
-        if Instant::now() >= until {
-            return;
-        }
+    while kill_once(session) && Instant::now() < until {
         std::thread::sleep(pause);
         pause = (pause * 2).min(Duration::from_millis(50));
     }
@@ -464,26 +530,32 @@ pub(crate) fn kill(pid: u32, _start: u64) -> io::Result<()> {
 }
 
 /// Kills every process with the mark of the session of `record`, whose keeper was killed: whether there was any, and what
-/// is left. One that has cleared its environment is not found.
+/// is left. One that has cleared its environment is not found. Sessions inside that one are marked too: their daemons are
+/// killed, and their keepers given half the time to end the rest and remove their files.
 ///
-/// It fails if the daemon does not end, or `/proc` shows no processes. Nothing is left once two looks in a row find
-/// nothing, as one that forks may have left a child the first did not see.
+/// It fails if the daemon does not end, or `/proc` does not show every process (`hidepid`), such as the keeper of a
+/// session inside. Nothing is left once two looks in a row find nothing, as one that forks may have left a child the
+/// first did not see.
 pub(crate) fn end_marked(record: &Record) -> io::Result<Settled> {
     // The daemon itself does this when it outlives its keeper.
     let mine = record.pid == std::process::id();
-    let mark = format!("{MARK}={}", record.nonce);
-    let until = Instant::now() + SESSION_WAIT;
+    let began = Instant::now();
+    let until = began + SWEEP;
     let mut ended = false;
     let mut empty = 0;
-    if stat(std::process::id()).is_none() {
-        return Err(io::Error::other("/proc does not show what runs"));
-    }
     loop {
-        let marked: Vec<Process> = processes().filter(|p| !p.is_me() && p.has(&mark)).collect();
+        let marked = processes().filter(|p| !p.is_me() && p.is_of(&record.nonce));
+        let marked: Vec<Process> = marked.collect();
         let runs = !mine && record.alive();
         let late = Instant::now() >= until;
         let none = marked.is_empty() && !runs;
         empty = if none { empty + 1 } else { 0 };
+        // It is never this user's to hide.
+        if empty == 2 && stat(1).is_none() {
+            return Err(io::Error::other(
+                "/proc does not show every process (hidepid, or systemd's ProtectProc), so one may be left; remove daemon.json once none is",
+            ));
+        }
         if empty == 2 || (late && !marked.is_empty()) {
             let left = marked.into_iter().filter_map(Process::left).collect();
             return Ok(Settled { ended, left });
@@ -492,9 +564,12 @@ pub(crate) fn end_marked(record: &Record) -> io::Result<Settled> {
             let why = format!("process {} is still there", record.pid);
             return Err(io::Error::new(ErrorKind::TimedOut, why));
         }
+        let keepers_too = began.elapsed() > SWEEP / 2;
         for process in marked {
             ended = true;
-            if let Some(pid) = Pid::from_raw(process.pid) {
+            if let Some(pid) = Pid::from_raw(process.pid)
+                && (keepers_too || process.name != KEEPER)
+            {
                 let _ = kill_process(pid, Signal::KILL);
             }
         }
@@ -545,6 +620,30 @@ fn serves_to(stream: &UnixStream, owner: Uid) -> bool {
         .local_addr()
         .is_ok_and(|address| address.as_pathname().is_some());
     has_file || is(stream, owner)
+}
+
+/// Waits for `most` at most until `stream` can be read, which is so too once its other end has gone. It gives false if
+/// before that nobody has this process's standard output open to read any more: one that only reads late has.
+pub(crate) fn answered(stream: &UnixStream, most: Duration) -> io::Result<bool> {
+    let until = Instant::now() + most;
+    let output = io::stdout();
+    loop {
+        // Asked nothing of a descriptor, the kernel still tells that its other end has gone.
+        let mut fds = [
+            PollFd::new(stream, PollFlags::IN),
+            PollFd::new(&output, PollFlags::empty()),
+        ];
+        let left = until.saturating_duration_since(Instant::now());
+        match poll(
+            &mut fds,
+            Some(&Timespec::try_from(left).unwrap_or_default()),
+        ) {
+            Ok(0) => return Err(ErrorKind::TimedOut.into()),
+            Ok(_) => return Ok(!fds[0].revents().is_empty()),
+            Err(Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 /// Connects to the daemon's socket.

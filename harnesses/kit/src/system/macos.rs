@@ -555,7 +555,12 @@ fn trigger(queues: &[impl AsRef<Kqueue>], event: usize) -> io::Result<()> {
 }
 
 /// Changes whether `queue` tells, with `request`, that `stream` can be written to or its other end has gone.
-fn writable(queue: &Kqueue, stream: &UnixStream, flags: EvFlags, request: isize) -> io::Result<()> {
+fn writable(
+    queue: &Kqueue,
+    stream: &impl std::os::fd::AsRawFd,
+    flags: EvFlags,
+    request: isize,
+) -> io::Result<()> {
     let (write, none) = (EventFilter::EVFILT_WRITE, FilterFlag::empty());
     change(queue, number(stream), write, flags, none, request)
 }
@@ -640,6 +645,42 @@ pub(crate) fn listen(paths: &Paths) -> io::Result<UnixListener> {
 /// Whether to serve the client at the other end of `stream`: the socket file's mode has said so.
 pub(crate) fn serves(_: &UnixStream) -> bool {
     true
+}
+
+/// Waits for `most` at most until `stream` can be read, which is so too once its other end has gone. It gives false if
+/// before that nobody has this process's standard output open to read any more: one that only reads late has.
+///
+/// `poll` tells of a pipe's reader only to whoever asks whether it can be written to, which it nearly always can. So
+/// kqueue is asked that, and tells it once until something is read.
+pub(crate) fn answered(stream: &UnixStream, most: Duration) -> io::Result<bool> {
+    const OUTPUT: isize = 0;
+    const REPLY: isize = 1;
+    let until = Instant::now() + most;
+    let queue = Kqueue::new()?;
+    // What cannot be watched, such as `/dev/null`, has no other end.
+    let _ = writable(
+        &queue,
+        &io::stdout(),
+        EvFlags::EV_ADD | EvFlags::EV_CLEAR,
+        OUTPUT,
+    );
+    let (read, none) = (EventFilter::EVFILT_READ, FilterFlag::empty());
+    change(&queue, number(stream), read, EvFlags::EV_ADD, none, REPLY)?;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        let left = nix::libc::timespec {
+            tv_sec: left.as_secs().try_into().unwrap_or(nix::libc::time_t::MAX),
+            tv_nsec: left.subsec_nanos().into(),
+        };
+        match next(&queue, Some(left)) {
+            Ok(None) => return Err(ErrorKind::TimedOut.into()),
+            Ok(Some(event)) if event.udata() == REPLY => return Ok(true),
+            Ok(Some(event)) if event.flags().contains(EvFlags::EV_EOF) => return Ok(false),
+            Ok(Some(_)) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Connects to the daemon's socket.
