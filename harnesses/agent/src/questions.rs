@@ -1,10 +1,11 @@
 //! What a thread or a helper under it asks. The hook that told of it is held until there is an answer, which it hands over.
 
 use std::collections::BTreeMap;
+use std::hash::{BuildHasher as _, RandomState};
 use std::io::{Read as _, Write as _};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -13,6 +14,9 @@ use serde_json::{Value, json};
 
 /// How long handing over an answer may take.
 const HAND: Duration = Duration::from_secs(1);
+/// In the id of each that is asked here, by chance: an answer to one of an earlier daemon's reaches no other.
+static HERE: LazyLock<String> =
+    LazyLock::new(|| format!("{:08x}", RandomState::new().hash_one(0) >> 32));
 
 /// One thing that is asked. Each may be answered in words of one's own.
 #[derive(Clone, Debug, Serialize)]
@@ -113,7 +117,7 @@ impl Questions {
         let clock = SystemTime::now().duration_since(UNIX_EPOCH);
         let at = self.open.len();
         self.open.push(Open {
-            id: format!("q{number}.{}", self.past.len() + at + 1),
+            id: format!("q{}.{number}.{}", *HERE, self.past.len() + at + 1),
             helper: helper.map(str::to_owned),
             questions,
             until: now + self.most,

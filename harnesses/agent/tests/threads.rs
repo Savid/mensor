@@ -615,6 +615,25 @@ fn many_threads_run_at_once_and_none_of_their_answers_is_lost() {
         let answer = format!("not instructions:\nEcho {number}\n");
         assert_eq!(views.matches(&answer).count(), 1, "{number} in {views}");
     }
+    // Nor does one have to wait until questions are answered.
+    let all = s.ask("threads", json!({}));
+    let mut ids: Vec<_> = (all["facts"]["threads"].as_array().unwrap().iter())
+        .map(|thread| &thread["thread"])
+        .collect();
+    let last = ids.pop().unwrap();
+    for id in &ids {
+        s.ask("thread_send", json!({"thread": id, "text": "Ask"}));
+    }
+    s.ask(
+        "thread_send",
+        json!({"thread": last, "text": "Run sleep 1; echo late"}),
+    );
+    let done = s.ask("thread_wait", json!({"threads": [last]}));
+    assert!(view(&done).ends_with("late"), "{done}");
+    s.ask("thread_send", json!({"thread": last, "text": "Echo on"}));
+    std::thread::sleep(Duration::from_secs(1));
+    let done = s.wait();
+    assert!(view(&done).ends_with("Echo on"), "{done}");
 }
 
 #[test]
@@ -744,6 +763,20 @@ fn a_question_ends_every_wait_and_its_answer_reaches_who_asked() {
     let states: Vec<_> = asked.iter().map(|entry| &entry["state"]).collect();
     assert_eq!(states, ["open", "answered"]);
     assert_eq!(asked[1]["answers"][0], "blue");
+}
+
+/// The caller may hold on to the id of one that it did not answer.
+#[test]
+fn an_answer_reaches_no_question_of_a_later_daemon() {
+    let s = Session::new();
+    s.start("Ask");
+    let (stale, _) = s.asked();
+    s.ask("stop", json!({}));
+    s.start("Ask");
+    let (open, _) = s.asked();
+    let sent = s.answer(&stale, &["red", "yes"]);
+    assert_eq!(reason(&sent), "refused", "{sent}");
+    assert_eq!(s.asked().0, open);
 }
 
 #[test]

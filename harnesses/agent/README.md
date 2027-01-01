@@ -17,7 +17,7 @@ It needs `codex` 0.180.0 or later in `PATH`, logged in, and [tty-harness](../tty
 agent-harness thread_start --agent codex --folder ~/src/web 'Find why test_x is flaky and fix it'
 agent-harness thread_wait                                         # the first answer; 120 s at most
 agent-harness thread_send --thread ID 'Now add a regression test' # into its running turn, or as the next
-agent-harness thread_answer q1.1 --answers blue                   # what it asks, by the id that a wait gives
+agent-harness thread_answer ID --answers blue                     # what it asks, by the id that a wait gives
 agent-harness thread_read ID --steps 10                           # its last answer, and what it did
 agent-harness --json thread_record ID                             # all that it and the helpers under it did, paged
 agent-harness thread_halt ID                                      # ends its Codex and all that started
@@ -70,10 +70,10 @@ Whoever starts the session gives it once, as `--policy` JSON:
 
 ## Questions
 
-What a thread or a helper under it asks its user comes with each `thread_wait`, which it ends at once, and each
-`thread_read` until it is answered: its id as `question`, until when it waits (`until_ms`, Unix time), the `helper` if
-one asks, and what it `asks`. Each of those has a `kind`, `choice` or `text`, its `text`, and its `choices`, each with a
-`label` and `about`. An answer is a label, or any words.
+What a thread or a helper under it asks its user comes with each `thread_wait` that is for that thread, which it ends at
+once, and each `thread_read` until it is answered: its id as `question`, until when it waits (`until_ms`, Unix time),
+the `helper` if one asks, and what it `asks`. Each of those has a `kind`, `choice` or `text`, its `text`, and its
+`choices`, each with a `label` and `about`. An answer is a label, or any words.
 
 Whoever asks waits meanwhile, and the thread takes no message: one is no answer. A question waits for an hour, or as the
 [policy](#policy) says. One that is not answered by then, or whose thread is halted, or whose harness is gone, is

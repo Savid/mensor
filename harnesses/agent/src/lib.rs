@@ -146,7 +146,7 @@ with all it knew. Then `thread_wait` for its answer.",
             Spec::new(
                 "thread_wait",
                 "Wait until one of the threads settles (its turn is over, and that of every helper it started, whose report no \
-longer may wake it) or asks something, and give its answer, once, or the question for `thread_answer`; or until `timeout_ms`. An open question ends every wait at once. Without `threads`, every thread \
+longer may wake it) or asks something, and give its answer, once, or the question for `thread_answer`; or until `timeout_ms`. An open question ends every wait at once until it is answered, unless `threads` names only others. Without `threads`, every thread \
 not yet settled, or whose answer was not given yet.",
             )
             .field(Field::texts("threads", "The threads' ids; those whose answer was given already are skipped.", LISTED, (1, 80)))
@@ -553,12 +553,14 @@ impl Agents {
         let mut threads = self.desk.threads();
         let (mut lines, mut told, mut seen) = (Vec::new(), String::new(), Vec::new());
         let mut change = None;
-        // The rest have their answers with the next wait.
-        let told_of: Vec<_> = stops.iter().take(ANSWERS).collect();
+        // The rest have their answers with the next wait. Those that ask come last, as they are in each until answered.
+        let mut told_of: Vec<_> = stops.iter().copied().collect();
+        told_of.sort_by_key(|&at| !threads[at].settled());
+        told_of.truncate(ANSWERS);
         let mut others = LISTED;
         for &at in among {
             let thread = &mut threads[at];
-            if told_of.contains(&&at) {
+            if told_of.contains(&at) {
                 lines.push(line(thread, false));
                 change = change.or(changed(thread));
                 let (view, facts) = tell(thread, self.clock, args, false);
@@ -576,7 +578,12 @@ impl Agents {
         if stops.len() > ANSWERS {
             let more = stops.len() - ANSWERS;
             lines.push(format!(
-                "{more} more have something to tell: `thread_wait` again"
+                "{more} more have something to tell: `thread_wait` again{}",
+                if told_of.iter().all(|&at| threads[at].settled()) {
+                    ""
+                } else {
+                    " once those that ask are answered"
+                }
             ));
         }
         let reply = match change {
@@ -771,7 +778,7 @@ may go on. `thread_send` has a thread go on";
 fn changed(thread: &Thread) -> Option<&'static str> {
     if !thread.questions.open.is_empty() {
         return Some(
-            "a thread asks something: `thread_answer` answers it, then `thread_wait` again",
+            "a thread asks something, and ends every wait until `thread_answer` has answered it: answer it now, or wait for the others by their ids, as `threads`",
         );
     }
     if thread.window.is_some() {

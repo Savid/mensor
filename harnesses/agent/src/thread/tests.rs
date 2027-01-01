@@ -456,6 +456,17 @@ fn a_question_waits_until_its_time_is_up_or_its_turn_is_over() {
     assert_eq!(t.thread.word(), "working");
 }
 
+/// In a reply and in the record, which hold no longer text.
+#[test]
+fn a_question_too_long_to_keep_whole_is_cut() {
+    let mut t = Told::new();
+    let long = "x".repeat(1_000_000);
+    let asks = json!({"questions": [{"question": long, "options": [{"label": long, "description": long}]}]});
+    t.begin("request_user_input", &asks, &json!({}));
+    let asked = t.thread.questions.open[0].facts().to_string();
+    assert!(asked.len() < 3 * 31_000, "{}", asked.len());
+}
+
 /// Codex has two tools for it, in all modes or in some, and words their questions otherwise.
 #[test]
 fn a_question_is_one_whichever_tool_asks_it() {

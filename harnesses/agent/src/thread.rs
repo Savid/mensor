@@ -299,7 +299,14 @@ impl Thread {
                 result,
                 did,
             } => self.stepped(who, &by, &id, &tool, &result, did),
-            Event::Asks(questions) => {
+            Event::Asks(mut questions) => {
+                for one in &mut questions {
+                    one.text = whole(&one.text);
+                    for choice in &mut one.choices {
+                        choice.label = whole(&choice.label);
+                        choice.about = whole(&choice.about);
+                    }
+                }
                 let open = self.questions.add(self.number, who, questions, hook, now);
                 let mut entry = open.facts();
                 entry["kind"] = json!("question");
