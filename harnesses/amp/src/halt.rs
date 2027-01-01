@@ -27,7 +27,8 @@ pub(crate) struct Pace {
     /// Time for a thread just started, or woken by a report, to show as working. Amp gives ten seconds as the most its
     /// thread list trails an agent, and says that the live list, which is read here, does not.
     pub quiet: Duration,
-    /// How long one look may ask whose the threads are, before it goes by what it knows.
+    /// How long a halt may wait for the first live list before it interrupts unseen, and each look for whose the threads
+    /// are before it goes by what it knows.
     pub ask: Duration,
     /// How long one interrupt may take, so that one with no answer does not keep the others running.
     pub interrupt: Duration,

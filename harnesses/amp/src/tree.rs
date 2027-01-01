@@ -49,16 +49,6 @@ impl Tree {
         Ok(self.complete(live, api, pace, until))
     }
 
-    /// Lets go of what is past the most known.
-    fn trim(&mut self) {
-        while self.above.len() > KNOWN {
-            self.above.pop_first();
-        }
-        while self.unread.len() > KNOWN {
-            self.unread.pop_first();
-        }
-    }
-
     /// The same, from what the live list gave.
     pub(crate) fn complete(
         &mut self,
@@ -106,6 +96,16 @@ impl Tree {
         });
         self.learn(api, live.keys(), brief());
         (live, unsure)
+    }
+
+    /// Lets go of what is past the most known.
+    fn trim(&mut self) {
+        while self.above.len() > KNOWN {
+            self.above.pop_first();
+        }
+        while self.unread.len() > KNOWN {
+            self.unread.pop_first();
+        }
     }
 
     /// The account's threads that were updated from `since` on, as far as its list is read, and why there may be more.

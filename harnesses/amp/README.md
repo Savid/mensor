@@ -93,9 +93,9 @@ key's label among the 200 threads the owner's list shows first. A thread it star
 Archived threads are left out, and the list may miss one that is updated meanwhile. A key whose thread is missed starts
 another. So do two sessions that start a new key at the same moment, since Amp's create takes no idempotency key.
 
-A start that gets no answer, or a 5xx other than 503, may still have made its thread, so the harness notes it in the
-ledger before it asks. For two minutes, by this machine's clock, that key starts no other thread, and the start counts
-towards `max_threads` and `max_concurrent`. The same start again finds the thread once Amp lists it.
+A start that gets no answer, a 408, or a 5xx other than 503, may still have made its thread, so the harness notes it in
+the ledger before it asks. For two minutes, by this machine's clock, that key starts no other thread, and the start
+counts towards `max_threads` and `max_concurrent`. The same start again finds the thread once Amp lists it.
 
 ## Follow-ups and interrupts
 
