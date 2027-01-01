@@ -7,9 +7,9 @@
 use std::time::{Duration, Instant};
 
 use mensor_mind::{ModelReply, ModelRequest};
-use mensor_model::{Answer, Config, Exchange, Next, Post};
+use mensor_model::{Answer, BODY_END, Config, Exchange, Next, Post};
 use reqwest::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER};
-use reqwest::{Client, RequestBuilder};
+use reqwest::{Client, RequestBuilder, Response};
 use tokio::time::timeout;
 
 use crate::model::{Model, ModelError, ModelFuture, Wrote};
@@ -96,7 +96,6 @@ impl Provider {
         wrote: &mut Wrote,
     ) -> Result<(Answer, (Option<Duration>, Duration)), ModelError> {
         let mut first = None;
-        let sending = self.sending(exchange.post())?;
         let limits = &self.config;
         let lost = |error: reqwest::Error| {
             Answer::Unreachable(if error.is_connect() && error.is_timeout() {
@@ -108,7 +107,7 @@ impl Provider {
         let silence = limits.silence_timeout;
         let stall = limits.stall_timeout.max(silence);
         let sent = Instant::now();
-        let mut response = match timeout(silence, sending.send()).await {
+        let mut response = match timeout(silence, self.sending(exchange.post())?.send()).await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => return Ok((lost(error), (None, sent.elapsed()))),
             Err(_) => {
@@ -153,6 +152,7 @@ impl Provider {
                         first.get_or_insert_with(|| sent.elapsed());
                     }
                     if reading.ended() {
+                        read_on(&mut response).await;
                         break reading.finish(None);
                     }
                     if let Some(why) = reading.overlong() {
@@ -215,6 +215,12 @@ impl Model for Provider {
     }
 }
 
+/// Reads on for the body's end, so that the next request uses the connection again.
+async fn read_on(response: &mut Response) {
+    let rest = async { while let Ok(Some(_)) = response.chunk().await {} };
+    let _ = timeout(BODY_END, rest).await;
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -225,6 +231,7 @@ mod tests {
     use axum::http::{HeaderMap as Headers, StatusCode};
     use axum::response::IntoResponse;
     use axum::routing::post;
+    use axum::serve::ListenerExt as _;
     use mensor_mind::{Block, Content, Message, Role};
     use mensor_model::{BINDING_BETA, Credential, FALLBACK_BETA, VERSION};
     use serde_json::{Value, json};
@@ -427,6 +434,10 @@ mod tests {
 
     /// Sends each piece after a pause of 20 ms, as a body of this type.
     async fn paced(pieces: Vec<String>, kind: &'static str) -> String {
+        serve(pacing(pieces, kind)).await
+    }
+
+    fn pacing(pieces: Vec<String>, kind: &'static str) -> axum::Router {
         let answer = move || {
             let pieces = pieces.clone().into_iter();
             async move {
@@ -439,7 +450,7 @@ mod tests {
                 ([("content-type", kind)], body)
             }
         };
-        serve(axum::Router::new().route("/v1/messages", post(answer))).await
+        axum::Router::new().route("/v1/messages", post(answer))
     }
 
     fn event(event: &Value) -> String {
@@ -545,6 +556,31 @@ mod tests {
             vec![Block::Text { text: "a".into() }]
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn one_connection_is_used_again_for_request_after_request() {
+        let (begins, piece, ends) = hello();
+        // What ends the body comes a little after the last event.
+        let pieces = vec![begins + &piece, ends, ":\n\n".into()];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let opened = Arc::new(AtomicU32::new(0));
+        let count = Arc::clone(&opened);
+        let listener = listener.tap_io(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let router = pacing(pieces, "text/event-stream");
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let model = Provider::new(Config {
+            base_url,
+            ..config()
+        });
+        let model = model.unwrap();
+        for _ in 0..5 {
+            model.call(request(), Box::new(|_, _| {})).await.unwrap();
+        }
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

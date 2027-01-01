@@ -8,7 +8,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use futures_util::future::{Either, select};
 use mensor_mind::{ModelError, ModelReply, ModelRequest, Offered};
-use mensor_model::{Answer, Api, Config, Exchange, Next};
+use mensor_model::{Answer, Api, BODY_END, Config, Exchange, Next};
 use mensor_object::Model;
 use worker::wasm_bindgen::JsValue;
 use worker::{
@@ -168,6 +168,9 @@ async fn send(exchange: &Exchange<'_>, wrote: &mut dyn FnMut(u64, &str)) -> Answ
                     Ok(bytes) => {
                         reading.read(&bytes, wrote);
                         if reading.ended() {
+                            let rest = async { while let Some(Ok(_)) = stream.next().await {} };
+                            let end = Delay::from(BODY_END);
+                            select(std::pin::pin!(rest), std::pin::pin!(end)).await;
                             break;
                         }
                         broke = reading.overlong();

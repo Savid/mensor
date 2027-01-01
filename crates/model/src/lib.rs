@@ -584,6 +584,11 @@ const CUT_OFF: &str = "the reply was cut off before it ended";
 /// What is wrong with a stream that holds an event no API writes.
 pub(crate) const UNREADABLE: &str = "an event of the stream could not be read";
 
+/// How long a host reads on for the end of the body once the reply in it has
+/// [ended](Reading::ended). A connection read to its end is used again, and
+/// some servers keep it open instead.
+pub const BODY_END: Duration = Duration::from_secs(1);
+
 /// The most bytes one line of a stream may have. A reply's longest, which
 /// may hold all of it, is far shorter.
 const LONGEST_LINE: usize = 32 * 1024 * 1024;
@@ -649,7 +654,7 @@ impl Reading {
     }
 
     /// Whether the reply has ended, or failed, and nothing more of it comes:
-    /// stop reading, as its server may keep the connection open.
+    /// read on only for the body's end, for [`BODY_END`] at most.
     pub fn ended(&self) -> bool {
         match &self.parts {
             Parts::Messages(parts) => parts.ended(),
