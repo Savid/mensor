@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::{Duration, Instant};
 
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -42,6 +43,8 @@ const TOKEN: &str = "token-for-tests";
 enum Scripted {
     /// Answer with this message.
     Answer(Value),
+    /// Answer with this message, and keep the connection open after it.
+    Open(Value),
     /// Never answer: the request hangs until its sender is gone.
     Hold,
     /// Answer with this message once the flag is set.
@@ -136,6 +139,13 @@ async fn messages(
     match scripted {
         Some(Scripted::Answer(answer)) => {
             ([("content-type", "text/event-stream")], streamed(&answer)).into_response()
+        }
+        Some(Scripted::Open(answer)) => {
+            let events = futures_util::stream::once(async move {
+                Ok::<_, std::convert::Infallible>(streamed(&answer))
+            });
+            let body = Body::from_stream(events.chain(futures_util::stream::pending()));
+            ([("content-type", "text/event-stream")], body).into_response()
         }
         Some(Scripted::Hold) => std::future::pending().await,
         Some(Scripted::After(answer, released)) => {
@@ -796,6 +806,20 @@ async fn an_object_killed_while_its_model_is_asked_carries_on_by_itself() {
     assert_eq!(kinds(&items), ["attached", "prompt", "step"]);
     assert_eq!(items[2]["content"], text("Hello."));
     assert_eq!(model.asked(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Node and the built worker: run `make test-cloudflare`"]
+async fn an_answer_that_ended_is_not_waited_on_though_its_connection_stays_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let (model, model_url) = Model::serve().await;
+    let worker = Worker::start(directory.path(), &model_url).await;
+
+    model.push(Scripted::Open(answer(text("Hello."), 1)));
+    worker.prompt("a1", json!({"text": "Say hello."})).await;
+    eventually("the turn ends", || async { worker.idle("a1").await }).await;
+    let items = worker.history("a1").await;
+    assert_eq!(items.last().unwrap()["content"], text("Hello."));
 }
 
 #[tokio::test(flavor = "multi_thread")]

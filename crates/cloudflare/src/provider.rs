@@ -167,6 +167,9 @@ async fn send(exchange: &Exchange<'_>, wrote: &mut dyn FnMut(u64, &str)) -> Answ
                 match bytes {
                     Ok(bytes) => {
                         reading.read(&bytes, wrote);
+                        if reading.ended() {
+                            break;
+                        }
                         broke = reading.overlong();
                         if broke.is_some() {
                             break;

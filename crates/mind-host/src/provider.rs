@@ -152,6 +152,9 @@ impl Provider {
                     if reading.began() {
                         first.get_or_insert_with(|| sent.elapsed());
                     }
+                    if reading.ended() {
+                        break reading.finish(None);
+                    }
                     if let Some(why) = reading.overlong() {
                         break reading.finish(Some(why));
                     }
@@ -527,17 +530,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_answer_that_ended_is_kept_though_its_connection_stays_open() {
+    async fn an_answer_that_ended_is_not_waited_on_though_its_connection_stays_open() {
         let (begins, piece, ends) = hello();
         let (base_url, calls) = hangs(STREAMS.to_owned() + &begins + &piece + &ends).await;
         let model = Provider::new(Config {
             base_url,
-            silence_timeout: Duration::from_millis(300),
             ..config()
         });
-        let reply = (model.unwrap()).call(request(), Box::new(|_, _| {})).await;
+        let model = model.unwrap();
+        let reply = model.call(request(), Box::new(|_, _| {}));
+        let reply = timeout(Duration::from_secs(20), reply).await;
         assert_eq!(
-            reply.unwrap().content,
+            reply.expect("no wait").unwrap().content,
             vec![Block::Text { text: "a".into() }]
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);

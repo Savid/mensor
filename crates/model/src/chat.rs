@@ -446,7 +446,10 @@ pub(crate) struct Parts {
     reasoning: Vec<Value>,
     finish_reason: Option<String>,
     usage: Option<Value>,
-    ended: bool,
+    /// The reply is whole, though its usage may still come.
+    whole: bool,
+    /// `[DONE]` has come, after which nothing does.
+    done: bool,
     error: Option<String>,
 }
 
@@ -507,7 +510,8 @@ impl Parts {
     /// Takes one event. Text the model wrote in it joins `text`.
     pub(crate) fn take(&mut self, data: &str, text: &mut String) {
         if data == "[DONE]" {
-            self.ended = true;
+            self.whole = true;
+            self.done = true;
             return;
         }
         let chunk: Chunk = match serde_json::from_str(data) {
@@ -546,7 +550,7 @@ impl Parts {
         // Not every server ends its stream with `[DONE]`.
         if choice.finish_reason.is_some() {
             self.finish_reason = choice.finish_reason;
-            self.ended = true;
+            self.whole = true;
         }
     }
 
@@ -593,11 +597,16 @@ impl Parts {
             && self.reasoning.is_empty())
     }
 
+    /// Whether its last event has come, or one that says it failed.
+    pub(crate) fn ended(&self) -> bool {
+        self.done || self.error.is_some()
+    }
+
     pub(crate) fn finish(self) -> Result<String, String> {
         if let Some(error) = self.error {
             return Err(error);
         }
-        if !self.ended {
+        if !self.whole {
             return Err(CUT_OFF.into());
         }
         let message = json!({

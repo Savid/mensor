@@ -643,6 +643,16 @@ impl Reading {
         }
     }
 
+    /// Whether the reply has ended, or failed, and nothing more of it comes:
+    /// stop reading, as its server may keep the connection open.
+    pub fn ended(&self) -> bool {
+        match &self.parts {
+            Parts::Messages(parts) => parts.ended(),
+            Parts::Chat(parts) => parts.ended(),
+            Parts::Responses(parts) => parts.ended(),
+        }
+    }
+
     /// The body the stream amounts to, as an API that does not stream
     /// would have sent it, for [`Answer::Response`], or the answer that
     /// says none came: `lost` is why the connection broke, if it did.
@@ -665,8 +675,8 @@ impl Reading {
     }
 
     /// As [`finish`](Self::finish), when the host stops waiting for more, and
-    /// `why`. An answer that has ended is whole, though its connection stays
-    /// open, and an error the stream told is what went wrong.
+    /// `why`. An answer may be whole though its last event never came, as not
+    /// every server ends a stream with `[DONE]`.
     pub fn give_up(self, why: String) -> Result<String, Answer> {
         self.finish(None).map_err(|lost| match lost {
             Answer::BrokeOff(lost) | Answer::Unreachable(lost) if lost == CUT_OFF => {
@@ -1178,6 +1188,45 @@ mod tests {
             assert_eq!(told, Err(busy));
             let nothing = given_up(config, ": still here\n");
             assert_eq!(nothing, Err(Answer::Silent("waited".into())));
+        }
+    }
+
+    #[test]
+    fn a_reply_ends_at_its_last_event_or_at_an_error() {
+        let request = request();
+        let chat = Config::chat("key", "gpt-6.1");
+        let responses = Config::responses("key", "gpt-6.2");
+        let stop = "{\"choices\":[{\"finish_reason\":\"stop\"}]}";
+        let error = "{\"type\":\"error\",\"error\":{\"message\":\"busy\"}}";
+        // What comes before the last event, and that. The usage of a chat's
+        // reply comes after its last text.
+        for (config, before, last) in [
+            (
+                &config(),
+                "{\"type\":\"message_delta\",\"delta\":{}}",
+                "{\"type\":\"message_stop\"}",
+            ),
+            (&chat, stop, "[DONE]"),
+            (
+                &responses,
+                "{\"type\":\"response.created\"}",
+                "{\"type\":\"response.completed\",\"response\":{}}",
+            ),
+            (
+                &responses,
+                "{\"type\":\"response.created\"}",
+                "{\"type\":\"response.incomplete\",\"response\":{}}",
+            ),
+        ] {
+            for last in [last, error] {
+                let mut reading = Exchange::new(config, &request).reading();
+                let mut ended = |data: &str| {
+                    reading.read(format!("data: {data}\n\n").as_bytes(), &mut |_, _| {});
+                    reading.ended()
+                };
+                assert!(!ended(before), "{before}");
+                assert!(ended(last), "{last}");
+            }
         }
     }
 

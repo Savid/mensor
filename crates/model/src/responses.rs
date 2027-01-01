@@ -537,6 +537,11 @@ impl Parts {
         self.began
     }
 
+    /// Whether its last event has come, or one that says it failed.
+    pub(crate) fn ended(&self) -> bool {
+        self.response.is_some() || self.error.is_some()
+    }
+
     pub(crate) fn finish(self) -> Result<String, String> {
         if let Some(error) = self.error {
             return Err(error);
