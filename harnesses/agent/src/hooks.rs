@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use harness_kit::caller;
+use harness_kit::daemon::log;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Value, json};
 
@@ -18,6 +19,8 @@ use crate::thread::Thread;
 
 /// How long a hook tries to tell, and the daemon to hear it.
 const TELL: Duration = Duration::from_secs(1);
+/// How long until a hook is accepted again when one could not be.
+const ACCEPT_AGAIN: Duration = Duration::from_millis(50);
 /// The most a hook may say. Of more, a tool's answer is left out.
 const SAID_MAX: u64 = 16 * 1024 * 1024;
 
@@ -62,7 +65,12 @@ impl Desk {
         let heard = Arc::clone(&threads);
         std::thread::spawn(move || {
             // One after the other, as they came: a step ends after it began.
-            for hook in listener.incoming().flatten() {
+            loop {
+                let hook = next(|| {
+                    // macOS hangs up on one that it has no file descriptor for, so one is seen to be free first.
+                    drop(listener.try_clone()?);
+                    Ok(listener.accept()?.0)
+                });
                 if let Some((number, said)) = said(&hook) {
                     hear(number, said, &heard);
                     let _ = (&bell).write(&[0]);
@@ -94,6 +102,20 @@ fn lock(threads: &Mutex<Vec<Thread>>) -> MutexGuard<'_, Vec<Thread>> {
     threads.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What `accept` gives, asked again after a while when it fails, as when no file descriptor is left.
+fn next(mut accept: impl FnMut() -> std::io::Result<UnixStream>) -> UnixStream {
+    let mut failing = false;
+    loop {
+        match accept() {
+            Ok(hook) => return hook,
+            Err(e) if !failing => log(format_args!("cannot hear a hook, trying again: {e}")),
+            Err(_) => {}
+        }
+        failing = true;
+        std::thread::sleep(ACCEPT_AGAIN);
+    }
+}
+
 /// The number of the terminal a hook speaks of, and what it says, whole; nothing if it is not JSON.
 fn said(hook: &UnixStream) -> Option<(usize, Value)> {
     // macOS refuses that once the other end has closed, and nothing is waited for then.
@@ -120,4 +142,22 @@ fn hear(number: usize, said: Value, threads: &Mutex<Vec<Thread>>) {
         thread.id.clone_from(&heard.session);
     }
     thread.hear(heard);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hook_that_cannot_be_accepted_is_not_asked_for_without_a_rest() {
+        let (began, mut tries) = (Instant::now(), 0);
+        next(|| {
+            tries += 1;
+            if tries < 4 {
+                return Err(std::io::ErrorKind::Other.into());
+            }
+            Ok(UnixStream::pair()?.0)
+        });
+        assert!(began.elapsed() >= 3 * ACCEPT_AGAIN);
+    }
 }
