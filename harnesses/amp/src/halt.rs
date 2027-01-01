@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use harness_kit::caller;
 
-use crate::api::{Api, Failure, Turn};
+use crate::SKEW_MS;
+use crate::api::{Api, Failure, LIVE, Turn};
+use crate::state::State;
 use crate::tree::{Tree, Unsure, Whose};
-use crate::{SKEW_MS, STARTING};
 
 /// How the harness looks at what works.
 pub(crate) const PACE: Pace = Pace {
@@ -26,7 +27,8 @@ pub(crate) struct Pace {
     /// Time for a thread just started, or woken by a report, to show as working. Amp gives ten seconds as the most its
     /// thread list trails an agent, and says that the live list, which is read here, does not.
     pub quiet: Duration,
-    /// How long one look may ask whose the threads are, before it goes by what it knows.
+    /// How long a halt may wait for the first live list before it interrupts unseen, and each look for whose the threads
+    /// are before it goes by what it knows.
     pub ask: Duration,
     /// How long one interrupt may take, so that one with no answer does not keep the others running.
     pub interrupt: Duration,
@@ -158,15 +160,24 @@ impl Halt {
         until: Instant,
     ) {
         let mut found = Vec::new();
-        match tree.live(api, pace, until) {
-            Ok((live, unsure)) => {
+        // Asked once, as it looks again anyway. The first time it must leave time to interrupt those named unseen. After
+        // that a slow answer keeps nothing running, and is better than none: each look without one starts `quiet` anew.
+        let now = Instant::now();
+        let most = if self.seen || self.blind.is_some() {
+            LIVE
+        } else {
+            pace.ask.min(until.saturating_duration_since(now) / 2)
+        };
+        match api.live(until.min(now + most), 0) {
+            Ok(live) => {
+                let (live, unsure) = tree.complete(live, api, pace, until);
                 self.seen = true;
                 self.blind = None;
                 self.working.clear();
                 self.unresolved = unsure;
                 for (id, turn) in live.iter().filter(|(_, turn)| turn.works()) {
                     match tree.whose(id, |at| targets.contains(at)) {
-                        Whose::Ours(..) if turn.state == STARTING => {
+                        Whose::Ours(..) if turn.state == State::Starting => {
                             self.working.insert(id.clone(), "it is starting".to_owned());
                         }
                         Whose::Ours(_, depth) => found.push((depth, id.clone(), turn.at)),
@@ -205,12 +216,10 @@ impl Halt {
             let sent = api.interrupt(&id, until.min(Instant::now() + pace.interrupt));
             let why = match &sent {
                 Ok(()) => "interrupted, and not seen idle since".to_owned(),
-                Err(failure) if failure.answered() => {
-                    format!("not interrupted: {}", failure.describe())
-                }
-                Err(failure) => format!("perhaps interrupted: {}", failure.describe()),
+                Err((failure, true)) => format!("perhaps interrupted: {}", failure.describe()),
+                Err((failure, false)) => format!("not interrupted: {}", failure.describe()),
             };
-            if !sent.is_err_and(|failure| failure.answered()) {
+            if !matches!(sent, Err((_, false))) {
                 self.interrupted.insert(id.clone(), at);
             }
             self.working.insert(id, why);

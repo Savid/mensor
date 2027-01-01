@@ -9,11 +9,13 @@ use std::time::{Duration, Instant};
 use harness_kit::curl::{self, ANSWER_MAX, Curl};
 use serde_json::{Value, json};
 
+use crate::state::State;
+
 /// A request that may be sent again is, this many more times, this far apart.
-const RETRIES: u32 = 2;
+pub(crate) const RETRIES: u32 = 2;
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// How long reading what an event stream opens with may take.
-const LIVE: Duration = Duration::from_secs(10);
+pub(crate) const LIVE: Duration = Duration::from_secs(10);
 
 /// Why a request got no answer it could use.
 #[derive(Debug, PartialEq, Eq)]
@@ -49,11 +51,6 @@ impl Failure {
             | Failure::NoLabels
             | Failure::Refused(_) => false,
         }
-    }
-
-    /// Whether Amp answered, and so did nothing. It gives a 503 when it could not check the rate limit.
-    pub fn answered(&self) -> bool {
-        matches!(self, Failure::Status(..=499 | 503, _))
     }
 
     /// One line for the caller.
@@ -94,7 +91,7 @@ pub struct Meta {
     /// Its id, `T-…`.
     pub id: String,
     /// `working`, `idle`, `awaiting_approval` or `error`; `None` until the agent first reports.
-    pub state: Option<String>,
+    pub state: Option<State>,
     /// When the agent reported `state`, in ms since the epoch.
     pub state_at: Option<u64>,
     /// When the thread was created, in ms since the epoch.
@@ -119,7 +116,7 @@ impl Meta {
         };
         Some(Meta {
             id: value["id"].as_str().filter(|s| !s.is_empty())?.to_owned(),
-            state: state["state"].as_str().map(str::to_owned),
+            state: state["state"].as_str().map(State::from),
             state_at: state["updatedAt"].as_str().and_then(crate::time::parse),
             created: value["createdAt"].as_str().and_then(crate::time::parse),
             updated: value["updatedAt"].as_str().and_then(crate::time::parse),
@@ -137,7 +134,7 @@ impl Meta {
 /// What a thread's agent last reported.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Turn {
-    pub state: String,
+    pub state: State,
     /// When, in ms since the epoch.
     pub at: u64,
 }
@@ -145,7 +142,7 @@ pub(crate) struct Turn {
 impl Turn {
     /// Whether the turn has not ended.
     pub(crate) fn works(&self) -> bool {
-        !matches!(self.state.as_str(), "idle" | "error")
+        !matches!(self.state, State::Idle | State::Error)
     }
 }
 
@@ -166,6 +163,9 @@ pub(crate) struct Page<T> {
     /// Of a thread's messages: the thread's last event as of this page.
     pub event: Option<u64>,
 }
+
+/// Why what was to change something failed, and whether it may have been done all the same.
+type Undone = (Failure, bool);
 
 /// Amp's API at one base URL, asked with one key, through `curl`.
 pub struct Api {
@@ -205,33 +205,32 @@ impl Api {
     }
 
     /// `POST /threads`, never sent twice: the API has no idempotency key for it.
-    pub fn create(&self, body: &Value, until: Instant) -> Result<Created, Failure> {
-        let answer = self.call("POST", "/threads", Some(body), until, 0)?;
+    pub fn create(&self, body: &Value, until: Instant) -> Result<Created, Undone> {
+        let answer = self.send("POST", "/threads", Some(body), until, 0)?;
         let thread = &answer["thread"];
         let text = |name: &str| thread[name].as_str().map(str::to_owned);
-        match (text("id"), text("url")) {
-            (Some(id), Some(url)) => Ok(Created {
-                id,
-                url,
-                model: text("model"),
-            }),
-            _ => Err(Failure::Unreached(
-                "the thread created has no id or url".to_owned(),
-            )),
-        }
+        let (Some(id), Some(url)) = (text("id"), text("url")) else {
+            let why = "the thread created has no id or url".to_owned();
+            return Err((Failure::Unreached(why), true));
+        };
+        Ok(Created {
+            id,
+            url,
+            model: text("model"),
+        })
     }
 
     /// `POST /threads/{id}/messages`: a follow-up, under the idempotency key in `body`.
-    pub fn post(&self, thread: &str, body: &Value, until: Instant) -> Result<(), Failure> {
+    pub fn post(&self, thread: &str, body: &Value, until: Instant) -> Result<(), Undone> {
         let path = format!("/threads/{thread}/messages");
-        self.call("POST", &path, Some(body), until, RETRIES)
+        self.send("POST", &path, Some(body), until, RETRIES)
             .map(drop)
     }
 
     /// Interrupt only the current turn. A retry after a lost response could stop the next turn.
-    pub fn interrupt(&self, thread: &str, until: Instant) -> Result<(), Failure> {
+    pub fn interrupt(&self, thread: &str, until: Instant) -> Result<(), Undone> {
         let path = format!("/threads/{thread}/interrupt");
-        self.call("POST", &path, None, until, 0).map(drop)
+        self.send("POST", &path, None, until, 0).map(drop)
     }
 
     /// Archives a thread, by `PATCH /experimental/threads/{id}`: that stops its agent, and its schedules wake it no more.
@@ -312,10 +311,15 @@ impl Api {
     /// What the agents of the owner's threads do now, by id: the snapshot that `GET /user/threads/events` opens with.
     /// Unlike the metadata and the plain list it does not trail them. A thread is not on it before its first report, nor
     /// once archived.
-    pub(crate) fn live(&self, until: Instant) -> Result<BTreeMap<String, Turn>, Failure> {
+    pub(crate) fn live(
+        &self,
+        until: Instant,
+        retries: u32,
+    ) -> Result<BTreeMap<String, Turn>, Failure> {
         self.snapshot(
             "/user/threads/events",
             until,
+            retries,
             |live: &mut BTreeMap<_, _>, event| {
                 if event["type"] != "thread" {
                     return Ok(());
@@ -345,7 +349,7 @@ impl Api {
     ) -> Result<String, Failure> {
         let path = format!("/threads/{thread}/events?cursor={}", event.unwrap_or(0));
         let until = until.min(Instant::now() + LIVE);
-        self.snapshot(&path, until, |error: &mut String, event| {
+        self.snapshot(&path, until, RETRIES, |error: &mut String, event| {
             if event["type"] == "agent_state" {
                 let said = event["error"].as_str().unwrap_or_default();
                 harness_kit::reply::clip(said, 300).clone_into(error);
@@ -359,6 +363,7 @@ impl Api {
         &self,
         path: &str,
         until: Instant,
+        retries: u32,
         take: impl Fn(&mut T, &Value) -> Result<(), Failure>,
     ) -> Result<T, Failure> {
         let curl = self.curl.as_ref().ok_or(Failure::NoKey)?;
@@ -382,7 +387,7 @@ impl Api {
                 Err(_) if Instant::now() >= until => return Err(Failure::Late),
                 Err(failure)
                     if failure.retriable()
-                        && tries < RETRIES
+                        && tries < retries
                         && until.saturating_duration_since(Instant::now()) > RETRY_DELAY =>
                 {
                     tries += 1;
@@ -419,21 +424,33 @@ impl Api {
         until: Instant,
         retries: u32,
     ) -> Result<Value, Failure> {
-        let curl = self.curl.as_ref().ok_or(Failure::NoKey)?;
-        let (code, body) = curl
-            .ask(method, path, body, until, retries, RETRY_DELAY)
-            .0?;
-        let answer =
-            serde_json::from_slice(&body).or_else(|_| serde_json::from_slice(&mended(&body)));
-        if (200..300).contains(&code) {
-            return match answer {
-                Err(_) if !body.is_empty() => {
-                    Err(Failure::Unreached("the answer is not JSON".to_owned()))
-                }
-                answer => Ok(answer.unwrap_or(Value::Null)),
-            };
+        self.send(method, path, body, until, retries)
+            .map_err(|(failure, _)| failure)
+    }
+
+    /// The same, and if it failed, whether it may have been carried out.
+    fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        until: Instant,
+        retries: u32,
+    ) -> Result<Value, Undone> {
+        let curl = self.curl.as_ref().ok_or((Failure::NoKey, false))?;
+        let (answer, unsure) = curl.ask(method, path, body, until, retries, RETRY_DELAY);
+        let (code, body) = answer.map_err(|failure| (failure.into(), unsure))?;
+        if !(200..300).contains(&code) {
+            // Amp gives a 503 when it could not check the rate limit, and has done nothing. A try before may have.
+            return Err((refusal(code, &body), unsure && (code != 503 || retries > 0)));
         }
-        Err(refusal(code, &body))
+        match serde_json::from_slice(&body).or_else(|_| serde_json::from_slice(&mended(&body))) {
+            Err(_) if !body.is_empty() => {
+                let why = "the answer is not JSON".to_owned();
+                Err((Failure::Unreached(why), true))
+            }
+            answer => Ok(answer.unwrap_or(Value::Null)),
+        }
     }
 }
 

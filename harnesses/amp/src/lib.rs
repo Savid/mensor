@@ -7,7 +7,9 @@
 pub mod api;
 mod halt;
 pub mod ledger;
+mod look;
 pub mod messages;
+pub mod state;
 mod story;
 pub mod time;
 mod tree;
@@ -24,6 +26,8 @@ use serde_json::{Value, json};
 use api::{Api, Failure};
 use halt::{Halt, PACE, Pace};
 use ledger::{Entry, Ledger};
+use look::{Helper, Look, change};
+use state::State;
 use story::Story;
 use tree::{Live, Tree, Unsure, Whose};
 
@@ -76,82 +80,10 @@ const RESEND: &str = "; the message may have arrived: the same text sent next is
 /// Said when a key gives back a thread started before.
 const UNSENT: &str = "It has the prompt it was started with, and nothing was sent now: another key starts another thread.";
 
-/// The state of a thread Amp no longer has, or cannot give: it counts as settled, and against no cap.
-const GONE: &str = "gone";
-/// The state of a thread whose agent has yet to report.
-const STARTING: &str = "starting";
-/// The state of a thread whose own turn is over while threads it started work: their reports wake it.
-const HELPED: &str = "helpers_working";
-
 /// Whether `failure` says the thread itself is gone or unreadable. A 403 is about the token or the workspace: the thread
 /// may be running.
 fn gone(failure: &Failure) -> bool {
     matches!(failure, Failure::Status(404, _) | Failure::TooLong)
-}
-
-/// `failure` of a request about something else than the thread looked at, of which it says nothing.
-fn aside(failure: Failure) -> Failure {
-    if gone(&failure) {
-        Failure::Unreached(failure.describe())
-    } else {
-        failure
-    }
-}
-
-/// One look at a thread.
-#[derive(Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each is a separate fact about one look, not a state"
-)]
-struct Look {
-    /// When the state looked at was reported: 0 if none has been.
-    reported: u64,
-    /// Its turn on the last message sent is over.
-    settled: bool,
-    /// A follow-up was still missing when this turn settled.
-    lost: bool,
-    /// The turn stopped for something other than a completed answer.
-    changed: bool,
-    /// Who sent the last prompt, if this session did not.
-    prompter: Option<String>,
-    story: Story,
-    archived: bool,
-    /// It waits for an approval, or failed before its last message was delivered, and no wait has told of it yet.
-    news: bool,
-    /// Text from the latest turn.
-    reply: String,
-    /// The reply's whole length, before it was cut.
-    chars: usize,
-    truncated: bool,
-    tool: String,
-    /// What stopped its agent, in Amp's words.
-    error: String,
-    /// The threads under it that work, or have just ended a turn, whose report may be on its way.
-    helpers: Vec<Helper>,
-    /// Those that may be.
-    unresolved: Unsure,
-}
-
-impl Look {
-    /// Takes what `tail` says of the latest turn, so many characters of the reply.
-    fn tell(&mut self, tail: &mut messages::Tail, chars: usize) {
-        self.prompter = tail.prompter.take();
-        self.story = std::mem::take(&mut tail.story);
-        self.chars = tail.reply.chars().count();
-        (self.reply, self.truncated) = harness_kit::reply::cap(&tail.reply, chars);
-        self.tool = std::mem::take(&mut tail.tool);
-    }
-}
-
-/// A thread under one of this session's.
-#[derive(Clone, Debug, Serialize)]
-struct Helper {
-    thread: String,
-    state: String,
-    url: String,
-    #[serde(skip)]
-    at: u64,
 }
 
 #[derive(Serialize)]
@@ -165,7 +97,7 @@ struct Seen<'a> {
     project: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<&'a str>,
-    state: Known<&'a str>,
+    state: Known<&'a State>,
     #[serde(skip_serializing_if = "str::is_empty")]
     error: &'a str,
     settled: bool,
@@ -366,14 +298,14 @@ impl Amp {
         self
     }
 
-    /// The same harness taking a halt for over after `quiet`, for tests.
+    /// The same harness taking a halt for over after `quiet`, and for blind at first after `ask`, for tests.
     #[doc(hidden)]
     #[must_use]
-    pub fn with_quiet(mut self, quiet: Duration) -> Amp {
+    pub fn with_pace(mut self, quiet: Duration, ask: Duration) -> Amp {
         self.pace = Pace {
             pause: quiet / 5,
             quiet,
-            ask: quiet * 3,
+            ask,
             interrupt: quiet * 3,
         };
         self
@@ -403,7 +335,7 @@ impl Amp {
     /// The facts of the thread at `at`: its state seen by this call if it was looked at since `since`, else remembered.
     fn seen(&self, at: usize, since: u64) -> Seen<'_> {
         let entry = &self.ledger.threads[at];
-        let value = entry.state.as_str();
+        let value = &entry.state;
         let when = entry.seen.saturating_sub(self.ledger.began);
         Seen {
             thread: &entry.thread,
@@ -471,7 +403,7 @@ thread_start with its project and key finds it again"
     /// Takes the helper `thread` into the ledger, found under `root`.
     fn take_in(&mut self, thread: &str, root: String, until: Instant) -> Result<usize, Failure> {
         let meta = self.api.metadata(thread, until)?;
-        let over = matches!(meta.state.as_deref(), Some("idle" | "error"));
+        let over = matches!(meta.state, Some(State::Idle | State::Error));
         let ended = meta.state_at.unwrap_or(0);
         let mut entry = self.entry(meta, until)?;
         let project = |at: usize| self.ledger.threads[at].project.clone();
@@ -507,11 +439,15 @@ thread_start with its project and key finds it again"
             while let Some(at) = self.ledger.by_thread(&root) {
                 let entry = &mut self.ledger.threads[at];
                 let own = entry.thread == id;
-                if entry.settled && entry.state != GONE && (own || over(&entry.state)) {
+                if entry.settled && entry.state != State::Gone && (own || entry.state.over()) {
                     entry.settled = false;
                     entry.woken = true;
                     entry.seen = time::now();
-                    if own { &turn.state } else { HELPED }.clone_into(&mut entry.state);
+                    entry.state = if own {
+                        turn.state.clone()
+                    } else {
+                        State::HelpersWorking
+                    };
                     self.dirty = true;
                 }
                 match &entry.under {
@@ -527,7 +463,7 @@ thread_start with its project and key finds it again"
     /// Marks the thread at `at` gone: settled, and counted against no cap.
     fn lose(&mut self, at: usize) {
         let entry = &mut self.ledger.threads[at];
-        GONE.clone_into(&mut entry.state);
+        entry.state = State::Gone;
         if !entry.settled {
             entry.ended = time::now();
         }
@@ -607,13 +543,12 @@ thread_start with its project and key finds it again"
                     model: created.model,
                     started: sent,
                     sent,
-                    state: STARTING.to_owned(),
                     seen: now,
                     ..Entry::default()
                 };
                 self.record(entry, trace, "started")
             }
-            Err(failure) if failure.answered() => {
+            Err((failure, false)) => {
                 self.ledger.unanswered.remove(&label);
                 match self.save() {
                     Ok(()) => Amp::failed(&failure),
@@ -621,7 +556,7 @@ thread_start with its project and key finds it again"
                 }
             }
             // The thread may have been made with its answer lost or too long to read: then it carries the label.
-            Err(failure) => {
+            Err((failure, true)) => {
                 trace.push("lost", &failure.describe());
                 let why = match self.find(&label, until) {
                     Ok(Some(meta)) => {
@@ -753,7 +688,7 @@ policy's most at once is {most}: {next}",
             after: taken.after,
             sends: taken.sends,
             cursor: taken.cursor,
-            state: meta.state.unwrap_or_else(|| STARTING.to_owned()),
+            state: meta.state.unwrap_or_default(),
             seen: now,
             thread: meta.id,
             ..Entry::default()
@@ -866,12 +801,18 @@ policy's most at once is {most}: {next}",
         let id = ledger::message_id(&thread, entry.sends, text);
         let body = json!({"message": text, "messageID": id, "steer": steer});
         let sent = time::now();
-        if let Err(failure) = self.api.post(&thread, &body, until) {
-            let mut reply = self.failed_on(at, &failure);
-            if matches!(reply.reason(), Reason::Error | Reason::Bound) && !failure.answered() {
-                reply.stopped.detail.push_str(RESEND);
-            }
-            return reply;
+        if let Err((failure, unsure)) = self.api.post(&thread, &body, until) {
+            let reply = self.failed_on(at, &failure);
+            // `refused` would say that nothing was done.
+            let reason = match reply.reason() {
+                Reason::Refused => Reason::Error,
+                reason => reason,
+            };
+            return if unsure && reason != Reason::Changed {
+                Reply::new(reason, reply.stopped.detail + RESEND)
+            } else {
+                reply
+            };
         }
         trace.push("sent", &id);
         let entry = &mut self.ledger.threads[at];
@@ -902,7 +843,7 @@ policy's most at once is {most}: {next}",
     fn roots(&self) -> BTreeSet<String> {
         let has = |id: &str| {
             let at = self.ledger.by_thread(id);
-            at.is_some_and(|at| self.ledger.threads[at].state != GONE)
+            at.is_some_and(|at| self.ledger.threads[at].state != State::Gone)
         };
         (self.ledger.threads.iter())
             .filter(|e| !e.under.as_deref().is_some_and(has))
@@ -931,7 +872,7 @@ policy's most at once is {most}: {next}",
         let mut halt = self.halt_under(&targets, until);
         if args.flag("archive") && halt.idle && starts == 0 {
             // A thread named is expected to be there.
-            let lost = |e: &Entry| e.state == GONE && args.text("thread") != Some(&e.thread);
+            let lost = |e: &Entry| e.state == State::Gone && args.text("thread") != Some(&e.thread);
             let entries: Vec<_> = self.below(&targets).collect();
             let known = entries.iter().map(|e| (e.thread.clone(), lost(e)));
             let known: BTreeMap<_, _> = known.collect();
@@ -993,348 +934,6 @@ policy's most at once is {most}: {next}",
         halt
     }
 
-    /// An interrupt can end a delivered turn before the agent has said anything.
-    fn idle(entry: &Entry, tail: &messages::Tail, reported: u64) -> Option<&'static str> {
-        use messages::End;
-        match tail.end {
-            End::Interrupted => Some("interrupted"),
-            End::Incomplete => Some("incomplete"),
-            End::Pending if entry.halted.is_some_and(|before| reported > before) => {
-                Some("interrupted")
-            }
-            End::Answered => Some("idle"),
-            End::Pending => None,
-        }
-    }
-
-    /// Looks at one thread: its state now, and its answer once settled.
-    fn look(
-        &mut self,
-        at: usize,
-        chars: usize,
-        live: &mut Option<Live>,
-        until: Instant,
-    ) -> Result<Look, Failure> {
-        let entry = &mut self.ledger.threads[at];
-        let meta = self.api.metadata(&entry.thread, until)?;
-        let mut state = meta.state.unwrap_or_else(|| STARTING.to_owned());
-        let reported = meta.state_at.unwrap_or(0);
-        let mut look = Look {
-            reported,
-            archived: meta.archived,
-            ..Look::default()
-        };
-        if meta.archived || matches!(state.as_str(), "idle" | "error" | "awaiting_approval") {
-            // Archiving stops the agent, and Amp may go on reporting the state it had: its messages say how far it got.
-            let last = if meta.archived { u64::MAX } else { reported };
-            let mut tail = match messages::tail(&self.api, entry, last, until) {
-                Err(Failure::HistoryLimit) => {
-                    self.dirty |= entry.settled;
-                    entry.settled = false;
-                    return Err(Failure::HistoryLimit);
-                }
-                other => other?,
-            };
-            // Only compare against this machine's clock when Amp gave no message time.
-            let fresh = meta.state_at.is_some_and(|at| {
-                tail.latest.map_or_else(
-                    || at.saturating_add(SKEW_MS) >= entry.sent,
-                    |latest| at >= latest,
-                )
-            });
-            // Expiry drops the missing IDs. Keep its outcome on a reread of the same report.
-            // A new send clears settled, even if Amp still shows the previous report.
-            let expired = entry.settled && entry.state == "undelivered" && reported == entry.told;
-            if !fresh || state == "working" {
-                "pending".clone_into(&mut state);
-            } else if expired || !tail.missing.is_empty() || state == "awaiting_approval" {
-                look.settled = state != "awaiting_approval"
-                    && (expired
-                        || meta.archived
-                        || time::now() >= reported.max(entry.sent).saturating_add(LOST_MS));
-                look.lost = look.settled;
-                if state == "idle" {
-                    "undelivered".clone_into(&mut state);
-                }
-                if look.settled && !meta.archived {
-                    tail.missing.clear();
-                }
-                look.news = reported > entry.told;
-                look.changed = look.news || look.settled;
-            } else if state == "error" {
-                look.settled = true;
-                look.changed = true;
-            } else if let Some(outcome) = Self::idle(entry, &tail, reported) {
-                outcome.clone_into(&mut state);
-                look.settled = true;
-                look.changed = outcome != "idle";
-            } else if state == "idle"
-                && time::now() >= reported.max(entry.sent).saturating_add(LOST_MS)
-            {
-                "incomplete".clone_into(&mut state);
-                look.settled = true;
-                look.changed = true;
-            }
-            if meta.archived && !look.settled {
-                let answered = tail.end == messages::End::Answered && tail.missing.is_empty();
-                if answered { "idle" } else { "archived" }.clone_into(&mut state);
-                look.settled = true;
-                look.changed = !answered;
-            }
-            if look.settled {
-                if live.is_none() {
-                    let now = self.tree.live(&self.api, &self.pace, until);
-                    *live = Some(now.map_err(aside)?);
-                }
-                let (live, unsure) = live.get_or_insert_default();
-                (look.helpers, look.unresolved) =
-                    under(&self.api, &self.tree, &entry.thread, live, unsure);
-                let own = live.get(&entry.thread).filter(|turn| turn.works());
-                if over(&state) {
-                    look.changed |= !look.unresolved.is_empty();
-                    if let Some(held) = hold(&mut look, own, entry.told) {
-                        state = held;
-                    }
-                }
-            }
-            if state == "error" && look.changed {
-                // Why it failed is worth no failure of the look.
-                look.error = (self.api.error(&entry.thread, tail.event, until)).unwrap_or_default();
-            }
-            look.tell(&mut tail, chars);
-            self.dirty |= entry.follow(tail.missing, tail.after, tail.cursor);
-        }
-        if look.settled {
-            self.dirty |= entry.told != reported;
-            if !entry.settled || entry.told != reported {
-                entry.ended = if state == "archived" {
-                    time::now()
-                } else {
-                    reported
-                };
-            }
-            entry.told = reported;
-        }
-        self.dirty |= entry.state != state || entry.settled != look.settled;
-        entry.state = state;
-        entry.settled = look.settled;
-        entry.seen = time::now();
-        Ok(look)
-    }
-
-    /// The threads to wait for: those named, or all, that have not settled or work again.
-    fn wait_targets(&mut self, args: &Args, until: Instant) -> Result<Vec<usize>, Failure> {
-        let (mut unread, mut unsure) = (None, Unsure::new());
-        if self.ledger.threads.iter().any(|e| e.settled) {
-            match self.refresh(until) {
-                Ok((_, may)) => unsure = may,
-                Err(failure) => unread = Some(failure),
-            }
-        }
-        // A settled one may work again, if Amp could not say.
-        let none = |why: &str| {
-            let mut why = why.to_owned();
-            for (id, reason) in &unsure {
-                let _ = write!(why, "; {id} works, and may be under one: {reason}");
-            }
-            Err(unread.unwrap_or(Failure::Refused(why)))
-        };
-        let mut targets = Vec::new();
-        if args.has("threads") {
-            let named = args.texts("threads");
-            for thread in &named {
-                self.mine(thread, until)?;
-            }
-            // One taken in can move the others, or a settled one out.
-            for at in named.iter().filter_map(|t| self.ledger.by_thread(t)) {
-                if !self.ledger.threads[at].settled && !targets.contains(&at) {
-                    targets.push(at);
-                }
-            }
-            if targets.is_empty() {
-                return none(
-                    "the ledger shows every named thread settled. thread_read refreshes its state",
-                );
-            }
-        } else {
-            targets.extend(
-                (0..self.ledger.threads.len()).filter(|&at| !self.ledger.threads[at].settled),
-            );
-            if targets.is_empty() {
-                return none("the ledger has no unsettled threads. thread_read refreshes a thread");
-            }
-        }
-        Ok(targets)
-    }
-
-    /// Whether the thread at `at` has settled but for others that may work under it, of which another look may tell.
-    fn undecided(&mut self, at: usize, look: &Look) -> bool {
-        let entry = &mut self.ledger.threads[at];
-        let undecided = !look.unresolved.is_empty() && over(&entry.state);
-        entry.settled &= !undecided;
-        undecided
-    }
-
-    // Only a wait delivers a notice. A halt may have seen it first.
-    fn mark_told(&mut self, stops: &[(usize, Look)]) {
-        for (at, look) in stops.iter().filter(|(_, look)| look.news) {
-            self.ledger.threads[*at].told = look.reported;
-            self.dirty = true;
-        }
-    }
-
-    fn wait(&mut self, args: &Args) -> Reply {
-        let mut trace = Trace::new();
-        let began = Instant::now();
-        let since = time::now();
-        let until = began + Duration::from_millis(args.int("timeout_ms").unwrap_or(WAIT_MS));
-        let chars = chars(args);
-        let targets = match self.wait_targets(args, until) {
-            Ok(targets) => targets,
-            Err(failure) => return Amp::failed(&failure),
-        };
-        let mut prompters = BTreeMap::new();
-        let mut failures = 0;
-        let mut round = 0u32;
-        loop {
-            let mut stops = Vec::new();
-            let mut failed = None;
-            let mut late = false;
-            let mut limited = None;
-            let mut fatal = None;
-            let mut live = None;
-            for &at in targets.iter().take_while(|_| !caller::wait(Duration::ZERO)) {
-                match self.look(at, chars, &mut live, until) {
-                    Ok(mut look) => {
-                        look.story.keep(0);
-                        if let Some(prompter) = &look.prompter {
-                            prompters.insert(at, prompter.clone());
-                        }
-                        if failures == 0 && self.undecided(at, &look) {
-                            failed = Some(Failure::Unreached(listed(&look.unresolved)));
-                        } else if look.settled || look.changed {
-                            stops.push((at, look));
-                        }
-                    }
-                    Err(Failure::HistoryLimit) => {
-                        let id = &self.ledger.threads[at].thread;
-                        let why = format!("{id}: {}", Failure::HistoryLimit.describe());
-                        trace.push("history limit", id);
-                        limited = Some(Reply::new(Reason::Bound, why));
-                    }
-                    Err(Failure::Late) => {
-                        late = true;
-                        break;
-                    }
-                    // Reported once, as settled: from here it is skipped, and counts against no cap.
-                    Err(failure) if gone(&failure) => {
-                        self.lose(at);
-                        let thread = &self.ledger.threads[at].thread;
-                        trace.push("gone", &format!("{thread}: {}", failure.describe()));
-                        let mut look = Look::default();
-                        (look.settled, look.changed) = (true, true);
-                        stops.push((at, look));
-                    }
-                    // A rate limit clears within the minute.
-                    Err(failure)
-                        if matches!(failure, Failure::Status(429, _))
-                            || failure.retriable() && failures < FAILURES =>
-                    {
-                        failed = Some(failure);
-                    }
-                    Err(failure) => {
-                        let thread = &self.ledger.threads[at].thread;
-                        trace.push("failed", &format!("{thread}: {}", failure.describe()));
-                        let mut reply = Amp::failed(&failure);
-                        reply.stopped.detail = format!("{thread}: {}", reply.stopped.detail);
-                        fatal = Some(reply);
-                    }
-                }
-            }
-            self.mark_told(&stops);
-            // The answer matters more: a daemon started again tells it again.
-            if let Err(why) = self.save_if_changed() {
-                trace.push("unsaved", &why);
-            }
-            round += 1;
-            if !stops.is_empty() {
-                let after = began.elapsed().as_millis();
-                trace.push("settled", &format!("after {after} ms, {round} looks"));
-                return self.answer(&targets, &stops, &prompters, since, trace);
-            }
-            if let Some(reply) = fatal.or(limited) {
-                return reply.trace(trace);
-            }
-            let left = until.saturating_duration_since(Instant::now());
-            if late || left.is_zero() {
-                return self.answer(&targets, &[], &prompters, since, trace);
-            }
-            // Amp reports a thread's state up to about ten seconds late: look often at first, then less; and back
-            // off while it cannot be reached.
-            let pause = if let Some(failure) = failed {
-                trace.push("unreached", &failure.describe());
-                failures += u32::from(!matches!(failure, Failure::Status(429, _)));
-                Duration::from_secs(1 << failures.max(1))
-            } else {
-                failures = 0;
-                if began.elapsed() < Duration::from_secs(20) {
-                    Duration::from_secs(2)
-                } else {
-                    Duration::from_secs(5)
-                }
-            };
-            if caller::wait(pause.min(left)) {
-                return self.answer(&targets, &[], &prompters, since, trace);
-            }
-        }
-    }
-
-    fn answer(
-        &self,
-        targets: &[usize],
-        stops: &[(usize, Look)],
-        prompters: &BTreeMap<usize, String>,
-        since: u64,
-        trace: Trace,
-    ) -> Reply {
-        let mut status = Vec::new();
-        let mut seen = Vec::new();
-        let mut answers = Vec::new();
-        for &at in targets {
-            let entry = &self.ledger.threads[at];
-            let mut fact = self.seen(at, since);
-            let stop = stops.iter().find(|(a, _)| *a == at).map(|(_, look)| look);
-            let how = match stop {
-                Some(_) => "is",
-                None if entry.seen >= since => "is still",
-                None => "was last seen",
-            };
-            status.push(line(entry, fact.elapsed_s, how));
-            fact.prompted_by = prompters.get(&at).map(String::as_str);
-            if let Some(look) = stop {
-                fact = fact.with(look);
-                answers.push((entry.thread.as_str(), look));
-            }
-            seen.push(fact);
-        }
-        let (reason, detail) = if stops.is_empty() {
-            let why = if caller::wait(Duration::ZERO) {
-                "the wait was cut short, as its caller has gone or a stop waits; no thread has settled"
-            } else {
-                "no thread settled in time"
-            };
-            (Reason::Bound, why)
-        } else if let Some((at, look)) = stops.iter().find(|(_, look)| look.changed) {
-            (Reason::Changed, change(&self.ledger.threads[*at], look))
-        } else {
-            (Reason::Done, "")
-        };
-        Reply::new(reason, detail)
-            .view(shown(&status, &answers))
-            .facts(&json!({"threads": seen}))
-            .trace(trace)
-    }
-
     fn read(&mut self, thread: &str, args: &Args) -> Reply {
         let until =
             Instant::now() + Duration::from_millis(args.int("timeout_ms").unwrap_or(READ_MS));
@@ -1353,7 +952,7 @@ policy's most at once is {most}: {next}",
             Err(failure) => return self.failed_on(at, &failure),
         };
         let entry = &self.ledger.threads[at];
-        if matches!(entry.state.as_str(), "working" | "starting") {
+        if matches!(entry.state, State::Working | State::Starting) {
             match messages::tail(&self.api, entry, 0, until) {
                 Ok(mut tail) => look.tell(&mut tail, chars),
                 Err(failure) => return Amp::failed(&failure),
@@ -1362,20 +961,24 @@ policy's most at once is {most}: {next}",
         look.story.keep(args.int("steps").unwrap_or(0));
         let mut fact = self.seen(at, since).with(&look);
         fact.prompted_by = look.prompter.as_deref();
-        let archived = if look.archived && entry.state != "archived" {
+        let archived = if look.archived && entry.state != State::Archived {
             " archived, and"
         } else {
             ""
         };
         let status = [line(entry, fact.elapsed_s, &format!("is{archived}"))];
         let mut view = shown(&status, &[(thread, &look)]);
-        if look.reply.is_empty() && look.tool.is_empty() && !look.settled {
+        if look.reply.is_empty() && look.tool.is_empty() && !look.stand.settled {
             view.push_str("\nno answer yet");
         }
-        let reply = if entry.state == "idle" && !look.unresolved.is_empty()
+        let reply = if entry.state == State::Idle && !look.unresolved.is_empty()
             || matches!(
-                entry.state.as_str(),
-                "undelivered" | "interrupted" | "incomplete" | "archived" | "error"
+                entry.state,
+                State::Undelivered
+                    | State::Interrupted
+                    | State::Incomplete
+                    | State::Archived
+                    | State::Error
             ) {
             Reply::new(Reason::Changed, change(entry, &look))
         } else {
@@ -1397,7 +1000,7 @@ policy's most at once is {most}: {next}",
                         "{} ({}) {}{}: {}",
                         s.thread,
                         name(s.key, s.under),
-                        s.state.value().unwrap_or(&""),
+                        s.state.value().map(ToString::to_string).unwrap_or_default(),
                         if s.settled { ", settled" } else { "" },
                         s.url
                     )
@@ -1411,30 +1014,9 @@ policy's most at once is {most}: {next}",
     }
 }
 
-/// Why a thread's reply is `changed`, from its state.
-fn change(entry: &Entry, look: &Look) -> &'static str {
-    match entry.state.as_str() {
-        "idle" => {
-            "its own turn is over, but whether a thread that works is under it cannot be told, so more may come"
-        }
-        "undelivered" if entry.settled => {
-            "a follow-up never arrived, showing the last visible turn"
-        }
-        "undelivered" => "a follow-up is still missing, showing the last visible turn",
-        "interrupted" => "the turn was interrupted",
-        "incomplete" => "the turn ended without a complete answer",
-        "archived" => "a thread was archived before its turn ended",
-        "awaiting_approval" => "a thread waits for approval",
-        HELPED => "a thread under this one waits for approval",
-        GONE => "a thread is gone, or too long to read",
-        _ if look.lost => "a thread failed, and a follow-up never arrived",
-        _ => "a thread failed; Amp may retry it on its own, and thread_read shows whether it did",
-    }
-}
-
 /// One line on a thread's state.
 fn line(entry: &Entry, elapsed_s: u64, how: &str) -> String {
-    let at = if entry.state == "awaiting_approval" {
+    let at = if entry.state == State::AwaitingApproval {
         format!("approve at {}", entry.url)
     } else {
         entry.url.clone()
@@ -1457,62 +1039,11 @@ fn name(key: &str, under: Option<&str>) -> String {
     under.map_or_else(|| key.to_owned(), |root| format!("under {root}"))
 }
 
-/// Whether `state` is one from which the report of a thread under it starts another turn.
-fn over(state: &str) -> bool {
-    matches!(state, "idle" | "interrupted" | "incomplete")
-}
-
-/// Keeps a thread from settling whose own turn is over while threads under it work, or which one has woken: `own` is the
-/// turn it runs by the live list, which the metadata trails. Its state then, if so.
-fn hold(look: &mut Look, own: Option<&api::Turn>, told: u64) -> Option<String> {
-    if own.is_none() && look.helpers.is_empty() {
-        return None;
-    }
-    let asks = look
-        .helpers
-        .iter()
-        .filter(|h| h.state == "awaiting_approval");
-    let asked = asks
-        .map(|h| h.at)
-        .max()
-        .filter(|at| own.is_none() && *at > told);
-    look.reported = asked.unwrap_or(look.reported);
-    look.news = asked.is_some();
-    look.changed = look.news;
-    look.settled = false;
-    Some(own.map_or(HELPED, |own| &own.state).to_owned())
-}
-
-/// The threads of `live` under `root`, without itself, and those that may be.
-fn under(
-    api: &Api,
-    tree: &Tree,
-    root: &str,
-    live: &BTreeMap<String, api::Turn>,
-    unsure: &Unsure,
-) -> (Vec<Helper>, Unsure) {
-    let (mut helpers, mut unsure) = (Vec::new(), unsure.clone());
-    for (id, turn) in live.iter().filter(|(id, _)| *id != root) {
-        match tree.whose(id, |at| at == root) {
-            Whose::Ours(..) => helpers.push(Helper {
-                thread: id.clone(),
-                state: turn.state.clone(),
-                url: format!("{}/threads/{id}", api.origin()),
-                at: turn.at,
-            }),
-            Whose::Others => {}
-            Whose::Unsure(why) => {
-                unsure.insert(id.clone(), why);
-            }
-        }
-    }
-    (helpers, unsure)
-}
-
 /// The threads of which it cannot be told whose they are, and why.
 fn listed(unsure: &Unsure) -> String {
     let each = unsure.iter().map(|(id, why)| format!("{id} ({why})"));
-    format!("whose is {}", each.collect::<Vec<_>>().join(", "))
+    let each: Vec<_> = each.collect();
+    format!("it cannot be told whose these are: {}", each.join(", "))
 }
 
 /// Notes in `trace` the working threads that the policy's most at once does not count.
@@ -1583,6 +1114,11 @@ longer timeout_ms",
     reply.view(view).facts(&facts)
 }
 
+/// One line on why a thread failed.
+fn failed(thread: &str, error: &str) -> String {
+    format!("{thread} failed: {}", story::line(error))
+}
+
 /// The status lines, then each thread's answer under its id.
 fn shown(status: &[String], answers: &[(&str, &Look)]) -> String {
     let mut view = status.join("\n");
@@ -1594,10 +1130,10 @@ fn shown(status: &[String], answers: &[(&str, &Look)]) -> String {
             );
         }
         if !look.error.is_empty() {
-            let _ = write!(view, "\n{thread} failed: {}", story::line(&look.error));
+            let _ = write!(view, "\n{}", failed(thread, &look.error));
         }
         for helper in &look.helpers {
-            let state = if helper.state == "idle" {
+            let state = if helper.state == State::Idle {
                 "ended its turn a moment ago; its report may be on its way".to_owned()
             } else {
                 format!("is {}", helper.state)

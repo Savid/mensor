@@ -93,9 +93,9 @@ key's label among the 200 threads the owner's list shows first. A thread it star
 Archived threads are left out, and the list may miss one that is updated meanwhile. A key whose thread is missed starts
 another. So do two sessions that start a new key at the same moment, since Amp's create takes no idempotency key.
 
-A start that gets no answer, or a 5xx other than 503, may still have made its thread, so the harness notes it in the
-ledger before it asks. For two minutes, by this machine's clock, that key starts no other thread, and the start counts
-towards `max_threads` and `max_concurrent`. The same start again finds the thread once Amp lists it.
+A start that gets no answer, a 408, or a 5xx other than 503, may still have made its thread, so the harness notes it in
+the ledger before it asks. For two minutes, by this machine's clock, that key starts no other thread, and the start
+counts towards `max_threads` and `max_concurrent`. The same start again finds the thread once Amp lists it.
 
 ## Follow-ups and interrupts
 
@@ -117,12 +117,13 @@ successful send advances the number.
 
 An agent can start threads of its own. Its turn ends while they work, and the report of each wakes it. So a thread
 settles only when nothing under it works, is starting, or ended a turn within the last 10 s, by this machine's clock.
-Until then its state is `helpers_working`, archived or not. One of them that waits for approval ends a wait once.
+Until then its state is `helpers_working`, archived or not, with its `error` if it failed. One of them that waits for
+approval ends a wait once.
 
 `thread_read`, `thread_send`, `thread_wait` and `thread_halt` take such a thread too: one whose `parentThreadID` leads,
 over any number of threads, to one in the ledger. Every other thread of the account is refused, as is one under a thread
 that Amp does not show to the key (404). Amp gives no parent once that is deleted: a thread under it is then out of
-reach, unless the harness has seen the parent before, which it remembers until its daemon ends.
+reach, unless the daemon still remembers the parent: it keeps what it has seen of 5000 threads.
 
 If a lookup on the way up fails otherwise, whose the working thread is cannot be told. It is never touched nor taken for
 idle, but named under `unresolved`. A halt is not `done` while it works. A wait looks once more, then gives the answer as
@@ -134,8 +135,9 @@ not count it.
 `thread_halt` stops a thread and all under it. Every 2 s it reads what works from the snapshot that
 [the live list](https://ampcode.com/api/external) opens with (`GET /user/threads/events`), and
 [interrupts](https://ampcode.com/api/external#threads-interrupt) that, the furthest down first. It ends once nothing has
-worked for 10 s, or at its deadline, when it names what may still work. The end of a session leaves its threads running,
-and spending credits, so halt them before `stop`.
+worked for 10 s, or at its deadline, when it names what may still work. If the first snapshot fails or takes more than
+3 s, the threads named are interrupted unseen. The end of a session leaves its threads running, and spending credits, so
+halt them before `stop`.
 
 These count as working too:
 

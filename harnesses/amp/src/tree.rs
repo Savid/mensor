@@ -4,13 +4,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use crate::api::{Api, Failure, Meta, Turn};
+use crate::LOOKUP_PAGES;
+use crate::api::{Api, Failure, Meta, RETRIES, Turn};
 use crate::halt::Pace;
+use crate::state::State;
 use crate::time;
-use crate::{LOOKUP_PAGES, STARTING};
 
 /// How long a thread that has never reported is taken to be starting. After that it will not.
 const START_MS: u64 = 600_000;
+
+/// How many threads are remembered, and how many that could not be read, until the next look lets the excess go.
+const KNOWN: usize = 5000;
 
 /// Whose a thread is.
 pub(crate) enum Whose {
@@ -41,7 +45,19 @@ impl Tree {
     /// The account's threads that work, those that are starting, and those whose turn ended so short a time ago that its
     /// report may still be on its way. The way up from each has been asked for.
     pub(crate) fn live(&mut self, api: &Api, pace: &Pace, until: Instant) -> Result<Live, Failure> {
-        let mut live = api.live(until)?;
+        let live = api.live(until, RETRIES)?;
+        Ok(self.complete(live, api, pace, until))
+    }
+
+    /// The same, from what the live list gave.
+    pub(crate) fn complete(
+        &mut self,
+        mut live: BTreeMap<String, Turn>,
+        api: &Api,
+        pace: &Pace,
+        until: Instant,
+    ) -> Live {
+        self.trim();
         // What works is interrupted after all this, so no part of it may take all the time left.
         let brief = || {
             let left = until.saturating_duration_since(Instant::now());
@@ -56,8 +72,13 @@ impl Tree {
                 for meta in list.items {
                     let new = meta.created.filter(|at| now.abs_diff(*at) < START_MS);
                     if let (None, Some(at)) = (&meta.state, new) {
-                        let state = STARTING.to_owned();
-                        self.starting.insert(meta.id.clone(), Turn { state, at });
+                        self.starting.insert(
+                            meta.id.clone(),
+                            Turn {
+                                state: State::Starting,
+                                at,
+                            },
+                        );
                     }
                     self.note(meta);
                 }
@@ -71,10 +92,20 @@ impl Tree {
         }
         let quiet = pace.quiet.as_millis();
         live.retain(|_, turn| {
-            turn.works() || turn.state == "idle" && u128::from(now.abs_diff(turn.at)) < quiet
+            turn.works() || turn.state == State::Idle && u128::from(now.abs_diff(turn.at)) < quiet
         });
         self.learn(api, live.keys(), brief());
-        Ok((live, unsure))
+        (live, unsure)
+    }
+
+    /// Lets go of what is past the most known.
+    fn trim(&mut self) {
+        while self.above.len() > KNOWN {
+            self.above.pop_first();
+        }
+        while self.unread.len() > KNOWN {
+            self.unread.pop_first();
+        }
     }
 
     /// The account's threads that were updated from `since` on, as far as its list is read, and why there may be more.

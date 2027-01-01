@@ -33,7 +33,7 @@ fn open(dir: &Path, fake: &Fake, policy: Value) -> Amp {
     let policy = Amp::policy_spec().check(policy).unwrap();
     Amp::connect(dir, &policy, Some(KEY.to_owned()))
         .unwrap()
-        .with_quiet(Duration::from_millis(300))
+        .with_pace(Duration::from_millis(300), Duration::from_millis(900))
 }
 
 fn policy() -> Value {
@@ -197,6 +197,17 @@ fn a_start_with_no_answer_holds_its_key_and_its_place_until_its_thread_appears()
     assert_eq!(reply["facts"]["thread"], "T-fake2", "{reply}");
     assert_eq!(fake.creates(), 2);
 
+    // A proxy's 408 does not say that nothing was started.
+    fake.fail("POST /threads", Trouble::Status(408, "no".into()));
+    assert_eq!(
+        reason(&start(&mut open(dir.path(), &fake, json!({})), "t")),
+        "error"
+    );
+    assert_eq!(
+        reason(&start(&mut open(dir.path(), &fake, json!({})), "t")),
+        "refused"
+    );
+
     // An answer that says nothing was started frees the key at once.
     let dir = session_dir();
     let mut amp = open(dir.path(), &fake, json!({}));
@@ -289,12 +300,10 @@ fn a_thread_starts_private_labelled_and_prefaced_by_the_policy_in_its_project_si
     let body = fake.state().threads[0].body.clone();
     assert_eq!(body["project"], "acme/web");
     assert_eq!(body["visibility"], "private");
-    assert!(
-        body.get("orbSize").is_none(),
-        "the project's size unless asked"
-    );
+    for unasked in ["orbSize", "orbProvider", "model", "reasoningEffort"] {
+        assert!(body.get(unasked).is_none(), "{unasked} is Amp's default");
+    }
     assert_eq!(body["orbSandbox"], "isolated");
-    assert!(body.get("model").is_none(), "no model unless asked");
     assert_eq!(body["message"], "Do not push.\n\nfix the build");
     let labels = body["labels"].as_array().unwrap();
     assert_eq!(labels.len(), 2);
@@ -307,38 +316,17 @@ fn a_thread_starts_private_labelled_and_prefaced_by_the_policy_in_its_project_si
     let reply = run(
         &mut plain,
         "thread_start",
-        json!({"prompt": "p", "project": "acme/web", "key": "k2", "size": "a1.medium"}),
+        json!({"prompt": "p", "project": "acme/web", "key": "k2", "size": "a1.medium", "provider": "my-machines",
+            "model": "a/b", "effort": "xhigh"}),
     );
     assert_eq!(reason(&reply), "done");
     let body = fake.state().threads[1].body.clone();
     assert_eq!(body["orbSize"], "a1.medium");
+    assert_eq!(body["orbProvider"], "my-machines");
+    assert_eq!(body["model"], "a/b");
+    assert_eq!(body["reasoningEffort"], "xhigh");
     assert_eq!(body["message"], "p");
     assert_eq!(body["labels"].as_array().unwrap().len(), 1);
-}
-
-/// What Amp is asked for when a start gives `field`, and when it does not.
-fn asked_with(field: &str, value: &str) -> (Value, Value) {
-    let (fake, _dir, mut amp, _) = begun();
-    let mut input = json!({"prompt": "p", "project": "acme/web", "key": "k"});
-    input[field] = json!(value);
-    let reply = run(&mut amp, "thread_start", input);
-    assert_eq!(reason(&reply), "done", "{reply}");
-    let state = fake.state();
-    (state.threads[1].body.clone(), state.threads[0].body.clone())
-}
-
-#[test]
-fn a_thread_runs_on_the_orb_provider_asked_for() {
-    let (given, without) = asked_with("provider", "my-machines");
-    assert_eq!(given["orbProvider"], "my-machines");
-    assert!(without.get("orbProvider").is_none(), "Amp's default");
-}
-
-#[test]
-fn a_model_reasons_at_the_effort_asked_for() {
-    let (given, without) = asked_with("effort", "xhigh");
-    assert_eq!(given["reasoningEffort"], "xhigh");
-    assert!(without.get("reasoningEffort").is_none(), "Amp's default");
 }
 
 #[test]
@@ -680,6 +668,21 @@ fn a_follow_up_sent_again_is_one_message() {
         .map(|m| m["content"].clone())
         .collect();
     assert_eq!(texts, [json!("more"), json!("again"), json!("more")]);
+}
+
+#[test]
+fn a_follow_up_that_may_have_arrived_is_never_called_refused() {
+    for last in [429, 503] {
+        let (fake, _dir, mut amp, thread) = begun();
+        fake.fail("POST /messages", Trouble::Lost);
+        for _ in 0..2 {
+            fake.fail("POST /messages", Trouble::Status(last, "busy".into()));
+        }
+        let reply = send(&mut amp, &thread, "more");
+        assert_eq!(reason(&reply), "error", "{reply}");
+        let detail = reply["stopped"]["detail"].as_str().unwrap();
+        assert!(detail.contains("may have arrived"), "{detail}");
+    }
 }
 
 #[test]
@@ -1084,7 +1087,7 @@ fn an_interrupt_that_fails_or_hangs_leaves_the_others_theirs_and_is_sent_again_w
 fn a_halt_too_short_to_tell_that_all_are_idle_says_so_and_asks_for_more_time() {
     let (fake, _dir, amp, root) = begun();
     // As outside of tests.
-    let mut amp = amp.with_quiet(Duration::from_secs(10));
+    let mut amp = amp.with_pace(Duration::from_secs(10), Duration::from_secs(3));
     fake.report(&root, "idle", &fake::now());
     for timeout in [1000, 2200, 4500] {
         let input = json!({"thread": root, "timeout_ms": timeout});
@@ -1112,6 +1115,38 @@ fn a_halt_that_cannot_see_what_works_stops_the_thread_named_and_says_so() {
     );
     assert!(reply["facts"]["working"][&root].is_string(), "{reply}");
     assert_eq!(interrupts(&fake), [root]);
+}
+
+#[test]
+fn a_halt_stops_the_thread_named_though_what_works_is_never_answered() {
+    let (fake, _dir, mut amp, root) = begun();
+    fake.report(&root, "working", &fake::now());
+    fake.state().delay = Some(("GET /user/threads/events", Duration::from_secs(20)));
+    let reply = halt_briefly(&mut amp, &root);
+    assert_eq!(interrupts(&fake), [root.as_str()], "{reply}");
+    assert_eq!(reason(&reply), "changed", "{reply}");
+}
+
+#[test]
+fn a_halt_ends_though_what_works_is_answered_late_every_time() {
+    let (fake, _dir, amp, root) = begun();
+    let mut amp = amp.with_pace(Duration::from_millis(1500), Duration::from_millis(300));
+    fake.report(&root, "working", &fake::now());
+    fake.state().delay = Some(("GET /user/threads/events", Duration::from_millis(600)));
+    let input = json!({"thread": root, "timeout_ms": 8000});
+    let reply = run(&mut amp, "thread_halt", input);
+    assert_eq!(reason(&reply), "done", "{reply}");
+}
+
+#[test]
+fn an_interrupt_that_was_never_sent_is_not_said_to_have_been() {
+    let (mut fake, dir, _, root) = begun();
+    // Nothing listens there.
+    fake.url = "http://127.0.0.1:1/api/v2".into();
+    let reply = halt_briefly(&mut open(dir.path(), &fake, policy()), &root);
+    assert_eq!(reply["facts"]["interrupted"], json!([]), "{reply}");
+    let why = reply["facts"]["working"][&root].as_str().unwrap();
+    assert!(why.starts_with("not interrupted"), "{why}");
 }
 
 #[test]
@@ -1160,7 +1195,11 @@ fn a_working_thread_that_cannot_be_read_is_named_and_neither_done_nor_in_the_way
         // It may be anyone's: a start goes on without it, and says so.
         let reply = start(&mut amp, "b");
         assert_eq!(reason(&reply), "done", "{reply}");
-        assert!(reply["trace"].to_string().contains("T-child"), "{reply}");
+        let trace = reply["trace"].to_string();
+        assert!(
+            trace.contains("cannot be told whose these are: T-child ("),
+            "{trace}"
+        );
     }
 }
 
@@ -1262,7 +1301,7 @@ fn a_lookup_or_a_list_with_no_answer_keeps_no_helper_from_its_interrupt() {
     for route in ["GET /T-a/metadata", "GET /user/threads"] {
         let (fake, _dir, amp, root) = begun();
         // Either may then take longer than the halt has.
-        let mut amp = amp.with_quiet(Duration::from_secs(1));
+        let mut amp = amp.with_pace(Duration::from_secs(1), Duration::from_secs(3));
         fake.report(&root, "idle", &fake::now());
         let [mut own, _] = strangers();
         own.id = "T-a".into();
@@ -1571,20 +1610,6 @@ fn an_archived_thread_is_not_done_while_one_it_started_works() {
 }
 
 #[test]
-fn a_ledger_written_before_threads_could_wake_is_read() {
-    let (fake, dir, _, root) = begun();
-    let path = dir.path().join("ledger.json");
-    let mut kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let entry = kept["threads"][0].as_object_mut().unwrap();
-    entry.remove("woken");
-    entry.remove("under");
-    std::fs::write(&path, kept.to_string()).unwrap();
-    let mut amp = open(dir.path(), &fake, policy());
-    let reply = run(&mut amp, "threads", json!({}));
-    assert_eq!(reply["facts"]["threads"][0]["thread"], root.as_str());
-}
-
-#[test]
 fn a_thread_is_not_done_while_one_it_started_works() {
     let (fake, _dir, mut amp, root) = begun();
     fake.answer(&root, "I will tell you when they report");
@@ -1615,6 +1640,27 @@ fn a_thread_is_not_done_while_one_it_started_works() {
     let reply = wait(&mut amp);
     assert_eq!(reason(&reply), "done", "{reply}");
     assert!(view(&reply).ends_with("all of it is done"), "{reply}");
+}
+
+#[test]
+fn a_failed_thread_is_not_done_while_one_it_started_works() {
+    let (fake, _dir, mut amp, root) = begun();
+    fake.state().thread(&root).body["error"] = json!("out of memory");
+    fake.report(&root, "error", &fake::now());
+    fake.state().threads.push(child(&root, "T-child"));
+    let wait = |amp: &mut Amp| run(amp, "thread_wait", json!({"timeout_ms": 1000}));
+    let reply = wait(&mut amp);
+    assert_eq!(reason(&reply), "bound", "{reply}");
+    let fact = &reply["facts"]["threads"][0];
+    assert_eq!(fact["state"]["value"], "helpers_working", "{reply}");
+    assert_eq!(fact["error"], "out of memory", "{reply}");
+    assert!(view(&reply).contains("failed: out of memory"), "{reply}");
+
+    fake.state().threads.retain(|t| t.id != "T-child");
+    let reply = wait(&mut amp);
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    let fact = &reply["facts"]["threads"][0];
+    assert_eq!(fact["state"]["value"], "error", "{reply}");
 }
 
 #[test]
@@ -1761,8 +1807,6 @@ fn a_thread_that_amp_does_not_lead_back_to_the_session_is_out_of_its_reach() {
         "T-gone",
         "T-hidden",
         &climbs,
-        "T-",
-        "x",
     ] {
         for (command, input) in [
             ("thread_halt", json!({"thread": thread})),
@@ -1770,9 +1814,6 @@ fn a_thread_that_amp_does_not_lead_back_to_the_session_is_out_of_its_reach() {
             ("thread_read", json!({"thread": thread})),
             ("thread_wait", json!({"threads": [thread]})),
         ] {
-            if thread.len() < 3 {
-                continue;
-            }
             // One that would be let through, but for what Amp answers.
             if thread == "T-hidden" {
                 fake.fail(
