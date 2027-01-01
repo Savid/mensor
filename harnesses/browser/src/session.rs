@@ -173,6 +173,8 @@ pub(crate) struct Settings {
     pub(crate) profile: Option<PathBuf>,
     /// Where downloads go.
     pub(crate) downloads: PathBuf,
+    /// Its caller puts in secrets that its mind must never see.
+    pub(crate) guarded: bool,
 }
 
 pub(crate) struct Session {
@@ -198,6 +200,7 @@ pub(crate) struct Session {
     pub(crate) asked: Option<secret::Asked>,
     pub(crate) filled: Option<secret::Filled>,
     pub(crate) secrets: Arc<Secrets>,
+    pub(crate) guarded: bool,
 }
 
 /// Fails with why, if what [`FILL`] says of `target` is that it does not take `text`.
@@ -213,9 +216,7 @@ fn fillable(filled: &str, target: Ref, text: &str) -> Result<(), Fail> {
             "{target} is a select: click one of its options instead"
         ))),
         "fixed" => Err(refused(format!("{target} cannot be changed"))),
-        "file" => Err(refused(format!(
-            "{target} takes a file: upload gives it one"
-        ))),
+        "file" => Err(refused(format!("{target} takes no text, but a file"))),
         "untyped" => Err(untyped(target)),
         _ => Ok(()),
     }
@@ -285,6 +286,7 @@ impl Session {
             asked: None,
             filled: None,
             secrets: Arc::clone(secrets),
+            guarded: settings.guarded,
         };
         session.client.send(
             None,
@@ -879,6 +881,7 @@ impl Session {
     pub(crate) fn click(&mut self, target: &str, trace: &mut Trace) -> Result<Outcome, Fail> {
         let tab = self.page()?;
         let target = named(&tab, target)?;
+        self.no_secret_counted(&tab, Some(target))?;
         let before = self.page_tabs();
         let mut watch = self.watch_action(&tab);
         // The options of a select are drawn by the browser, not in the page, where a pointer could reach them.
@@ -1033,6 +1036,7 @@ impl Session {
             // Text and keys go to whatever has the focus, which the page may move as it comes, or at the first key.
             held = held || !self.has_focus(&mut watch, &tab, target)?;
             if !held {
+                self.no_secret_typed_into(&mut watch, &tab, target, append)?;
                 let (key, command) = if append {
                     ("End", "moveToEndOfDocument")
                 } else {
@@ -1176,6 +1180,7 @@ impl Session {
             keys::key(name).ok_or_else(|| refused(format!("{name} is not a key this knows")))?;
         let names: Vec<String> = modifiers.iter().map(|&m| m.to_owned()).collect();
         let bits = keys::modifiers(&names).map_err(refused)?;
+        self.no_secret_edited(&tab, &key, bits)?;
         let before = self.page_tabs();
         let mut watch = self.watch_action(&tab);
         trace.push(
@@ -1198,6 +1203,7 @@ impl Session {
         trace: &mut Trace,
     ) -> Result<Outcome, Fail> {
         let tab = self.page()?;
+        self.no_secret_counted(&tab, None)?;
         let mut watch = self.watch_action(&tab);
         let mut settled = Settled::Done;
         let (x, y) = if let Some(target) = target {
@@ -1602,7 +1608,7 @@ impl Session {
             }
             // The snapshot reads shadow roots and names, the page's own text every line as it is laid out.
             let laid = if text.is_some() || gone.is_some() {
-                self.laid_out(&mut watch, &tab, &said.documents, TEXT)
+                self.laid_out(&mut watch, &tab, &said.documents, TEXT, "")
             } else {
                 None
             };

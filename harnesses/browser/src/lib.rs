@@ -58,8 +58,6 @@ pub struct Browser {
     dir: PathBuf,
     /// How the browser starts, or why it cannot.
     settings: Result<Settings, String>,
-    /// Its caller puts in secrets that its mind must never see.
-    guarded: bool,
     secrets: Arc<Secrets>,
     session: Option<Session>,
     started: Instant,
@@ -262,11 +260,11 @@ impl Browser {
             downloads: policy
                 .text("downloads")
                 .map_or_else(|| dir.join("downloads"), PathBuf::from),
+            guarded: policy.flag(SECRETS),
         });
         Ok(Browser {
             dir: dir.to_path_buf(),
             settings,
-            guarded: policy.flag(SECRETS),
             secrets: Arc::default(),
             session: None,
             started: Instant::now(),
@@ -298,7 +296,11 @@ impl Browser {
             });
         }
         let url = args.text("url").unwrap_or_default();
-        if self.guarded && command == "open" && !on_the_web(url) {
+        let guarded = self
+            .settings
+            .as_ref()
+            .is_ok_and(|settings| settings.guarded);
+        if guarded && command == "open" && !on_the_web(url) {
             return Err(refused(
                 "with the policy secrets, only an address that begins with http:// or https:// is opened",
             ));

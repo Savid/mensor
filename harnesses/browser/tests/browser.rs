@@ -98,6 +98,28 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
         );
         return ok(page("Holds", &holds));
     }
+    // What was sent is in every field that can be edited but the first, one of them in a frame of another site.
+    if let Some(query) = path.strip_prefix("/settings?") {
+        let settings = format!(
+            "<input aria-label=\"Name\"><input aria-label=\"Key\"><input type=\"password\" aria-label=\"Token\">\
+             <input type=\"number\" aria-label=\"Pin\"><textarea aria-label=\"Note\"></textarea><div contenteditable role=\"textbox\" aria-label=\"Page\"></div>\
+             <x-open></x-open><x-closed></x-closed><iframe src=\"http://localhost:{port}/setting?{query}\"></iframe><script>\
+             const said = new URLSearchParams(location.search).get('pass'); \
+             for (const mode of ['open', 'closed']) {{ \
+             const root = document.querySelector('x-' + mode).attachShadow({{mode}}); \
+             root.innerHTML = `<input aria-label=\"Part ${{mode}}\">`; root.firstChild.value = said }} \
+             for (const at of [...document.querySelectorAll('input, textarea')].slice(1)) at.value = said; \
+             document.querySelector('div').textContent = said; addEventListener('wheel', () => {{}})</script>"
+        );
+        return ok(page("Settings", &settings));
+    }
+    if path.starts_with("/setting?") {
+        return ok(page(
+            "Setting",
+            "<input aria-label=\"Framed\"><script>document.querySelector('input').value = \
+             new URLSearchParams(location.search).get('pass')</script>",
+        ));
+    }
     // A login page. What it does on its own, by its address: once it is filled in, as that is sent, or as one of its
     // buttons is clicked. Any field of it says that it was typed in.
     if let ("/login", does) = path.split_once('?').unwrap_or((path, "")) {
@@ -1349,6 +1371,8 @@ fn a_page_is_given_no_file_where_a_secret_may_be_filled_in() {
     let photo = ref_of(&h.ok("open", json!({"url": url})), "\"Photo\"");
     let given = json!({"ref": photo, "paths": [file.display().to_string()]});
     h.expect(Reason::Refused, "upload", given);
+    let asked = h.expect(Reason::Changed, "click", json!({"ref": photo}));
+    assert!(!asked.stopped.detail.contains("upload"), "{asked:?}");
 }
 
 #[test]
@@ -1475,6 +1499,79 @@ fn a_secret_that_was_filled_in_is_in_no_reply() {
     said.push(h.call("open", json!({"url": format!("{site}/echo?{query}")})));
     said.last_mut().unwrap().trace.clear(); // It says what was asked.
     say_no_secret(&said);
+}
+
+#[test]
+fn a_secret_in_a_field_is_not_taken_apart() {
+    needs_chromium();
+    let (mut h, port) = guarded();
+    let given = h.asked(port, "/login");
+    h.expect(Reason::Done, "fill", given);
+    let url = format!("http://127.0.0.1:{port}/settings?pass=made-up+horse/%223%22");
+    let page = h.ok("open", json!({"url": url}));
+    let whole = page.matches("[secret]").count();
+    let mut replaced = 0;
+    for (label, lines) in [
+        ("\"Key\"", false),
+        ("\"Token\"", false),
+        ("\"Part open\"", false),
+        ("\"Part closed\"", true),
+        ("\"Framed\"", false),
+        ("\"Note\"", true),
+        ("\"Page\"", true),
+    ] {
+        let field = ref_of(&page, label);
+        h.ok("click", json!({"ref": field}));
+        for key in ["End", "Backspace", "x", "ArrowUp"] {
+            h.expect(Reason::Refused, "key", json!({"key": key}));
+        }
+        let enter = if lines { Reason::Refused } else { Reason::Done };
+        h.expect(enter, "key", json!({"key": "Enter"}));
+        h.ok("key", json!({"key": "Escape"}));
+        let added = json!({"ref": field, "text": "x", "append": true});
+        h.expect(Reason::Refused, "type", added);
+        // All of it is replaced in an input, where the page cannot keep a part.
+        let input = label != "\"Page\"";
+        let typed = if input { Reason::Done } else { Reason::Refused };
+        h.expect(typed, "type", json!({"ref": field, "text": "x"}));
+        // A password is told in dots.
+        replaced += usize::from(input && label != "\"Token\"");
+    }
+    // Nor is a part of it copied, from wherever that is.
+    let name = ref_of(&page, "\"Name\"");
+    h.ok("click", json!({"ref": name}));
+    for (key, held) in [("c", "ctrl"), ("X", "meta")] {
+        let copy = json!({"key": key, "modifiers": [held]});
+        h.expect(Reason::Refused, "key", copy);
+    }
+    // A field without one is as any other.
+    h.ok("key", json!({"key": "a"}));
+    h.ok("type", json!({"ref": name, "text": "b", "append": true}));
+    let after = h.expect(Reason::Done, "snapshot", json!({}));
+    assert!(after.view.contains("value=\"ab\""), "{}", after.view);
+    assert_eq!(after.view.matches("value=\"x\"").count(), replaced);
+    assert_eq!(after.view.matches("[secret]").count() + replaced, whole);
+    say_no_secret(&[after]);
+}
+
+#[test]
+fn a_secret_number_is_not_counted_up_or_down() {
+    needs_chromium();
+    let (mut h, port) = guarded();
+    let mut given = h.asked(port, "/login");
+    given["secret"] = json!("10417264");
+    h.expect(Reason::Done, "fill", given);
+    let url = format!("http://127.0.0.1:{port}/settings?pass=10417264");
+    let page = h.ok("open", json!({"url": url}));
+    let pin = json!({"ref": ref_of(&page, "\"Pin\"")});
+    h.expect(Reason::Refused, "click", pin.clone());
+    h.ok("click", json!({"ref": ref_of(&page, "\"Token\"")}));
+    h.ok("key", json!({"key": "Tab"}));
+    h.expect(Reason::Refused, "scroll", pin.clone());
+    h.ok("key", json!({"key": "Tab"}));
+    h.ok("scroll", pin);
+    let after = h.expect(Reason::Done, "snapshot", json!({}));
+    assert!(!after.view.contains("1041726"), "{}", after.view);
 }
 
 #[test]

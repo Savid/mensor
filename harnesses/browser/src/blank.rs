@@ -218,12 +218,14 @@ fn percent(text: &[u8], at: usize, times: u8, space: bool) -> Option<(u8, usize)
     }
 }
 
-/// The character JSON writes as `\u` and four digits where `text` begins, or as two of those, and how long that is.
+/// The character JSON writes as `\u` and four digits where `text` begins, or as two of those, or a script as `\x` and two,
+/// and how long that is.
 fn escaped(text: &[u8]) -> Option<(char, usize)> {
-    let unit = |at: usize| {
-        let digits = text.get(at..at + 6)?.strip_prefix(b"\\u")?;
-        u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
-    };
+    let code = |digits: &[u8]| u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok();
+    if let [b'\\', b'x', high, low, ..] = text {
+        return Some((char::from_u32(code(&[*high, *low])?.into())?, 4));
+    }
+    let unit = |at: usize| code(text.get(at..at + 6)?.strip_prefix(b"\\u")?);
     let units = [unit(0)?].into_iter().chain(unit(6));
     let character = char::decode_utf16(units).next()?.ok()?;
     Some((character, character.len_utf16() * 6))
@@ -243,6 +245,7 @@ mod tests {
             "p%22a%20s%3Fs%3E~",
             "p%22a+s%3Fs%3E%7E",
             r"p\u0022a s?s\u003e~",
+            r"p\x22a s?s\x3E~",
             // As an address in another's query.
             "p%2522a%2520s%253Fs%253E~",
             "p%2522a%2Bs%253Fs%253E%257E",
