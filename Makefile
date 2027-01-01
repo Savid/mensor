@@ -157,13 +157,11 @@ test-macos-commands:
 	cargo test -p mensor-hand-host --lib --locked commands
 	cargo test -p mensor --test run --locked a_signal_stops
 
-# Most of these tests wait, so more run at once than there are cores. Not the kit's: a harness that starts on a Mac ends
-# what killed ones left, which some of those look at.
+# Most of these tests wait, so more run at once than there are cores.
 .PHONY: test-macos-harnesses
 test-macos-harnesses:
 	cargo clippy $(MAC_LINTED) --all-targets --locked -- -D warnings
-	cargo test -p harness-kit --locked
-	RUST_TEST_THREADS=12 cargo test -p tty-harness -p desktop-harness -p agent-harness --locked
+	RUST_TEST_THREADS=12 cargo test -p harness-kit -p tty-harness -p desktop-harness -p agent-harness --locked
 
 .PHONY: test-macos-screen
 test-macos-screen: ## desktop-harness on the screen of a disposable Mac, such as CI's, whose privacy settings it changes with sudo
