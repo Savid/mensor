@@ -493,7 +493,7 @@ fn a_question_is_one_whichever_tool_asks_it() {
 #[test]
 fn a_step_says_what_it_does_and_to_what() {
     let mut t = Told::new();
-    let patch = "*** Begin Patch\n*** Update File: a b.rs\n*** Move to: c.rs\n@@\n-*** Add File: x\n+y\n*** Add File: d\n+z\n*** End Patch";
+    let patch = "*** Begin Patch\n*** Update File: a b.rs\n*** Move to: c.rs\n@@\n-*** Add File: x\n *** Add File: x\n+y\n*** Add File: d\n+z\n  *** Delete File: e \n*** End Patch";
     let run = |command: &str| json!({"command": command});
     for (tool, input, does, subject) in [
         ("Bash", run("ls -l"), "command", "ls -l"),
@@ -517,7 +517,7 @@ fn a_step_says_what_it_does_and_to_what() {
         let step = json!(t.thread.steps.back().unwrap());
         assert_eq!(step["does"], does);
         assert_eq!(step["subject"].as_str().unwrap_or_default(), subject);
-        let files = json!(["a b.rs", "c.rs", "d"]);
+        let files = json!(["a b.rs", "c.rs", "d", "e"]);
         assert_eq!(step["files"] == files, does == "change", "{step}");
     }
 }

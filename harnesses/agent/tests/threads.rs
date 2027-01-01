@@ -885,6 +885,9 @@ fn a_check_says_what_the_agent_s_program_says_of_itself() {
     let old = check(&[("FAKE_VERSION", "0.179.9")]);
     assert_eq!(reason(&old), "changed", "{old}");
     assert!(view(&old).ends_with("needs Codex 0.180.0 or later"));
+    let crash = check(&[("FAKE_VERSION", "crash")]);
+    assert_eq!(reason(&crash), "changed", "{crash}");
+    assert!(view(&crash).starts_with("`codex --version` failed: Error"));
 }
 
 #[test]

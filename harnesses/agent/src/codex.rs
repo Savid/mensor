@@ -300,13 +300,24 @@ fn does(tool: &str, input: &Value) -> (Does, String) {
     (Does::Helper, named.unwrap_or_default())
 }
 
-/// The files that a patch names.
+/// The files that a patch names, by the lines that Codex takes for that.
 fn files(patch: &str) -> Vec<String> {
+    let mut updates = false;
     let files = patch.lines().filter_map(|line| {
+        // Among the changes to a file, a space at the start makes it one of that file's own lines.
+        let line = if updates {
+            line.trim_end()
+        } else {
+            line.trim()
+        };
         let (what, file) = line.strip_prefix("*** ")?.split_once(": ")?;
-        ["Add File", "Update File", "Delete File", "Move to"]
-            .contains(&what)
-            .then(|| file.to_owned())
+        match what {
+            "Add File" | "Delete File" => updates = false,
+            "Update File" => updates = true,
+            "Move to" => {}
+            _ => return None,
+        }
+        Some(file.to_owned())
     });
     files.collect()
 }

@@ -7,6 +7,8 @@ its window; and an interrupt ends a hook that still runs."""
 import hashlib, json, os, signal, subprocess, sys, termios, threading, time, tomllib, tty
 
 argv = sys.argv[1:]
+if argv == ["--version"] and os.environ.get("FAKE_VERSION") == "crash":
+    sys.exit("Error: no such module\nNode.js v22.11.0")
 if argv == ["--version"]:
     sys.exit(print("codex-cli " + os.environ.get("FAKE_VERSION", "0.180.0")))
 if argv == ["login", "status"]:
