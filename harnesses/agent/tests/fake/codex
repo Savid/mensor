@@ -260,6 +260,14 @@ threading.Thread(target=serve, daemon=True).start()
 draft = ""
 while True:
     draft += key()
+    if draft.endswith("\x15") and "\x1b[200~" not in draft:
+        # Ctrl-U: what stands before it on its line, or the line's own start.
+        draft = draft[:-1]
+        if draft and os.environ.get("FAKE_KEYS") != "other":
+            line = draft.rfind("\r") + 1
+            draft = draft[:line] if line < len(draft) else draft[:-1]
+            write("› " + (draft.encode("latin1").decode().replace("\r", "\n  ") or "Ask Codex to do anything") + "\n")
+        continue
     if draft.endswith("\x1b[201~"):
         draft = draft.replace("\x1b[200~", "").replace("\x1b[201~", "")
         if not asking:

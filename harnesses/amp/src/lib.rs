@@ -139,7 +139,7 @@ impl Look {
         self.prompter = tail.prompter.take();
         self.story = std::mem::take(&mut tail.story);
         self.chars = tail.reply.chars().count();
-        (self.reply, self.truncated) = messages::cap(&tail.reply, chars);
+        (self.reply, self.truncated) = harness_kit::reply::cap(&tail.reply, chars);
         self.tool = std::mem::take(&mut tail.tool);
     }
 }

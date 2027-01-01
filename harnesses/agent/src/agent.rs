@@ -22,6 +22,9 @@ pub(crate) trait Agent: Debug + Sync {
     /// What to paste so that Enter sends `text` as a message, or why it cannot be sent.
     fn entry(&self, text: &str) -> Result<String, String>;
 
+    /// The row of its window where a message is typed.
+    fn row<'a>(&self, screen: &'a Screen) -> &'a str;
+
     /// What a hook said; nothing if that does not matter.
     fn hear(&self, said: Value) -> Option<Heard>;
 
@@ -34,6 +37,8 @@ pub(crate) struct About {
     pub(crate) name: &'static str,
     /// The program, and from which version on it can be followed.
     pub(crate) needs: &'static str,
+    /// The key that empties the row for messages, which does nothing else, and how often it takes at most.
+    pub(crate) clear: (&'static str, usize),
 }
 
 /// What an agent's window shows.

@@ -14,10 +14,12 @@ mod thread;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use harness_kit::{Args, Field, Harness, Reason, Reply, Sessions, Spec};
+use harness_kit::reply::cap;
+use harness_kit::{Args, Field, Harness, Reason, Reply, Sessions, Spec, caller};
 use serde_json::{Value, json};
 
 use agent::{Agent, Shown, Skip};
@@ -26,7 +28,7 @@ use helpers::Helper;
 use hooks::Desk;
 use record::{Log, Record};
 use terminal::Terminal;
-use thread::{STEPS, State, Thread, cap};
+use thread::{STEPS, State, Thread};
 
 /// How long an agent may take until it waits for a prompt, and then to take one.
 const START: Duration = Duration::from_secs(40);
@@ -47,6 +49,12 @@ const ANSWERS: usize = 10;
 /// How many bytes of a record a reply holds unless told, and the most.
 const PAGE: u64 = 20_000;
 const PAGE_MAX: u64 = 1_000_000;
+/// Where the terminals' sessions are, each in a folder of its own.
+const TERMINALS: &str = "tty";
+/// So many have room for their sockets' paths.
+const TERMINALS_MAX: usize = 999_999;
+/// Said when what was asked for is not done, as nobody would know of it.
+const GONE: &str = "its caller has gone, or the session is being stopped";
 /// Said when a request names a thread that is not here.
 const UNKNOWN: &str = "no such thread of this session: `threads` lists them";
 
@@ -67,6 +75,8 @@ impl Harness for Agents {
     const ABOUT: &'static str = "Codex threads, each the real `codex` program working on its own in a folder of this machine, with all the \
 rights of the user and asking about nothing: start one, follow it up, wait for its answer.";
     const STOPS: &'static str = "End this session, and with it every thread's Codex and all it started. `codex resume` still has the threads.";
+
+    const SCRATCH: &'static [&'static str] = &[TERMINALS];
 
     fn commands() -> Vec<Spec> {
         let thread = || Field::line("thread", "The thread's id.", 1, 80);
@@ -140,6 +150,10 @@ handed to a service that already ran (tmux, systemd, docker) may go on. `thread_
 
     fn open(dir: &Path, _: &Args) -> Result<Agents, String> {
         let dir = std::path::absolute(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        // That of a terminal is the longest, and would only be found too long as a thread starts.
+        let longest = terminal(&dir, TERMINALS_MAX).join("sock");
+        SocketAddr::from_pathname(&longest)
+            .map_err(|_| format!("{} is too long a path for a session", dir.display()))?;
         let socket = dir.join("hooks");
         let hook = hook(&socket)?;
         let desk =
@@ -158,7 +172,7 @@ handed to a service that already ran (tmux, systemd, docker) may go on. `thread_
         let named = || self.find(args.text("thread").unwrap_or_default());
         match command {
             "thread_start" => self.start(args),
-            "thread_wait" => self.wait(args),
+            "thread_wait" => self.telling(|all| all.wait(args)),
             "threads" => self.list(),
             "thread_halt" => self.halt(args),
             "thread_send" => match named() {
@@ -166,7 +180,7 @@ handed to a service that already ran (tmux, systemd, docker) may go on. `thread_
                 Err(why) => Reply::refused(why),
             },
             "thread_read" => match named() {
-                Ok(at) => self.read(at, args),
+                Ok(at) => self.telling(|all| all.read(at, args)),
                 Err(why) => Reply::refused(why),
             },
             "thread_record" => match named() {
@@ -229,7 +243,15 @@ impl Agents {
             ));
             threads.len() - 1
         };
-        match self.run(at, &entry) {
+        let run = match self.run(at, &entry) {
+            // Nobody has its id, so nobody could follow or halt it.
+            Ok(_) if caller::gone() => Err(match self.end(at, None) {
+                Ok(_) => GONE.to_owned(),
+                Err(still) => format!("{GONE}; and it could not be ended: {still}"),
+            }),
+            run => run,
+        };
+        match run {
             Ok(skipped) => self.told(at, "started", skipped),
             Err(why) => {
                 let mut threads = self.desk.threads();
@@ -276,7 +298,7 @@ impl Agents {
     /// does not take the prompt, all is ended again.
     fn run(&mut self, at: usize, entry: &str) -> Result<Option<Skip>, String> {
         self.terminals += 1;
-        let terminal = Terminal::new(self.dir.join(format!("terminal-{}", self.terminals)));
+        let terminal = Terminal::new(terminal(&self.dir, self.terminals));
         let (agent, folder, argv) = {
             let mut threads = self.desk.threads();
             let thread = &mut threads[at];
@@ -308,15 +330,21 @@ impl Agents {
 
     /// Types `entry` to the thread at `at` in its `terminal`: whether its hook has said that it took it.
     fn say(&self, at: usize, terminal: &Terminal, entry: &str) -> Result<bool, String> {
-        let agent = {
+        if caller::wait(Duration::ZERO) {
+            return Err(GONE.to_owned());
+        }
+        let (agent, mut draft) = {
             let thread = &mut self.desk.threads()[at];
             thread.typed = true;
-            thread.agent
+            (thread.agent, thread.draft.take())
         };
-        if let Err(why) = terminal.say(agent, entry) {
-            self.desk.threads()[at].typed = false;
-            return Err(why);
+        let said = terminal.say(agent, entry, &mut draft);
+        {
+            let thread = &mut self.desk.threads()[at];
+            thread.draft = draft;
+            thread.typed &= said.is_ok();
         }
+        said?;
         let until = Instant::now() + TAKE;
         while self.desk.threads()[at].typed {
             if Instant::now() >= until || !self.desk.news(until) {
@@ -324,6 +352,18 @@ impl Agents {
             }
         }
         Ok(true)
+    }
+
+    /// The reply that `tell` makes. What nobody is told by it is told by the next.
+    fn telling(&mut self, tell: impl FnOnce(&mut Agents) -> Reply) -> Reply {
+        let before: Vec<_> = self.desk.threads().iter().map(|t| t.told).collect();
+        let reply = tell(self);
+        if caller::gone() {
+            for (thread, told) in self.desk.threads().iter_mut().zip(before) {
+                thread.told &= told;
+            }
+        }
+        reply
     }
 
     /// The threads to wait for: those that are to settle yet, or whose answer was not given.
@@ -679,6 +719,11 @@ fn tell(thread: &mut Thread, asked: Option<&str>, args: &Args, helpers: bool) ->
     (data, facts)
 }
 
+/// Where the session of the terminal `number` is.
+fn terminal(dir: &Path, number: usize) -> PathBuf {
+    dir.join(TERMINALS).join(number.to_string())
+}
+
 /// Starts `agent` in `terminal`, and waits until it waits for a prompt: what it asked and went on without.
 fn open(
     agent: &dyn Agent,
@@ -718,7 +763,9 @@ fn open(
                 screen.end()
             ));
         }
-        std::thread::sleep(LOOK);
+        if caller::wait(LOOK) {
+            return Err(GONE.to_owned());
+        }
     }
 }
 

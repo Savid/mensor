@@ -2,9 +2,9 @@
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::channel;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -13,6 +13,8 @@ use crate::agent::Agent;
 /// How long an answer may take, and that to a start.
 const ANSWER: Duration = Duration::from_secs(5);
 const STARTED: Duration = Duration::from_secs(20);
+/// How long the agent may take to empty its row for messages.
+const CLEAR: Duration = Duration::from_secs(2);
 /// How long the end of all that runs in the terminal may take, in ms.
 const END_MS: &str = "10000";
 /// How much of a screen is quoted, in bytes.
@@ -37,11 +39,8 @@ pub(crate) struct Screen {
 impl Screen {
     /// The end of what it shows.
     pub(crate) fn end(&self) -> &str {
-        let mut from = self.text.len().saturating_sub(SCREEN);
-        while !self.text.is_char_boundary(from) {
-            from += 1;
-        }
-        &self.text[from..]
+        let from = self.text.len().saturating_sub(SCREEN);
+        &self.text[self.text.ceil_char_boundary(from)..]
     }
 }
 
@@ -68,36 +67,16 @@ impl Terminal {
 
     /// One request, and its reply. It goes in on standard input, as others can read a program's arguments.
     fn ask(&self, request: &Value, most: Duration) -> Result<Value, String> {
-        let failed = |e: std::io::Error| format!("tty-harness, which agent-harness needs: {e}");
-        let mut child = self
+        let child = self
             .command()
             .args(["--json", "request", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(failed)?;
-        if let Some(mut stdin) = child.stdin.take() {
-            writeln!(stdin, "{request}").map_err(failed)?;
-        }
-        let (tell, told) = channel();
-        if let Some(mut stdout) = child.stdout.take() {
-            std::thread::spawn(move || {
-                let mut reply = Vec::new();
-                let _ = stdout.read_to_end(&mut reply);
-                tell.send(reply)
-            });
-        }
-        // One that is stuck must not hold up what is asked of the other threads.
-        let reply = told.recv_timeout(most);
-        if reply.is_err() {
-            let _ = child.kill();
-        }
-        let _ = child.wait();
-        let reply = reply
-            .map_err(|_| format!("the terminal gave no answer within {} s", most.as_secs()))?;
-        let reply: Value =
-            serde_json::from_slice(&reply).map_err(|_| "tty-harness gave no reply".to_owned())?;
+            .map_err(|e| format!("tty-harness, which agent-harness needs: {e}"))?;
+        let reply: Value = serde_json::from_slice(&said(child, request, most)?)
+            .map_err(|_| "tty-harness gave no reply".to_owned())?;
         match reply["stopped"]["reason"].as_str() {
             Some("error" | "refused") => {
                 Err(format!("the terminal: {}", reply["stopped"]["detail"]))
@@ -139,8 +118,14 @@ impl Terminal {
         .map(drop)
     }
 
-    /// Pastes `entry` and enters it, unless the `agent` in it asks its user something: Enter would answer that.
-    pub(crate) fn say(&self, agent: &dyn Agent, entry: &str) -> Result<(), String> {
+    /// Pastes `entry` and enters it, unless the `agent` in it asks its user something: Enter would answer that. If it may not
+    /// have been entered, `draft` is the row for messages as it was without it, and the next begins by emptying that.
+    pub(crate) fn say(
+        &self,
+        agent: &dyn Agent,
+        entry: &str,
+        draft: &mut Option<String>,
+    ) -> Result<(), String> {
         let free = |typed: bool| {
             let screen = self.look()?;
             if agent.screen(&screen, typed).asks() {
@@ -150,15 +135,33 @@ impl Terminal {
                     screen.end()
                 ));
             }
-            Ok(())
+            Ok(agent.row(&screen).to_owned())
         };
-        free(false)?;
+        let mut row = free(draft.is_some())?;
+        if let Some(empty) = draft {
+            let (key, times) = agent.about().clear;
+            self.press(&key.repeat(times))?;
+            let until = Instant::now() + CLEAR;
+            loop {
+                row = free(true)?;
+                if row == *empty {
+                    break;
+                }
+                if Instant::now() >= until {
+                    return Err("a message from before still stands in its window, not entered: `thread_halt` ends that, and a message goes on with the thread".to_owned());
+                }
+                std::thread::sleep(CLEAR / 10);
+            }
+        }
+        *draft = Some(row);
         self.ask(
             &json!({"cmd": "send", "paste": entry, "quiet_ms": 100, "timeout_ms": 400}),
             ANSWER,
         )?;
         free(true)?;
-        self.press("\\r")
+        self.press("\\r")?;
+        *draft = None;
+        Ok(())
     }
 
     /// Ends all that runs in it: once this is `Ok`, nothing does.
@@ -173,5 +176,52 @@ impl Terminal {
         }
         let why = [out.stdout, out.stderr].concat();
         Err(String::from_utf8_lossy(&why).trim().to_owned())
+    }
+}
+
+/// What `child` says to `request`, in `most` at most. It has ended by then.
+fn said(mut child: Child, request: &Value, most: Duration) -> Result<Vec<u8>, String> {
+    let (tell, told) = channel();
+    if let Some(mut stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut reply = Vec::new();
+            let _ = stdout.read_to_end(&mut reply);
+            tell.send(reply)
+        });
+    }
+    let asked = (child.stdin.take()).map_or(Ok(()), |mut stdin| writeln!(stdin, "{request}"));
+    // One that is stuck must not hold up what is asked of the other threads.
+    let reply = match asked {
+        Ok(()) => (told.recv_timeout(most))
+            .map_err(|_| format!("the terminal gave no answer within {} s", most.as_secs())),
+        Err(e) => Err(format!("the terminal took no request: {e}")),
+    };
+    if reply.is_err() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    reply
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_that_takes_no_request_is_waited_for() {
+        let child = Command::new("true")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let id = child.id().to_string();
+        // Until it has ended, and its end of the pipe with it.
+        std::thread::sleep(Duration::from_millis(300));
+        let failed = said(child, &json!({}), ANSWER).unwrap_err();
+        assert!(failed.contains("took no request"), "{failed}");
+        let there = Command::new("sh")
+            .args(["-c", "kill -0 \"$0\"", &id])
+            .output();
+        assert!(!there.unwrap().status.success());
     }
 }
