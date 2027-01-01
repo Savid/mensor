@@ -42,6 +42,9 @@ pub(crate) const ABOUT: About = About {
     name: "codex",
     title: "Codex",
     needs: "Codex 0.180.0 or later",
+    oldest: [0, 180, 0],
+    version: &["codex", "--version"],
+    login: &["codex", "login", "status"],
     // Ctrl-U: what stands before it on the line, or the line's start. Codex keeps more than 1000 characters as one.
     clear: ("\\x15", 2000),
     options: &[

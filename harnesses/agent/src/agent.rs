@@ -63,6 +63,11 @@ pub(crate) struct About {
     pub(crate) title: &'static str,
     /// The program, and from which version on it can be followed.
     pub(crate) needs: &'static str,
+    /// That version.
+    pub(crate) oldest: [u32; 3],
+    /// The command line that says its version, and the one that fails, and says why, unless it is logged in.
+    pub(crate) version: &'static [&'static str],
+    pub(crate) login: &'static [&'static str],
     /// The key that empties the row for messages, which does nothing else, and how often it takes at most.
     pub(crate) clear: (&'static str, usize),
     /// What can be chosen for a thread.

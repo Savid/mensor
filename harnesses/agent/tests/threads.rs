@@ -871,6 +871,31 @@ fn an_agent_says_what_it_takes_and_nothing_else_is_passed_on() {
 }
 
 #[test]
+fn a_check_says_whether_an_agent_can_work_and_why_not() {
+    let check = |env: &[(&'static str, &'static str)], trial: bool| {
+        let s = Session::with(env);
+        let said = s.ask("agent_check", json!({"agent": "codex", "trial": trial}));
+        assert_eq!(view(&s.ask("threads", json!({}))), "no threads");
+        said
+    };
+    let well = check(&[], true);
+    assert_eq!(reason(&well), "done", "{well}");
+    assert_eq!(
+        well["facts"],
+        json!({"agent": "codex", "version": "0.180.0", "logged_in": true, "reply": "ready"})
+    );
+    for (env, why) in [
+        (("FAKE_VERSION", "0.179.9"), "needs Codex 0.180.0 or later"),
+        (("FAKE_LOGIN", "none"), "not logged in: Not logged in"),
+        (("FAKE_MODEL", "refused"), "The model cannot be reached."),
+    ] {
+        let ill = check(&[env], env.0 == "FAKE_MODEL");
+        assert_eq!(reason(&ill), "changed", "{ill}");
+        assert!(view(&ill).ends_with(why), "{ill}");
+    }
+}
+
+#[test]
 fn a_policy_names_agents_there_are() {
     let mut s = Session::new();
     s.policy = json!({"agents": ["another"]}).to_string();

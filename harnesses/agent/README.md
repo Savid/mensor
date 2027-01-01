@@ -29,6 +29,7 @@ agent-harness stop                                                # the same for
 | Command | Input | Stops with |
 |---|---|---|
 | `agents` | | done: the agents there are, as `agents` in `facts`: each `agent`'s name, what it `needs`, its `options` with the `values` each can have, and the kinds of [question](#questions) it `asks` |
+| `agent_check` | `agent` (operand), `options` as for a thread, `trial` | done: it can work here, with its `version` in `facts` and that it is `logged_in`; changed: it cannot, and why, in its program's own words. With `trial` it is asked for a word too, in a thread that is ended again, and its `reply` is there: only so it shows that its model may be used. That uses a little of the account |
 | `thread_start` | `agent`, `prompt` (operand), `folder`, `options` (each NAME=VALUE) | done: the thread, at work; refused (no such folder, no such option); error (Codex did not get ready, with what it shows, or ran no hook: it is ended) |
 | `thread_send` | `thread`, `text` (operand) | done: it has the message; changed (typed, and not taken yet); refused (as while it asks something); error |
 | `thread_wait` | `threads` (if not given, every one not yet settled, or whose answer was not given yet), `timeout_ms` (120000, at most 600000), `chars` (4000, at most 20000) | done: one settled, with its answer; changed (it failed, was interrupted, or asks something); bound; refused (none is left to wait for) |

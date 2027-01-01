@@ -7,6 +7,10 @@ its window; and an interrupt ends a hook that still runs."""
 import hashlib, json, os, signal, subprocess, sys, termios, threading, time, tomllib, tty
 
 argv = sys.argv[1:]
+if argv == ["--version"]:
+    sys.exit(print("codex-cli " + os.environ.get("FAKE_VERSION", "0.180.0")))
+if argv == ["login", "status"]:
+    sys.exit("Not logged in" if os.environ.get("FAKE_LOGIN") == "none" else print("API key configured - sk-***x", file=sys.stderr))
 settings = {}
 for at, arg in enumerate(argv):
     if arg == "-c":
@@ -115,6 +119,8 @@ def agent(prompt):
         who = helper("/root/one")
         report(who, ask([COLOR], **who))
         return "done"
+    if word == "Answer" and os.environ.get("FAKE_MODEL") != "refused":
+        return "ready"
     if word == "Quiz":
         return "asked"
     if word == "Steps":
