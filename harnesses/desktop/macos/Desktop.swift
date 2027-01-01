@@ -20,6 +20,12 @@ struct Window: Equatable {
     let title: String
     let rect: CGRect
     var id: String { "w\(pid)-\(number)" }
+    /// `renamed`: whether it stays the same with another title.
+    static func same(_ one: Window?, _ other: Window?, renamed: Bool) -> Bool {
+        guard renamed, let one, let other else { return one == other }
+        return one.pid == other.pid && one.number == other.number && one.rect == other.rect
+    }
+
     var facts: Object {
         ["id": id, "pid": pid, "app": app, "title": title, "closeable": false,
          "at": [Int(rect.minX), Int(rect.minY)], "size": [Int(rect.width), Int(rect.height)]]
@@ -52,6 +58,9 @@ final class Desktop {
     var images: Bool { policy["no_images"] as? Bool != true }
     /// Whether macOS's own questions and settings may be worked, as any other window.
     var system: Bool { policy["system_windows"] as? Bool == true }
+    /// Whether input also goes out where its target looks different by now.
+    var moving: Bool { policy["moving_screen"] as? Bool == true }
+    var files: Bool { policy["file_urls"] as? Bool == true }
     var protected: Protected { Protected(open: system) }
 
     /// Asks a person no question in `asked`.
@@ -92,6 +101,8 @@ final class Desktop {
     static func front(_ own: [Window], keyboard: CGRect?) -> Window? {
         own.first { $0.rect == keyboard } ?? own.first
     }
+
+    func same(_ one: Window?, _ other: Window?) -> Bool { Window.same(one, other, renamed: moving) }
 
     func current() throws -> Window {
         guard let front = foreground(try windows()) else { throw Refusal("No focused window") }
@@ -247,16 +258,14 @@ final class Desktop {
         var destination: URL?
         let opened: NSRunningApplication
         if cmd == "navigate" {
-            guard var text = args["url"] as? String else { throw Refusal("Missing URL") }
-            if !text.contains("://") { text = "https://" + text }
-            guard let url = URL(string: text, encodingInvalidCharacters: false),
-                  let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme),
-                  let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
-                  !text.contains("\\") else { throw Refusal("Expected an HTTP(S) URL without credentials") }
-            let handler = id == "default" ? workspace.urlForApplication(toOpen: url) : apps[id]
+            guard let text = args["url"] as? String else { throw Refusal("Missing URL") }
+            let url = try Document.address(text, files: files)
+            // A file goes to what opens web pages too, not to what opens such files.
+            let web = url.isFileURL ? URL(string: "https://example.com")! : url
+            let handler = id == "default" ? workspace.urlForApplication(toOpen: web) : apps[id]
             guard let app = handler, let chosen = Bundle(url: app)?.bundleIdentifier,
                   apps[chosen]?.resolvingSymlinksInPath() == app.resolvingSymlinksInPath(),
-                  workspace.urlsForApplications(toOpen: url).contains(where: {
+                  workspace.urlsForApplications(toOpen: web).contains(where: {
                       $0.resolvingSymlinksInPath() == app.resolvingSymlinksInPath()
                   }) else { throw Refusal("No permitted browser for this URL") }
             reset()

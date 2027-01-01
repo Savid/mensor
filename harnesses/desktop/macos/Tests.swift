@@ -48,7 +48,9 @@ struct Tests {
         let url = URL(string: "https://example.test/news?private=yes#part")!
         precondition(Document.displayURL(url) == "https://example.test/news")
         precondition(Document.webURL(url) == url)
-        precondition(Document.webURL(URL(string: "file:///tmp/x")) == nil)
+        let file = URL(string: "file:///tmp/a%20page.html")!
+        precondition(Document.webURL(file) == nil && Document.webURL(file, files: true) == file)
+        precondition(Document.webURL(URL(string: "file://server/share"), files: true) == nil)
         precondition(Document.webURL(URL(string: "https://user@example.test")) == nil)
         precondition(Document.text("  Hello\n  there ") == "Hello there")
         // Construct inert handles without querying any running application.
@@ -210,6 +212,17 @@ struct Tests {
         try await expectRefusal("Unknown or disallowed app. Expected an ID from apps.") { _ = try Desktop.resolveApp("Missing", in: apps) }
         let explicit = try Desktop.resolveApp("lab.Viewer", in: apps)
         precondition(explicit == "lab.Viewer")
+        let page = "file:///tmp/a%20page.html"
+        let site = try Document.address("example.test/news", files: false), opened = try Document.address(page, files: true)
+        precondition(site.absoluteString == "https://example.test/news" && opened.absoluteString == page)
+        for text in [page, "https://user:word@example.test", "javascript://x", "https://"] {
+            try await expectRefusal("Expected an HTTP(S) URL without credentials") { _ = try Document.address(text, files: false) }
+        }
+        for text in ["/tmp/page.html", "file://server/share", "file:///tmp/a page", "file:///tmp\\x"] {
+            try await expectRefusal("Expected an HTTP(S) URL without credentials, or file:/// and a whole path, with %20 for a space") {
+                _ = try Document.address(text, files: true)
+            }
+        }
         let root = URL(string: "https://example.test/?a=1#top")!
         precondition(Document.sameDestination(root, URL(string: "https://example.test?a=1#top")!))
         for other in ["https://example.test/?a=2#top", "https://example.test/?a=1",
@@ -302,6 +315,21 @@ struct Tests {
         precondition(initial.matches(caret, typingIn: native) && initial.matches(caret, typingIn: nil))
         let otherWindow = Window(pid: 2, number: 1, app: "other", title: "", rect: native)
         precondition(!initial.matches(windowFrame(caret.image, otherWindow), typingIn: native))
+        // Where the screen may move, its window may be renamed, but not another, elsewhere or on another display.
+        precondition(initial.sameWindow(as: caret))
+        let renamed = Window(pid: 1, number: 1, app: "test", title: "2", rect: native)
+        let resized = Window(pid: 1, number: 1, app: "test", title: "", rect: native.insetBy(dx: 1, dy: 0))
+        let second = Window(pid: 1, number: 2, app: "test", title: "", rect: native)
+        precondition(!initial.sameWindow(as: windowFrame(caret.image, renamed)))
+        var moving = initial
+        moving.moving = true
+        precondition(moving.sameWindow(as: windowFrame(caret.image, renamed)))
+        for other in [resized, second, otherWindow] {
+            precondition(!moving.sameWindow(as: windowFrame(caret.image, other)))
+        }
+        precondition(!moving.sameWindow(as: makeFrame(1)))
+        precondition(!moving.sameWindow(as: Frame(token: "window", front: target, focus: nil, display: 2, native: native,
+                                                  image: caret.image)))
         // A short prompt is wider than a caret, and two lines are taller.
         for prompt in [CGRect(x: 0, y: 0, width: 6, height: 2), CGRect(x: 0, y: 0, width: 1, height: 10)] {
             context.fill(prompt)

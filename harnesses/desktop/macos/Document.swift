@@ -54,6 +54,8 @@ struct Document {
     let root: AXUIElement
     let url: URL
     let window: Window
+    /// Whether its links may lead to files.
+    var files = false
     var links = [WebLink]()
     var lines = [String]()
     var headings = [String]()
@@ -64,9 +66,22 @@ struct Document {
         links.contains { $0.label.contains(text) } || (readText && lines.contains { $0.contains(text) })
     }
 
-    static func webURL(_ url: URL?) -> URL? {
-        guard let url, let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
-              url.host != nil, url.user == nil, url.password == nil else { return nil }
+    static func webURL(_ url: URL?, files: Bool = false) -> URL? {
+        guard let url, url.user == nil, url.password == nil else { return nil }
+        switch url.scheme?.lowercased() {
+        case "http", "https": return url.host == nil ? nil : url
+        case "file": return files && ["", "localhost"].contains(url.host ?? "") && url.path.hasPrefix("/") ? url : nil
+        default: return nil
+        }
+    }
+
+    /// What `navigate` is to open. `files`: whether that may be a file of this Mac.
+    static func address(_ text: String, files: Bool) throws -> URL {
+        let full = text.contains("://") ? text : "https://" + text
+        guard let url = webURL(URL(string: full, encodingInvalidCharacters: false), files: files),
+              url.isFileURL || url.host?.isEmpty == false, !full.contains("\\") else {
+            throw Refusal("Expected an HTTP(S) URL without credentials" + (files ? ", or file:/// and a whole path, with %20 for a space" : ""))
+        }
         return url
     }
 
@@ -101,7 +116,7 @@ struct Document {
         let rect = bounds.intersection(viewport)
         guard rect.width >= 2, rect.height >= 2 else { return }
         if role == "AXLink" {
-            guard links.count < 64, let url = Self.webURL(attribute(node, "AXURL") as? URL) else { return }
+            guard links.count < 64, let url = Self.webURL(attribute(node, "AXURL") as? URL, files: files) else { return }
             let control = Control(node, role: role)
             guard control.press, !control.label.isEmpty else { return }
             links.append(WebLink(node: node, label: control.label, destination: url, rect: rect))
@@ -153,10 +168,10 @@ extension Desktop {
             }
             if role == "AXWebArea" {
                 if inside { continue } // Never mix a nested document's controls into its parent.
-                guard doc == nil, let url = Document.webURL(attribute(node, "AXURL") as? URL) else {
+                guard doc == nil, let url = Document.webURL(attribute(node, "AXURL") as? URL, files: files) else {
                     throw Refusal("Expected one visible HTTP(S) document")
                 }
-                doc = Document(root: node, url: url, window: front)
+                doc = Document(root: node, url: url, window: front, files: files)
             } else if inside {
                 doc?.collect(node, role: role, viewport: viewport, readText: images)
             }
@@ -175,7 +190,7 @@ extension Desktop {
             for child in items.reversed() { pending.append((child, viewport, inside || role == "AXWebArea")) }
         }
         guard var page = doc else { throw Refusal("No accessible web document in the focused window") }
-        guard try current() == front,
+        guard same(try current(), front),
               let focused = element(app, kAXFocusedWindowAttribute), CFEqual(focused, window),
               attribute(page.root, "AXURL") as? URL == page.url else { throw Refusal("Document changed during observation") }
         page.truncated = incomplete || !pending.isEmpty || .now > deadline
@@ -240,7 +255,7 @@ extension Desktop {
     func pressLink(_ id: String) throws -> Bool {
         guard let old = observedDocument, let link = links[id] else { throw Refusal("Stale link") }
         reset()
-        guard try current() == old.window else { throw Refusal("Window changed") }
+        guard same(try current(), old.window) else { throw Refusal("Window changed") }
         let page = try scanDocument(old.window, until: .now + .milliseconds(850))
         guard !page.truncated, !page.busy, page.url == old.url, CFEqual(old.root, page.root),
               let target = page.links.first(where: { $0.matches(link) }) else {
@@ -250,7 +265,7 @@ extension Desktop {
             throw Refusal("Cannot verify an exposed part of this link. No input sent.")
         }
         guard attribute(target.node, "AXURL") as? URL == link.destination,
-              attribute(page.root, "AXURL") as? URL == old.url, try current() == old.window else {
+              attribute(page.root, "AXURL") as? URL == old.url, same(try current(), old.window) else {
             throw Refusal("Link, document or visible target changed. No input sent.")
         }
         try protected.check(old.window.pid)

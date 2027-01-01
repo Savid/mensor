@@ -4,26 +4,31 @@ import time
 from urllib.parse import urlsplit
 
 
-def navigate(entries, args, default_handler, before=lambda: None):
+def navigate(entries, args, default_handler, before=lambda: None, files=False):
     # Pass one validated web URI to a registered desktop application.
     url = args["url"]
-    if not re.match(r"^https?://", url, re.I):
+    file = files and re.match("^file://", url, re.I)
+    if not file and not re.match(r"^https?://", url, re.I):
         if not re.match(r"^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(:[0-9]+)?([/?#]|$)", url):
-            raise ValueError("use an HTTP(S) URL or a domain name")
+            raise ValueError("use an HTTP(S) URL or a domain name"
+                             + (", or file:/// and a whole path, with %20 for a space" if files else ""))
         url = "https://" + url
     try:
         parsed = urlsplit(url)
-        valid = (parsed.hostname and parsed.username is None and parsed.port != 0
+        valid = ((parsed.netloc.lower() in ("", "localhost") and parsed.path.startswith("/") if file else parsed.hostname)
+                 and parsed.username is None and parsed.port != 0
                  and "%" not in parsed.netloc and "\\" not in url
                  and url.isprintable() and not any(c.isspace() for c in url))
     except ValueError:
         valid = False
     if not valid:
         raise ValueError("invalid web URL, omit credentials and escape spaces")
-    app = default_handler(parsed.scheme) if args["app"] == "default" else args["app"]
+    # A file goes to what opens web pages too, not to what opens such files.
+    scheme = "https" if file else parsed.scheme
+    app = default_handler(scheme) if args["app"] == "default" else args["app"]
     entry = entries.get(app)
     if (not entry or not entry.supports_uris() or
-            "x-scheme-handler/" + parsed.scheme not in (entry.get_supported_types() or [])):
+            "x-scheme-handler/" + scheme not in (entry.get_supported_types() or [])):
         raise ValueError("no permitted web handler, choose one marked web in apps" if entries
                          else "the startup policy permits no launches")
     before()

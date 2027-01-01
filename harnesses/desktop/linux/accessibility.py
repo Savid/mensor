@@ -92,7 +92,7 @@ def _prose(node, viewport, limit):
         return ""
 
 
-def _document_url(node):
+def _document_url(node, files):
     # Only the document interface supplies a URL. Never read the address bar.
     try:
         if node.is_document():
@@ -103,6 +103,8 @@ def _document_url(node):
             if url.scheme in ("http", "https") and url.hostname:
                 authority = url.netloc.rsplit("@", 1)[-1]
                 return url._replace(netloc=authority).geturl()
+            if files and url.scheme == "file":
+                return raw
     except (GLib.Error, ValueError, AttributeError, UnicodeError):
         pass
     return None
@@ -220,7 +222,8 @@ class Accessibility:
         """Focus is missing, ambiguous or changed during a read."""
 
     @_safe
-    def __init__(self, headless=False, foreground=None, page_text=True):
+    def __init__(self, headless=False, foreground=None, page_text=True, files=False):
+        self.files = files
         self.address = _bus_address()
         Atspi.init()
         Atspi.set_timeout(300, 500)
@@ -539,7 +542,7 @@ class Accessibility:
             # Bind each descendant to its entire chain of documents.
             scope = page
             if role in _DOCUMENTS:
-                url = _document_url(child)
+                url = _document_url(child, self.files)
                 scope = self._ref("d", child, page, url)
             if self._browser:
                 if _STATE.EDITABLE in states and role not in _CONTROLS:

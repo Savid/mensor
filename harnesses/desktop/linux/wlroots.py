@@ -118,6 +118,10 @@ class _Direct:
     def same_layers(before, now, _points):
         return before == now
 
+    def above(self):
+        """Panels over the windows, such as a launcher, which are not clients. Sway does not tell them."""
+        return []
+
     def chord(self, keys, *, target, verify):
         verify()
         self._tap(keys)
@@ -141,7 +145,7 @@ class _Direct:
             raise RuntimeError(f"{e}. The chord may be sent, inspect the screen before trying again") from None
 
     def insert(self, text, *, foreground, submit=False, validate=None, role=None, deadline=float("inf"),
-               over=lambda: False):
+               over=lambda: False, renamed=False):
         # Offering a selection exposes it to every client, even before paste.
         # Require a positively identified text field and never offer commands.
         can_paste = not submit and validate is not None and role in ("entry", "text")
@@ -157,7 +161,7 @@ class _Direct:
             if validate is not None:
                 validate()
             current = self.active()
-            if continuing and validate:
+            if renamed or continuing and validate:
                 current = dict(current, title=foreground["title"])
             if not foreground["id"] or current != foreground:
                 raise ValueError("active window changed, check the result before retrying")
@@ -332,6 +336,12 @@ class Hyprland(_Direct):
                            fullscreen=bool(row["fullscreen"]), floating=row["floating"],
                            kind="normal" if native else "other",
                            closeable=native and bool(row.get("pid")) and row.get("visible") is not False)
+
+    def above(self):
+        # A launcher here can have the keyboard while the window under it stays the active one.
+        # Levels 0 and 1 are under the windows.
+        return [[panel[k] for k in ("address", "x", "y", "w", "h")] for screen in query("layers").values()
+                for level in ("2", "3") for panel in screen["levels"].get(level, [])]
 
     def is_open(self, ident):
         return any(row.get("address") == ident for row in query("clients"))
