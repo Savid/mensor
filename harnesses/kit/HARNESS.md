@@ -126,8 +126,7 @@ and later keep the same promises by different means.
   the record's nonce in its environment, as `HARNESS_SESSION`: one that has cleared its environment is not found.
 - **What cannot be killed**, such as another user's process, is given 4 s, and is then in the record, as `left`. `stop`
   names it and exits 1 until it has gone, whatever daemon has run there since: on macOS what it has started or become
-  since too, on Linux only that process. So it does what launchd and the kernel do not show to be the session's, though
-  a record says so, which is not killed. When it cannot be told what is left, `stop` says why, exits 1 and keeps the
+  since too, on Linux only that process. When it cannot be told what is left, `stop` says why, exits 1 and keeps the
   record. One that cannot be written, as on a full disk, is emptied, so that it cannot be read. One that Linux's `/proc`
   does not show (`hidepid`) cannot be named or told to have gone: the keeper stays until it has, and until then `stop`
   exits 1 and no other daemon starts there.

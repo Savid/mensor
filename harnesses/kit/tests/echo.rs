@@ -692,7 +692,7 @@ fn stop_ends_a_program_that_keeps_forking() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn what_launchd_no_longer_has_is_named_and_left() {
+fn stop_ends_what_launchd_no_longer_has() {
     let wedged = Wedged::start();
     kill(&wedged.record, &["keeper", "pid"]);
     eventually("the daemon has ended", || !alive(wedged.pid()));
@@ -705,26 +705,9 @@ fn what_launchd_no_longer_has_is_named_and_left() {
         .args(["bootout", &job])
         .status();
     assert!(removed.unwrap().success());
-    let named = || {
-        let (code, out, _) = wedged.stop("200");
-        assert_eq!(code, Some(1), "{out}");
-        assert!(out.contains("sleep ("), "{out}");
-        assert_eq!(sleeping(&wedged.left), 4, "{out}");
-    };
-    named();
-    // Sessions go on there meanwhile.
-    let looked = Command::new(echo())
-        .arg("--dir")
-        .arg(wedged.dir.path())
-        .arg("look")
-        .status();
-    assert!(looked.unwrap().success());
-    named();
-    let killed = Command::new("pkill")
-        .args(["-9", "-f", &wedged.left])
-        .status();
-    assert!(killed.unwrap().success());
-    eventually("nothing is left", || wedged.stop("200").0 == Some(0));
+    let (code, out, _) = wedged.stop("200");
+    assert_eq!(code, Some(0), "{out}");
+    assert_eq!(sleeping(&wedged.left), 0, "{out}");
 }
 
 #[cfg(target_os = "macos")]

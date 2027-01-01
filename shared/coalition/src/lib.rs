@@ -31,8 +31,10 @@
 //! - A job's files may be any program's of the user. They are opened by
 //!   `open` alone, which never waits and takes plain files only. What is no
 //!   record is no job, and no reason to stop looking.
-//! - A record is a claim. What launchd and the kernel show to be the job's is
-//!   killed at every look, whatever else fails. The rest is named and left.
+//! - A record of this boot is believed, also once launchd has forgotten the
+//!   job: only its user can write there, whose programs could as well kill
+//!   what a changed one names. One of another boot names nobody and goes.
+//!   What is the job's is killed at every look, whatever else fails.
 //! - "Nothing is left" is said by `until_none` alone, after two looks in a row
 //!   that failed at nothing and found nothing in the job, nor in any that was
 //!   started from it. That a coalition is empty settles nothing before then.
@@ -245,11 +247,11 @@ impl Job {
             return Ok(());
         }
         let deadline = Instant::now() + ENDING;
-        let its = Known {
-            is_its: Some(true),
-            ..Known::new(&self.folder, self.record.clone())
-        };
-        sweep(its, false, deadline)?;
+        sweep(
+            Known::new(&self.folder, self.record.clone()),
+            false,
+            deadline,
+        )?;
         remove(&self.folder, deadline)?;
         *ended = Some(true);
         Ok(())
@@ -370,12 +372,8 @@ fn abandoned(folder: &Path) -> io::Result<Option<File>> {
 /// started, and then removes the job and its folder.
 fn end(folder: &Path) -> io::Result<()> {
     match Record::read(folder) {
-        // An id is not used twice in one boot, and means nothing in
-        // another, where none of the job's processes can be left.
-        Ok(record) if record.boot == boot()? => {
-            sweep(Known::new(folder, record), false, Instant::now() + ENDING)?;
-        }
-        Ok(_) => {}
+        Ok(Some(record)) => sweep(Known::new(folder, record), false, Instant::now() + ENDING)?,
+        Ok(None) => {}
         // Its owner died before it told the job to do anything, or left what
         // it started.
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -397,8 +395,7 @@ fn forget(folder: &Path, deadline: Instant) -> io::Result<()> {
     fs::remove_dir_all(folder)
 }
 
-/// What still runs in spite of an end that failed with `error`: what could
-/// not be killed, or is in a job that is not shown to be of the one ended.
+/// What still runs in spite of an end that failed with `error`.
 pub fn left(error: &io::Error) -> &[Process] {
     let unended = error.get_ref().and_then(|e| e.downcast_ref::<Unended>());
     unended.map_or(&[], |unended| &unended.left)
@@ -432,10 +429,22 @@ struct Record {
 }
 
 impl Record {
-    fn read(folder: &Path) -> io::Result<Self> {
+    /// The record in `folder`, or `None` if it is of another boot, whatever
+    /// else it says: an id is not used twice in one boot, and means nothing
+    /// in another, where none of the job's processes can be left.
+    fn read(folder: &Path) -> io::Result<Option<Self>> {
         let mut text = String::new();
         let file = open(&folder.join("record"), OpenOptions::new().read(true))?;
         file.take(RECORD_MAX).read_to_string(&mut text)?;
+        let is_boot = |word: &str| {
+            word.len() == 36 && (word.bytes()).all(|b| b.is_ascii_hexdigit() || b == b'-')
+        };
+        let of = text.split_whitespace().next();
+        if let Some(of) = of.filter(|word| is_boot(word))
+            && of != boot()?
+        {
+            return Ok(None);
+        }
         let mut words = text.split_whitespace();
         let mut parsed = || {
             Some(Self {
@@ -445,7 +454,8 @@ impl Record {
                 inside: words.next()?.parse().ok()?,
             })
         };
-        parsed().ok_or_else(|| odd("the job's record cannot be read"))
+        let record = parsed().ok_or_else(|| odd("the job's record cannot be read"))?;
+        Ok(Some(record))
     }
 }
 
@@ -489,10 +499,9 @@ impl Orphan {
     /// When some of it is left after a few seconds or refuses the signal, or
     /// this process is not of the job.
     pub fn end_others(&self) -> io::Result<()> {
-        let its = Known {
-            is_its: Some(true),
-            ..Known::new(&self.folder, Record::read(&self.folder)?)
-        };
+        let record = Record::read(&self.folder)?;
+        let record = record.ok_or_else(|| odd("the job's record is of another boot"))?;
+        let its = Known::new(&self.folder, record);
         sweep(its, true, Instant::now() + ENDING)
     }
 
@@ -543,9 +552,6 @@ pub fn jobs() -> io::Result<PathBuf> {
 struct Known {
     folder: PathBuf,
     record: Record,
-    /// Whether what runs in the coalition its record names is shown to be the
-    /// job's, once something did.
-    is_its: Option<bool>,
     /// How many jobs it is inside of, up to the one that is asked for.
     depth: u32,
 }
@@ -555,48 +561,9 @@ impl Known {
         Self {
             folder: folder.to_owned(),
             record,
-            is_its: None,
             depth: 0,
         }
     }
-
-    /// Whether its record's coalition is its own, which has some of `all`
-    /// processes.
-    ///
-    /// launchd has to have the job, from this folder. While its first process
-    /// runs, launchd says which that is, and the kernel its coalition. Later
-    /// launchd says no more, but then nothing in the coalition can be older
-    /// than the owner, as Terminal and what it started would be. Whoever
-    /// forges the owner too could as well kill those processes itself.
-    fn is_its(&self, all: &[Process], deadline: Instant) -> io::Result<bool> {
-        let service = service(&self.folder)?;
-        let said = run(LAUNCHCTL, &["print".as_ref(), service.as_ref()], deadline)?.said;
-        let file = said.lines().find_map(|line| line.strip_prefix("\tpath = "));
-        let has_it = file.is_some_and(|file| {
-            let file = Path::new(file).canonicalize();
-            let own = self.folder.join(FILE).canonicalize();
-            matches!((file, own), (Ok(file), Ok(own)) if file == own)
-        });
-        let id = self.record.coalition;
-        Ok(has_it
-            && match pid_in(&said).map_or(Ok(None), look)? {
-                Some(first) => first.coalition == id,
-                // Each fork and exec takes the next version there is.
-                None => (all.iter().filter(|process| process.coalition == id))
-                    .all(|process| process.version() > self.record.owner.1),
-            })
-    }
-}
-
-/// The job whose coalition is `id`. A planted record that names it too hides
-/// it from no look.
-fn known_by(known: &[Known], id: u64) -> Option<&Known> {
-    let its = known.iter().filter(|job| job.record.coalition == id);
-    its.max_by_key(|job| match job.is_its {
-        Some(true) => 2,
-        None => 1,
-        Some(false) => 0,
-    })
 }
 
 /// Kills everything in the job `first`, and in the jobs beside it that were
@@ -619,21 +586,10 @@ fn sweep(first: Known, inside: bool, deadline: Instant) -> io::Result<()> {
     until_none(deadline, || {
         let mut all = processes(None)?;
         all.retain(|process| process.pid != me.pid);
-        let mut seen = Seen::default();
-        // Those the last look found, which killed what it could before
-        // launchd was waited for.
-        for job in &mut known {
-            let runs = all.iter().any(|p| p.coalition == job.record.coalition);
-            if runs && job.is_its.is_none() {
-                match job.is_its(&all, deadline) {
-                    Ok(is_its) => job.is_its = Some(is_its),
-                    Err(error) => seen.failed = Some(error),
-                }
-            }
-        }
-        if let Err(error) = grow(&mut known, &all, me.coalition) {
-            seen.failed = Some(error);
-        }
+        let mut seen = Seen {
+            failed: grow(&mut known, me.coalition).err(),
+            ..Seen::default()
+        };
         let is_spared = |process: &Process| {
             known.iter().any(|Known { record, depth, .. }| {
                 let (pid, version) = record.owner;
@@ -643,11 +599,13 @@ fn sweep(first: Known, inside: bool, deadline: Instant) -> io::Result<()> {
             })
         };
         for process in all {
-            match known_by(&known, process.coalition).map(|job| job.is_its) {
-                None => {}
-                Some(Some(false)) => seen.unproven.push(process),
-                Some(Some(true)) if !is_spared(&process) => seen.found.push(process),
-                Some(_) => seen.waits = true,
+            if !(known.iter()).any(|job| job.record.coalition == process.coalition) {
+                continue;
+            }
+            if is_spared(&process) {
+                seen.waits = true;
+            } else {
+                seen.found.push(process);
             }
         }
         Ok(seen)
@@ -655,11 +613,11 @@ fn sweep(first: Known, inside: bool, deadline: Instant) -> io::Result<()> {
 }
 
 /// Adds to `known` the jobs beside the first that were started from one of
-/// it, among `all` processes. They stay in it when their folders go. This
-/// process's own coalition, `mine`, is of none of them.
-fn grow(known: &mut Vec<Known>, all: &[Process], mine: u64) -> io::Result<()> {
+/// it. They stay in it when their folders go. This process's own coalition,
+/// `mine`, is of none of them.
+fn grow(known: &mut Vec<Known>, mine: u64) -> io::Result<()> {
     let until = Instant::now() + READING;
-    let (boot, jobs) = (boot()?, known[0].folder.parent().map(Path::to_owned));
+    let jobs = known[0].folder.parent().map(Path::to_owned);
     let (mut others, mut failed) = (Vec::new(), Ok(()));
     for entry in fs::read_dir(jobs.unwrap_or_default())? {
         if Instant::now() > until {
@@ -670,7 +628,8 @@ fn grow(known: &mut Vec<Known>, all: &[Process], mine: u64) -> io::Result<()> {
             continue;
         }
         match Record::read(&folder) {
-            Ok(record) => others.push(Known::new(&folder, record)),
+            Ok(Some(record)) => others.push(Known::new(&folder, record)),
+            Ok(None) => {}
             // A job's record is whole and its user's from the start, so
             // these have none yet or any more, or are no jobs.
             Err(error)
@@ -685,29 +644,15 @@ fn grow(known: &mut Vec<Known>, all: &[Process], mine: u64) -> io::Result<()> {
         }
     }
     let never = [0, mine, known[0].record.coalition];
-    others.retain(|job| job.record.boot == boot && !never.contains(&job.record.coalition));
+    others.retain(|job| !never.contains(&job.record.coalition));
     // A job started from one that is found now may have been read before it.
     let mut at = 0;
     while at < others.len() {
         let id = others[at].record.inside;
-        let from = known_by(known, id).and_then(|from| {
-            let is_its = match from.is_its {
-                Some(true) => None,
-                // With nothing left there, whoever started this has gone.
-                _ if !all.iter().any(|process| process.coalition == id) => None,
-                // Nor is this shown to be of the job then.
-                Some(false) => Some(false),
-                None => return None,
-            };
-            Some((is_its, from.depth + 1))
-        });
-        if let Some((is_its, depth)) = from {
+        let from = known.iter().find(|job| job.record.coalition == id);
+        if let Some(depth) = from.map(|from| from.depth + 1) {
             let job = others.swap_remove(at);
-            known.push(Known {
-                is_its,
-                depth,
-                ..job
-            });
+            known.push(Known { depth, ..job });
             at = 0;
         } else {
             at += 1;
@@ -720,9 +665,7 @@ fn grow(known: &mut Vec<Known>, all: &[Process], mine: u64) -> io::Result<()> {
 #[derive(Default)]
 struct Seen {
     found: Vec<Process>,
-    /// What is not shown to be the job's, and so is not killed.
-    unproven: Vec<Process>,
-    /// Whether something else is to end by itself, or to be looked at.
+    /// Whether something else is to end by itself.
     waits: bool,
     /// Why there may be more.
     failed: Option<io::Error>,
@@ -735,18 +678,17 @@ struct Seen {
 fn until_none(deadline: Instant, mut find: impl FnMut() -> io::Result<Seen>) -> io::Result<()> {
     let mut empty = 0;
     loop {
-        let mut seen = find().unwrap_or_else(|error| Seen {
+        let seen = find().unwrap_or_else(|error| Seen {
             failed: Some(error),
             ..Seen::default()
         });
-        let mut why = (seen.unproven.first())
-            .map(|p| format!("process {} is not shown to be of the job", p.pid));
-        let mut left = Vec::new();
+        let mut why = None;
+        let (mut left, mut refused) = (Vec::new(), Vec::new());
         for process in seen.found {
             if let Err(error) = process.kill() {
                 why = Some(format!("process {} cannot be killed: {error}", process.pid));
                 if error.kind() == io::ErrorKind::PermissionDenied {
-                    seen.unproven.push(process);
+                    refused.push(process);
                     continue;
                 }
             }
@@ -771,7 +713,7 @@ fn until_none(deadline: Instant, mut find: impl FnMut() -> io::Result<Seen>) -> 
             None if empty == 2 => return Ok(()),
             why => why.unwrap_or_else(|| "a job's owner is still there".to_owned()),
         };
-        left.append(&mut seen.unproven);
+        left.append(&mut refused);
         return Err(io::Error::new(kind, Unended { left, why }));
     }
 }
