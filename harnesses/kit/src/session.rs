@@ -27,6 +27,8 @@ use crate::daemon::{Paths, hold, serving};
 use crate::system::{self, Found};
 
 pub use crate::system::{exit_of, kill_session};
+#[cfg(target_os = "linux")]
+pub use crate::system::{kill_once, session_left};
 
 /// How long `stop` waits for the daemon to end before killing it, in milliseconds, when not told.
 pub const STOP_TIMEOUT_MS: u64 = 5000;

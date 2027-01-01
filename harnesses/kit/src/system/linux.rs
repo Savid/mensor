@@ -328,7 +328,10 @@ struct Process {
     pid: i32,
     /// Its name, at most 15 bytes.
     name: String,
+    /// Whether it has ended and is not reaped yet.
     zombie: bool,
+    /// Whether its first thread has ended, for which Linux shows it as a zombie, and others run.
+    headless: bool,
     parent: i32,
     group: i32,
     session: i32,
@@ -341,7 +344,19 @@ impl Process {
 
     /// Whether it is marked as started in the session whose record has `nonce`, or in one inside that.
     fn is_of(&self, nonce: &str) -> bool {
-        let read = |what| std::fs::read(format!("/proc/{}/{what}", self.pid));
+        let process = PathBuf::from(format!("/proc/{}", self.pid));
+        let read = |what| {
+            if !self.headless {
+                return std::fs::read(process.join(what));
+            }
+            // Its first thread has nothing to show.
+            let mut threads = std::fs::read_dir(process.join("task"))?.flatten();
+            let of_another = threads.find_map(|thread| {
+                let read = std::fs::read(thread.path().join(what));
+                read.ok().filter(|all| !all.is_empty())
+            });
+            of_another.ok_or_else(|| ErrorKind::NotFound.into())
+        };
         let is_marked = |all: Vec<u8>| {
             let marks = (all.split(|b| *b == 0))
                 .filter_map(|one| one.strip_prefix(MARK.as_bytes())?.strip_prefix(b"="));
@@ -392,12 +407,15 @@ fn processes() -> impl Iterator<Item = Process> {
         let (name, rest) = text.rsplit_once(')')?;
         let name = name.split_once('(')?.1.to_owned();
         let mut fields = rest.split_whitespace();
-        let zombie = fields.next()? == "Z";
+        let first_ended = matches!(fields.next()?, "Z" | "X");
+        let threads = || std::fs::read_dir(format!("/proc/{pid}/task")).map_or(0, Iterator::count);
+        let headless = first_ended && threads() > 1;
         let mut next = || fields.next()?.parse().ok();
         Some(Process {
             pid,
             name,
-            zombie,
+            zombie: first_ended && !headless,
+            headless,
             parent: next()?,
             group: next()?,
             session: next()?,
@@ -426,23 +444,31 @@ fn kill_all(found: impl IntoIterator<Item = Process>) {
     }
 }
 
+/// The processes in `session` that have not ended.
+pub fn session_left(session: Pid) -> Vec<Pid> {
+    let left = in_session(session);
+    left.filter_map(|process| Pid::from_raw(process.pid))
+        .collect()
+}
+
+fn in_session(session: Pid) -> impl Iterator<Item = Process> {
+    processes().filter(move |p| p.session == session.as_raw_nonzero().get() && !p.zombie)
+}
+
+/// Kills what one look finds in `session`, as [`kill_session`] does, and waits for nothing: whether there was any.
+pub fn kill_once(session: Pid) -> bool {
+    let mut left = in_session(session).peekable();
+    let is_any = left.peek().is_some();
+    kill_all(left);
+    is_any
+}
+
 /// Kills every process in `session`, a shell's background jobs in groups of their own included, and waits for them to
 /// be gone, looking again for what started meanwhile. Only while its leader is unreaped, so its id cannot name another.
 pub fn kill_session(session: Pid) {
-    let id = session.as_raw_nonzero().get();
     let until = Instant::now() + SESSION_WAIT;
     let mut pause = Duration::from_millis(1);
-    loop {
-        let mut left = processes()
-            .filter(|p| p.session == id && !p.zombie)
-            .peekable();
-        if left.peek().is_none() {
-            return;
-        }
-        kill_all(left);
-        if Instant::now() >= until {
-            return;
-        }
+    while kill_once(session) && Instant::now() < until {
         std::thread::sleep(pause);
         pause = (pause * 2).min(Duration::from_millis(50));
     }

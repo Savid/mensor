@@ -538,6 +538,52 @@ fn stop_ends_the_sessions_inside_one_whose_keeper_was_killed_too_and_no_other() 
     client.wait().unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_whose_first_thread_has_ended_ends_as_any() {
+    let dir = session_dir();
+    let at = |name: &str| dir.path().join(name);
+    let program = "import ctypes, threading, time
+threading.Thread(target=time.sleep, args=(60,)).start()
+ctypes.CDLL(None).pthread_exit(None)";
+    std::fs::write(at("program.py"), program).unwrap();
+    // Linux then shows it as a zombie, which one that has ended may stay.
+    let is_one = |pid: &str| {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+        let threads = std::fs::read_dir(format!("/proc/{pid}/task"));
+        stat.is_ok_and(|stat| stat.contains(") Z ")) && threads.is_ok_and(|all| all.count() > 1)
+    };
+    let mut alone = Command::new("setsid");
+    let mut alone = alone.arg("python3").arg(at("program.py")).spawn().unwrap();
+    eventually("its first thread has ended", || {
+        is_one(&alone.id().to_string())
+    });
+    harness_kit::session::kill_session(rustix::process::Pid::from_child(&alone));
+    assert!(alone.try_wait().unwrap().is_some());
+
+    let script = "cd \"$DIR\"; echo $$ > pid; exec python3 program.py";
+    let mut client = Command::new(echo())
+        .env("ECHO_HARNESS_HANG", script)
+        .env("DIR", dir.path())
+        .arg("--dir")
+        .arg(dir.path())
+        .arg("hang")
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = || std::fs::read_to_string(at("pid")).unwrap_or_default();
+    eventually("its first thread has ended", || is_one(pid().trim()));
+    let record = std::fs::read_to_string(at("daemon.json")).unwrap();
+    let record: Value = serde_json::from_str(&record).unwrap();
+    let pid = pid();
+    kill(&record, &["keeper", "pid"]);
+    client.wait().unwrap();
+    let mut stop = Command::new(echo());
+    let stopped = stop.arg("--dir").arg(dir.path()).arg("stop").output();
+    assert!(stopped.unwrap().status.success());
+    eventually("it has ended", || !is_one(pid.trim()));
+}
+
 #[test]
 fn a_daemon_whose_keeper_is_killed_ends_what_it_started() {
     let mut wedged = Wedged::start();
