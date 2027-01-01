@@ -127,6 +127,8 @@ pub(crate) struct Thread {
     pub(crate) seen_at: Instant,
     /// Why that could not be looked at last, if it could not.
     pub(crate) unseen: Option<String>,
+    /// When that was tried last.
+    pub(crate) tried: Instant,
     /// That terminal's number, which the hooks of its agent give.
     pub(crate) number: usize,
     /// All that it and the helpers under it did.
@@ -157,6 +159,7 @@ impl Thread {
             terminal: None,
             seen_at: Instant::now(),
             unseen: None,
+            tried: Instant::now(),
             number: 0,
             state: State::Starting,
             typed: false,
@@ -196,6 +199,11 @@ impl Thread {
     /// Whether its turn is over, and that of every helper, and no report of one may start another.
     pub(crate) fn settled(&self) -> bool {
         !self.open() && self.working().next().is_none() && self.reports.is_none()
+    }
+
+    /// Whether it ends a wait.
+    pub(crate) fn tells(&self) -> bool {
+        !self.questions.open.is_empty() || self.window.is_some() || self.settled()
     }
 
     /// Its state in a word.

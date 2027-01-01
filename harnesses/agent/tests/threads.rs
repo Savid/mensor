@@ -414,6 +414,23 @@ fn a_thread_whose_terminal_does_not_answer_holds_up_no_other() {
     }
 }
 
+/// Each of these waits is shorter than the look at the first thread takes.
+#[test]
+fn a_terminal_that_hangs_hides_no_question_from_short_waits() {
+    let s = Session::linked();
+    s.start("Run sleep 60");
+    s.start("Window");
+    let program = Path::new(BIN).with_file_name("tty-harness");
+    s.exchange(&format!(
+        "#!/bin/sh\ncase \"$*\" in *tty/1*request*) exec sleep 60;; esac\nexec '{}' \"$@\"\n",
+        program.display()
+    ));
+    let asked = Instant::now();
+    while reason(&s.wait_ms(1000)) != "changed" {
+        assert!(asked.elapsed() < Duration::from_secs(20));
+    }
+}
+
 /// The look at the first thread's terminal takes until after the second's turn, and after the caller's end.
 #[test]
 fn an_answer_whose_caller_has_gone_is_given_to_the_next() {

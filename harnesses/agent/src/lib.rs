@@ -626,7 +626,17 @@ impl Agents {
             // Those that end the wait.
             let mut stops = BTreeSet::new();
             if Instant::now() >= look {
-                for &at in &among {
+                // One that could not be looked at takes long, and would hide the others from short waits.
+                let mut order: Vec<_> = {
+                    let threads = self.desk.threads();
+                    let hangs = |&at: &usize| (threads[at].unseen.is_some(), threads[at].tried, at);
+                    among.iter().map(hangs).collect()
+                };
+                order.sort_unstable();
+                for (hangs, _, at) in order {
+                    if hangs && among.iter().any(|&at| self.desk.threads()[at].tells()) {
+                        break;
+                    }
                     // One that cannot be looked at says so, and may still tell of its end by its hooks.
                     let _ = self.watch(at);
                     if Instant::now() >= until {
@@ -635,12 +645,9 @@ impl Agents {
                 }
                 look = Instant::now() + WATCH;
             }
-            for &at in &among {
-                let thread = &self.desk.threads()[at];
-                let asks = !thread.questions.open.is_empty();
-                if asks || thread.window.is_some() || thread.settled() {
-                    stops.insert(at);
-                }
+            {
+                let threads = self.desk.threads();
+                stops.extend(among.iter().filter(|&&at| threads[at].tells()));
             }
             if !stops.is_empty() || Instant::now() >= until {
                 return self.answer(&among, &stops, args);
@@ -755,7 +762,9 @@ impl Agents {
     /// Looks at the terminal of the thread at `at` for what no hook tells.
     fn watch(&mut self, at: usize) -> Result<(), String> {
         let seen = self.look(at);
-        self.desk.threads()[at].unseen = seen.as_ref().err().cloned();
+        let thread = &mut self.desk.threads()[at];
+        thread.unseen = seen.as_ref().err().cloned();
+        thread.tried = Instant::now();
         seen
     }
 
