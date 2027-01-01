@@ -20,6 +20,12 @@ struct Window: Equatable {
     let title: String
     let rect: CGRect
     var id: String { "w\(pid)-\(number)" }
+    /// `renamed`: whether it stays the same with another title.
+    static func same(_ one: Window?, _ other: Window?, renamed: Bool) -> Bool {
+        guard renamed, let one, let other else { return one == other }
+        return one.pid == other.pid && one.number == other.number && one.rect == other.rect
+    }
+
     var facts: Object {
         ["id": id, "pid": pid, "app": app, "title": title, "closeable": false,
          "at": [Int(rect.minX), Int(rect.minY)], "size": [Int(rect.width), Int(rect.height)]]
@@ -52,6 +58,8 @@ final class Desktop {
     var images: Bool { policy["no_images"] as? Bool != true }
     /// Whether macOS's own questions and settings may be worked, as any other window.
     var system: Bool { policy["system_windows"] as? Bool == true }
+    /// Whether input also goes out where its target looks different by now.
+    var moving: Bool { policy["moving_screen"] as? Bool == true }
     var protected: Protected { Protected(open: system) }
 
     /// Asks a person no question in `asked`.
@@ -92,6 +100,8 @@ final class Desktop {
     static func front(_ own: [Window], keyboard: CGRect?) -> Window? {
         own.first { $0.rect == keyboard } ?? own.first
     }
+
+    func same(_ one: Window?, _ other: Window?) -> Bool { Window.same(one, other, renamed: moving) }
 
     func current() throws -> Window {
         guard let front = foreground(try windows()) else { throw Refusal("No focused window") }

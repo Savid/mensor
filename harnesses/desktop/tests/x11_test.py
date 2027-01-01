@@ -184,6 +184,16 @@ class X11Test(unittest.TestCase):
         self.assertFalse(self.backend.same_layers(before, now, [(20, 20), (150, 20)]))
         other.destroy()
 
+    def test_a_menu_that_takes_the_keyboard_shows_above_the_window(self):
+        active, before = self.backend.active(), self.backend.above()
+        menu = self.root.create_window(20, 20, 80, 60, 0, X.CopyFromParent, override_redirect=True)
+        self.addCleanup(menu.destroy)
+        menu.map()
+        menu.grab_keyboard(False, X.GrabModeAsync, X.GrabModeAsync, X.CurrentTime)
+        self.d.sync()
+        self.assertEqual(self.backend.active(), active)
+        self.assertNotEqual(self.backend.above(), before)
+
     def test_keys_wait_for_the_layout_they_were_looked_up_in(self):
         with patch.object(type(self.backend.root), "query_pointer", return_value=Mock(mask=1 << 13)):
             with self.assertRaisesRegex(ValueError, "keyboard layout"):

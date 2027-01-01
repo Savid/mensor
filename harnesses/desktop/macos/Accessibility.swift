@@ -186,7 +186,7 @@ extension Desktop {
                 pending.append(contentsOf: children.reversed())
             } else { clipped = true }
         }
-        guard try current() == front else { throw Refusal("Focus changed. Look again.") }
+        guard same(try current(), front) else { throw Refusal("Focus changed. Look again.") }
         return (controls, clipped || !pending.isEmpty || ContinuousClock.now >= end)
     }
 
@@ -212,13 +212,13 @@ extension Desktop {
 
     func accessibleAction(_ cmd: String, _ args: Object) throws -> Bool {
         guard let id = args["element"] as? String, let previous = controls[id],
-              let front = observed, try current() == front else { throw Refusal("Stale element. Look again.") }
+              let front = observed, same(try current(), front) else { throw Refusal("Stale element. Look again.") }
         try protected.check(front.pid)
         reset()
         let (items, truncated) = try scan(front)
         guard !truncated, let target = items.first(where: { CFEqual($0.node, previous.node) }),
               target.label == previous.label, target.role == previous.role, target.enabled,
-              !secure(target.node), try current() == front, ContinuousClock.now < requestDeadline
+              !secure(target.node), same(try current(), front), ContinuousClock.now < requestDeadline
         else { throw Refusal("Control changed. Look again.") }
         try protected.check(target.node)
         try wanted()

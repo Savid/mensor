@@ -302,6 +302,21 @@ struct Tests {
         precondition(initial.matches(caret, typingIn: native) && initial.matches(caret, typingIn: nil))
         let otherWindow = Window(pid: 2, number: 1, app: "other", title: "", rect: native)
         precondition(!initial.matches(windowFrame(caret.image, otherWindow), typingIn: native))
+        // Where the screen may move, its window may be renamed, but not another, elsewhere or on another display.
+        precondition(initial.sameWindow(as: caret))
+        let renamed = Window(pid: 1, number: 1, app: "test", title: "2", rect: native)
+        let resized = Window(pid: 1, number: 1, app: "test", title: "", rect: native.insetBy(dx: 1, dy: 0))
+        let second = Window(pid: 1, number: 2, app: "test", title: "", rect: native)
+        precondition(!initial.sameWindow(as: windowFrame(caret.image, renamed)))
+        var moving = initial
+        moving.moving = true
+        precondition(moving.sameWindow(as: windowFrame(caret.image, renamed)))
+        for other in [resized, second, otherWindow] {
+            precondition(!moving.sameWindow(as: windowFrame(caret.image, other)))
+        }
+        precondition(!moving.sameWindow(as: makeFrame(1)))
+        precondition(!moving.sameWindow(as: Frame(token: "window", front: target, focus: nil, display: 2, native: native,
+                                                  image: caret.image)))
         // A short prompt is wider than a caret, and two lines are taller.
         for prompt in [CGRect(x: 0, y: 0, width: 6, height: 2), CGRect(x: 0, y: 0, width: 1, height: 10)] {
             context.fill(prompt)

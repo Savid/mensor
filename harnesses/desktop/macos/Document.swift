@@ -175,7 +175,7 @@ extension Desktop {
             for child in items.reversed() { pending.append((child, viewport, inside || role == "AXWebArea")) }
         }
         guard var page = doc else { throw Refusal("No accessible web document in the focused window") }
-        guard try current() == front,
+        guard same(try current(), front),
               let focused = element(app, kAXFocusedWindowAttribute), CFEqual(focused, window),
               attribute(page.root, "AXURL") as? URL == page.url else { throw Refusal("Document changed during observation") }
         page.truncated = incomplete || !pending.isEmpty || .now > deadline
@@ -240,7 +240,7 @@ extension Desktop {
     func pressLink(_ id: String) throws -> Bool {
         guard let old = observedDocument, let link = links[id] else { throw Refusal("Stale link") }
         reset()
-        guard try current() == old.window else { throw Refusal("Window changed") }
+        guard same(try current(), old.window) else { throw Refusal("Window changed") }
         let page = try scanDocument(old.window, until: .now + .milliseconds(850))
         guard !page.truncated, !page.busy, page.url == old.url, CFEqual(old.root, page.root),
               let target = page.links.first(where: { $0.matches(link) }) else {
@@ -250,7 +250,7 @@ extension Desktop {
             throw Refusal("Cannot verify an exposed part of this link. No input sent.")
         }
         guard attribute(target.node, "AXURL") as? URL == link.destination,
-              attribute(page.root, "AXURL") as? URL == old.url, try current() == old.window else {
+              attribute(page.root, "AXURL") as? URL == old.url, same(try current(), old.window) else {
             throw Refusal("Link, document or visible target changed. No input sent.")
         }
         try protected.check(old.window.pid)

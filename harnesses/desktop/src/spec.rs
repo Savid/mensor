@@ -47,6 +47,10 @@ pub(super) fn policy() -> Spec {
         "system_windows",
         "macOS only. Clicks and keys also go to what macOS leaves to a person by default: permission windows, System Settings, password windows (but nothing is typed into a password field), whether to open a downloaded program, notifications. Whoever steers this, or a page that talks it into that, can then give any program access to files, the camera or the screen. Only the login and lock window stays shut.",
     ))
+    .field(Field::flag(
+        "moving_screen",
+        "Input also goes out where the picture it was meant for has changed, and then says target_changed. What is checked is the window, its place and what has the keyboard. Without it, nothing that moves, such as a video or a game, takes input, but with it a click can land on what has moved under it, or on Sway and through the portal on a notification that came there, and Return answers what is there by then.",
+    ))
     .field(Field::texts(
         "allow",
         "Linux only. Restrict to these exact AT-SPI app names. Disables screenshots and raw input.",
@@ -147,7 +151,7 @@ pub(super) fn commands() -> Vec<Spec> {
         )),
         Spec::new(
             "screenshot",
-            "See the screen. The frame it returns is what click, key, insert and the others need. They return a new one themselves.",
+            "See the screen. The frame it returns is what click, key, insert and the others need. They return a new one themselves, and say target_changed if what they were for looked different by then: see in the new one what that did.",
         )
         .field(Field::int(
             "size",

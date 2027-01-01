@@ -51,6 +51,8 @@ struct Frame {
     let image: CGImage
     var desktopOwner: pid_t?
     var stack = PointerStack()
+    /// Whether what follows from it may find its target changed, and the window renamed.
+    var moving = false
 
     func point(_ args: Object) throws -> CGPoint {
         guard let x = args["x"] as? Int, let y = args["y"] as? Int,
@@ -78,8 +80,8 @@ struct Frame {
         return newer.pixelsChanged(from: self, within: area, caret: .typing) == false
     }
 
-    private func sameWindow(as newer: Frame) -> Bool {
-        front == newer.front && desktopOwner == newer.desktopOwner &&
+    func sameWindow(as newer: Frame) -> Bool {
+        Window.same(front, newer.front, renamed: moving) && desktopOwner == newer.desktopOwner &&
             display == newer.display && native == newer.native
     }
 
@@ -249,12 +251,12 @@ extension Desktop {
         let image = try await boundedCapture(until: end) {
             try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         }
-        guard before == foreground(try surface().windows), owner == regularOwner else {
+        guard same(before, foreground(try surface().windows)), owner == regularOwner else {
             throw Refusal("Focus changed during capture")
         }
         return Frame(token: "f\(UInt32.random(in: 10000000...99999999))", front: before, focus: focus,
                      display: display.displayID, native: display.frame, image: image, desktopOwner: owner,
-                     stack: initial.stack)
+                     stack: initial.stack, moving: moving)
     }
 
     func snapshot(_ args: Object, _ extra: Object = [:]) async throws -> Object {
@@ -288,12 +290,15 @@ extension Desktop {
         return result
     }
 
-    func insert(_ text: String, submit: Bool, focused: () -> Bool,
+    func insert(_ text: String, submit: Bool, notes: Object = [:], focused: () -> Bool,
                 post: (CGKeyCode, [UInt16]?) throws -> Void) async throws -> Object {
         let chunks = try Keyboard.chunks(text)
         var sent = 0
         func stopped(_ reason: String, _ why: String) -> Object {
-            var facts: Object = ["characters_sent": sent, "submitted": false, "input_sent": sent > 0]
+            var facts = notes
+            facts["characters_sent"] = sent
+            facts["submitted"] = false
+            facts["input_sent"] = sent > 0
             if sent > 0 { facts["sent"] = "insert" }
             if reason == "bound", images { facts["capture_skipped"] = "deadline" }
             let detail = "\(why) \(sent) of \(text.count) characters sent." + (submit ? " Return withheld." : "")
@@ -322,7 +327,11 @@ extension Desktop {
                 }
             } catch { return stopped("error", "Could not create keyboard event.") }
         }
-        return await after(["sent": "insert", "characters_sent": sent, "submitted": submit])
+        var facts = notes
+        facts["sent"] = "insert"
+        facts["characters_sent"] = sent
+        facts["submitted"] = submit
+        return await after(facts)
     }
 
     func input(_ cmd: String, _ args: Object) async throws -> Object {
@@ -347,14 +356,17 @@ extension Desktop {
         let still = typing
             ? previous.matches(next, typingIn: enter ? nil : previous.focus.flatMap(frameOf))
             : previous.matches(next, at: try previous.point(args))
-        guard still else { return try await changed(button: requested) }
+        guard still || moving && previous.sameWindow(as: next) else { return try await changed(button: requested) }
+        let notes: Object = still ? [:] : ["target_changed": true]
+        var facts = notes
+        facts["sent"] = cmd
         // A regular app can own the desktop while all windows are closed.
         // Permit a mouse action only if the same app still owns it.
         guard previous.front != nil || (previous.desktopOwner != nil && previous.desktopOwner == regularOwner) else {
             throw Refusal("No focused application window. Check for a system prompt or launch an app.")
         }
         func focused() -> Bool {
-            guard let front = previous.front, (try? current()) == front,
+            guard let front = previous.front, same(try? current(), front),
                   let old = previous.focus, .now < requestDeadline,
                   let now = focusedElement(), CFEqual(old, now),
                   .now < requestDeadline, !secure(now) else { return false }
@@ -378,13 +390,13 @@ extension Desktop {
             try Keyboard.tap(code, flags)
         case "insert":
             return try await insert(args["text"] as? String ?? "", submit: args["submit"] as? Bool == true,
-                                    focused: focused) { code, units in
+                                    notes: notes, focused: focused) { code, units in
                 try Keyboard.tap(code, text: units)
             }
         default:
             let pt = try previous.point(args)
             let stack = try previous.stack.covering(pt)
-            guard foreground(rows) == previous.front, regularOwner == previous.desktopOwner,
+            guard same(foreground(rows), previous.front), regularOwner == previous.desktopOwner,
                   try next.stack.covering(pt) == stack, try live.stack.covering(pt) == stack else {
                 return try await changed(button: requested)
             }
@@ -402,16 +414,18 @@ extension Desktop {
             }
             if cmd == "click" {
                 let twice = args["double"] as? Bool == true
+                facts["button"] = button
                 // Allocate both button pairs before posting anything. A second
                 // click also needs the same window (or empty desktop owner).
                 let pairs = try (1...(twice ? 2 : 1)).map { _ in try [event(down), event(up)] }
                 for (index, pair) in pairs.enumerated() {
                     if index > 0 {
                         guard let latest = try? surface(), let rows = try? latest.checked(),
-                              foreground(rows) == previous.front, regularOwner == previous.desktopOwner,
+                              same(foreground(rows), previous.front), regularOwner == previous.desktopOwner,
                               (try? latest.stack.covering(pt)) == stack, (try? protected.check(at: pt)) != nil,
                               !gone() else {
-                            return reply(["sent": cmd, "button": button, "double": false], "changed",
+                            facts["double"] = false
+                            return reply(facts, "changed",
                                          "Target changed after first click. Second click withheld.")
                         }
                     }
@@ -420,7 +434,8 @@ extension Desktop {
                         Keyboard.post(e)
                     }
                 }
-                return await after(["sent": cmd, "button": button, "double": twice])
+                facts["double"] = twice
+                return await after(facts)
             } else if cmd == "move" {
                 Keyboard.post(try event(.mouseMoved))
             } else {
@@ -435,6 +450,6 @@ extension Desktop {
                 Keyboard.post(scroll)
             }
         }
-        return await after(["sent": cmd])
+        return await after(facts)
     }
 }

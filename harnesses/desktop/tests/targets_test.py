@@ -40,6 +40,7 @@ class Hyprland:
     def layers(self): return []
     @staticmethod
     def same_layers(before, now, points): return before == now
+    def above(self): return []
     def windows(self): return [self.active()]
     def focus(self, ident): pass
     def chord(self, keys, *, target, verify): verify()
@@ -48,6 +49,12 @@ class Hyprland:
     def insert(self, text, **kwargs): pass
     def close(self): pass
 """
+
+# Something opens above the window between the picture and the input.
+OPENS = DISPLAY.replace("def above(self): return []", """asked = 0
+    def above(self):
+        self.asked += 1
+        return [self.asked > 1]""")
 
 PORTAL = """
     def status(self): return dict(remember=self.remember)
@@ -342,6 +349,58 @@ Atspi.init()
                       'im.paste((1, 1, 1), (100, 90, 140, 110))']:
             self.begin(display=DISPLAY.replace('im.paste("white", (120, 90, 285, 200))', paint))
             self.call("click", "changed", frame=self.shot(), x=110, y=100)
+
+    def test_a_moving_screen_takes_input_and_the_answer_says_so(self):
+        self.begin(moving_screen=True)
+        self.assertNotIn("target_changed", self.call("click", frame=self.shot(), x=10, y=10))
+        for cmd, args in [("click", dict(x=155, y=124)), ("key", dict(key="Return")), ("key", dict(key="ctrl+l")),
+                          ("insert", dict(text="hello", submit=True))]:
+            # Nothing but pixels tells a terminal's next question.
+            self.begin(moving_screen=True, field='("terminal", "term")')
+            self.assertIs(self.call(cmd, frame=self.shot(), **args)["target_changed"], True, cmd)
+
+    def test_a_moving_screen_may_rename_its_window(self):
+        titled = DISPLAY.replace('title="Example"', 'title=str(self.calls > 1)')
+        self.begin(display=titled)
+        self.call("click", "changed", frame=self.shot(), x=10, y=10)
+        self.begin(display=titled, moving_screen=True)
+        self.call("click", frame=self.shot(), x=10, y=10)
+        self.call("insert", frame=self.shot(), text="hello", submit=True)
+
+    def test_a_moving_screen_still_needs_the_same_target(self):
+        still = DISPLAY.replace("if self.calls % 2:", "if False:")
+        for display in [DISPLAY.replace('id="0x1"', 'id=hex(1 + (self.calls > 1))'),
+                        still.replace("def layers(self): return []", "def layers(self): return self.calls"),
+                        DISPLAY.replace('(320, 240)', '(320 + self.calls, 240)'),
+                        DISPLAY.replace('id="0x1"', 'id=""')]:
+            self.begin(display=display, moving_screen=True)
+            self.call("click", "changed", frame=self.shot(), x=155, y=124)
+        # A launcher or a menu can have the keyboard while the window under it stays the one in front.
+        for cmd, args in [("click", dict(x=155, y=124)), ("key", dict(key="Return")),
+                          ("insert", dict(text="hello", submit=True))]:
+            self.begin(display=OPENS, moving_screen=True)
+            self.call(cmd, "changed", frame=self.shot(), **args)
+        self.begin(field='("entry", self.calls > 2)', moving_screen=True)
+        self.call("insert", "changed", frame=self.shot(), text="hello")
+
+    def test_what_passes_on_a_still_screen_passes_on_a_moving_one(self):
+        passed = []
+        for backend in ("hyprland", "x11"):
+            for display in [DISPLAY, OPENS, OPENS.replace("if self.calls % 2:", "if False:"),
+                            DISPLAY.replace("(320, 240)", "(320 + self.calls, 240)"),
+                            DISPLAY.replace('title="Example"', "title=str(self.calls > 1)"),
+                            DISPLAY.replace("def layers(self): return []", "def layers(self): return self.calls")]:
+                for cmd, args in [("click", dict(x=10, y=10)), ("click", dict(x=155, y=124)), ("key", dict(key="a")),
+                                  ("key", dict(key="Return")), ("insert", dict(text="hello"))]:
+                    reasons = []
+                    for moving in (False, True):
+                        self.begin(display=display, backend=backend, moving_screen=moving)
+                        self.send(dict(cmd=cmd, fresh=False, args=dict(args, frame=self.shot())))
+                        reasons.append(json.loads(self.wire.readline())["reason"])
+                    if reasons[0] == "done":
+                        passed.append(cmd)
+                        self.assertEqual(reasons[1], "done", (backend, display, cmd, args))
+        self.assertEqual(set(passed), {"click", "key", "insert"})
 
     def test_common_key_names_reach_every_backend_as_xkb_names(self):
         chords = {"Enter": ["Return"], "ArrowDown": ["Down"], "PageDown": ["Page_Down"], "F5": ["F5"],

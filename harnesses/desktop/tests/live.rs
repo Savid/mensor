@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 /// The program and its helper in a folder of their own, so that macOS has not met them before.
 struct Harness {
     dir: Rc<tempfile::TempDir>,
-    /// Whether its policy has `system_windows`.
-    system: bool,
+    /// What its policy has besides.
+    option: Option<&'static str>,
 }
 
 impl Harness {
@@ -32,25 +32,32 @@ impl Harness {
         fs::copy(program, dir.path().join("desktop-harness")).unwrap();
         Self {
             dir: Rc::new(dir),
-            system: false,
+            option: None,
         }
     }
 
     /// Another session of it, which gets the screen.
-    fn with_system_windows(&self) -> Self {
+    fn with(&self, option: &'static str) -> Self {
         self.run(&["release"]);
         Self {
             dir: self.dir.clone(),
-            system: true,
+            option: Some(option),
         }
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let policy = json!({"backend":"macos","system_windows":self.system,"launch":["com.apple.systempreferences","com.apple.Safari","org.example.slow","org.example.behind","org.example.asks","org.example.wants","org.example.needs"]});
+        let mut policy = json!({"backend":"macos","launch":["com.apple.systempreferences","com.apple.Safari","org.example.slow","org.example.behind","org.example.asks","org.example.wants","org.example.needs"]});
+        if let Some(option) = self.option {
+            policy[option] = json!(true);
+        }
         let mut command = Command::new(self.dir.path().join("desktop-harness"));
         command
             .args(["--json", "--policy", &policy.to_string(), "--dir"])
-            .arg(self.dir.path().join(if self.system { "o" } else { "s" }))
+            .arg(
+                self.dir
+                    .path()
+                    .join(self.option.map_or("d", |option| &option[..1])),
+            )
             .args(args);
         command
     }
@@ -281,6 +288,9 @@ fn it_asks_for_access_then_works_the_screen_as_no_person_would_and_stops_with_it
     step("a line stops with its caller", &|| {
         a_line_stops_with_its_caller(&harness, &line);
     });
+    step("with moving_screen it works what moves", &|| {
+        with_moving_screen_it_works_what_moves(&harness.with("moving_screen"), &line);
+    });
     step("System Settings takes no input", &|| {
         system_settings_takes_no_input(&harness);
     });
@@ -385,6 +395,53 @@ fn a_line_stops_with_its_caller(harness: &Harness, line: &Line) {
     );
 }
 
+/// The strip under the click is another at each look, and the window's title too.
+fn with_moving_screen_it_works_what_moves(harness: &Harness, line: &Line) {
+    harness.act(&["insert", "moving"]);
+    eventually(|| line.text() == "moving");
+    let shown = harness.run(&["screenshot"]);
+    let (shown, (left, top)) = (&shown["facts"], front(harness));
+    let wide = ask_macos("$.CGDisplayBounds($.CGMainDisplayID()).size.width");
+    let scale = shown["width"].as_f64().unwrap() / wide.trim().parse::<f64>().unwrap();
+    // The strip is 40 to 100 points below the content's top, which is under a title bar of about 30.
+    let at = |point: f64| (point * scale).round().to_string();
+    let (x, y) = (at(left + 300.0), at(top + 90.0));
+    let frame = shown["frame"].as_str().unwrap();
+    moves_on(harness);
+    let clicked = harness.run(&["click", "--frame", frame, "--x", &x, "--y", &y]);
+    assert_eq!(clicked["facts"]["target_changed"], true);
+    eventually(|| line.text() == "clicked");
+    let frame = clicked["facts"]["frame"].as_str().unwrap();
+    // The strip is not in the field, but Return can be for anything in the window.
+    moves_on(harness);
+    let sent = harness.run(&["key", "--frame", frame, "Return"]);
+    assert_eq!(sent["facts"]["target_changed"], true);
+    eventually(|| line.text() == "moving\n");
+}
+
+/// Waits until the strip and the title are others than at the last picture, which a slow Mac takes a while for.
+fn moves_on(harness: &Harness) {
+    let was = row_in_front(harness);
+    eventually(|| row_in_front(harness) != was);
+}
+
+/// What `state` has of the window in front.
+fn row_in_front(harness: &Harness) -> String {
+    let state = harness.run(&["state"]);
+    let mut rows = state["view"].as_str().unwrap().lines();
+    let row = rows.find(|row| row.contains(" active at ["));
+    row.unwrap().to_owned()
+}
+
+/// The top left corner of the window in front.
+fn front(harness: &Harness) -> (f64, f64) {
+    let row = row_in_front(harness);
+    let at = row.split(" active at [").nth(1).unwrap();
+    let (left, rest) = at.split_once(',').unwrap();
+    let top = rest.split(']').next().unwrap();
+    (left.parse().unwrap(), top.parse().unwrap())
+}
+
 /// Where access is given is for a person.
 fn system_settings_takes_no_input(harness: &Harness) {
     let settings = "com.apple.systempreferences";
@@ -464,7 +521,7 @@ fn install(id: &str) {
 
 /// One application is allowed to control Finder by a press of the button, the other by a click where it is.
 fn with_system_windows_it_works_what_macos_asks_and_its_settings(harness: &Harness) {
-    let harness = harness.with_system_windows();
+    let harness = harness.with("system_windows");
     for (id, allowed) in [("wants", "Wants: allowed"), ("needs", "Needs: allowed")] {
         install(id);
         harness.run(&["launch", &format!("org.example.{id}")]);

@@ -1,6 +1,7 @@
 """Input safeguards without access to a display."""
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+import json
 import subprocess
 import unittest
 from unittest.mock import Mock, call, patch
@@ -31,6 +32,13 @@ class CompositorTest(unittest.TestCase):
                 query("fixture")
             self.proc.return_value.stdout = b'{"title":"ok"}'
             self.assertEqual(query("fixture")["title"], "ok")
+
+    def test_hyprland_tells_the_panels_above_the_windows(self):
+        panel = dict(address="0x1", x=0, y=0, w=640, h=360, namespace="rofi", pid=1)
+        levels = {"0": [dict(panel, address="0x0")], "1": [], "2": [], "3": [panel]}
+        self.proc.return_value.stdout = json.dumps({"DP-1": {"levels": levels}}).encode()
+        self.assertEqual(self.dev.above(), [["0x1", 0, 0, 640, 360]])
+        self.assertIn("layers", self.proc.call_args.args[0])
 
     def test_focus_checks_share_the_deadline_and_reset_after_failure(self):
         for dev, command in ((hypr.Hyprland(), "hyprctl"), (hypr.Sway(), "swaymsg")):

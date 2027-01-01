@@ -146,7 +146,8 @@ Return, so up to 32 can go astray if the focus moves:
 A line or a key goes only if the whole screen looks as the picture showed it,
 but for a caret; only `Super_L`, and outside a field `Tab`, `Page_Up`, `Page_Down`
 and `page`, go while something moves. Those four need the same control to have the
-focus. So cover a video or a clock before typing. Clicks and scrolling look only
+focus. So cover a video or a clock before typing, or allow
+[`moving_screen`](#a-screen-that-moves). Clicks and scrolling look only
 at their own place.
 
 A shortcut is refused if a layout the person can switch to lacks its key, as
@@ -182,11 +183,13 @@ Only GNOME's portal has been tried.
   or an unknown field everything but a caret. The portal and mutter-test do that
   for nearly every key and line, as above. A thin upright mark of 12 pixels or
   more, such as "!", can pass for a caret beside a click. A change anywhere else
-  goes unnoticed, such as another question above the button a click is for. If
-  the target changed, it sends nothing and answers `changed` with
-  `input_sent: false` and a new frame. Through the portal it answers `refused`:
-  take another screenshot. It cannot make the check and the input one step, so a
-  person at the same desktop can still get between.
+  goes unnoticed, such as another question above the button a click is for, or a
+  menu or launcher that has taken the keyboard from a field where its window
+  stays the one in front. If the target changed, it sends nothing and answers
+  `changed` with `input_sent: false` and a new frame, unless the policy has
+  [`moving_screen`](#a-screen-that-moves). Through the portal it answers
+  `refused`: take another screenshot. It cannot make the check and the input one
+  step, so a person at the same desktop can still get between.
 - **Check.** An action reports that it was sent, not that it worked.
   `settling: true` means the screen was still moving. An error that says
   something *may* have been sent means look first: nothing is ever sent twice.
@@ -222,11 +225,46 @@ windows to close, one by one, and stops at the first that does not.
 | `allow` | Only these applications, by the name they give AT-SPI. No screenshots, raw input or launches. Not on macOS. |
 | `launch`, `launch_installed` | The desktop files or bundle IDs that `launch` and `navigate` may open, or all in the menu. None by default. |
 | `system_windows` | macOS only. Clicks and keys also go to what macOS otherwise leaves to a person, such as permission windows and System Settings. [What that opens](macos/README.md#what-differs-from-linux). |
+| `moving_screen` | Input also goes out where its target looks different by then. [What that gives up](#a-screen-that-moves). |
 | `remember_consent` | Portal only. The file that keeps a person's permission to see and control the screen. Without it each session asks. |
 | `screen_lock` | The lock file sessions on one screen share. Default `$XDG_RUNTIME_DIR/desktop.lock`, or on a Mac `desktop.lock` in the user's temporary folder. |
 | `screen_idle_ms` | How long an idle session keeps the screen, its frames and its IDs. Default 60 s. |
 | `wait_limit_ms` | The longest a `wait` may take. Default 15 s. |
 | `image_size` | The longest edge of a screenshot. Default 1600. |
+
+### A screen that moves
+
+By default a change of pixels where the input would go refuses it. So a video, a
+game or a page with an animation takes no clicks there, and a chord or Return
+often goes nowhere. With `moving_screen` pixels refuse nothing: the input goes
+out, and the answer says `target_changed: true` and has the new picture. What
+still refuses is another window in front or under the pointer, another place or
+size of it, another screen size, another field with the keyboard, and all that
+the other fields here forbid. The window may get a new title. Where a change
+would have refused a key, the same windows must also be above it on X11, menus
+and notifications included, and the same panels on Hyprland, such as a launcher,
+where that holds for a click too. So nothing is refused that goes out without
+`moving_screen`.
+
+What that gives up:
+
+- **What moves under the pointer gets the click.** If a page shifts between the
+  picture and the click, that may be another button, and the caller sees it only
+  afterwards. Nothing can tell it before, as no one asked what was at that point
+  when the picture was taken.
+- **The same window may hold something else by now**, such as another page or tab,
+  as its title is not compared either.
+- **A picture may be old.** Nothing limits that, and `target_changed` does not say
+  how old it was. Take a new one after a pause.
+- **Return answers what is there now**, such as another question in the same
+  window or terminal. `target_changed` then says that something in the window
+  changed, which on a page with an animation is always so.
+- **What opens above the window** is not always told. Sway names no panels, and
+  GNOME's portal no windows over a point, so a notification that comes there gets
+  the click, and through the portal a menu of the desktop can get the keys. Where
+  nothing tells which window is in front either, pixels go on refusing.
+
+### What no field does
 
 These limit the harness, not the desktop. Applications name themselves, and
 keys, clicks and controls can start any program a menu or a terminal can. Use a

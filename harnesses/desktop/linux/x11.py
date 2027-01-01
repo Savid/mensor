@@ -348,6 +348,10 @@ class X11:
             return next((w for w, left, up, right, down in layers if left <= x < right and up <= y < down), None)
         return all(top(before, x, y) == top(now, x, y) for x, y in points)
 
+    def above(self):
+        """What may have taken the keyboard from the window in front, which X11 does not tell."""
+        return [window for window, *_ in self.layers()]
+
     def client_bounds(self, foreground):
         """Return the client rectangle in root coordinates if entirely on screen."""
         from Xlib import error
@@ -386,7 +390,7 @@ class X11:
             raise ValueError("cannot confirm X11 input focus")
 
     def insert(self, text, *, foreground, submit=False, validate=None, deadline=float("inf"),
-               over=lambda: False):
+               over=lambda: False, renamed=False):
         from Xlib import X, XK
         from Xlib.ext import xtest
 
@@ -418,7 +422,7 @@ class X11:
             if validate:
                 validate()
             current = self.active()
-            if continuing and validate:
+            if renamed or continuing and validate:
                 current = dict(current, title=foreground["title"])
             if current != foreground or self._keyboard_target() != foreground["id"]:
                 raise ValueError("X11 input focus changed, check state")

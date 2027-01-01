@@ -33,6 +33,7 @@ allowed = policy.get("allow", [])
 private = backend == "mutter-test"
 readonly = policy.get("read_only", False)
 images = not (allowed or policy.get("no_images"))
+moving = policy.get("moving_screen", False)
 direct = backend in ("hyprland", "sway")
 managed = direct or backend == "x11"
 local_capture = managed or private
@@ -222,6 +223,11 @@ def active():
         return None
 
 
+def same_front(before, now):
+    """Whether the same window is in front. Where the screen may move, its title may too."""
+    return before == now or bool(moving and before and now and dict(before, title=None) == dict(now, title=None))
+
+
 def pixels():
     from PIL import Image
     raw = display().capture()
@@ -246,6 +252,7 @@ class Frame(NamedTuple):
     field: InputTarget | None
     screen: str | None
     layers: list | None
+    above: list | None
     control: str | None
 
 
@@ -292,13 +299,14 @@ def snapshot(args):
     # Read before the image, so that a change in between makes the frame stale, not wrong.
     screen = accessibility().terminal_screen() if field and field.role == "terminal" else None
     layers = display().layers() if managed else None
+    above = display().above() if managed and moving else None
     im = pixels()
     native = im.size
     pixels_seen = im.copy()
     foreground = active()
     if managed and foreground is None:
         raise RuntimeError("cannot verify active compositor window")
-    if managed and foreground != before:
+    if managed and not same_front(before, foreground):
         raise ValueError("window changed during screenshot, take another")
     if not managed:
         # A loading app may still be changing focus. Preserve the screenshot,
@@ -318,7 +326,7 @@ def snapshot(args):
     if output.tell() > 3 * 1024**2:
         raise RuntimeError("image too large, request a smaller size")
     token = f"f{next(frame_ids)}{secrets.randbelow(100_000_000):08d}"
-    frame = Frame(token, im.size, native, foreground, pixels_seen, field, screen, layers, control)
+    frame = Frame(token, im.size, native, foreground, pixels_seen, field, screen, layers, above, control)
     facts = dict(frame=token, width=im.width, height=im.height,
                  native_width=native[0], native_height=native[1])
     if backend == "wayland":
@@ -383,12 +391,13 @@ class TargetChanged(ValueError):
     """Detected before sending input. No action should be replayed."""
 
 
-def raw(cmd, args, insert_deadline):
+def raw(cmd, args, insert_deadline, notes):
+    """Sends it, and adds to `notes` what the caller should know of it."""
     global frame
     if frame is None or args.get("frame") != frame.token:
         raise TargetChanged(("frame expired while the screen was idle" if lapsed else
                              "frame already used or replaced") + ", take a screenshot")
-    _, (w, h), (nw, nh), foreground, observed, field, screen, layers, control = frame
+    _, (w, h), (nw, nh), foreground, observed, field, screen, layers, above, control = frame
 
     def point(prefix=""):
         x, y = args[prefix + "x"], args[prefix + "y"]
@@ -421,7 +430,7 @@ def raw(cmd, args, insert_deadline):
     def check_field(error=ValueError, *, continuing=False, submit=False):
         # A window may get a new title from what is typed. For Return only a terminal's may.
         if (input_target(foreground, continuing=continuing) != field
-                or submit and field.role != "terminal" and active() != foreground):
+                or submit and field.role != "terminal" and not same_front(foreground, active())):
             raise error("input focus changed, check the field before continuing")
 
     # Chords can act on the whole document even with an editable field
@@ -434,23 +443,37 @@ def raw(cmd, args, insert_deadline):
     else:
         still = not (keys == SUPER or control and keys in MOVES)
 
+    # Where nothing says which window is in front, only the picture can tell another one.
+    loose = moving and foreground and (foreground.get("id") or foreground.get("window"))
+
+    def looks(now, same, otherwise):
+        """Where it refuses without `moving_screen`, that asks what pixels told too. Elsewhere it asks no more."""
+        if same:
+            return
+        if not loose or now.size != observed.size:
+            raise TargetChanged(otherwise)
+        # X11 has told what is on top at a point.
+        if managed and (direct or not points) and dev.above() != above:
+            raise TargetChanged("something opened or closed above the window, take a new screenshot")
+        notes["target_changed"] = True
+
     def verify():
         if points or still:
             now = pixels()
             if points:
-                if (not targets["same_region"](observed, now, points)
-                        or managed and not dev.same_layers(layers, dev.layers(), points)):
+                if managed and not dev.same_layers(layers, dev.layers(), points):
                     raise TargetChanged("pointer target changed, take a new screenshot")
-            elif not unchanged(now, observed, field):
-                raise TargetChanged("screen changed, take a new screenshot" + (
+                looks(now, targets["same_region"](observed, now, points), "pointer target changed, take a new screenshot")
+            else:
+                looks(now, unchanged(now, observed, field), "screen changed, take a new screenshot" + (
                     "" if managed else ". If something on it keeps moving, click or scroll with that one instead"))
         if not points:
             check_field(TargetChanged)
             if focused_control(foreground) != control:
                 raise TargetChanged("input focus changed, take a new screenshot")
             if screen is not None and accessibility().terminal_screen() != screen:
-                raise TargetChanged("terminal output changed, take a new screenshot")
-        if active() != foreground:
+                looks(now, False, "terminal output changed, take a new screenshot")
+        if not same_front(foreground, active()):
             raise TargetChanged("active window changed, take a new screenshot")
         wanted()
 
@@ -464,6 +487,8 @@ def raw(cmd, args, insert_deadline):
     verify()
     if cmd == "insert":
         options = {"role": field.role} if direct and field else {}
+        if loose:
+            options["renamed"] = True
         return dev.insert(args["text"], submit=args.get("submit", False), foreground=foreground,
                           validate=check_field if field else None, deadline=insert_deadline, over=over,
                           **options)
@@ -828,11 +853,12 @@ def handle(cmd, args):
         # budget. Leave room for a final observation before the 25 s bridge.
         deadline = time.monotonic() + 15
         observed_frame = frame
+        notes = {}
         budget = display().budget if direct and cmd == "insert" else contextlib.nullcontext
         with budget(deadline + 5):
             try:
                 with budget(deadline):
-                    point = raw(cmd, args, deadline)
+                    point = raw(cmd, args, deadline, notes)
             except TargetChanged as change:
                 if not local_capture:
                     raise
@@ -842,7 +868,9 @@ def handle(cmd, args):
                 # Refused before anything was sent, so the same frame serves a corrected request.
                 frame = observed_frame
                 raise
-            return after_action(cmd, point=point)
+            response = after_action(cmd, point=point)
+            response["facts"].update(notes)
+            return response
     else:
         raise ValueError("action outside startup policy")
     return after_action(cmd, before=before)
