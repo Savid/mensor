@@ -144,6 +144,9 @@ pub struct ModelError {
     /// retry mends, or could not be reached. The mind then asks again by
     /// itself, within [`Settings::max_retries`](crate::Settings::max_retries).
     pub transient: bool,
+    /// The host stopped waiting for a server that sent nothing, or none of
+    /// the answer, for as long as it may.
+    pub silent: bool,
     /// How long the API asked to be left before the next request, in its
     /// `retry-after` header: the mind waits that long, if it asks again.
     pub retry_after: Option<Duration>,
@@ -157,6 +160,7 @@ impl ModelError {
             message: message.into(),
             refused: false,
             transient: false,
+            silent: false,
             retry_after: None,
         }
     }

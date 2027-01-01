@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use clap::Args;
 use mensor_mind::{
-    AllThinking, MAX_IMAGE_BYTES, MIN_IMAGE_BYTES, MemoryStore, MindSettings, MindTool, NoMindTool,
-    Settings, Store, Trim,
+    AllThinking, MAX_IMAGE_BYTES, MIN_IMAGE_BYTES, MemoryStore, MindSettings, MindTool,
+    ModelRequest, NoMindTool, Settings, Store, Trim,
 };
-use mensor_mind_host::{Config, Host, Model, Provider, Token};
+use mensor_mind_host::{Config, Host, Model, ModelFuture, Provider, Token, Wrote};
 use mensor_model::ToolImages;
 use mensor_store_sqlite::SqliteStore;
 use tokio::net::TcpListener;
@@ -83,8 +83,13 @@ pub struct Hosting {
     /// host gives the request up, and sends it once more. Many send nothing
     /// while they load a model or read a long prompt. For one that sends a
     /// sign of life meanwhile, such as every 30 seconds, less finds out
-    /// sooner that it has frozen.
-    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
+    /// sooner that it has frozen. One that sends only those, and none of the
+    /// answer, is given up after 600 seconds, or after this if it is more.
+    #[arg(
+        long,
+        default_value_t = mensor_model::Config::SILENCE_TIMEOUT.as_secs(),
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
     silence_timeout: u64,
     /// How hard `--model`, and the models behind its API, work unless a
     /// mind says, in that API's words: for Claude low, medium, high, xhigh
@@ -292,6 +297,33 @@ pub async fn open(hosting: Hosting) -> Result<(Host, TcpListener), String> {
 /// The models a host offers beside its own, by name.
 type Offered = BTreeMap<String, Arc<dyn Model>>;
 
+/// A provider whose error says, when its server was given up on, which flag
+/// has the host wait longer.
+#[derive(Debug)]
+struct Waited(Provider);
+
+impl Model for Waited {
+    fn call(&self, request: ModelRequest, wrote: Wrote) -> ModelFuture<'_> {
+        Box::pin(async move {
+            let mut reply = self.0.call(request, wrote).await;
+            if let Err(error) = &mut reply
+                && error.silent
+            {
+                error.message += ": to wait longer, set --silence-timeout above that";
+            }
+            reply
+        })
+    }
+
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn efforts(&self) -> Option<&'static [&'static str]> {
+        self.0.efforts()
+    }
+}
+
 /// The host's own model, every other it offers, each asked with the
 /// variables `var` gives, and with `--all-thinking` those sent every step's
 /// reasoning: the ones behind the Messages API, by name, `None` for the
@@ -326,8 +358,9 @@ fn models(
         // Only the Messages API sends thinking back.
         config.all_thinking = hosting.all_thinking && config.api == mensor_model::Api::Messages;
         let api = config.api;
-        let model: Arc<dyn Model> =
-            Arc::new(Provider::new(config).map_err(|error| error.to_string())?);
+        let model: Arc<dyn Model> = Arc::new(Waited(
+            Provider::new(config).map_err(|error| error.to_string())?,
+        ));
         clients.push((api, Arc::clone(&model)));
         Ok::<_, String>(model)
     };
@@ -458,7 +491,6 @@ mod tests {
         assert!(forks("lots").is_err());
         assert!(parsed(&["--max-tokens", "16"]).is_ok());
         assert!(parsed(&["--max-tokens", "15"]).is_err());
-        assert_eq!(parsed(&[]).unwrap().silence_timeout, 600);
         assert!(parsed(&["--silence-timeout", "0"]).is_err());
         let offered = parsed(&["--models", "claude-haiku-5-5, claude-sonnet-5-5"]).unwrap();
         assert_eq!(offered.models, ["claude-haiku-5-5", "claude-sonnet-5-5"]);
@@ -549,5 +581,34 @@ mod tests {
         let gpt = parsed(&["--models", "responses:gpt-6.2"]).unwrap();
         let error = models(&gpt, claude_only).unwrap_err();
         assert!(error.contains("OPENAI_API_KEY"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_model_given_up_on_says_which_flag_has_the_host_wait_longer() {
+        // The kernel takes the connection, and nobody answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let var = |name: &str| match name {
+            "ANTHROPIC_API_KEY" => Some("sk-test".to_owned()),
+            "ANTHROPIC_BASE_URL" => Some(url.clone()),
+            _ => None,
+        };
+        let hosting = parsed(&["--silence-timeout", "1"]).unwrap();
+        let (model, _, _) = models(&hosting, var).unwrap();
+        let request = ModelRequest {
+            seen: 1,
+            model: None,
+            effort: None,
+            system: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            text_only: false,
+        };
+        let error = model.call(request, Box::new(|_, _| {})).await.unwrap_err();
+        assert_eq!(
+            error.message,
+            "the model was given up on: its server sent nothing for 1s: to wait longer, set \
+             --silence-timeout above that"
+        );
     }
 }

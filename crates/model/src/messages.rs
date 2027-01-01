@@ -539,6 +539,11 @@ impl Parts {
         !self.content.is_empty()
     }
 
+    /// Whether its last event has come, or one that says it failed.
+    pub(crate) fn ended(&self) -> bool {
+        self.ended || self.error.is_some()
+    }
+
     pub(crate) fn finish(mut self) -> Result<String, String> {
         if let Some(error) = self.error {
             return Err(error);

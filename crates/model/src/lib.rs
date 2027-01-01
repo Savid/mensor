@@ -206,6 +206,9 @@ pub struct Config {
 }
 
 impl Config {
+    /// The [`silence_timeout`](Self::silence_timeout) unless a host says.
+    pub const SILENCE_TIMEOUT: Duration = Duration::from_mins(10);
+
     /// The defaults for `model` behind the Messages API.
     pub fn messages(credential: Credential, model: impl Into<String>) -> Self {
         Self {
@@ -218,7 +221,7 @@ impl Config {
             fallbacks: true,
             max_retries: 4,
             connect_timeout: Duration::from_secs(10),
-            silence_timeout: Duration::from_mins(10),
+            silence_timeout: Self::SILENCE_TIMEOUT,
             stall_timeout: Duration::from_mins(10),
             tool_images: Api::Messages.tool_images(),
             all_thinking: false,
@@ -503,11 +506,13 @@ impl<'a> Exchange<'a> {
                 detail: said(&body),
                 request_id,
                 spent: false,
+                silent: false,
             },
             Answer::Unreachable(detail) => Failure::lost(detail),
             Answer::Silent(detail) => Failure {
                 should_retry: std::mem::replace(&mut self.silent, true).then_some(false),
                 spent: true,
+                silent: true,
                 ..Failure::lost(detail)
             },
             Answer::BrokeOff(detail) => Failure {
@@ -579,6 +584,11 @@ const CUT_OFF: &str = "the reply was cut off before it ended";
 /// What is wrong with a stream that holds an event no API writes.
 pub(crate) const UNREADABLE: &str = "an event of the stream could not be read";
 
+/// How long a host reads on for the end of the body once the reply in it has
+/// [ended](Reading::ended). A connection read to its end is used again, and
+/// some servers keep it open instead.
+pub const BODY_END: Duration = Duration::from_secs(1);
+
 /// The most bytes one line of a stream may have. A reply's longest, which
 /// may hold all of it, is far shorter.
 const LONGEST_LINE: usize = 32 * 1024 * 1024;
@@ -643,6 +653,16 @@ impl Reading {
         }
     }
 
+    /// Whether the reply has ended, or failed, and nothing more of it comes:
+    /// read on only for the body's end, for [`BODY_END`] at most.
+    pub fn ended(&self) -> bool {
+        match &self.parts {
+            Parts::Messages(parts) => parts.ended(),
+            Parts::Chat(parts) => parts.ended(),
+            Parts::Responses(parts) => parts.ended(),
+        }
+    }
+
     /// The body the stream amounts to, as an API that does not stream
     /// would have sent it, for [`Answer::Response`], or the answer that
     /// says none came: `lost` is why the connection broke, if it did.
@@ -665,8 +685,8 @@ impl Reading {
     }
 
     /// As [`finish`](Self::finish), when the host stops waiting for more, and
-    /// `why`. An answer that has ended is whole, though its connection stays
-    /// open, and an error the stream told is what went wrong.
+    /// `why`. An answer may be whole though its last event never came, as not
+    /// every server ends a stream with `[DONE]`.
     pub fn give_up(self, why: String) -> Result<String, Answer> {
         self.finish(None).map_err(|lost| match lost {
             Answer::BrokeOff(lost) | Answer::Unreachable(lost) if lost == CUT_OFF => {
@@ -689,6 +709,8 @@ struct Failure {
     /// Whether the model may have spent tokens on it: it began to answer,
     /// or its host stopped waiting.
     spent: bool,
+    /// Whether it was given up as [`Answer::Silent`].
+    silent: bool,
 }
 
 impl Failure {
@@ -701,6 +723,7 @@ impl Failure {
             detail,
             request_id: None,
             spent: false,
+            silent: false,
         }
     }
 
@@ -756,6 +779,7 @@ impl From<Failure> for ModelError {
                  where it points"
             ),
             Some(status) => format!("the model answered {status}: {}", failure.detail),
+            None if failure.silent => format!("the model was given up on: {}", failure.detail),
             None => format!("the model could not be reached: {}", failure.detail),
         };
         if let Some(request_id) = failure.request_id {
@@ -765,6 +789,7 @@ impl From<Failure> for ModelError {
             message: error,
             refused,
             transient,
+            silent: failure.silent,
             retry_after: failure.wait,
         }
     }
@@ -1141,12 +1166,15 @@ mod tests {
         assert!(matches!(exchange.answered(silent()), Next::Again { .. }));
         let lost = Answer::Unreachable("connection reset".into());
         assert!(matches!(exchange.answered(lost), Next::Again { .. }));
+        let Next::Done(Err(error)) = exchange.answered(silent()) else {
+            panic!("a silent model is asked a third time");
+        };
+        // Its server may have taken the request, and begun to answer.
         assert_eq!(
-            exchange.answered(silent()),
-            Next::Done(Err(ModelError::new(
-                "the model could not be reached: nothing came for 600s"
-            )))
+            error.message,
+            "the model was given up on: nothing came for 600s"
         );
+        assert!(error.silent && !error.transient);
     }
 
     #[test]
@@ -1178,6 +1206,45 @@ mod tests {
             assert_eq!(told, Err(busy));
             let nothing = given_up(config, ": still here\n");
             assert_eq!(nothing, Err(Answer::Silent("waited".into())));
+        }
+    }
+
+    #[test]
+    fn a_reply_ends_at_its_last_event_or_at_an_error() {
+        let request = request();
+        let chat = Config::chat("key", "gpt-6.1");
+        let responses = Config::responses("key", "gpt-6.2");
+        let stop = "{\"choices\":[{\"finish_reason\":\"stop\"}]}";
+        let error = "{\"type\":\"error\",\"error\":{\"message\":\"busy\"}}";
+        // What comes before the last event, and that. The usage of a chat's
+        // reply comes after its last text.
+        for (config, before, last) in [
+            (
+                &config(),
+                "{\"type\":\"message_delta\",\"delta\":{}}",
+                "{\"type\":\"message_stop\"}",
+            ),
+            (&chat, stop, "[DONE]"),
+            (
+                &responses,
+                "{\"type\":\"response.created\"}",
+                "{\"type\":\"response.completed\",\"response\":{}}",
+            ),
+            (
+                &responses,
+                "{\"type\":\"response.created\"}",
+                "{\"type\":\"response.incomplete\",\"response\":{}}",
+            ),
+        ] {
+            for last in [last, error] {
+                let mut reading = Exchange::new(config, &request).reading();
+                let mut ended = |data: &str| {
+                    reading.read(format!("data: {data}\n\n").as_bytes(), &mut |_, _| {});
+                    reading.ended()
+                };
+                assert!(!ended(before), "{before}");
+                assert!(ended(last), "{last}");
+            }
         }
     }
 

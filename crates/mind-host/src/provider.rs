@@ -7,9 +7,9 @@
 use std::time::{Duration, Instant};
 
 use mensor_mind::{ModelReply, ModelRequest};
-use mensor_model::{Answer, Config, Exchange, Next, Post};
+use mensor_model::{Answer, BODY_END, Config, Exchange, Next, Post};
 use reqwest::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER};
-use reqwest::{Client, RequestBuilder};
+use reqwest::{Client, RequestBuilder, Response};
 use tokio::time::timeout;
 
 use crate::model::{Model, ModelError, ModelFuture, Wrote};
@@ -96,7 +96,6 @@ impl Provider {
         wrote: &mut Wrote,
     ) -> Result<(Answer, (Option<Duration>, Duration)), ModelError> {
         let mut first = None;
-        let sending = self.sending(exchange.post())?;
         let limits = &self.config;
         let lost = |error: reqwest::Error| {
             Answer::Unreachable(if error.is_connect() && error.is_timeout() {
@@ -108,7 +107,7 @@ impl Provider {
         let silence = limits.silence_timeout;
         let stall = limits.stall_timeout.max(silence);
         let sent = Instant::now();
-        let mut response = match timeout(silence, sending.send()).await {
+        let mut response = match timeout(silence, self.sending(exchange.post())?.send()).await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => return Ok((lost(error), (None, sent.elapsed()))),
             Err(_) => {
@@ -151,6 +150,10 @@ impl Provider {
                     }
                     if reading.began() {
                         first.get_or_insert_with(|| sent.elapsed());
+                    }
+                    if reading.ended() {
+                        read_on(&mut response).await;
+                        break reading.finish(None);
                     }
                     if let Some(why) = reading.overlong() {
                         break reading.finish(Some(why));
@@ -212,6 +215,12 @@ impl Model for Provider {
     }
 }
 
+/// Reads on for the body's end, so that the next request uses the connection again.
+async fn read_on(response: &mut Response) {
+    let rest = async { while let Ok(Some(_)) = response.chunk().await {} };
+    let _ = timeout(BODY_END, rest).await;
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -222,6 +231,7 @@ mod tests {
     use axum::http::{HeaderMap as Headers, StatusCode};
     use axum::response::IntoResponse;
     use axum::routing::post;
+    use axum::serve::ListenerExt as _;
     use mensor_mind::{Block, Content, Message, Role};
     use mensor_model::{BINDING_BETA, Credential, FALLBACK_BETA, VERSION};
     use serde_json::{Value, json};
@@ -424,6 +434,10 @@ mod tests {
 
     /// Sends each piece after a pause of 20 ms, as a body of this type.
     async fn paced(pieces: Vec<String>, kind: &'static str) -> String {
+        serve(pacing(pieces, kind)).await
+    }
+
+    fn pacing(pieces: Vec<String>, kind: &'static str) -> axum::Router {
         let answer = move || {
             let pieces = pieces.clone().into_iter();
             async move {
@@ -436,7 +450,7 @@ mod tests {
                 ([("content-type", kind)], body)
             }
         };
-        serve(axum::Router::new().route("/v1/messages", post(answer))).await
+        axum::Router::new().route("/v1/messages", post(answer))
     }
 
     fn event(event: &Value) -> String {
@@ -520,27 +534,53 @@ mod tests {
                 ..config()
             });
             let asked = (model.unwrap()).call(request(), Box::new(|_, _| {})).await;
-            let why = "the model could not be reached: its server sent nothing for 300ms";
-            assert_eq!(asked.unwrap_err(), ModelError::new(why));
+            let why = "the model was given up on: its server sent nothing for 300ms";
+            assert_eq!(asked.unwrap_err().message, why);
             assert_eq!(calls.load(Ordering::SeqCst), 2);
         }
     }
 
     #[tokio::test]
-    async fn an_answer_that_ended_is_kept_though_its_connection_stays_open() {
+    async fn an_answer_that_ended_is_not_waited_on_though_its_connection_stays_open() {
         let (begins, piece, ends) = hello();
         let (base_url, calls) = hangs(STREAMS.to_owned() + &begins + &piece + &ends).await;
         let model = Provider::new(Config {
             base_url,
-            silence_timeout: Duration::from_millis(300),
             ..config()
         });
-        let reply = (model.unwrap()).call(request(), Box::new(|_, _| {})).await;
+        let model = model.unwrap();
+        let reply = model.call(request(), Box::new(|_, _| {}));
+        let reply = timeout(Duration::from_secs(20), reply).await;
         assert_eq!(
-            reply.unwrap().content,
+            reply.expect("no wait").unwrap().content,
             vec![Block::Text { text: "a".into() }]
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn one_connection_is_used_again_for_request_after_request() {
+        let (begins, piece, ends) = hello();
+        // What ends the body comes a little after the last event.
+        let pieces = vec![begins + &piece, ends, ":\n\n".into()];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let opened = Arc::new(AtomicU32::new(0));
+        let count = Arc::clone(&opened);
+        let listener = listener.tap_io(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let router = pacing(pieces, "text/event-stream");
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let model = Provider::new(Config {
+            base_url,
+            ..config()
+        });
+        let model = model.unwrap();
+        for _ in 0..5 {
+            model.call(request(), Box::new(|_, _| {})).await.unwrap();
+        }
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -584,7 +624,7 @@ mod tests {
             });
             assert_eq!(
                 error.await.message,
-                "the model could not be reached: none of the answer came for 500ms"
+                "the model was given up on: none of the answer came for 500ms"
             );
         }
     }
@@ -603,7 +643,7 @@ mod tests {
             stall_timeout: Duration::from_millis(200),
             ..config()
         });
-        let why = "the model could not be reached: none of the answer came for 200ms";
+        let why = "the model was given up on: none of the answer came for 200ms";
         assert_eq!(error.await.message, why);
     }
 

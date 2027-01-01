@@ -13,10 +13,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::{Duration, Instant};
 
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::serve::ListenerExt as _;
 use axum::{Json, Router};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
@@ -42,6 +44,10 @@ const TOKEN: &str = "token-for-tests";
 enum Scripted {
     /// Answer with this message.
     Answer(Value),
+    /// Answer with this message, and keep the connection open after it.
+    Open(Value),
+    /// Answer with this message, and end the body a moment after it.
+    Late(Value),
     /// Never answer: the request hangs until its sender is gone.
     Hold,
     /// Answer with this message once the flag is set.
@@ -73,6 +79,8 @@ struct Model {
     requests: Arc<Mutex<Vec<(HeaderMap, Value)>>>,
     slow: Arc<AtomicUsize>,
     given_up: Arc<AtomicUsize>,
+    /// How many connections were made to it.
+    connections: Arc<AtomicUsize>,
 }
 
 impl Model {
@@ -84,6 +92,10 @@ impl Model {
             .with_state(model.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let connections = Arc::clone(&model.connections);
+        let listener = listener.tap_io(move |_| {
+            connections.fetch_add(1, Ordering::SeqCst);
+        });
         tokio::spawn(async move { axum::serve(listener, router).await });
         (model, format!("http://{address}"))
     }
@@ -136,6 +148,22 @@ async fn messages(
     match scripted {
         Some(Scripted::Answer(answer)) => {
             ([("content-type", "text/event-stream")], streamed(&answer)).into_response()
+        }
+        Some(Scripted::Open(answer)) => {
+            let events = futures_util::stream::once(async move {
+                Ok::<_, std::convert::Infallible>(streamed(&answer))
+            });
+            let body = Body::from_stream(events.chain(futures_util::stream::pending()));
+            ([("content-type", "text/event-stream")], body).into_response()
+        }
+        Some(Scripted::Late(answer)) => {
+            let events = [streamed(&answer), ":\n\n".into()];
+            let events = futures_util::stream::iter(events).then(|event| async {
+                sleep(Duration::from_millis(50)).await;
+                Ok::<_, std::convert::Infallible>(event)
+            });
+            let body = Body::from_stream(events);
+            ([("content-type", "text/event-stream")], body).into_response()
         }
         Some(Scripted::Hold) => std::future::pending().await,
         Some(Scripted::After(answer, released)) => {
@@ -796,6 +824,36 @@ async fn an_object_killed_while_its_model_is_asked_carries_on_by_itself() {
     assert_eq!(kinds(&items), ["attached", "prompt", "step"]);
     assert_eq!(items[2]["content"], text("Hello."));
     assert_eq!(model.asked(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Node and the built worker: run `make test-cloudflare`"]
+async fn an_answer_that_ended_is_not_waited_on_though_its_connection_stays_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let (model, model_url) = Model::serve().await;
+    let worker = Worker::start(directory.path(), &model_url).await;
+
+    model.push(Scripted::Open(answer(text("Hello."), 1)));
+    worker.prompt("a1", json!({"text": "Say hello."})).await;
+    eventually("the turn ends", || async { worker.idle("a1").await }).await;
+    let items = worker.history("a1").await;
+    assert_eq!(items.last().unwrap()["content"], text("Hello."));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Node and the built worker: run `make test-cloudflare`"]
+async fn one_connection_is_used_again_for_request_after_request() {
+    let directory = tempfile::tempdir().unwrap();
+    let (model, model_url) = Model::serve().await;
+    let worker = Worker::start(directory.path(), &model_url).await;
+
+    for asked in 1..=5 {
+        model.push(Scripted::Late(answer(text("Hello."), 1)));
+        worker.prompt("a1", json!({"text": "Say hello."})).await;
+        eventually("the model is asked", || async { model.asked() == asked }).await;
+        eventually("the turn ends", || async { worker.idle("a1").await }).await;
+    }
+    assert_eq!(model.connections.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

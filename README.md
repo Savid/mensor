@@ -305,7 +305,9 @@ about 20 minutes in all. One that keeps writing is never cut off. If its
 server is known to send a sign of life while it loads a model or reads a
 long prompt, set `--silence-timeout` a little above how often: with `75`,
 one that has gone silent takes two and a half minutes in all, and one whose
-server still sends those the 20. Connecting may take 10 seconds.
+server still sends those the 20. Above `600` it is the limit for both: one
+that sends only signs of life is waited for that long too. Connecting may
+take 10 seconds.
 
 A model that is busy, overloaded or unreachable (408, 409, 429, 5xx, a
 lost connection) is asked again up to four times within the request, after
