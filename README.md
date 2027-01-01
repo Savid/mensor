@@ -435,10 +435,12 @@ directly and the Cloudflare worker reuses them unchanged.
 
 The harnesses are programs of their own, in `harnesses/`, built with
 `make build-harnesses` (at `target/harness`). None depends on mensor's crates.
+[harness-kit](harnesses/kit) has what they share: the contract,
+[HARNESS.md](harnesses/kit/HARNESS.md), the daemon, the CLI and the
+conformance checker.
 
 | Harness | Drives |
 | --- | --- |
-| [harness-kit](harnesses/kit) | The contract, [HARNESS.md](harnesses/kit/HARNESS.md), and the daemon, CLI and conformance checker every harness shares |
 | [tty-harness](harnesses/tty) | Any program in a pseudo-terminal |
 | [watch-harness](harnesses/watch) | Several commands at once, such as services, log followers and probes: one timeline, and a wait for the first line that matters |
 | [android-harness](harnesses/android) | An Android device's screen, from the device itself: `make build-android` |

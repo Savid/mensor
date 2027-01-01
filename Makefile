@@ -2,7 +2,7 @@
 
 .PHONY: help
 help: ## List the targets
-	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-17s %s\n", $$1, $$2}'
+	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-19s %s\n", $$1, $$2}'
 
 # The harnesses that build on a Mac, with the libraries they share. The others use what only Linux has.
 MAC_HARNESSES := -p harness-kit -p tty-harness -p desktop-harness -p agent-harness -p browser-harness -p amp-harness -p minds-client -p mind-harness
