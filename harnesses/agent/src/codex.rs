@@ -216,6 +216,7 @@ impl Agent for Codex {
                     files,
                     tool,
                     input,
+                    more: None,
                     starts,
                 })
             }
@@ -226,6 +227,7 @@ impl Agent for Codex {
                 id,
                 tool,
                 result,
+                more: None,
                 failed: false,
             }),
             "Stop" | "SubagentStop" => Event::Over {

@@ -281,6 +281,8 @@ pub(crate) struct Done {
     pub(crate) does: Does,
     pub(crate) tool: String,
     pub(crate) result: Value,
+    /// What else came of it, if the result is only its text.
+    pub(crate) more: Option<String>,
     pub(crate) failed: bool,
     pub(crate) did: Option<Did>,
     /// What it began that goes on by itself.
@@ -298,6 +300,8 @@ pub(crate) struct Call {
     /// The agent's own name for it.
     pub(crate) tool: String,
     pub(crate) input: Value,
+    /// What else it is given, if the input is only its text.
+    pub(crate) more: Option<String>,
     /// The helper that it starts, if it is to start one.
     pub(crate) starts: Option<Start>,
 }

@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::*;
+use crate::agent::unseen;
 use crate::claude::Claude;
 use crate::codex::Codex;
 use crate::questions::{self, Kind};
@@ -526,6 +527,30 @@ fn a_step_says_what_it_does_and_to_what() {
         assert_eq!(step["subject"].as_str().unwrap_or_default(), subject);
         let files = json!(["a b.rs", "c.rs", "d", "e"]);
         assert_eq!(step["files"] == files, does == "change", "{step}");
+    }
+}
+
+/// It is one line on a person's terminal, which acts on none of what a command says or printed.
+#[test]
+fn a_step_is_told_with_nothing_that_a_terminal_acts_on() {
+    for (agent, answer) in [
+        (
+            &Codex as &'static dyn Agent,
+            json!("a\n\tb\u{1b}[2J\u{202e}"),
+        ),
+        (
+            &Claude,
+            json!({"stdout": "a\n\tb\u{1b}[2J\u{202e}", "stderr": "", "state": "\u{200b}"}),
+        ),
+    ] {
+        let mut t = Told::by(agent);
+        let run = json!({"command": "printf '\u{1b}]0;x\u{7}'"});
+        let call = t.begin("Bash", &run, &json!({}));
+        t.done(&call, &answer, &json!({}));
+        let line = t.thread.steps.back().unwrap().to_string();
+        let told = r"Bash printf '\u{1b}]0;x\u{7}' [done] a b\u{1b}[2J\u{202e}";
+        assert!(line.starts_with(told), "{line}");
+        assert!(!line.contains(unseen), "{line:?}");
     }
 }
 

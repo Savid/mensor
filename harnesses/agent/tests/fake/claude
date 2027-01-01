@@ -5,7 +5,8 @@ message says what its agent does.
 
 Only from its docs: that a hook can answer for a plan, that `onFailure` denies, StopFailure for other errors than an unknown
 model, and the mode that asks for nothing but what is dangerous. By the account of a person who answered its warning: that
-the arrow keys move the mark there. Assumed: that a helper may be gone with no hook that tells."""
+the arrow keys move the mark there. Assumed: that a helper may be gone with no hook that tells, and how a hook is told of a
+long output, by its names in the real one."""
 import json, os, re, signal, subprocess, sys, termios, threading, time, tty, uuid
 
 argv, fake = sys.argv[1:], os.environ.get("FAKE_SAYS", "")
@@ -100,7 +101,10 @@ def bash(command, who={}):
     if run.returncode:
         hook("PostToolUseFailure", **call, error=f"Exit code {run.returncode}\n{out}", is_interrupt=False, **who)
     else:
-        hook("PostToolUse", **call, tool_response={"stdout": out, "stderr": "", "interrupted": False}, **who)
+        said = {"stdout": out[:30_000], "stderr": "", "interrupted": False}
+        if len(out) > 30_000:
+            said |= {"persistedOutputPath": "/fake/out.txt", "persistedOutputSize": len(out)}
+        hook("PostToolUse", **call, tool_response=said, **who)
     return out
 
 
@@ -175,6 +179,10 @@ def agent(prompt):
         return rest
     if word == "Run":
         return bash(rest)
+    if word == "Edit":
+        call, _ = begin("Edit", {"file_path": "/fake/a.txt", "old_string": "one\n", "new_string": "two", "replace_all": True})
+        hook("PostToolUse", **call, tool_response={"filePath": "/fake/a.txt"})
+        return "edited"
     if word == "Listen":
         bash("sleep 3")
         with lock:

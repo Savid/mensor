@@ -137,6 +137,27 @@ fn a_thread_of_claude_has_settled_once_its_helpers_have() {
 }
 
 #[test]
+fn commands_and_edits_are_text_and_what_else_they_say_stands_beside_it() {
+    let s = session("");
+    s.start("Run seq 10000");
+    s.wait();
+    let more = r#"{"persistedOutputPath":"/fake/out.txt","persistedOutputSize":48893}"#;
+    let step = s.read()["facts"]["steps"][0].clone();
+    assert_eq!(step["more"], more, "{step}");
+    let done = json!({"kind": "step", "state": "done", "more": more});
+    let record = s.record(200_000);
+    let [cut] = &those(&record, &done)[..] else {
+        panic!("{record:?}")
+    };
+    assert!(cut["result"].as_str().unwrap().starts_with("1\n2\n"));
+    s.send("Edit");
+    s.wait();
+    let edit = json!({"kind": "step", "state": "running", "files": ["/fake/a.txt"],
+        "input": "*** Edit: /fake/a.txt\n-one\n-\n+two", "more": r#"{"replace_all":true}"#});
+    assert_eq!(those(&s.record(200_000), &edit).len(), 1);
+}
+
+#[test]
 fn a_command_that_failed_and_a_turn_that_was_interrupted_are_told_by_hooks() {
     let s = session("");
     s.start("Run echo no; exit 3");
