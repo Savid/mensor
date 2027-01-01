@@ -1518,7 +1518,8 @@ fn under(
 /// The threads of which it cannot be told whose they are, and why.
 fn listed(unsure: &Unsure) -> String {
     let each = unsure.iter().map(|(id, why)| format!("{id} ({why})"));
-    format!("whose is {}", each.collect::<Vec<_>>().join(", "))
+    let each: Vec<_> = each.collect();
+    format!("it cannot be told whose these are: {}", each.join(", "))
 }
 
 /// Notes in `trace` the working threads that the policy's most at once does not count.

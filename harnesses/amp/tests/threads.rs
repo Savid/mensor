@@ -1207,7 +1207,11 @@ fn a_working_thread_that_cannot_be_read_is_named_and_neither_done_nor_in_the_way
         // It may be anyone's: a start goes on without it, and says so.
         let reply = start(&mut amp, "b");
         assert_eq!(reason(&reply), "done", "{reply}");
-        assert!(reply["trace"].to_string().contains("T-child"), "{reply}");
+        let trace = reply["trace"].to_string();
+        assert!(
+            trace.contains("cannot be told whose these are: T-child ("),
+            "{trace}"
+        );
     }
 }
 
