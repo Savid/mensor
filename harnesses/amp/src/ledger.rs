@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::state::State;
+
 const FILE: &str = "ledger.json";
 /// The most threads kept; past it, settled ones go.
 const KEPT: usize = 200;
@@ -51,7 +53,7 @@ pub struct Entry {
     /// Follow-ups sent.
     pub sends: u32,
     /// The last state seen: `starting` until the agent first reports, then the API's.
-    pub state: String,
+    pub state: State,
     /// When `state` was seen.
     pub seen: u64,
     /// Whether its turn on the last message sent is over: the thread is waiting for the caller.
@@ -139,7 +141,7 @@ impl Ledger {
         self.threads
             .iter()
             .filter(|e| {
-                e.started / 86_400_000 == day && e.state != crate::GONE && e.under.is_none()
+                e.started / 86_400_000 == day && e.state != State::Gone && e.under.is_none()
             })
             .count()
     }

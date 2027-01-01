@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use harness_kit::curl::{self, ANSWER_MAX, Curl};
 use serde_json::{Value, json};
 
+use crate::state::State;
+
 /// A request that may be sent again is, this many more times, this far apart.
 pub(crate) const RETRIES: u32 = 2;
 const RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -89,7 +91,7 @@ pub struct Meta {
     /// Its id, `T-…`.
     pub id: String,
     /// `working`, `idle`, `awaiting_approval` or `error`; `None` until the agent first reports.
-    pub state: Option<String>,
+    pub state: Option<State>,
     /// When the agent reported `state`, in ms since the epoch.
     pub state_at: Option<u64>,
     /// When the thread was created, in ms since the epoch.
@@ -114,7 +116,7 @@ impl Meta {
         };
         Some(Meta {
             id: value["id"].as_str().filter(|s| !s.is_empty())?.to_owned(),
-            state: state["state"].as_str().map(str::to_owned),
+            state: state["state"].as_str().map(State::from),
             state_at: state["updatedAt"].as_str().and_then(crate::time::parse),
             created: value["createdAt"].as_str().and_then(crate::time::parse),
             updated: value["updatedAt"].as_str().and_then(crate::time::parse),
@@ -132,7 +134,7 @@ impl Meta {
 /// What a thread's agent last reported.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Turn {
-    pub state: String,
+    pub state: State,
     /// When, in ms since the epoch.
     pub at: u64,
 }
@@ -140,7 +142,7 @@ pub(crate) struct Turn {
 impl Turn {
     /// Whether the turn has not ended.
     pub(crate) fn works(&self) -> bool {
-        !matches!(self.state.as_str(), "idle" | "error")
+        !matches!(self.state, State::Idle | State::Error)
     }
 }
 

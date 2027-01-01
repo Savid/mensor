@@ -4,10 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
+use crate::LOOKUP_PAGES;
 use crate::api::{Api, Failure, Meta, RETRIES, Turn};
 use crate::halt::Pace;
+use crate::state::State;
 use crate::time;
-use crate::{LOOKUP_PAGES, STARTING};
 
 /// How long a thread that has never reported is taken to be starting. After that it will not.
 const START_MS: u64 = 600_000;
@@ -85,8 +86,13 @@ impl Tree {
                 for meta in list.items {
                     let new = meta.created.filter(|at| now.abs_diff(*at) < START_MS);
                     if let (None, Some(at)) = (&meta.state, new) {
-                        let state = STARTING.to_owned();
-                        self.starting.insert(meta.id.clone(), Turn { state, at });
+                        self.starting.insert(
+                            meta.id.clone(),
+                            Turn {
+                                state: State::Starting,
+                                at,
+                            },
+                        );
                     }
                     self.note(meta);
                 }
@@ -100,7 +106,7 @@ impl Tree {
         }
         let quiet = pace.quiet.as_millis();
         live.retain(|_, turn| {
-            turn.works() || turn.state == "idle" && u128::from(now.abs_diff(turn.at)) < quiet
+            turn.works() || turn.state == State::Idle && u128::from(now.abs_diff(turn.at)) < quiet
         });
         self.learn(api, live.keys(), brief());
         (live, unsure)

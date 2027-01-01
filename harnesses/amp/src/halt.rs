@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use harness_kit::caller;
 
+use crate::SKEW_MS;
 use crate::api::{Api, Failure, LIVE, Turn};
+use crate::state::State;
 use crate::tree::{Tree, Unsure, Whose};
-use crate::{SKEW_MS, STARTING};
 
 /// How the harness looks at what works.
 pub(crate) const PACE: Pace = Pace {
@@ -171,7 +172,7 @@ impl Halt {
                 self.unresolved = unsure;
                 for (id, turn) in live.iter().filter(|(_, turn)| turn.works()) {
                     match tree.whose(id, |at| targets.contains(at)) {
-                        Whose::Ours(..) if turn.state == STARTING => {
+                        Whose::Ours(..) if turn.state == State::Starting => {
                             self.working.insert(id.clone(), "it is starting".to_owned());
                         }
                         Whose::Ours(_, depth) => found.push((depth, id.clone(), turn.at)),
