@@ -137,7 +137,7 @@ that of the last entry: read until `next` is past it, and later on from there.
 | `kind` | Fields |
 |---|---|
 | `turn` | `state`: `working` as it begins, with the `prompt` if one began it or came into it, then once `idle` with the `reply`, `error` with the `error`, or `interrupted`. One that had just ended by itself as it was interrupted has an `idle` with its `reply` after that |
-| `step` | `step` (an id), `tool`, and `state`: `running` with what it `does`, its `subject` or `files` and the `input`, then `done` with the `result`. One that failed or was cut short has no second entry |
+| `step` | `step` (an id), `tool`, what it `does`, and `state`: `running` with its `subject` or `files` and the `input`, then `done` with the `result`. One that failed or was cut short has no second entry |
 | `question` | `question` (its id), and `state`: `open` with what it `asks` and `until_ms`, then `answered` with the `answers`, or `unanswered` with `why` |
 | `helper` | what is known of a helper under the thread, as it starts and whenever that is more: `type`, `under`, `name`, `task` |
 | `lost` | none: it could not be written, as on a full disk, which the thread itself goes on through |

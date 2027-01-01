@@ -10,7 +10,7 @@ use harness_kit::reply::{cap, clip};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::agent::{Agent, Call, Did, Does, Event, Heard, Options, Shown};
+use crate::agent::{Agent, Call, Does, Done, Event, Heard, Options, Shown};
 use crate::helpers::{Helper, Helpers};
 use crate::questions::{Answer, Open, Questions};
 use crate::record::Record;
@@ -333,7 +333,7 @@ impl Thread {
         };
         // A helper's start is told once, but its end after each task.
         if let Some(id) = who {
-            if !matches!(event, Event::Stepped { .. }) {
+            if !matches!(event, Event::Stepped(_)) {
                 let starts = matches!(event, Event::Starts);
                 let helper = Helper::new(id, kind, turn, is_beside);
                 let began_so = self.helpers.at_work(helper, starts);
@@ -364,12 +364,7 @@ impl Thread {
         match event {
             Event::Prompt(_) | Event::Starts => {}
             Event::Step(call) => self.step(who, &by, call),
-            Event::Stepped {
-                id,
-                tool,
-                result,
-                did,
-            } => self.stepped(who, &by, &id, &tool, &result, did),
+            Event::Stepped(done) => self.stepped(who, &by, done),
             Event::Asks(mut questions) => {
                 for one in &mut questions {
                     one.text = whole(&one.text);
@@ -470,26 +465,21 @@ impl Thread {
     }
 
     /// Takes that a step is done, and what it `did` to a helper.
-    fn stepped(
-        &mut self,
-        who: Option<&str>,
-        by: &str,
-        id: &str,
-        tool: &str,
-        result: &Value,
-        did: Option<Did>,
-    ) {
-        let result = plain(result);
+    fn stepped(&mut self, who: Option<&str>, by: &str, done: Done) {
+        let result = plain(&done.result);
         self.note(
             who,
-            json!({"kind": "step", "step": id, "tool": tool, "state": "done", "result": whole(&result)}),
+            json!({"kind": "step", "step": done.id, "tool": done.tool, "does": done.does, "state": "done", "result": whole(&result)}),
         );
-        if let Some(step) = self.steps.iter_mut().find(|s| s.id == id) {
+        if let Some(step) = self.steps.iter_mut().find(|s| s.id == done.id) {
             step.state = "done";
             step.result = end(&result);
         }
         let agent = self.agent;
-        if let Some(id) = did.and_then(|did| self.helpers.answered(agent, who, by, id, did)) {
+        if let Some(id) = done
+            .did
+            .and_then(|did| self.helpers.answered(agent, who, by, &done.id, did))
+        {
             self.rest(&id, State::Interrupted, "");
         }
     }

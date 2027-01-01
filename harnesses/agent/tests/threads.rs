@@ -380,7 +380,8 @@ fn the_record_holds_every_step_whole_and_in_order() {
     let entries = s.record(5000);
     let numbers: Vec<_> = entries.iter().map(|e| e["n"].as_u64().unwrap()).collect();
     assert!(numbers.into_iter().eq(1..=entries.len() as u64));
-    let done = those(&entries, &json!({"kind": "step", "state": "done"}));
+    let done = json!({"kind": "step", "state": "done", "does": "command"});
+    let done = those(&entries, &done);
     assert_eq!(done.len(), 121);
     for (at, step) in done[..120].iter().enumerate() {
         assert_eq!(step["result"], format!("{at}\n"));
