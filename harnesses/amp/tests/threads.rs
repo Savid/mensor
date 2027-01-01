@@ -33,7 +33,7 @@ fn open(dir: &Path, fake: &Fake, policy: Value) -> Amp {
     let policy = Amp::policy_spec().check(policy).unwrap();
     Amp::connect(dir, &policy, Some(KEY.to_owned()))
         .unwrap()
-        .with_quiet(Duration::from_millis(300))
+        .with_pace(Duration::from_millis(300), Duration::from_millis(900))
 }
 
 fn policy() -> Value {
@@ -1087,7 +1087,7 @@ fn an_interrupt_that_fails_or_hangs_leaves_the_others_theirs_and_is_sent_again_w
 fn a_halt_too_short_to_tell_that_all_are_idle_says_so_and_asks_for_more_time() {
     let (fake, _dir, amp, root) = begun();
     // As outside of tests.
-    let mut amp = amp.with_quiet(Duration::from_secs(10));
+    let mut amp = amp.with_pace(Duration::from_secs(10), Duration::from_secs(3));
     fake.report(&root, "idle", &fake::now());
     for timeout in [1000, 2200, 4500] {
         let input = json!({"thread": root, "timeout_ms": timeout});
@@ -1125,6 +1125,17 @@ fn a_halt_stops_the_thread_named_though_what_works_is_never_answered() {
     let reply = halt_briefly(&mut amp, &root);
     assert_eq!(interrupts(&fake), [root.as_str()], "{reply}");
     assert_eq!(reason(&reply), "changed", "{reply}");
+}
+
+#[test]
+fn a_halt_ends_though_what_works_is_answered_late_every_time() {
+    let (fake, _dir, amp, root) = begun();
+    let mut amp = amp.with_pace(Duration::from_millis(1500), Duration::from_millis(300));
+    fake.report(&root, "working", &fake::now());
+    fake.state().delay = Some(("GET /user/threads/events", Duration::from_millis(600)));
+    let input = json!({"thread": root, "timeout_ms": 8000});
+    let reply = run(&mut amp, "thread_halt", input);
+    assert_eq!(reason(&reply), "done", "{reply}");
 }
 
 #[test]
@@ -1290,7 +1301,7 @@ fn a_lookup_or_a_list_with_no_answer_keeps_no_helper_from_its_interrupt() {
     for route in ["GET /T-a/metadata", "GET /user/threads"] {
         let (fake, _dir, amp, root) = begun();
         // Either may then take longer than the halt has.
-        let mut amp = amp.with_quiet(Duration::from_secs(1));
+        let mut amp = amp.with_pace(Duration::from_secs(1), Duration::from_secs(3));
         fake.report(&root, "idle", &fake::now());
         let [mut own, _] = strangers();
         own.id = "T-a".into();

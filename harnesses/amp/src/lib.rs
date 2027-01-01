@@ -298,14 +298,14 @@ impl Amp {
         self
     }
 
-    /// The same harness taking a halt for over after `quiet`, for tests.
+    /// The same harness taking a halt for over after `quiet`, and for blind at first after `ask`, for tests.
     #[doc(hidden)]
     #[must_use]
-    pub fn with_quiet(mut self, quiet: Duration) -> Amp {
+    pub fn with_pace(mut self, quiet: Duration, ask: Duration) -> Amp {
         self.pace = Pace {
             pause: quiet / 5,
             quiet,
-            ask: quiet * 3,
+            ask,
             interrupt: quiet * 3,
         };
         self

@@ -159,11 +159,15 @@ impl Halt {
         until: Instant,
     ) {
         let mut found = Vec::new();
-        // Asked once, as it looks again anyway, and so that time is left to act. Once those named were sent an interrupt
-        // unseen, a slow answer keeps nothing running.
-        let most = if self.blind.is_some() { LIVE } else { pace.ask };
-        let left = until.saturating_duration_since(Instant::now());
-        match api.live(Instant::now() + most.min(left / 2), 0) {
+        // Asked once, as it looks again anyway. The first time it must leave time to interrupt those named unseen. After
+        // that a slow answer keeps nothing running, and is better than none: each look without one starts `quiet` anew.
+        let now = Instant::now();
+        let most = if self.seen || self.blind.is_some() {
+            LIVE
+        } else {
+            pace.ask.min(until.saturating_duration_since(now) / 2)
+        };
+        match api.live(until.min(now + most), 0) {
             Ok(live) => {
                 let (live, unsure) = tree.complete(live, api, pace, until);
                 self.seen = true;
