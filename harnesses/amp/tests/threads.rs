@@ -1645,6 +1645,7 @@ fn a_thread_is_not_done_while_one_it_started_works() {
 #[test]
 fn a_failed_thread_is_not_done_while_one_it_started_works() {
     let (fake, _dir, mut amp, root) = begun();
+    fake.state().thread(&root).body["error"] = json!("out of memory");
     fake.report(&root, "error", &fake::now());
     fake.state().threads.push(child(&root, "T-child"));
     let wait = |amp: &mut Amp| run(amp, "thread_wait", json!({"timeout_ms": 1000}));
@@ -1652,6 +1653,8 @@ fn a_failed_thread_is_not_done_while_one_it_started_works() {
     assert_eq!(reason(&reply), "bound", "{reply}");
     let fact = &reply["facts"]["threads"][0];
     assert_eq!(fact["state"]["value"], "helpers_working", "{reply}");
+    assert_eq!(fact["error"], "out of memory", "{reply}");
+    assert!(view(&reply).contains("failed: out of memory"), "{reply}");
 
     fake.state().threads.retain(|t| t.id != "T-child");
     let reply = wait(&mut amp);

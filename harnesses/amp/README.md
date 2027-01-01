@@ -117,7 +117,8 @@ successful send advances the number.
 
 An agent can start threads of its own. Its turn ends while they work, and the report of each wakes it. So a thread
 settles only when nothing under it works, is starting, or ended a turn within the last 10 s, by this machine's clock.
-Until then its state is `helpers_working`, archived or not. One of them that waits for approval ends a wait once.
+Until then its state is `helpers_working`, archived or not, with its `error` if it failed. One of them that waits for
+approval ends a wait once.
 
 `thread_read`, `thread_send`, `thread_wait` and `thread_halt` take such a thread too: one whose `parentThreadID` leads,
 over any number of threads, to one in the ledger. Every other thread of the account is refused, as is one under a thread

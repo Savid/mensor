@@ -1114,6 +1114,11 @@ longer timeout_ms",
     reply.view(view).facts(&facts)
 }
 
+/// One line on why a thread failed.
+fn failed(thread: &str, error: &str) -> String {
+    format!("{thread} failed: {}", story::line(error))
+}
+
 /// The status lines, then each thread's answer under its id.
 fn shown(status: &[String], answers: &[(&str, &Look)]) -> String {
     let mut view = status.join("\n");
@@ -1125,7 +1130,7 @@ fn shown(status: &[String], answers: &[(&str, &Look)]) -> String {
             );
         }
         if !look.error.is_empty() {
-            let _ = write!(view, "\n{thread} failed: {}", story::line(&look.error));
+            let _ = write!(view, "\n{}", failed(thread, &look.error));
         }
         for helper in &look.helpers {
             let state = if helper.state == State::Idle {

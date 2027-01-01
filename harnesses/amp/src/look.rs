@@ -13,7 +13,7 @@ use crate::ledger::Entry;
 use crate::state::{self, Stand, State};
 use crate::story::Story;
 use crate::tree::{Live, Tree, Unsure, Whose};
-use crate::{Amp, FAILURES, WAIT_MS, chars, gone, line, listed, messages, shown, time};
+use crate::{Amp, FAILURES, WAIT_MS, chars, failed, gone, line, listed, messages, shown, time};
 
 /// One look at a thread.
 #[derive(Default)]
@@ -100,6 +100,7 @@ impl Amp {
                 other => other?,
             };
             look.stand = state::settle(entry, &meta, &tail, time::now());
+            let erred = look.stand.state == State::Error && look.stand.changed;
             if look.stand.settled {
                 if live.is_none() {
                     let now = self.tree.live(&self.api, &self.pace, until);
@@ -117,9 +118,14 @@ impl Amp {
             if look.stand.lost && !meta.archived {
                 tail.missing.clear();
             }
-            if look.stand.state == State::Error && look.stand.changed {
+            let held = look.stand.state == State::HelpersWorking;
+            if erred && (held || look.stand.state == State::Error) {
                 // Why it failed is worth no failure of the look.
                 look.error = (self.api.error(&entry.thread, tail.event, until)).unwrap_or_default();
+                if look.error.is_empty() && held {
+                    // Its state does not say that it failed.
+                    "Amp does not say why".clone_into(&mut look.error);
+                }
             }
             look.tell(&mut tail, chars);
             self.dirty |= entry.follow(tail.missing, tail.after, tail.cursor);
@@ -216,7 +222,7 @@ impl Amp {
             Ok(targets) => targets,
             Err(failure) => return Amp::failed(&failure),
         };
-        let mut prompters = BTreeMap::new();
+        let (mut prompters, mut errors) = (BTreeMap::new(), BTreeMap::new());
         let mut failures = 0;
         let mut round = 0u32;
         loop {
@@ -233,6 +239,7 @@ impl Amp {
                         if let Some(prompter) = &look.prompter {
                             prompters.insert(at, prompter.clone());
                         }
+                        errors.insert(at, look.error.clone());
                         if failures == 0 && self.undecided(at, &look) {
                             failed = Some(Failure::Unreached(listed(&look.unresolved)));
                         } else if look.stand.settled || look.stand.changed {
@@ -283,14 +290,14 @@ impl Amp {
             if !stops.is_empty() {
                 let after = began.elapsed().as_millis();
                 trace.push("settled", &format!("after {after} ms, {round} looks"));
-                return self.answer(&targets, &stops, &prompters, since, trace);
+                return self.answer(&targets, &stops, &prompters, &errors, since, trace);
             }
             if let Some(reply) = fatal.or(limited) {
                 return reply.trace(trace);
             }
             let left = until.saturating_duration_since(Instant::now());
             if late || left.is_zero() {
-                return self.answer(&targets, &[], &prompters, since, trace);
+                return self.answer(&targets, &[], &prompters, &errors, since, trace);
             }
             // Amp reports a thread's state up to about ten seconds late: look often at first, then less; and back
             // off while it cannot be reached.
@@ -307,7 +314,7 @@ impl Amp {
                 }
             };
             if caller::wait(pause.min(left)) {
-                return self.answer(&targets, &[], &prompters, since, trace);
+                return self.answer(&targets, &[], &prompters, &errors, since, trace);
             }
         }
     }
@@ -317,6 +324,7 @@ impl Amp {
         targets: &[usize],
         stops: &[(usize, Look)],
         prompters: &BTreeMap<usize, String>,
+        errors: &BTreeMap<usize, String>,
         since: u64,
         trace: Trace,
     ) -> Reply {
@@ -337,6 +345,9 @@ impl Amp {
             if let Some(look) = stop {
                 fact = fact.with(look);
                 answers.push((entry.thread.as_str(), look));
+            } else if let Some(error) = errors.get(&at).filter(|e| !e.is_empty()) {
+                fact.error = error;
+                status.push(failed(&entry.thread, error));
             }
             seen.push(fact);
         }
