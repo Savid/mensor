@@ -43,6 +43,10 @@ pub(super) fn policy() -> Spec {
         "no_images",
         "Forbid screenshots and coordinate or keyboard input.",
     ))
+    .field(Field::flag(
+        "system_windows",
+        "macOS only. Work macOS's own permission windows, notifications and System Settings like any other window. By default they are left to a person.",
+    ))
     .field(Field::texts(
         "allow",
         "Linux only. Restrict to these exact AT-SPI app names. Disables screenshots and raw input.",

@@ -74,6 +74,13 @@ can start a terminal and run commands.
   of macOS that is not known to ask nothing, so a new kind of prompt is not
   answered. That goes for notifications and for widgets of Notification Center
   too. A prompt an application draws itself is not recognised.
+  With **`system_windows`** in the policy both of these points are off: clicks and
+  keys go to macOS's permission windows, notifications and System Settings as to
+  any other window. Whoever steers the harness can then give any program on this
+  Mac, itself too, access to files, the camera or the screen, and so can a page
+  or a file that talks it into that. Answers name the window in `system_panel`,
+  with `human_action_required` where it may want a password or a finger: nothing
+  is typed into a password field.
 - **System Settings** can be opened and read, but takes no input, on any page:
   it could switch permissions on. A click counts for the window that macOS would
   give it to: an overlay that lets clicks through hides nothing, and another

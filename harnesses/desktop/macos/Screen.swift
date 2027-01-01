@@ -345,8 +345,8 @@ extension Desktop {
         if ["key", "page"].contains(cmd), !focused() { return try await changed() }
         let live = try surface()
         let rows = try live.checked()
-        if !typing { try Protected.check(at: previous.point(args)) }
-        else if let front = previous.front { try Protected.check(front.pid) }
+        if !typing { try protected.check(at: previous.point(args)) }
+        else if let front = previous.front { try protected.check(front.pid) }
         guard .now < requestDeadline, !gone() else {
             return reply(["input_sent": false], "bound", "Nobody waits any more, or the deadline was reached. No input sent.")
         }
@@ -390,7 +390,7 @@ extension Desktop {
                     if index > 0 {
                         guard let latest = try? surface(), let rows = try? latest.checked(),
                               foreground(rows) == previous.front, regularOwner == previous.desktopOwner,
-                              (try? latest.stack.covering(pt)) == stack, (try? Protected.check(at: pt)) != nil,
+                              (try? latest.stack.covering(pt)) == stack, (try? protected.check(at: pt)) != nil,
                               !gone() else {
                             return reply(["sent": cmd, "button": button, "double": false], "changed",
                                          "Target changed after first click. Second click withheld.")
