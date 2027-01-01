@@ -3,6 +3,7 @@
 
 use std::cell::OnceCell;
 use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -582,16 +583,108 @@ fn a_message_of_the_user_s_own_in_the_window_is_left_alone() {
 }
 
 #[test]
+fn a_session_opened_again_goes_on_with_its_threads_and_keeps_none_of_their_words() {
+    let s = Session::new();
+    s.start("Ask");
+    let (asked, _) = s.asked();
+    s.answer(&asked, &["a secret", "x"]);
+    s.past_question();
+    let last = s.record(20_000).len();
+    s.ask("stop", json!({}));
+    let dir = s.folder().join(".it's a session");
+    sh(
+        "! grep -rq -e Ask -e secret \"$1\"",
+        dir.to_str().unwrap(),
+        &dir,
+    );
+    let kept = std::fs::metadata(dir.join("threads.json")).unwrap();
+    assert_eq!(kept.permissions().mode() & 0o777, 0o600);
+
+    let listed = s.ask("threads", json!({}));
+    assert_eq!(state(&listed), "ended", "{listed}");
+    assert_eq!(
+        listed["facts"]["threads"][0]["thread"],
+        *s.thread.get().unwrap()
+    );
+    assert!(listed["facts"]["threads"][0]["terminal"].is_null());
+    let wait = s.ask("thread_wait", json!({}));
+    assert!(detail(&wait).contains("`thread_send` goes on"), "{wait}");
+    assert_eq!(reason(&s.send("Ask")), "done");
+    let (again, _) = s.asked();
+    assert_ne!(asked, again);
+    s.answer(&again, &["blue", "x"]);
+    s.past_question();
+    // Whoever had the last entry asks for those after it.
+    let page = s.ask(
+        "thread_record",
+        json!({"thread": s.thread.get(), "from": last + 1}),
+    );
+    let first = page["facts"]["first"].as_u64().unwrap();
+    let entries = page["facts"]["entries"].as_array().unwrap();
+    assert!(first > 1_000_000_000, "{page}");
+    assert_eq!(entries[0]["prompt"], "Ask");
+    let numbers: Vec<_> = entries
+        .iter()
+        .map(|entry| entry["n"].as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        numbers,
+        (first..first + numbers.len() as u64).collect::<Vec<_>>()
+    );
+    assert!(view(&page).contains("not here any more"));
+}
+
+#[test]
+fn a_thread_that_codex_has_no_longer_is_said_to_be_gone() {
+    let s = Session::new();
+    s.start("Echo x");
+    s.wait();
+    s.ask("stop", json!({}));
+    std::fs::remove_file(s.folder().join(s.thread.get().unwrap().as_str().unwrap())).unwrap();
+    let sent = s.send("Echo two");
+    assert_eq!(reason(&sent), "error", "{sent}");
+    assert!(detail(&sent).contains("No saved session found"), "{sent}");
+    assert_eq!(state(&s.ask("threads", json!({}))), "ended");
+}
+
+/// As another version of the harness may have left them.
+#[test]
+fn a_thread_this_version_cannot_go_on_with_holds_up_no_other() {
+    let s = Session::new();
+    s.start("Echo x");
+    s.wait();
+    s.ask("stop", json!({}));
+    let path = s.folder().join(".it's a session/threads.json");
+    let mut list: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for (id, agent, option) in [("one", "another", "model=x"), ("two", "codex", "mood=x")] {
+        let kept = json!({"agent": agent, "thread": id, "folder": "/", "options": [option]});
+        list["threads"].as_array_mut().unwrap().push(kept);
+    }
+    std::fs::write(&path, list.to_string()).unwrap();
+    let listed = s.ask("threads", json!({}));
+    let listed = listed["facts"]["threads"].as_array().unwrap();
+    for (id, why) in [
+        ("one", "no agent \"another\""),
+        ("two", "no option of Codex"),
+    ] {
+        let one = listed.iter().find(|one| one["thread"] == id).unwrap();
+        assert!(one["unusable"].as_str().unwrap().contains(why), "{one}");
+        let sent = s.ask("thread_send", json!({"thread": id, "text": "Echo x"}));
+        assert_eq!(reason(&sent), "refused");
+        assert!(detail(&sent).contains(why), "{sent}");
+    }
+    assert_eq!(listed.len(), 3);
+    assert_eq!(reason(&s.send("Echo two")), "done");
+}
+
+#[test]
 fn a_session_leaves_no_terminal_s_folder() {
     let s = Session::new();
     s.start("Echo x");
     s.ask("stop", json!({}));
     let left = std::fs::read_dir(s.folder().join(".it's a session")).unwrap();
     let left: Vec<_> = left.map(|file| file.unwrap().file_name()).collect();
-    assert!(
-        !(left.iter()).any(|name| name.to_str().unwrap().starts_with('t')),
-        "{left:?}"
-    );
+    assert!(!left.iter().any(|name| name == "tty"), "{left:?}");
 }
 
 /// A reply gives ten at most.

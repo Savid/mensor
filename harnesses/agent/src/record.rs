@@ -40,21 +40,29 @@ impl Log {
 #[derive(Debug)]
 pub(crate) struct Record {
     log: Log,
+    /// The number that they come after: those up to it went with an earlier daemon, or never were.
+    before: usize,
     /// Where each is in the log, and its bytes: none if it could not be written.
     entries: Vec<(u64, usize)>,
 }
 
 impl Record {
-    pub(crate) fn new(log: Log) -> Record {
+    pub(crate) fn new(log: Log, before: usize) -> Record {
         Record {
             log,
+            before,
             entries: Vec::new(),
         }
     }
 
-    /// The number of the last entry; the first is 1.
+    /// The number of the first entry, which there may not be yet.
+    pub(crate) fn first(&self) -> usize {
+        self.before + 1
+    }
+
+    /// The number of the last entry.
     pub(crate) fn last(&self) -> usize {
-        self.entries.len()
+        self.before + self.entries.len()
     }
 
     /// Adds `entry`, with its number and the time.
@@ -69,16 +77,17 @@ impl Record {
         self.entries.push((at, written.map_or(0, |()| text.len())));
     }
 
-    /// The entries after number `after`, of at most `most` bytes unless the first alone has more.
-    pub(crate) fn page(&self, after: usize, most: usize) -> io::Result<Vec<Value>> {
+    /// The entries from number `from` on, of at most `most` bytes unless the first alone has more.
+    pub(crate) fn page(&self, from: usize, most: usize) -> io::Result<Vec<Value>> {
         let (mut page, mut bytes) = (Vec::new(), 0);
-        for (number, &(at, len)) in self.entries.iter().enumerate().skip(after) {
+        let entries = (self.first()..).zip(&self.entries);
+        for (number, &(at, len)) in entries.skip(from.saturating_sub(self.first())) {
             bytes += len;
             if bytes > most && !page.is_empty() {
                 break;
             }
             if len == 0 {
-                page.push(json!({"n": number + 1, "kind": "lost"}));
+                page.push(json!({"n": number, "kind": "lost"}));
                 continue;
             }
             let mut text = vec![0; len];

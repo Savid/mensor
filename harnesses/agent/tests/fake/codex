@@ -13,6 +13,8 @@ if argv == ["--version"]:
     sys.exit(print("codex-cli " + os.environ.get("FAKE_VERSION", "0.180.0")))
 if argv == ["login", "status"]:
     sys.exit("Not logged in" if os.environ.get("FAKE_LOGIN") == "none" else print("API key configured - sk-***x", file=sys.stderr))
+if "resume" in argv and not os.path.exists(argv[argv.index("resume") + 1]):
+    sys.exit("ERROR: No saved session found with ID " + argv[argv.index("resume") + 1])
 settings = {}
 for at, arg in enumerate(argv):
     if arg == "-c":
