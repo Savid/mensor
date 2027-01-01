@@ -3,10 +3,11 @@
 real one was seen to in its default mode. With all rights it did the same, by what the harness told of it. The first word of a
 message says what its agent does.
 
-Only from its docs: that a hook can answer for a plan, that `onFailure` denies, StopFailure for other errors than an unknown
-model, and the mode that asks for nothing but what is dangerous. By the account of a person who answered its warning: that
-the arrow keys move the mark there. Assumed: that a helper may be gone with no hook that tells, and how a hook is told of a
-long output, by its names in the real one."""
+Only from its docs: that a hook can answer for a plan, that `onFailure` denies, StopFailure for other errors than an
+unknown model, that it offers something at a usage limit, in words made up here, and the mode that asks for nothing but
+what is dangerous. By the account of a person who answered its warning: that the arrow keys move the mark there.
+Assumed: that a helper may be gone with no hook that tells, and how a hook is told of a long output, by its names in the
+real one."""
 import json, os, re, signal, subprocess, sys, termios, threading, time, tty, uuid
 
 argv, fake = sys.argv[1:], os.environ.get("FAKE_SAYS", "")
@@ -214,7 +215,7 @@ def agent(prompt):
         who = start("a task")
 
         def work():
-            bash("sleep 1; echo sub", who)
+            bash(f"sleep {rest or 1}; echo sub", who)
             hook("SubagentStop", last_assistant_message="SUB", background_tasks=list(tasks.values()), **who)
             tasks.pop(who["agent_id"])
             wake(who, "completed")
@@ -230,6 +231,12 @@ def agent(prompt):
     if word == "Lose":
         tasks.pop(start("a task that fails")["agent_id"])
         return "lost"
+    if word == "Limit":
+        at = time.strftime(" · resets %-I:%M%p", time.localtime(time.time() + int(rest))).replace("AM", "am").replace("PM", "pm") if rest else ""
+        hook("StopFailure", error="rate_limit", error_details="429", last_assistant_message="You've hit your session limit" + at)
+        ask(" What do you want to do?\n ❯ Stop and wait for the limit to reset\n   Buy more\n enter to confirm · esc to cancel", lambda: None)
+    if word == "Go":
+        return prompt
     if word == "Window":
         ask(" Sign in to the example server?\n ❯ 1. Yes\n   2. No\n enter to confirm · esc to cancel", lambda: None)
     return "?"

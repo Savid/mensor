@@ -7,10 +7,10 @@ What holds for one agent only, its program's name too, is in its adapter: the tr
 nothing that no agent uses yet. The commands, their descriptions and facts name no agent.
 
 An agent is told by keys and read by its hooks. Its own files are not read: Codex says that their form may change. The
-screen is read only for what no hook tells: that the agent is ready, that a turn ended without an answer, that a helper's
-report started none, that it asks its user something, whether the row for messages is empty, and the effort it runs
-with. Never read an answer off the screen, and never give one there that the agent would save among the user's settings, but
-for a choice that a person made, by `agent_setup_answer`.
+screen is read only for what no hook tells: that the agent is ready, that a turn ended without an answer, that a
+helper's report started none, that it asks its user something, that a usage limit stopped it, whether the row for
+messages is empty, and the effort it runs with. Never read an answer off the screen, and never give one there that the
+agent would save among the user's settings, but for a choice that a person made, by `agent_setup_answer`.
 
 Who started a helper, and its name, are said only where the hooks leave no other possibility. Never guess them, by time or
 order either.
@@ -22,6 +22,8 @@ never leave a question to a window where nobody is.
 What an agent asks before it works is about its user's account, folders and rights. It is answered only by
 `agent_setup_answer`, in a session that is for that alone, with the choice that it is given. Never add a default, a
 timer that answers, a setting or a flag that would skip it.
+
+What an agent offers at a usage limit is about its user's money and account. Never choose anything there, not even to wait.
 
 What a thread does follows from its hooks and from looks at its window, at the time of each: that is decided in
 `src/thread.rs`, and tested there without a terminal. `tests/threads.rs` is for what only the built programs show.
@@ -36,6 +38,7 @@ What a thread does follows from its hooks and from looks at its window, at the t
 | `src/setup.rs` | What an agent asks a person once, before it works |
 | `src/hooks.rs` | The program an agent runs at each hook, and the daemon's side that hears it |
 | `src/thread.rs` | One thread, as its hooks tell of it |
+| `src/reset.rs` | When a usage limit is over, by an agent's words for that |
 | `src/questions.rs` | What is asked, and the hooks that wait for an answer |
 | `src/record.rs` | The numbered entries of all that a thread and its helpers did |
 | `src/list.rs` | What the session's folder keeps of its threads once the daemon has ended |

@@ -34,6 +34,8 @@ pub(crate) struct Screen {
     pub(crate) title: String,
     /// The rows that hold text.
     pub(crate) text: String,
+    /// All of its rows, those without text too.
+    pub(crate) whole: String,
     /// The column of the cursor, from 0.
     pub(crate) column: u64,
 }
@@ -44,6 +46,12 @@ impl Screen {
         let from = self.text.len().saturating_sub(SCREEN);
         &self.text[self.text.ceil_char_boundary(from)..]
     }
+}
+
+/// Those of the `rows` that hold text.
+pub(crate) fn filled(rows: &[&str]) -> String {
+    let rows = rows.iter().copied().filter(|row| !row.is_empty());
+    rows.collect::<Vec<_>>().join("\n")
 }
 
 /// tty-harness: the one beside this program, else the one in `PATH`.
@@ -100,14 +108,15 @@ impl Terminal {
         let reply = self.ask(&json!({"cmd": "look"}), ANSWER)?;
         let facts = &reply["facts"];
         let view = reply["view"].as_str().unwrap_or_default();
-        let rows = view.lines().map(str::trim_end).filter(|l| !l.is_empty());
+        let rows: Vec<_> = view.lines().map(str::trim_end).collect();
         Ok(Screen {
             running: facts["running"] == true,
             title: facts["title"]["value"]
                 .as_str()
                 .unwrap_or_default()
                 .to_owned(),
-            text: rows.collect::<Vec<_>>().join("\n"),
+            text: filled(&rows),
+            whole: rows.join("\n"),
             column: facts["cursor"]["col"].as_u64().unwrap_or_default(),
         })
     }

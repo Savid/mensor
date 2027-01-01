@@ -38,6 +38,8 @@ getrandom = "0.3"
 # Pure Rust, so the worker builds them too, on the digest tungstenite's
 # sha1 is on.
 hmac = "0.12"
+# The local time, with the system's own list of zones.
+jiff = { version = "1.1", default-features = false, features = ["tz-system", "tzdb-zoneinfo"] }
 # Every `log` call is compiled out, whatever logger a binary might gain:
 # tungstenite logs each handshake at trace through `log`, the
 # `Authorization` header and its token included. mensor logs with tracing.

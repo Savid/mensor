@@ -362,7 +362,7 @@ fn what_a_turn_leaves_running_holds_nobody_up_and_is_told() {
     assert!(view(&given).contains("That ends what it left"), "{given}");
     assert!(view(&given).ends_with(&id), "{given}");
     let sent = s.send("Background sleep 61");
-    assert!(view(&sent).contains("this was ended"), "{sent}");
+    assert!(view(&sent).contains("was ended for that"), "{sent}");
     assert!(view(&sent).ends_with(&id), "{sent}");
     assert_eq!(left(&s.wait())[0]["kind"], "shell");
     let sent = s.send("Echo on");
@@ -527,4 +527,94 @@ fn what_claude_asks_next_is_a_question_of_its_own() {
     assert_eq!(reason(&done), "done", "{done}");
     let answered = std::fs::read_to_string(s.folder().join("answered")).unwrap();
     assert_eq!(answered, "Yes, I trust this folder\nYes, I accept\n");
+}
+
+#[test]
+fn nothing_is_chosen_of_what_claude_offers_at_a_usage_limit() {
+    let mut s = session("");
+    s.env.push(minute_ends_in(8));
+    s.start("Many 1");
+    s.wait();
+    let went = goes_on_after_a_limit(&s);
+    assert!(
+        view(&went).contains("and with it what it had left running: shell b0"),
+        "{went}"
+    );
+    // A message has it go on at once, also while a helper is at work.
+    s.send("Delegate 60");
+    s.send("Limit 7200");
+    let until = Instant::now() + Duration::from_secs(20);
+    while s.read()["facts"]["error"]
+        .as_str()
+        .is_none_or(str::is_empty)
+    {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let sent = s.send("Echo two");
+    assert!(
+        view(&sent).contains("and with it what it had left running: helper a"),
+        "{sent}"
+    );
+    assert!(view(&s.wait()).ends_with("two"));
+    // What a helper reports then starts no turn.
+    s.send("Delegate");
+    s.send("Limit");
+    assert_eq!(state(&s.wait()), "limited");
+    assert!(!s.folder().join("answered").exists());
+}
+
+/// Has the caller of `command` go as it starts the agent again, in its second terminal, for a thread at a limit.
+fn cut_off_as_it_starts(s: &Session, command: &str, request: Value) {
+    let starts = s.dir.path().join("starts");
+    s.exchange(&format!(
+        "#!/bin/sh\ncase \"$*\" in *tty/2*request*) : >'{}'; sleep 2;; esac\nexec '{}' \"$@\"\n",
+        starts.display(),
+        Path::new(BIN).with_file_name("tty-harness").display()
+    ));
+    let mut gone = s.client(command, request).spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(90);
+    while !starts.exists() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    gone.kill().unwrap();
+    gone.wait().unwrap();
+    // It is not tried again, which would hold up the others.
+    let began = Instant::now();
+    assert_eq!(s.read()["facts"]["state"]["value"], "limited");
+    assert!(began.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn a_halt_ends_the_waiting_of_one_that_was_cut_off_as_it_went_on() {
+    for all in [false, true] {
+        let mut s = session("").link();
+        s.env.push(minute_ends_in(8));
+        s.start("Limit 0");
+        assert_eq!(state(&s.wait()), "limited");
+        cut_off_as_it_starts(&s, "thread_wait", json!({"timeout_ms": 90_000}));
+        let one = json!({"thread": s.thread.get()});
+        let halted = s.ask("thread_halt", if all { json!({}) } else { one });
+        assert_eq!(
+            halted["facts"]["interrupted"],
+            json!([s.thread.get()]),
+            "{halted}"
+        );
+        assert_eq!(s.read()["facts"]["state"]["value"], "interrupted");
+        assert_eq!(reason(&s.wait_ms(1000)), "refused");
+    }
+}
+
+#[test]
+fn a_message_that_is_cut_off_leaves_a_thread_waiting_for_its_limit() {
+    let s = session("").link();
+    s.start("Limit 7200");
+    let limited = s.wait();
+    let resets = &limited["facts"]["threads"][0]["resets_at"];
+    assert!(resets.is_u64(), "{limited}");
+    let request = json!({"thread": s.thread.get(), "text": "Echo late"});
+    cut_off_as_it_starts(&s, "thread_send", request);
+    assert_eq!(s.read()["facts"]["resets_at"], *resets);
+    assert_eq!(reason(&s.wait_ms(1000)), "bound");
 }

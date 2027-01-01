@@ -3,7 +3,7 @@
 as the real one was seen to, or has it in its source. The first word of a prompt says what its agent does.
 
 Only from its source: its tool to ask its user runs the hook first, whose refusal the model is given; without one it asks in
-its window; and an interrupt ends a hook that still runs."""
+its window; an interrupt ends a hook that still runs; and the words for a usage limit."""
 import hashlib, json, os, signal, subprocess, sys, termios, threading, time, tomllib, tty
 
 argv = sys.argv[1:]
@@ -119,6 +119,10 @@ def report(who, text):
     hook("SubagentStop", "subagent_stop", last_assistant_message=text, stop_hook_active=False, **who)
 
 
+class Limit(Exception):
+    pass
+
+
 def agent(prompt):
     word, _, rest = prompt.partition(" ")
     if word == "Echo":
@@ -157,6 +161,11 @@ def agent(prompt):
         # A message that comes meanwhile has to wait for the next turn, and is taken a moment after this one's end.
         time.sleep(12)
         return "held"
+    if word == "Limit":
+        again = "Try again at " + time.strftime("%-I:%M %p", time.localtime(time.time() + int(rest))) if rest else "Try again later"
+        raise Limit(f"You’ve hit your usage limit. {again}.")
+    if word == "Go":
+        return prompt
     if word == "Window":
         title("[ ! ] Action Required")
         write("Sign in to the example server?\n")
@@ -172,9 +181,13 @@ def serve():
             prompt = typed.pop(0)
             turn, holding = turn + 1, prompt == "Hold"
         title("Working")
-        answer = agent(prompt)
+        why = "The model cannot be reached."
+        try:
+            answer = agent(prompt)
+        except Limit as limit:
+            answer, why = None, limit
         if answer is None:
-            write("■ The model cannot be reached.\n")
+            write(f"\n■ {why}\n\n{MARK} Ask Codex to do anything\n")
         else:
             hook("Stop", "stop", last_assistant_message=answer, stop_hook_active=False)
         title("Ready")
