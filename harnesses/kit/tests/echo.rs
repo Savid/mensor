@@ -176,6 +176,35 @@ fn kill(record: &Value, which: &[&str]) {
     assert!(killed.unwrap().success());
 }
 
+/// Keeps every harness that starts on a Mac from looking for what killed keepers left, which it ends, until the lock
+/// this gives is dropped. The tests beside one start some. Not for long: a start waits for it.
+#[cfg(target_os = "macos")]
+fn others_wait() -> std::fs::File {
+    let still = std::fs::File::open(coalition::jobs().unwrap().join("lock")).unwrap();
+    still.lock().unwrap();
+    still
+}
+
+/// Kills the keeper and the daemon of `record`. What they started is this test's alone to end until the locks this gives
+/// are dropped: on a Mac that of their job, which whoever ends it takes.
+fn kill_and_hold(record: &Value) -> Vec<std::fs::File> {
+    #[cfg(target_os = "macos")]
+    let (_still, job) = {
+        let folder = format!("harness.{}", record["nonce"].as_str().unwrap());
+        let job = coalition::jobs().unwrap().join(folder).join("lock");
+        (others_wait(), std::fs::File::open(job).unwrap())
+    };
+    kill(record, &["keeper", "pid"]);
+    let pid = record["pid"].as_u64().unwrap();
+    eventually("the daemon has ended", || !alive(pid));
+    #[cfg(target_os = "macos")]
+    job.lock().unwrap();
+    vec![
+        #[cfg(target_os = "macos")]
+        job,
+    ]
+}
+
 /// Fails unless `done` comes true within 10 s.
 fn eventually(what: &str, done: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -343,9 +372,9 @@ fn what_a_daemon_started_ends_with_it_though_it_is_killed() {
 #[test]
 fn stop_ends_what_was_left_when_the_keeper_was_killed_too() {
     let wedged = Wedged::start();
-    kill(&wedged.record, &["keeper", "pid"]);
-    eventually("the daemon has ended", || !alive(wedged.pid()));
+    let held = kill_and_hold(&wedged.record);
     assert_eq!(sleeping(&wedged.left), 4);
+    drop(held);
     let (code, out, _) = wedged.stop("200");
     assert_eq!(code, Some(0), "{out}");
     assert_eq!(running(&wedged.left), 0, "{out}");
@@ -608,6 +637,8 @@ fn a_daemon_whose_keeper_is_killed_cleans_up() {
     assert!(looked.unwrap().success());
     let record = std::fs::read_to_string(dir.path().join("daemon.json")).unwrap();
     let record: Value = serde_json::from_str(&record).unwrap();
+    #[cfg(target_os = "macos")]
+    let _still = others_wait();
     kill(&record, &["keeper"]);
     eventually("the daemon has ended", || {
         !alive(record["pid"].as_u64().unwrap())
@@ -721,8 +752,7 @@ fn answered(command: &mut Command) -> std::process::Output {
 #[test]
 fn a_record_that_cannot_be_read_is_not_nothing_left() {
     let wedged = Wedged::start();
-    kill(&wedged.record, &["keeper", "pid"]);
-    eventually("the daemon has ended", || !alive(wedged.pid()));
+    let held = kill_and_hold(&wedged.record);
     let path = wedged.dir.path().join("daemon.json");
     let mut long = wedged.record.clone();
     long["more"] = Value::from("x".repeat(2 << 20));
@@ -763,6 +793,7 @@ fn a_record_that_cannot_be_read_is_not_nothing_left() {
     wedged.forge(&earlier);
     assert_eq!(wedged.stop("200").0, Some(0));
     assert_eq!(sleeping(&wedged.left), 4);
+    drop(held);
     wedged.forge(&wedged.record);
     assert_eq!(wedged.stop("200").0, Some(0));
     assert_eq!(sleeping(&wedged.left), 0);
@@ -835,8 +866,7 @@ fn stop_ends_a_program_that_keeps_forking() {
 #[test]
 fn stop_ends_what_launchd_no_longer_has() {
     let wedged = Wedged::start();
-    kill(&wedged.record, &["keeper", "pid"]);
-    eventually("the daemon has ended", || !alive(wedged.pid()));
+    let held = kill_and_hold(&wedged.record);
     let user = std::os::unix::fs::MetadataExt::uid(&wedged.dir.path().metadata().unwrap());
     let job = format!(
         "gui/{user}/harness.{}",
@@ -846,6 +876,8 @@ fn stop_ends_what_launchd_no_longer_has() {
         .args(["bootout", &job])
         .status();
     assert!(removed.unwrap().success());
+    assert_eq!(sleeping(&wedged.left), 4);
+    drop(held);
     let (code, out, _) = wedged.stop("200");
     assert_eq!(code, Some(0), "{out}");
     assert_eq!(sleeping(&wedged.left), 0, "{out}");
@@ -864,9 +896,12 @@ fn what_refuses_the_signal_is_not_forgotten_on_a_full_disk() {
     };
     let made = sh(
         "hdiutil create -quiet -size 32m -fs APFS -volname full image && mkdir disk && \
-         hdiutil attach -quiet -nobrowse -mountpoint disk image.dmg",
+         hdiutil attach -nobrowse -mountpoint disk image.dmg",
     );
     assert!(made.status.success(), "{made:?}");
+    // The whole disk is named first, then what is on it.
+    let made = String::from_utf8(made.stdout).unwrap();
+    let device = made.split_whitespace().next().unwrap();
     let mut client = Command::new(echo())
         .env(
             "ECHO_HARNESS_HANG",
@@ -895,11 +930,15 @@ fn what_refuses_the_signal_is_not_forgotten_on_a_full_disk() {
     sh("rm disk/f*");
     let second = stop();
     sh(&format!("sudo -n kill -9 {root}"));
-    let detached = sh("hdiutil detach -force \"$PWD/disk\"");
+    // It is unmounted at once, but not detached while a program reads the device, as `storagekitd` does for whoever lists
+    // the Mac's disks. A service of CI's does now and then.
+    eventually("nobody else reads the disk", || {
+        let detached = sh(&format!("hdiutil detach -force {device}"));
+        detached.status.success()
+    });
     assert!(is_full.status.success(), "{is_full:?}");
     assert_eq!(first.status.code(), Some(1), "{first:?}");
     assert_eq!(second.status.code(), Some(1), "{second:?}");
-    assert!(detached.status.success(), "{detached:?}");
 }
 
 #[cfg(target_os = "macos")]
