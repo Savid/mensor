@@ -121,11 +121,18 @@ can start a terminal and run commands.
 - **Input.** A pointer action also needs the same stack of windows over its
   target, and a key or line the same focused element, unchanged but for a caret,
   which may be at most 5 points wide beside a click. Return needs the whole window
-  so. With `moving_screen` in the policy a change of pixels is only told. Where
-  macOS names no focused element, as in a game that draws itself, no keys go at
-  all. Chords use US key positions, with `primary` as Command. Log out, lock and
-  Force Quit are refused; other global shortcuts, such as Command-Space, are not.
-  There is no `drag`.
+  so, and so does any key where macOS says that nothing has the focus, as in a
+  game that draws itself. There the same windows must be on the screen too, as
+  another application's panel can take the keyboard without being in front, and
+  secure input must be off. What was posted just before such a panel opened can
+  still reach it. An application that gives no answer at all gets no keys. Which
+  application has the keyboard is then read from what macOS fills in beside the
+  error "no value". Apple does not document that, and it was seen on macOS 15
+  only: on a version that fills in nothing, keys there stay refused. With
+  `moving_screen` in the policy a change of pixels is only told, but the windows
+  are compared as before. Chords use US key positions, with `primary` as Command.
+  Log out, lock and Force Quit are refused; other global shortcuts, such as
+  Command-Space, are not. There is no `drag`.
 - **Launching.** `launch` and `navigate` take a bundle ID from `apps`, or a name
   that fits exactly one permitted application. The list limits these two
   commands only: a click can reach the Dock.

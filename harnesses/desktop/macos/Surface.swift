@@ -46,6 +46,9 @@ struct PointerStack {
         layers?.append(layer)
     }
 
+    /// Whether no window has come, gone or moved.
+    func same(as other: Self) -> Bool { layers != nil && layers == other.layers }
+
     func covering(_ point: CGPoint) throws -> [Layer] {
         guard let layers else { throw Refusal("Incomplete WindowServer layer list") }
         return layers.filter { $0.bounds.contains(point) }

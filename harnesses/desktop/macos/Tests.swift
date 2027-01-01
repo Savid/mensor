@@ -279,6 +279,15 @@ struct Tests {
         let point = try first.point(["x": 0, "y": 0])
         precondition(point.x == 12 && point.y == 22)
         try await expectRefusal("Point outside the frame") { _ = try first.point(["x": 320, "y": 0]) }
+        for named in [AXError.success, .noValue] {
+            precondition(nothingFocused(.noValue, application: named, secureInput: false))
+            precondition(!nothingFocused(.noValue, application: named, secureInput: true))
+            precondition(!nothingFocused(.cannotComplete, application: named, secureInput: false))
+            precondition(!nothingFocused(.success, application: named, secureInput: false))
+        }
+        for named in [AXError.cannotComplete, .attributeUnsupported, .failure, .apiDisabled] {
+            precondition(!nothingFocused(.noValue, application: named, secureInput: false))
+        }
         let middle = CGPoint(x: native.midX, y: native.midY)
         precondition(first.matches(makeFrame(1), at: middle) && !first.matches(makeFrame(2), at: middle))
         var changedOwner = makeFrame(1)
