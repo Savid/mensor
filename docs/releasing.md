@@ -46,6 +46,8 @@ version alone.
 
 - When **verify** says CI has not passed, wait until it has and use "Re-run
   failed jobs".
+- GitHub cancels CI's `macos` job when no Mac is free within 15 minutes:
+  re-run that job, and once CI has passed, **verify**.
 - Before **image** pushes, nothing is out: delete the tag
   (`git push --delete origin vX.Y.Z` and `git tag -d vX.Y.Z`), fix master,
   and tag again.

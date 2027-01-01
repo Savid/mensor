@@ -80,13 +80,15 @@ curl -sN $api/m/events
 - Every hand tool takes `hand`, optional while only one of the mind's hands
   can do that tool. Calls to different hands run at once; calls to one hand,
   in order.
+- On macOS, `commands` and harnesses need 14.2 or later and a login at the
+  Mac's screen: see [Install](#install).
 - A new capability is a `mensor_hand::Capability`. A hand in another
   language speaks the protocol, as [examples/own-hand](examples/own-hand)
   and [examples/opencode](examples/opencode) do.
 - A harness is a program, not a library: `PATH schema` lists its commands,
   and each becomes an operation of the capability `NAME` with the command's
-  input schema. One marked `"offered": false` does not: it is for a program
-  that has the hand built in. No command takes a field named `hand`, which the mind gives
+  input schema. One marked `"offered": false` does not: it is for
+  [a program that has the hand built in](#a-hand-in-your-own-program). No command takes a field named `hand`, which the mind gives
   each tool itself: the hand refuses one that does. A call runs `PATH --dir
   D --json request '<input>'`, whose daemon keeps the environment between
   calls, and its reply comes back with its images. Every run of it is in
@@ -156,6 +158,22 @@ it. A summary being written is not dropped: the prompt follows it, and is
 answered even if the summary fails. A message from the parent or a child
 only ends a `wait`: it joins the next request. Only an interrupt, or the
 model's `cancel` of a call in the background, cancels what runs.
+
+### A hand in your own program
+
+A Rust program can hold a hand itself, with `mensor-hand-host`, and do on it
+what no mind may ask for:
+
+- `Harness::call_kept` runs a harness's command marked `"offered": false`,
+  and passes its input, which may be a secret, on standard input.
+  browser-harness has two, with the policy `secrets`, for a login whose
+  password the mind never sees. `field` tells what site and field it would
+  go to. If the program agrees, `fill` fills it in and presses Enter.
+  [Its README](harnesses/browser/README.md#a-secret) says what the program
+  must check.
+- `Commands::end` kills what the hand's commands left running, waits until
+  it is gone and returns an error if something stays. Dropping the last copy
+  of the `Commands` kills it too, but can at most log what stays.
 
 ## The mind's own tools
 
@@ -416,9 +434,17 @@ sha256sum -c --ignore-missing SHA256SUMS && tar -xzf "$f" && "${f%.tar.gz}/menso
 Or from source, naming the package, as the repository holds the harnesses
 too: `cargo install --locked --git https://github.com/Savid/mensor mensor`.
 
-The image, for both, is `ghcr.io/savid/mensor` (`0.7.0`, `0.7`, `latest`):
-[examples/docker](examples/docker) runs a host and hands from it. Binaries
-and image are built with Postgres, and attested:
+On a Mac, build from source, with Apple's Command Line Tools: no release has
+macOS binaries. mensor runs there, and so do [harnesses](#building): tty-,
+desktop- and agent-harness are tested on one. A hand's commands and every
+harness need macOS 14.2 or later, and someone logged in at the Mac's screen
+who starts the hand there, as both run in launchd jobs of that login.
+[docs/security.md](docs/security.md#commands) says what macOS then asks, and
+[desktop-harness](harnesses/desktop/macos/README.md) which access it needs.
+
+The image, for x86-64 and arm64, is `ghcr.io/savid/mensor` (`0.7.0`, `0.7`,
+`latest`): [examples/docker](examples/docker) runs a host and hands from it.
+Binaries and image are built with Postgres, and attested:
 [verify them](docs/releasing.md#verify).
 
 ## Building
@@ -437,7 +463,8 @@ The harnesses are programs of their own, in `harnesses/`, built with
 `make build-harnesses` (at `target/harness`). None depends on mensor's crates.
 [harness-kit](harnesses/kit) has what they share: the contract,
 [HARNESS.md](harnesses/kit/HARNESS.md), the daemon, the CLI and the
-conformance checker.
+conformance checker. On a Mac the target builds all but watch-, android- and
+mensor-harness, which need Linux.
 
 | Harness | Drives |
 | --- | --- |
