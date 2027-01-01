@@ -5,29 +5,26 @@
 //! picture is made of a page that shows it.
 
 use std::hash::{BuildHasher, RandomState};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use harness_kit::{Reason, Trace};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::cdp::lock;
-use crate::keys;
+use crate::blank::BLANK;
+use crate::keys::{self, Key};
 use crate::methods::{
-    Area, CallArgument, Clip, DisableSecurity, EnableSecurity, Evaluate, Focus, GetLayoutMetrics,
-    GetNodeForLocation, VisibleSecurityState, VisualViewport,
+    Area, CallArgument, CallFunctionOn, Clip, DescribeObject, DisableSecurity, EnableSecurity,
+    Evaluate, Focus, GetLayoutMetrics, GetNodeForLocation, ReleaseObjectGroup,
+    VisibleSecurityState, VisualViewport,
 };
 use crate::outcome::{Fail, Outcome, refused};
 use crate::page::named;
-use crate::session::{HIT, LOOK_AGAIN, Session};
+use crate::session::{HIT, LOOK_AGAIN, OURS, READ_LATE, Session};
 use crate::settle::{Asked as Answered, SETTLE, Settled, Watch};
-use crate::snapshot::{Ref, clean};
+use crate::snapshot::Ref;
 use crate::watch::Tab;
 use crate::{MAX_FIELD, field};
-
-/// What stands where a secret was.
-pub(crate) const BLANK: &str = "[secret]";
 
 /// The most a mark is: past it, a reader of JSON may round it.
 pub(crate) const MAX_MARK: u64 = 1 << 53;
@@ -114,6 +111,45 @@ const PUT: &str = "const {text, was} = JSON.parse(given);
 const SAME: &str = "const [now, was] = [look(this), JSON.parse(given)];
     return ['site', 'url', 'sends'].every(of => `${now[of]}` === `${was[of]}`) ? 'same' : '';";
 
+/// What a document shows: its text, and what is in its inputs, which is in no text of it. A password is shown as dots.
+const SHOWN: &str = "function () {
+    const said = [this.body?.innerText];
+    const roots = [this];
+    for (const root of roots) for (const at of root.querySelectorAll('*')) {
+        if (at.shadowRoot) roots.push(at.shadowRoot);
+        const shown = ['input', 'textarea'].includes(at.localName) && !['password', 'hidden'].includes(at.type);
+        if (shown) said.push(at.value || at.placeholder);
+    }
+    return said.join('\\n');
+}";
+
+/// All that the field holds, a password too, which a key would change in the document, or the element, it is run on: none
+/// if that has no focus in a field. Given "line", only if Enter would put a new line in it; given "number", only if it is
+/// one, which the wheel may count up or down; given "empty", what it holds once it was emptied, if it is an input. Gives
+/// the element itself when that is a frame, or may keep what has the focus in a closed shadow root.
+const EDITED: &str = "function (given) {
+    const focus = this.getRootNode().activeElement;
+    let on = focus && this.contains(focus) ? focus : this;
+    while (on.shadowRoot?.activeElement) on = on.shadowRoot.activeElement;
+    const field = ['input', 'textarea', 'select'].includes(on.localName);
+    if (!field && !on.editContext) {
+        if (on.isContentEditable && on.localName !== 'iframe') {
+            while (on.parentElement?.isContentEditable) on = on.parentElement;
+            return given === 'number' ? '' : on.innerText;
+        }
+        return on.nodeType === 1 && !on.shadowRoot ? on : '';
+    }
+    if (given === 'number' && on.type !== 'number' || given === 'line' && on.localName === 'input') return '';
+    if (given === 'empty' && ['input', 'textarea'].includes(on.localName)) {
+        on.value = '';
+        on.dispatchEvent(new Event('input', {bubbles: true}));
+    }
+    return field ? on.value : on.editContext.text;
+}";
+
+/// What the element it is run on holds, if it is a number: a click where its arrows are counts it up or down.
+const COUNTED: &str = "function () { return this.type === 'number' ? this.value : ''; }";
+
 /// What [`LOOK`] says of an input.
 #[derive(Deserialize)]
 struct Looked {
@@ -167,160 +203,6 @@ pub(crate) struct Filled {
     loader: String,
     /// The harness's own world in that document, which knows the field.
     world: i64,
-}
-
-/// How something may be written in a text: as it is, percent-encoded, or in JSON.
-#[derive(Clone, Copy, PartialEq)]
-enum Written {
-    Plain,
-    Percent,
-    Json,
-}
-
-/// What a secret looks like in one of its forms.
-#[derive(PartialEq)]
-struct Form {
-    /// Its bytes: in base64, one that also tells of what stands beside the secret is any letter.
-    bytes: Vec<Option<u8>>,
-    base64: bool,
-    /// One more letter tells of its end, unless it was the last.
-    more: bool,
-}
-
-/// The secrets the daemon was given. They outlive the browser, as its profile may.
-#[derive(Default)]
-pub(crate) struct Secrets(Mutex<Vec<Form>>);
-
-impl Secrets {
-    /// Blanks `secret` in all the browser says from now on.
-    fn keep(&self, secret: &str) {
-        let plain = [secret.to_owned(), clean(secret)].map(|secret| Form {
-            bytes: secret.bytes().map(Some).collect(),
-            base64: false,
-            more: false,
-        });
-        let base64 = [0, 1, 2].map(|before| Form::base64(secret.as_bytes(), before));
-        let mut forms = lock(&self.0);
-        for form in plain.into_iter().chain(base64) {
-            if !forms.contains(&form) {
-                forms.push(form);
-            }
-        }
-    }
-
-    fn none(&self) -> bool {
-        lock(&self.0).is_empty()
-    }
-
-    /// `text` on one line, as [`clean`] makes it, with each secret blanked: it may be whole only then.
-    pub(crate) fn clean(&self, text: &str) -> String {
-        self.blank(clean(text))
-    }
-
-    /// `text` with each secret blanked.
-    pub(crate) fn blank(&self, text: String) -> String {
-        let forms = lock(&self.0);
-        if forms.is_empty() {
-            return text;
-        }
-        let bytes = text.as_bytes();
-        let ways = [Written::Plain, Written::Percent, Written::Json];
-        let mut out = String::new();
-        let (mut from, mut at) = (0, 0);
-        while at < bytes.len() {
-            let ends = forms
-                .iter()
-                .flat_map(|form| ways.map(|written| form.end(bytes, at, written)));
-            match ends.flatten().max() {
-                Some(end) => {
-                    out.push_str(&text[from..at]);
-                    out.push_str(BLANK);
-                    (from, at) = (end, end);
-                }
-                None => at += 1,
-            }
-        }
-        if from == 0 {
-            return text;
-        }
-        out + &text[from..]
-    }
-
-    /// Blanks them in every text of `value`.
-    pub(crate) fn blank_in(&self, value: &mut Value) {
-        if self.none() {
-            return;
-        }
-        match value {
-            Value::String(text) => *text = self.blank(std::mem::take(text)),
-            Value::Array(values) => values.iter_mut().for_each(|value| self.blank_in(value)),
-            Value::Object(fields) => fields.values_mut().for_each(|value| self.blank_in(value)),
-            _ => {}
-        }
-    }
-}
-
-impl Form {
-    /// `secret` in base64, where `before` bytes stand between it and the last three that were written together.
-    fn base64(secret: &[u8], before: usize) -> Form {
-        let letters: Vec<u8> = (b'A'..=b'Z')
-            .chain(b'a'..=b'z')
-            .chain(b'0'..=b'9')
-            .chain(*b"+/")
-            .collect();
-        let bytes = [&[0; 2][..before], secret].concat();
-        // Six bits a letter, of which the first and the last may be in part of what is beside it.
-        let whole = |at: usize| at * 6 >= before * 8 && (at + 1) * 6 <= bytes.len() * 8;
-        let letter = |at: usize| {
-            let bits = (0..6).map(|bit| at * 6 + bit).fold(0, |bits, bit| {
-                let one = bytes[bit / 8] >> (7 - bit % 8) & 1;
-                bits << 1 | usize::from(one)
-            });
-            letters[bits]
-        };
-        let first = before * 8 / 6;
-        Form {
-            bytes: (first..bytes.len() * 8 / 6)
-                .map(|at| whole(at).then(|| letter(at)))
-                .collect(),
-            base64: true,
-            more: bytes.len() % 3 != 0,
-        }
-    }
-
-    /// Where this ends in `text`, if it is there from `at` on, `written` so.
-    fn end(&self, text: &[u8], mut at: usize, written: Written) -> Option<usize> {
-        let any = |byte: u8| byte.is_ascii_alphanumeric() || b"+/".contains(&byte);
-        let read = |at: usize, space: bool| {
-            let rest = text.get(at..)?;
-            let (byte, long) = match (written, rest) {
-                (Written::Percent, [b'%', high, low, ..]) => {
-                    let digit = |digit: u8| char::from(digit).to_digit(16);
-                    let byte = digit(*high)? * 16 + digit(*low)?;
-                    (u8::try_from(byte).ok()?, 3)
-                }
-                (Written::Percent, [b'+', ..]) if space => (b' ', 1),
-                (Written::Json, [b'\\', byte, ..]) => (*byte, 2),
-                (_, [byte, ..]) => (*byte, 1),
-                (_, []) => return None,
-            };
-            let byte = match byte {
-                b'-' if self.base64 => b'+',
-                b'_' if self.base64 => b'/',
-                byte => byte,
-            };
-            Some((byte, at + long))
-        };
-        for byte in &self.bytes {
-            let (is, next) = read(at, *byte == Some(b' '))?;
-            if !byte.map_or_else(|| any(is), |byte| byte == is) {
-                return None;
-            }
-            at = next;
-        }
-        let more = read(at, false).filter(|(byte, _)| self.more && any(*byte));
-        Some(more.map_or(at, |(_, next)| next))
-    }
 }
 
 impl Session {
@@ -591,6 +473,7 @@ impl Session {
             await_promise: false,
             user_gesture: false,
             context_id: Some(filled.world),
+            object_group: None,
         };
         // A page that used up the time may still answer.
         let until = Instant::now() + self.reading();
@@ -784,7 +667,176 @@ impl Session {
         Ok(secure)
     }
 
-    /// Fails if the page in `tab` says a secret the daemon was given: a picture cannot be blanked.
+    /// Fails if `key` with `modifiers` would leave a part of a secret the daemon was given in `tab`, which nothing would know
+    /// for one: in the field that has the focus, or copied from anywhere.
+    pub(crate) fn no_secret_edited(
+        &mut self,
+        tab: &Tab,
+        key: &Key,
+        modifiers: u8,
+    ) -> Result<(), Fail> {
+        if self.secrets.none() {
+            return Ok(());
+        }
+        // Ctrl or Meta, and C, V or X. What is pasted may be there by a button of the page's.
+        if modifiers & 6 != 0 && matches!(key.virtual_code, 0x43 | 0x56 | 0x58) {
+            return Err(refused(
+                "once a secret was filled in, nothing is copied, cut or pasted: a part of it would not be known for one",
+            ));
+        }
+        let given = match key.dom.as_str() {
+            "Tab" | "Escape" => return Ok(()),
+            "Enter" => "line",
+            _ => "",
+        };
+        let why = match self.held(&mut self.watch(), tab, None, given) {
+            Some(held) if !held.contains(BLANK) => return Ok(()),
+            Some(_) => "holds a secret, a part of which would not be known for one",
+            None => "could not be read, and may hold a secret",
+        };
+        Err(refused(format!(
+            "what has the focus {why}: only Tab, Escape and, in a field of one line, Enter are pressed there, but type \
+             with submit still works"
+        )))
+    }
+
+    /// Fails if a turn of the wheel in `tab` may count a secret the daemon was given up or down, as Chromium does with a
+    /// number that has the focus.
+    pub(crate) fn no_secret_scrolled(&self, tab: &Tab) -> Result<(), Fail> {
+        if self.secrets.none() {
+            return Ok(());
+        }
+        let held = self.held(&mut self.watch(), tab, None, "number");
+        if held.is_some_and(|held| held.contains(BLANK)) {
+            return Err(refused(
+                "the number that has the focus is a secret, which scrolling may change: give something else the focus first",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Fails if a click on `hit`, which is under the pointer, may count a secret the daemon was given up or down.
+    pub(crate) fn no_secret_clicked(
+        &self,
+        watch: &mut Watch,
+        tab: &Tab,
+        hit: Ref,
+    ) -> Result<(), Fail> {
+        if self.secrets.none() {
+            return Ok(());
+        }
+        let held = self.on_node(watch, tab, hit, COUNTED, CallArgument::Value(""))?;
+        if held.is_some_and(|held| self.secrets.clean(&held).contains(BLANK)) {
+            return Err(refused(
+                "a number there is a secret, which the click may change",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Fails if `target`, which has the focus, holds a secret the daemon was given: what is typed there may leave a part. An
+    /// input is emptied first, unless the text is to `append`.
+    pub(crate) fn no_secret_typed_into(
+        &self,
+        watch: &mut Watch,
+        tab: &Tab,
+        target: Ref,
+        append: bool,
+    ) -> Result<(), Fail> {
+        if self.secrets.none() {
+            return Ok(());
+        }
+        let mut holds = |given| {
+            let held = self.held(watch, tab, Some(target), given);
+            held.is_none_or(|held| held.contains(BLANK))
+        };
+        if holds("") && (append || holds("empty")) {
+            return Err(refused(format!(
+                "{target} holds a secret, or may, a part of which would not be known for one: nothing was typed"
+            )));
+        }
+        Ok(())
+    }
+
+    /// What [`EDITED`] gives of what has the focus in `tab`, or in `target`, each secret blanked: followed from there down
+    /// through the frames and the closed shadow roots it is in. None if it ends in what could not be read.
+    fn held(
+        &self,
+        watch: &mut Watch,
+        tab: &Tab,
+        target: Option<Ref>,
+        given: &str,
+    ) -> Option<String> {
+        let until = Instant::now() + READ_LATE;
+        let left = || until.saturating_duration_since(Instant::now());
+        let document = |session: &str, frame: &str| {
+            let script = Evaluate {
+                expression: "document",
+                return_by_value: false,
+                await_promise: false,
+                user_gesture: false,
+                context_id: Some(self.world(session, frame, left()).ok()?),
+                object_group: Some(OURS),
+            };
+            let document = self.client.send_within(Some(session), &script, left());
+            document.ok()?.result.object_id
+        };
+        let release = |session: &str| {
+            let release = ReleaseObjectGroup { object_group: OURS };
+            self.client.post(Some(session), &release);
+        };
+        let mut session = tab.session.clone();
+        let mut object = if let Some(target) = target {
+            session = self.session_of(tab, target).ok()?;
+            self.object(&session, target, left()).ok()?
+        } else {
+            document(&session, &self.shown_by(&session).ok()?)?
+        };
+        loop {
+            let call = CallFunctionOn {
+                function_declaration: EDITED,
+                object_id: &object,
+                arguments: [CallArgument::Value(given)],
+                return_by_value: false,
+                user_gesture: false,
+            };
+            let Ok(Answered::Answer(done)) = self.ask_in(watch, tab, &session, &call, until) else {
+                return None;
+            };
+            let Some(inner) = done.result.object_id else {
+                release(&session);
+                return Some(self.secrets.clean(done.result.value?.as_str()?));
+            };
+            let inner = DescribeObject { object_id: &inner };
+            let inner = self.client.send_within(Some(&session), &inner, left());
+            let inner = inner.ok()?.node;
+            // Not the browser's own, as a video has.
+            let mut roots = inner.shadow_roots.iter();
+            let root = roots.find(|root| root.shadow_root_type != "user-agent");
+            object = if let Some(frame) = inner.frame_id {
+                let state = self.shared.state();
+                let apart = state.frames.iter().find(|apart| apart.id == frame);
+                let apart = apart.map(|apart| apart.session.clone());
+                drop(state);
+                if let Some(apart) = apart {
+                    release(&session);
+                    session = apart;
+                }
+                document(&session, &frame)?
+            } else if let Some(root) = root {
+                let root = Ref {
+                    frame: 0,
+                    node: root.backend_node_id,
+                };
+                self.object(&session, root, left()).ok()?
+            } else {
+                release(&session);
+                return Some(String::new());
+            };
+        }
+    }
+
+    /// Fails if the page in `tab` shows a secret the daemon was given, or may: a picture cannot be blanked.
     pub(crate) fn no_secret_shown(&mut self, tab: &Tab) -> Result<(), Fail> {
         if self.secrets.none() {
             return Ok(());
@@ -795,51 +847,18 @@ impl Session {
         self.shared
             .change(|state| state.notes.splice(0..0, out.facts.notes).count());
         let mut watch = self.watch();
-        let laid = self.laid_out(&mut watch, tab, &said.documents);
-        if said.page.whole
-            && !said.page.said.contains(BLANK)
-            && laid.is_some_and(|laid| !laid.contains(BLANK))
-        {
-            return Ok(());
+        let laid = self.laid_out(&mut watch, tab, &said.documents, SHOWN);
+        let shows = |text: &String| text.contains(BLANK);
+        if shows(&said.page.said) || laid.as_ref().is_some_and(shows) {
+            return Err(refused(
+                "the page shows a secret, so no picture is made of it",
+            ));
         }
-        Err(refused(
-            "the page shows a secret, so no picture is made of it",
-        ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_secret_is_blanked_however_a_page_writes_it() {
-        let secrets = Secrets::default();
-        secrets.keep("p\"a s?s>~");
-        for written in [
-            "p\"a s?s>~",
-            r#"p\"a s?s>~"#,
-            "p%22a%20s%3Fs%3E~",
-            "p%22a+s%3Fs%3E%7E",
-            // In part, and in small letters.
-            "p\"a%20s?s%3e~",
-            "cCJhIHM/cz5+",
-            "cCJhIHM_cz5-",
-            "cCJhIHM%2Fcz5%2B",
-        ] {
-            let said = secrets.blank(format!("user=mé&pass={written}&go=1"));
-            assert_eq!(said, format!("user=mé&pass={BLANK}&go=1"), "{written}");
+        if !said.page.whole || laid.is_none() {
+            return Err(refused(
+                "not all of the page could be read, and it may show a secret there, so no picture is made of it",
+            ));
         }
-        // `u:` and `me:` before it, and `;` after: a letter that is in part of another byte goes too.
-        for (written, blanked) in [
-            ("dTpwImEgcz9zPn4=", "dT[secret]="),
-            ("bWU6cCJhIHM/cz5+Ow==", "bWU6[secret]Ow=="),
-            ("bTpwImEgcz9zPn47", "bT[secret]7"),
-            ("dXM6cCJhIHM/cz5+", "dXM6[secret]"),
-            ("dXNlOnAiYSBzP3M+fjs=", "dXNlO[secret]s="),
-        ] {
-            assert_eq!(secrets.blank(written.to_owned()), blanked);
-        }
-        assert_eq!(secrets.blank("p\"a s?s>".to_owned()), "p\"a s?s>");
+        Ok(())
     }
 }

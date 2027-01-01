@@ -149,6 +149,9 @@ pub(crate) struct Evaluate<'a> {
     /// The world to run in: the page's own unless given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) context_id: Option<i64>,
+    /// What the browser is to let go of the answer with, if that is an object.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) object_group: Option<&'static str>,
 }
 method!("Runtime.evaluate", Evaluate<'_> => Evaluated);
 
@@ -573,6 +576,13 @@ pub(crate) struct DescribeNode {
 }
 method!("DOM.describeNode", DescribeNode => Described);
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DescribeObject<'a> {
+    pub(crate) object_id: &'a str,
+}
+method!("DOM.describeNode", DescribeObject<'_> => Described);
+
 #[derive(Deserialize)]
 pub(crate) struct Described {
     pub(crate) node: DescribedNode,
@@ -583,6 +593,16 @@ pub(crate) struct Described {
 pub(crate) struct DescribedNode {
     /// The frame a frame element shows, if any.
     pub(crate) frame_id: Option<String>,
+    /// Closed ones too.
+    #[serde(default)]
+    pub(crate) shadow_roots: Vec<ShadowRoot>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ShadowRoot {
+    pub(crate) shadow_root_type: String,
+    pub(crate) backend_node_id: i64,
 }
 
 /// What is at a place in a session's document. A place out of view has nothing.

@@ -43,17 +43,17 @@ A real reply, from `browser-harness --json open https://example.org`:
 | `close` | `id` (operand, the current tab unless given) | done; after the current one, none is |
 | `snapshot` | `from` | done |
 | `find` | `text` (operand) | done, with the lines that hold it, or saying that none does |
-| `click` | `ref` (operand; an option of a select is selected, or in a `multiple` one turned on or off), `timeout_ms` | done; changed (a tab opened or closed, a dialog, the page asks for a file); bound; refused (a ref not in the last snapshot of this document, or disabled) |
-| `type` | `text` (operand), `ref`, `append`, `submit`, `timeout_ms` | as `click`; changed (typed, but Enter not pressed: the focus had moved); refused for what takes no text, when the page moves the focus away, and for a value a date, time, colour or range does not take |
-| `upload` | `paths` (operand), `ref` (a file input; without it, the one the page last asked with), `timeout_ms` | as `click`; refused (no such file, or the current page asks for none; an input that is disabled, or takes one file or a folder) |
-| `key` | `key` (operand), `modifiers`, `timeout_ms` | as `click` |
-| `scroll` | `px` (600), `up`, `ref` | done, with `facts.scroll` |
+| `click` | `ref` (operand; an option of a select is selected, or in a `multiple` one turned on or off), `timeout_ms` | done; changed (a tab opened or closed, a dialog, the page asks for a file); bound; refused (a ref not in the last snapshot of this document, or disabled, or where it may change a secret: see A secret) |
+| `type` | `text` (operand), `ref`, `append`, `submit`, `timeout_ms` | as `click`; changed (typed, but Enter not pressed: the focus had moved); refused for what takes no text, when the page moves the focus away, where it would leave a part of a secret (see A secret), and for a value a date, time, colour or range does not take |
+| `upload` | `paths` (operand), `ref` (a file input; without it, the one the page last asked with), `timeout_ms` | as `click`; refused (no such file, or the current page asks for none; an input that is disabled, or takes one file or a folder). Not with the policy `secrets` |
+| `key` | `key` (operand), `modifiers`, `timeout_ms` | as `click`; refused where it would leave a part of a secret (see A secret) |
+| `scroll` | `px` (600), `up`, `ref` | done, with `facts.scroll`; refused where it would change a secret (see A secret) |
 | `screenshot` | `full`, `ref` | done, with one PNG (JPEG past 4 MiB); refused while a dialog is open |
 | `back`, `forward` | `timeout_ms` | done; refused (no page there) |
 | `wait` | `text`, `gone`, `timeout_ms` (5000) | done, saying which; changed (no target: once the page is not as the last reply showed it, at once if it is not already); bound |
 | `dialog` | `accept`, `text`, `timeout_ms` | done; refused (no dialog open) |
 | `eval` | `js` (operand), `timeout_ms` | done; error (it threw); bound (still running: it is stopped). Not with the policy `secrets` |
-| `field` | `ref` (operand) | done, with `facts.field`, `facts.mark` and a picture; changed (the page did meanwhile); refused (in a frame, or the page shows a secret). Only with the policy `secrets`. See A secret |
+| `field` | `ref` (operand) | done, with `facts.field`, `facts.mark` and a picture; changed (the page did meanwhile); refused (in a frame, or the page shows a secret, or may). Only with the policy `secrets`. See A secret |
 | `fill` | `mark`, `site`, `secret` (8 characters at least), `timeout_ms` (10000) | done; changed (the page kept it, opened a dialog, or before Enter moved the focus, changed where the form sends it or was seen to go elsewhere); error or bound (it may have been used); refused (anything `field` told has changed: nothing was filled in). Only with the policy `secrets` |
 | `stop` | | done: closes the browser, then the daemon |
 
@@ -119,7 +119,8 @@ until it can be. One the browser keeps from assistive tools is not read at all, 
 A caller can log a mind in without the mind ever holding the password. This holds only if the caller:
 
 - starts the daemon with the policy `secrets`. `field` and `fill` are there only then. `eval` is not, and `open` takes
-  only an address that begins with `http://` or `https://`, so the mind can run no script of its own in a page;
+  only an address that begins with `http://` or `https://`, so the mind can run no script of its own in a page. Nor is
+  `upload`, as a page may show the file it is given: a password's, say, or a profile's cookies;
 - offers its mind neither `field` nor `fill` (`schema` marks them `"offered": false`; a hand leaves them out), and lets it
   run no program and read no file as the daemon's user: one that does can ask the daemon itself
   ([security.md](../../docs/security.md));
@@ -145,12 +146,28 @@ A caller can log a mind in without the mind ever holding the password. This hold
    been used. A page seen to have gone elsewhere before Enter was sent is `changed`, as it may have sent it or not. One
    that went by itself in the instant before Enter reached it can, rarely, be `done`.
 
-From then on, until the daemon ends, it is `[secret]` in all the browser says: as it is, in JSON, percent-encoded, or in
-base64 with whatever is beside it. A page that says it is not pictured: `screenshot` and `field` are refused.
+From then on, until the daemon ends, it is `[secret]` in all the browser says: as it is, in JSON, as a script writes it
+(`\x26`), percent-encoded once or twice, or in base64 with whatever is beside it. A page that says it, or holds it in an
+input, is not pictured: `screenshot` and `field` are refused. So they are when not all of the page could be read, such as a
+frame that does not answer.
 
-What is not covered: a page is given the secret, so its scripts may send it anywhere, or show it in a way this does not
-know, such as backwards. And what is blanked is forgotten with the daemon, which `stop` ends: with a `profile`, what a
-page stored may show in the next one, so keep `stop` from the mind too, or use no `profile`.
+A part of a secret is not known for one, so the mind cannot make one. While what has the focus holds a secret, or cannot be
+read, `key` takes only Tab, Escape and, in a field of one line, Enter. `type` takes the place of all an input holds, but adds
+nothing to it (`append`), and changes no other element that holds one. An input of numbers that holds one is not clicked, nor
+is anything scrolled while it has the focus: either may count it up or down. And once a secret was filled in, `key` copies,
+cuts and pastes nothing (`ctrl` or `meta` with `c`, `x` or `v`).
+
+What is not covered:
+
+- A page is given the secret, so its scripts may send it anywhere.
+- A page may show it, in text and in a picture, in a way this does not know: backwards, in capitals its style sheet makes
+  (`text-transform`), with something between its letters, split over several elements, in hexadecimal, as HTML (`&amp;`),
+  percent-encoded three times, or encoded in two of these ways, such as JSON in an address. A number past 16 million that
+  is not digits alone, such as one with a point, is told rounded by an input of numbers and by a slider.
+- A picture may show it where its text is not read: in an image or a canvas, and, if the page keeps them from assistive
+  tools, in a frame, in the text of a web component or in what the style sheet adds (`content`).
+- What is blanked is forgotten with the daemon, which `stop` ends: with a `profile`, what a page stored may show in the next
+  one, so keep `stop` from the mind too, or use no `profile`.
 
 ## Policy
 
@@ -160,7 +177,7 @@ page stored may show in the next one, so keep `stop` from the mind too, or use n
 |---|---|
 | `downloads` | A directory downloads go to. Without it, `<session>/downloads`. |
 | `profile` | A profile directory that outlives the browser: cookies and logins. Without it, each browser gets a new profile under the session directory, removed when it stops. |
-| `secrets` | True when the caller fills in secrets its mind must never see: there are `field` and `fill`, but no `eval`, and `open` takes only `http://` and `https://`. See A secret. |
+| `secrets` | True when the caller fills in secrets its mind must never see: there are `field` and `fill`, but no `eval` or `upload`, and `open` takes only `http://` and `https://`. See A secret. |
 
 ### Sessions
 

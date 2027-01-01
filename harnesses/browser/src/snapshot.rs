@@ -22,8 +22,8 @@ use std::fmt::{self, Write};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::blank::Secrets;
 use crate::lines::Line;
-use crate::secret::Secrets;
 
 /// An element of a page: its node, in the page's own process (`frame` 0) or in that of a frame of another site.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

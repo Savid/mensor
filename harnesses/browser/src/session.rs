@@ -10,6 +10,7 @@ use harness_kit::reply::MEDIA_BYTES;
 use harness_kit::{Media, Reason, Trace};
 use serde_json::Value;
 
+use crate::blank::Secrets;
 use crate::cdp::{self, Client, Got, Method};
 use crate::downloads::Downloads;
 use crate::keys;
@@ -24,8 +25,8 @@ use crate::methods::{
     TerminateExecution,
 };
 use crate::outcome::{Fail, Outcome, Scroll, TabFact, refused};
-use crate::page::{Place, Seen, Show, named};
-use crate::secret::{self, Secrets};
+use crate::page::{Place, Seen, Show, TEXT, named};
+use crate::secret;
 use crate::settle::{
     Asked, REST, SCROLLED, SETTLE, Settled, Watch, dialog_opened, loaded, navigated, settle, shown,
 };
@@ -172,6 +173,8 @@ pub(crate) struct Settings {
     pub(crate) profile: Option<PathBuf>,
     /// Where downloads go.
     pub(crate) downloads: PathBuf,
+    /// Its caller puts in secrets that its mind must never see.
+    pub(crate) guarded: bool,
 }
 
 pub(crate) struct Session {
@@ -197,6 +200,7 @@ pub(crate) struct Session {
     pub(crate) asked: Option<secret::Asked>,
     pub(crate) filled: Option<secret::Filled>,
     pub(crate) secrets: Arc<Secrets>,
+    pub(crate) guarded: bool,
 }
 
 /// Fails with why, if what [`FILL`] says of `target` is that it does not take `text`.
@@ -212,9 +216,7 @@ fn fillable(filled: &str, target: Ref, text: &str) -> Result<(), Fail> {
             "{target} is a select: click one of its options instead"
         ))),
         "fixed" => Err(refused(format!("{target} cannot be changed"))),
-        "file" => Err(refused(format!(
-            "{target} takes a file: upload gives it one"
-        ))),
+        "file" => Err(refused(format!("{target} takes no text, but a file"))),
         "untyped" => Err(untyped(target)),
         _ => Ok(()),
     }
@@ -284,6 +286,7 @@ impl Session {
             asked: None,
             filled: None,
             secrets: Arc::clone(secrets),
+            guarded: settings.guarded,
         };
         session.client.send(
             None,
@@ -593,7 +596,7 @@ impl Session {
 
     /// The harness's own world in the document of `frame`, where its scripts run: a page that gives `Node` or
     /// `innerWidth` another meaning gives them none there.
-    fn world(&self, session: &str, frame: &str, wait: Duration) -> Result<i64, String> {
+    pub(crate) fn world(&self, session: &str, frame: &str, wait: Duration) -> Result<i64, String> {
         let world = CreateIsolatedWorld {
             frame_id: frame,
             world_name: "harness",
@@ -603,7 +606,7 @@ impl Session {
     }
 
     /// The frame whose document `session` shows.
-    fn shown_by(&self, session: &str) -> Result<String, String> {
+    pub(crate) fn shown_by(&self, session: &str) -> Result<String, String> {
         let frame = self.shared.state().shown_by(session);
         frame.ok_or_else(|| "the page has closed".to_owned())
     }
@@ -621,6 +624,7 @@ impl Session {
             await_promise: true,
             user_gesture: false,
             context_id: Some(self.world(session, &self.shown_by(session)?, wait)?),
+            object_group: None,
         })
     }
 
@@ -897,7 +901,7 @@ impl Session {
         }
         let mut places = self.place(&tab, target)?;
         let mut settled = Settled::Done;
-        let mut other = None;
+        let (mut hit, mut other) = (target, None);
         for _ in 0..MOVES {
             let at = middle(&places);
             let (under, _) = self.covered(&mut watch, &tab, target, &places)?;
@@ -910,10 +914,13 @@ impl Session {
             // The page may have moved it, or put something else there, as it was scrolled to and the pointer came. What
             // takes the click is told, not judged: it may be a part of the control drawn over it.
             places = self.place(&tab, target)?;
-            (_, other) = self.covered(&mut watch, &tab, target, &places)?;
+            (hit, other) = self.covered(&mut watch, &tab, target, &places)?;
             if middle(&places) == at {
                 break;
             }
+        }
+        if settled == Settled::Done {
+            self.no_secret_clicked(&mut watch, &tab, hit)?;
         }
         let (x, y) = middle(&places);
         trace.push("click", &format!("{target} at {x:.0},{y:.0}"));
@@ -1032,6 +1039,7 @@ impl Session {
             // Text and keys go to whatever has the focus, which the page may move as it comes, or at the first key.
             held = held || !self.has_focus(&mut watch, &tab, target)?;
             if !held {
+                self.no_secret_typed_into(&mut watch, &tab, target, append)?;
                 let (key, command) = if append {
                     ("End", "moveToEndOfDocument")
                 } else {
@@ -1175,6 +1183,7 @@ impl Session {
             keys::key(name).ok_or_else(|| refused(format!("{name} is not a key this knows")))?;
         let names: Vec<String> = modifiers.iter().map(|&m| m.to_owned()).collect();
         let bits = keys::modifiers(&names).map_err(refused)?;
+        self.no_secret_edited(&tab, &key, bits)?;
         let before = self.page_tabs();
         let mut watch = self.watch_action(&tab);
         trace.push(
@@ -1197,6 +1206,7 @@ impl Session {
         trace: &mut Trace,
     ) -> Result<Outcome, Fail> {
         let tab = self.page()?;
+        self.no_secret_scrolled(&tab)?;
         let mut watch = self.watch_action(&tab);
         let mut settled = Settled::Done;
         let (x, y) = if let Some(target) = target {
@@ -1601,7 +1611,7 @@ impl Session {
             }
             // The snapshot reads shadow roots and names, the page's own text every line as it is laid out.
             let laid = if text.is_some() || gone.is_some() {
-                self.laid_out(&mut watch, &tab, &said.documents)
+                self.laid_out(&mut watch, &tab, &said.documents, TEXT)
             } else {
                 None
             };
@@ -1730,6 +1740,7 @@ impl Session {
             await_promise: true,
             user_gesture: true,
             context_id: None,
+            object_group: None,
         };
         let mut out = Outcome::default();
         let evaluated = match self.ask(&mut watch, &tab, &script, self.until)? {

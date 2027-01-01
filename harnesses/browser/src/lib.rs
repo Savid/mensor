@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+mod blank;
 mod cdp;
 mod downloads;
 mod keys;
@@ -28,8 +29,8 @@ use std::time::{Duration, Instant};
 
 use harness_kit::{Args, Field, Harness, Reason, Reply, Sessions, Spec, Trace};
 
+use crate::blank::Secrets;
 use crate::outcome::{Fail, Outcome, refused};
-use crate::secret::Secrets;
 use crate::session::{Session, Settings};
 
 /// The most characters of a title, URL or other line about the page that the page itself chooses.
@@ -57,8 +58,6 @@ pub struct Browser {
     dir: PathBuf,
     /// How the browser starts, or why it cannot.
     settings: Result<Settings, String>,
-    /// Its caller puts in secrets that its mind must never see.
-    guarded: bool,
     secrets: Arc<Secrets>,
     session: Option<Session>,
     started: Instant,
@@ -261,11 +260,11 @@ impl Browser {
             downloads: policy
                 .text("downloads")
                 .map_or_else(|| dir.join("downloads"), PathBuf::from),
+            guarded: policy.flag(SECRETS),
         });
         Ok(Browser {
             dir: dir.to_path_buf(),
             settings,
-            guarded: policy.flag(SECRETS),
             secrets: Arc::default(),
             session: None,
             started: Instant::now(),
@@ -297,7 +296,11 @@ impl Browser {
             });
         }
         let url = args.text("url").unwrap_or_default();
-        if self.guarded && command == "open" && !on_the_web(url) {
+        let guarded = self
+            .settings
+            .as_ref()
+            .is_ok_and(|settings| settings.guarded);
+        if guarded && command == "open" && !on_the_web(url) {
             return Err(refused(
                 "with the policy secrets, only an address that begins with http:// or https:// is opened",
             ));
@@ -404,14 +407,16 @@ impl Harness for Browser {
         .field(Field::flag(
             SECRETS,
             "The caller puts in secrets that whoever chooses the commands must never see. field and fill are there only \
-             with this; eval is not, and open takes only http:// and https://, so that no script is run but the page's.",
+             with this; eval is not, and open takes only http:// and https://, so that no script is run but the page's; \
+             nor is upload, so that no file is read.",
         ))
     }
 
     fn withholds(policy: &Args, command: &str) -> bool {
         match command {
             "field" | "fill" => !policy.flag(SECRETS),
-            "eval" => policy.flag(SECRETS),
+            // The browser opens a file by its path, later, and the page may show what is in it.
+            "eval" | "upload" => policy.flag(SECRETS),
             _ => false,
         }
     }
