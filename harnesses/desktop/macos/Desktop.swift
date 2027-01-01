@@ -267,26 +267,31 @@ final class Desktop {
         func isInFront() -> Bool {
             NSWorkspace.shared.frontmostApplication?.processIdentifier == opened.processIdentifier
         }
-        func wait(_ most: Duration, for done: () -> Bool) async {
-            let end = min(requestDeadline, .now + most)
+        func wait(until end: ContinuousClock.Instant, for done: () -> Bool) async {
+            let end = min(requestDeadline, end)
             while !done(), ContinuousClock.now < end, !gone() {
                 await events.next(since: events.revision, until: min(end, .now + .milliseconds(100)))
             }
         }
         // It has started by now. macOS leaves it behind for good if a key was pressed elsewhere meanwhile.
-        await wait(.milliseconds(500), for: isInFront)
+        await wait(until: .now + .milliseconds(500), for: isInFront)
         // Not over a question of macOS's or a lock, which would lose what a person types to it.
-        if !isInFront(), .now < requestDeadline, !gone(), let latest = try? surface(), latest.panel == nil,
-           opened.activate(options: []) {
-            await wait(.seconds(3), for: isInFront)
+        // An app that is not ready yet cannot be activated, so this asks until it can, and then only waits.
+        let end = ContinuousClock.now + .seconds(3)
+        var activated: Bool?
+        while activated != true, !isInFront(), .now < min(end, requestDeadline), !gone(),
+              let latest = try? surface(), latest.panel == nil {
+            activated = opened.activate(options: [])
+            await wait(until: activated == true ? end : min(end, .now + .milliseconds(200)), for: isInFront)
         }
         // Its first window can come later still.
-        if isInFront() { await wait(.milliseconds(900)) { (try? current())?.pid == opened.processIdentifier } }
+        if isInFront() { await wait(until: .now + .milliseconds(900)) { (try? current())?.pid == opened.processIdentifier } }
         var result = await after(facts, destination: destination)
         if !isInFront(), result["reason"] as? String == "done" {
             let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "another application"
             result["reason"] = "bound"
-            result["detail"] = "It was opened, but \(front) is still in front and would get the keys. " +
+            let said = activated.map { "activate returned \($0)" } ?? "activate was not called"
+            result["detail"] = "It was opened, but \(front) is still in front and would get the keys (\(said)). " +
                 "Do not open it again: use focus with its window from state."
         }
         return result
