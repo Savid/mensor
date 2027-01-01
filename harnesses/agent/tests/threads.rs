@@ -59,20 +59,24 @@ impl Session {
         self.dir.path().canonicalize().unwrap()
     }
 
-    fn ask(&self, command: &str, mut request: Value) -> Value {
+    fn ask(&self, command: &str, request: Value) -> Value {
+        let out = self.client(command, request).output().unwrap();
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)))
+    }
+
+    fn client(&self, command: &str, mut request: Value) -> Command {
         request["cmd"] = json!(command);
         let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake");
         let path = std::env::var("PATH").unwrap();
-        let out = Command::new(&self.bin)
+        let mut client = Command::new(&self.bin);
+        client
             .arg("--dir")
             .arg(self.dir.path().join(".it's a session"))
             .args(["--json", "request", &request.to_string()])
             .env("PATH", format!("{}:{path}", fake.display()))
-            .envs(self.env.iter().copied())
-            .output()
-            .unwrap();
-        serde_json::from_slice(&out.stdout)
-            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)))
+            .envs(self.env.iter().copied());
+        client
     }
 
     fn start(&self, prompt: &str) -> Value {
@@ -564,6 +568,68 @@ fn a_thread_whose_terminal_does_not_answer_holds_up_no_other() {
         assert!(view(&done).ends_with("two"), "{done}");
         assert!(done["facts"]["threads"][0]["unseen"].is_string(), "{done}");
     }
+}
+
+/// The look at the first thread's terminal takes until after the second's turn, and after the caller's end.
+#[test]
+fn an_answer_whose_caller_has_gone_is_given_to_the_next() {
+    let s = Session::linked();
+    s.start("Run sleep 60");
+    s.start("Run sleep 2; echo two");
+    let program = Path::new(BIN).with_file_name("tty-harness");
+    s.exchange(&format!(
+        "#!/bin/sh\ncase \"$*\" in *terminals/1*request*) exec sleep 60;; esac\nexec '{}' \"$@\"\n",
+        program.display()
+    ));
+    let mut gone = s.client("thread_wait", json!({})).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    gone.kill().unwrap();
+    gone.wait().unwrap();
+    let done = s.wait();
+    assert!(view(&done).ends_with("two"), "{done}");
+}
+
+/// The key that enters it fails, as on a busy machine, so it still stands where the next is pasted.
+#[test]
+fn a_message_that_was_not_entered_is_no_part_of_the_next() {
+    for env in [&[][..], &[("FAKE_KEYS", "other")]] {
+        let mut s = Session::linked();
+        s.env = env.to_vec();
+        s.start("Echo x");
+        let program = Path::new(BIN).with_file_name("tty-harness");
+        s.exchange(&format!(
+            "#!/bin/sh\ncase \"$*\" in *request*) asked=$(cat);; *) exec '{0}' \"$@\";; esac\n\
+             case \"$asked\" in *'\"keys\"'*) exit 1;; esac\nprintf '%s\\n' \"$asked\" | '{0}' \"$@\"\n",
+            program.display()
+        ));
+        let failed = s.send("Echo one\nmore");
+        assert_eq!(reason(&failed), "error", "{failed}");
+        s.exchange(&format!("#!/bin/sh\nexec '{}' \"$@\"\n", program.display()));
+        let mut sent = s.send("Echo two");
+        if !env.is_empty() {
+            // Its keys are not Codex's own, so the message cannot be taken out.
+            assert!(detail(&sent).contains("`thread_halt`"), "{sent}");
+            s.halt();
+            sent = s.send("Echo two");
+        }
+        assert_eq!(reason(&sent), "done", "{sent}");
+        s.wait();
+        let prompts = those(&s.record(20_000), &json!({"prompt": "Echo two"})).len();
+        assert_eq!(prompts, 1);
+    }
+}
+
+#[test]
+fn a_session_leaves_no_terminal_s_folder() {
+    let s = Session::new();
+    s.start("Echo x");
+    s.ask("stop", json!({}));
+    let left = std::fs::read_dir(s.folder().join(".it's a session")).unwrap();
+    let left: Vec<_> = left.map(|file| file.unwrap().file_name()).collect();
+    assert!(
+        !(left.iter()).any(|name| name.to_str().unwrap().starts_with("terminal")),
+        "{left:?}"
+    );
 }
 
 /// A reply gives ten at most.
