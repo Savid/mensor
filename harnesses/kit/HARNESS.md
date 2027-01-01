@@ -24,7 +24,9 @@ The harness names no caller, and depends on nothing that calls it.
   (`--policy`). The harness enforces them mechanically. Decoding what the
   screen shows is mechanism, and belongs in the harness.
 - **No answers on the caller's behalf.** A prompt is reported with what answered it. A guarded prompt is left open
-  and reported; it is never answered.
+  and reported; it is never answered. One kind of harness departs from this, and says so in its README: one that drives
+  another agent in that agent's own program starts it so that it asks for no permission, trusts the folder it is given,
+  and passes by what it asks as it starts where that grants and saves nothing.
 - **Bounded actions.** Every action names its target and its bounds (steps, bytes, time), and never substitutes
   another goal.
 - **Stop when a decision might change.** An action runs until it is done, its bounds run out, or the environment
