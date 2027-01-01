@@ -17,7 +17,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::secret::Secrets;
+use crate::blank::Secrets;
 
 /// How long a request waits for its answer.
 pub(crate) const ANSWER: Duration = Duration::from_mins(1);

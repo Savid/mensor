@@ -10,6 +10,7 @@ use harness_kit::reply::MEDIA_BYTES;
 use harness_kit::{Media, Reason, Trace};
 use serde_json::Value;
 
+use crate::blank::Secrets;
 use crate::cdp::{self, Client, Got, Method};
 use crate::downloads::Downloads;
 use crate::keys;
@@ -25,7 +26,7 @@ use crate::methods::{
 };
 use crate::outcome::{Fail, Outcome, Scroll, TabFact, refused};
 use crate::page::{Place, Seen, Show, named};
-use crate::secret::{self, Secrets};
+use crate::secret;
 use crate::settle::{
     Asked, REST, SCROLLED, SETTLE, Settled, Watch, dialog_opened, loaded, navigated, settle, shown,
 };

@@ -5,14 +5,13 @@
 //! picture is made of a page that shows it.
 
 use std::hash::{BuildHasher, RandomState};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use harness_kit::{Reason, Trace};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::cdp::lock;
+use crate::blank::BLANK;
 use crate::keys;
 use crate::methods::{
     Area, CallArgument, Clip, DisableSecurity, EnableSecurity, Evaluate, Focus, GetLayoutMetrics,
@@ -22,12 +21,9 @@ use crate::outcome::{Fail, Outcome, refused};
 use crate::page::named;
 use crate::session::{HIT, LOOK_AGAIN, Session};
 use crate::settle::{Asked as Answered, SETTLE, Settled, Watch};
-use crate::snapshot::{Ref, clean};
+use crate::snapshot::Ref;
 use crate::watch::Tab;
 use crate::{MAX_FIELD, field};
-
-/// What stands where a secret was.
-pub(crate) const BLANK: &str = "[secret]";
 
 /// The most a mark is: past it, a reader of JSON may round it.
 pub(crate) const MAX_MARK: u64 = 1 << 53;
@@ -167,160 +163,6 @@ pub(crate) struct Filled {
     loader: String,
     /// The harness's own world in that document, which knows the field.
     world: i64,
-}
-
-/// How something may be written in a text: as it is, percent-encoded, or in JSON.
-#[derive(Clone, Copy, PartialEq)]
-enum Written {
-    Plain,
-    Percent,
-    Json,
-}
-
-/// What a secret looks like in one of its forms.
-#[derive(PartialEq)]
-struct Form {
-    /// Its bytes: in base64, one that also tells of what stands beside the secret is any letter.
-    bytes: Vec<Option<u8>>,
-    base64: bool,
-    /// One more letter tells of its end, unless it was the last.
-    more: bool,
-}
-
-/// The secrets the daemon was given. They outlive the browser, as its profile may.
-#[derive(Default)]
-pub(crate) struct Secrets(Mutex<Vec<Form>>);
-
-impl Secrets {
-    /// Blanks `secret` in all the browser says from now on.
-    fn keep(&self, secret: &str) {
-        let plain = [secret.to_owned(), clean(secret)].map(|secret| Form {
-            bytes: secret.bytes().map(Some).collect(),
-            base64: false,
-            more: false,
-        });
-        let base64 = [0, 1, 2].map(|before| Form::base64(secret.as_bytes(), before));
-        let mut forms = lock(&self.0);
-        for form in plain.into_iter().chain(base64) {
-            if !forms.contains(&form) {
-                forms.push(form);
-            }
-        }
-    }
-
-    fn none(&self) -> bool {
-        lock(&self.0).is_empty()
-    }
-
-    /// `text` on one line, as [`clean`] makes it, with each secret blanked: it may be whole only then.
-    pub(crate) fn clean(&self, text: &str) -> String {
-        self.blank(clean(text))
-    }
-
-    /// `text` with each secret blanked.
-    pub(crate) fn blank(&self, text: String) -> String {
-        let forms = lock(&self.0);
-        if forms.is_empty() {
-            return text;
-        }
-        let bytes = text.as_bytes();
-        let ways = [Written::Plain, Written::Percent, Written::Json];
-        let mut out = String::new();
-        let (mut from, mut at) = (0, 0);
-        while at < bytes.len() {
-            let ends = forms
-                .iter()
-                .flat_map(|form| ways.map(|written| form.end(bytes, at, written)));
-            match ends.flatten().max() {
-                Some(end) => {
-                    out.push_str(&text[from..at]);
-                    out.push_str(BLANK);
-                    (from, at) = (end, end);
-                }
-                None => at += 1,
-            }
-        }
-        if from == 0 {
-            return text;
-        }
-        out + &text[from..]
-    }
-
-    /// Blanks them in every text of `value`.
-    pub(crate) fn blank_in(&self, value: &mut Value) {
-        if self.none() {
-            return;
-        }
-        match value {
-            Value::String(text) => *text = self.blank(std::mem::take(text)),
-            Value::Array(values) => values.iter_mut().for_each(|value| self.blank_in(value)),
-            Value::Object(fields) => fields.values_mut().for_each(|value| self.blank_in(value)),
-            _ => {}
-        }
-    }
-}
-
-impl Form {
-    /// `secret` in base64, where `before` bytes stand between it and the last three that were written together.
-    fn base64(secret: &[u8], before: usize) -> Form {
-        let letters: Vec<u8> = (b'A'..=b'Z')
-            .chain(b'a'..=b'z')
-            .chain(b'0'..=b'9')
-            .chain(*b"+/")
-            .collect();
-        let bytes = [&[0; 2][..before], secret].concat();
-        // Six bits a letter, of which the first and the last may be in part of what is beside it.
-        let whole = |at: usize| at * 6 >= before * 8 && (at + 1) * 6 <= bytes.len() * 8;
-        let letter = |at: usize| {
-            let bits = (0..6).map(|bit| at * 6 + bit).fold(0, |bits, bit| {
-                let one = bytes[bit / 8] >> (7 - bit % 8) & 1;
-                bits << 1 | usize::from(one)
-            });
-            letters[bits]
-        };
-        let first = before * 8 / 6;
-        Form {
-            bytes: (first..bytes.len() * 8 / 6)
-                .map(|at| whole(at).then(|| letter(at)))
-                .collect(),
-            base64: true,
-            more: bytes.len() % 3 != 0,
-        }
-    }
-
-    /// Where this ends in `text`, if it is there from `at` on, `written` so.
-    fn end(&self, text: &[u8], mut at: usize, written: Written) -> Option<usize> {
-        let any = |byte: u8| byte.is_ascii_alphanumeric() || b"+/".contains(&byte);
-        let read = |at: usize, space: bool| {
-            let rest = text.get(at..)?;
-            let (byte, long) = match (written, rest) {
-                (Written::Percent, [b'%', high, low, ..]) => {
-                    let digit = |digit: u8| char::from(digit).to_digit(16);
-                    let byte = digit(*high)? * 16 + digit(*low)?;
-                    (u8::try_from(byte).ok()?, 3)
-                }
-                (Written::Percent, [b'+', ..]) if space => (b' ', 1),
-                (Written::Json, [b'\\', byte, ..]) => (*byte, 2),
-                (_, [byte, ..]) => (*byte, 1),
-                (_, []) => return None,
-            };
-            let byte = match byte {
-                b'-' if self.base64 => b'+',
-                b'_' if self.base64 => b'/',
-                byte => byte,
-            };
-            Some((byte, at + long))
-        };
-        for byte in &self.bytes {
-            let (is, next) = read(at, *byte == Some(b' '))?;
-            if !byte.map_or_else(|| any(is), |byte| byte == is) {
-                return None;
-            }
-            at = next;
-        }
-        let more = read(at, false).filter(|(byte, _)| self.more && any(*byte));
-        Some(more.map_or(at, |(_, next)| next))
-    }
 }
 
 impl Session {
@@ -805,41 +647,5 @@ impl Session {
         Err(refused(
             "the page shows a secret, so no picture is made of it",
         ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_secret_is_blanked_however_a_page_writes_it() {
-        let secrets = Secrets::default();
-        secrets.keep("p\"a s?s>~");
-        for written in [
-            "p\"a s?s>~",
-            r#"p\"a s?s>~"#,
-            "p%22a%20s%3Fs%3E~",
-            "p%22a+s%3Fs%3E%7E",
-            // In part, and in small letters.
-            "p\"a%20s?s%3e~",
-            "cCJhIHM/cz5+",
-            "cCJhIHM_cz5-",
-            "cCJhIHM%2Fcz5%2B",
-        ] {
-            let said = secrets.blank(format!("user=mé&pass={written}&go=1"));
-            assert_eq!(said, format!("user=mé&pass={BLANK}&go=1"), "{written}");
-        }
-        // `u:` and `me:` before it, and `;` after: a letter that is in part of another byte goes too.
-        for (written, blanked) in [
-            ("dTpwImEgcz9zPn4=", "dT[secret]="),
-            ("bWU6cCJhIHM/cz5+Ow==", "bWU6[secret]Ow=="),
-            ("bTpwImEgcz9zPn47", "bT[secret]7"),
-            ("dXM6cCJhIHM/cz5+", "dXM6[secret]"),
-            ("dXNlOnAiYSBzP3M+fjs=", "dXNlO[secret]s="),
-        ] {
-            assert_eq!(secrets.blank(written.to_owned()), blanked);
-        }
-        assert_eq!(secrets.blank("p\"a s?s>".to_owned()), "p\"a s?s>");
     }
 }

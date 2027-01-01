@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+mod blank;
 mod cdp;
 mod downloads;
 mod keys;
@@ -28,8 +29,8 @@ use std::time::{Duration, Instant};
 
 use harness_kit::{Args, Field, Harness, Reason, Reply, Sessions, Spec, Trace};
 
+use crate::blank::Secrets;
 use crate::outcome::{Fail, Outcome, refused};
-use crate::secret::Secrets;
 use crate::session::{Session, Settings};
 
 /// The most characters of a title, URL or other line about the page that the page itself chooses.
