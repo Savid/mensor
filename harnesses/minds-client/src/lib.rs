@@ -9,9 +9,9 @@ pub mod history;
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
-use std::io::Read;
 use std::time::{Duration, Instant};
 
+use harness_kit::session::random_hex;
 use harness_kit::{Args, Field, Known, Reason, Reply, Spec, caller};
 use serde_json::{Value, json};
 
@@ -263,7 +263,7 @@ impl Client {
                 .view(format!("{mind} has ended: it takes no prompt"))
                 .facts(&json!({"mind": self.fact(status)}));
         }
-        let mut asked = match random() {
+        let mut asked = match random_hex(8) {
             Ok(hex) => Asked {
                 key: format!("mh-{hex}"),
                 from: before.as_ref().map_or(0, |s| s.length),
@@ -1141,16 +1141,4 @@ fn cut(text: &str, max: usize) -> (String, bool) {
     } else {
         (history::clip(text, max), true)
     }
-}
-
-/// 16 hex digits no one can guess, from the system's random source.
-fn random() -> Result<String, String> {
-    let mut bytes = [0u8; 8];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .map_err(|e| format!("cannot read /dev/urandom for a prompt's key: {e}"))?;
-    Ok(bytes.iter().fold(String::new(), |mut hex, b| {
-        let _ = write!(hex, "{b:02x}");
-        hex
-    }))
 }

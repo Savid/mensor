@@ -213,20 +213,26 @@ impl Record {
 
 /// 128 random bits as hex, from the kernel, or from the time and pid where it has none to give.
 pub(crate) fn nonce() -> String {
-    use std::fmt::Write as _;
-    let mut bytes = [0u8; 16];
-    let random = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
-    if random.is_err() {
+    random_hex(16).unwrap_or_else(|_| {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or_default();
-        bytes = (now ^ (u128::from(std::process::id()) << 64)).to_le_bytes();
-    }
-    bytes.iter().fold(String::with_capacity(32), |mut hex, b| {
+        format!("{:032x}", now ^ (u128::from(std::process::id()) << 64))
+    })
+}
+
+/// `bytes` random bytes as hex, which no one can guess, from the system's random source.
+pub fn random_hex(bytes: usize) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let mut read = vec![0u8; bytes];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut read))
+        .map_err(|e| format!("cannot read /dev/urandom: {e}"))?;
+    Ok(read.iter().fold(String::new(), |mut hex, b| {
         let _ = write!(hex, "{b:02x}");
         hex
-    })
+    }))
 }
 
 /// How a stop ended.
