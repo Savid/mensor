@@ -1062,9 +1062,6 @@ policy's most at once is {most}: {next}",
                 if state == "idle" {
                     "undelivered".clone_into(&mut state);
                 }
-                if look.settled && !meta.archived {
-                    tail.missing.clear();
-                }
                 look.news = reported > entry.told;
                 look.changed = look.news || look.settled;
             } else if state == "error" {
@@ -1102,6 +1099,9 @@ policy's most at once is {most}: {next}",
                         state = held;
                     }
                 }
+            }
+            if look.settled && look.lost && !meta.archived {
+                tail.missing.clear();
             }
             if state == "error" && look.changed {
                 // Why it failed is worth no failure of the look.
@@ -1465,7 +1465,7 @@ fn name(key: &str, under: Option<&str>) -> String {
 
 /// Whether `state` is one from which the report of a thread under it starts another turn.
 fn over(state: &str) -> bool {
-    matches!(state, "idle" | "interrupted" | "incomplete")
+    matches!(state, "idle" | "interrupted" | "incomplete" | "error")
 }
 
 /// Keeps a thread from settling whose own turn is over while threads under it work, or which one has woken: `own` is the

@@ -1665,6 +1665,24 @@ fn a_thread_is_not_done_while_one_it_started_works() {
 }
 
 #[test]
+fn a_failed_thread_is_not_done_while_one_it_started_works() {
+    let (fake, _dir, mut amp, root) = begun();
+    fake.report(&root, "error", &fake::now());
+    fake.state().threads.push(child(&root, "T-child"));
+    let wait = |amp: &mut Amp| run(amp, "thread_wait", json!({"timeout_ms": 1000}));
+    let reply = wait(&mut amp);
+    assert_eq!(reason(&reply), "bound", "{reply}");
+    let fact = &reply["facts"]["threads"][0];
+    assert_eq!(fact["state"]["value"], "helpers_working", "{reply}");
+
+    fake.state().threads.retain(|t| t.id != "T-child");
+    let reply = wait(&mut amp);
+    assert_eq!(reason(&reply), "changed", "{reply}");
+    let fact = &reply["facts"]["threads"][0];
+    assert_eq!(fact["state"]["value"], "error", "{reply}");
+}
+
+#[test]
 fn a_thread_whose_last_helper_has_ended_waits_for_its_report() {
     let (fake, _dir, mut amp, root) = begun();
     fake.answer(&root, "I will tell you when it reports");
