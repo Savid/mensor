@@ -118,13 +118,15 @@ impl Terminal {
         .map(drop)
     }
 
-    /// Pastes `entry` and enters it, unless the `agent` in it asks its user something: Enter would answer that. If it may not
-    /// have been entered, `draft` is the row for messages as it was without it, and the next begins by emptying that.
+    /// Pastes `entry` and enters it, unless the `agent` in it asks its user something: Enter would answer that. Nor if the row
+    /// for messages is not `empty`, as it would join what its user typed there. But what an earlier one left there, which a
+    /// `draft` says, is taken out first. `draft` is true after one that may not have been entered.
     pub(crate) fn say(
         &self,
         agent: &dyn Agent,
         entry: &str,
-        draft: &mut Option<String>,
+        empty: &str,
+        draft: &mut bool,
     ) -> Result<(), String> {
         let free = |typed: bool| {
             let screen = self.look()?;
@@ -137,14 +139,14 @@ impl Terminal {
             }
             Ok(agent.row(&screen).to_owned())
         };
-        let mut row = free(draft.is_some())?;
-        if let Some(empty) = draft {
+        let mut row = free(*draft)?;
+        if *draft {
             let (key, times) = agent.about().clear;
             self.press(&key.repeat(times))?;
             let until = Instant::now() + CLEAR;
             loop {
                 row = free(true)?;
-                if row == *empty {
+                if row == empty {
                     break;
                 }
                 if Instant::now() >= until {
@@ -152,8 +154,12 @@ impl Terminal {
                 }
                 std::thread::sleep(CLEAR / 10);
             }
+        } else if row != empty {
+            return Err(format!(
+                "another message stands in its window, not entered, and this one would join it: whoever typed it there enters it or deletes it first. It begins: {row}"
+            ));
         }
-        *draft = Some(row);
+        *draft = true;
         self.ask(
             &json!({"cmd": "send", "paste": entry, "quiet_ms": 100, "timeout_ms": 400}),
             ANSWER,
@@ -161,7 +167,7 @@ impl Terminal {
         free(true)?;
         self.press("\\r")
             .map_err(|why| format!("{why}, so the message may have been taken or not"))?;
-        *draft = None;
+        *draft = false;
         Ok(())
     }
 

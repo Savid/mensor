@@ -97,7 +97,9 @@ pub(crate) struct Thread {
     /// A message was typed that it has not taken yet.
     pub(crate) typed: bool,
     /// The empty row for messages, if what was pasted there may not have been entered.
-    pub(crate) draft: Option<String>,
+    pub(crate) draft: bool,
+    /// The row of its window for messages, as it is when none stands there.
+    pub(crate) empty: String,
     /// The caller has been given how its turn ended.
     pub(crate) told: bool,
     /// Since when its window has said other than its hooks, which have told nothing since.
@@ -148,7 +150,8 @@ impl Thread {
             number: 0,
             state: State::Starting,
             typed: false,
-            draft: None,
+            draft: false,
+            empty: String::new(),
             told: false,
             doubted: None,
             reply: String::new(),
@@ -202,7 +205,7 @@ impl Thread {
     /// report started none, or that it asks its user something there.
     pub(crate) fn seen(&mut self, screen: &Screen, now: Instant) {
         self.seen_at = now;
-        let shown = self.agent.screen(screen, false);
+        let shown = self.agent.screen(screen, self.draft);
         let ready = matches!(shown, Shown::Ready);
         // While the window says that it works, it may have been woken: no hook tells of that before its first step.
         if ready
@@ -510,7 +513,7 @@ impl Thread {
         self.unseen = None;
         self.window = None;
         self.typed = false;
-        self.draft = None;
+        self.draft = false;
         self.doubted = None;
         self.reports = None;
         let working: Vec<_> = self.working().map(|helper| helper.id.clone()).collect();

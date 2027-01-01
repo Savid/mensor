@@ -450,19 +450,40 @@ fn a_look_that_fails_as_an_agent_starts_is_taken_again() {
 /// It would work with all its user's rights, and nobody would have its id.
 #[test]
 fn a_start_whose_caller_has_gone_leaves_nothing_at_work() {
-    let s = Session::new();
+    let s = Session::linked();
     s.ask("threads", json!({}));
-    for ms in [100, 400, 700] {
-        let prompt = format!("Run {BEAT} sleep 60");
-        let request = json!({"agent": "codex", "prompt": prompt, "folder": s.folder()});
-        let mut gone = s.client("thread_start", request).spawn().unwrap();
-        std::thread::sleep(Duration::from_millis(ms));
-        gone.kill().unwrap();
-        gone.wait().unwrap();
-        assert_eq!(view(&s.ask("threads", json!({}))), "no threads", "{ms}");
-        // It may have had the prompt by then, and was ended.
-        assert!(!s.folder().join("beat").exists() || !s.beats());
+    // The prompt is taken before the harness knows that it was entered.
+    s.exchange(&format!(
+        "#!/bin/sh\ncase \"$*\" in *request*) asked=$(cat);; *) exec '{0}' \"$@\";; esac\nprintf '%s\\n' \"$asked\" | '{0}' \"$@\"\n\
+         case \"$asked\" in *'\"keys\"'*) sleep 2;; esac\n",
+        Path::new(BIN).with_file_name("tty-harness").display()
+    ));
+    let prompt = format!("Run {BEAT} sleep 60");
+    let request = json!({"agent": "codex", "prompt": prompt, "folder": s.folder()});
+    let mut gone = s.client("thread_start", request).spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while !s.folder().join("beat").exists() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(20));
     }
+    gone.kill().unwrap();
+    gone.wait().unwrap();
+    assert_eq!(view(&s.ask("threads", json!({}))), "no threads");
+    assert!(!s.beats());
+}
+
+#[test]
+fn a_start_whose_caller_has_gone_holds_nobody_up() {
+    let s = Session::with(&[("FAKE_START", "30")]);
+    s.ask("threads", json!({}));
+    let request = json!({"agent": "codex", "prompt": "Echo x", "folder": s.folder()});
+    let mut gone = s.client("thread_start", request).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    gone.kill().unwrap();
+    gone.wait().unwrap();
+    let began = Instant::now();
+    assert_eq!(view(&s.ask("threads", json!({}))), "no threads");
+    assert!(began.elapsed() < Duration::from_secs(15));
 }
 
 #[test]
@@ -517,9 +538,11 @@ fn a_message_that_was_not_entered_is_no_part_of_the_next() {
              case \"$asked\" in *'\"keys\"'*) exit 1;; esac\nprintf '%s\\n' \"$asked\" | '{0}' \"$@\"\n",
             program.display()
         ));
-        let failed = s.send("Echo one\nmore");
+        // It looks like a question then, and is none.
+        let failed = s.send("1. one\nmore");
         assert_eq!(reason(&failed), "error", "{failed}");
         s.exchange(&format!("#!/bin/sh\nexec '{}' \"$@\"\n", program.display()));
+        assert_eq!(s.read()["facts"]["state"]["value"], "idle");
         let mut sent = s.send("Echo two");
         if !env.is_empty() {
             // Its keys are not Codex's own, so the message cannot be taken out.
@@ -532,6 +555,27 @@ fn a_message_that_was_not_entered_is_no_part_of_the_next() {
         let prompts = those(&s.record(20_000), &json!({"prompt": "Echo two"})).len();
         assert_eq!(prompts, 1);
     }
+}
+
+#[test]
+fn a_message_of_the_user_s_own_in_the_window_is_left_alone() {
+    let s = Session::new();
+    s.start("Echo x");
+    let done = s.wait();
+    let terminal = &done["facts"]["threads"][0]["terminal"];
+    let type_there = |keys: &str| {
+        let typed = Command::new(Path::new(BIN).with_file_name("tty-harness"))
+            .args(["--dir", terminal.as_str().unwrap(), "--json", "request"])
+            .arg(json!({"cmd": "send", "paste": keys}).to_string())
+            .output()
+            .unwrap();
+        assert!(typed.status.success(), "{typed:?}");
+    };
+    type_there("Echo mine");
+    let sent = s.send("Echo two");
+    assert!(detail(&sent).contains("› Echo mine"), "{sent}");
+    type_there(" and more");
+    assert!(detail(&s.send("Echo two")).contains("› Echo mine and more"));
 }
 
 #[test]

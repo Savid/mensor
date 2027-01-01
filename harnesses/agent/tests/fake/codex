@@ -184,7 +184,7 @@ if "resume" in argv:
         write("› " + past.replace("\n", "\n  ") + "\n\n")
 write("› Ask Codex to do anything\n")
 title("Starting")
-time.sleep(0.5)
+time.sleep(float(os.environ.get("FAKE_START", 0.5)))
 title("Ready")
 threading.Thread(target=serve, daemon=True).start()
 draft = ""

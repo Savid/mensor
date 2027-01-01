@@ -47,7 +47,8 @@ threads at most, and the next wait those of the others, as it does of one whose 
 `facts` holds `thread`, `agent`, `options`, `folder`, `state`, `settled`, `elapsed_s`, the open `questions`, the
 `helpers` at work, and with an answer `reply_chars`, `truncated`, `error` and `steps`; for `thread_wait` and `threads`
 it holds such `threads`, and for `thread_halt` the ids `interrupted`, and those that may be `working` with why. `unseen`
-says why a thread's terminal could not be looked at just now; other threads are not held up by that. A step has its
+says why a thread's terminal could not be looked at just now; other threads are not held up by that. If someone typed a
+message in a thread's window and has not entered it, `thread_send` fails until they do or delete it. A step has its
 `tool`, `state`, `input` and the end of its `result`, each cut to 300 bytes, and the `helper` under the thread that took
 it, if one did. Steps are the last 50 at most of the last turn. Each of the `helpers` has its id as `helper`, its `type`
 and `state`, and [if they are known](#helpers-under-a-thread) whom it is `under` (the thread or helper that started it),

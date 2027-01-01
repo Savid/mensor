@@ -406,7 +406,8 @@ impl Agents {
             let argv = thread.agent.launch(thread, &hook, self.held);
             (thread.agent, thread.folder.clone(), argv)
         };
-        let run = open(agent, &terminal, &folder, &argv).and_then(|skipped| {
+        let run = open(agent, &terminal, &folder, &argv).and_then(|(empty, skipped)| {
+            self.desk.threads()[at].empty = empty;
             let taken = self.say(at, &terminal, entry)?;
             Ok(taken.then_some(skipped))
         });
@@ -431,12 +432,12 @@ impl Agents {
         if caller::wait(Duration::ZERO) {
             return Err(GONE.to_owned());
         }
-        let (agent, mut draft) = {
+        let (agent, empty, mut draft) = {
             let thread = &mut self.desk.threads()[at];
             thread.typed = true;
-            (thread.agent, thread.draft.take())
+            (thread.agent, thread.empty.clone(), thread.draft)
         };
-        let said = terminal.say(agent, entry, &mut draft);
+        let said = terminal.say(agent, entry, &empty, &mut draft);
         {
             let thread = &mut self.desk.threads()[at];
             thread.draft = draft;
@@ -856,13 +857,14 @@ fn terminal(dir: &Path, number: usize) -> PathBuf {
     dir.join(TERMINALS).join(number.to_string())
 }
 
-/// Starts `agent` in `terminal`, and waits until it waits for a prompt: what it asked and went on without.
+/// Starts `agent` in `terminal`, and waits until it waits for a prompt: its row for messages, which is empty then, and what it
+/// asked and went on without.
 fn open(
     agent: &dyn Agent,
     terminal: &Terminal,
     folder: &Path,
     argv: &[String],
-) -> Result<Option<Skip>, String> {
+) -> Result<(String, Option<Skip>), String> {
     let name = agent.about().title;
     terminal.start(folder, argv)?;
     let until = Instant::now() + START;
@@ -877,9 +879,10 @@ fn open(
         if !screen.running {
             return Err(format!("{name} ended as it started:\n{}", screen.end()));
         }
+        let row = agent.row(&screen);
         match agent.screen(&screen, false) {
-            Shown::Ready => return Ok(skipped),
-            Shown::Busy => {}
+            Shown::Ready if !row.is_empty() => return Ok((row.to_owned(), skipped)),
+            Shown::Ready | Shown::Busy => {}
             Shown::Skips(skip) => {
                 terminal.press(skip.keys)?;
                 skipped = Some(skip);
