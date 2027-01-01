@@ -31,6 +31,7 @@ What a thread does follows from its hooks and from looks at its window, at the t
 | `src/thread.rs` | One thread, as its hooks tell of it |
 | `src/questions.rs` | What is asked, and the hooks that wait for an answer |
 | `src/record.rs` | The numbered entries of all that a thread and its helpers did |
+| `src/list.rs` | What the session's folder keeps of its threads once the daemon has ended |
 | `src/helpers.rs` | The helpers under a thread, and which call started which |
 | `src/terminal.rs` | The tty-harness session that a thread's agent runs in |
 | `tests/fake/codex` | A stand-in for Codex, which does what 0.180.0 was seen to do |

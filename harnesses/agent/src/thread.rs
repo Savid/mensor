@@ -44,6 +44,8 @@ pub(crate) enum State {
     Error,
     /// It was ended before its turn was over.
     Interrupted,
+    /// Its agent ended with an earlier daemon of this session, which took along what it knew of it.
+    Ended,
 }
 
 /// A tool call.
@@ -87,6 +89,7 @@ impl State {
             State::Idle => "idle",
             State::Error => "error",
             State::Interrupted => "interrupted",
+            State::Ended => "ended",
         }
     }
 }
@@ -170,6 +173,14 @@ impl Thread {
             began: Instant::now(),
             took: None,
         }
+    }
+
+    /// Makes it one of that id that an earlier daemon had.
+    pub(crate) fn kept(mut self, id: String) -> Thread {
+        self.id = id;
+        self.state = State::Ended;
+        self.told = true;
+        self
     }
 
     /// Whether its turn goes on, or a message waits for its next.

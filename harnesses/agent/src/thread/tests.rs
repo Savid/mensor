@@ -39,7 +39,7 @@ impl Told {
     /// A thread at work.
     fn new() -> Told {
         let dir = tempfile::tempdir().unwrap();
-        let record = Record::new(Log::new(dir.path()).unwrap());
+        let record = Record::new(Log::new(dir.path()).unwrap(), 0);
         let questions = Questions::new(Duration::from_mins(1));
         let mut thread = Thread::new(&Codex, "/".into(), Options::new(), questions, record);
         thread.id = THREAD.to_owned();
