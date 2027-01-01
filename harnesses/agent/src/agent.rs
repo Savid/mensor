@@ -25,7 +25,7 @@ pub(crate) trait Agent: Debug + Sync {
     /// What a hook said; nothing if that does not matter.
     fn hear(&self, said: Value) -> Option<Heard>;
 
-    /// The whole name of the helper that `caller`, by its own, or else the thread calls `target`.
+    /// The whole name of the helper that the one named `caller`, or else the thread, calls `target` for short.
     fn helper_name(&self, caller: Option<&str>, target: &str) -> String;
 }
 

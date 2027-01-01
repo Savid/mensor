@@ -20,7 +20,7 @@ pub(crate) struct Helper {
     under: Option<String>,
     name: Option<String>,
     pub(crate) task: Option<String>,
-    /// It is surely in the thread's own session, where a name means one helper.
+    /// It is surely in the thread's own session.
     own: bool,
     /// It was started as a thread beside this one, with a session of its own.
     beside: bool,
@@ -121,7 +121,6 @@ impl Helpers {
             } else if let Some(first) = may.first() {
                 let same = may.iter().all(|call| call.by == first.by);
                 helper.under = same.then(|| first.by.clone());
-                helper.own = same && first.own && !helper.beside;
                 self.unsure.insert(id.to_owned());
             }
             self.list.push(helper);
@@ -155,17 +154,16 @@ impl Helpers {
         self.calls.push(Call {
             id: id.to_owned(),
             by: by.to_owned(),
-            own: who.is_none_or(|id| self.own(id).is_some()),
+            own: self.own(who),
             start,
             answered: false,
         });
     }
 
-    /// The helper `id`, if it is surely in the thread's own session.
-    fn own(&self, id: &str) -> Option<&Helper> {
-        self.list
-            .iter()
-            .find(|helper| helper.id == id && helper.own)
+    /// Whether the helper `who`, or else the thread, is surely in the thread's own session.
+    fn own(&self, who: Option<&str>) -> bool {
+        let own = |id| (self.list.iter()).any(|helper| helper.id == id && helper.own);
+        who.is_none_or(own)
     }
 
     /// That call was answered, which one that failed is not, and `did` this. The helper at work that it interrupted, if it
@@ -185,7 +183,7 @@ impl Helpers {
         let call = Call {
             id: id.to_owned(),
             by: by.to_owned(),
-            own: who.is_none_or(|id| self.own(id).is_some()),
+            own: self.own(who),
             start,
             answered: true,
         };
@@ -219,16 +217,25 @@ impl Helpers {
         self.unsure.clear();
     }
 
-    /// The helper at work that `who`, or the thread, names `target`, if that can be no other. A name counts only in the
-    /// thread's own session: a thread beside it has names of its own, which may be the same.
+    /// The helper at work that `who`, or the thread, names `target`, if that can be no other. A thread beside this one has
+    /// names of its own, which may be the same: once there is one, a name counts only where the session is sure.
     fn named(&self, agent: &dyn Agent, who: Option<&str>, target: &str) -> Option<String> {
-        let name = match who {
-            None => Some(agent.helper_name(None, target)),
-            Some(id) => (self.own(id).and_then(|caller| caller.name.as_deref()))
-                .map(|caller| agent.helper_name(Some(caller), target)),
+        let caller = match who {
+            Some(id) => Some(self.list.iter().find(|helper| helper.id == id)?),
+            None => None,
+        };
+        let alone = !self.list.iter().any(|helper| helper.beside);
+        let own = |helper: &Helper| alone || helper.own;
+        let counts = caller.is_none_or(own);
+        // What `target` is short for, which one without a name does not tell.
+        let whole = match caller.map(|caller| caller.name.as_deref()) {
+            Some(None) => None,
+            name => Some(agent.helper_name(name.flatten(), target)),
         };
         let is = |helper: &&Helper| {
-            helper.id == target || helper.own && name.is_some() && helper.name == name
+            let name = helper.name.as_ref();
+            let so = name.is_some_and(|name| name == target || Some(name) == whole.as_ref());
+            helper.id == target || counts && own(helper) && so
         };
         // One that has ended may have had the same name.
         let mut all = self.list.iter().filter(is);

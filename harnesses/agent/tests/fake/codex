@@ -115,6 +115,18 @@ def agent(prompt):
             # Its turn had ended by itself a moment before.
             report(two, "TWO")
         return "done"
+    if word == "Apart":
+        # Asked for at once by this one and another, so that nothing says whose each is. One of them starts and interrupts one.
+        first = helper("/root/first")
+        calls = [(spawn("/root/b"), {}), (spawn("/root/first/c", **first), first)]
+        for call, by in calls:
+            done(call, json.dumps({"task_name": "/root/?"}), **by)
+        both = [started("/root/b"), started("/root/first/c")]
+        helper("/root/b/x", **both[0])
+        interrupt("interrupt_agent", "/root/b/x", **both[0])
+        for who in first, *both:
+            report(who, "R")
+        return "done"
     if word == "Strangers":
         # Two of its own that cannot be told apart, and one of a thread beside it, which alone is known by its name.
         for call in [spawn("/root/one"), spawn("/root/two")]:

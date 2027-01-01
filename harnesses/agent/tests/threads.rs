@@ -404,6 +404,18 @@ fn who_started_a_helper_is_said_only_if_it_is_sure() {
     assert_eq!(under, [by, by, by, none, none, by, by]);
 }
 
+/// With no thread beside this one, a name means one helper, whoever started it.
+#[test]
+fn a_helper_that_one_of_unknown_origin_interrupts_is_not_waited_for() {
+    let s = Session::new();
+    s.start("Apart");
+    let done = s.wait();
+    assert_eq!(state(&done), "idle", "{done}");
+    let helpers = s.helpers();
+    assert_eq!(helpers[1].get("under"), None, "{helpers:#?}");
+    assert_eq!(helpers[3]["state"], "interrupted");
+}
+
 /// It is not known which of its own two the thread means. The one that has the name is of a thread beside it.
 #[test]
 fn an_interrupt_by_name_ends_no_helper_of_another_thread() {

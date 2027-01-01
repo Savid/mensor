@@ -142,11 +142,8 @@ impl Agent for Codex {
         })
     }
 
-    /// A name is a path, and one that does not begin at the root goes on from the caller's.
+    /// A name is a path, and a short one goes on from the caller's.
     fn helper_name(&self, caller: Option<&str>, target: &str) -> String {
-        if target.starts_with('/') {
-            return target.to_owned();
-        }
         format!("{}/{target}", caller.unwrap_or("/root"))
     }
 }
