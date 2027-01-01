@@ -4,8 +4,10 @@
 help: ## List the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-17s %s\n", $$1, $$2}'
 
-# Every package under harnesses/, which a plain cargo command leaves out.
-HARNESSES = $(shell cargo metadata --format-version 1 --no-deps --locked | jq -r '.workspace_root as $$root | .packages[] | select(.manifest_path | startswith($$root + "/harnesses/")) | "-p \(.name)"')
+# The harnesses that build on a Mac, with the libraries they share. The others use what only Linux has.
+MAC_HARNESSES := -p harness-kit -p tty-harness -p desktop-harness -p agent-harness -p browser-harness -p amp-harness -p minds-client -p mind-harness
+# Every package under harnesses/ that builds here, which a plain cargo command leaves out.
+HARNESSES = $(if $(filter Darwin,$(shell uname)),$(MAC_HARNESSES),$(shell cargo metadata --format-version 1 --no-deps --locked | jq -r '.workspace_root as $$root | .packages[] | select(.manifest_path | startswith($$root + "/harnesses/")) | "-p \(.name)"'))
 # Without it, a harness target would run its cargo command over mensor's crates instead.
 NEED_HARNESSES = $(if $(strip $(HARNESSES)),,$(error no harnesses found: are cargo and jq on PATH?))
 
@@ -89,7 +91,7 @@ build: ## The release binaries, at target/release: mensor, mensor-mind and menso
 	cargo build --release --locked -p mensor
 
 .PHONY: build-harnesses
-build-harnesses: ## The harnesses' binaries, at target/harness, and on a Mac desktop-harness.app
+build-harnesses: ## The harnesses' binaries, at target/harness; on a Mac of those that build there, with desktop-harness.app
 	$(NEED_HARNESSES)
 	cargo build --profile harness --locked $(HARNESSES)
 	[ "$$(uname)" != Darwin ] || harnesses/desktop/macos/build.sh target/harness
@@ -132,9 +134,9 @@ test-mensor-harness: ## mensor-harness running a real mensor deployment with a t
 	cargo test --locked -p mensor-harness --test serve -- --ignored
 
 .PHONY: test-macos
-test-macos: test-macos-commands test-macos-harnesses ## What needs a Mac: the hand's commands, and harness-kit, tty-harness and desktop-harness on it, with no display
+test-macos: test-macos-commands test-macos-harnesses ## What needs a Mac: the hand's commands, and harness-kit, tty-harness, desktop-harness and agent-harness on it, with no display, and the harnesses' build
 	xcrun swiftc --version
-	harnesses/desktop/macos/build.sh target/macos
+	$(MAKE) build-harnesses
 
 # Real launchd jobs of the user's own, all removed again.
 .PHONY: test-macos-commands
@@ -144,10 +146,13 @@ test-macos-commands:
 	cargo test -p mensor-hand-host --lib --locked commands
 	cargo test -p mensor --test run --locked a_signal_stops
 
+# Most of these tests wait, so more run at once than there are cores. Not the kit's: a harness that starts on a Mac ends
+# what killed ones left, which some of those look at.
 .PHONY: test-macos-harnesses
 test-macos-harnesses:
 	cargo clippy -p harness-kit -p tty-harness -p desktop-harness --all-targets --locked -- -D warnings
-	cargo test -p harness-kit -p tty-harness -p desktop-harness --locked
+	cargo test -p harness-kit --locked
+	RUST_TEST_THREADS=12 cargo test -p tty-harness -p desktop-harness -p agent-harness --locked
 
 .PHONY: test-macos-screen
 test-macos-screen: ## desktop-harness on the screen of a disposable Mac, such as CI's, whose privacy settings it changes with sudo
