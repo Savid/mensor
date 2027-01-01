@@ -293,6 +293,7 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
             let text = snapshot(&s, &path);
             happen(&mut s, &method, &path);
             drop(s);
+            std::thread::sleep(delay.map_or(Duration::ZERO, |(_, delay)| delay));
             let mut stream = stream;
             let _ = write!(
                 stream,

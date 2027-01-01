@@ -10,10 +10,10 @@ use harness_kit::curl::{self, ANSWER_MAX, Curl};
 use serde_json::{Value, json};
 
 /// A request that may be sent again is, this many more times, this far apart.
-const RETRIES: u32 = 2;
+pub(crate) const RETRIES: u32 = 2;
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// How long reading what an event stream opens with may take.
-const LIVE: Duration = Duration::from_secs(10);
+pub(crate) const LIVE: Duration = Duration::from_secs(10);
 
 /// Why a request got no answer it could use.
 #[derive(Debug, PartialEq, Eq)]
@@ -312,10 +312,15 @@ impl Api {
     /// What the agents of the owner's threads do now, by id: the snapshot that `GET /user/threads/events` opens with.
     /// Unlike the metadata and the plain list it does not trail them. A thread is not on it before its first report, nor
     /// once archived.
-    pub(crate) fn live(&self, until: Instant) -> Result<BTreeMap<String, Turn>, Failure> {
+    pub(crate) fn live(
+        &self,
+        until: Instant,
+        retries: u32,
+    ) -> Result<BTreeMap<String, Turn>, Failure> {
         self.snapshot(
             "/user/threads/events",
             until,
+            retries,
             |live: &mut BTreeMap<_, _>, event| {
                 if event["type"] != "thread" {
                     return Ok(());
@@ -345,7 +350,7 @@ impl Api {
     ) -> Result<String, Failure> {
         let path = format!("/threads/{thread}/events?cursor={}", event.unwrap_or(0));
         let until = until.min(Instant::now() + LIVE);
-        self.snapshot(&path, until, |error: &mut String, event| {
+        self.snapshot(&path, until, RETRIES, |error: &mut String, event| {
             if event["type"] == "agent_state" {
                 let said = event["error"].as_str().unwrap_or_default();
                 harness_kit::reply::clip(said, 300).clone_into(error);
@@ -359,6 +364,7 @@ impl Api {
         &self,
         path: &str,
         until: Instant,
+        retries: u32,
         take: impl Fn(&mut T, &Value) -> Result<(), Failure>,
     ) -> Result<T, Failure> {
         let curl = self.curl.as_ref().ok_or(Failure::NoKey)?;
@@ -382,7 +388,7 @@ impl Api {
                 Err(_) if Instant::now() >= until => return Err(Failure::Late),
                 Err(failure)
                     if failure.retriable()
-                        && tries < RETRIES
+                        && tries < retries
                         && until.saturating_duration_since(Instant::now()) > RETRY_DELAY =>
                 {
                     tries += 1;

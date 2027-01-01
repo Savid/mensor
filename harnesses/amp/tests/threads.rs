@@ -1115,6 +1115,16 @@ fn a_halt_that_cannot_see_what_works_stops_the_thread_named_and_says_so() {
 }
 
 #[test]
+fn a_halt_stops_the_thread_named_though_what_works_is_never_answered() {
+    let (fake, _dir, mut amp, root) = begun();
+    fake.report(&root, "working", &fake::now());
+    fake.state().delay = Some(("GET /user/threads/events", Duration::from_secs(20)));
+    let reply = halt_briefly(&mut amp, &root);
+    assert_eq!(interrupts(&fake), [root.as_str()], "{reply}");
+    assert_eq!(reason(&reply), "changed", "{reply}");
+}
+
+#[test]
 fn a_halt_that_names_no_thread_stops_all_of_the_session() {
     let (fake, _dir, mut amp, a) = begun();
     let b = started(&mut amp, "b");

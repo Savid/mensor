@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use harness_kit::caller;
 
-use crate::api::{Api, Failure, Turn};
+use crate::api::{Api, Failure, LIVE, Turn};
 use crate::tree::{Tree, Unsure, Whose};
 use crate::{SKEW_MS, STARTING};
 
@@ -158,8 +158,13 @@ impl Halt {
         until: Instant,
     ) {
         let mut found = Vec::new();
-        match tree.live(api, pace, until) {
-            Ok((live, unsure)) => {
+        // Asked once, as it looks again anyway, and so that time is left to act. Once those named were sent an interrupt
+        // unseen, a slow answer keeps nothing running.
+        let most = if self.blind.is_some() { LIVE } else { pace.ask };
+        let left = until.saturating_duration_since(Instant::now());
+        match api.live(Instant::now() + most.min(left / 2), 0) {
+            Ok(live) => {
+                let (live, unsure) = tree.complete(live, api, pace, until);
                 self.seen = true;
                 self.blind = None;
                 self.working.clear();

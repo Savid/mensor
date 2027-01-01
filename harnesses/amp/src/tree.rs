@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use crate::api::{Api, Failure, Meta, Turn};
+use crate::api::{Api, Failure, Meta, RETRIES, Turn};
 use crate::halt::Pace;
 use crate::time;
 use crate::{LOOKUP_PAGES, STARTING};
@@ -41,7 +41,18 @@ impl Tree {
     /// The account's threads that work, those that are starting, and those whose turn ended so short a time ago that its
     /// report may still be on its way. The way up from each has been asked for.
     pub(crate) fn live(&mut self, api: &Api, pace: &Pace, until: Instant) -> Result<Live, Failure> {
-        let mut live = api.live(until)?;
+        let live = api.live(until, RETRIES)?;
+        Ok(self.complete(live, api, pace, until))
+    }
+
+    /// The same, from what the live list gave.
+    pub(crate) fn complete(
+        &mut self,
+        mut live: BTreeMap<String, Turn>,
+        api: &Api,
+        pace: &Pace,
+        until: Instant,
+    ) -> Live {
         // What works is interrupted after all this, so no part of it may take all the time left.
         let brief = || {
             let left = until.saturating_duration_since(Instant::now());
@@ -74,7 +85,7 @@ impl Tree {
             turn.works() || turn.state == "idle" && u128::from(now.abs_diff(turn.at)) < quiet
         });
         self.learn(api, live.keys(), brief());
-        Ok((live, unsure))
+        (live, unsure)
     }
 
     /// The account's threads that were updated from `since` on, as far as its list is read, and why there may be more.
