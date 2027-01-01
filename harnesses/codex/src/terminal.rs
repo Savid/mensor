@@ -1,11 +1,16 @@
 //! The terminal Codex runs in: a [tty-harness](../../tty) session of its own, so that all Codex starts ends with it.
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::channel;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
+/// How long an answer may take, and that to a start.
+const ANSWER: Duration = Duration::from_secs(5);
+const STARTED: Duration = Duration::from_secs(20);
 /// How long the end of all that runs in the terminal may take, in ms.
 const END_MS: &str = "10000";
 /// How much of a screen is quoted, in bytes.
@@ -87,7 +92,7 @@ impl Terminal {
     }
 
     /// One request, and its reply. It goes in on standard input, as others can read a program's arguments.
-    fn ask(&self, request: &Value) -> Result<Value, String> {
+    fn ask(&self, request: &Value, most: Duration) -> Result<Value, String> {
         let failed = |e: std::io::Error| format!("tty-harness, which codex-harness needs: {e}");
         let mut child = self
             .command()
@@ -100,9 +105,24 @@ impl Terminal {
         if let Some(mut stdin) = child.stdin.take() {
             writeln!(stdin, "{request}").map_err(failed)?;
         }
-        let out = child.wait_with_output().map_err(failed)?;
-        let reply: Value = serde_json::from_slice(&out.stdout)
-            .map_err(|_| "tty-harness gave no reply".to_owned())?;
+        let (tell, told) = channel();
+        if let Some(mut stdout) = child.stdout.take() {
+            std::thread::spawn(move || {
+                let mut reply = Vec::new();
+                let _ = stdout.read_to_end(&mut reply);
+                tell.send(reply)
+            });
+        }
+        // One that is stuck must not hold up what is asked of the other threads.
+        let reply = told.recv_timeout(most);
+        if reply.is_err() {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        let reply = reply
+            .map_err(|_| format!("the terminal gave no answer within {} s", most.as_secs()))?;
+        let reply: Value =
+            serde_json::from_slice(&reply).map_err(|_| "tty-harness gave no reply".to_owned())?;
         match reply["stopped"]["reason"].as_str() {
             Some("error" | "refused") => {
                 Err(format!("the terminal: {}", reply["stopped"]["detail"]))
@@ -113,12 +133,15 @@ impl Terminal {
 
     /// Runs `argv` in `folder`.
     pub(crate) fn start(&self, folder: &Path, argv: &[String]) -> Result<(), String> {
-        self.ask(&json!({"cmd": "start", "argv": argv, "cwd": folder, "rows": 50, "cols": 160}))
-            .map(drop)
+        self.ask(
+            &json!({"cmd": "start", "argv": argv, "cwd": folder, "rows": 50, "cols": 160}),
+            STARTED,
+        )
+        .map(drop)
     }
 
     pub(crate) fn look(&self) -> Result<Screen, String> {
-        let reply = self.ask(&json!({"cmd": "look"}))?;
+        let reply = self.ask(&json!({"cmd": "look"}), ANSWER)?;
         let facts = &reply["facts"];
         let view = reply["view"].as_str().unwrap_or_default();
         let rows = view.lines().map(str::trim_end).filter(|l| !l.is_empty());
@@ -134,8 +157,11 @@ impl Terminal {
 
     /// Presses `keys`, written as tty-harness takes them.
     pub(crate) fn press(&self, keys: &str) -> Result<(), String> {
-        self.ask(&json!({"cmd": "send", "keys": keys, "quiet_ms": 100, "timeout_ms": 400}))
-            .map(drop)
+        self.ask(
+            &json!({"cmd": "send", "keys": keys, "quiet_ms": 100, "timeout_ms": 400}),
+            ANSWER,
+        )
+        .map(drop)
     }
 
     /// Pastes `text` and enters it, unless Codex asks its user something: Enter would answer that.
@@ -153,7 +179,10 @@ impl Terminal {
         if screen.asks() {
             return asks(&screen);
         }
-        self.ask(&json!({"cmd": "send", "paste": text, "quiet_ms": 100, "timeout_ms": 400}))?;
+        self.ask(
+            &json!({"cmd": "send", "paste": text, "quiet_ms": 100, "timeout_ms": 400}),
+            ANSWER,
+        )?;
         // Now the row holds the message, which may look like options itself.
         let screen = self.look()?;
         if screen.titled_so() {

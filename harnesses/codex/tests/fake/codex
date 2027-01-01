@@ -38,12 +38,52 @@ def hook(event, label, **said):
     assert run.returncode == 0 and not run.stdout, run
 
 
-def tool(command, **who):
-    call = {"tool_name": "Bash", "tool_input": {"command": command}, "tool_use_id": f"call-{time.monotonic_ns()}"}
+def begin(name, input, by="call_", **who):
+    call = {"tool_name": name, "tool_input": input, "tool_use_id": f"{by}{time.monotonic_ns()}"}
     hook("PreToolUse", "pre_tool_use", **call, **who)
+    return call
+
+
+def done(call, response, **who):
+    hook("PostToolUse", "post_tool_use", tool_response=response, **call, **who)
+
+
+def tool(command, **who):
+    call = begin("Bash", {"command": command}, **who)
     out = subprocess.run(command, shell=True, capture_output=True, text=True).stdout
-    hook("PostToolUse", "post_tool_use", tool_response=out, **call, **who)
+    done(call, out, **who)
     return out
+
+
+def spawn(path, **by):
+    """Asks for an agent, as this one or another."""
+    return begin("collaborationspawn_agent", {"task_name": path.rpartition("/")[2], "message": "gAAAAA"}, **by)
+
+
+def helper(path, **by):
+    """One started under this one, or `by` another: how its hooks name it."""
+    call = spawn(path, **by)
+    done(call, json.dumps({"task_name": path}), **by)
+    return started(path)
+
+
+def named(path):
+    return {"agent_id": session + path, "agent_type": "default", "turn_id": "turn-of-" + path}
+
+
+def started(path):
+    who = named(path)
+    hook("SubagentStart", "subagent_start", **who)
+    return who
+
+
+def interrupt(tool, target, **by):
+    call = begin("collaboration" + tool, {"target": target}, **by)
+    done(call, json.dumps({"previous_status": "running"}), **by)
+
+
+def report(who, text):
+    hook("SubagentStop", "subagent_stop", last_assistant_message=text, stop_hook_active=False, **who)
 
 
 def agent(prompt):
@@ -58,14 +98,82 @@ def agent(prompt):
             return "heard: " + typed.pop(0)
     if word == "Quiz":
         return "asked"
+    if word == "Steps":
+        for number in range(int(rest)):
+            tool(f"echo {number}")
+        return "counted"
+    if word == "Family":
+        # One that starts another, whose turn is interrupted: no hook tells of its end, and one of its steps comes late.
+        one = helper("/root/one")
+        two = helper("/root/one/two", **one)
+        begin("Bash", {"command": "sleep 60"}, **two)
+        interrupt(rest, "two", **one)
+        begin("Bash", {"command": "late"}, **two)
+        interrupt(rest, "/root/one", **one)
+        report(one, "ONE")
+        if rest == "stop_agent":
+            # Its turn had ended by itself a moment before.
+            report(two, "TWO")
+        return "done"
+    if word == "Twins":
+        # Its own one rests, and that of a thread beside it, which has the same name, works.
+        report(helper("/root/one"), "ONE")
+        other = {"session_id": "other-" + session, "turn_id": "turn-of-other"}
+        hook("UserPromptSubmit", "user_prompt_submit", prompt="the task", **other)
+        call = spawn("/root/one", **other)
+        done(call, json.dumps({"task_name": "/root/one"}), **other)
+        started("/other/one")
+        hook("Stop", "stop", last_assistant_message="SIDE", stop_hook_active=False, **other)
+        interrupt("interrupt_agent", "/root/one")
+        return "done"
+    if word == "Script":
+        # Its model's script asks for one, which starts only after this turn.
+        helper("/root/one")
+        spawn("/root/slow", by="exec-")
+        return "done"
+    if word == "Slow":
+        spawn("/root/one/in", **named("/root/one"))
+        for path in "/slow", "/in", "/root/one":
+            report(started(path), "S")
+        return "done"
+    if word == "Pair":
+        # Two asked for before either starts: by this one, and by it and another.
+        asks = helper("/root/asks")
+        for group, by in ("same", {}), ("other", asks):
+            calls = [(spawn("/root/x"), {}), (spawn("/root/y", **by), by)]
+            for call, caller in calls:
+                done(call, json.dumps({"task_name": "/root/?"}), **caller)
+            for name in "xy":
+                report(started(f"/{group}/{name}"), "P")
+        report(helper("/root/next"), "NEXT")
+        report(asks, "ASKED")
+        # It fails, and has no answer.
+        spawn("/root/none")
+        return "done"
+    if word == "Beside":
+        # Its window's own tool starts a thread: with a session of its own, which works on after this one's turn.
+        call = begin("mcp__codex_tui__create_thread", {"title": "side", "prompt": "the task"})
+        other = {"session_id": "other-" + session, "turn_id": "turn-of-other"}
+        hook("UserPromptSubmit", "user_prompt_submit", prompt="the task", **other)
+        done(call, {"content": [{"type": "text", "text": json.dumps({"threadId": other["session_id"]})}], "isError": False})
+
+        def work():
+            call = spawn("/root/in", **other)
+            done(call, json.dumps({"task_name": "/root/in"}), **other)
+            started("/in")
+            interrupt("interrupt_agent", "in", **other)
+            tool("sleep 2", **other)
+            hook("Stop", "stop", last_assistant_message="SIDE", stop_hook_active=False, **other)
+
+        threading.Thread(target=work, daemon=True).start()
+        return "started it"
     if word in ("Delegate", "Wake", "Twice"):
-        who = {"agent_id": "helper-1", "agent_type": "default"}
-        hook("SubagentStart", "subagent_start", **who)
+        who = helper("/root/one")
 
         def work():
             time.sleep(2)
             tool("true", **who)
-            hook("SubagentStop", "subagent_stop", last_assistant_message="SUB", stop_hook_active=False, **who)
+            report(who, "SUB")
             if word == "Twice":
                 # Another task for the same helper, whose start is not told again.
                 tool("sleep 60", **who)

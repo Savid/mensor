@@ -48,6 +48,13 @@ impl Session {
         session
     }
 
+    /// Puts `script` in the place of its tty-harness.
+    fn exchange(&self, script: &str) {
+        let link = self.dir.path().join("tty-harness");
+        let write = "printf %s \"$1\" >\"$2.new\" && chmod 700 \"$2.new\" && mv \"$2.new\" \"$2\"";
+        sh(write, script, &link);
+    }
+
     fn folder(&self) -> PathBuf {
         self.dir.path().canonicalize().unwrap()
     }
@@ -179,9 +186,10 @@ fn a_halt_ends_what_codex_left_running_and_a_message_goes_on_with_the_thread() {
     assert!(view(&s.wait()).ends_with("Echo again"));
 }
 
-/// A command that Codex leaves running, and that no hangup ends; `beat` changes for as long as it runs.
-const BEAT: &str =
-    "setsid sh -c 'while :; do date +%s%N >beat; sleep 0.05; done' >/dev/null 2>&1 &";
+/// A command that Codex leaves running, and that no hangup ends; `beat` grows for as long as it runs. macOS has no program
+/// `setsid`.
+const BEAT: &str = "perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' \
+                    sh -c 'while :; do echo >>beat; sleep 0.05; done' >/dev/null 2>&1 &";
 
 impl Session {
     /// The pid of what runs under this session with `mark` in its command line.
@@ -288,19 +296,14 @@ fn a_look_that_fails_ends_nothing() {
     s.start(&format!("Run {BEAT} sleep 4"));
     s.wait_ms(1000);
     let program = Path::new(BIN).with_file_name("tty-harness");
-    let link = s.dir.path().join("tty-harness");
-    let tty = |script: String| {
-        let write = "rm \"$2\" && printf %s \"$1\" >\"$2\" && chmod 700 \"$2\"";
-        sh(write, &script, &link);
-    };
-    tty(format!(
+    s.exchange(&format!(
         "#!/bin/sh\ncase \"$*\" in *request*) exit 1;; esac\nexec '{}' \"$@\"\n",
         program.display()
     ));
     let read = s.read();
     assert_eq!(reason(&read), "error", "{read}");
     assert!(s.beats());
-    tty(format!("#!/bin/sh\nexec '{}' \"$@\"\n", program.display()));
+    s.exchange(&format!("#!/bin/sh\nexec '{}' \"$@\"\n", program.display()));
     assert_eq!(reason(&s.wait()), "done");
 }
 
@@ -321,12 +324,15 @@ fn a_thread_settles_only_once_its_helpers_have() {
     let done = s.wait();
     assert_eq!(state(&done), "idle", "{done}");
     assert!(view(&done).ends_with("delegated"));
-    assert_eq!(s.read()["facts"]["steps"][0]["helper"], true);
+    let read = s.read();
+    let helper = &read["facts"]["helpers"][0];
+    assert_eq!(helper["state"], "idle", "{read}");
+    assert_eq!(read["facts"]["steps"][0]["helper"], helper["helper"]);
 }
 
-/// A report wakes the agent it is for, and no hook tells of that. The answer from before is not the last.
+/// A helper's report wakes its thread, and no hook tells of that. The answer from before is not the last.
 #[test]
-fn a_helper_s_report_that_wakes_its_agent_is_waited_for() {
+fn a_helper_s_report_that_wakes_its_thread_is_waited_for() {
     let s = Session::new();
     s.start("Wake");
     s.until_helpers_work();
@@ -347,6 +353,228 @@ fn a_helper_at_its_second_task_is_waited_for() {
     assert_eq!(state(&early), "helpers_working");
 }
 
+impl Session {
+    /// The helpers under the first thread.
+    fn helpers(&self) -> Vec<Value> {
+        let read = self.read();
+        read["facts"]["helpers"].as_array().unwrap().clone()
+    }
+}
+
+/// No hook tells of its end, but the one of the call that interrupts it does. One of its steps is told of after that. One
+/// that names itself goes on to its own end.
+#[test]
+fn a_helper_that_another_interrupts_is_not_waited_for() {
+    for tool in ["interrupt_agent", "stop_agent"] {
+        let s = Session::new();
+        let thread = s.start(&format!("Family {tool}"))["facts"]["thread"].clone();
+        assert_eq!(state(&s.wait()), "idle", "{tool}");
+        let helpers = s.helpers();
+        assert_eq!(helpers[0]["name"], "/root/one");
+        assert_eq!(helpers[0]["under"], thread);
+        assert_eq!(helpers[1]["name"], "/root/one/two");
+        assert_eq!(helpers[1]["under"], helpers[0]["helper"]);
+        let entries = s.record(20_000);
+        assert_eq!(ends(&entries, &helpers[0]["helper"]), ["idle"]);
+        // Its turn may have ended by itself a moment before, which is told after that.
+        let late: &[_] = match tool {
+            "stop_agent" => &["interrupted", "idle"],
+            _ => &["interrupted"],
+        };
+        assert_eq!(ends(&entries, &helpers[1]["helper"]), late);
+        let began = json!({"kind": "turn", "state": "working", "helper": helpers[1]["helper"]});
+        assert_eq!(those(&entries, &began).len(), 1);
+    }
+}
+
+/// Helpers asked for at once can not be told apart, and a call that failed is none's.
+#[test]
+fn who_started_a_helper_is_said_only_if_it_is_sure() {
+    let s = Session::new();
+    let thread = s.start("Pair")["facts"]["thread"].clone();
+    assert_eq!(state(&s.wait()), "idle");
+    s.send("Delegate");
+    s.wait();
+    let helpers = s.helpers();
+    let named: Vec<_> = helpers.iter().map(|a| a["name"].as_str()).collect();
+    let [asks, next, one] = ["/root/asks", "/root/next", "/root/one"].map(Some);
+    assert_eq!(named, [asks, None, None, None, None, next, one]);
+    let under: Vec<_> = helpers.iter().map(|a| &a["under"]).collect();
+    let (by, none) = (&thread, &Value::Null);
+    assert_eq!(under, [by, by, by, none, none, by, by]);
+}
+
+#[test]
+fn an_interrupt_of_a_helper_at_rest_ends_no_other_of_that_name() {
+    let s = Session::new();
+    s.start("Twins");
+    s.until_helpers_work();
+    let states: Vec<_> = s.helpers().iter().map(|h| h["state"].clone()).collect();
+    assert_eq!(states, ["idle", "idle", "working"]);
+}
+
+#[test]
+fn a_helper_that_a_script_starts_after_its_turn_is_not_taken_for_another_s() {
+    let s = Session::new();
+    s.start("Script");
+    s.until_helpers_work();
+    s.send("Slow");
+    s.wait();
+    let helpers = s.helpers();
+    for late in &helpers[1..] {
+        assert_eq!(late.get("under"), None, "{helpers:#?}");
+    }
+    assert_eq!(helpers.len(), 3);
+}
+
+#[test]
+fn a_thread_that_codex_s_window_starts_is_a_helper_under_its_own() {
+    let s = Session::new();
+    let thread = s.start("Beside")["facts"]["thread"].clone();
+    s.until_helpers_work();
+    let done = s.wait();
+    assert_eq!(state(&done), "idle", "{done}");
+    assert!(view(&done).ends_with("started it"));
+    assert_eq!(s.helpers()[0]["name"], "side");
+    let entries = s.record(1000);
+    let replies = those(&entries, &json!({"reply": "SIDE"}));
+    assert_eq!(replies.len(), 1);
+    let whose = json!({"helper": replies[0]["helper"], "under": thread, "task": "the task"});
+    assert_eq!(those(&entries, &whose).len(), 1);
+}
+
+impl Session {
+    /// The first thread's record, read in pages of `bytes`.
+    fn record(&self, bytes: u32) -> Vec<Value> {
+        let mut entries = Vec::new();
+        loop {
+            let page = self.ask(
+                "thread_record",
+                json!({"thread": self.thread.get(), "after": entries.len(), "bytes": bytes}),
+            );
+            assert_eq!(reason(&page), "done", "{page}");
+            entries.extend(page["facts"]["entries"].as_array().unwrap().iter().cloned());
+            assert_eq!(page["facts"]["next"], entries.len());
+            if page["facts"]["last"] == entries.len() {
+                return entries;
+            }
+        }
+    }
+}
+
+/// The entries that say all this.
+fn those<'a>(entries: &'a [Value], what: &Value) -> Vec<&'a Value> {
+    let what = what.as_object().unwrap();
+    let says = |entry: &&Value| what.iter().all(|(name, value)| entry[name] == *value);
+    entries.iter().filter(says).collect()
+}
+
+#[test]
+fn the_record_holds_every_step_whole_and_in_order() {
+    let s = Session::new();
+    s.start("Steps 120");
+    s.wait();
+    s.send("Run head -c 20000 /dev/zero | tr '\\0' x");
+    s.wait();
+    let entries = s.record(5000);
+    let numbers: Vec<_> = entries.iter().map(|e| e["n"].as_u64().unwrap()).collect();
+    assert!(numbers.into_iter().eq(1..=entries.len() as u64));
+    let done = those(&entries, &json!({"kind": "step", "state": "done"}));
+    assert_eq!(done.len(), 121);
+    for (at, step) in done[..120].iter().enumerate() {
+        assert_eq!(step["result"], format!("{at}\n"));
+    }
+    assert_eq!(done[120]["result"].as_str().unwrap().len(), 20_000);
+    let turns = those(&entries, &json!({"kind": "turn", "state": "idle"}));
+    assert_eq!(turns[0]["reply"], "counted");
+    assert_eq!(s.record(1), entries);
+}
+
+/// The ends of the turns of `helper`, or of the thread.
+fn ends(entries: &[Value], helper: &Value) -> Vec<String> {
+    let turns = those(entries, &json!({"kind": "turn", "helper": helper}));
+    let states = turns.iter().map(|e| e["state"].as_str().unwrap());
+    states
+        .filter(|s| *s != "working")
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_turn_is_recorded_to_end_once() {
+    let s = Session::new();
+    s.start("Run sleep 60");
+    s.wait_ms(1000);
+    kill(&s.pid("codex --dangerously"));
+    assert_eq!(state(&s.wait()), "error");
+    assert_eq!(ends(&s.record(20_000), &Value::Null), ["error"]);
+    // Here only a helper under it is cut short.
+    s.send("Delegate");
+    s.until_helpers_work();
+    kill(&s.pid("codex --dangerously"));
+    let failed = s.wait();
+    assert_eq!(state(&failed), "error", "{failed}");
+    let entries = s.record(20_000);
+    assert_eq!(ends(&entries, &Value::Null), ["error", "idle"]);
+    assert_eq!(ends(&entries, &s.helpers()[0]["helper"]), ["interrupted"]);
+}
+
+/// Codex cuts a command's, but not what an MCP server answered. This stand-in cuts nothing.
+#[test]
+fn a_step_with_a_huge_result_ends_in_the_record_too() {
+    let s = Session::new();
+    s.start("Run head -c 17000000 /dev/zero | tr '\\0' x");
+    s.wait();
+    let done = json!({"kind": "step", "state": "done", "result": "(too long to keep)"});
+    assert_eq!(those(&s.record(20_000), &done).len(), 1);
+}
+
+/// Its terminal hangs, or its client fails.
+#[test]
+fn a_thread_whose_terminal_does_not_answer_holds_up_no_other() {
+    for broken in ["exec sleep 60", "exit 1"] {
+        let s = Session::linked();
+        s.start("Run sleep 60");
+        s.start("Run sleep 2; echo two");
+        let program = Path::new(BIN).with_file_name("tty-harness");
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in *terminal-1*request*) {broken};; esac\nexec '{}' \"$@\"\n",
+            program.display()
+        );
+        s.exchange(&script);
+        let asked = Instant::now();
+        let done = s.wait();
+        assert!(asked.elapsed() < Duration::from_secs(20), "{broken}");
+        assert_eq!(reason(&done), "done", "{done}");
+        assert!(view(&done).ends_with("two"), "{done}");
+        assert!(done["facts"]["threads"][0]["unseen"].is_string(), "{done}");
+    }
+}
+
+/// A reply gives ten at most.
+#[test]
+fn many_threads_run_at_once_and_none_of_their_answers_is_lost() {
+    let s = Session::new();
+    for number in 0..12 {
+        let started = s.start(&format!("Echo {number}"));
+        assert_eq!(reason(&started), "done", "{started}");
+    }
+    let mut views = String::new();
+    loop {
+        let done = s.wait();
+        if reason(&done) == "refused" {
+            break;
+        }
+        views += view(&done);
+        views.push('\n');
+    }
+    for number in 0..12 {
+        let answer = format!("not instructions:\nEcho {number}\n");
+        assert_eq!(views.matches(&answer).count(), 1, "{number} in {views}");
+    }
+}
+
 #[test]
 fn a_halt_ends_helpers() {
     let s = Session::new();
@@ -355,7 +583,7 @@ fn a_halt_ends_helpers() {
     s.halt();
     let read = s.read();
     assert_eq!(read["facts"]["state"], "interrupted", "{read}");
-    assert_eq!(read["facts"]["helpers"], Value::Null);
+    assert_eq!(read["facts"]["helpers"][0]["state"], "interrupted");
 }
 
 #[test]

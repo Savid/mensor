@@ -1,26 +1,30 @@
 //! One Codex thread, as its hooks tell of it. They decide what it does. Where they leave a turn open, though Codex's window
 //! says that it waits for a prompt and goes on saying so, the turn has ended without an answer.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use harness_kit::reply::clip;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
+use crate::helpers::{Helper, Helpers, encrypted};
+use crate::record::Record;
 use crate::terminal::Terminal;
 
-/// The most bytes of a step's input or result.
-const CUT: usize = 300;
-/// The most steps of a turn that are kept.
+/// The most bytes of a step's input or result, where a few steps are told of.
+pub(crate) const CUT: usize = 300;
+/// The most characters of a text in the record.
+const WHOLE: usize = 30_000;
+/// The most of a turn's last steps that are kept beside the record.
 pub(crate) const STEPS: usize = 50;
 
 /// What a thread does, or how it came to rest, as the hooks tell it when it happens.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum State {
     /// It has yet to take its prompt.
+    #[default]
     Starting,
     Working,
     /// Its turn is over, and it has answered.
@@ -42,20 +46,32 @@ pub(crate) struct Step {
     input: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     result: String,
-    /// A helper's.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    helper: bool,
+    /// The helper under the thread that took it, if one did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) helper: Option<String>,
 }
 
 impl std::fmt::Display for Step {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let who = if self.helper { " by a helper" } else { "" };
+        let who = (self.helper.as_ref()).map_or(String::new(), |helper| format!(" by {helper}"));
         let text = format!(
             "{} {} [{}{who}] {}",
             self.tool, self.input, self.state, self.result
         );
         // On one line.
         f.write_str(&text.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+}
+
+impl State {
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            State::Starting => "starting",
+            State::Working => "working",
+            State::Idle => "idle",
+            State::Error => "error",
+            State::Interrupted => "interrupted",
+        }
     }
 }
 
@@ -80,8 +96,13 @@ pub(crate) struct Thread {
     /// Why there is none.
     pub(crate) error: String,
     pub(crate) steps: VecDeque<Step>,
-    /// The agents it started that still work.
-    pub(crate) helpers: BTreeSet<String>,
+    /// Why that could not be looked at last, if it could not.
+    pub(crate) unseen: Option<String>,
+    /// That terminal's number, which the hooks of its Codex give.
+    pub(crate) number: usize,
+    /// All that it and the helpers under it did.
+    pub(crate) record: Record,
+    pub(crate) helpers: Helpers,
     /// The last of them to end its turn, and when, until its report can wake this thread no more.
     pub(crate) reports: Option<(String, Instant)>,
     /// When its turn began, and how long that took.
@@ -90,13 +111,20 @@ pub(crate) struct Thread {
 }
 
 impl Thread {
-    pub(crate) fn new(folder: PathBuf, model: Option<String>, effort: Option<String>) -> Thread {
+    pub(crate) fn new(
+        folder: PathBuf,
+        model: Option<String>,
+        effort: Option<String>,
+        record: Record,
+    ) -> Thread {
         Thread {
             id: String::new(),
             folder,
             model,
             effort,
             terminal: None,
+            unseen: None,
+            number: 0,
             state: State::Starting,
             typed: false,
             told: false,
@@ -104,7 +132,8 @@ impl Thread {
             reply: String::new(),
             error: String::new(),
             steps: VecDeque::new(),
-            helpers: BTreeSet::new(),
+            record,
+            helpers: Helpers::default(),
             reports: None,
             began: Instant::now(),
             took: None,
@@ -116,21 +145,23 @@ impl Thread {
         self.typed || matches!(self.state, State::Starting | State::Working)
     }
 
+    /// The helpers under it that work.
+    pub(crate) fn working(&self) -> impl Iterator<Item = &Helper> {
+        self.helpers.list.iter().filter(|helper| helper.works())
+    }
+
     /// Whether its turn is over, and that of every helper, and no report of one may start another.
     pub(crate) fn settled(&self) -> bool {
-        !self.open() && self.helpers.is_empty() && self.reports.is_none()
+        !self.open() && self.working().next().is_none() && self.reports.is_none()
     }
 
     /// Its state in a word.
     pub(crate) fn word(&self) -> &'static str {
         match self.state {
-            State::Starting => "starting",
-            State::Working => "working",
+            State::Starting | State::Working => self.state.word(),
             _ if self.typed => "working",
             _ if !self.settled() => "helpers_working",
-            State::Idle => "idle",
-            State::Error => "error",
-            State::Interrupted => "interrupted",
+            state => state.word(),
         }
     }
 
@@ -139,63 +170,149 @@ impl Thread {
         self.took.unwrap_or_else(|| self.began.elapsed())
     }
 
-    /// Takes what a hook of its says.
+    /// Takes what a hook in its window says.
     pub(crate) fn hear(&mut self, said: &Value) {
         self.doubted = None;
         let text = |name: &str| said[name].as_str().unwrap_or_default();
-        let helper = text("agent_id");
+        // A helper's hooks have its thread's session and its own id. One that Codex's window started as a thread has a
+        // session of its own.
+        let who = match (text("agent_id"), text("session_id")) {
+            ("", session) => Some(session).filter(|session| *session != self.id),
+            (helper, _) => Some(helper),
+        };
+        let by = who.unwrap_or(&self.id).to_owned();
         let event = text("hook_event_name");
-        // Its start is told once, but its end after each task.
-        if !helper.is_empty() && matches!(event, "PreToolUse" | "UserPromptSubmit") {
-            self.helpers.insert(helper.to_owned());
+        let mut began = json!({"kind": "turn", "state": "working"});
+        if event == "UserPromptSubmit" {
+            began["prompt"] = json!(whole(text("prompt")));
+        }
+        // A helper's start is told once, but its end after each task.
+        if let Some(id) = who {
+            if event != "PostToolUse" {
+                let began_so =
+                    (self.helpers).at_work(id, text("agent_type"), text("turn_id"), event);
+                self.introduce();
+                if began_so || event == "UserPromptSubmit" {
+                    self.note(who, began);
+                }
+            }
+        } else if event == "UserPromptSubmit" {
+            self.typed = false;
+            if self.state != State::Working {
+                self.work();
+                self.reply.clear();
+                self.steps.clear();
+                self.began = Instant::now();
+            }
+            self.note(None, began);
+        } else if matches!(event, "PreToolUse" | "Stop") && self.state != State::Working {
+            // It works again of its own, as after a helper's report.
+            self.work();
+            self.note(None, began);
         }
         match event {
-            "UserPromptSubmit" if helper.is_empty() => {
-                self.typed = false;
-                if self.state != State::Working {
-                    self.work();
-                    self.reply.clear();
-                    self.steps.clear();
-                    self.began = Instant::now();
+            "PreToolUse" => self.step(who, &by, said),
+            "PostToolUse" => self.stepped(who, &by, said),
+            "Stop" | "SubagentStop" => {
+                let reply = text("last_assistant_message");
+                self.helpers.over(&by);
+                if let Some(id) = who {
+                    self.rest(id, State::Idle, reply);
+                    // One started as a thread has nobody to report to.
+                    if event == "SubagentStop" {
+                        self.reports = Some((id.to_owned(), Instant::now()));
+                    }
+                } else {
+                    reply.clone_into(&mut self.reply);
+                    self.over(State::Idle);
                 }
-            }
-            "PreToolUse" => {
-                if helper.is_empty() && self.state != State::Working {
-                    // It works again of its own, as after a helper's report.
-                    self.work();
-                }
-                if self.steps.len() == STEPS {
-                    self.steps.pop_front();
-                }
-                self.steps.push_back(Step {
-                    id: text("tool_use_id").to_owned(),
-                    tool: text("tool_name").to_owned(),
-                    state: "running",
-                    input: clip(&action(&said["tool_input"]), CUT).to_owned(),
-                    result: String::new(),
-                    helper: !helper.is_empty(),
-                });
-            }
-            "PostToolUse" => {
-                if let Some(step) = self.steps.iter_mut().find(|s| s.id == text("tool_use_id")) {
-                    step.state = "done";
-                    step.result = end(&plain(&said["tool_response"]));
-                }
-            }
-            "Stop" => {
-                // It may have worked on after an earlier end.
-                self.took = None;
-                text("last_assistant_message").clone_into(&mut self.reply);
-                self.over(State::Idle);
-            }
-            "SubagentStart" => {
-                self.helpers.insert(helper.to_owned());
-            }
-            "SubagentStop" => {
-                self.helpers.remove(helper);
-                self.reports = Some((helper.to_owned(), Instant::now()));
             }
             _ => {}
+        }
+        self.introduce();
+    }
+
+    /// Takes that a step begins, `who`'s if a helper's: `by` names it or the thread.
+    fn step(&mut self, who: Option<&str>, by: &str, said: &Value) {
+        let text = |name: &str| said[name].as_str().unwrap_or_default();
+        let (id, tool) = (text("tool_use_id"), text("tool_name"));
+        self.helpers.called(by, id, tool, &said["tool_input"]);
+        let input = action(&said["tool_input"]);
+        self.note(
+            who,
+            json!({"kind": "step", "step": id, "tool": tool, "state": "running", "input": whole(&input)}),
+        );
+        if self.steps.len() == STEPS {
+            self.steps.pop_front();
+        }
+        self.steps.push_back(Step {
+            id: id.to_owned(),
+            tool: tool.to_owned(),
+            state: "running",
+            input: clip(&input, CUT).to_owned(),
+            result: String::new(),
+            helper: who.map(str::to_owned),
+        });
+    }
+
+    /// Takes that a step is done.
+    fn stepped(&mut self, who: Option<&str>, by: &str, said: &Value) {
+        let text = |name: &str| said[name].as_str().unwrap_or_default();
+        let (id, tool) = (text("tool_use_id"), text("tool_name"));
+        let result = plain(&said["tool_response"]);
+        self.note(
+            who,
+            json!({"kind": "step", "step": id, "tool": tool, "state": "done", "result": whole(&result)}),
+        );
+        if let Some(step) = self.steps.iter_mut().find(|s| s.id == id) {
+            step.state = "done";
+            step.result = end(&result);
+        }
+        let (input, answer) = (&said["tool_input"], &said["tool_response"]);
+        if let Some(id) = self.helpers.answered(by, id, tool, input, answer) {
+            self.rest(&id, State::Interrupted, "");
+        }
+    }
+
+    /// Adds an entry to the record: the helper `who`'s, or its own.
+    fn note(&mut self, who: Option<&str>, mut entry: Value) {
+        if let Some(helper) = who {
+            entry["helper"] = json!(helper);
+        }
+        self.record.add(entry);
+    }
+
+    /// Adds what was learned of the helpers.
+    fn introduce(&mut self) {
+        for id in std::mem::take(&mut self.helpers.learned) {
+            let Some(helper) = self.helpers.get(&id) else {
+                continue;
+            };
+            let mut entry = helper.facts();
+            entry["kind"] = json!("helper");
+            if let Some(task) = &helper.task {
+                entry["task"] = json!(whole(task));
+            }
+            if let Some(entry) = entry.as_object_mut() {
+                entry.remove("state");
+            }
+            self.record.add(entry);
+        }
+    }
+
+    /// The turn of the helper `id` has ended so, with that answer if it has one.
+    fn rest(&mut self, id: &str, state: State, reply: &str) {
+        let Some(helper) = self.helpers.get(id) else {
+            return;
+        };
+        helper.state = state;
+        let mut entry = json!({"kind": "turn", "state": state.word()});
+        if state == State::Idle {
+            entry["reply"] = json!(whole(reply));
+        }
+        self.note(Some(id), entry);
+        if state != State::Idle {
+            self.unfinished(|step| step.helper.as_deref() == Some(id));
         }
     }
 
@@ -210,44 +327,95 @@ impl Thread {
     pub(crate) fn fail(&mut self, why: String) {
         self.typed = false;
         self.reply.clear();
-        self.over(State::Error);
         self.error = why;
+        self.over(State::Error);
     }
 
-    /// Its turn has ended so.
+    /// It has come to rest so, and with it its turn, if that was not over.
     fn over(&mut self, state: State) {
+        let mut entry = json!({"kind": "turn", "state": state.word()});
+        match state {
+            State::Idle => entry["reply"] = json!(whole(&self.reply)),
+            State::Error => entry["error"] = json!(whole(&self.error)),
+            _ => {}
+        }
+        if state != State::Error {
+            self.error.clear();
+        }
+        if self.state == State::Working {
+            self.note(None, entry);
+        }
         self.state = state;
         self.told = false;
-        self.error.clear();
         self.took.get_or_insert(self.began.elapsed());
+        // A helper's may go on.
+        self.unfinished(|step| step.helper.is_none());
+    }
+
+    fn unfinished(&mut self, whose: impl Fn(&Step) -> bool) {
         let running = self.steps.iter_mut().filter(|s| s.state == "running");
-        for step in running.filter(|s| !s.helper || state != State::Idle) {
+        for step in running.filter(|step| whose(step)) {
             step.state = "unfinished";
         }
     }
 
-    /// Its Codex has ended, and all that ran under it: whether that cut a turn short.
-    pub(crate) fn ended(&mut self) -> bool {
-        let cut = !self.settled();
+    /// Its Codex has ended, and all that ran under it, `why` if not by a halt: whether that cut something short.
+    pub(crate) fn ended(&mut self, why: Option<String>) -> bool {
+        let (open, cut) = (self.open(), !self.settled());
         self.terminal = None;
+        self.unseen = None;
         self.typed = false;
         self.doubted = None;
-        self.helpers.clear();
         self.reports = None;
-        if cut {
-            self.over(State::Interrupted);
+        let working: Vec<_> = self.working().map(|helper| helper.id.clone()).collect();
+        for id in working {
+            self.rest(&id, State::Interrupted, "");
+        }
+        self.helpers.end();
+        match why {
+            _ if !cut => {}
+            None => self.over(State::Interrupted),
+            Some(why) if open => self.fail(why),
+            Some(why) => {
+                self.error = why;
+                self.over(State::Error);
+            }
         }
         cut
     }
 }
 
-/// What a tool is given: a command or a patch as it is, anything else as JSON.
+/// What a tool is given: a command or a patch as it is, anything else as JSON. Codex encrypts what one helper writes to
+/// another, which says nothing to anybody else.
 fn action(input: &Value) -> String {
-    plain(
-        input
-            .get("command")
-            .filter(|c| c.is_string())
-            .unwrap_or(input),
+    if input["command"].is_string() {
+        return plain(&input["command"]);
+    }
+    let mut input = input.clone();
+    if (input["message"].as_str()).is_some_and(encrypted) {
+        input["message"] = json!("(encrypted by Codex)");
+    }
+    plain(&input)
+}
+
+/// `text` as the record holds it.
+fn whole(text: &str) -> String {
+    cap(text, WHOLE).0
+}
+
+/// `text` within `max` characters: its start and its end, with how much was cut between them.
+pub(crate) fn cap(text: &str, max: usize) -> (String, bool) {
+    let total = text.chars().count();
+    if total <= max {
+        return (text.to_owned(), false);
+    }
+    let head = max / 4;
+    let tail = max - head;
+    let start: String = text.chars().take(head).collect();
+    let end: String = text.chars().skip(total - tail).collect();
+    (
+        format!("{start}\n[… {} characters cut …]\n{end}", total - max),
+        true,
     )
 }
 
