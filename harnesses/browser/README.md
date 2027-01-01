@@ -53,7 +53,7 @@ A real reply, from `browser-harness --json open https://example.org`:
 | `wait` | `text`, `gone`, `timeout_ms` (5000) | done, saying which; changed (no target: once the page is not as the last reply showed it, at once if it is not already); bound |
 | `dialog` | `accept`, `text`, `timeout_ms` | done; refused (no dialog open) |
 | `eval` | `js` (operand), `timeout_ms` | done; error (it threw); bound (still running: it is stopped). Not with the policy `secrets` |
-| `field` | `ref` (operand) | done, with `facts.field`, `facts.mark` and a picture; changed (the page did meanwhile); refused (in a frame, or the page shows a secret). Only with the policy `secrets`. See A secret |
+| `field` | `ref` (operand) | done, with `facts.field`, `facts.mark` and a picture; changed (the page did meanwhile); refused (in a frame, or the page shows a secret, or may). Only with the policy `secrets`. See A secret |
 | `fill` | `mark`, `site`, `secret` (8 characters at least), `timeout_ms` (10000) | done; changed (the page kept it, opened a dialog, or before Enter moved the focus, changed where the form sends it or was seen to go elsewhere); error or bound (it may have been used); refused (anything `field` told has changed: nothing was filled in). Only with the policy `secrets` |
 | `stop` | | done: closes the browser, then the daemon |
 
@@ -147,11 +147,19 @@ A caller can log a mind in without the mind ever holding the password. This hold
    that went by itself in the instant before Enter reached it can, rarely, be `done`.
 
 From then on, until the daemon ends, it is `[secret]` in all the browser says: as it is, in JSON, percent-encoded once or
-twice, or in base64 with whatever is beside it. A page that says it is not pictured: `screenshot` and `field` are refused.
+twice, or in base64 with whatever is beside it. A page that says it, or holds it in an input, is not pictured: `screenshot`
+and `field` are refused. So they are when not all of the page could be read, such as a frame that does not answer.
 
-What is not covered: a page is given the secret, so its scripts may send it anywhere, or show it in a way this does not
-know, such as backwards. And what is blanked is forgotten with the daemon, which `stop` ends: with a `profile`, what a
-page stored may show in the next one, so keep `stop` from the mind too, or use no `profile`.
+What is not covered:
+
+- A page is given the secret, so its scripts may send it anywhere.
+- A page may show it, in text and in a picture, in a way this does not know: backwards, in capitals its style sheet makes
+  (`text-transform`), with something between its letters, in hexadecimal, as HTML (`&amp;`), percent-encoded three times, or
+  encoded in two of these ways, such as JSON in an address.
+- A picture may show it where its text is not read: in an image or a canvas, and, if the page keeps them from assistive
+  tools, in a frame, in the text of a web component or in what the style sheet adds (`content`).
+- What is blanked is forgotten with the daemon, which `stop` ends: with a `profile`, what a page stored may show in the next
+  one, so keep `stop` from the mind too, or use no `profile`.
 
 ## Policy
 

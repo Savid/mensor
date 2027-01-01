@@ -88,6 +88,16 @@ fn route(path: &str, port: u16) -> (&'static str, String, String) {
         );
         return ok(page("Echo", &echo));
     }
+    // What was sent is only in an input that assistive tools are not told of: the page's, or a web component's.
+    if let Some(query) = path.strip_prefix("/holds?") {
+        let holds = format!(
+            "<h1>Held</h1><div aria-hidden=\"true\"><input id=\"own\"><x-note></x-note></div><script>\
+             const said = new URLSearchParams('{query}'), note = document.querySelector('x-note'); \
+             note.attachShadow({{mode: 'open'}}).innerHTML = '<textarea></textarea>'; \
+             own.value = said.get('own'); note.shadowRoot.firstChild.value = said.get('note')</script>"
+        );
+        return ok(page("Holds", &holds));
+    }
     // A login page. What it does on its own, by its address: once it is filled in, as that is sent, or as one of its
     // buttons is clicked. Any field of it says that it was typed in.
     if let ("/login", does) = path.split_once('?').unwrap_or((path, "")) {
@@ -1446,13 +1456,23 @@ fn a_secret_that_was_filled_in_is_in_no_reply() {
     let show = h.ok("click", json!({"ref": ref_of(&page, "button \"Show\"")}));
     assert!(!show.contains("[secret]"), "{show}");
     h.ok("screenshot", json!({}));
+    // No text of a page says what is in an input, or in a frame that does not answer, but a picture would show it.
+    let site = format!("http://127.0.0.1:{port}");
+    for (path, why) in [
+        ("holds?own=made-up+horse/%223%22", "shows a secret"),
+        ("holds?note=made-up+horse/%223%22", "shows a secret"),
+        ("hangs", "not all of the page could be read"),
+    ] {
+        h.ok("open", json!({"url": format!("{site}/{path}")}));
+        // The frame's script begins a little after the page is there.
+        std::thread::sleep(Duration::from_millis(400));
+        let refused = h.expect(Reason::Refused, "screenshot", json!({}));
+        assert!(refused.stopped.detail.contains(why), "{path}: {refused:?}");
+    }
     // The browser's end is not that of what was given: a profile may outlive it.
     h.browser.as_mut().unwrap().stop();
     let query = "pass=made-up+horse/%223%22";
-    said.push(h.call(
-        "open",
-        json!({"url": format!("http://127.0.0.1:{port}/echo?{query}")}),
-    ));
+    said.push(h.call("open", json!({"url": format!("{site}/echo?{query}")})));
     said.last_mut().unwrap().trace.clear(); // It says what was asked.
     say_no_secret(&said);
 }

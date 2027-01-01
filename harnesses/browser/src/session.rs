@@ -25,7 +25,7 @@ use crate::methods::{
     TerminateExecution,
 };
 use crate::outcome::{Fail, Outcome, Scroll, TabFact, refused};
-use crate::page::{Place, Seen, Show, named};
+use crate::page::{Place, Seen, Show, TEXT, named};
 use crate::secret;
 use crate::settle::{
     Asked, REST, SCROLLED, SETTLE, Settled, Watch, dialog_opened, loaded, navigated, settle, shown,
@@ -1602,7 +1602,7 @@ impl Session {
             }
             // The snapshot reads shadow roots and names, the page's own text every line as it is laid out.
             let laid = if text.is_some() || gone.is_some() {
-                self.laid_out(&mut watch, &tab, &said.documents)
+                self.laid_out(&mut watch, &tab, &said.documents, TEXT)
             } else {
                 None
             };

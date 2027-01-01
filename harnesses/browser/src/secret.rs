@@ -110,6 +110,18 @@ const PUT: &str = "const {text, was} = JSON.parse(given);
 const SAME: &str = "const [now, was] = [look(this), JSON.parse(given)];
     return ['site', 'url', 'sends'].every(of => `${now[of]}` === `${was[of]}`) ? 'same' : '';";
 
+/// What a document shows: its text, and what is in its inputs, which is in no text of it. A password is shown as dots.
+const SHOWN: &str = "function () {
+    const said = [this.body?.innerText];
+    const roots = [this];
+    for (const root of roots) for (const at of root.querySelectorAll('*')) {
+        if (at.shadowRoot) roots.push(at.shadowRoot);
+        const shown = ['input', 'textarea'].includes(at.localName) && !['password', 'hidden'].includes(at.type);
+        if (shown) said.push(at.value || at.placeholder);
+    }
+    return said.join('\\n');
+}";
+
 /// What [`LOOK`] says of an input.
 #[derive(Deserialize)]
 struct Looked {
@@ -626,7 +638,7 @@ impl Session {
         Ok(secure)
     }
 
-    /// Fails if the page in `tab` says a secret the daemon was given: a picture cannot be blanked.
+    /// Fails if the page in `tab` shows a secret the daemon was given, or may: a picture cannot be blanked.
     pub(crate) fn no_secret_shown(&mut self, tab: &Tab) -> Result<(), Fail> {
         if self.secrets.none() {
             return Ok(());
@@ -637,15 +649,18 @@ impl Session {
         self.shared
             .change(|state| state.notes.splice(0..0, out.facts.notes).count());
         let mut watch = self.watch();
-        let laid = self.laid_out(&mut watch, tab, &said.documents);
-        if said.page.whole
-            && !said.page.said.contains(BLANK)
-            && laid.is_some_and(|laid| !laid.contains(BLANK))
-        {
-            return Ok(());
+        let laid = self.laid_out(&mut watch, tab, &said.documents, SHOWN);
+        let shows = |text: &String| text.contains(BLANK);
+        if shows(&said.page.said) || laid.as_ref().is_some_and(shows) {
+            return Err(refused(
+                "the page shows a secret, so no picture is made of it",
+            ));
         }
-        Err(refused(
-            "the page shows a secret, so no picture is made of it",
-        ))
+        if !said.page.whole || laid.is_none() {
+            return Err(refused(
+                "not all of the page could be read, and it may show a secret there, so no picture is made of it",
+            ));
+        }
+        Ok(())
     }
 }

@@ -24,6 +24,9 @@ use crate::{MAX_FIELD, field};
 /// How long one frame may take to be read, when a page must not wait for a frame that hangs.
 const FRAME_LATE: Duration = Duration::from_secs(1);
 
+/// The text of a document as it is laid out.
+pub(crate) const TEXT: &str = "function () { return this.body?.innerText || ''; }";
+
 /// What of a page a reply shows.
 #[derive(Clone, Copy)]
 pub(crate) enum Show {
@@ -516,13 +519,14 @@ impl Session {
             .ok_or_else(|| left(target))
     }
 
-    /// The text of each of `documents` in `tab` as it is laid out, a line each, its spaces and lines each one space, if
-    /// all could be read before a dialog held up the page.
+    /// What the function `says` gives of each of `documents` in `tab`, such as its [`TEXT`], a line each, its spaces and
+    /// lines each one space, if all could be read before a dialog held up the page.
     pub(crate) fn laid_out(
         &self,
         watch: &mut Watch,
         tab: &Tab,
         documents: &[Ref],
+        says: &str,
     ) -> Option<String> {
         let until = Instant::now() + self.reading();
         let left = || until.saturating_duration_since(Instant::now());
@@ -534,7 +538,7 @@ impl Session {
                 let most = left().min(READ_LATE);
                 let object = self.object(&session, document, most).ok()?;
                 let text = CallFunctionOn {
-                    function_declaration: "function () { return this.body?.innerText || ''; }",
+                    function_declaration: says,
                     object_id: &object,
                     arguments: [CallArgument::Value("")],
                     return_by_value: true,
