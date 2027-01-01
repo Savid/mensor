@@ -1,9 +1,9 @@
 [package]
-name = "codex-harness"
+name = "agent-harness"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
-description = "A harness for Codex: start the real CLI on a task, follow it up, wait for its answer, and end all it started"
+description = "A harness for coding agents: start one's real CLI on a task, follow it up, wait for its answer, and end all it started"
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -12,7 +12,7 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [[bin]]
-name = "codex-harness"
+name = "agent-harness"
 path = "src/main.rs"
 
 [dependencies]

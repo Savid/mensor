@@ -1,6 +1,5 @@
-//! Codex's [hooks](https://learn.chatgpt.com/docs/hooks.md): the settings that have Codex run this program at each of
-//! them, the program's side of that, and the desk in the daemon that hears it. They only tell: Codex goes on whatever
-//! becomes of them.
+//! What an agent's hooks tell: the program that it runs at each of them, and the desk in the daemon that hears it. They only
+//! tell: the agent goes on whatever becomes of them.
 
 use std::ffi::OsString;
 use std::fs::Permissions;
@@ -14,57 +13,22 @@ use std::time::{Duration, Instant};
 use harness_kit::caller;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::thread::Thread;
 
-/// The hooks: Codex's name of each, and the one its settings use for its trust.
-const HOOKS: [(&str, &str); 6] = [
-    ("UserPromptSubmit", "user_prompt_submit"),
-    ("PreToolUse", "pre_tool_use"),
-    ("PostToolUse", "post_tool_use"),
-    ("Stop", "stop"),
-    ("SubagentStart", "subagent_start"),
-    ("SubagentStop", "subagent_stop"),
-];
-/// How long Codex waits for a hook at most, in seconds.
-const HOOK_S: u64 = 5;
 /// How long a hook tries to tell, and the daemon to hear it.
 const TELL: Duration = Duration::from_secs(1);
 /// The most a hook may say. Of more, a tool's answer is left out.
 const SAID_MAX: u64 = 16 * 1024 * 1024;
 
-/// Codex's settings for one start: at each hook it runs `command`. Codex runs only a hook whose hash its settings trust,
-/// so they hold the hash of this one, as Codex 0.180 makes it. Were it made otherwise, no hook would run.
-pub(crate) fn settings(command: &str) -> Vec<String> {
-    let mut settings = Vec::new();
-    let mut trust = Vec::new();
-    for (event, label) in HOOKS {
-        let hook =
-            json!({"type": "command", "command": command, "timeout": HOOK_S, "async": false});
-        // serde_json writes an object's keys in order, as Codex does before it hashes.
-        let known = json!({"event_name": label, "hooks": [hook]}).to_string();
-        let hash = Sha256::digest(known.as_bytes());
-        settings.push(format!(
-            "hooks.{event}=[{{hooks=[{{type=\"command\",command={},timeout={HOOK_S}}}]}}]",
-            json!(command)
-        ));
-        trust.push(format!(
-            "\"/<session-flags>/config.toml:{label}:0:0\"={{trusted_hash=\"sha256:{hash:x}\"}}"
-        ));
-    }
-    settings.push(format!("hooks.state={{{}}}", trust.join(",")));
-    settings
-}
-
-/// What Codex runs as a hook: hands on what it is given to the daemon at `socket`, after the `number` of the terminal that
-/// Codex runs in. It prints nothing and never fails, so that it has no say in what Codex does.
+/// What an agent runs as a hook: hands on what it is given to the daemon at `socket`, after the `number` of the terminal
+/// that the agent runs in. It prints nothing and never fails, so that it has no say in what the agent does.
 pub fn tell(socket: Option<OsString>, number: Option<OsString>) {
     let told = || -> std::io::Result<()> {
         let mut said = Vec::new();
         std::io::stdin().read_to_end(&mut said)?;
         if said.len() as u64 > SAID_MAX {
-            // Codex cuts what a command wrote, but not what an MCP server answered. The step has ended all the same.
+            // An agent may cut what a command wrote, but not what an MCP server answered. The step has ended all the same.
             let mut less: Value = serde_json::from_slice(&said)?;
             less["tool_response"] = json!("(too long to keep)");
             said = serde_json::to_vec(&less)?;
@@ -100,7 +64,7 @@ impl Desk {
             // One after the other, as they came: a step ends after it began.
             for hook in listener.incoming().flatten() {
                 if let Some((number, said)) = said(&hook) {
-                    hear(number, &said, &heard);
+                    hear(number, said, &heard);
                     let _ = (&bell).write(&[0]);
                 }
             }
@@ -135,24 +99,25 @@ fn said(hook: &UnixStream) -> Option<(usize, Value)> {
     // macOS refuses that once the other end has closed, and nothing is waited for then.
     let _ = hook.set_read_timeout(Some(TELL));
     let mut said = String::new();
-    hook.take(SAID_MAX).read_to_string(&mut said).ok()?;
+    // The number and the end of its line come first.
+    hook.take(SAID_MAX + 64).read_to_string(&mut said).ok()?;
     let (number, said) = said.split_once('\n')?;
     Some((number.parse().ok()?, serde_json::from_str(said).ok()?))
 }
 
-/// Hands what a hook said to the thread whose Codex runs in the terminal `number`.
-fn hear(number: usize, said: &Value, threads: &Mutex<Vec<Thread>>) {
+/// Hands what a hook said to the thread whose agent runs in the terminal `number`.
+fn hear(number: usize, said: Value, threads: &Mutex<Vec<Thread>>) {
     let mut threads = lock(threads);
     let Some(thread) = (threads.iter_mut()).find(|t| t.number == number && t.terminal.is_some())
     else {
         return;
     };
+    let Some(heard) = thread.agent.hear(said) else {
+        return;
+    };
     // A new one has no id until its first hook, which tells of its prompt, gives it.
     if thread.id.is_empty() {
-        said["session_id"]
-            .as_str()
-            .unwrap_or_default()
-            .clone_into(&mut thread.id);
+        thread.id.clone_from(&heard.session);
     }
-    thread.hear(said);
+    thread.hear(heard);
 }

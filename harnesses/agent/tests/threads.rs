@@ -1,4 +1,4 @@
-//! The built harness, driving a stand-in for Codex in a real terminal. `cargo test -p codex-harness -p tty-harness` builds
+//! The built harness, driving a stand-in for Codex in a real terminal. `cargo test -p agent-harness -p tty-harness` builds
 //! the tty-harness it runs.
 
 use std::cell::OnceCell;
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_codex-harness");
+const BIN: &str = env!("CARGO_BIN_EXE_agent-harness");
 
 struct Session {
     dir: TempDir,
@@ -41,7 +41,7 @@ impl Session {
     /// One of a copy of the harness, whose tty-harness can be exchanged.
     fn linked() -> Session {
         let mut session = Session::new();
-        session.bin = session.dir.path().join("codex-harness");
+        session.bin = session.dir.path().join("agent-harness");
         sh("cp \"$1\" \"$2\"", BIN, &session.bin);
         let real = Path::new(BIN).with_file_name("tty-harness");
         std::os::unix::fs::symlink(real, session.dir.path().join("tty-harness")).unwrap();
@@ -404,13 +404,27 @@ fn who_started_a_helper_is_said_only_if_it_is_sure() {
     assert_eq!(under, [by, by, by, none, none, by, by]);
 }
 
+/// With no thread beside this one, a name means one helper, whoever started it.
 #[test]
-fn an_interrupt_of_a_helper_at_rest_ends_no_other_of_that_name() {
+fn a_helper_that_one_of_unknown_origin_interrupts_is_not_waited_for() {
     let s = Session::new();
-    s.start("Twins");
+    s.start("Apart");
+    let done = s.wait();
+    assert_eq!(state(&done), "idle", "{done}");
+    let helpers = s.helpers();
+    assert_eq!(helpers[1].get("under"), None, "{helpers:#?}");
+    assert_eq!(helpers[3]["state"], "interrupted");
+}
+
+/// It is not known which of its own two the thread means. The one that has the name is of a thread beside it.
+#[test]
+fn an_interrupt_by_name_ends_no_helper_of_another_thread() {
+    let s = Session::new();
+    s.start("Strangers");
     s.until_helpers_work();
-    let states: Vec<_> = s.helpers().iter().map(|h| h["state"].clone()).collect();
-    assert_eq!(states, ["idle", "idle", "working"]);
+    let helpers = s.helpers();
+    assert_eq!(helpers[3]["name"], "/root/one", "{helpers:#?}");
+    assert!(helpers.iter().all(|h| h["state"] == "working"));
 }
 
 #[test]

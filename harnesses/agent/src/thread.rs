@@ -1,5 +1,5 @@
-//! One Codex thread, as its hooks tell of it. They decide what it does. Where they leave a turn open, though Codex's window
-//! says that it waits for a prompt and goes on saying so, the turn has ended without an answer.
+//! One thread, as its agent's hooks tell of it. They decide what it does. Where they leave a turn open, though the agent's
+//! window says that it waits for a prompt and goes on saying so, the turn has ended without an answer.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -9,7 +9,8 @@ use harness_kit::reply::clip;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::helpers::{Helper, Helpers, encrypted};
+use crate::agent::{Agent, Did, Event, Heard, Start};
+use crate::helpers::{Helper, Helpers};
 use crate::record::Record;
 use crate::terminal::Terminal;
 
@@ -77,12 +78,13 @@ impl State {
 
 #[derive(Debug)]
 pub(crate) struct Thread {
-    /// Codex's id for it; empty until its first hook.
+    pub(crate) agent: &'static dyn Agent,
+    /// The agent's id for it; empty until its first hook.
     pub(crate) id: String,
     pub(crate) folder: PathBuf,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
-    /// Where its Codex runs, while it does.
+    /// Where its agent runs, while it does.
     pub(crate) terminal: Option<Terminal>,
     pub(crate) state: State,
     /// A message was typed that it has not taken yet.
@@ -98,7 +100,7 @@ pub(crate) struct Thread {
     pub(crate) steps: VecDeque<Step>,
     /// Why that could not be looked at last, if it could not.
     pub(crate) unseen: Option<String>,
-    /// That terminal's number, which the hooks of its Codex give.
+    /// That terminal's number, which the hooks of its agent give.
     pub(crate) number: usize,
     /// All that it and the helpers under it did.
     pub(crate) record: Record,
@@ -112,12 +114,14 @@ pub(crate) struct Thread {
 
 impl Thread {
     pub(crate) fn new(
+        agent: &'static dyn Agent,
         folder: PathBuf,
         model: Option<String>,
         effort: Option<String>,
         record: Record,
     ) -> Thread {
         Thread {
+            agent,
             id: String::new(),
             folder,
             model,
@@ -171,32 +175,40 @@ impl Thread {
     }
 
     /// Takes what a hook in its window says.
-    pub(crate) fn hear(&mut self, said: &Value) {
+    pub(crate) fn hear(&mut self, heard: Heard) {
         self.doubted = None;
-        let text = |name: &str| said[name].as_str().unwrap_or_default();
-        // A helper's hooks have its thread's session and its own id. One that Codex's window started as a thread has a
-        // session of its own.
-        let who = match (text("agent_id"), text("session_id")) {
-            ("", session) => Some(session).filter(|session| *session != self.id),
-            (helper, _) => Some(helper),
-        };
+        let Heard {
+            session,
+            helper,
+            kind,
+            turn,
+            event,
+        } = heard;
+        // One that the agent's window started as a thread has a session of its own.
+        let beside = Some(session).filter(|session| *session != self.id);
+        let is_beside = helper.is_none() && beside.is_some();
+        let who = helper.or(beside);
+        let who = who.as_deref();
         let by = who.unwrap_or(&self.id).to_owned();
-        let event = text("hook_event_name");
         let mut began = json!({"kind": "turn", "state": "working"});
-        if event == "UserPromptSubmit" {
-            began["prompt"] = json!(whole(text("prompt")));
-        }
+        let prompted = if let Event::Prompt(prompt) = &event {
+            began["prompt"] = json!(whole(prompt));
+            true
+        } else {
+            false
+        };
         // A helper's start is told once, but its end after each task.
         if let Some(id) = who {
-            if event != "PostToolUse" {
-                let began_so =
-                    (self.helpers).at_work(id, text("agent_type"), text("turn_id"), event);
+            if !matches!(event, Event::Stepped { .. }) {
+                let starts = matches!(event, Event::Starts);
+                let helper = Helper::new(id, kind, turn, is_beside);
+                let began_so = self.helpers.at_work(helper, starts);
                 self.introduce();
-                if began_so || event == "UserPromptSubmit" {
+                if began_so || prompted {
                     self.note(who, began);
                 }
             }
-        } else if event == "UserPromptSubmit" {
+        } else if prompted {
             self.typed = false;
             if self.state != State::Working {
                 self.work();
@@ -205,39 +217,57 @@ impl Thread {
                 self.began = Instant::now();
             }
             self.note(None, began);
-        } else if matches!(event, "PreToolUse" | "Stop") && self.state != State::Working {
+        } else if matches!(event, Event::Step { .. } | Event::Over { .. })
+            && self.state != State::Working
+        {
             // It works again of its own, as after a helper's report.
             self.work();
             self.note(None, began);
         }
         match event {
-            "PreToolUse" => self.step(who, &by, said),
-            "PostToolUse" => self.stepped(who, &by, said),
-            "Stop" | "SubagentStop" => {
-                let reply = text("last_assistant_message");
+            Event::Prompt(_) | Event::Starts => {}
+            Event::Step {
+                id,
+                tool,
+                input,
+                starts,
+            } => self.step(who, &by, id, tool, &input, starts),
+            Event::Stepped {
+                id,
+                tool,
+                result,
+                did,
+            } => self.stepped(who, &by, &id, &tool, &result, did),
+            Event::Over { reply, reports } => {
                 self.helpers.over(&by);
                 if let Some(id) = who {
-                    self.rest(id, State::Idle, reply);
-                    // One started as a thread has nobody to report to.
-                    if event == "SubagentStop" {
+                    self.rest(id, State::Idle, &reply);
+                    if reports {
                         self.reports = Some((id.to_owned(), Instant::now()));
                     }
                 } else {
-                    reply.clone_into(&mut self.reply);
+                    self.reply = reply;
                     self.over(State::Idle);
                 }
             }
-            _ => {}
         }
         self.introduce();
     }
 
     /// Takes that a step begins, `who`'s if a helper's: `by` names it or the thread.
-    fn step(&mut self, who: Option<&str>, by: &str, said: &Value) {
-        let text = |name: &str| said[name].as_str().unwrap_or_default();
-        let (id, tool) = (text("tool_use_id"), text("tool_name"));
-        self.helpers.called(by, id, tool, &said["tool_input"]);
-        let input = action(&said["tool_input"]);
+    fn step(
+        &mut self,
+        who: Option<&str>,
+        by: &str,
+        id: String,
+        tool: String,
+        input: &Value,
+        starts: Option<Start>,
+    ) {
+        if let Some(start) = starts {
+            self.helpers.called(who, by, &id, start);
+        }
+        let input = action(input);
         self.note(
             who,
             json!({"kind": "step", "step": id, "tool": tool, "state": "running", "input": whole(&input)}),
@@ -246,8 +276,8 @@ impl Thread {
             self.steps.pop_front();
         }
         self.steps.push_back(Step {
-            id: id.to_owned(),
-            tool: tool.to_owned(),
+            id,
+            tool,
             state: "running",
             input: clip(&input, CUT).to_owned(),
             result: String::new(),
@@ -255,11 +285,17 @@ impl Thread {
         });
     }
 
-    /// Takes that a step is done.
-    fn stepped(&mut self, who: Option<&str>, by: &str, said: &Value) {
-        let text = |name: &str| said[name].as_str().unwrap_or_default();
-        let (id, tool) = (text("tool_use_id"), text("tool_name"));
-        let result = plain(&said["tool_response"]);
+    /// Takes that a step is done, and what it `did` to a helper.
+    fn stepped(
+        &mut self,
+        who: Option<&str>,
+        by: &str,
+        id: &str,
+        tool: &str,
+        result: &Value,
+        did: Option<Did>,
+    ) {
+        let result = plain(result);
         self.note(
             who,
             json!({"kind": "step", "step": id, "tool": tool, "state": "done", "result": whole(&result)}),
@@ -268,8 +304,8 @@ impl Thread {
             step.state = "done";
             step.result = end(&result);
         }
-        let (input, answer) = (&said["tool_input"], &said["tool_response"]);
-        if let Some(id) = self.helpers.answered(by, id, tool, input, answer) {
+        let agent = self.agent;
+        if let Some(id) = did.and_then(|did| self.helpers.answered(agent, who, by, id, did)) {
             self.rest(&id, State::Interrupted, "");
         }
     }
@@ -359,7 +395,7 @@ impl Thread {
         }
     }
 
-    /// Its Codex has ended, and all that ran under it, `why` if not by a halt: whether that cut something short.
+    /// Its agent has ended, and all that ran under it, `why` if not by a halt: whether that cut something short.
     pub(crate) fn ended(&mut self, why: Option<String>) -> bool {
         let (open, cut) = (self.open(), !self.settled());
         self.terminal = None;
@@ -385,17 +421,10 @@ impl Thread {
     }
 }
 
-/// What a tool is given: a command or a patch as it is, anything else as JSON. Codex encrypts what one helper writes to
-/// another, which says nothing to anybody else.
+/// What a tool is given: a command or a patch as it is, anything else as JSON.
 fn action(input: &Value) -> String {
-    if input["command"].is_string() {
-        return plain(&input["command"]);
-    }
-    let mut input = input.clone();
-    if (input["message"].as_str()).is_some_and(encrypted) {
-        input["message"] = json!("(encrypted by Codex)");
-    }
-    plain(&input)
+    let command = Some(&input["command"]).filter(|command| command.is_string());
+    plain(command.unwrap_or(input))
 }
 
 /// `text` as the record holds it.

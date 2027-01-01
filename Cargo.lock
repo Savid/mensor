@@ -9,6 +9,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "agent-harness"
+version = "0.1.0"
+dependencies = [
+ "harness-kit",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "amp-harness"
 version = "0.1.0"
 dependencies = [
@@ -315,18 +327,6 @@ name = "coalition"
 version = "0.7.0"
 dependencies = [
  "libc",
- "tempfile",
-]
-
-[[package]]
-name = "codex-harness"
-version = "0.1.0"
-dependencies = [
- "harness-kit",
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.10.9",
  "tempfile",
 ]
 

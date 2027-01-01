@@ -1,12 +1,15 @@
-# codex-harness
+# agent-harness
 
 Follow harness-kit's `HARNESS.md` and `AGENTS.md`: mechanism, not policy; stop when a decision might change; bound
 every input and every wait; no `unsafe`, no `unwrap` or `expect` outside tests.
 
-Codex is told by keys and read by its hooks. Codex's own files are not read: it says that their form may change. The
-screen is read only for what no hook tells: that Codex is ready, that a turn ended without an answer, that a helper's
+What holds for one agent only, its program's name too, is in its adapter: the trait `Agent` in `src/agent.rs`, which has
+nothing that no agent uses yet. The commands and their descriptions still speak of Codex, the only one.
+
+An agent is told by keys and read by its hooks. Its own files are not read: Codex says that their form may change. The
+screen is read only for what no hook tells: that the agent is ready, that a turn ended without an answer, that a helper's
 report started none, and that it asks its user something. Never read an answer off the screen, and never give one there
-that Codex would save among the user's settings.
+that the agent would save among the user's settings.
 
 Who started a helper, and its name, are said only where the hooks leave no other possibility. Never guess them, by time or
 order either.
@@ -15,12 +18,14 @@ The hooks only tell. They print nothing, succeed always, and are the only ones w
 
 | File | What |
 |---|---|
-| `src/lib.rs` | The commands, and the command line Codex is started with |
-| `src/hooks.rs` | The hooks' settings and trust, the program Codex runs at each, and the daemon's side that hears it |
+| `src/lib.rs` | The commands |
+| `src/agent.rs` | What an agent is to the rest: the trait, and what its hooks say in words of no agent's own |
+| `src/codex.rs` | Codex: its command line, settings and trust, its hooks, its window, its tools for helpers |
+| `src/hooks.rs` | The program an agent runs at each hook, and the daemon's side that hears it |
 | `src/thread.rs` | One thread, as its hooks tell of it |
 | `src/record.rs` | The numbered entries of all that a thread and its helpers did |
 | `src/helpers.rs` | The helpers under a thread, and which call started which |
-| `src/terminal.rs` | The tty-harness session that a thread's Codex runs in |
+| `src/terminal.rs` | The tty-harness session that a thread's agent runs in |
 | `tests/fake/codex` | A stand-in for Codex, which does what 0.180.0 was seen to do |
 | `tests/threads.rs` | The built harness against it, and harness-kit's conformance check |
 

@@ -115,15 +115,29 @@ def agent(prompt):
             # Its turn had ended by itself a moment before.
             report(two, "TWO")
         return "done"
-    if word == "Twins":
-        # Its own one rests, and that of a thread beside it, which has the same name, works.
-        report(helper("/root/one"), "ONE")
+    if word == "Apart":
+        # Asked for at once by this one and another, so that nothing says whose each is. One of them starts and interrupts one.
+        first = helper("/root/first")
+        calls = [(spawn("/root/b"), {}), (spawn("/root/first/c", **first), first)]
+        for call, by in calls:
+            done(call, json.dumps({"task_name": "/root/?"}), **by)
+        both = [started("/root/b"), started("/root/first/c")]
+        helper("/root/b/x", **both[0])
+        interrupt("interrupt_agent", "/root/b/x", **both[0])
+        for who in first, *both:
+            report(who, "R")
+        return "done"
+    if word == "Strangers":
+        # Two of its own that cannot be told apart, and one of a thread beside it, which alone is known by its name.
+        for call in [spawn("/root/one"), spawn("/root/two")]:
+            done(call, json.dumps({"task_name": "/root/?"}))
+        started("/own/one")
+        started("/own/two")
         other = {"session_id": "other-" + session, "turn_id": "turn-of-other"}
         hook("UserPromptSubmit", "user_prompt_submit", prompt="the task", **other)
         call = spawn("/root/one", **other)
         done(call, json.dumps({"task_name": "/root/one"}), **other)
         started("/other/one")
-        hook("Stop", "stop", last_assistant_message="SIDE", stop_hook_active=False, **other)
         interrupt("interrupt_agent", "/root/one")
         return "done"
     if word == "Script":
@@ -158,10 +172,6 @@ def agent(prompt):
         done(call, {"content": [{"type": "text", "text": json.dumps({"threadId": other["session_id"]})}], "isError": False})
 
         def work():
-            call = spawn("/root/in", **other)
-            done(call, json.dumps({"task_name": "/root/in"}), **other)
-            started("/in")
-            interrupt("interrupt_agent", "in", **other)
             tool("sleep 2", **other)
             hook("Stop", "stop", last_assistant_message="SIDE", stop_hook_active=False, **other)
 
