@@ -480,6 +480,65 @@ fn a_session_inside_another_ends_with_it_and_cleans_up() {
 }
 
 #[test]
+fn stop_ends_the_sessions_inside_one_whose_keeper_was_killed_too_and_no_other() {
+    let (outer, inner, beside) = (session_dir(), session_dir(), session_dir());
+    let sleeps = format!("60.{}", std::process::id());
+    let hang = |dir: &tempfile::TempDir, script: &str| {
+        let mut client = Command::new(echo());
+        client.env("ECHO_HARNESS_HANG", script).arg("--dir");
+        client.arg(dir.path()).arg("hang").stderr(Stdio::null());
+        client.spawn().unwrap()
+    };
+    // Nothing in the one beside tells of it but its keeper and daemon.
+    let mut client = hang(
+        &outer,
+        &format!(
+            // Its shell is not taken for one of their processes.
+            "beside={beside}; inner={inner}; \"{echo}\" --dir \"$beside\" look; mkdir \"$beside/scratch\"
+            ECHO_HARNESS_HANG='exec sleep {sleeps}' \"{echo}\" --dir \"$inner\" hang",
+            echo = echo().display(),
+            beside = beside.path().display(),
+            inner = inner.path().display(),
+        ),
+    );
+    let of = |dir: &tempfile::TempDir| {
+        let dir = dir.path().canonicalize().unwrap();
+        running(&format!("--dir {} ", dir.display()))
+    };
+    eventually("the sessions run", || {
+        sleeping(&sleeps) == 1 && of(&beside) == PROCESSES && beside.path().join("scratch").exists()
+    });
+    let pid = |dir: &tempfile::TempDir| {
+        let record = std::fs::read_to_string(dir.path().join("daemon.json")).unwrap();
+        let record: Value = serde_json::from_str(&record).unwrap();
+        (record["pid"].as_u64().unwrap(), record)
+    };
+    let kill_both = |dir: &tempfile::TempDir| {
+        let (pid, record) = pid(dir);
+        kill(&record, &["keeper", "pid"]);
+        eventually("the daemon has ended", || !alive(pid));
+    };
+    let stop = |dir: &tempfile::TempDir| {
+        let mut stop = Command::new(echo());
+        stop.arg("--dir").arg(dir.path()).arg("stop");
+        let out = stop.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    kill_both(&inner);
+    stop(&inner);
+    assert_eq!(sleeping(&sleeps), 0);
+    assert!(alive(pid(&outer).0));
+    assert_eq!(of(&beside), PROCESSES);
+    kill_both(&outer);
+    stop(&outer);
+    assert_eq!(of(&beside), 0);
+    for left in ["scratch", "daemon.json"] {
+        assert!(!beside.path().join(left).exists(), "{left}");
+    }
+    client.wait().unwrap();
+}
+
+#[test]
 fn a_daemon_whose_keeper_is_killed_ends_what_it_started() {
     let mut wedged = Wedged::start();
     kill(&wedged.record, &["keeper"]);

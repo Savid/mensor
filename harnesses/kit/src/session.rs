@@ -40,7 +40,7 @@ const RECORD_MAX: u64 = 1 << 20;
 /// The most of those that `stop` names.
 const NAMED: usize = 16;
 
-/// How long `kill_session`, and an end of what a killed keeper left, wait for what they killed to be gone.
+/// How long `kill_session` waits for what it killed to be gone.
 pub(crate) const SESSION_WAIT: Duration = Duration::from_secs(1);
 
 /// What a daemon says about itself in `<dir>/daemon.json`.

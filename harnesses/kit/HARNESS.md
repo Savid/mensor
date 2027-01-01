@@ -123,7 +123,12 @@ and later keep the same promises by different means.
   for a person, says so (`Harness::LEAVES`), and then only a daemon that fails or is killed takes that with it.
 - **Without its keeper.** A daemon whose keeper is killed, by any signal, ends as when its directory is removed, and
   ends what it started. If it was killed too, the next `stop` or start does. On Linux that is every process that carries
-  the record's nonce in its environment, as `HARNESS_SESSION`: one that has cleared its environment is not found.
+  the record's nonce in its environment, as `HARNESS_SESSION`: one that has cleared its environment is not found. That
+  variable holds the nonces of every session a process is in, the outermost first and joined with `:`, so what a
+  session inside this one runs ends too, and nothing of one around or beside it. The keeper and the daemon of a session
+  inside another, whose environment is closed, carry the same as an argument: that daemon is killed, and its keeper has
+  2 s to clean up. Where `/proc` hides them (`hidepid`, or systemd's `ProtectProc=invisible`), `stop` and a start fail,
+  as it cannot be told whether one runs. On macOS a session inside this one is found as its job is.
 - **What cannot be killed**, such as another user's process, is given 4 s, and is then in the record, as `left`. `stop`
   names it and exits 1 until it has gone, whatever daemon has run there since: on macOS what it has started or become
   since too, on Linux only that process. So it does what launchd and the kernel do not show to be the session's, though
