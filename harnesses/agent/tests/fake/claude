@@ -4,8 +4,8 @@ real one was seen to in its default mode. With all rights it did the same, by wh
 message says what its agent does.
 
 Only from its docs: that a hook can answer for a plan, that `onFailure` denies, StopFailure for other errors than an unknown
-model, and the mode that asks for nothing but what is dangerous. Assumed: how its warning of that mode looks, and that a
-helper may be gone with no hook that tells."""
+model, and the mode that asks for nothing but what is dangerous. By the account of a person who answered its warning: that
+the arrow keys move the mark there. Assumed: that a helper may be gone with no hook that tells."""
 import json, os, re, signal, subprocess, sys, termios, threading, time, tty, uuid
 
 argv, fake = sys.argv[1:], os.environ.get("FAKE_SAYS", "")
@@ -52,7 +52,7 @@ def draw():
         rows[-1] = rows[-1] if not draft else "  Send or clear your message to answer · ctrl+s to stash"
     column = 1
     if not dialog or draft:
-        rows += ["─" * 160, *("❯ " + row).split("\n"), "─" * 160, "  ⏵⏵ bypass permissions on"]
+        rows += ["─" * 160, *("❯ " + row).split("\n"), "─" * 160, "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 2 agents"]
         column = 3 + len(draft.split("\n")[-1])
     title = "◐" if working and not dialog else "✳"
     cursor = f"\x1b[{len(rows[-50:]) - 2};{column}H" if not dialog or draft else ""
@@ -278,20 +278,29 @@ signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
 sys.stdout.write("\x1b[?2004h")
 # What it asks before all else, until that is answered: each with its choices.
 firsts = {
-    "trust": (f" Trust this folder?\n {os.getcwd()}", ["No, exit", "Yes, I trust this folder"]),
-    "bypass": (" WARNING: Claude Code running in Bypass Permissions mode", ["1. No, exit", "2. Yes, I accept"]),
+    "trust": (f" Trust this folder?\n\n {os.getcwd()}\n\n Files here can run code without asking. Learn more", ["No, exit", "Yes, I trust this folder"]),
+    "bypass": ("""  WARNING: Claude Code running in Bypass Permissions mode
+
+  In Bypass Permissions mode, Claude Code will not ask for your approval before running potentially dangerous commands.
+  This mode should only be used in a sandboxed container/VM that has restricted internet access and can easily be restored if damaged.
+
+  By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode.
+
+  https://code.claude.com/docs/en/security""", ["No, exit", "Yes, I accept"]),
+    "tall": ("  Something new\n" + "  more of it\n" * 50 + "  Trust this too?", ["No, exit", "Yes, all of it"]),
 }
-for first in [] if os.path.exists("answered") else firsts if fake == "both" else [fake] if fake in firsts else []:
+several = {"both": ["trust", "bypass"], "then": ["trust", "tall"]}
+for first in [] if os.path.exists("answered") and "Yes" in open("answered").read() else several.get(fake, [fake] if fake in firsts else []):
     (text, choices), at, got = firsts[first], 0, b""
     while got != b"\r":
-        rows = [f" {'❯' if at == n else ' '} {choice}" for n, choice in enumerate(choices)]
-        whole = "\n".join([text, *rows, " enter to confirm · esc to cancel"]).replace("\n", "\r\n")
+        rows = [f"  {'❯' if at == n else ' '} {choice}" for n, choice in enumerate(choices)]
+        whole = "\n".join(["─" * 160, text, "", *rows, "", "  enter to confirm · esc to cancel"]).replace("\n", "\r\n")
         sys.stdout.write("\x1b]0;✳ Claude Code\x07\x1b[2J\x1b[H" + whole)
         sys.stdout.flush()
         got = os.read(0, 16)
         at = {b"\x1b[A": max(at - 1, 0), b"\x1b[B": min(at + 1, len(choices) - 1)}.get(got, at)
     with open("answered", "a") as file:
-        file.write(choices[at].split(". ")[-1] + "\n")
+        file.write(choices[at] + "\n")
     if at == 0:
         os._exit(0)
 if "--resume" in argv:

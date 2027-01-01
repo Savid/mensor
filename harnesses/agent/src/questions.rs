@@ -20,8 +20,13 @@ const HAND: Duration = Duration::from_secs(1);
 static HERE: LazyLock<String> =
     LazyLock::new(|| format!("{:08x}", RandomState::new().hash_one(0) >> 32));
 
+/// The id of the question `n` of those asked in the terminal `number`.
+pub(crate) fn id(number: usize, n: usize) -> String {
+    format!("q{}.{number}.{n}", *HERE)
+}
+
 /// One thing that is asked. Each may be answered in words of one's own.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Question {
     pub(crate) kind: Kind,
     pub(crate) text: String,
@@ -51,9 +56,8 @@ pub(crate) enum Kind {
 const YES: &str = "Yes";
 const NO: &str = "No";
 
-/// Whether something of that `kind` may be done, as `text` asks. `allowed` takes the answer. A character that could hide
-/// some of it where it is shown is written out.
-pub(crate) fn may(kind: Kind, text: &str) -> Question {
+/// `text` with each character written out that could hide some of it where it is shown.
+pub(crate) fn plain(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     for c in text.chars() {
         if c != '\n' && unseen(c) {
@@ -62,13 +66,18 @@ pub(crate) fn may(kind: Kind, text: &str) -> Question {
             shown.push(c);
         }
     }
+    shown
+}
+
+/// Whether something of that `kind` may be done, as `text` asks. `allowed` takes the answer.
+pub(crate) fn may(kind: Kind, text: &str) -> Question {
     let choice = |label: &str, about: &str| Choice {
         label: label.to_owned(),
         about: about.to_owned(),
     };
     Question {
         kind,
-        text: shown,
+        text: plain(text),
         choices: vec![
             choice(YES, "only this word allows it"),
             choice(NO, "as do any other words, which it is told"),
@@ -91,7 +100,7 @@ pub(crate) fn allowed(answer: &Answer) -> Result<(), String> {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Choice {
     pub(crate) label: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -173,7 +182,7 @@ impl Questions {
         let clock = SystemTime::now().duration_since(UNIX_EPOCH);
         let at = self.open.len();
         self.open.push(Open {
-            id: format!("q{}.{number}.{}", *HERE, self.past.len() + at + 1),
+            id: id(number, self.past.len() + at + 1),
             helper: helper.map(str::to_owned),
             questions,
             until: now + self.most,

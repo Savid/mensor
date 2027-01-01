@@ -13,6 +13,7 @@ pub mod hooks;
 mod list;
 mod questions;
 mod record;
+mod setup;
 mod terminal;
 mod thread;
 
@@ -32,6 +33,7 @@ use hooks::Desk;
 use list::{Kept, List};
 use questions::{Open, Questions};
 use record::{Log, Record};
+use setup::{Next, Setup};
 use terminal::Terminal;
 use thread::{LEFT, STEPS, State, Thread, WATCH};
 
@@ -86,6 +88,8 @@ pub struct Agents {
     held: Duration,
     /// The agents that may work, by name.
     allowed: Vec<&'static str>,
+    /// The agent that asks something before it works.
+    setup: Option<Setup>,
     clock: Clock,
 }
 
@@ -140,6 +144,23 @@ efforts of each, as its program lists them, and the kinds of question that `thre
             )
             .field(agent())
             .operand("agent"),
+            // For a person alone: what is asked is whether an agent may have their rights.
+            Spec::new(
+                "agent_setup",
+                "Have a person answer what an agent asks once before it works, such as whether it may work in a folder: starts it there and gives its question, with the choices. Nothing is answered by itself. Only with the policy `setup`.",
+            )
+            .field(agent())
+            .field(Field::line("folder", "The folder, as an absolute path.", 1, 1000).required())
+            .operand("agent")
+            .unoffered(),
+            Spec::new(
+                "agent_setup_answer",
+                "Choose what the person chose, which the agent then keeps among its user's settings: gives its next question, or says whether it would work, as it does not after a no.",
+            )
+            .field(Field::line("question", "The question's id.", 1, 80).required())
+            .field(Field::line("answer", "The choice, in the agent's own words.", 1, 1000).required())
+            .operand("question")
+            .unoffered(),
             Spec::new(
                 "thread_start",
                 "Start a thread: an agent that works on its own in a folder, with a shell that can do all this user can. It \
@@ -216,12 +237,25 @@ handed to a service that already ran (tmux, systemd, docker) may go on. `thread_
             NAMES.len(),
             (1, 80),
         ))
+        .field(Field::flag(
+            "setup",
+            "The session has no threads: a person answers in it, by `agent_setup`, what an agent asks once before it works.",
+        ))
         .field(Field::int(
             "answer_s",
             "How long a thread's question waits for `thread_answer`, in s; 3600 if not given.",
             1,
             ANSWER_S_MAX,
         ))
+    }
+
+    /// A session either has threads, or is for a person's answers.
+    fn withholds(policy: &Args, command: &str) -> bool {
+        if command.starts_with("agent_setup") {
+            !policy.flag("setup")
+        } else {
+            command.starts_with("thread") && policy.flag("setup")
+        }
     }
 
     // Each session runs agents of its own.
@@ -279,6 +313,7 @@ handed to a service that already ran (tmux, systemd, docker) may go on. `thread_
             list,
             foreign,
             allowed,
+            setup: None,
             clock: Clock {
                 began: now,
                 asked: now,
@@ -292,6 +327,8 @@ handed to a service that already ran (tmux, systemd, docker) may go on. `thread_
         match command {
             "agents" => self.agents(),
             "agent_check" => self.check(args.text("agent").unwrap_or_default()),
+            "agent_setup" => self.setup(args),
+            "agent_setup_answer" => self.choose(args),
             "thread_start" => self.start(args),
             "thread_wait" => self.telling(|all| all.wait(args)),
             "thread_answer" => self.give(args),
@@ -315,6 +352,9 @@ handed to a service that already ran (tmux, systemd, docker) may go on. `thread_
 
     fn stop(&mut self) -> Reply {
         let mut still = Vec::new();
+        if let Some(setup) = &self.setup {
+            still.extend(setup.end().err());
+        }
         let threads = self.desk.threads().len();
         for at in 0..threads {
             still.extend(self.end(at, None).err());
@@ -362,15 +402,9 @@ impl Agents {
             Ok(entry) => entry,
             Err(why) => return Reply::refused(why),
         };
-        let folder = PathBuf::from(args.text("folder").unwrap_or_default());
-        let folder = match folder.canonicalize() {
-            Ok(real) if folder.is_absolute() && real.is_dir() && real.to_str().is_some() => real,
-            _ => {
-                return Reply::refused(format!(
-                    "{} is not a folder's absolute path",
-                    folder.display()
-                ));
-            }
+        let folder = match folder(args) {
+            Ok(folder) => folder,
+            Err(why) => return Reply::refused(why),
         };
         let at = {
             let mut threads = self.desk.threads();
@@ -425,6 +459,78 @@ impl Agents {
             trace.push("unlisted", &why);
         }
         trace
+    }
+
+    /// Has an agent ask what it asks before it works.
+    fn first(&mut self, agent: &'static dyn Agent, folder: PathBuf) -> Next {
+        self.terminals += 1;
+        let terminal = Terminal::new(terminal(&self.dir, self.terminals));
+        let record = Record::new(self.log.clone(), 0);
+        let (options, questions) = (Options::new(), Questions::new(self.held));
+        let thread = Thread::new(agent, folder, options, questions, record);
+        // No thread is of that terminal, so nothing that its hooks tell is heard.
+        let hook = format!("{} {} {}", self.hook, self.terminals, agent.about().name);
+        let file = terminal.dir.with_extension("json");
+        match agent.launch(&thread, &hook, self.held, &file) {
+            Ok(argv) => Setup::start(agent, (terminal, self.terminals), &thread.folder, &argv),
+            Err(why) => Next::Failed(why),
+        }
+    }
+
+    fn setup(&mut self, args: &Args) -> Reply {
+        let agent = self.allowed(args.text("agent").unwrap_or_default());
+        let (agent, folder) = match agent.and_then(|agent| Ok((agent, folder(args)?))) {
+            Ok(both) => both,
+            Err(why) => return Reply::refused(why),
+        };
+        if let Some(Err(why)) = self.setup.as_ref().map(Setup::end) {
+            return Reply::error(why);
+        }
+        self.setup = None;
+        let next = self.first(agent, folder);
+        self.asked(next, None)
+    }
+
+    fn choose(&mut self, args: &Args) -> Reply {
+        let id = args.text("question").unwrap_or_default();
+        let choice = args.text("answer").unwrap_or_default();
+        if (self.setup.as_ref()).is_some_and(|setup| setup.is(id) && !setup.has(choice)) {
+            return Reply::refused("there is no such choice: one of `choices`, as it is written");
+        }
+        let Some(setup) = self.setup.take_if(|setup| setup.is(id)) else {
+            return Reply::refused("there is no such question: `agent_setup` asks again");
+        };
+        let next = setup.answer(choice);
+        self.asked(next, Some(choice))
+    }
+
+    /// What is `next`, once `chosen` was, if anything.
+    fn asked(&mut self, next: Next, chosen: Option<&str>) -> Reply {
+        let first = chosen.map_or_else(String::new, |label| format!("\"{label}\" was chosen. "));
+        let (reply, mut facts) = match next {
+            Next::Asks(setup) => {
+                let facts = setup.facts();
+                self.setup = Some(*setup);
+                let detail = format!("{first}it asks its user something");
+                (
+                    Reply::new(Reason::Changed, detail).view(facts.to_string()),
+                    facts,
+                )
+            }
+            Next::Works => (
+                Reply::new(Reason::Done, "").view(format!("{first}It asks nothing more, and would work")),
+                json!({"works": true}),
+            ),
+            Next::Ended(shows) => (
+                Reply::new(Reason::Done, "").view(format!("{first}It ended after that, as it does after a no, and would not work there yet. It showed:\n{shows}")),
+                json!({"works": false}),
+            ),
+            Next::Failed(why) => return Reply::error(why),
+        };
+        if let Some(label) = chosen {
+            facts["chosen"] = json!(label);
+        }
+        reply.facts(&facts)
     }
 
     /// What the program of the agent of that `name` says of itself.
@@ -1028,6 +1134,18 @@ may go on. `thread_send` has a thread go on";
             let _ = write!(view, "\n{}", skip.why);
         }
         Reply::new(Reason::Done, "").view(view).facts(&facts)
+    }
+}
+
+/// The folder that is given, if it is one.
+fn folder(args: &Args) -> Result<PathBuf, String> {
+    let folder = PathBuf::from(args.text("folder").unwrap_or_default());
+    match folder.canonicalize() {
+        Ok(real) if folder.is_absolute() && real.is_dir() && real.to_str().is_some() => Ok(real),
+        _ => Err(format!(
+            "{} is not a folder's absolute path",
+            folder.display()
+        )),
     }
 }
 
