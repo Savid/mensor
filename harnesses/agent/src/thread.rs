@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::agent::{Agent, Call, Did, Does, Done, Event, Heard, Left, Options, Shown};
 use crate::helpers::{Helper, Helpers};
-use crate::questions::{Answer, Open, Questions};
+use crate::questions::{self, Answer, Open, Questions};
 use crate::record::Record;
 use crate::terminal::{Screen, Terminal};
 
@@ -66,6 +66,9 @@ pub(crate) struct Step {
     input: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     result: String,
+    /// What else it was given, or what else came of it, where the one or the other is only text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    more: Option<String>,
     /// The helper under the thread that took it, if one did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) helper: Option<String>,
@@ -74,12 +77,14 @@ pub(crate) struct Step {
 impl std::fmt::Display for Step {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let who = (self.helper.as_ref()).map_or(String::new(), |helper| format!(" by {helper}"));
+        let more = self.more.as_deref().unwrap_or_default();
         let text = format!(
-            "{} {} [{}{who}] {}",
+            "{} {} [{}{who}] {} {more}",
             self.tool, self.input, self.state, self.result
         );
-        // On one line.
-        f.write_str(&text.split_whitespace().collect::<Vec<_>>().join(" "))
+        // On one line, and with nothing that a terminal would act on.
+        let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        f.write_str(&questions::plain(&line))
     }
 }
 
@@ -513,12 +518,16 @@ impl Thread {
             state: "running",
             input: clip(&input, CUT).to_owned(),
             result: String::new(),
+            more: call.more.as_deref().map(|more| clip(more, CUT).to_owned()),
             helper: who.map(str::to_owned),
         };
         let mut entry = json!(step);
         entry["kind"] = json!("step");
         entry["step"] = json!(step.id);
         entry["input"] = json!(whole(&input));
+        if let Some(more) = call.more {
+            entry["more"] = json!(whole(&more));
+        }
         self.record.add(entry);
         if self.steps.len() == STEPS {
             self.steps.pop_front();
@@ -530,13 +539,17 @@ impl Thread {
     fn stepped(&mut self, who: Option<&str>, by: &str, done: Done) {
         let state = if done.failed { "failed" } else { "done" };
         let result = plain(&done.result);
-        self.note(
-            who,
-            json!({"kind": "step", "step": done.id, "tool": done.tool, "does": done.does, "state": state, "result": whole(&result)}),
-        );
+        let mut entry = json!({"kind": "step", "step": done.id, "tool": done.tool, "does": done.does, "state": state, "result": whole(&result)});
+        if let Some(more) = &done.more {
+            entry["more"] = json!(whole(more));
+        }
+        self.note(who, entry);
         if let Some(step) = self.steps.iter_mut().find(|s| s.id == done.id) {
             step.state = state;
             step.result = end(&result);
+            if let Some(more) = &done.more {
+                step.more = Some(clip(more, CUT).to_owned());
+            }
         }
         // If the turn ends well, its end tells what there is.
         if let Some(left) = done.left {

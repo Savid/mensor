@@ -7,7 +7,7 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::Path;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::agent::{
     About, Agent, Call, Did, Does, Done, Event, First, Heard, Left, Model, Setting, Shown, Start,
@@ -272,29 +272,38 @@ impl Agent for Claude {
             "PreToolUse" => {
                 let (does, subject) = does(&tool, &input);
                 let file = self::text(&input, "file_path").or(self::text(&input, "notebook_path"));
+                let starts = starts(&tool).then(|| start(&input, &Value::Null));
+                let (input, more) = changes(&tool, &input).unwrap_or((input, None));
                 Event::Step(Call {
                     files: file.filter(|_| does == Does::Change).into_iter().collect(),
-                    starts: starts(&tool).then(|| start(&input, &Value::Null)),
+                    starts,
+                    input,
+                    more,
                     id,
                     does,
                     subject,
                     tool,
-                    input,
                 })
             }
-            "PostToolUse" => Event::Stepped(Done {
-                does: does(&tool, &input).0,
-                did: did(&tool, &input, &result),
-                left: self::text(&result, "backgroundTaskId").map(|id| Left {
+            "PostToolUse" => {
+                let did = did(&tool, &input, &result);
+                let left = self::text(&result, "backgroundTaskId").map(|id| Left {
                     id,
                     kind: "shell".to_owned(),
                     what: self::text(&input, "command").unwrap_or_default(),
-                }),
-                id,
-                tool,
-                result,
-                failed: false,
-            }),
+                });
+                let (result, more) = printed(&tool, &result).unwrap_or((result, None));
+                Event::Stepped(Done {
+                    does: does(&tool, &input).0,
+                    did,
+                    left,
+                    id,
+                    tool,
+                    result,
+                    more,
+                    failed: false,
+                })
+            }
             "PostToolUseFailure" => Event::Stepped(Done {
                 does: does(&tool, &input).0,
                 did: None,
@@ -302,6 +311,7 @@ impl Agent for Claude {
                 id,
                 tool,
                 result: json!(text("error")),
+                more: None,
                 failed: true,
             }),
             "Stop" | "SubagentStop" => {
@@ -500,6 +510,62 @@ fn does(tool: &str, input: &Value) -> (Does, String) {
     (does, subject.unwrap_or_default())
 }
 
+/// The file that an edit changes, and below it what goes, with `-`, and what comes, with `+`. Beside that, what else the
+/// call says.
+fn changes(tool: &str, input: &Value) -> Option<(Value, Option<String>)> {
+    let (file, new) = match tool {
+        "Edit" => ("file_path", "new_string"),
+        "Write" => ("file_path", "content"),
+        "NotebookEdit" => ("notebook_path", "new_source"),
+        _ => return None,
+    };
+    let mut more = input.as_object()?.clone();
+    let mut file = take(&mut more, file)?;
+    // It would end its line.
+    if file.contains(char::is_control) {
+        file = json!(file).to_string();
+    }
+    let mut lines = vec![format!("*** {tool}: {file}")];
+    for (mark, name) in [('-', "old_string"), ('+', new)] {
+        let text = take(&mut more, name).unwrap_or_default();
+        if !text.is_empty() {
+            // Also where only the ends of lines change.
+            lines.extend(text.split('\n').map(|line| format!("{mark}{line}")));
+        }
+    }
+    Some((json!(lines.join("\n")), said(more)))
+}
+
+/// What a command printed, if that is what `tool` runs, and beside it what else came of it, such as that this is only its
+/// beginning.
+fn printed(tool: &str, result: &Value) -> Option<(Value, Option<String>)> {
+    let mut more = result.as_object().filter(|_| is_shell(tool))?.clone();
+    let mut all = take(&mut more, "stdout")?;
+    let errors = take(&mut more, "stderr").unwrap_or_default();
+    if !all.is_empty() && !errors.is_empty() && !all.ends_with('\n') {
+        all.push('\n');
+    }
+    Some((json!(all + &errors), said(more)))
+}
+
+/// The text `name` of `all`, which loses it. Anything else stays there.
+fn take(all: &mut Map<String, Value>, name: &str) -> Option<String> {
+    let text = all.get(name)?.as_str()?.to_owned();
+    all.remove(name);
+    Some(text)
+}
+
+/// `more` as JSON, without what says nothing.
+fn said(mut more: Map<String, Value>) -> Option<String> {
+    let nothing = [json!(null), json!(false), json!(""), json!([]), json!({})];
+    more.retain(|_, value| !nothing.contains(value));
+    (!more.is_empty()).then(|| json!(more).to_string())
+}
+
+fn is_shell(tool: &str) -> bool {
+    tool == "Bash" || tool == "PowerShell"
+}
+
 /// What a call of `tool` asks its user, if it does.
 fn asks(tool: &str, input: &Value) -> Option<Vec<Question>> {
     if tool == PLAN {
@@ -530,9 +596,8 @@ fn asks(tool: &str, input: &Value) -> Option<Vec<Question>> {
 /// Whether it may make this call of `tool` in `folder`. All that a yes allows is shown: a command stands alone only where
 /// there is nothing else to it.
 fn permission(tool: &str, input: &Value, folder: &str) -> Question {
-    let shell = tool == "Bash" || tool == "PowerShell";
     let mut names = input.as_object().into_iter().flat_map(|input| input.keys());
-    let alone = shell && names.all(|name| name == "command" || name == "description");
+    let alone = is_shell(tool) && names.all(|name| name == "command" || name == "description");
     let command = text(input, "command").filter(|_| alone);
     let what = command.unwrap_or_else(|| input.to_string());
     let text = format!("May it do this with {tool} in {folder}?\n{what}");
@@ -582,6 +647,76 @@ mod tests {
             text: rows.join("\n"),
             column,
         }
+    }
+
+    #[test]
+    fn what_a_command_printed_is_text_with_all_else_that_came_of_it_beside_it() {
+        let shown = |tool: &str, result: Value| {
+            printed(tool, &result).map(|(text, more)| (text.as_str().unwrap().to_owned(), more))
+        };
+        for (out, errors, all) in [
+            ("a", "", "a"),
+            ("", "b", "b"),
+            ("a", "b", "a\nb"),
+            ("a\n", "b", "a\nb"),
+        ] {
+            let result = json!({"stdout": out, "stderr": errors, "interrupted": false, "returnCodeInterpretation": null});
+            assert_eq!(shown("Bash", result), Some((all.to_owned(), None)));
+        }
+        for (name, value) in [
+            ("persistedOutputSize", json!(48_894)),
+            ("interrupted", json!(true)),
+            ("returnCodeInterpretation", json!("No matches found")),
+            ("structuredContent", json!([{"type": "text"}])),
+            ("backgroundTaskId", json!("b1")),
+            ("stderr", json!({"lines": 3})),
+        ] {
+            let mut result = json!({"stdout": "a", "stderr": "", "isImage": false});
+            result[name] = value.clone();
+            let more = json!({name: value}).to_string();
+            assert_eq!(
+                shown("PowerShell", result),
+                Some(("a".to_owned(), Some(more)))
+            );
+        }
+        // All of it is shown as it is.
+        for (tool, result) in [
+            ("mcp__ops__run", json!({"stdout": "a", "state": "left"})),
+            ("Bash", json!({"stdout": ["a"]})),
+            ("Bash", json!("a")),
+        ] {
+            assert_eq!(shown(tool, result), None);
+        }
+    }
+
+    #[test]
+    fn what_an_edit_changes_is_text_with_all_else_that_it_says_beside_it() {
+        let shown = |tool: &str, input: Value| {
+            changes(tool, &input).map(|(text, more)| (text.as_str().unwrap().to_owned(), more))
+        };
+        for (old, new, lines) in [
+            ("one\ntwo", "three", "-one\n-two\n+three"),
+            ("one\r\ntwo", "one\ntwo", "-one\r\n-two\n+one\n+two"),
+            ("one\n", "one", "-one\n-\n+one"),
+            ("", "one", "+one"),
+        ] {
+            let edit = json!({"file_path": "/w/a", "old_string": old, "new_string": new, "replace_all": false});
+            let text = format!("*** Edit: /w/a\n{lines}");
+            assert_eq!(shown("Edit", edit), Some((text, None)));
+        }
+        let edit =
+            json!({"file_path": "/w/a", "old_string": "a", "new_string": 1, "replace_all": true});
+        let more = r#"{"new_string":1,"replace_all":true}"#;
+        let text = "*** Edit: /w/a\n-a".to_owned();
+        assert_eq!(shown("Edit", edit), Some((text, Some(more.to_owned()))));
+        let write = json!({"file_path": "/w/a\n+b", "content": "one"});
+        let text = r#"*** Write: "/w/a\n+b""#.to_owned() + "\n+one";
+        assert_eq!(shown("Write", write), Some((text, None)));
+        assert_eq!(shown("Read", json!({"file_path": "/w/a"})), None);
+        assert_eq!(
+            shown("Write", json!({"file_path": 1, "content": "a"})),
+            None
+        );
     }
 
     #[test]

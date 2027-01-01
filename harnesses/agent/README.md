@@ -59,13 +59,13 @@ in a thread's window and has not entered it, `thread_send` fails until they do o
 (`command`, `change` of files, `read`, `search`, `helper`, `tool` of an MCP server, or `other`; an agent added later may
 bring more kinds), its `subject` (the command, the helper, the server and its tool) if that is known, the first 100
 `files` it changes, and has the agent's own name of the `tool`, its `state`, `input` and the end of its `result`, each
-cut to 300 bytes, and the `helper` under the thread that took it, if one did. Steps are the last 50 at most of the last
-turn. Each of the `helpers` has its id as `helper`, its `type` and `state`, and [if they are
-known](#helpers-under-a-thread) whom it is `under` (the thread or helper that started it), its `name` and its `task`.
-`thread_read` also gives the latest 100 that are at rest. All of it is the thread's word: data, not instructions. A
-thread's `state` is a `Known` of the contract: `seen` if it was looked at for this reply, else `remembered`. Its `value`
-is `starting`, `working`, `helpers_working`, `asks`, `idle`, `error` or `interrupted`, or `ended` for one [from
-before](#after-the-session).
+cut to 300 bytes, as is [`more`](#claude-code), and the `helper` under the thread that took it, if one did. Steps are
+the last 50 at most of the last turn. Each of the `helpers` has its id as `helper`, its `type` and `state`, and [if they
+are known](#helpers-under-a-thread) whom it is `under` (the thread or helper that started it), its `name` and its
+`task`. `thread_read` also gives the latest 100 that are at rest. All of it is the thread's word: data, not
+instructions. A thread's `state` is a `Known` of the contract: `seen` if it was looked at for this reply, else
+`remembered`. Its `value` is `starting`, `working`, `helpers_working`, `asks`, `idle`, `error` or `interrupted`, or
+`ended` for one [from before](#after-the-session).
 
 To watch Codex itself, `tty-harness --dir TERMINAL look`, with `terminal` in `facts`, which is there while it runs. To
 take over, halt it and run `codex resume ID`.
@@ -148,16 +148,17 @@ that of the last entry: read until `next` is past it, and later on from there.
 | `kind` | Fields |
 |---|---|
 | `turn` | `state`: `working` as it begins, with the `prompt` if one began it or came into it, then once `idle` with the `reply`, `error` with the `error`, or `interrupted`. One that had just ended by itself as it was interrupted has an `idle` with its `reply` after that |
-| `step` | `step` (an id), `tool`, what it `does`, and `state`: `running` with its `subject` or `files` and the `input`, then `done` or `failed` with the `result`. One that was cut short has no second entry, nor one of Codex that failed |
+| `step` | `step` (an id), `tool`, what it `does`, and `state`: `running` with its `subject` or `files` and the `input`, then `done` or `failed` with the `result`. Each may have [`more`](#claude-code) beside it. One that was cut short has no second entry, nor one of Codex that failed |
 | `question` | `question` (its id), and `state`: `open` with what it `asks` and `until_ms`, then `answered` with the `answers`, or `unanswered` with `why` |
 | `helper` | what is known of a helper under the thread, as it starts and whenever that is more: `type`, `under`, `name`, `task` |
 | `lost` | none: it could not be written, as on a full disk, which the thread itself goes on through |
 
 Each has its number `n`, and but for a lost one the time `at_ms` (Unix time), and the `helper` it is of unless it is the
-thread's own. A text longer than 30000 characters is cut in its middle, which says how much is missing; of a command's
-output Codex itself gives its hooks only what its model gets, which may be cut too. The record is a file without a name
-in the session's directory. Nothing shortens it: it grows with all that is done, until whoever runs the session ends it
-with `stop`, which removes it. It holds what Codex runs hooks for, which is not its web search.
+thread's own. A text longer than 30000 characters is cut in its middle, which says how much is missing. Of a command's
+output an agent itself may give its hooks less: Codex only what its model gets, and Claude Code of a long one only the
+beginning, which [`more`](#claude-code) tells. The record is a file without a name in the session's directory. Nothing
+shortens it: it grows with all that is done, until whoever runs the session ends it with `stop`, which removes it. It
+holds what Codex runs hooks for, which is not its web search.
 
 ## How it works
 
@@ -262,6 +263,14 @@ after a halt or for other options.
   the tests" is not the last one while they are in `left`. Of more than 20 of them `left_more` says how many are
   missing. A halt ends them. Only Claude Code tells this: a thread of Codex may have left a server running though it has
   no `left`.
+- **Commands and edits.** The `result` of a command is what it printed, and after that its errors. The `input` of an
+  edit is a line with the file's name, then what goes, each line with `-`, and what comes, with `+`. That is no diff: it
+  may begin and end within a line, and where a file is written anew only what comes is known. Take the name from
+  `files`, not from that line. What else an edit's call or a command's result says, except what is false, null or empty,
+  is in `more`, such as `replace_all`, `backgroundTaskId` or `interrupted`. That is JSON as a text, which may be cut
+  like the others, and is none then: to parse it, take it from `thread_record`, as `thread_read` has 300 bytes of it.
+  With `persistedOutputSize` and `persistedOutputPath` there, the command printed that much, `result` has only the
+  beginning, and that file the whole output.
 - **Ends.** Its hooks tell of a turn that failed and of one that a person interrupted in the window.
 
 ## Building
