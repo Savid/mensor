@@ -146,7 +146,7 @@ with all it knew. Then `thread_wait` for its answer.",
             Spec::new(
                 "thread_wait",
                 "Wait until one of the threads settles (its turn is over, and that of every helper it started, whose report no \
-longer may wake it) or asks something, and give its answer, once, or the question for `thread_answer`; or until `timeout_ms`. Without `threads`, every thread \
+longer may wake it) or asks something, and give its answer, once, or the question for `thread_answer`; or until `timeout_ms`. An open question ends every wait at once. Without `threads`, every thread \
 not yet settled, or whose answer was not given yet.",
             )
             .field(Field::texts("threads", "The threads' ids; those whose answer was given already are skipped.", LISTED, (1, 80)))

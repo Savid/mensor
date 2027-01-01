@@ -23,6 +23,8 @@ const HOOKS: [(&str, &str); 6] = [
 /// How long Codex waits for a hook at most, in seconds, and for one that is held, past the time for an answer.
 const HOOK_S: u64 = 5;
 const HELD_S: u64 = 60;
+/// What the row for messages begins with: the second at the effort `ultra`, which may change as it runs.
+const MARKS: [char; 2] = ['›', '»'];
 /// Its tools to ask its user: one that the call waits for, and one whose answer Codex would hand over later, as a message.
 const ASK: [&str; 2] = ["request_user_input", "request_user_input_async"];
 /// The tool of Codex's window that starts a thread beside this one, in the same Codex.
@@ -126,7 +128,8 @@ impl Agent for Codex {
     fn row<'a>(&self, screen: &'a Screen) -> &'a str {
         // Messages from before begin so too.
         let mut rows = screen.text.lines().map(str::trim);
-        rows.rfind(|row| row.starts_with('›')).unwrap_or_default()
+        let row = rows.rfind(|row| row.starts_with(MARKS)).unwrap_or_default();
+        row.trim_start_matches(MARKS).trim_start()
     }
 
     fn hear(&self, mut said: Value) -> Option<Heard> {
@@ -234,7 +237,7 @@ fn options(text: &str) -> bool {
     // The one that Enter takes begins as that row does, and is the last to do so: messages from before do too.
     let rows: Vec<&str> = text.lines().map(str::trim_start).collect();
     let options = || {
-        let at = rows.iter().rposition(|row| row.starts_with('›'))?;
+        let at = rows.iter().rposition(|row| row.starts_with(MARKS))?;
         let (number, _) = rows[at].strip_prefix("› ")?.split_once(". ")?;
         let number: usize = number.parse().ok()?;
         let is = |row: &&str, number: usize| row.starts_with(&format!("{number}. "));

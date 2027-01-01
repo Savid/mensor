@@ -38,7 +38,7 @@ pub(crate) trait Agent: Debug + Sync {
     /// What to paste so that Enter sends `text` as a message, or why it cannot be sent.
     fn entry(&self, text: &str) -> Result<String, String>;
 
-    /// The row of its window where a message is typed.
+    /// What stands in the row of its window where a message is typed. There is always something, unless that row is not there.
     fn row<'a>(&self, screen: &'a Screen) -> &'a str;
 
     /// What a hook said; nothing if that does not matter.

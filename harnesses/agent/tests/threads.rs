@@ -275,15 +275,18 @@ fn a_message_does_not_answer_a_question_of_codex_s() {
 /// Codex shows it as it shows a question, in the row for messages and among those from before.
 #[test]
 fn a_message_that_is_a_numbered_list_is_not_taken_for_one() {
-    let s = Session::new();
-    let prompt = "1. Fix the bug\n2. Add a test";
-    s.start("Echo x");
-    let sent = s.send(prompt);
-    assert_eq!(reason(&sent), "done", "{sent}");
-    s.halt();
-    let on = s.send("Echo on");
-    assert_eq!(reason(&on), "done", "{on}");
-    assert!(view(&s.wait()).ends_with("Echo on"));
+    // At that effort the row for messages begins otherwise, and those from before do not.
+    for env in [&[][..], &[("FAKE_EFFORT", "ultra")]] {
+        let s = Session::with(env);
+        let prompt = "1. Fix the bug\n2. Add a test";
+        s.start("Echo x");
+        let sent = s.send(prompt);
+        assert_eq!(reason(&sent), "done", "{sent}");
+        s.halt();
+        let on = s.send("Echo on");
+        assert_eq!(reason(&on), "done", "{on}");
+        assert!(view(&s.wait()).ends_with("Echo on"));
+    }
 }
 
 #[test]
@@ -573,9 +576,9 @@ fn a_message_of_the_user_s_own_in_the_window_is_left_alone() {
     };
     type_there("Echo mine");
     let sent = s.send("Echo two");
-    assert!(detail(&sent).contains("› Echo mine"), "{sent}");
+    assert!(detail(&sent).ends_with("begins: Echo mine"), "{sent}");
     type_there(" and more");
-    assert!(detail(&s.send("Echo two")).contains("› Echo mine and more"));
+    assert!(detail(&s.send("Echo two")).ends_with("begins: Echo mine and more"));
 }
 
 #[test]

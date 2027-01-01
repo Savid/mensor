@@ -17,6 +17,7 @@ assert {"--no-daemon", "--dangerously-bypass-approvals-and-sandbox"} <= set(argv
 session = argv[argv.index("resume") + 1] if "resume" in argv else "0fake-" + str(os.getpid())
 hooks, trusted = settings["hooks"], settings["hooks"]["state"]
 typed, turns = [], threading.Condition()
+MARK = "»" if os.environ.get("FAKE_EFFORT") == "ultra" else "›"
 turn, asking, holding = 0, False, False
 
 
@@ -182,7 +183,7 @@ if os.environ.get("FAKE_QUESTION"):
 if "resume" in argv:
     for past in open(session).read().split("\0")[:-1]:
         write("› " + past.replace("\n", "\n  ") + "\n\n")
-write("› Ask Codex to do anything\n")
+write(MARK + " Ask Codex to do anything\n")
 title("Starting")
 time.sleep(float(os.environ.get("FAKE_START", 0.5)))
 title("Ready")
@@ -196,18 +197,18 @@ while True:
         if draft and os.environ.get("FAKE_KEYS") != "other":
             line = draft.rfind("\r") + 1
             draft = draft[:line] if line < len(draft) else draft[:-1]
-            write("› " + (draft.encode("latin1").decode().replace("\r", "\n  ") or "Ask Codex to do anything") + "\n")
+            write(MARK + " " + (draft.encode("latin1").decode().replace("\r", "\n  ") or "Ask Codex to do anything") + "\n")
         continue
     if draft.endswith("\x1b[201~"):
         draft = draft.replace("\x1b[200~", "").replace("\x1b[201~", "")
         if not asking:
-            write("› " + draft.encode("latin1").decode().replace("\r", "\n").replace("\n", "\n  ") + "\n")
+            write(MARK + " " + draft.encode("latin1").decode().replace("\r", "\n").replace("\n", "\n  ") + "\n")
     elif draft.endswith("\r") and "\x1b[200~" not in draft:
         text, draft = draft.encode("latin1").decode().replace("\r", "\n").strip(), ""
         if asking:
             open("answered", "w").close()
             continue
-        write("› Ask Codex to do anything\n")
+        write(MARK + " Ask Codex to do anything\n")
         with open(session, "a") as past:
             past.write(text + "\0")
         while holding:

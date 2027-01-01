@@ -96,7 +96,7 @@ pub(crate) struct Thread {
     pub(crate) state: State,
     /// A message was typed that it has not taken yet.
     pub(crate) typed: bool,
-    /// The empty row for messages, if what was pasted there may not have been entered.
+    /// What was pasted in the row for messages may not have been entered, and still stand there.
     pub(crate) draft: bool,
     /// The row of its window for messages, as it is when none stands there.
     pub(crate) empty: String,
