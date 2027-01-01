@@ -1,11 +1,11 @@
 # agent-harness
 
-Threads of a coding agent behind the [harness contract](../kit/HARNESS.md). A thread is an agent working on its own in a
+Threads of a coding agent with hooks, behind the [harness contract](../kit/HARNESS.md). A thread is an agent working on its own in a
 folder of this machine, in its real, unmodified program. The harness types to it in a terminal. The agent's own hooks tell
 what it and the helpers under it do, and give its answer.
 
 [Codex](https://learn.chatgpt.com/docs/codex), with its [hooks](https://learn.chatgpt.com/docs/hooks.md), is the only agent
-so far. All that holds for it alone is in one file, `src/codex.rs`, and what follows speaks of it.
+so far. What holds for it alone is in `src/codex.rs`, but for what the commands say of it. What follows speaks of it too.
 
 **Codex runs with `--dangerously-bypass-approvals-and-sandbox`, as the user who runs the harness.** It can do all that
 this user can, nothing it does is asked about, and a caller cannot choose otherwise. Whoever adds this harness decides
@@ -111,7 +111,8 @@ A helper that another interrupts is known to rest by the hook of that call, if i
 of one that was interrupted otherwise, as by hand in the window: its thread stays `helpers_working`, with its answer
 there to read, until a halt.
 
-A thread that Codex starts beside this one, with its window's own tool, counts as a helper under it.
+A thread that Codex starts beside this one, with its window's own tool, counts as a helper under it. If one of its own helpers is
+interrupted by name, that is not told: it counts as at work, and holds the thread, until a halt.
 
 ## What a halt ends
 

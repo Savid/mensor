@@ -24,6 +24,9 @@ pub(crate) trait Agent: Debug + Sync {
 
     /// What a hook said; nothing if that does not matter.
     fn hear(&self, said: Value) -> Option<Heard>;
+
+    /// The whole name of the helper that `caller`, by its own, or else the thread calls `target`.
+    fn helper_name(&self, caller: Option<&str>, target: &str) -> String;
 }
 
 #[derive(Debug)]
@@ -103,12 +106,8 @@ pub(crate) enum Event {
 #[derive(Debug)]
 pub(crate) enum Did {
     Started(Start),
-    /// It interrupted the one that its caller names `target`: by its id, its name, or that from the caller's own on. `root`
-    /// is a thread's own name.
-    Interrupted {
-        target: String,
-        root: &'static str,
-    },
+    /// It interrupted the one that its caller names so, by its id or its name.
+    Interrupted(String),
 }
 
 /// What a call that starts a helper tells of it.

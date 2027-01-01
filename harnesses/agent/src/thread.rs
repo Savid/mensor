@@ -186,6 +186,7 @@ impl Thread {
         } = heard;
         // One that the agent's window started as a thread has a session of its own.
         let beside = Some(session).filter(|session| *session != self.id);
+        let is_beside = helper.is_none() && beside.is_some();
         let who = helper.or(beside);
         let who = who.as_deref();
         let by = who.unwrap_or(&self.id).to_owned();
@@ -200,7 +201,8 @@ impl Thread {
         if let Some(id) = who {
             if !matches!(event, Event::Stepped { .. }) {
                 let starts = matches!(event, Event::Starts);
-                let began_so = self.helpers.at_work(id, &kind, &turn, starts);
+                let helper = Helper::new(id, kind, turn, is_beside);
+                let began_so = self.helpers.at_work(helper, starts);
                 self.introduce();
                 if began_so || prompted {
                     self.note(who, began);
@@ -263,7 +265,7 @@ impl Thread {
         starts: Option<Start>,
     ) {
         if let Some(start) = starts {
-            self.helpers.called(by, &id, start);
+            self.helpers.called(who, by, &id, start);
         }
         let input = action(input);
         self.note(
@@ -302,7 +304,8 @@ impl Thread {
             step.state = "done";
             step.result = end(&result);
         }
-        if let Some(id) = did.and_then(|did| self.helpers.answered(by, id, did)) {
+        let agent = self.agent;
+        if let Some(id) = did.and_then(|did| self.helpers.answered(agent, who, by, id, did)) {
             self.rest(&id, State::Interrupted, "");
         }
     }

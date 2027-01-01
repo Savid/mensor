@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use harness_kit::reply::clip;
 use serde_json::{Value, json};
 
-use crate::agent::{Did, Start};
+use crate::agent::{Agent, Did, Start};
 use crate::thread::{CUT, State};
 
 /// A helper under a thread, or under another helper there.
@@ -14,12 +14,16 @@ use crate::thread::{CUT, State};
 pub(crate) struct Helper {
     /// The agent's id for it.
     pub(crate) id: String,
-    /// What the agent calls its kind, as `default`. One with a session of its own has none.
+    /// What the agent calls its kind, as `default`.
     kind: String,
     /// The thread or helper that started it, if that is sure, as are the next two.
     under: Option<String>,
     name: Option<String>,
     pub(crate) task: Option<String>,
+    /// It is surely in the thread's own session, where a name means one helper.
+    own: bool,
+    /// It was started as a thread beside this one, with a session of its own.
+    beside: bool,
     /// The call that started it.
     call: String,
     pub(crate) state: State,
@@ -28,6 +32,17 @@ pub(crate) struct Helper {
 }
 
 impl Helper {
+    /// The helper `id`, of that `kind`, in `turn`; `beside` if it has a session of its own.
+    pub(crate) fn new(id: &str, kind: String, turn: String, beside: bool) -> Helper {
+        Helper {
+            id: id.to_owned(),
+            kind,
+            turn,
+            beside,
+            ..Helper::default()
+        }
+    }
+
     pub(crate) fn works(&self) -> bool {
         self.state == State::Working
     }
@@ -53,6 +68,7 @@ impl Helper {
     fn of(&mut self, call: &Call) {
         self.call.clone_from(&call.id);
         self.under = Some(call.by.clone());
+        self.own = call.own && !self.beside;
         self.name.clone_from(&call.start.name);
         self.task.clone_from(&call.start.task);
     }
@@ -64,6 +80,8 @@ struct Call {
     id: String,
     /// The thread or helper whose call it is.
     by: String,
+    /// That one is the thread, or surely in its session.
+    own: bool,
     start: Start,
     answered: bool,
 }
@@ -84,15 +102,13 @@ impl Helpers {
         self.list.iter_mut().find(|helper| helper.id == id)
     }
 
-    /// The helper `id`, of that `kind`, is at work in `turn`, as a hook says, that of its start if it
-    /// `starts`: whether it was at rest.
-    pub(crate) fn at_work(&mut self, id: &str, kind: &str, turn: &str, starts: bool) -> bool {
+    /// The helper `new` names is at work, as a hook says, that of its start if it `starts`: whether it was at rest. If it is
+    /// not known yet, it is `new`.
+    pub(crate) fn at_work(&mut self, new: Helper, starts: bool) -> bool {
+        let (id, turn) = (new.id.clone(), new.turn.clone());
+        let id = id.as_str();
         if self.get(id).is_none() {
-            let mut helper = Helper {
-                id: id.to_owned(),
-                kind: kind.to_owned(),
-                ..Helper::default()
-            };
+            let mut helper = new;
             let open = |call: &Call| call.start.helper.is_none();
             let its = |call: &Call| call.start.helper.as_deref() == Some(id);
             let mut may: Vec<_> = self.calls.iter().filter(|call| its(call)).collect();
@@ -105,6 +121,7 @@ impl Helpers {
             } else if let Some(first) = may.first() {
                 let same = may.iter().all(|call| call.by == first.by);
                 helper.under = same.then(|| first.by.clone());
+                helper.own = same && first.own && !helper.beside;
                 self.unsure.insert(id.to_owned());
             }
             self.list.push(helper);
@@ -120,7 +137,7 @@ impl Helpers {
             return false;
         }
         helper.state = State::Working;
-        turn.clone_into(&mut helper.turn);
+        helper.turn = turn;
         true
     }
 
@@ -133,26 +150,42 @@ impl Helpers {
         }
     }
 
-    /// `by` makes the call `id`, which may `start` one.
-    pub(crate) fn called(&mut self, by: &str, id: &str, start: Start) {
+    /// `by` makes the call `id`, which may `start` one. `who` is `by` if that is a helper.
+    pub(crate) fn called(&mut self, who: Option<&str>, by: &str, id: &str, start: Start) {
         self.calls.push(Call {
             id: id.to_owned(),
             by: by.to_owned(),
+            own: who.is_none_or(|id| self.own(id).is_some()),
             start,
             answered: false,
         });
     }
 
+    /// The helper `id`, if it is surely in the thread's own session.
+    fn own(&self, id: &str) -> Option<&Helper> {
+        self.list
+            .iter()
+            .find(|helper| helper.id == id && helper.own)
+    }
+
     /// That call was answered, which one that failed is not, and `did` this. The helper at work that it interrupted, if it
     /// did that.
-    pub(crate) fn answered(&mut self, by: &str, id: &str, did: Did) -> Option<String> {
+    pub(crate) fn answered(
+        &mut self,
+        agent: &dyn Agent,
+        who: Option<&str>,
+        by: &str,
+        id: &str,
+        did: Did,
+    ) -> Option<String> {
         let start = match did {
-            Did::Interrupted { target, root } => return self.named(by, &target, root),
+            Did::Interrupted(target) => return self.named(agent, who, &target),
             Did::Started(start) => start,
         };
         let call = Call {
             id: id.to_owned(),
             by: by.to_owned(),
+            own: who.is_none_or(|id| self.own(id).is_some()),
             start,
             answered: true,
         };
@@ -186,35 +219,21 @@ impl Helpers {
         self.unsure.clear();
     }
 
-    /// The helper at work that `by` names `target`, if that can be no other.
-    fn named(&self, by: &str, target: &str, root: &str) -> Option<String> {
-        let caller = self.list.iter().find(|helper| helper.id == by);
-        let caller = caller.filter(|helper| !helper.kind.is_empty());
-        let path = caller.map_or(Some(root), |helper| helper.name.as_deref());
-        let path = path.map(|path| format!("{path}/{target}"));
-        // Another session has names of its own, and may have the same.
-        let session = self.session(by);
+    /// The helper at work that `who`, or the thread, names `target`, if that can be no other. A name counts only in the
+    /// thread's own session: a thread beside it has names of its own, which may be the same.
+    fn named(&self, agent: &dyn Agent, who: Option<&str>, target: &str) -> Option<String> {
+        let name = match who {
+            None => Some(agent.helper_name(None, target)),
+            Some(id) => (self.own(id).and_then(|caller| caller.name.as_deref()))
+                .map(|caller| agent.helper_name(Some(caller), target)),
+        };
         let is = |helper: &&Helper| {
-            let name = helper.name.as_ref();
-            let so = name.is_some_and(|n| n == target || Some(n) == path.as_ref());
-            helper.id == target || so && session.is_some() && self.session(&helper.id) == session
+            helper.id == target || helper.own && name.is_some() && helper.name == name
         };
         // One that has ended may have had the same name.
         let mut all = self.list.iter().filter(is);
         let one = all.next().filter(|_| all.next().is_none())?;
         // One that names itself ends its turn by itself, which a hook tells.
-        (one.works() && one.id != by).then(|| one.id.clone())
-    }
-
-    /// The thread in whose session `id` is: this one or one beside it, which has no kind. Nothing if that is not sure.
-    fn session<'a>(&'a self, mut id: &'a str) -> Option<&'a str> {
-        // No further than there are helpers, whatever the hooks said.
-        for _ in 0..=self.list.len() {
-            match self.list.iter().find(|helper| helper.id == id) {
-                Some(helper) if !helper.kind.is_empty() => id = helper.under.as_deref()?,
-                _ => return Some(id),
-            }
-        }
-        None
+        (one.works() && Some(one.id.as_str()) != who).then(|| one.id.clone())
     }
 }

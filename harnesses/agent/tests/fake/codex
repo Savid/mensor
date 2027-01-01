@@ -115,17 +115,6 @@ def agent(prompt):
             # Its turn had ended by itself a moment before.
             report(two, "TWO")
         return "done"
-    if word == "Twins":
-        # Its own one rests, and that of a thread beside it, which has the same name, works.
-        report(helper("/root/one"), "ONE")
-        other = {"session_id": "other-" + session, "turn_id": "turn-of-other"}
-        hook("UserPromptSubmit", "user_prompt_submit", prompt="the task", **other)
-        call = spawn("/root/one", **other)
-        done(call, json.dumps({"task_name": "/root/one"}), **other)
-        started("/other/one")
-        hook("Stop", "stop", last_assistant_message="SIDE", stop_hook_active=False, **other)
-        interrupt("interrupt_agent", "/root/one")
-        return "done"
     if word == "Strangers":
         # Two of its own that cannot be told apart, and one of a thread beside it, which alone is known by its name.
         for call in [spawn("/root/one"), spawn("/root/two")]:
@@ -171,10 +160,6 @@ def agent(prompt):
         done(call, {"content": [{"type": "text", "text": json.dumps({"threadId": other["session_id"]})}], "isError": False})
 
         def work():
-            call = spawn("/root/in", **other)
-            done(call, json.dumps({"task_name": "/root/in"}), **other)
-            started("/in")
-            interrupt("interrupt_agent", "in", **other)
             tool("sleep 2", **other)
             hook("Stop", "stop", last_assistant_message="SIDE", stop_hook_active=False, **other)
 

@@ -141,6 +141,14 @@ impl Agent for Codex {
             event,
         })
     }
+
+    /// A name is a path, and one that does not begin at the root goes on from the caller's.
+    fn helper_name(&self, caller: Option<&str>, target: &str) -> String {
+        if target.starts_with('/') {
+            return target.to_owned();
+        }
+        format!("{}/{target}", caller.unwrap_or("/root"))
+    }
 }
 
 /// Codex's settings to run `command` at each hook. It runs only a hook whose hash its settings trust, so they hold the hash
@@ -186,10 +194,7 @@ fn options(text: &str) -> bool {
 fn did(id: &str, tool: &str, input: &Value, answer: &Value) -> Option<Did> {
     let ends = ["interrupt_agent", "stop_agent", "close_agent"];
     if ends.iter().any(|name| is(tool, name)) {
-        return Some(Did::Interrupted {
-            target: text(input, "target")?,
-            root: "/root",
-        });
+        return text(input, "target").map(Did::Interrupted);
     }
     let mut start = if tool == THREAD || is(tool, "spawn_agent") {
         start(id, input, &inner(answer))
