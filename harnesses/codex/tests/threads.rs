@@ -375,7 +375,14 @@ fn a_helper_that_another_interrupts_is_not_waited_for() {
         assert_eq!(helpers[1]["under"], helpers[0]["helper"]);
         let entries = s.record(20_000);
         assert_eq!(ends(&entries, &helpers[0]["helper"]), ["idle"]);
-        assert_eq!(ends(&entries, &helpers[1]["helper"]), ["interrupted"]);
+        // Its turn may have ended by itself a moment before, which is told after that.
+        let late: &[_] = match tool {
+            "stop_agent" => &["interrupted", "idle"],
+            _ => &["interrupted"],
+        };
+        assert_eq!(ends(&entries, &helpers[1]["helper"]), late);
+        let began = json!({"kind": "turn", "state": "working", "helper": helpers[1]["helper"]});
+        assert_eq!(those(&entries, &began).len(), 1);
     }
 }
 
@@ -394,6 +401,29 @@ fn who_started_a_helper_is_said_only_if_it_is_sure() {
     let under: Vec<_> = helpers.iter().map(|a| &a["under"]).collect();
     let (by, none) = (&thread, &Value::Null);
     assert_eq!(under, [by, by, by, none, none, by, by]);
+}
+
+#[test]
+fn an_interrupt_of_a_helper_at_rest_ends_no_other_of_that_name() {
+    let s = Session::new();
+    s.start("Twins");
+    s.until_helpers_work();
+    let states: Vec<_> = s.helpers().iter().map(|h| h["state"].clone()).collect();
+    assert_eq!(states, ["idle", "idle", "working"]);
+}
+
+#[test]
+fn a_helper_that_a_script_starts_after_its_turn_is_not_taken_for_another_s() {
+    let s = Session::new();
+    s.start("Script");
+    s.until_helpers_work();
+    s.send("Slow");
+    s.wait();
+    let helpers = s.helpers();
+    for late in &helpers[1..] {
+        assert_eq!(late.get("under"), None, "{helpers:#?}");
+    }
+    assert_eq!(helpers.len(), 3);
 }
 
 #[test]

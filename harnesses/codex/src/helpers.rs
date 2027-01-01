@@ -89,8 +89,8 @@ pub(crate) struct Helpers {
     /// As they came.
     pub(crate) list: Vec<Helper>,
     calls: Vec<Call>,
-    /// How many helpers were started by one of `calls`, without a sign of which.
-    unsure: usize,
+    /// The helpers that one of `calls` started, without a sign of which.
+    unsure: BTreeSet<String>,
     /// The helpers that more is known of than before.
     pub(crate) learned: BTreeSet<String>,
 }
@@ -120,7 +120,7 @@ impl Helpers {
             } else if let Some(first) = may.first() {
                 let same = may.iter().all(|call| call.by == first.by);
                 helper.under = same.then(|| first.by.clone());
-                self.unsure += 1;
+                self.unsure.insert(id.to_owned());
             }
             self.list.push(helper);
             self.learned.insert(id.to_owned());
@@ -129,9 +129,8 @@ impl Helpers {
         let Some(helper) = self.get(id) else {
             return false;
         };
-        // A step's hook may come after the turn was interrupted.
-        let late =
-            event == "PreToolUse" && helper.state == State::Interrupted && helper.turn == turn;
+        // Another hook of a turn may come after that was interrupted.
+        let late = helper.state == State::Interrupted && helper.turn == turn;
         if helper.works() || late {
             return false;
         }
@@ -142,15 +141,10 @@ impl Helpers {
 
     /// Once as many helpers came of the open calls as there are, none of those starts another.
     fn settle(&mut self) {
-        if self
-            .calls
-            .iter()
-            .filter(|call| call.helper.is_none())
-            .count()
-            <= self.unsure
-        {
+        let open = self.calls.iter().filter(|call| call.helper.is_none());
+        if open.count() <= self.unsure.len() {
             self.calls.retain(|call| call.helper.is_some());
-            self.unsure = 0;
+            self.unsure.clear();
         }
     }
 
@@ -194,6 +188,7 @@ impl Helpers {
             |helper: &&mut Helper| helper.call == id || call.helper.as_ref() == Some(&helper.id);
         if let Some(helper) = self.list.iter_mut().find(its) {
             helper.of(&call);
+            self.unsure.remove(&helper.id);
             self.learned.insert(helper.id.clone());
             self.calls.retain(|call| call.id != id);
         } else if let Some(open) = self.calls.iter_mut().find(|call| call.id == id) {
@@ -205,15 +200,17 @@ impl Helpers {
         None
     }
 
-    /// The turn of `by` is over, and with it its calls: one without an answer failed.
+    /// The turn of `by` is over, and with it the calls of its model: one without an answer failed. Those that a script of
+    /// its model makes, whose ids begin otherwise, may still start a helper.
     pub(crate) fn over(&mut self, by: &str) {
-        self.calls.retain(|call| call.by != by || call.answered);
+        (self.calls).retain(|call| call.by != by || call.answered || !call.id.starts_with("call_"));
         self.settle();
     }
 
     /// No call will start a helper any more: their Codex has ended.
     pub(crate) fn end(&mut self) {
-        (self.calls, self.unsure) = (Vec::new(), 0);
+        self.calls.clear();
+        self.unsure.clear();
     }
 
     /// The helper at work that `by` names `target`, if that can be no other.
@@ -222,19 +219,14 @@ impl Helpers {
         let path = caller.map_or(Some("/root"), |helper| helper.name.as_deref());
         let path = path.map(|path| format!("{path}/{target}"));
         let is = |helper: &&Helper| {
-            // One that names itself ends its turn by itself, which a hook tells.
-            helper.works()
-                && helper.id != by
-                && (helper.id == target
-                    || helper
-                        .name
-                        .as_ref()
-                        .is_some_and(|name| *name == target || Some(name) == path.as_ref()))
+            let name = helper.name.as_ref();
+            helper.id == target || name.is_some_and(|n| n == target || Some(n) == path.as_ref())
         };
+        // One beside this thread may have the same name, whichever is at work.
         let mut all = self.list.iter().filter(is);
-        all.next()
-            .filter(|_| all.next().is_none())
-            .map(|helper| helper.id.clone())
+        let one = all.next().filter(|_| all.next().is_none())?;
+        // One that names itself ends its turn by itself, which a hook tells.
+        (one.works() && one.id != by).then(|| one.id.clone())
     }
 }
 

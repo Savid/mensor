@@ -59,7 +59,7 @@ they are equal, and later on from there.
 
 | `kind` | Fields |
 |---|---|
-| `turn` | `state`: `working` as it begins, with the `prompt` if one began it or came into it; then once `idle` with the `reply`, `error` with the `error`, or `interrupted` |
+| `turn` | `state`: `working` as it begins, with the `prompt` if one began it or came into it; then once `idle` with the `reply`, `error` with the `error`, or `interrupted`. One that had just ended by itself as it was interrupted has an `idle` with its `reply` after that |
 | `step` | `step` (an id), `tool`, and `state`: `running` with the `input`, then `done` with the `result`. One that failed or was cut short has no second entry |
 | `helper` | what is known of a helper under the thread, as it starts and whenever that is more: `type`, `under`, `name`, `task` |
 | `lost` | none: it could not be written, as on a full disk, which the thread itself goes on through |

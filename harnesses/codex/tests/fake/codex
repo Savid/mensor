@@ -38,8 +38,8 @@ def hook(event, label, **said):
     assert run.returncode == 0 and not run.stdout, run
 
 
-def begin(name, input, **who):
-    call = {"tool_name": name, "tool_input": input, "tool_use_id": f"call_{time.monotonic_ns()}"}
+def begin(name, input, by="call_", **who):
+    call = {"tool_name": name, "tool_input": input, "tool_use_id": f"{by}{time.monotonic_ns()}"}
     hook("PreToolUse", "pre_tool_use", **call, **who)
     return call
 
@@ -67,8 +67,12 @@ def helper(path, **by):
     return started(path)
 
 
+def named(path):
+    return {"agent_id": session + path, "agent_type": "default", "turn_id": "turn-of-" + path}
+
+
 def started(path):
-    who = {"agent_id": session + path, "agent_type": "default", "turn_id": "turn-of-" + path}
+    who = named(path)
     hook("SubagentStart", "subagent_start", **who)
     return who
 
@@ -107,6 +111,30 @@ def agent(prompt):
         begin("Bash", {"command": "late"}, **two)
         interrupt(rest, "/root/one", **one)
         report(one, "ONE")
+        if rest == "stop_agent":
+            # Its turn had ended by itself a moment before.
+            report(two, "TWO")
+        return "done"
+    if word == "Twins":
+        # Its own one rests, and that of a thread beside it, which has the same name, works.
+        report(helper("/root/one"), "ONE")
+        other = {"session_id": "other-" + session, "turn_id": "turn-of-other"}
+        hook("UserPromptSubmit", "user_prompt_submit", prompt="the task", **other)
+        call = spawn("/root/one", **other)
+        done(call, json.dumps({"task_name": "/root/one"}), **other)
+        started("/other/one")
+        hook("Stop", "stop", last_assistant_message="SIDE", stop_hook_active=False, **other)
+        interrupt("interrupt_agent", "/root/one")
+        return "done"
+    if word == "Script":
+        # Its model's script asks for one, which starts only after this turn.
+        helper("/root/one")
+        spawn("/root/slow", by="exec-")
+        return "done"
+    if word == "Slow":
+        spawn("/root/one/in", **named("/root/one"))
+        for path in "/slow", "/in", "/root/one":
+            report(started(path), "S")
         return "done"
     if word == "Pair":
         # Two asked for before either starts: by this one, and by it and another.
