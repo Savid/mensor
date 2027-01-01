@@ -833,8 +833,12 @@ fn codex_that_cannot_be_followed_is_ended() {
 impl Session {
     fn until_helpers_work(&self) {
         let until = Instant::now() + Duration::from_secs(15);
-        while self.read()["facts"]["state"] != "helpers_working" {
-            assert!(Instant::now() < until);
+        loop {
+            let read = self.read();
+            if read["facts"]["state"] == "helpers_working" {
+                return;
+            }
+            assert!(Instant::now() < until, "{read}");
         }
     }
 }
