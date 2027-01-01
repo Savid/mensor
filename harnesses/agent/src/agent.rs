@@ -42,6 +42,12 @@ pub(crate) trait Agent: Debug + Sync {
     /// What stands in the row of its window where a message is typed. There is always something, unless that row is not there.
     fn row<'a>(&self, screen: &'a Screen) -> &'a str;
 
+    /// The effort that its window says it runs with.
+    fn effort(&self, screen: &Screen) -> Option<String>;
+
+    /// The models that the program names in `words`, its answer to `About::models`.
+    fn models(&self, words: &str) -> Option<Vec<Model>>;
+
     /// What its window says of why its last turn ended without an answer.
     fn error(&self, _screen: &Screen) -> Option<String> {
         None
@@ -68,9 +74,12 @@ pub(crate) struct About {
     /// The command line that says its version, and the one that fails, and says why, unless a login is stored.
     pub(crate) version: &'static [&'static str],
     pub(crate) login: &'static [&'static str],
+    /// The command line that lists the models there are, and what being on that list means.
+    pub(crate) models: &'static [&'static str],
+    pub(crate) listed: &'static str,
     /// The key that empties the row for messages, which does nothing else, and how often it takes at most.
     pub(crate) clear: (&'static str, usize),
-    /// What can be chosen for a thread.
+    /// What can be chosen for a thread: `model`, `effort` and others.
     pub(crate) options: &'static [Setting],
     /// The kinds of question that it asks by a hook, so that they can be answered.
     pub(crate) asks: &'static [Kind],
@@ -81,8 +90,18 @@ pub(crate) struct About {
 pub(crate) struct Setting {
     pub(crate) name: &'static str,
     pub(crate) about: &'static str,
-    /// What it may be; any one line if empty.
-    pub(crate) values: &'static [&'static str],
+}
+
+/// A model that an agent can run with, as its program has it.
+#[derive(Debug, Serialize)]
+pub(crate) struct Model {
+    /// What to give as the option.
+    #[serde(rename = "model")]
+    pub(crate) name: String,
+    pub(crate) about: String,
+    /// The efforts it takes, and the one it has if none is chosen anywhere.
+    pub(crate) efforts: Vec<String>,
+    pub(crate) effort: Option<String>,
 }
 
 impl About {
@@ -92,13 +111,8 @@ impl About {
     }
 
     pub(crate) fn facts(&self) -> Value {
-        let options = self.options.iter().map(|option| {
-            let mut facts = json!({"name": option.name, "about": option.about});
-            if !option.values.is_empty() {
-                facts["values"] = json!(option.values);
-            }
-            facts
-        });
+        let options = self.options.iter();
+        let options = options.map(|option| json!({"name": option.name, "about": option.about}));
         json!({
             "agent": self.name,
             "title": self.title,
@@ -108,11 +122,10 @@ impl About {
         })
     }
 
-    /// The options that `given` chooses, each as `NAME=VALUE`, or why one cannot be.
-    pub(crate) fn options(&self, given: &[&str]) -> Result<Options, String> {
-        let mut options = Options::new();
+    /// `options` with those that `given` chooses, each as `NAME=VALUE`, and without those of no value; or why one cannot be.
+    pub(crate) fn options(&self, mut options: Options, given: &[&str]) -> Result<Options, String> {
         for one in given {
-            let (name, value) = one.split_once('=').unwrap_or((one, ""));
+            let (name, value) = one.split_once('=').unwrap_or(("", ""));
             let Some(option) = self.options.iter().find(|option| option.name == name) else {
                 let names: Vec<_> = self.options.iter().map(|option| option.name).collect();
                 return Err(format!(
@@ -121,12 +134,11 @@ impl About {
                     names.join(", ")
                 ));
             };
-            let any = option.values.is_empty() && !value.is_empty();
-            if !any && !option.values.contains(&value) {
-                let values = option.values.join(", ");
-                return Err(format!("{name} cannot be {value:?}: {values}"));
+            if value.is_empty() {
+                options.remove(option.name);
+            } else {
+                options.insert(option.name, value.to_owned());
             }
-            options.insert(option.name, value.to_owned());
         }
         Ok(options)
     }
@@ -174,6 +186,8 @@ pub(crate) struct Heard {
     pub(crate) kind: String,
     /// The turn's id.
     pub(crate) turn: String,
+    /// The model it runs with.
+    pub(crate) model: Option<String>,
     pub(crate) event: Event,
 }
 
@@ -254,11 +268,14 @@ mod tests {
     #[test]
     fn an_option_is_one_that_the_agent_has() {
         let about = Codex.about();
-        for given in ["effort=huge", "model=", "sandbox=none", "effort"] {
-            assert!(about.options(&[given]).is_err(), "{given}");
+        for given in ["sandbox=none", "effort", "=low"] {
+            assert!(about.options(Options::new(), &[given]).is_err(), "{given}");
         }
-        let options = about.options(&["model=a=b", "effort=low"]).unwrap();
+        let options = about.options(Options::new(), &["model=a=b", "effort=low"]);
+        let options = options.unwrap();
         assert_eq!(options["model"], "a=b");
         assert_eq!(options["effort"], "low");
+        let options = about.options(options, &["effort="]).unwrap();
+        assert_eq!(options.into_keys().collect::<Vec<_>>(), ["model"]);
     }
 }

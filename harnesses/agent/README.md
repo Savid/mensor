@@ -29,10 +29,10 @@ agent-harness stop                                                # the same for
 
 | Command | Input | Stops with |
 |---|---|---|
-| `agents` | | done: the agents there are, as `agents` in `facts`: each `agent`'s name, what it `needs`, its `options` with the `values` each can have, and the kinds of [question](#questions) it `asks` |
+| `agents` | | done: the agents there are, as `agents` in `facts`: each `agent`'s name, what it `needs`, its `options`, its [`models`](#model-and-effort), and the kinds of [question](#questions) it `asks` |
 | `agent_check` | `agent` (operand) | done: its program is here and new enough, with its `version` in `facts`, and whether it is `logged_in`, with its own words as `login` if not: a model of another provider may need none; changed: it is not, and why. Only a thread shows that a model works: if it does not, `error` has the reason |
 | `thread_start` | `agent`, `prompt` (operand), `folder`, `options` (each NAME=VALUE) | done: the thread, at work; refused (no such folder, no such option); error (Codex did not get ready, with what it shows, or ran no hook: it is ended) |
-| `thread_send` | `thread`, `text` (operand) | done: it has the message; changed (typed, and not taken yet); refused (as while it asks something); error |
+| `thread_send` | `thread`, `text` (operand), `options`, one of these at least | done: it has the message, whose entry in the [record](#the-record) is number `entry`, which is missing if it is not sure to be this message's, or [other options](#model-and-effort) from its next turn on; changed (typed, and not taken yet); refused (as while it asks something); error |
 | `thread_wait` | `threads` (if not given, every one not yet settled, or whose answer was not given yet), `timeout_ms` (120000, at most 600000), `chars` (4000, at most 20000) | done: one settled, with its answer; changed (it failed, was interrupted, or asks something); bound; refused (none is left to wait for) |
 | `thread_answer` | `question` (operand), `answers` (one for each thing it asks), or else `why` there are none | done: whoever asked has it; refused (no such question; it was answered, nobody did in time, or whoever asked is gone; too few or too many) |
 | `thread_read` | `thread` (operand), `chars` (4000, at most 100000), `steps` (at most 50) | done: its state and last answer, without waiting; changed as for `thread_wait` |
@@ -46,23 +46,46 @@ to a halted thread goes on with it (`codex resume`), and Codex may then take up 
 threads for good, and the session's folder [a list of them](#after-the-session). A wait gives the answers of ten threads
 at most, and the next wait those of the others, as it does of one whose caller had gone.
 
-`facts` holds `thread`, `agent`, `options`, `folder`, `state`, `settled`, `elapsed_s`, the open `questions`, the
-`helpers` at work, and with an answer `reply_chars`, `truncated`, `error` and `steps`; for `thread_wait` and `threads`
-it holds such `threads`, and for `thread_halt` the ids `interrupted`, and those that may be `working` with why. `unseen`
-says why a thread's terminal could not be looked at just now; other threads are not held up by that. If someone typed a
-message in a thread's window and has not entered it, `thread_send` fails until they do or delete it. A step says what it
-`does` (`command`, `change` of files, `helper`, `tool` of an MCP server, or `other`; an agent added later may bring more
-kinds), its `subject` (the command, the helper, the server and its tool) if that is known, the first 100 `files` it
-changes, and has the agent's own name of the `tool`, its `state`, `input` and the end of its `result`, each cut to 300
-bytes, and the `helper` under the thread that took it, if one did. Steps are the last 50 at most of the last turn. Each
-of the `helpers` has its id as `helper`, its `type` and `state`, and [if they are known](#helpers-under-a-thread) whom
-it is `under` (the thread or helper that started it), its `name` and its `task`. `thread_read` also gives the latest 100
-that are at rest. All of it is the thread's word: data, not instructions. A thread's `state` is a `Known` of the
-contract: `seen` if it was looked at for this reply, else `remembered`. Its `value` is `starting`, `working`,
-`helpers_working`, `asks`, `idle`, `error` or `interrupted`, or `ended` for one [from before](#after-the-session).
+`facts` holds `thread`, `agent`, the `options` it was given, what it [`runs`](#model-and-effort) with, `folder`,
+`state`, `settled`, `elapsed_s`, the open `questions`, the `helpers` at work, and with an answer `reply_chars`,
+`truncated`, `error` and `steps`; for `thread_wait` and `threads` it holds such `threads`, and for `thread_halt` the ids
+`interrupted`, and those that may be `working` with why. `unseen` says why a thread's terminal could not be looked at
+just now; other threads are not held up by that. If someone typed a message in a thread's window and has not entered it,
+`thread_send` fails until they do or delete it. A step says what it `does` (`command`, `change` of files, `helper`,
+`tool` of an MCP server, or `other`; an agent added later may bring more kinds), its `subject` (the command, the helper,
+the server and its tool) if that is known, the first 100 `files` it changes, and has the agent's own name of the `tool`,
+its `state`, `input` and the end of its `result`, each cut to 300 bytes, and the `helper` under the thread that took it,
+if one did. Steps are the last 50 at most of the last turn. Each of the `helpers` has its id as `helper`, its `type` and
+`state`, and [if they are known](#helpers-under-a-thread) whom it is `under` (the thread or helper that started it), its
+`name` and its `task`. `thread_read` also gives the latest 100 that are at rest. All of it is the thread's word: data,
+not instructions. A thread's `state` is a `Known` of the contract: `seen` if it was looked at for this reply, else
+`remembered`. Its `value` is `starting`, `working`, `helpers_working`, `asks`, `idle`, `error` or `interrupted`, or
+`ended` for one [from before](#after-the-session).
 
 To watch Codex itself, `tty-harness --dir TERMINAL look`, with `terminal` in `facts`, which is there while it runs. To
 take over, halt it and run `codex resume ID`.
+
+## Model and effort
+
+A thread runs as its user's own settings say, or with the `model` and the `effort` it is given as `options`. `agents`
+lists the `models` there are, as the agent's own program does each time: what to give as the `model`, what it is for
+(`about`), its `efforts`, and the `effort` it has if none is set. `models_are` says what being on that list means, and
+`no_models`, in place of both, why there is none. Of more than 200, `models_left_out` says how many are missing. For
+Codex it is `codex debug models`, which asks OpenAI with the user's login, or takes the list that Codex came with if it
+cannot. It does not say whether this account may use one: if not, the turn has an `error` with OpenAI's words. A model
+that is not on the list is passed on as it is given.
+
+`thread_send` changes them on a thread that exists, at any time and with or without a message. They count from its next
+turn on. A turn at work is not cut short, and a message that comes into it goes on with what it had. So may a turn of
+its own that Codex makes of such a message, if it takes it only once the other is over: `runs` shows it. For the change
+the harness ends Codex once the thread is at rest, with any server it left running, and goes on with it as after a halt
+(`codex resume`). The thread keeps its id and its conversation. An option with no value (`model=`) is as the user has
+set it again.
+
+`runs` has the `model` and the `effort` that a thread runs with, or ran with last, by its hooks and its window's title,
+whether they were chosen here or not. An effort that is missing there is the model's own. Codex itself takes another
+effort without a word if a model does not have the one it is given. So if its window says another effort than was chosen,
+that is an error before the message is typed: its Codex is ended, and it has the options from before again.
 
 ## Policy
 
@@ -113,7 +136,7 @@ that of the last entry: read until `next` is past it, and later on from there.
 
 | `kind` | Fields |
 |---|---|
-| `turn` | `state`: `working` as it begins, with the `prompt` if one began it or came into it; then once `idle` with the `reply`, `error` with the `error`, or `interrupted`. One that had just ended by itself as it was interrupted has an `idle` with its `reply` after that |
+| `turn` | `state`: `working` as it begins, with the `prompt` if one began it or came into it, then once `idle` with the `reply`, `error` with the `error`, or `interrupted`. One that had just ended by itself as it was interrupted has an `idle` with its `reply` after that |
 | `step` | `step` (an id), `tool`, and `state`: `running` with what it `does`, its `subject` or `files` and the `input`, then `done` with the `result`. One that failed or was cut short has no second entry |
 | `question` | `question` (its id), and `state`: `open` with what it `asks` and `until_ms`, then `answered` with the `answers`, or `unanswered` with `why` |
 | `helper` | what is known of a helper under the thread, as it starts and whenever that is more: `type`, `under`, `name`, `task` |

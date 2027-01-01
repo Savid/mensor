@@ -58,13 +58,18 @@ impl List {
         Ok(list)
     }
 
-    /// Adds one that was started. For one too many the oldest goes that is not `working`, by its id.
-    pub(crate) fn add(
+    /// Keeps `thread` as it is now. For one too many the oldest goes that is not `working`, by its id.
+    pub(crate) fn keep(
         &mut self,
         dir: &Path,
         thread: Kept,
         working: &BTreeSet<String>,
     ) -> Result<(), String> {
+        let known = |kept: &&mut Kept| kept.thread == thread.thread;
+        if let Some(kept) = self.threads.iter_mut().find(known) {
+            *kept = thread;
+            return self.write(dir);
+        }
         while self.threads.len() >= KEPT {
             let rests = |kept: &Kept| !working.contains(&kept.thread);
             let Some(at) = self.threads.iter().position(rests) else {
@@ -115,7 +120,7 @@ mod tests {
                 folder: "/".into(),
                 options: Vec::new(),
             };
-            list.add(dir.path(), thread, &working).unwrap();
+            list.keep(dir.path(), thread, &working).unwrap();
         }
         let list = List::open(dir.path()).unwrap();
         let ids: Vec<_> = list.threads.iter().map(|kept| &*kept.thread).collect();

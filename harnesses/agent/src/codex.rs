@@ -6,7 +6,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::agent::{About, Agent, Call, Did, Does, Event, Heard, Setting, Shown, Skip, Start};
+use crate::agent::{
+    About, Agent, Call, Did, Does, Event, Heard, Model, Setting, Shown, Skip, Start,
+};
 use crate::questions::{Answer, Choice, Kind, Question};
 use crate::terminal::Screen;
 use crate::thread::Thread;
@@ -44,18 +46,18 @@ pub(crate) const ABOUT: About = About {
     oldest: [0, 180, 0],
     version: &["codex", "--version"],
     login: &["codex", "login", "status"],
+    models: &["codex", "debug", "models"],
+    listed: "what OpenAI offers this login, or what Codex came with if it could not ask. Only a turn shows whether this account may use one",
     // Ctrl-U: what stands before it on the line, or the line's start. Codex keeps more than 1000 characters as one.
     clear: ("\\x15", 2000),
     options: &[
         Setting {
             name: "model",
-            about: "The model, such as gpt-6-sol.",
-            values: &[],
+            about: "The model: one of `models`, or any that Codex takes.",
         },
         Setting {
             name: "effort",
-            about: "How hard the model reasons, if it supports that level.",
-            values: &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+            about: "How hard the model reasons: one of its `efforts`.",
         },
     ],
     asks: &[Kind::Choice, Kind::Text],
@@ -73,7 +75,7 @@ impl Agent for Codex {
     fn launch(&self, thread: &Thread, hook: &str, held: Duration) -> Vec<String> {
         let mut settings = hooks(hook, held);
         // What `screen` reads.
-        settings.push("tui.terminal_title=[\"activity\",\"run-state\"]".to_owned());
+        settings.push("tui.terminal_title=[\"activity\",\"run-state\",\"reasoning\"]".to_owned());
         // As Codex would ask of a repository it does not know, and save the answer among the user's settings.
         settings.push(format!(
             "projects={{{}={{trust_level=\"trusted\"}}}}",
@@ -111,7 +113,7 @@ impl Agent for Codex {
             Shown::Skips(REVIEW)
         } else if asks {
             Shown::Asks
-        } else if screen.title.ends_with("Ready") {
+        } else if state(&screen.title).0.ends_with("Ready") {
             Shown::Ready
         } else {
             Shown::Busy
@@ -132,6 +134,34 @@ impl Agent for Codex {
         let mut rows = screen.text.lines().map(str::trim);
         let row = rows.rfind(|row| row.starts_with(MARKS)).unwrap_or_default();
         row.trim_start_matches(MARKS).trim_start()
+    }
+
+    fn effort(&self, screen: &Screen) -> Option<String> {
+        let effort = state(&screen.title).1?;
+        // Said when none is set, and for `none`.
+        (effort != "default").then(|| effort.to_owned())
+    }
+
+    /// Those that Codex's own picker shows, in its order.
+    fn models(&self, words: &str) -> Option<Vec<Model>> {
+        let list = words.lines().find_map(|line| {
+            let line: Value = serde_json::from_str(line).ok()?;
+            line["models"].as_array().cloned()
+        });
+        let mut list = list?;
+        list.retain(|model| model["visibility"] == "list");
+        list.sort_by_key(|model| model["priority"].as_i64());
+        let models = list.iter().filter_map(|model| {
+            let efforts = model["supported_reasoning_levels"].as_array();
+            let efforts = efforts.into_iter().flatten();
+            Some(Model {
+                name: text(model, "slug")?,
+                about: text(model, "description").unwrap_or_default(),
+                efforts: efforts.filter_map(|level| text(level, "effort")).collect(),
+                effort: text(model, "default_reasoning_level"),
+            })
+        });
+        Some(models.collect())
     }
 
     /// Among what came after the last message, which is above the row for the next.
@@ -199,6 +229,7 @@ impl Agent for Codex {
             helper: Some(text("agent_id")).filter(|id| !id.is_empty()),
             kind: text("agent_type"),
             turn: text("turn_id"),
+            model: Some(text("model")).filter(|model| !model.is_empty()),
             event,
         })
     }
@@ -257,6 +288,12 @@ fn hooks(command: &str, held: Duration) -> Vec<String> {
     }
     settings.push(format!("hooks.state={{{}}}", trust.join(",")));
     settings
+}
+
+/// What the window's `title` says that it does, and at which effort.
+fn state(title: &str) -> (&str, Option<&str>) {
+    let parts = title.rsplit_once(" | ");
+    parts.map_or((title, None), |(does, effort)| (does, Some(effort)))
 }
 
 /// Whether options to choose from stand where a message is typed otherwise.

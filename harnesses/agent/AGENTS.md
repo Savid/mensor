@@ -8,8 +8,8 @@ nothing that no agent uses yet. The commands, their descriptions and facts name 
 
 An agent is told by keys and read by its hooks. Its own files are not read: Codex says that their form may change. The
 screen is read only for what no hook tells: that the agent is ready, that a turn ended without an answer, that a helper's
-report started none, that it asks its user something, and whether the row for messages is empty. Never read an answer off the screen, and never give one there
-that the agent would save among the user's settings.
+report started none, that it asks its user something, whether the row for messages is empty, and the effort it runs
+with. Never read an answer off the screen, and never give one there that the agent would save among the user's settings.
 
 Who started a helper, and its name, are said only where the hooks leave no other possibility. Never guess them, by time or
 order either.

@@ -1,9 +1,9 @@
-//! What an agent's program says of itself: whether it is here, new enough and logged in.
+//! What an agent's program says of itself: whether it is here, new enough and logged in, and with which models it can run.
 
-use std::io::{ErrorKind, Read as _, pipe};
+use std::io::{ErrorKind, PipeReader, Read as _, pipe};
 use std::os::unix::process::CommandExt as _;
 use std::process::{Command, Stdio};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use harness_kit::caller;
@@ -12,7 +12,7 @@ use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, wa
 use serde_json::{Value, json};
 
 use crate::GONE;
-use crate::agent::About;
+use crate::agent::{About, Agent, Model};
 
 /// How long the program may take to answer.
 const ANSWER: Duration = Duration::from_secs(10);
@@ -21,6 +21,8 @@ const LOOK: Duration = Duration::from_millis(20);
 /// How many bytes of its words are read, and how many of them are passed on.
 const MOST: u64 = 64 * 1024;
 const WORDS: usize = 1500;
+/// How many bytes are read of its list of models, each of which may come with its whole instructions.
+const LIST: u64 = 16 * 1024 * 1024;
 
 /// What is known of the program, and why it cannot be used, if it cannot.
 pub(crate) fn check(about: &About) -> (Value, Option<String>) {
@@ -54,48 +56,74 @@ pub(crate) fn check(about: &About) -> (Value, Option<String>) {
     (facts, None)
 }
 
-/// Runs `argv`: whether it succeeded, and what it said. Once this returns, nothing that it started runs, unless that left
-/// its group.
+/// The models that `agent`'s program lists, each with at most so many bytes `about` it.
+pub(crate) fn models(agent: &dyn Agent) -> Result<Vec<Model>, String> {
+    let argv = agent.about().models;
+    let (_, list, more) = run(argv, LIST)?;
+    let Some(mut models) = agent.models(&list) else {
+        let words = if list.is_empty() { more } else { list };
+        let line = argv.join(" ");
+        return Err(format!("`{line}` lists none: {}", clip(&words, WORDS)));
+    };
+    for model in &mut models {
+        model.about = clip(&model.about, WORDS).to_owned();
+    }
+    Ok(models)
+}
+
+/// Runs `argv`: whether it succeeded, and the beginning of what it said.
 fn ask(argv: &[&str]) -> Result<(bool, String), String> {
+    let (well, words, more) = run(argv, MOST)?;
+    let words = [words, more].join("\n");
+    Ok((well, clip(words.trim(), WORDS).to_owned()))
+}
+
+/// The first `most` bytes that come, once there are so many or no more.
+fn read(from: PipeReader, most: u64) -> Receiver<String> {
+    let (tell, told) = channel();
+    std::thread::spawn(move || {
+        let mut words = Vec::new();
+        let _ = from.take(most).read_to_end(&mut words);
+        tell.send(String::from_utf8_lossy(&words).trim().to_owned())
+    });
+    told
+}
+
+/// Runs `argv`: whether it succeeded, and what it said on its output and as errors, `most` bytes of each. Once this
+/// returns, nothing that it started runs, unless that left its group.
+fn run(argv: &[&str], most: u64) -> Result<(bool, String, String), String> {
     let (program, rest) = argv.split_first().ok_or("no program")?;
     let failed = |e: std::io::Error| match e.kind() {
         ErrorKind::NotFound => format!("{program} is not in PATH"),
         _ => format!("{program}: {e}"),
     };
-    let (said, into) = pipe().map_err(failed)?;
+    let ((said, output), (warned, errors)) = (pipe().map_err(failed)?, pipe().map_err(failed)?);
     let mut child = Command::new(program)
         .args(rest)
         .stdin(Stdio::null())
-        .stdout(into.try_clone().map_err(failed)?)
-        .stderr(into)
+        .stdout(output)
+        .stderr(errors)
         .process_group(0)
         .spawn()
         .map_err(failed)?;
-    let (tell, told) = channel();
-    std::thread::spawn(move || {
-        let mut words = Vec::new();
-        let _ = said.take(MOST).read_to_end(&mut words);
-        tell.send(words)
-    });
+    let (said, warned) = (read(said, most), read(warned, most));
     let until = Instant::now() + ANSWER;
     let pid = Pid::from_child(&child);
-    let (mut words, mut over) = (None, false);
+    let (mut words, mut more, mut over) = (None, None, false);
     let well = loop {
-        words = words.or_else(|| told.try_recv().ok());
+        words = words.or_else(|| said.try_recv().ok());
+        more = more.or_else(|| warned.try_recv().ok());
         // It stays to be waited for, so its group is no other's yet.
         let how = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
         let ended = waitid(WaitId::Pid(pid), how).is_ok_and(|ended| ended.is_some());
-        if ended && words.is_some() || over {
+        if ended && words.is_some() && more.is_some() || over {
             let _ = kill_process_group(pid, Signal::KILL);
             break child.wait().map_err(failed)?.success();
         }
         over = Instant::now() >= until || caller::wait(LOOK);
     };
-    match words {
-        Some(words) if !over => {
-            let words = String::from_utf8_lossy(&words);
-            Ok((well, clip(words.trim(), WORDS).to_owned()))
-        }
+    match words.zip(more) {
+        Some((words, more)) if !over => Ok((well, words, more)),
         _ if Instant::now() < until => Err(GONE.to_owned()),
         _ => Err(format!(
             "`{}` gave no answer within {} s",

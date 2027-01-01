@@ -535,3 +535,35 @@ fn a_turn_that_failed_has_the_window_s_words_for_it() {
     t.shows("Ready", none, 5);
     assert_eq!(t.thread.error, none);
 }
+
+#[test]
+fn a_message_is_told_by_its_entry_only_if_that_can_be_no_other_s() {
+    let mut told = Told::new();
+    told.thread.sends("one  two\n");
+    told.prompt("one two", &json!({}));
+    assert_eq!(told.thread.taken, Some(told.thread.record.last()));
+
+    // The one before is not taken yet, and has other words.
+    told.thread.sends("first");
+    told.thread.sends("second");
+    told.prompt("first", &json!({}));
+    assert_eq!(told.thread.taken, None);
+    told.prompt("second", &json!({}));
+    assert_eq!(told.thread.taken, Some(told.thread.record.last()));
+
+    // It has the same: nothing tells whose either prompt is, nor that of a third.
+    for _ in 0..3 {
+        told.thread.sends("again");
+    }
+    for _ in 0..3 {
+        told.prompt("again", &json!({}));
+        assert_eq!(told.thread.taken, None);
+    }
+
+    // One that was never entered is none to be taken for another.
+    told.thread.sends("blocked");
+    told.thread.unsent();
+    told.thread.sends("blocked");
+    told.prompt("blocked", &json!({}));
+    assert_eq!(told.thread.taken, Some(told.thread.record.last()));
+}

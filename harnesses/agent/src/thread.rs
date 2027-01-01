@@ -1,7 +1,7 @@
 //! One thread, as its agent's hooks tell of it. They decide what it does. Where they leave a turn open, though the agent's
 //! window says that it waits for a prompt and goes on saying so, the turn has ended without an answer.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -100,12 +100,22 @@ pub(crate) struct Thread {
     /// The agent's id for it; empty until its first hook.
     pub(crate) id: String,
     pub(crate) folder: PathBuf,
+    /// What was chosen for it, which counts from its next turn on.
     pub(crate) options: Options,
+    /// What was chosen for its agent as that was started last.
+    pub(crate) given: Options,
+    /// The model and the effort that it runs with, or ran with last, as its agent says.
+    pub(crate) runs: Options,
     /// Where its agent runs, while it does.
     pub(crate) terminal: Option<Terminal>,
     pub(crate) state: State,
     /// A message was typed that it has not taken yet.
     pub(crate) typed: bool,
+    /// The words of each message that was typed and not seen to be taken, and whether just one had them.
+    sent: BTreeMap<String, bool>,
+    /// Those of the last one, and the number of its entry in the record once that is sure to be its own.
+    last: String,
+    pub(crate) taken: Option<usize>,
     /// What was pasted in the row for messages may not have been entered, and still stand there.
     pub(crate) draft: bool,
     /// The row of its window for messages, as it is when none stands there.
@@ -153,7 +163,9 @@ impl Thread {
             agent,
             id: String::new(),
             folder,
+            given: options.clone(),
             options,
+            runs: Options::new(),
             questions,
             window: None,
             terminal: None,
@@ -163,6 +175,9 @@ impl Thread {
             number: 0,
             state: State::Starting,
             typed: false,
+            sent: BTreeMap::new(),
+            last: String::new(),
+            taken: None,
             draft: false,
             empty: String::new(),
             told: false,
@@ -184,6 +199,32 @@ impl Thread {
         self.state = State::Ended;
         self.told = true;
         self
+    }
+
+    /// The message `text` is about to be typed.
+    pub(crate) fn sends(&mut self, text: &str) {
+        self.typed = true;
+        self.taken = None;
+        self.last = words(text);
+        let others = self.sent.entry(self.last.clone());
+        others.and_modify(|alone| *alone = false).or_insert(true);
+    }
+
+    /// The last one was not, for sure.
+    pub(crate) fn unsent(&mut self) {
+        if self.sent.get(&self.last) == Some(&true) {
+            self.sent.remove(&self.last);
+        }
+    }
+
+    /// It has taken a message of these `words`, which is the last entry. Of several with the same, nothing tells which.
+    fn took_in(&mut self, words: &str) {
+        if self.sent.get(words) == Some(&true) {
+            self.sent.remove(words);
+            if words == self.last {
+                self.taken = Some(self.record.last());
+            }
+        }
     }
 
     /// Whether its turn goes on, or a message waits for its next.
@@ -233,6 +274,9 @@ impl Thread {
         self.seen_at = now;
         let shown = self.agent.screen(screen, self.draft);
         let ready = matches!(shown, Shown::Ready);
+        if let Some(effort) = self.agent.effort(screen) {
+            self.runs.insert("effort", effort);
+        }
         // While the window says that it works, it may have been woken: no hook tells of that before its first step.
         if ready
             && matches!(&self.reports, Some((_, since)) if now.duration_since(*since) >= REPORT)
@@ -268,6 +312,7 @@ impl Thread {
             helper,
             kind,
             turn,
+            model,
             event,
         } = heard;
         // One that the agent's window started as a thread has a session of its own.
@@ -275,6 +320,9 @@ impl Thread {
         let is_beside = helper.is_none() && beside.is_some();
         let who = helper.or(beside);
         let who = who.as_deref();
+        if let (None, Some(model)) = (who, model) {
+            self.runs.insert("model", model);
+        }
         let by = who.unwrap_or(&self.id).to_owned();
         let mut began = json!({"kind": "turn", "state": "working"});
         let prompted = if let Event::Prompt(prompt) = &event {
@@ -303,6 +351,9 @@ impl Thread {
                 self.began = now;
             }
             self.note(None, began);
+            if let Event::Prompt(prompt) = &event {
+                self.took_in(&words(prompt));
+            }
         } else if matches!(event, Event::Step(_) | Event::Asks(_) | Event::Over { .. })
             && self.state != State::Working
         {
@@ -538,6 +589,7 @@ impl Thread {
         self.unseen = None;
         self.window = None;
         self.typed = false;
+        self.sent.clear();
         self.draft = false;
         self.doubted = None;
         self.reports = None;
@@ -563,6 +615,11 @@ impl Thread {
 fn action(input: &Value) -> String {
     let command = Some(&input["command"]).filter(|command| command.is_string());
     plain(command.unwrap_or(input))
+}
+
+/// The words of `text`, by which a message is known: an agent may change the space between them.
+fn words(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// `text` as the record holds it.

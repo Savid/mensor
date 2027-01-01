@@ -118,6 +118,30 @@ impl Terminal {
         .map(drop)
     }
 
+    /// The row for messages of the `agent` in it, unless that asks its user something.
+    fn free(&self, agent: &dyn Agent, typed: bool) -> Result<String, String> {
+        let screen = self.look()?;
+        if agent.screen(&screen, typed).asks() {
+            return Err(format!(
+                "{} asks its user something, to be answered in its window, so the message was not entered. It shows:\n{}",
+                agent.about().title,
+                screen.end()
+            ));
+        }
+        Ok(agent.row(&screen).to_owned())
+    }
+
+    /// Whether nobody typed a message in its window that is not entered: the row for them is `empty`.
+    pub(crate) fn untouched(&self, agent: &dyn Agent, empty: &str) -> Result<(), String> {
+        let row = self.free(agent, false)?;
+        if row == empty {
+            return Ok(());
+        }
+        Err(format!(
+            "another message stands in its window, not entered, and this one would join it: whoever typed it there enters it or deletes it first. It begins: {row}"
+        ))
+    }
+
     /// Pastes `entry` and enters it, unless the `agent` in it asks its user something: Enter would answer that. Nor if the row
     /// for messages is not `empty`, as it would join what its user typed there. But what an earlier one left there, which a
     /// `draft` says, is taken out first. `draft` is true after one that may not have been entered.
@@ -128,25 +152,13 @@ impl Terminal {
         empty: &str,
         draft: &mut bool,
     ) -> Result<(), String> {
-        let free = |typed: bool| {
-            let screen = self.look()?;
-            if agent.screen(&screen, typed).asks() {
-                return Err(format!(
-                    "{} asks its user something, to be answered in its window, so the message was not entered. It shows:\n{}",
-                    agent.about().title,
-                    screen.end()
-                ));
-            }
-            Ok(agent.row(&screen).to_owned())
-        };
-        let mut row = free(*draft)?;
         if *draft {
+            self.free(agent, true)?;
             let (key, times) = agent.about().clear;
             self.press(&key.repeat(times))?;
             let until = Instant::now() + CLEAR;
             loop {
-                row = free(true)?;
-                if row == empty {
+                if self.free(agent, true)? == empty {
                     break;
                 }
                 if Instant::now() >= until {
@@ -154,17 +166,15 @@ impl Terminal {
                 }
                 std::thread::sleep(CLEAR / 10);
             }
-        } else if row != empty {
-            return Err(format!(
-                "another message stands in its window, not entered, and this one would join it: whoever typed it there enters it or deletes it first. It begins: {row}"
-            ));
+        } else {
+            self.untouched(agent, empty)?;
         }
         *draft = true;
         self.ask(
             &json!({"cmd": "send", "paste": entry, "quiet_ms": 100, "timeout_ms": 400}),
             ANSWER,
         )?;
-        free(true)?;
+        self.free(agent, true)?;
         self.press("\\r")
             .map_err(|why| format!("{why}, so the message may have been taken or not"))?;
         *draft = false;
