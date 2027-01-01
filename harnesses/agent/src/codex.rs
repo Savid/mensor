@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::agent::{
-    About, Agent, Call, Did, Does, Done, Event, Heard, Model, Setting, Shown, Skip, Start, visible,
+    About, Agent, Call, Did, Does, Done, Event, Heard, Model, Setting, Shown, Skip, Start,
+    WithHelper, visible,
 };
 use crate::questions::{Answer, Choice, Kind, Question};
 use crate::terminal::Screen;
@@ -333,7 +334,9 @@ fn does(tool: &str, input: &Value) -> (Does, String) {
     let command = input["command"].as_str().unwrap_or_default();
     if let Some(name) = tool.strip_prefix("mcp__") {
         let does = if tool == THREAD {
-            Does::Helper
+            Does::Helper {
+                with_helper: Some(WithHelper::Start),
+            }
         } else {
             Does::Tool
         };
@@ -350,7 +353,20 @@ fn does(tool: &str, input: &Value) -> (Does, String) {
         return (Does::Other, String::new());
     }
     let named = text(input, "task_name").or(text(input, "target"));
-    (Does::Helper, named.unwrap_or_default())
+    let all = [
+        ("spawn_agent", WithHelper::Start),
+        ("send_message", WithHelper::Tell),
+        ("send_input", WithHelper::Tell),
+        ("followup_task", WithHelper::Tell),
+        ("wait_agent", WithHelper::Wait),
+        ("interrupt_agent", WithHelper::Stop),
+        ("stop_agent", WithHelper::Stop),
+        ("close_agent", WithHelper::Stop),
+        ("list_agents", WithHelper::Look),
+    ];
+    let its = all.into_iter().find(|(name, _)| is(tool, name));
+    let with_helper = its.map(|(_, what)| what);
+    (Does::Helper { with_helper }, named.unwrap_or_default())
 }
 
 /// The files that a patch names, by the lines that Codex takes for that.

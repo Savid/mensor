@@ -10,7 +10,7 @@ use harness_kit::reply::{cap, clip};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::agent::{Agent, Call, Did, Does, Done, Event, Heard, Left, Options, Shown};
+use crate::agent::{Agent, Call, Did, Does, Done, Event, Heard, Left, Options, Shown, WithHelper};
 use crate::helpers::{Helper, Helpers};
 use crate::questions::{self, Answer, Open, Questions};
 use crate::record::Record;
@@ -55,6 +55,7 @@ pub(crate) enum State {
 pub(crate) struct Step {
     #[serde(skip)]
     id: String,
+    #[serde(flatten)]
     does: Does,
     #[serde(skip_serializing_if = "String::is_empty")]
     subject: String,
@@ -509,9 +510,19 @@ impl Thread {
             self.helpers.called(who, by, &call.id, start);
         }
         let input = action(&call.input);
+        let stops = Does::Helper {
+            with_helper: Some(WithHelper::Stop),
+        };
+        // Claude Code stops a command or a monitor by the same tool.
+        let is_left = self.left.iter().any(|left| left.id == call.subject);
+        let does = if call.does == stops && is_left {
+            Does::Other
+        } else {
+            call.does
+        };
         let step = Step {
             id: call.id,
-            does: call.does,
+            does,
             subject: clip(&call.subject, CUT).to_owned(),
             files: call.files.into_iter().take(FILES).collect(),
             tool: call.tool,
@@ -539,7 +550,13 @@ impl Thread {
     fn stepped(&mut self, who: Option<&str>, by: &str, done: Done) {
         let state = if done.failed { "failed" } else { "done" };
         let result = plain(&done.result);
-        let mut entry = json!({"kind": "step", "step": done.id, "tool": done.tool, "does": done.does, "state": state, "result": whole(&result)});
+        let began = self.steps.iter().find(|step| step.id == done.id);
+        let mut entry = json!(began.map_or(done.does, |step| step.does));
+        entry["kind"] = json!("step");
+        entry["step"] = json!(done.id);
+        entry["tool"] = json!(done.tool);
+        entry["state"] = json!(state);
+        entry["result"] = json!(whole(&result));
         if let Some(more) = &done.more {
             entry["more"] = json!(whole(more));
         }

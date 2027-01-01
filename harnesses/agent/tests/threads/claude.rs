@@ -134,6 +134,11 @@ fn a_thread_of_claude_has_settled_once_its_helpers_have() {
         assert_eq!(reason(&said), "done", "{said}");
         assert!(asked.elapsed() < Duration::from_secs(9), "{prompt}");
     }
+    let entries = s.record(100_000);
+    let with = entries.iter().filter_map(|one| one["with_helper"].as_str());
+    let with: Vec<_> = with.collect();
+    let dismissed = ["start", "start", "stop", "stop"];
+    assert!(with.windows(4).any(|four| four == dismissed), "{with:?}");
 }
 
 #[test]

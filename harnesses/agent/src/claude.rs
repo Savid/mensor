@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::agent::{
     About, Agent, Call, Did, Does, Done, Event, First, Heard, Left, Model, Setting, Shown, Start,
-    visible,
+    WithHelper, visible,
 };
 use crate::questions::{self, Answer, Choice, Kind, Question};
 use crate::terminal::Screen;
@@ -496,14 +496,17 @@ fn does(tool: &str, input: &Value) -> (Does, String) {
     if let Some(name) = tool.strip_prefix("mcp__") {
         return (Does::Tool, name.replacen("__", " ", 1));
     }
+    let with = |what| Does::Helper {
+        with_helper: Some(what),
+    };
     let (does, subject): (_, &[&str]) = match tool {
         "Bash" | "PowerShell" | "Monitor" => (Does::Command, &["command"]),
         "Edit" | "Write" | "NotebookEdit" => (Does::Change, &[]),
         "Read" | "WebFetch" => (Does::Read, &["file_path", "url"]),
         "Grep" | "Glob" | "WebSearch" => (Does::Search, &["pattern", "query"]),
-        "Agent" | "Task" | "TaskStop" | "SendMessage" => {
-            (Does::Helper, &["name", "description", "task_id", "to"])
-        }
+        "Agent" | "Task" => (with(WithHelper::Start), &["name", "description"]),
+        "SendMessage" => (with(WithHelper::Tell), &["to"]),
+        "TaskStop" => (with(WithHelper::Stop), &["task_id"]),
         _ => (Does::Other, &[]),
     };
     let subject = subject.iter().find_map(|name| text(input, name));

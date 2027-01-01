@@ -503,27 +503,51 @@ fn a_step_says_what_it_does_and_to_what() {
     let mut t = Told::new();
     let patch = "*** Begin Patch\n*** Update File: a b.rs\n*** Move to: c.rs\n@@\n-*** Add File: x\n *** Add File: x\n+y\n*** Add File: d\n+z\n  *** Delete File: e \n*** End Patch";
     let run = |command: &str| json!({"command": command});
-    for (tool, input, does, subject) in [
-        ("Bash", run("ls -l"), "command", "ls -l"),
-        ("apply_patch", run(patch), "change", ""),
+    let none = "";
+    for (tool, input, does, with_helper, subject) in [
+        ("Bash", run("ls -l"), "command", none, "ls -l"),
+        ("apply_patch", run(patch), "change", none, ""),
         (
             "collaborationspawn_agent",
             json!({"task_name": "one"}),
             "helper",
+            "start",
             "one",
         ),
-        ("collaborationwait_agent", json!({}), "helper", ""),
+        ("collaborationwait_agent", json!({}), "helper", "wait", ""),
+        (
+            "multi_agent_v1send_input",
+            json!({"target": "a1"}),
+            "helper",
+            "tell",
+            "a1",
+        ),
+        // It can be told something again, and is not yet.
+        (
+            "multi_agent_v1resume_agent",
+            json!({"id": "a1"}),
+            "helper",
+            none,
+            "",
+        ),
+        // What is not known for a helper's does nothing with one.
+        ("wait_agent", json!({}), "other", none, ""),
         (
             "mcp__docs__find_page",
             json!({"id": 1}),
             "tool",
+            none,
             "docs find_page",
         ),
-        ("view_image", json!({"path": "x.png"}), "other", ""),
+        ("view_image", json!({"path": "x.png"}), "other", none, ""),
     ] {
         t.begin(tool, &input, &json!({}));
         let step = json!(t.thread.steps.back().unwrap());
         assert_eq!(step["does"], does);
+        assert_eq!(
+            step["with_helper"].as_str().unwrap_or_default(),
+            with_helper
+        );
         assert_eq!(step["subject"].as_str().unwrap_or_default(), subject);
         let files = json!(["a b.rs", "c.rs", "d", "e"]);
         assert_eq!(step["files"] == files, does == "change", "{step}");
@@ -649,6 +673,14 @@ fn what_began_in_a_turn_that_failed_is_left_running_too() {
     t.prompt("<task-notification><task-id>b1</task-id>", &json!({}));
     let stop =
         json!({"tool_name": "TaskStop", "tool_input": {"task_id": "b2"}, "tool_use_id": "2"});
+    t.hook("PreToolUse", &json!({}), stop.clone());
     t.done(&stop, &json!({"task_id": "b2"}), &json!({}));
     assert!(left(&t).is_empty(), "{:?}", left(&t));
+    // That was a command, and no helper.
+    let entries = t.thread.record.page(0, usize::MAX).unwrap();
+    let stops = entries.iter().filter(|one| one["tool"] == "TaskStop");
+    let does: Vec<_> = stops
+        .map(|one| (&one["does"], &one["with_helper"]))
+        .collect();
+    assert_eq!(does, [(&json!("other"), &Value::Null); 2]);
 }
