@@ -163,7 +163,7 @@ handed to a service that already ran (tmux, systemd, docker) may go on. `thread_
         let named = || self.find(args.text("thread").unwrap_or_default());
         match command {
             "thread_start" => self.start(args),
-            "thread_wait" => self.wait(args),
+            "thread_wait" => self.telling(|all| all.wait(args)),
             "threads" => self.list(),
             "thread_halt" => self.halt(args),
             "thread_send" => match named() {
@@ -171,7 +171,7 @@ handed to a service that already ran (tmux, systemd, docker) may go on. `thread_
                 Err(why) => Reply::refused(why),
             },
             "thread_read" => match named() {
-                Ok(at) => self.read(at, args),
+                Ok(at) => self.telling(|all| all.read(at, args)),
                 Err(why) => Reply::refused(why),
             },
             "thread_record" => match named() {
@@ -329,6 +329,18 @@ impl Agents {
             }
         }
         Ok(true)
+    }
+
+    /// The reply that `tell` makes. What nobody is told by it is told by the next.
+    fn telling(&mut self, tell: impl FnOnce(&mut Agents) -> Reply) -> Reply {
+        let before: Vec<_> = self.desk.threads().iter().map(|t| t.told).collect();
+        let reply = tell(self);
+        if caller::gone() {
+            for (thread, told) in self.desk.threads().iter_mut().zip(before) {
+                thread.told &= told;
+            }
+        }
+        reply
     }
 
     /// The threads to wait for: those that are to settle yet, or whose answer was not given.
