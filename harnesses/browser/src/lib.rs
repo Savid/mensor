@@ -405,14 +405,16 @@ impl Harness for Browser {
         .field(Field::flag(
             SECRETS,
             "The caller puts in secrets that whoever chooses the commands must never see. field and fill are there only \
-             with this; eval is not, and open takes only http:// and https://, so that no script is run but the page's.",
+             with this; eval is not, and open takes only http:// and https://, so that no script is run but the page's; \
+             nor is upload, so that no file is read.",
         ))
     }
 
     fn withholds(policy: &Args, command: &str) -> bool {
         match command {
             "field" | "fill" => !policy.flag(SECRETS),
-            "eval" => policy.flag(SECRETS),
+            // The browser opens a file by its path, later, and the page may show what is in it.
+            "eval" | "upload" => policy.flag(SECRETS),
             _ => false,
         }
     }

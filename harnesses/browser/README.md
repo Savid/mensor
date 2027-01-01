@@ -45,7 +45,7 @@ A real reply, from `browser-harness --json open https://example.org`:
 | `find` | `text` (operand) | done, with the lines that hold it, or saying that none does |
 | `click` | `ref` (operand; an option of a select is selected, or in a `multiple` one turned on or off), `timeout_ms` | done; changed (a tab opened or closed, a dialog, the page asks for a file); bound; refused (a ref not in the last snapshot of this document, or disabled) |
 | `type` | `text` (operand), `ref`, `append`, `submit`, `timeout_ms` | as `click`; changed (typed, but Enter not pressed: the focus had moved); refused for what takes no text, when the page moves the focus away, and for a value a date, time, colour or range does not take |
-| `upload` | `paths` (operand), `ref` (a file input; without it, the one the page last asked with), `timeout_ms` | as `click`; refused (no such file, or the current page asks for none; an input that is disabled, or takes one file or a folder) |
+| `upload` | `paths` (operand), `ref` (a file input; without it, the one the page last asked with), `timeout_ms` | as `click`; refused (no such file, or the current page asks for none; an input that is disabled, or takes one file or a folder). Not with the policy `secrets` |
 | `key` | `key` (operand), `modifiers`, `timeout_ms` | as `click` |
 | `scroll` | `px` (600), `up`, `ref` | done, with `facts.scroll` |
 | `screenshot` | `full`, `ref` | done, with one PNG (JPEG past 4 MiB); refused while a dialog is open |
@@ -119,7 +119,8 @@ until it can be. One the browser keeps from assistive tools is not read at all, 
 A caller can log a mind in without the mind ever holding the password. This holds only if the caller:
 
 - starts the daemon with the policy `secrets`. `field` and `fill` are there only then. `eval` is not, and `open` takes
-  only an address that begins with `http://` or `https://`, so the mind can run no script of its own in a page;
+  only an address that begins with `http://` or `https://`, so the mind can run no script of its own in a page. Nor is
+  `upload`, as a page may show the file it is given: a password's, say, or a profile's cookies;
 - offers its mind neither `field` nor `fill` (`schema` marks them `"offered": false`; a hand leaves them out), and lets it
   run no program and read no file as the daemon's user: one that does can ask the daemon itself
   ([security.md](../../docs/security.md));
@@ -160,7 +161,7 @@ page stored may show in the next one, so keep `stop` from the mind too, or use n
 |---|---|
 | `downloads` | A directory downloads go to. Without it, `<session>/downloads`. |
 | `profile` | A profile directory that outlives the browser: cookies and logins. Without it, each browser gets a new profile under the session directory, removed when it stops. |
-| `secrets` | True when the caller fills in secrets its mind must never see: there are `field` and `fill`, but no `eval`, and `open` takes only `http://` and `https://`. See A secret. |
+| `secrets` | True when the caller fills in secrets its mind must never see: there are `field` and `fill`, but no `eval` or `upload`, and `open` takes only `http://` and `https://`. See A secret. |
 
 ### Sessions
 

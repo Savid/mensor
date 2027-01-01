@@ -1329,6 +1329,19 @@ fn a_secret_is_taken_only_where_no_script_but_the_pages_runs() {
 }
 
 #[test]
+fn a_page_is_given_no_file_where_a_secret_may_be_filled_in() {
+    needs_chromium();
+    let (mut h, port) = guarded();
+    let files = test_dir();
+    let file = files.path().join("one.txt");
+    std::fs::write(&file, "one").unwrap();
+    let url = format!("http://127.0.0.1:{port}/upload");
+    let photo = ref_of(&h.ok("open", json!({"url": url})), "\"Photo\"");
+    let given = json!({"ref": photo, "paths": [file.display().to_string()]});
+    h.expect(Reason::Refused, "upload", given);
+}
+
+#[test]
 fn a_field_is_told_as_the_browser_knows_it() {
     needs_chromium();
     let (mut h, port) = guarded();
